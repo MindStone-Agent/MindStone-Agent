@@ -361,6 +361,8 @@ This is the current functional backlog for making MindStone-Agent feel like Mind
   - group/mention policy
   - polling/webhook choice
   - status/probe
+- [x] Port the Synapse channel client as a connector (`packages/mindstone-gateway/src/connectors/synapse.ts`; ASSISTANT_SURFACES §3.2). Smoke-tested against a local stub server (`npm run smoke:synapse`); live leg in `docs/operations/LIVE_UAT_RUNBOOK.md`, pending.
+  - **Note:** The framework only *warns* on a group-readable secret file, so the connector does its own mode check and refuses to start. A 401 never passes the server's detail through unredacted (the stub echoes the token on purpose to prove it). The first start seeds each cursor at the newest message instead of replaying history. The chain-limit thread key follows `reply_to` chains, because with the original client's key two agents replying un-threaded (reply_to only) each started a fresh budget and could loop.
 - [x] Add first-pass built-in WebChat shell at `GET /webchat`.
   - thin native MindStone UI over Gateway WebChat REST endpoints
   - blank session key uses `agent:default:main`

@@ -85,7 +85,7 @@ whole-suite number.
 
 - content system — persona overlays (`mindstone persona`), skills plus the Skill/Integration Builder (`mindstone skill`), extractive knowledgebases (`mindstone kb`), and the deterministic workflow router; every artifact sits *below* the core `IDENTITY.md`/`USER.md` and never overrides identity, user boundaries, or safety (`smoke:persona`, `smoke:skill`, `smoke:kb`, `smoke:kb-sources`, `smoke:workflow`);
 - content packs — Phase 1 signed local pack lifecycle: `build` / `inspect` / `install` / `verify` / `remove` / `status` / `keygen` / `trust-add`, ed25519-signed `.mspack` bundles with a shipped-publisher trust seed, an extraction guard (path traversal refused), a prompt-surface integrity gate, and a knowledgebase whitelist (`smoke:packs` — green **2026-07-14**);
-- channel connector framework v1 — a deterministic loopback reference connector, a persistent delivery queue with retry/dead-letter, fail-closed allowlist/pairing, and the approval framework (send policies + fenced action proposals); Telegram / Slack / Discord / email / calendar connectors implemented against the shared contract (`smoke:connector`, `smoke:telegram`, `smoke:slack`, `smoke:discord`, `smoke:email`, `smoke:calendar`);
+- channel connector framework v1 — a deterministic loopback reference connector, a persistent delivery queue with retry/dead-letter, fail-closed allowlist/pairing, and the approval framework (send policies + fenced action proposals); Telegram / Slack / Discord / Synapse / email / calendar connectors implemented against the shared contract (`smoke:connector`, `smoke:telegram`, `smoke:slack`, `smoke:discord`, `smoke:synapse`, `smoke:email`, `smoke:calendar`);
 - App Engine / Agent Mesh v1 scaffold — in-process `runMindStone()` runtime and logically-isolated multi-agent mode (`smoke:app-engine`).
 
 **Live-validated (2026-07-01):**
@@ -106,7 +106,7 @@ Bounds and what remains untested for these three: `docs/operations/LOCAL_MODELS.
 
 - native `sqlite-vec` nearest-neighbor backend (current fallback: `js-cosine`);
 - human-at-keyboard TUI `/quit` spot-check (pty-verified already);
-- live validation of the production channel connectors against real Telegram / Slack / Discord / email / calendar services (the framework and connectors are smoke-tested non-live only);
+- live validation of the production channel connectors against real Telegram / Slack / Discord / Synapse / email / calendar services (the framework and connectors are smoke-tested non-live only);
 - pack registry Phase 2 — the signed static registry index and a `mindstone packs install <id>` auto-resolver (Phase 1 install is manual from a local `.mspack` + `.sig`);
 - Microsoft Teams connector (designed under issue #20 in `docs/operations/TEAMS_CONNECTOR_DESIGN.md`; implementation tracked as #32, not started).
 
@@ -1007,7 +1007,7 @@ mindstone approvals list    # pending proposed actions
 mindstone approvals approve <id>
 ```
 
-Telegram, Slack, Discord, email, and calendar connectors are implemented
+Telegram, Slack, Discord, Synapse, email, and calendar connectors are implemented
 against the shared contract and smoke-tested **non-live**; live validation
 against the real services is pending (see [Current status](#current-status)).
 A Microsoft Teams connector is designed but not implemented (design #20; implementation tracked as #32).

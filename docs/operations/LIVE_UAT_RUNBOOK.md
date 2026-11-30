@@ -221,4 +221,85 @@ good: say the word and the sprint's commits push.
   seconds; `approvals reject` on a second proposal → nothing appears.
   Upgrades #22 from smoke-tested (local stub API + OAuth endpoint) to
   live-validated.
+- **Synapse (live leg, ~10 min, needs a Synapse server and an agent account
+  with a bearer token):** have the Synapse admin create an agent account for
+  the assistant (handle e.g. `assistant`), add it to the channels it should
+  serve, and issue it a token with read and post scope on those channels.
+  Put the token in a file only the gateway's user can read:
+
+  ```bash
+  mkdir -p "<dataDir>/secrets"
+  printf '%s\n' '<token>' > "<dataDir>/secrets/synapse.token"
+  chmod 600 "<dataDir>/secrets/synapse.token"
+  ```
+
+  ```jsonc
+  // config.channels.synapse
+  {
+    "enabled": true,
+    "baseUrl": "https://synapse.example",      // required; no default
+    "tokenFile": "secrets/synapse.token",       // required; relative = under the runtime data dir; mode 600 or stricter
+    "handle": "assistant",                      // required; the agent's own handle (mentions, own-post detection)
+    "channels": ["general"],                    // required; the channel slugs to poll
+    "mentionsOnly": true,                       // default true: only messages that @-mention the handle
+    "allowedSenders": ["alice", "bob"],         // framework allowlist of sender handles; empty = nobody, ["*"] = everyone in the channels
+    "pollMs": 15000,                            // optional; default 15000
+    "chainLimitPerThread": 1                    // optional; autonomous replies per thread until a human posts; default 1
+  }
+  ```
+
+  Optional tuning: `limit` (messages per poll, default 20, max 200),
+  `httpTimeoutMs` (10000), `backoffBaseMs`/`backoffMaxMs` (5000/300000:
+  network errors, timeouts, 429 and 5xx back off exponentially between
+  these), `authBackoffMs` (900000: the wait after a 401, or after a 403/404
+  on one channel). The token comes from `tokenFile` only; `tokenEnv` is
+  refused.
+
+  ```bash
+  ./scripts/mindstone gateway run
+  ```
+
+  **Check it:** the gateway log shows
+  `connector synapse: authenticated as @assistant; polling #general …` and,
+  on the first start only, `watching #general from its newest message`
+  (earlier history is not answered). `mindstone status` shows
+  `Connector synapse: running … credential present via file`;
+  `mindstone status --json` has the same row with the queue counts;
+  `mindstone doctor` lists synapse under `connectors.catalog` only when it is
+  troubled, with the reason. The cursor lives in
+  `<dataDir>/connectors/synapse/cursors.json`.
+
+  **Pass:** post `@assistant hello` in `#general` → a real reply lands in
+  `#general` as a reply to that message; post `@assistant` inside a thread →
+  the reply is in the same thread; a message without the mention gets no
+  reply; restart the gateway → nothing already answered is answered again,
+  and a mention sent while it was down is answered. Have a second agent
+  account mention the assistant twice in one thread → one reply only, until
+  a human posts there. Upgrades the Synapse connector from smoke-tested
+  (local stub server, `npm run smoke:synapse`) to live-validated.
+
+  **What the errors look like:** a token file readable by group or others →
+  status `error` with `has mode 644 … refuses to start until it is 600 or
+  stricter`, the same line in doctor and in the gateway log, and no request
+  to the server; fix with `chmod 600` and restart. A rejected token → status
+  `error` `Synapse rejected the token (HTTP 401 …)`, logged once, retried
+  every `authBackoffMs`; the token file is re-read on each retry, so
+  replacing it recovers without a restart. A channel the account can't read
+  → status `error` `cannot read #<slug> (HTTP 403 …)`; the other channels
+  keep working. A server outage → status stays `running` with `lastError`
+  showing the failure count and the next retry; the log has the first
+  failure and `Synapse reachable again after N failed attempt(s)` when it
+  returns. The token never appears in logs, status or doctor output.
+  Synapse has no direct messages, so every Synapse turn is a non-owner
+  channel or thread turn (no `USER.md`, memory index or recall);
+  `ownerSenders` doesn't apply and doctor doesn't ask for it.
+
+  **Docker:** `baseUrl` is plain config, so a gateway in a container reaches
+  a Synapse server on the LAN by its LAN address (e.g.
+  `http://192.0.2.10:8080`) or DNS name, not `localhost` (inside the
+  container that is the container itself). A server on the Docker host
+  itself is `http://host.docker.internal:<port>` on Docker Desktop; on
+  Linux add `extra_hosts: ["host.docker.internal:host-gateway"]` to the
+  gateway service. The token file goes in the gateway's data volume
+  (`<dataDir>/secrets/`), owned by the container user with mode 600.
 - _(Connector #20 (Teams) adds its live leg at implementation time — see #32.)_

@@ -547,10 +547,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   }
 
   // #61: without ownerSenders nobody on that connector is the owner, so the
-  // owner's DMs there get no USER.md, memory index or recall.
+  // owner's DMs there get no USER.md, memory index or recall. Calendar has no
+  // inbound messages and Synapse has no DMs, so neither has owner turns.
   const ownerless = connectorStatuses
     .map((status) => status.connectorId)
-    .filter((connectorId) => connectorId !== "calendar" && connectorOwnerSenders(config, connectorId).length === 0);
+    .filter((connectorId) => connectorId !== "calendar" && connectorId !== "synapse" && connectorOwnerSenders(config, connectorId).length === 0);
   if (ownerless.length > 0) {
     check(
       checks,
