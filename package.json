@@ -102,6 +102,7 @@
     "smoke:telegram": "./scripts/smoke-telegram.sh",
     "smoke:slack": "./scripts/smoke-slack.sh",
     "smoke:discord": "./scripts/smoke-discord.sh",
+    "smoke:synapse": "./scripts/smoke-synapse.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh"
   },

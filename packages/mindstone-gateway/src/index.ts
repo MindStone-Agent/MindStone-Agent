@@ -91,6 +91,26 @@ export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegr
 export { SLACK_CONNECTOR, slackEventToInbound } from "./connectors/slack.js";
 export { DISCORD_CONNECTOR, DISCORD_LEAST_PRIVILEGE_INTENTS, discordMessageToInbound } from "./connectors/discord.js";
 export {
+  SYNAPSE_CONNECTOR,
+  SynapseChainLimit,
+  SynapseRequestError,
+  SynapseSenderLimit,
+  normalizeSynapseChannel,
+  parseSynapseConfig,
+  readSynapseToken,
+  redactSynapseSecrets,
+  splitSynapseBody,
+  synapseBackoffMs,
+  synapseCursorPath,
+  synapseAllowsNobody,
+  synapseMentionSender,
+  synapseMentionedHandles,
+  synapseMessageToInbound,
+  synapseRequest,
+  type SynapseConnectorConfig,
+  type SynapseMessage,
+} from "./connectors/synapse.js";
+export {
   EMAIL_CONNECTOR,
   GmailProvider,
   buildReplyMime,
@@ -111,6 +131,7 @@ import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
 import "./connectors/discord.js";
+import "./connectors/synapse.js";
 import "./connectors/email.js";
 import "./connectors/calendar.js";
 import {
