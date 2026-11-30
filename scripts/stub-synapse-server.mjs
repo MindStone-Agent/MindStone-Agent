@@ -18,6 +18,7 @@
 //   GET  /_test/posted                     -> messages posted through POST /v1/messages
 //   GET  /_test/requests                   -> [{ t, method, path, query, status }] for /v1/* calls
 //   POST /_test/fail   {status, count}     -> the next <count> /v1/* calls answer <status>
+//                      (with order: only GET /v1/messages calls with that order, e.g. history fetches)
 //   POST /_test/drop   {count}             -> the next <count> /v1/* calls get their socket destroyed
 //   POST /_test/token  {token}             -> change the accepted bearer token
 //   POST /_test/stuck  {channel, mode}     -> polls (with since) of <channel> misbehave: mode "same" always
@@ -39,7 +40,7 @@ const accounts = new Set([HANDLE, ...(process.env.STUB_SYNAPSE_ACCOUNTS ?? "").s
 const messages = []; // all channels, in creation order
 const posted = [];
 const requests = [];
-let failNext = { status: 0, count: 0 };
+let failNext = { status: 0, count: 0, order: undefined };
 let dropNext = 0;
 let stuck = { channel: "", mode: "off", flip: 0 };
 let seq = 0;
@@ -114,7 +115,8 @@ const server = createServer(async (req, res) => {
       if (req.method === "GET" && url.pathname === "/_test/requests") return json(res, 200, { requests });
       if (req.method === "POST" && url.pathname === "/_test/fail") {
         const body = await readBody(req);
-        failNext = { status: Number(body.status ?? 500), count: Number(body.count ?? 1) };
+        // order (optional): fail only GET /v1/messages requests with that order, e.g. "desc" for history fetches.
+        failNext = { status: Number(body.status ?? 500), count: Number(body.count ?? 1), order: body.order ? String(body.order) : undefined };
         return json(res, 200, { ok: true });
       }
       if (req.method === "POST" && url.pathname === "/_test/drop") {
@@ -148,7 +150,7 @@ const server = createServer(async (req, res) => {
       req.socket.destroy();
       return;
     }
-    if (failNext.count > 0) {
+    if (failNext.count > 0 && (!failNext.order || url.searchParams.get("order") === failNext.order)) {
       failNext.count -= 1;
       return reply(failNext.status, { detail: `stub failure ${failNext.status}` });
     }

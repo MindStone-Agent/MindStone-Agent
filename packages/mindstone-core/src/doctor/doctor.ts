@@ -13,7 +13,15 @@ import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
 import { satisfiesRange } from "../packs/semver.js";
 import type { PackManifest } from "../packs/types.js";
-import { connectorAccessPolicyFromChannelConfig, connectorOwnerSenders, configuredConnectorIds, getConnectorVisibilityStatuses } from "../channels/index.js";
+import {
+  connectorAccessPolicyFromChannelConfig,
+  connectorOwnerChannels,
+  connectorOwnerSenders,
+  connectorToolSenders,
+  configuredConnectorIds,
+  evaluateConnectorAccess,
+  getConnectorVisibilityStatuses,
+} from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
@@ -21,6 +29,13 @@ import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import type { MindStoneConfig } from "../config/types.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
+
+/**
+ * Connectors that deliver every turn as a channel or thread turn, never as
+ * "direct" (Synapse maps its dm channels to channel turns too). Their owner
+ * turns come only from channels.<id>.ownerChannels.
+ */
+const CHANNEL_ONLY_CONNECTORS = new Set(["synapse"]);
 
 export type MindStoneDoctorProviderDiscovery = {
   providerCount?: number;
@@ -564,10 +579,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   // #61: without ownerSenders nobody on that connector is the owner, so the
   // owner's DMs there get no USER.md, memory index or recall. Calendar has no
-  // inbound messages and Synapse has no DMs, so neither has owner turns.
-  const ownerless = connectorStatuses
-    .map((status) => status.connectorId)
-    .filter((connectorId) => connectorId !== "calendar" && connectorId !== "synapse" && connectorOwnerSenders(config, connectorId).length === 0);
+  // inbound messages. Synapse delivers every turn as a channel or thread turn,
+  // its dm channels included, so the owner is the owner there only in
+  // ownerChannels: it is asked for ownerSenders only once ownerChannels is set.
+  const connectorIds = connectorStatuses.map((status) => status.connectorId);
+  const ownerless = connectorIds.filter((connectorId) =>
+    connectorId !== "calendar" &&
+    (!CHANNEL_ONLY_CONNECTORS.has(connectorId) || connectorOwnerChannels(config, connectorId).length > 0) &&
+    connectorOwnerSenders(config, connectorId).length === 0);
   if (ownerless.length > 0) {
     check(
       checks,
@@ -576,6 +595,66 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "Connectors with no ownerSenders treat every message as a non-owner's",
       `${ownerless.join(", ")}: set channels.<id>.ownerSenders to your own sender id(s) so your DMs get your profile and memory`,
     );
+  }
+  // A channel-only connector with ownerSenders but no ownerChannels has no
+  // owner turns at all: the ownerSenders setting does nothing.
+  const noOwnerChannels = connectorIds.filter((connectorId) =>
+    CHANNEL_ONLY_CONNECTORS.has(connectorId) &&
+    connectorOwnerSenders(config, connectorId).length > 0 &&
+    connectorOwnerChannels(config, connectorId).length === 0);
+  if (noOwnerChannels.length > 0) {
+    check(
+      checks,
+      "warn",
+      "connectors.owner_channels",
+      "Connectors with ownerSenders but no ownerChannels have no owner turns",
+      `${noOwnerChannels.join(", ")}: every turn arrives in a channel or thread, so nobody is the owner until channels.<id>.ownerChannels lists the private channels whose members are all trusted`,
+    );
+  }
+  // Where owner context is visible: every member of an owner channel sees the replies.
+  const ownerChannelNotes = connectorIds
+    .filter((connectorId) => connectorOwnerSenders(config, connectorId).length > 0)
+    .map((connectorId) => ({ connectorId, channels: connectorOwnerChannels(config, connectorId) }))
+    .filter((entry) => entry.channels.length > 0);
+  if (ownerChannelNotes.length > 0) {
+    check(
+      checks,
+      "info",
+      "connectors.owner_channels_visibility",
+      "Owner turns in owner channels can show owner context to every member",
+      `${ownerChannelNotes.map((entry) => `${entry.connectorId}: ${entry.channels.map((channel) => `#${channel}`).join(", ")}`).join("; ")}: replies to the owner there can draw on USER.md and memory, and run with the owner's tools; list only private channels whose members are all trusted`,
+    );
+  }
+  // toolSenders keep the built-in tools and skills on their (non-owner)
+  // turns. An entry the connector's access rules turn away never gets a turn,
+  // so it does nothing.
+  const toolSenderEntries = connectorIds
+    .map((connectorId) => ({ connectorId, senders: connectorToolSenders(config, connectorId) }))
+    .filter((entry) => entry.senders.length > 0);
+  if (toolSenderEntries.length > 0) {
+    check(
+      checks,
+      "info",
+      "connectors.tool_senders",
+      "Connectors with toolSenders give those senders the agent's tools",
+      `${toolSenderEntries.map((entry) => `${entry.connectorId}: ${entry.senders.join(", ")}`).join("; ")}: their turns can run the configured built-in tools (commands on this host) and skills, in every chat the connector serves; they still get no USER.md or memory`,
+    );
+    const unreachable = toolSenderEntries.flatMap((entry) => {
+      const section = (config?.channels as Record<string, unknown> | undefined)?.[entry.connectorId];
+      const policy = { ...connectorAccessPolicyFromChannelConfig(section && typeof section === "object" ? (section as Record<string, unknown>) : undefined), allowedChats: undefined };
+      return entry.senders
+        .filter((sender) => !evaluateConnectorAccess(policy, { text: "", senderId: sender }).allowed)
+        .map((sender) => `${entry.connectorId}: ${sender}`);
+    });
+    if (unreachable.length > 0) {
+      check(
+        checks,
+        "warn",
+        "connectors.tool_senders_unreachable",
+        "toolSenders entries that allowedSenders doesn't let in have no effect",
+        `${unreachable.join("; ")}: add them to channels.<id>.allowedSenders, or remove them from toolSenders`,
+      );
+    }
   }
 
   const knowledgebasesDir = knowledgebasesDirFromConfig(config, paths);

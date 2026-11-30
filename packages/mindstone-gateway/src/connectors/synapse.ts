@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   connectorAccessPolicyFromChannelConfig,
+  connectorChannelKey,
   connectorDataDir,
   evaluateConnectorAccess,
   readConnectorRuntimeStatus,
@@ -12,6 +13,8 @@ import {
   writeConnectorRuntimeStatus,
   type ConnectorAccessPolicy,
   type ConnectorContext,
+  type ConnectorContextMessage,
+  type ConnectorInboundContext,
   type ConnectorInboundHandle,
   type ConnectorInboundMessage,
   type ConnectorOutboundMessage,
@@ -29,9 +32,10 @@ import {
  * the delivery queue (POST /v1/messages) to the same channel, in the same
  * thread, with reply_to set to the message that triggered them, as the
  * original client did. Two limits keep agents from looping: the per-thread
- * chain limit (N autonomous replies per thread until a human posts there,
- * default 1) and the per-sender limit (N autonomous replies to the same agent
- * in a channel until a human posts in that channel, default 3), which also
+ * chain limit (N autonomous replies per thread until an allowlisted human
+ * posts in that thread, default 1) and the per-sender limit (N autonomous
+ * replies to the same agent in a channel until an allowlisted human posts in
+ * that channel, default 3), which also
  * holds when the other agent never threads or sets reply_to.
  *
  * The token is read from `tokenFile` only, and the connector refuses to start
@@ -54,6 +58,10 @@ const MAX_IMMEDIATE_REPOLLS = 10;
 const DEFAULT_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_BACKOFF_MAX_MS = 5 * 60_000;
 const DEFAULT_AUTH_BACKOFF_MS = 15 * 60_000;
+const DEFAULT_CONTEXT_MESSAGES = 20;
+const DEFAULT_CONTEXT_MAX_CHARS = 500;
+/** The server's page cap: how far back a thread's earlier messages are looked for. */
+const CONTEXT_THREAD_SCAN = 200;
 /** The server's limit on one message body is 16 000 characters; longer replies are split. */
 const MAX_BODY_CHARS = 15_000;
 /** Message ids remembered per channel, so a page re-read after a crash isn't dispatched twice. */
@@ -88,7 +96,11 @@ export type SynapseConnectorConfig = {
   limit: number;
   httpTimeoutMs: number;
   chainLimitPerThread: number;
-  /** Autonomous replies to the same agent sender per channel until a human posts in that channel. */
+  /**
+   * Autonomous replies to the same agent sender per channel until an
+   * allowlisted human posts in that channel (with mentionsOnly on, until one
+   * @-mentions the agent there: the connector sees no other posts).
+   */
   chainLimitPerSender: number;
   /** How long one dispatched message may hold up polling before the poller moves on. */
   dispatchTimeoutMs: number;
@@ -97,6 +109,10 @@ export type SynapseConnectorConfig = {
   backoffBaseMs: number;
   backoffMaxMs: number;
   authBackoffMs: number;
+  /** Earlier messages fetched as context for a triggered turn; 0 turns it off. */
+  contextMessages: number;
+  /** Cap on each quoted earlier message, in characters. */
+  contextMaxChars: number;
 };
 
 export type SynapseConfigResult = { ok: true; config: SynapseConnectorConfig } | { ok: false; errors: string[] };
@@ -170,11 +186,7 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
     errors.push("handle is required (the agent's own Synapse handle, e.g. assistant)");
   } else {
     handle = normalizeHandle(s.handle);
-    if (!HANDLE_RE.test(handle)) {
-      errors.push(
-        `handle ${JSON.stringify(String(s.handle).slice(0, 80))} is not a handle Synapse can mention (a letter, then letters, digits, '_' or '-'; at most 64)`,
-      );
-    }
+    if (!SLUG_RE.test(handle)) errors.push(`handle ${JSON.stringify(String(s.handle).slice(0, 80))} is not a valid Synapse handle`);
   }
 
   // The framework compares allowedSenders with the sender id exactly, and the
@@ -209,6 +221,14 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
     if (typeof s.mentionsOnly !== "boolean") errors.push("mentionsOnly must be true or false");
     else mentionsOnly = s.mentionsOnly;
   }
+  // A handle with '.' or a leading digit can't be @-mentioned, so mentions-only
+  // mode would never answer. With mentionsOnly false nothing waits for a
+  // mention, and such a handle works as it did before.
+  if (mentionsOnly && handle && SLUG_RE.test(handle) && !HANDLE_RE.test(handle)) {
+    errors.push(
+      `handle ${JSON.stringify(String(s.handle).slice(0, 80))} is not a handle Synapse can mention (a letter, then letters, digits, '_' or '-'; at most 64), so mentionsOnly would never answer; use such a handle only with mentionsOnly false`,
+    );
+  }
 
   let mentionSenderInReply = true;
   if (s.mentionSenderInReply !== undefined) {
@@ -225,6 +245,8 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
   const backoffBaseMs = optionalInt(s, "backoffBaseMs", DEFAULT_BACKOFF_BASE_MS, 50, 3_600_000, errors);
   const backoffMaxMs = optionalInt(s, "backoffMaxMs", DEFAULT_BACKOFF_MAX_MS, 50, 24 * 3_600_000, errors);
   const authBackoffMs = optionalInt(s, "authBackoffMs", DEFAULT_AUTH_BACKOFF_MS, 100, 24 * 3_600_000, errors);
+  const contextMessages = optionalInt(s, "contextMessages", DEFAULT_CONTEXT_MESSAGES, 0, 50, errors);
+  const contextMaxChars = optionalInt(s, "contextMaxChars", DEFAULT_CONTEXT_MAX_CHARS, 50, 4000, errors);
   if (backoffMaxMs < backoffBaseMs) errors.push("backoffMaxMs must be at least backoffBaseMs");
 
   if (errors.length) return { ok: false, errors };
@@ -246,6 +268,8 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
       backoffBaseMs,
       backoffMaxMs,
       authBackoffMs,
+      contextMessages,
+      contextMaxChars,
     },
   };
 }
@@ -510,16 +534,22 @@ export function synapseMentionedHandles(body: string): string[] {
   return [...new Set([...body.matchAll(MENTION_RE)].map((match) => match[1].toLowerCase()))];
 }
 
+/** A body that opens with a block element: a code fence, heading, list item, table row or blockquote. */
+const BLOCK_START_RE = /^(?:```|~~~|#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|\||>)/;
+
 /**
  * Starts a reply with "@<sender> " so the sender is notified, unless the body
  * already mentions them (whole handle, case-insensitive), the sender is
  * unknown, isn't a handle the server can mention, or is the agent itself.
+ * When the body opens with a block element (a code fence, heading, list,
+ * table or blockquote), the mention gets its own line and a blank line, so
+ * the block still renders as a block.
  */
 export function synapseMentionSender(body: string, sender: string | undefined, ownHandle: string): string {
   const handle = sender ? normalizeHandle(sender) : "";
   if (!handle || !HANDLE_RE.test(handle) || handle === normalizeHandle(ownHandle)) return body;
   if (synapseMentionedHandles(body).includes(handle)) return body;
-  return `@${handle} ${body}`;
+  return BLOCK_START_RE.test(body.replace(/^[ \t]*\n/, "").trimStart()) ? `@${handle}\n\n${body}` : `@${handle} ${body}`;
 }
 
 /** Splits a reply longer than the server accepts, preferring paragraph, then line, breaks. */
@@ -544,8 +574,12 @@ export function splitSynapseBody(text: string, max = MAX_BODY_CHARS): string[] {
 
 /**
  * Per-thread autonomous-reply budget, from the original client: the agent
- * posts at most `perThread` replies in a thread until a human posts there.
- * Other agents' posts don't spend our budget; a human's post restores it.
+ * posts at most `perThread` replies in a thread until an allowlisted human
+ * posts in that thread. With mentionsOnly on (the default) the connector only
+ * sees messages that @-mention the agent, so in practice that means until an
+ * allowlisted human @-mentions the agent in that thread. Other agents' posts
+ * don't spend our budget; such a human post restores it. The limit only ever
+ * blocks a reply to an agent's message, never a reply to a human's.
  *
  * Thread key: the message's thread_id when it has one. A message with no
  * thread_id that replies (reply_to) to a message we have seen or posted joins
@@ -606,10 +640,12 @@ export class SynapseChainLimit {
 /**
  * Per-sender autonomous-reply budget, the loop guard that doesn't depend on
  * thread keys: at most `perSender` replies to the same agent sender in one
- * channel until a human posts in that channel. An agent that answers with a
+ * channel until an allowlisted human posts in that channel (with mentionsOnly
+ * on: until one @-mentions the agent there). An agent that answers with a
  * new top-level message each time starts a fresh thread key, so the
  * per-thread limit alone never stops it; this one does. Only agent senders
- * count; a human sender is never limited and any human post in the channel
+ * count; a human sender is never limited and any allowlisted human post the
+ * connector sees in the channel
  * restores every agent's budget there. In memory, like the chain limit.
  */
 export class SynapseSenderLimit {
@@ -671,29 +707,63 @@ export function synapseMentions(message: SynapseMessage, handle: string): boolea
   return message.mentionedHandles.some((entry) => normalizeHandle(entry) === handle);
 }
 
+/** The server-stamped handle as an owner-comparable id: no "@", ASCII-only lower-casing. */
+function synapseSenderId(handle: string): string {
+  return handle.trim().replace(/^@/, "").replace(/[A-Z]/g, (char) => char.toLowerCase());
+}
+
 /**
  * Maps a Synapse message to the framework's inbound shape. The chat is the
  * channel slug; a message with a thread_id is a "thread" turn (its own
  * session), otherwise a "channel" turn. With mentionsOnly false every message
  * in a configured channel counts as addressed to the agent (that is what
  * turning mentionsOnly off asks for); metadata.synapse.mentioned keeps the
- * real mention flag. The sender id is the lower-cased handle, so the
- * framework's exact allowlist comparison is case-insensitive in effect.
+ * real mention flag.
+ *
+ * Owner fields: sender_handle is stamped by the server from the poster's
+ * bearer token, never taken from the message body, so the sender is
+ * verified. senderId is that handle without "@", ASCII letters lower-cased
+ * (so the framework's exact allowlist comparison is case-insensitive in
+ * effect); any other character is left alone, so a Unicode lookalike
+ * (U+212A KELVIN SIGN) never folds onto an ownerSenders id. chatId is the
+ * channel key that ownerChannels entries are compared on (connectorChannelKey).
  */
 export function synapseMessageToInbound(message: SynapseMessage, config: Pick<SynapseConnectorConfig, "handle" | "mentionsOnly">): ConnectorInboundMessage {
   const mentioned = synapseMentions(message, config.handle);
   return {
     messageId: message.id,
     text: message.body,
-    senderId: normalizeHandle(message.senderHandle),
+    senderId: synapseSenderId(message.senderHandle),
+    senderVerified: true,
     senderLabel: message.senderHandle,
-    chatId: message.channel,
+    chatId: connectorChannelKey(message.channel) ?? message.channel,
     chatType: message.threadId ? "thread" : "channel",
     threadId: message.threadId ?? undefined,
     mentioned: config.mentionsOnly ? mentioned : true,
     timestamp: message.createdAt || undefined,
     metadata: { synapse: { senderKind: message.senderKind, replyTo: message.replyTo, mentioned } },
   };
+}
+
+/**
+ * The messages before `trigger` from a newest-first page, oldest first: up to
+ * `count`, from the trigger's thread (its root included) when it is in one,
+ * else from the channel. The agent's own posts are kept: they are part of
+ * the conversation. Undefined when the trigger isn't in the page, so the
+ * caller can say the history is unavailable rather than empty.
+ *
+ * The server has no thread filter and its cursors are opaque, so the page is
+ * the channel's newest messages and the thread is picked out here.
+ */
+export function synapseContextFromPage(trigger: SynapseMessage, newestFirst: SynapseMessage[], count: number): ConnectorContextMessage[] | undefined {
+  const index = newestFirst.findIndex((message) => message.id === trigger.id);
+  if (index < 0) return undefined;
+  let earlier = newestFirst.slice(index + 1);
+  if (trigger.threadId) earlier = earlier.filter((message) => message.threadId === trigger.threadId || message.id === trigger.threadId);
+  return earlier
+    .slice(0, Math.max(0, count))
+    .reverse()
+    .map((message) => ({ sender: message.senderHandle, timestamp: message.createdAt || undefined, text: message.body }));
 }
 
 // ---------------------------------------------------------------------------
@@ -848,6 +918,33 @@ function startPoller(params: {
   const chainNoticeKeys = new Set<string>();
   const senderNoticeKeys = new Set<string>();
 
+  /** Set while context fetches fail, so a failure is logged once, not per turn. */
+  let contextFailing = false;
+
+  /**
+   * The earlier messages for a triggered turn (contextMessages). Same token
+   * and request path as the poll; a failure never stops the turn, it only
+   * makes the block say the history is unavailable.
+   */
+  const fetchContext = async (message: SynapseMessage, slug: string): Promise<ConnectorInboundContext> => {
+    const label = `#${slug}${message.threadId ? " (thread)" : ""}`;
+    try {
+      const limit = message.threadId ? CONTEXT_THREAD_SCAN : Math.min(CONTEXT_THREAD_SCAN, config.contextMessages + config.limit + 1);
+      const page = await listMessages(config, token, slug, { limit, order: "desc" });
+      const earlier = synapseContextFromPage(message, page.messages, config.contextMessages);
+      if (!earlier) throw new Error("the triggering message was not among the newest messages");
+      if (contextFailing) log(`fetching earlier messages for context works again (#${slug})`);
+      contextFailing = false;
+      return { label, status: "ok", messages: earlier, maxCharsPerMessage: config.contextMaxChars };
+    } catch (error) {
+      if (!contextFailing) {
+        log(`could not fetch earlier messages in #${slug} for context (${error instanceof Error ? error.message : String(error)}); answering without them`);
+      }
+      contextFailing = true;
+      return { label, status: "unavailable", messages: [], maxCharsPerMessage: config.contextMaxChars };
+    }
+  };
+
   const persist = () => {
     const channels = new Map<string, ChannelState>();
     for (const [slug, loop] of loops) if (loop.seeded) channels.set(slug, { cursor: loop.cursor, recent: loop.recent.slice(-RECENT_IDS_KEEP) });
@@ -925,7 +1022,7 @@ function startPoller(params: {
     if (!chain.canReply(key)) {
       if (!chainNoticeKeys.has(key)) {
         chainNoticeKeys.add(key);
-        log(`chain limit reached in #${message.channel} (${config.chainLimitPerThread} autonomous repl${config.chainLimitPerThread === 1 ? "y" : "ies"}); not replying to ${message.id} until a human posts in that thread`);
+        log(`chain limit reached in #${message.channel} (${config.chainLimitPerThread} autonomous repl${config.chainLimitPerThread === 1 ? "y" : "ies"}); not replying to ${message.id} until an allowlisted human ${config.mentionsOnly ? "@-mentions the agent" : "posts"} in that thread`);
       }
       return;
     }
@@ -934,11 +1031,12 @@ function startPoller(params: {
     if (!senders.canReplyToId(message.id)) {
       if (!senderNoticeKeys.has(senderKey)) {
         senderNoticeKeys.add(senderKey);
-        log(`sender limit reached in #${message.channel} (${config.chainLimitPerSender} autonomous repl${config.chainLimitPerSender === 1 ? "y" : "ies"} to @${normalizeHandle(message.senderHandle)}); not replying to ${message.id} until a human posts in that channel`);
+        log(`sender limit reached in #${message.channel} (${config.chainLimitPerSender} autonomous repl${config.chainLimitPerSender === 1 ? "y" : "ies"} to @${normalizeHandle(message.senderHandle)}); not replying to ${message.id} until an allowlisted human ${config.mentionsOnly ? "@-mentions the agent" : "posts"} in that channel`);
       }
       return;
     }
     senderNoticeKeys.delete(senderKey);
+    if (config.contextMessages > 0) inbound.context = await fetchContext(message, slug);
     await dispatch(inbound, slug);
   };
 
@@ -1136,6 +1234,15 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
     blurb: "Gateway-owned Synapse connector (REST polling with a durable cursor) on the shared connector framework.",
   },
   capabilities: { chatTypes: ["channel", "thread"], threads: true },
+  // A silent mention looks like a dropped message, and Synapse has no delete:
+  // a turn with no final text gets one fixed reply, never intermediate text.
+  answerEveryTrigger: true,
+  // The same bound the poll loop's dispatch uses: past it the Gateway aborts
+  // the run and posts the no-answer reply, and a late result is not posted.
+  answerDeadlineMs(channelConfig) {
+    const parsed = parseSynapseConfig(channelConfig);
+    return parsed.ok ? parsed.config.dispatchTimeoutMs : undefined;
+  },
 
   async startInbound(ctx, onMessage): Promise<ConnectorInboundHandle> {
     // Config and token-file problems are permanent: fail visibly at startup
@@ -1188,11 +1295,16 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
     rememberToken(token.token);
 
     const key = chain?.keyFor({ channel, messageId: message.inReplyToMessageId ?? "", threadId: message.threadId, replyTo: message.inReplyToMessageId });
-    if (chain && key && !chain.canReply(key)) {
+    // Both limits are for autonomous replies, to an agent's message. A reply
+    // to a human's message is never blocked: two overlapping human-triggered
+    // runs in one thread both post. A reply whose trigger this run didn't
+    // poll (a restart, a proactive send) is still checked.
+    const toHuman = senders?.senderOf(message.inReplyToMessageId)?.agent === false;
+    if (!toHuman && chain && key && !chain.canReply(key)) {
       log(`chain limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
       return;
     }
-    if (senders && !senders.canReplyToId(message.inReplyToMessageId)) {
+    if (!toHuman && senders && !senders.canReplyToId(message.inReplyToMessageId)) {
       log(`sender limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
       return;
     }

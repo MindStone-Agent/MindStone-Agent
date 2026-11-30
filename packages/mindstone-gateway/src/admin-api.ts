@@ -433,7 +433,9 @@ const narrows = (removable: boolean): Check => (value, previous) => {
  * variable, a URL, a file or a directory; sends memory to a new provider;
  * turns off a safety rule; or opens the agent to anyone new (a new or
  * re-enabled channel, a new sender, chat or guild, a token, answering
- * without a mention, a changed trigger prefix, or who counts as the owner).
+ * without a mention, a changed trigger prefix, or who counts as the owner and
+ * in which channels: ownerSenders and ownerChannels, in either direction;
+ * or who keeps the agent's tools: toolSenders).
  */
 const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "routing.mode", value: oneOf("placeholder", "mock", "pi", "pi-session") },

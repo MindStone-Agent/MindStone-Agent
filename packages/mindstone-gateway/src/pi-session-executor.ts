@@ -1,6 +1,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
@@ -273,6 +274,12 @@ type PiSessionEventCapture = {
   eventCounts: Record<string, number>;
   assistantTexts: string[];
   lastAssistantText?: string;
+  /**
+   * The text of the latest assistant message seen, empty when that message
+   * had none (e.g. it only called a tool). Unlike lastAssistantText it never
+   * falls back to an earlier message's text.
+   */
+  finalAssistantText?: string;
 };
 
 /** The part of Pi's Agent this file touches: its provider-payload hook, read on every run. */
@@ -432,6 +439,46 @@ function readLockToken(lockFile: string): string | undefined {
   }
 }
 
+/** Lock files this process holds right now (acquired and not yet released). */
+const heldPiSessionLockFiles = new Set<string>();
+
+/**
+ * Whether a lock file's holder is gone, so the lock is stale whatever its
+ * age: a process on this host that no longer runs (it crashed or was
+ * restarted mid-turn), or this process's own pid when this process doesn't
+ * hold the lock (a restart that reused the pid, as a container's often does,
+ * or a release that failed). A holder on another host, or one whose lock
+ * can't be read, is never judged here; the age rule still applies to it.
+ */
+function lockHolderIsGone(lockFile: string): boolean {
+  let parsed: { pid?: unknown; hostname?: unknown } | undefined;
+  try {
+    parsed = JSON.parse(readFileSync(lockFile, "utf-8")) as { pid?: unknown; hostname?: unknown };
+  } catch {
+    return false;
+  }
+  const pid = parsed?.pid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  if (typeof parsed?.hostname === "string" && parsed.hostname !== hostname()) return false;
+  if (pid === process.pid) return !heldPiSessionLockFiles.has(lockFile);
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return isNodeError(error, "ESRCH");
+  }
+}
+
+function removeLockIfHolderGone(lockFile: string): boolean {
+  if (!lockHolderIsGone(lockFile)) return false;
+  try {
+    unlinkSync(lockFile);
+  } catch (error) {
+    if (!isNodeError(error, "ENOENT")) return false;
+  }
+  return true;
+}
+
 function removeStaleLockIfNeeded(lockFile: string, staleMs: number): boolean {
   if (staleMs <= 0) return false;
   try {
@@ -534,10 +581,12 @@ async function acquirePiSessionCrossProcessLock(
     let fd: number | undefined;
     try {
       fd = openSync(lockFile, "wx", 0o600);
-      writeFileSync(fd, JSON.stringify({ token, pid: process.pid, sessionFile, createdAt: new Date().toISOString() }));
+      writeFileSync(fd, JSON.stringify({ token, pid: process.pid, hostname: hostname(), sessionFile, createdAt: new Date().toISOString() }));
       closeSync(fd);
       fd = undefined;
+      heldPiSessionLockFiles.add(lockFile);
       return () => {
+        heldPiSessionLockFiles.delete(lockFile);
         if (readLockToken(lockFile) !== token) return;
         try {
           unlinkSync(lockFile);
@@ -549,6 +598,7 @@ async function acquirePiSessionCrossProcessLock(
       if (fd !== undefined) closeSync(fd);
       if (!isNodeError(error, "EEXIST")) throw error;
       if (removeStaleLockIfNeeded(lockFile, staleMs)) continue;
+      if (removeLockIfHolderGone(lockFile)) continue;
       if (Date.now() - started >= timeoutMs) {
         throw new Error(`Timed out waiting for Pi session file lock: ${sessionFile}`);
       }
@@ -683,6 +733,17 @@ function messageSummary(message: PiAgentMessage | undefined): Partial<PiSessionE
   };
 }
 
+/**
+ * A turn's reply: the final assistant message's text only (#191 follow-up).
+ * Text the model wrote between tool calls is never the reply, so a turn
+ * whose final message has no text replies with "" (the connector's
+ * no-answer path), never with an earlier message's text.
+ */
+export function piSessionFinalText(capture: Pick<PiSessionEventCapture, "finalAssistantText">, sessionMessages: PiAgentMessage[] | undefined): string {
+  if (capture.finalAssistantText !== undefined) return capture.finalAssistantText;
+  return lastAssistantText(sessionMessages);
+}
+
 function lastAssistantText(messages: PiAgentMessage[] | undefined): string {
   const assistant = [...(messages ?? [])].reverse().find((message) => message.role === "assistant");
   return textFromContent(assistant?.content).trim();
@@ -728,6 +789,7 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
     if (message?.role !== "assistant") return;
     const text = textFromContent(message.content).trim();
+    capture.finalAssistantText = text;
     if (!text) return;
     if (capture.assistantTexts.at(-1) !== text) capture.assistantTexts.push(text);
     capture.lastAssistantText = text;
@@ -1078,7 +1140,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         throwIfAborted(request.signal);
         await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc" });
         throwIfAborted(request.signal);
-        const text = capture.lastAssistantText ?? lastAssistantText(session.messages ?? session.state?.messages);
+        const text = piSessionFinalText(capture, session.messages ?? session.state?.messages);
         return {
           role: "assistant",
           text,

@@ -39,6 +39,27 @@ export type ConnectorInboundMessage = {
   senderVerified?: boolean;
   timestamp?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Earlier messages the connector fetched around this one, for context only
+   * (Synapse contextMessages). Quoted history, never the sender's own words:
+   * the Gateway records it apart from the user turn and frames it in the
+   * prompt (formatConnectorContextBlock).
+   */
+  context?: ConnectorInboundContext;
+};
+
+/** One quoted earlier message. */
+export type ConnectorContextMessage = { sender: string; timestamp?: string; text: string };
+
+export type ConnectorInboundContext = {
+  /** Where the history comes from, e.g. "#general" or "#general (thread)". */
+  label: string;
+  /** "ok": fetched (possibly empty). "unavailable": the fetch failed. */
+  status: "ok" | "unavailable";
+  /** Oldest first. */
+  messages: ConnectorContextMessage[];
+  /** Per quoted message, in characters. */
+  maxCharsPerMessage?: number;
 };
 
 export type ConnectorOutboundMessage = {
@@ -81,6 +102,20 @@ export type MindStoneConnector = {
    * that status/doctor surfaces loudly.
    */
   defaultSendPolicy?: "auto" | "approval_required";
+  /**
+   * Answer every triggered message, even when the turn ends with no final
+   * text (empty, or a failed run): the Gateway then posts one fixed reply,
+   * CONNECTOR_NO_ANSWER_REPLY, never intermediate text or the error. For
+   * chats where a silent mention looks like a dropped message (Synapse).
+   * A reply that was only a proposal block stays silent, as before.
+   */
+  answerEveryTrigger?: boolean;
+  /**
+   * With answerEveryTrigger: how long the Gateway waits for a triggered turn
+   * before it aborts the run and posts the no-answer reply (Synapse: its
+   * dispatchTimeoutMs). Undefined means no deadline.
+   */
+  answerDeadlineMs?(channelConfig: Record<string, unknown>): number | undefined;
   /** Setup wizard adapter. */
   setup?: ConnectorSetupAdapter;
   /**
@@ -94,6 +129,9 @@ export type MindStoneConnector = {
   /** Optional connector-specific health probe for doctor/status. */
   probe?(ctx: ConnectorContext): Promise<{ ok: boolean; detail?: string }>;
 };
+
+/** The one fixed reply for a triggered turn that ended without an answer (answerEveryTrigger). */
+export const CONNECTOR_NO_ANSWER_REPLY = "I couldn't produce a reply to this. The turn ended without an answer.";
 
 /**
  * Canonical transcript source metadata for connector traffic. Thread identity

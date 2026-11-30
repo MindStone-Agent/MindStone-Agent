@@ -58,6 +58,15 @@ export type MindStoneRouteInput = {
   reservedTokens?: number;
   protectedEntryIds?: string[];
   handoffReplay?: MindStoneHandoffReplay;
+  /**
+   * A connector's framed history block for this turn (Synapse
+   * contextMessages): put in front of the latest user message in this prompt
+   * only, never stored as the user's words. It travels in the user message,
+   * not a system message, so quoted history never gains a system prompt's
+   * authority, and the pi-session runner (which sends only the latest user
+   * message) still carries it.
+   */
+  connectorContext?: { promptText: string };
   identityFormation?: MindStoneIdentityFormationPrompt;
   /** Standing instructions for the owner's turns only, e.g. how to propose a persona (#105). */
   ownerInstructions?: string;
@@ -192,10 +201,26 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     entries: input.entries,
     contextWindowTokens,
     policy: input.contextManagement,
-    reservedTokens: (input.reservedTokens ?? 0) + (identityContext?.tokenEstimate ?? 0) + (personaContext?.tokenEstimate ?? 0) + (input.memoryRecall?.promptTokens ?? 0) + (invariants?.tokens ?? 0) + (memoryIndex?.tokens ?? 0) + (skills?.tokens ?? 0) + (input.handoffReplay?.tokenEstimate ?? 0) + (input.identityFormation?.enabled ? estimatePromptTokens(input.identityFormation.promptText) : 0) + (input.ownerInstructions ? estimatePromptTokens(input.ownerInstructions) : 0),
+    reservedTokens: (input.reservedTokens ?? 0) + (identityContext?.tokenEstimate ?? 0) + (personaContext?.tokenEstimate ?? 0) + (input.memoryRecall?.promptTokens ?? 0) + (invariants?.tokens ?? 0) + (memoryIndex?.tokens ?? 0) + (skills?.tokens ?? 0) + (input.handoffReplay?.tokenEstimate ?? 0) + (input.connectorContext?.promptText ? estimatePromptTokens(input.connectorContext.promptText) : 0) + (input.identityFormation?.enabled ? estimatePromptTokens(input.identityFormation.promptText) : 0) + (input.ownerInstructions ? estimatePromptTokens(input.ownerInstructions) : 0),
     protectedEntryIds: input.protectedEntryIds,
   });
   const messages = promptWindow.promptEntries.map(transcriptEntryToChatMessage).filter((message): message is MindStoneChatMessage => Boolean(message));
+  if (input.connectorContext?.promptText?.trim()) {
+    const block = input.connectorContext.promptText.trim();
+    let latestUser = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]!.role === "user") {
+        latestUser = index;
+        break;
+      }
+    }
+    if (latestUser >= 0) {
+      const message = messages[latestUser]!;
+      messages[latestUser] = { ...message, text: `${block}\n\n${message.text ?? ""}` };
+    } else {
+      messages.push({ role: "user", text: block });
+    }
+  }
   if (input.memoryRecall?.promptText) {
     messages.unshift({ role: "system", text: input.memoryRecall.promptText });
   }

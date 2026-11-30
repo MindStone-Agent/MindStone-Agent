@@ -482,7 +482,12 @@ function chunkText(text: string, maxChars = DEFAULT_CHUNK_CHARS, overlapChars = 
 /**
  * Whether a user turn was the owner's (#61/#62). New connector entries record
  * `ownerTurn`. Older ones are judged by today's rule where they can be: a
- * direct message from one of the connector's ownerSenders. Older email
+ * direct message from one of the connector's ownerSenders. A channel turn
+ * that recorded ownerTurn (isConnectorOwnerTurn: the owner in an
+ * ownerChannels channel) keeps what it recorded. An older channel turn with
+ * nothing recorded is never re-judged by today's ownerChannels: the list
+ * may name a channel that had other members when that turn was written, so
+ * it stays non-owner. Older email
  * entries never count, because nothing recorded whether the From header was
  * authenticated. Non-connector surfaces (webchat, REST, CLI, App Engine) are
  * the owner's own; App Engine tenants are separated by scope. A Console
@@ -544,6 +549,9 @@ const BOOKKEEPING_EVENTS = new Set([
   "persona_deactivated",
   "pack_installed",
   "runner_stream_event",
+  // A connector's quoted channel history (Synapse contextMessages): other
+  // people's words, never the owner's memory.
+  "connector_context",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */
