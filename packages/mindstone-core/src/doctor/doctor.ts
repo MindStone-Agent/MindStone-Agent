@@ -13,7 +13,7 @@ import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
 import { satisfiesRange } from "../packs/semver.js";
 import type { PackManifest } from "../packs/types.js";
-import { connectorOwnerSenders, getConnectorVisibilityStatuses } from "../channels/index.js";
+import { connectorAccessPolicyFromChannelConfig, connectorOwnerSenders, configuredConnectorIds, getConnectorVisibilityStatuses } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
@@ -517,6 +517,22 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     }
   } catch (error) {
     check(checks, "fail", "packs.catalog", "Pack state unreadable", error instanceof Error ? error.message : String(error));
+  }
+
+  // Synapse access fails closed: with no allowed or paired senders it polls
+  // and answers nobody, which looks like a working connector that ignores mentions.
+  if (configuredConnectorIds(config).includes("synapse")) {
+    const synapseSection = (config?.channels as Record<string, unknown> | undefined)?.synapse as Record<string, unknown> | undefined;
+    const synapseAccess = connectorAccessPolicyFromChannelConfig(synapseSection);
+    if (!synapseAccess.allowedSenders?.length && !synapseAccess.pairedSenders?.length) {
+      check(
+        checks,
+        "warn",
+        "connectors.synapse.access",
+        "Synapse allowedSenders is empty: no mentions will be answered",
+        'set channels.synapse.allowedSenders to the sender handles (lower case), or ["*"] for everyone in the channels',
+      );
+    }
   }
 
   const connectorStatuses = getConnectorVisibilityStatuses(config, { paths });

@@ -2,12 +2,15 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
+  connectorAccessPolicyFromChannelConfig,
   connectorDataDir,
+  evaluateConnectorAccess,
   readConnectorRuntimeStatus,
   registerConnector,
   resolveConnectorSecretPath,
   runtimePathsFromEnv,
   writeConnectorRuntimeStatus,
+  type ConnectorAccessPolicy,
   type ConnectorContext,
   type ConnectorInboundHandle,
   type ConnectorInboundMessage,
@@ -25,8 +28,11 @@ import {
  * per-channel cursor, mentions-only by default. Outbound: replies go through
  * the delivery queue (POST /v1/messages) to the same channel, in the same
  * thread, with reply_to set to the message that triggered them, as the
- * original client did. The per-thread chain limit (N autonomous replies per
- * thread until a human posts, default 1) keeps two agents from looping.
+ * original client did. Two limits keep agents from looping: the per-thread
+ * chain limit (N autonomous replies per thread until a human posts there,
+ * default 1) and the per-sender limit (N autonomous replies to the same agent
+ * in a channel until a human posts in that channel, default 3), which also
+ * holds when the other agent never threads or sets reply_to.
  *
  * The token is read from `tokenFile` only, and the connector refuses to start
  * when that file is readable by group or others. It never appears in logs,
@@ -40,6 +46,11 @@ const DEFAULT_POLL_MS = 15_000;
 const DEFAULT_LIMIT = 20;
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const DEFAULT_CHAIN_LIMIT = 1;
+const DEFAULT_SENDER_CHAIN_LIMIT = 3;
+/** One agent run longer than this stops holding up polling (the original client's 180 s, after a 16-hour freeze). */
+const DEFAULT_DISPATCH_TIMEOUT_MS = 180_000;
+/** Immediate re-polls of one channel in a row (the server said "more") before a normal pollMs wait. */
+const MAX_IMMEDIATE_REPOLLS = 10;
 const DEFAULT_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_BACKOFF_MAX_MS = 5 * 60_000;
 const DEFAULT_AUTH_BACKOFF_MS = 15 * 60_000;
@@ -52,8 +63,15 @@ const CHAIN_KEYS_KEEP = 5_000;
 /** Transient failures are logged on the first one and then every Nth, so an outage doesn't flood the log. */
 const TRANSIENT_LOG_EVERY = 10;
 
-/** Channel slugs and handles follow the server's rules: lower-case letters, digits, '.', '_', '-'; at most 64 characters. */
+/** Channel slugs: lower-case letters, digits, '.', '_', '-'; at most 64 characters. */
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/**
+ * Handles the server can mention (api/mentions.py): a letter, then letters,
+ * digits, '_' or '-'; at most 64 characters; lower-cased. A handle with '.'
+ * or a leading digit could never be @-mentioned, so mentions-only mode would
+ * never answer.
+ */
+const HANDLE_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -70,6 +88,12 @@ export type SynapseConnectorConfig = {
   limit: number;
   httpTimeoutMs: number;
   chainLimitPerThread: number;
+  /** Autonomous replies to the same agent sender per channel until a human posts in that channel. */
+  chainLimitPerSender: number;
+  /** How long one dispatched message may hold up polling before the poller moves on. */
+  dispatchTimeoutMs: number;
+  /** A reply starts with "@<sender> " unless it already mentions the sender, so the sender is notified. */
+  mentionSenderInReply: boolean;
   backoffBaseMs: number;
   backoffMaxMs: number;
   authBackoffMs: number;
@@ -146,7 +170,24 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
     errors.push("handle is required (the agent's own Synapse handle, e.g. assistant)");
   } else {
     handle = normalizeHandle(s.handle);
-    if (!SLUG_RE.test(handle)) errors.push(`handle ${JSON.stringify(String(s.handle).slice(0, 80))} is not a valid Synapse handle`);
+    if (!HANDLE_RE.test(handle)) {
+      errors.push(
+        `handle ${JSON.stringify(String(s.handle).slice(0, 80))} is not a handle Synapse can mention (a letter, then letters, digits, '_' or '-'; at most 64)`,
+      );
+    }
+  }
+
+  // The framework compares allowedSenders with the sender id exactly, and the
+  // sender id is the lower-cased handle, so an entry it could never match is
+  // refused here rather than silently denying that sender.
+  if (Array.isArray(s.allowedSenders)) {
+    for (const entry of s.allowedSenders) {
+      if (typeof entry !== "string" || entry === "*") continue;
+      const normalized = normalizeHandle(entry);
+      if (entry !== normalized) {
+        errors.push(`allowedSenders entry ${JSON.stringify(entry.slice(0, 80))} would never match; write Synapse handles in lower case without "@" (${JSON.stringify(normalized.slice(0, 80))})`);
+      }
+    }
   }
 
   const channels: string[] = [];
@@ -169,10 +210,18 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
     else mentionsOnly = s.mentionsOnly;
   }
 
+  let mentionSenderInReply = true;
+  if (s.mentionSenderInReply !== undefined) {
+    if (typeof s.mentionSenderInReply !== "boolean") errors.push("mentionSenderInReply must be true or false");
+    else mentionSenderInReply = s.mentionSenderInReply;
+  }
+
   const pollMs = optionalInt(s, "pollMs", DEFAULT_POLL_MS, 100, 3_600_000, errors);
   const limit = optionalInt(s, "limit", DEFAULT_LIMIT, 1, 200, errors);
   const httpTimeoutMs = optionalInt(s, "httpTimeoutMs", DEFAULT_HTTP_TIMEOUT_MS, 100, 300_000, errors);
   const chainLimitPerThread = optionalInt(s, "chainLimitPerThread", DEFAULT_CHAIN_LIMIT, 1, 100, errors);
+  const chainLimitPerSender = optionalInt(s, "chainLimitPerSender", DEFAULT_SENDER_CHAIN_LIMIT, 1, 100, errors);
+  const dispatchTimeoutMs = optionalInt(s, "dispatchTimeoutMs", DEFAULT_DISPATCH_TIMEOUT_MS, 100, 3_600_000, errors);
   const backoffBaseMs = optionalInt(s, "backoffBaseMs", DEFAULT_BACKOFF_BASE_MS, 50, 3_600_000, errors);
   const backoffMaxMs = optionalInt(s, "backoffMaxMs", DEFAULT_BACKOFF_MAX_MS, 50, 24 * 3_600_000, errors);
   const authBackoffMs = optionalInt(s, "authBackoffMs", DEFAULT_AUTH_BACKOFF_MS, 100, 24 * 3_600_000, errors);
@@ -181,7 +230,23 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
   if (errors.length) return { ok: false, errors };
   return {
     ok: true,
-    config: { baseUrl, tokenFile, handle, channels, mentionsOnly, pollMs, limit, httpTimeoutMs, chainLimitPerThread, backoffBaseMs, backoffMaxMs, authBackoffMs },
+    config: {
+      baseUrl,
+      tokenFile,
+      handle,
+      channels,
+      mentionsOnly,
+      pollMs,
+      limit,
+      httpTimeoutMs,
+      chainLimitPerThread,
+      chainLimitPerSender,
+      dispatchTimeoutMs,
+      mentionSenderInReply,
+      backoffBaseMs,
+      backoffMaxMs,
+      authBackoffMs,
+    },
   };
 }
 
@@ -236,10 +301,10 @@ function rememberToken(token: string): void {
   if (token) knownTokens.add(token);
 }
 
-/** Replaces every known token value in `text` with [redacted]. */
-export function redactSynapseSecrets(text: string): string {
+/** Replaces every known token value, and any `extra` ones, in `text` with [redacted]. */
+export function redactSynapseSecrets(text: string, ...extra: string[]): string {
   let out = text;
-  for (const token of knownTokens) {
+  for (const token of [...extra, ...knownTokens]) {
     if (token.length >= 4) out = out.split(token).join("[redacted]");
   }
   return out;
@@ -286,10 +351,10 @@ export type SynapseMessage = {
 
 type SynapsePage = { messages: SynapseMessage[]; nextCursor: string | null; headCursor: string | null };
 
-/** status 0 means the request never got an HTTP response (network error or timeout). */
+/** status 0 means the request never got an HTTP response (network error, timeout or a refused redirect). */
 export class SynapseRequestError extends Error {
   readonly status: number;
-  /** The server's `detail` (or status text), capped; may be empty. */
+  /** The server's `detail` (or status text), token-redacted and then capped; always empty for a 401. */
   readonly detail: string;
   constructor(status: number, message: string, detail = "") {
     super(message);
@@ -319,7 +384,8 @@ function normalizeMessage(raw: unknown): SynapseMessage {
   };
 }
 
-async function synapseRequest<T>(
+/** Exported for the smoke's unit checks; the connector's only HTTP path. */
+export async function synapseRequest<T>(
   config: SynapseConnectorConfig,
   token: string,
   method: "GET" | "POST",
@@ -343,15 +409,28 @@ async function synapseRequest<T>(
       },
       body: options.body ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
+      // Never follow a redirect: it would carry the bearer token to another
+      // address (the gateway's policy for any request with a key, #126).
+      redirect: "error",
     });
   } catch (error) {
     const aborted = error instanceof Error && error.name === "AbortError";
-    const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : "";
+    const causeMessage = error instanceof Error && error.cause instanceof Error ? error.cause.message : "";
+    if (!aborted && /redirect/i.test(causeMessage)) {
+      throw new SynapseRequestError(
+        0,
+        `Synapse ${method} ${path} answered with a redirect, which is refused so the token never goes to another address; set baseUrl to the final URL (usually the https:// one)`,
+      );
+    }
+    const cause = causeMessage ? `: ${causeMessage}` : "";
     throw new SynapseRequestError(
       0,
-      aborted
-        ? `Synapse ${method} ${path} timed out after ${config.httpTimeoutMs}ms`
-        : `Synapse ${method} ${path} network error (${error instanceof Error ? error.message : String(error)}${cause})`,
+      redactSynapseSecrets(
+        aborted
+          ? `Synapse ${method} ${path} timed out after ${config.httpTimeoutMs}ms`
+          : `Synapse ${method} ${path} network error (${error instanceof Error ? error.message : String(error)}${cause})`,
+        token,
+      ),
     );
   } finally {
     clearTimeout(timeout);
@@ -364,8 +443,16 @@ async function synapseRequest<T>(
     payload = undefined;
   }
   if (!response.ok) {
-    const detail =
-      payload && typeof payload === "object" && "detail" in payload ? String((payload as { detail: unknown }).detail).slice(0, 200) : response.statusText;
+    // A 401's detail is dropped: a server may echo the rejected token there.
+    // Every other detail is redacted BEFORE it is capped, so a cap can't cut a
+    // token into a prefix the redaction no longer recognizes.
+    const raw =
+      response.status === 401
+        ? ""
+        : payload && typeof payload === "object" && "detail" in payload
+          ? String((payload as { detail: unknown }).detail)
+          : response.statusText;
+    const detail = redactSynapseSecrets(raw, token).slice(0, 200);
     throw new SynapseRequestError(response.status, `Synapse ${method} ${path} failed: HTTP ${response.status}${detail ? ` (${detail})` : ""}`, detail);
   }
   return payload as T;
@@ -413,6 +500,26 @@ async function postMessage(
     },
   });
   return normalizeMessage(data);
+}
+
+/** The server's mention parser (api/mentions.py): not after a word character; a letter, then letters, digits, '_' or '-'. */
+const MENTION_RE = /(?<![\p{L}\p{N}_])@([a-zA-Z][a-zA-Z0-9_-]{0,63})/gu;
+
+/** The handles `body` mentions, parsed as the server parses them, lower-cased. */
+export function synapseMentionedHandles(body: string): string[] {
+  return [...new Set([...body.matchAll(MENTION_RE)].map((match) => match[1].toLowerCase()))];
+}
+
+/**
+ * Starts a reply with "@<sender> " so the sender is notified, unless the body
+ * already mentions them (whole handle, case-insensitive), the sender is
+ * unknown, isn't a handle the server can mention, or is the agent itself.
+ */
+export function synapseMentionSender(body: string, sender: string | undefined, ownHandle: string): string {
+  const handle = sender ? normalizeHandle(sender) : "";
+  if (!handle || !HANDLE_RE.test(handle) || handle === normalizeHandle(ownHandle)) return body;
+  if (synapseMentionedHandles(body).includes(handle)) return body;
+  return `@${handle} ${body}`;
 }
 
 /** Splits a reply longer than the server accepts, preferring paragraph, then line, breaks. */
@@ -496,6 +603,66 @@ export class SynapseChainLimit {
   }
 }
 
+/**
+ * Per-sender autonomous-reply budget, the loop guard that doesn't depend on
+ * thread keys: at most `perSender` replies to the same agent sender in one
+ * channel until a human posts in that channel. An agent that answers with a
+ * new top-level message each time starts a fresh thread key, so the
+ * per-thread limit alone never stops it; this one does. Only agent senders
+ * count; a human sender is never limited and any human post in the channel
+ * restores every agent's budget there. In memory, like the chain limit.
+ */
+export class SynapseSenderLimit {
+  private readonly replies = new Map<string, number>();
+  /** Message id -> who sent it, so a queued reply can be charged to that sender. */
+  private readonly senderOfMessage = new Map<string, { channel: string; sender: string; agent: boolean }>();
+
+  constructor(readonly perSender: number) {
+    if (!Number.isInteger(perSender) || perSender < 1) throw new Error("sender chain limit must be a positive whole number");
+  }
+
+  private static key(channel: string, sender: string): string {
+    return `${channel}::${sender}`;
+  }
+
+  /** Records an inbound message from an allowed sender; a human's post restores every budget in that channel. */
+  observe(message: SynapseMessage): void {
+    const sender = normalizeHandle(message.senderHandle);
+    if (message.id) {
+      this.senderOfMessage.delete(message.id);
+      this.senderOfMessage.set(message.id, { channel: message.channel, sender, agent: message.senderKind !== "human" });
+      if (this.senderOfMessage.size > CHAIN_KEYS_KEEP) {
+        const oldest = this.senderOfMessage.keys().next().value;
+        if (oldest !== undefined) this.senderOfMessage.delete(oldest);
+      }
+    }
+    if (message.senderKind === "human") {
+      const prefix = `${message.channel}::`;
+      for (const key of [...this.replies.keys()]) if (key.startsWith(prefix)) this.replies.delete(key);
+    }
+  }
+
+  /** The sender behind a message id this limit has observed, if any. */
+  senderOf(messageId: string | undefined): { channel: string; sender: string; agent: boolean } | undefined {
+    return messageId ? this.senderOfMessage.get(messageId) : undefined;
+  }
+
+  /** False when replying to the message `messageId` would exceed its sender's budget (agent senders only). */
+  canReplyToId(messageId: string | undefined): boolean {
+    const who = this.senderOf(messageId);
+    if (!who || !who.agent) return true;
+    return (this.replies.get(SynapseSenderLimit.key(who.channel, who.sender)) ?? 0) < this.perSender;
+  }
+
+  /** Records one autonomous reply to the message `messageId`; charged only when an agent sent it. */
+  recordReplyTo(messageId: string | undefined): void {
+    const who = this.senderOf(messageId);
+    if (!who || !who.agent) return;
+    const key = SynapseSenderLimit.key(who.channel, who.sender);
+    this.replies.set(key, (this.replies.get(key) ?? 0) + 1);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Inbound mapping
 // ---------------------------------------------------------------------------
@@ -510,14 +677,15 @@ export function synapseMentions(message: SynapseMessage, handle: string): boolea
  * session), otherwise a "channel" turn. With mentionsOnly false every message
  * in a configured channel counts as addressed to the agent (that is what
  * turning mentionsOnly off asks for); metadata.synapse.mentioned keeps the
- * real mention flag.
+ * real mention flag. The sender id is the lower-cased handle, so the
+ * framework's exact allowlist comparison is case-insensitive in effect.
  */
 export function synapseMessageToInbound(message: SynapseMessage, config: Pick<SynapseConnectorConfig, "handle" | "mentionsOnly">): ConnectorInboundMessage {
   const mentioned = synapseMentions(message, config.handle);
   return {
     messageId: message.id,
     text: message.body,
-    senderId: message.senderHandle,
+    senderId: normalizeHandle(message.senderHandle),
     senderLabel: message.senderHandle,
     chatId: message.channel,
     chatType: message.threadId ? "thread" : "channel",
@@ -539,44 +707,50 @@ export function synapseCursorPath(): string {
   return join(connectorDataDir(CONNECTOR_ID), "cursors.json");
 }
 
-/** Cursors belong to one server and identity; a change of either starts fresh. */
+/**
+ * Cursors belong to one server, identity and mode; a change of any starts
+ * fresh. The mode matters: in mentions-only mode the cursor is the newest
+ * *mention*, so turning mentionsOnly off with that cursor would answer every
+ * message posted since the last mention.
+ */
 function serverKey(config: SynapseConnectorConfig): string {
-  return `${config.baseUrl}|${config.handle}`;
+  return `${config.baseUrl}|${config.handle}|mentionsOnly=${config.mentionsOnly}`;
 }
 
-function readCursorFile(config: SynapseConnectorConfig): Record<string, ChannelState> {
+/** A Map, not an object: a channel named e.g. "constructor" must not find Object.prototype's. */
+function readCursorFile(config: SynapseConnectorConfig): Map<string, ChannelState> {
   const path = synapseCursorPath();
-  if (!existsSync(path)) return {};
+  const out = new Map<string, ChannelState>();
+  if (!existsSync(path)) return out;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<CursorFile>;
     if (!parsed || parsed.version !== 1 || typeof parsed.channels !== "object" || parsed.channels === null) {
       log(`cursor file ${path} has an unknown shape; starting each channel from its newest message`);
-      return {};
+      return out;
     }
     if (parsed.server !== serverKey(config)) {
-      log("baseUrl or handle changed since the cursors were saved; starting each channel from its newest message");
-      return {};
+      log("baseUrl, handle or mentionsOnly changed since the cursors were saved; starting each channel from its newest message");
+      return out;
     }
-    const out: Record<string, ChannelState> = {};
     for (const [slug, raw] of Object.entries(parsed.channels)) {
       const entry = raw as Partial<ChannelState> | undefined;
-      out[slug] = {
+      out.set(slug, {
         cursor: typeof entry?.cursor === "string" && entry.cursor ? entry.cursor : null,
         recent: Array.isArray(entry?.recent) ? entry.recent.filter((id): id is string => typeof id === "string").slice(-RECENT_IDS_KEEP) : [],
-      };
+      });
     }
     return out;
   } catch (error) {
     log(`cursor file ${path} is unreadable (${error instanceof Error ? error.message : String(error)}); starting each channel from its newest message`);
-    return {};
+    return new Map();
   }
 }
 
-function writeCursorFile(config: SynapseConnectorConfig, channels: Record<string, ChannelState>): void {
+function writeCursorFile(config: SynapseConnectorConfig, channels: Map<string, ChannelState>): void {
   const path = synapseCursorPath();
   mkdirSync(dirname(path), { recursive: true });
   const temp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
-  const body: CursorFile = { version: 1, server: serverKey(config), channels };
+  const body: CursorFile = { version: 1, server: serverKey(config), channels: Object.fromEntries(channels) };
   writeFileSync(temp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
   renameSync(temp, path);
 }
@@ -600,6 +774,8 @@ type ChannelLoop = {
   cursor: string | null;
   recent: string[];
   nextAt: number;
+  /** Immediate re-polls in a row; capped at MAX_IMMEDIATE_REPOLLS before a normal pollMs wait. */
+  immediate: number;
   /** Set while the channel is refused (403/404): a permanent-looking error, retried on the long backoff. */
   refused?: string;
 };
@@ -607,6 +783,7 @@ type ChannelLoop = {
 type RunningSynapse = {
   config: SynapseConnectorConfig;
   chain: SynapseChainLimit;
+  senders: SynapseSenderLimit;
 };
 
 /** The running connector's state, shared by the poll loop and sendOutbound (the delivery queue calls it with the same context). */
@@ -625,13 +802,32 @@ function isTransient(error: unknown): boolean {
   return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500;
 }
 
+/**
+ * The framework's own access decision, made here first so a post from a
+ * sender who isn't allowed can't restore a loop budget. Deliberately the same
+ * function and policy, so it is never looser than the framework. Case: the
+ * sender id is the lower-cased handle and parseSynapseConfig refuses
+ * allowedSenders entries that aren't lower-case handles.
+ */
+function senderAllowed(policy: ConnectorAccessPolicy, inbound: ConnectorInboundMessage): boolean {
+  return evaluateConnectorAccess(policy, inbound).allowed;
+}
+
+/** True when the access policy can let nobody in: no allowed or paired senders. */
+export function synapseAllowsNobody(channelConfig: Record<string, unknown> | undefined): boolean {
+  const policy = connectorAccessPolicyFromChannelConfig(channelConfig);
+  return !policy.allowedSenders?.length && !policy.pairedSenders?.length;
+}
+
 function startPoller(params: {
   config: SynapseConnectorConfig;
   token: string;
   chain: SynapseChainLimit;
+  senders: SynapseSenderLimit;
+  access: ConnectorAccessPolicy;
   onMessage: (message: ConnectorInboundMessage) => Promise<void>;
 }): ConnectorInboundHandle {
-  const { config, chain, onMessage } = params;
+  const { config, chain, senders, access, onMessage } = params;
   let token = params.token;
   let stopped = false;
   let wake: (() => void) | undefined;
@@ -640,8 +836,8 @@ function startPoller(params: {
   const saved = readCursorFile(config);
   const loops = new Map<string, ChannelLoop>();
   for (const slug of config.channels) {
-    const entry = saved[slug];
-    loops.set(slug, { seeded: entry !== undefined, cursor: entry?.cursor ?? null, recent: entry?.recent ?? [], nextAt: 0 });
+    const entry = saved.get(slug);
+    loops.set(slug, { seeded: entry !== undefined, cursor: entry?.cursor ?? null, recent: entry?.recent ?? [], nextAt: 0, immediate: 0 });
   }
 
   let identityVerified = false;
@@ -650,10 +846,11 @@ function startPoller(params: {
   /** Set while the token is rejected (401) or belongs to another handle. */
   let authProblem: string | undefined;
   const chainNoticeKeys = new Set<string>();
+  const senderNoticeKeys = new Set<string>();
 
   const persist = () => {
-    const channels: Record<string, ChannelState> = {};
-    for (const [slug, loop] of loops) if (loop.seeded) channels[slug] = { cursor: loop.cursor, recent: loop.recent.slice(-RECENT_IDS_KEEP) };
+    const channels = new Map<string, ChannelState>();
+    for (const [slug, loop] of loops) if (loop.seeded) channels.set(slug, { cursor: loop.cursor, recent: loop.recent.slice(-RECENT_IDS_KEEP) });
     try {
       writeCursorFile(config, channels);
     } catch (error) {
@@ -680,10 +877,50 @@ function startPoller(params: {
       sleepTimer = undefined;
     });
 
+  /**
+   * Hands one message to the framework, but never waits longer than
+   * dispatchTimeoutMs: `onMessage` covers the whole agent run, and one hung
+   * run must not freeze polling on every channel. On timeout the message
+   * counts as handled (it isn't retried) and the run may still finish in the
+   * background; its reply, if any, still goes through sendOutbound's limits.
+   */
+  const dispatch = async (inbound: ConnectorInboundMessage, slug: string) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = onMessage(inbound);
+    const timedOut = await Promise.race([
+      run.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), config.dispatchTimeoutMs);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (timedOut) {
+      run.catch(() => undefined); // still running; a later failure is the framework's to report
+      log(`message ${inbound.messageId} in #${slug} was still being handled after ${config.dispatchTimeoutMs}ms; marked handled (not retried) and polling continues while it finishes in the background`);
+    }
+  };
+
   const handleMessage = async (message: SynapseMessage, slug: string) => {
-    if (!message.channel) message.channel = slug;
+    if (message.channel && message.channel !== slug) {
+      // The server only returns the polled channel's messages; anything else
+      // is dropped rather than answered in a channel it didn't come from.
+      log(`dropped message ${message.id}: polled #${slug} but it says #${message.channel}`);
+      return;
+    }
+    message.channel = slug;
+    if (normalizeHandle(message.senderHandle) === config.handle) {
+      chain.observe(message); // our own post: remember its thread key only
+      return;
+    }
+    const inbound = synapseMessageToInbound(message, config);
+    if (!senderAllowed(access, inbound)) {
+      // Not allowed: it must not restore either loop budget. The framework
+      // still sees it, so it is counted as denied.
+      await dispatch(inbound, slug);
+      return;
+    }
     const key = chain.observe(message);
-    if (normalizeHandle(message.senderHandle) === config.handle) return; // our own post
+    senders.observe(message);
     if (config.mentionsOnly && !synapseMentions(message, config.handle)) return;
     if (!chain.canReply(key)) {
       if (!chainNoticeKeys.has(key)) {
@@ -693,7 +930,16 @@ function startPoller(params: {
       return;
     }
     chainNoticeKeys.delete(key);
-    await onMessage(synapseMessageToInbound(message, config));
+    const senderKey = `${message.channel}::${normalizeHandle(message.senderHandle)}`;
+    if (!senders.canReplyToId(message.id)) {
+      if (!senderNoticeKeys.has(senderKey)) {
+        senderNoticeKeys.add(senderKey);
+        log(`sender limit reached in #${message.channel} (${config.chainLimitPerSender} autonomous repl${config.chainLimitPerSender === 1 ? "y" : "ies"} to @${normalizeHandle(message.senderHandle)}); not replying to ${message.id} until a human posts in that channel`);
+      }
+      return;
+    }
+    senderNoticeKeys.delete(senderKey);
+    await dispatch(inbound, slug);
   };
 
   /** Polls one channel once. Returns true when the server says more messages are waiting. */
@@ -713,8 +959,9 @@ function startPoller(params: {
       page = await listMessages(config, token, slug, { since: loop.cursor, mentionsMe: config.mentionsOnly, limit: config.limit, order: "asc" });
     } catch (error) {
       if (error instanceof SynapseRequestError && error.status === 400 && loop.cursor) {
-        // The server no longer recognizes the cursor (e.g. its store was reset).
-        log(`the server rejected the saved cursor for #${slug}; starting it again from its newest message`);
+        // The server answers 400 only for a malformed cursor (e.g. a damaged
+        // cursor file); a well-formed one is always a valid position.
+        log(`the server rejected the saved cursor for #${slug} as malformed; starting it again from its newest message`);
         loop.seeded = false;
         loop.cursor = null;
         return true;
@@ -729,11 +976,14 @@ function startPoller(params: {
       persist();
       if (stopped) return false;
     }
+    const sent = loop.cursor;
     if (page.headCursor && page.headCursor !== loop.cursor) {
       loop.cursor = page.headCursor;
       persist();
     }
-    return page.nextCursor !== null && page.messages.length > 0;
+    // "More" only when the cursor actually moved: a server that keeps
+    // answering the same page with a next_cursor must not cause a tight loop.
+    return page.nextCursor !== null && page.messages.length > 0 && page.headCursor !== null && page.headCursor !== sent;
   };
 
   /** Logged once per distinct problem, not on every retry. */
@@ -804,7 +1054,13 @@ function startPoller(params: {
           log(`#${slug} readable again`);
           refreshStatus();
         }
-        loop.nextAt = more ? 0 : Date.now() + config.pollMs;
+        if (more && loop.immediate < MAX_IMMEDIATE_REPOLLS) {
+          loop.immediate += 1;
+          loop.nextAt = 0;
+        } else {
+          loop.immediate = 0;
+          loop.nextAt = Date.now() + config.pollMs;
+        }
       } catch (error) {
         if (error instanceof SynapseRequestError && isAuthStatus(error.status)) {
           identityVerified = false;
@@ -899,8 +1155,19 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
     rememberToken(token.token);
     if (ctx.credential) rememberToken(ctx.credential);
     const chain = new SynapseChainLimit(config.chainLimitPerThread);
-    active = { config, chain };
-    const handle = startPoller({ config, token: token.token, chain, onMessage });
+    const senders = new SynapseSenderLimit(config.chainLimitPerSender);
+    active = { config, chain, senders };
+    if (synapseAllowsNobody(ctx.channelConfig)) {
+      log('allowedSenders is empty, so no mentions will be answered (access fails closed); list the sender handles, or ["*"] for everyone in the channels');
+    }
+    const handle = startPoller({
+      config,
+      token: token.token,
+      chain,
+      senders,
+      access: connectorAccessPolicyFromChannelConfig(ctx.channelConfig),
+      onMessage,
+    });
     return {
       stop: () => {
         handle.stop();
@@ -912,6 +1179,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
   async sendOutbound(ctx, message: ConnectorOutboundMessage): Promise<void> {
     const config = active?.config ?? requireConfig(ctx);
     const chain = active?.chain;
+    const senders = active?.senders;
     const channel = message.chatId ? normalizeSynapseChannel(message.chatId) : undefined;
     if (!channel) throw new Error("Synapse outbound requires the channel slug (chatId)");
     if (!config.channels.includes(channel)) throw new Error(`Synapse outbound refused: #${channel} is not in channels.synapse.channels`);
@@ -924,10 +1192,20 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
       log(`chain limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
       return;
     }
+    if (senders && !senders.canReplyToId(message.inReplyToMessageId)) {
+      log(`sender limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
+      return;
+    }
 
+    // The sender is known only for a message this run polled; a proactive send
+    // (or a reply queued before a restart) is posted as written. The mention
+    // goes in before splitting, so only the first part carries it.
+    const text = config.mentionSenderInReply
+      ? synapseMentionSender(message.text, senders?.senderOf(message.inReplyToMessageId)?.sender, config.handle)
+      : message.text;
     const posted: string[] = [];
     try {
-      for (const body of splitSynapseBody(message.text)) {
+      for (const body of splitSynapseBody(text)) {
         const result = await postMessage(config, token.token, {
           channel,
           body,
@@ -941,6 +1219,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
       throw new Error(redactSynapseSecrets(error instanceof Error ? error.message : String(error)));
     }
     if (chain && key) chain.recordReply(key, posted);
+    senders?.recordReplyTo(message.inReplyToMessageId);
   },
 
   async probe(ctx) {

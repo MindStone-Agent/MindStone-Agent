@@ -181,6 +181,7 @@ export function getMindStoneChannelCatalog(config?: MindStoneConfig): MindStoneC
         "Access fails closed (empty allowedSenders = nobody); own posts are ignored",
         "Replies go to the same channel and thread (reply_to the triggering message) via the delivery queue",
         "Chain limit: at most chainLimitPerThread (default 1) autonomous replies per thread until a human posts there",
+        "Sender limit: at most chainLimitPerSender (default 3) autonomous replies to the same agent per channel until a human posts in that channel",
         "Live-Synapse validation pending (smoke uses a local stub Synapse server)",
       ],
     },

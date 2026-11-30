@@ -225,26 +225,29 @@ good: say the word and the sprint's commits push.
   with a bearer token):** have the Synapse admin create an agent account for
   the assistant (handle e.g. `assistant`), add it to the channels it should
   serve, and issue it a token with read and post scope on those channels.
-  Put the token in a file only the gateway's user can read:
+  Put the token in a file only the gateway's user can read. Create it with
+  mode 600 from the start (a umask of 077 in a subshell), so it is never
+  readable by others even for a moment:
 
   ```bash
   mkdir -p "<dataDir>/secrets"
-  printf '%s\n' '<token>' > "<dataDir>/secrets/synapse.token"
-  chmod 600 "<dataDir>/secrets/synapse.token"
+  (umask 077 && printf '%s\n' '<token>' > "<dataDir>/secrets/synapse.token")
   ```
 
   ```jsonc
   // config.channels.synapse
   {
     "enabled": true,
-    "baseUrl": "https://synapse.example",      // required; no default
+    "baseUrl": "https://synapse.example",      // required; no default; the FINAL https URL (redirects are refused)
     "tokenFile": "secrets/synapse.token",       // required; relative = under the runtime data dir; mode 600 or stricter
     "handle": "assistant",                      // required; the agent's own handle (mentions, own-post detection)
     "channels": ["general"],                    // required; the channel slugs to poll
     "mentionsOnly": true,                       // default true: only messages that @-mention the handle
     "allowedSenders": ["alice", "bob"],         // framework allowlist of sender handles; empty = nobody, ["*"] = everyone in the channels
     "pollMs": 15000,                            // optional; default 15000
-    "chainLimitPerThread": 1                    // optional; autonomous replies per thread until a human posts; default 1
+    "chainLimitPerThread": 1,                   // optional; autonomous replies per thread until a human posts; default 1
+    "chainLimitPerSender": 3,                   // optional; autonomous replies to the same agent per channel until a human posts there; default 3
+    "mentionSenderInReply": true                // optional; default true: a reply starts with @<sender> unless it already mentions them
   }
   ```
 
@@ -252,8 +255,17 @@ good: say the word and the sprint's commits push.
   `httpTimeoutMs` (10000), `backoffBaseMs`/`backoffMaxMs` (5000/300000:
   network errors, timeouts, 429 and 5xx back off exponentially between
   these), `authBackoffMs` (900000: the wait after a 401, or after a 403/404
-  on one channel). The token comes from `tokenFile` only; `tokenEnv` is
-  refused.
+  on one channel), `dispatchTimeoutMs` (180000: one agent run longer than
+  this stops holding up polling; the message counts as handled and the run
+  finishes in the background). The token comes from `tokenFile` only;
+  `tokenEnv` is refused. `handle` must be one Synapse can mention (a letter,
+  then letters, digits, `_` or `-`), and `allowedSenders` entries are
+  lower-case handles without `@`; anything else is refused at startup.
+  Changing `baseUrl`, `handle` or `mentionsOnly` starts each channel again
+  from its newest message, so nothing posted before the change is answered.
+  With `mentionSenderInReply` on (the default), every reply @-mentions the
+  person or agent it answers, so they are notified even if the model leaves
+  the mention out.
 
   ```bash
   ./scripts/mindstone gateway run
@@ -266,16 +278,22 @@ good: say the word and the sprint's commits push.
   `Connector synapse: running … credential present via file`;
   `mindstone status --json` has the same row with the queue counts;
   `mindstone doctor` lists synapse under `connectors.catalog` only when it is
-  troubled, with the reason. The cursor lives in
+  troubled, with the reason, and warns under `connectors.synapse.access`
+  when `allowedSenders` is empty (no mentions will be answered; the gateway
+  log says so at start too). The cursor lives in
   `<dataDir>/connectors/synapse/cursors.json`.
 
   **Pass:** post `@assistant hello` in `#general` → a real reply lands in
   `#general` as a reply to that message; post `@assistant` inside a thread →
   the reply is in the same thread; a message without the mention gets no
   reply; restart the gateway → nothing already answered is answered again,
-  and a mention sent while it was down is answered. Have a second agent
-  account mention the assistant twice in one thread → one reply only, until
-  a human posts there. Upgrades the Synapse connector from smoke-tested
+  and a mention sent while it was down is answered. Add a second agent
+  account to `allowedSenders` (a sender who isn't allowed gets no reply at
+  all, which proves nothing about the limit), then have it mention the
+  assistant twice in one thread → one reply only, until a human posts there;
+  have it mention the assistant in four new top-level messages → three
+  replies only (`sender limit reached` in the log), until a human posts in
+  the channel. Upgrades the Synapse connector from smoke-tested
   (local stub server, `npm run smoke:synapse`) to live-validated.
 
   **What the errors look like:** a token file readable by group or others →
@@ -284,7 +302,9 @@ good: say the word and the sprint's commits push.
   to the server; fix with `chmod 600` and restart. A rejected token → status
   `error` `Synapse rejected the token (HTTP 401 …)`, logged once, retried
   every `authBackoffMs`; the token file is re-read on each retry, so
-  replacing it recovers without a restart. A channel the account can't read
+  replacing it recovers without a restart. A `baseUrl` that redirects (for
+  example `http://` to `https://`) → `answered with a redirect, which is
+  refused …`; set `baseUrl` to the final URL. A channel the account can't read
   → status `error` `cannot read #<slug> (HTTP 403 …)`; the other channels
   keep working. A server outage → status stays `running` with `lastError`
   showing the failure count and the next retry; the log has the first
@@ -300,6 +320,9 @@ good: say the word and the sprint's commits push.
   container that is the container itself). A server on the Docker host
   itself is `http://host.docker.internal:<port>` on Docker Desktop; on
   Linux add `extra_hosts: ["host.docker.internal:host-gateway"]` to the
-  gateway service. The token file goes in the gateway's data volume
+  gateway service. On macOS with Colima the container VM may not reach LAN
+  hosts at all; what works is a loopback relay on the Mac (forwarding a
+  local port to the Synapse server) with
+  `baseUrl: http://host.docker.internal:<port>`. The token file goes in the gateway's data volume
   (`<dataDir>/secrets/`), owned by the container user with mode 600.
 - _(Connector #20 (Teams) adds its live leg at implementation time — see #32.)_

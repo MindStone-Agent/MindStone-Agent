@@ -4,15 +4,25 @@
 //   GET  /v1/auth/me                                   -> { handle, kind, account_id, display_name }
 //   GET  /v1/messages?channel&since&mentions_me&limit&order
 //        -> { messages, next_cursor, head_cursor }; cursor = base64url("<created_at>|<id>"),
-//           strict (created_at, id) ordering, 400 on an unknown cursor, limit+1 has-more check
+//           strict (created_at, id) ordering, limit+1 has-more check. As on the real
+//           server, 400 only for a MALFORMED cursor; a well-formed one is a position
+//           even when no message has it.
+// Mentions follow the real server (api/mentions.py): "@handle" not preceded by a
+// word character, a letter then letters/digits/'_'/'-' (1-64), lower-cased, and
+// only handles of accounts that exist (STUB_SYNAPSE_HANDLE, STUB_SYNAPSE_ACCOUNTS
+// and every sender that has posted) are listed in mentioned_handles.
 //   POST /v1/messages {channel, body, body_format, thread_id?, reply_to?} -> 201 message
 // Test control endpoints:
-//   POST /_test/push   {channel, sender_handle, sender_kind?, body, thread_id?, reply_to?} -> message
+//   POST /_test/push   {channel, sender_handle, sender_kind?, body, thread_id?, reply_to?, listed_channel?} -> message
+//                      (listed_channel: the channel the message CLAIMS in GET responses, to test a mismatch)
 //   GET  /_test/posted                     -> messages posted through POST /v1/messages
 //   GET  /_test/requests                   -> [{ t, method, path, query, status }] for /v1/* calls
 //   POST /_test/fail   {status, count}     -> the next <count> /v1/* calls answer <status>
 //   POST /_test/drop   {count}             -> the next <count> /v1/* calls get their socket destroyed
 //   POST /_test/token  {token}             -> change the accepted bearer token
+//   POST /_test/stuck  {channel, mode}     -> polls (with since) of <channel> misbehave: mode "same" always
+//                      answers one fixed page, next_cursor and head_cursor; "rotate" alternates
+//                      head_cursor between two messages with a next_cursor every time; "off" stops
 // A rejected token gets 401 with a detail that ECHOES the presented token, so
 // the smoke proves the connector redacts a server that leaks it back.
 
@@ -24,12 +34,14 @@ let token = process.env.STUB_SYNAPSE_TOKEN ?? "stub-synapse-token";
 const HANDLE = process.env.STUB_SYNAPSE_HANDLE ?? "assistant";
 const CHANNELS = (process.env.STUB_SYNAPSE_CHANNELS ?? "general,ops").split(",").filter(Boolean);
 const FORBIDDEN = (process.env.STUB_SYNAPSE_FORBIDDEN ?? "").split(",").filter(Boolean);
+const accounts = new Set([HANDLE, ...(process.env.STUB_SYNAPSE_ACCOUNTS ?? "").split(",").filter(Boolean)].map((h) => h.toLowerCase()));
 
 const messages = []; // all channels, in creation order
 const posted = [];
 const requests = [];
 let failNext = { status: 0, count: 0 };
 let dropNext = 0;
+let stuck = { channel: "", mode: "off", flip: 0 };
 let seq = 0;
 const BASE_TIME = Date.parse("2026-01-01T00:00:00.000Z");
 
@@ -45,12 +57,16 @@ async function readBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
+// api/mentions.py: (?<![\w])@([a-zA-Z][a-zA-Z0-9_\-]{0,63}); Python's \w is Unicode-aware.
+const MENTION_RE = /(?<![\p{L}\p{N}_])@([a-zA-Z][a-zA-Z0-9_-]{0,63})/gu;
 function mentionsIn(body) {
-  return [...new Set([...String(body).matchAll(/@([a-z0-9][a-z0-9._-]{0,63})/gi)].map((match) => match[1].toLowerCase()))];
+  const handles = [...new Set([...String(body).matchAll(MENTION_RE)].map((match) => match[1].toLowerCase()))];
+  return handles.filter((handle) => accounts.has(handle));
 }
 
-function createMessage({ channel, sender_handle, sender_kind, body, thread_id, reply_to }) {
+function createMessage({ channel, sender_handle, sender_kind, body, thread_id, reply_to, listed_channel }) {
   seq += 1;
+  if (sender_handle) accounts.add(String(sender_handle).toLowerCase());
   const message = {
     id: randomUUID(),
     channel,
@@ -64,20 +80,26 @@ function createMessage({ channel, sender_handle, sender_kind, body, thread_id, r
     edited_at: null,
     mentioned_handles: mentionsIn(body),
     _seq: seq,
+    _listed: listed_channel ?? channel,
   };
   messages.push(message);
   return message;
 }
 
-const publicMessage = ({ _seq, ...rest }) => rest;
+const publicMessage = ({ _seq, _listed, ...rest }) => ({ ...rest, channel: _listed });
 const encodeCursor = (m) => Buffer.from(`${m.created_at}|${m.id}`, "utf-8").toString("base64url");
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** -> [created_at, id]; throws only when the cursor is malformed (the real server's only 400). */
 function decodeCursor(cursor) {
   const raw = Buffer.from(cursor, "base64url").toString("utf-8");
-  const [, id] = raw.split("|");
-  const found = messages.find((m) => m.id === id);
-  if (!found) throw new Error("invalid cursor");
-  return found._seq;
+  const cut = raw.indexOf("|");
+  const ts = raw.slice(0, cut);
+  const id = raw.slice(cut + 1).toLowerCase();
+  if (cut < 0 || Number.isNaN(Date.parse(ts)) || !UUID_RE.test(id)) throw new Error("invalid cursor");
+  return [new Date(ts).toISOString(), id];
 }
+/** Strictly after the cursor position: (created_at > ts) OR (created_at == ts AND id > mid). */
+const after = (m, [ts, id]) => m.created_at > ts || (m.created_at === ts && m.id > id);
 
 const server = createServer(async (req, res) => {
   try {
@@ -98,6 +120,11 @@ const server = createServer(async (req, res) => {
       if (req.method === "POST" && url.pathname === "/_test/drop") {
         const body = await readBody(req);
         dropNext = Number(body.count ?? 1);
+        return json(res, 200, { ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/_test/stuck") {
+        const body = await readBody(req);
+        stuck = { channel: String(body.channel ?? ""), mode: String(body.mode ?? "off"), flip: 0 };
         return json(res, 200, { ok: true });
       }
       if (req.method === "POST" && url.pathname === "/_test/token") {
@@ -143,13 +170,19 @@ const server = createServer(async (req, res) => {
       let rows = messages.filter((m) => m.channel === channel);
       const since = url.searchParams.get("since");
       if (since) {
-        let after;
+        let position;
         try {
-          after = decodeCursor(since);
+          position = decodeCursor(since);
         } catch {
           return reply(400, { detail: "Invalid `since` cursor" });
         }
-        rows = rows.filter((m) => m._seq > after);
+        if (stuck.mode !== "off" && stuck.channel === channel && rows.length >= 2) {
+          // A misbehaving server: the page never ends (see /_test/stuck).
+          const [a, b] = rows.slice(-2);
+          const head = stuck.mode === "rotate" && (stuck.flip++ % 2 === 1) ? b : a;
+          return reply(200, { messages: [publicMessage(a)], next_cursor: encodeCursor(a), head_cursor: encodeCursor(head) });
+        }
+        rows = rows.filter((m) => after(m, position));
       }
       if (url.searchParams.get("mentions_me") === "true") rows = rows.filter((m) => m.mentioned_handles.includes(HANDLE));
       rows = order === "desc" ? [...rows].reverse() : rows;

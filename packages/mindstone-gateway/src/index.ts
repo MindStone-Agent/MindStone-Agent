@@ -93,6 +93,8 @@ export { DISCORD_CONNECTOR, DISCORD_LEAST_PRIVILEGE_INTENTS, discordMessageToInb
 export {
   SYNAPSE_CONNECTOR,
   SynapseChainLimit,
+  SynapseRequestError,
+  SynapseSenderLimit,
   normalizeSynapseChannel,
   parseSynapseConfig,
   readSynapseToken,
@@ -100,7 +102,11 @@ export {
   splitSynapseBody,
   synapseBackoffMs,
   synapseCursorPath,
+  synapseAllowsNobody,
+  synapseMentionSender,
+  synapseMentionedHandles,
   synapseMessageToInbound,
+  synapseRequest,
   type SynapseConnectorConfig,
   type SynapseMessage,
 } from "./connectors/synapse.js";

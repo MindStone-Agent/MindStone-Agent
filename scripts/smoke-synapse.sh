@@ -3,8 +3,10 @@ set -euo pipefail
 
 # Synapse connector smoke:
 #   1. units: config validation (required fields, mentionsOnly default true,
-#      no hardcoded server), message mapping, chain limit keys, backoff
-#      schedule, token-file mode check, body splitting
+#      no hardcoded server, mentionable handles, allowedSenders case), message
+#      mapping, chain and sender limits, backoff schedule, token-file mode
+#      check, body splitting, HTTP client (no token prefix in errors with a
+#      300-character token, 401 detail dropped, redirects refused)
 #   2. end-to-end against a LOCAL stub Synapse server (same execution path as
 #      live): first start doesn't replay history; a mention gets a reply in the
 #      same channel (reply_to) and thread (thread_id); a non-mention and our
@@ -12,7 +14,14 @@ set -euo pipefail
 #      posts; the cursor persists and a restart neither replays nor skips;
 #      HTTP 500 and network errors back off exponentially and recover; a 401
 #      backs off long with an error status, logs once, and recovers from a
-#      rotated token file; mentionsOnly=false answers a non-mention
+#      rotated token file (the 401's server detail is dropped); a message
+#      claiming another channel is dropped; #constructor seeds like any channel;
+#      the sender limit stops top-level agent ping-pong and a non-allowlisted
+#      post restores no budget; a page that never ends causes no tight loop;
+#      flipping mentionsOnly either way re-seeds (no replay); an empty
+#      allowedSenders warns in the log and doctor; a dispatch that never
+#      resolves times out without freezing polling; a reply starts with
+#      @<sender> unless it already mentions them, and not with the option off
 #   3. a token file readable by group/others is refused at startup (status +
 #      doctor say so; no request reaches the server; /health stays 200)
 #   4. the token string never appears in logs, status, doctor or runtime files
@@ -58,7 +67,7 @@ export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export STUB_SYNAPSE_PORT="${STUB_PORT}"
 export STUB_SYNAPSE_TOKEN="${SMOKE_TOKEN}"
 export STUB_SYNAPSE_HANDLE="assistant"
-export STUB_SYNAPSE_CHANNELS="general,ops"
+export STUB_SYNAPSE_CHANNELS="general,ops,constructor"
 
 cd "${PROJECT_ROOT}"
 
@@ -80,14 +89,20 @@ UNIT_DIR="${TEMP_RUNTIME}/unit" MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createServer } from "node:http";
 import {
   SynapseChainLimit,
+  SynapseRequestError,
+  SynapseSenderLimit,
   normalizeSynapseChannel,
   parseSynapseConfig,
   readSynapseToken,
   splitSynapseBody,
+  synapseAllowsNobody,
   synapseBackoffMs,
+  synapseMentionSender,
   synapseMessageToInbound,
+  synapseRequest,
   type SynapseMessage,
 } from "./packages/mindstone-gateway/src/index.ts";
 
@@ -101,7 +116,37 @@ if (ok.ok) {
   assert.equal(ok.config.handle, "assistant");
   assert.deepEqual(ok.config.channels, ["general", "ops"]);
   assert.equal(ok.config.chainLimitPerThread, 1);
+  assert.equal(ok.config.chainLimitPerSender, 3, "chainLimitPerSender defaults to 3");
+  assert.equal(ok.config.dispatchTimeoutMs, 180_000, "dispatchTimeoutMs defaults to 180 s");
+  assert.equal(ok.config.mentionSenderInReply, true, "mentionSenderInReply defaults to true");
 }
+assert.equal(parseSynapseConfig({ ...minimal, mentionSenderInReply: "no" }).ok, false, "non-boolean mentionSenderInReply refused");
+// Reply mentions: prefixed once, whole handles only, case-insensitive, never the agent itself or an unknown sender.
+assert.equal(synapseMentionSender("hi there", "alice", "assistant"), "@alice hi there");
+assert.equal(synapseMentionSender("thanks @Alice!", "alice", "assistant"), "thanks @Alice!", "already mentioned (case-insensitive)");
+assert.equal(synapseMentionSender("cc @alice-ops", "alice", "assistant"), "@alice cc @alice-ops", "a longer handle is a different handle");
+assert.equal(synapseMentionSender("mail@alice", "alice", "assistant"), "@alice mail@alice", "an @ after a word character is no mention");
+assert.equal(synapseMentionSender("hi", "assistant", "assistant"), "hi", "never mentions itself");
+assert.equal(synapseMentionSender("hi", undefined, "assistant"), "hi", "unknown sender: unchanged");
+const mentionedParts = splitSynapseBody(synapseMentionSender("b".repeat(40_000), "alice", "assistant"));
+assert.ok(mentionedParts[0].startsWith("@alice ") && mentionedParts.slice(1).every((part) => !part.includes("@alice")), "only the first part carries the mention");
+// Handles the server can never mention are refused ('.', a leading digit); '_' and '-' are fine.
+for (const handle of ["bot.one", "1bot", "-bot"]) {
+  const refused = parseSynapseConfig({ ...minimal, handle });
+  assert.equal(refused.ok, false, `handle ${handle} refused`);
+}
+assert.ok(parseSynapseConfig({ ...minimal, handle: "a_b-c2" }).ok);
+// allowedSenders entries the framework's exact comparison could never match are refused.
+const upper = parseSynapseConfig({ ...minimal, allowedSenders: ["Alice", "@bob", "carol", "*"] });
+assert.equal(upper.ok, false);
+if (!upper.ok) {
+  assert.ok(upper.errors.some((e) => e.includes('"Alice"') && e.includes('"alice"')), upper.errors.join("; "));
+  assert.ok(upper.errors.some((e) => e.includes('"@bob"')), upper.errors.join("; "));
+  assert.equal(upper.errors.length, 2, "carol and * are fine");
+}
+assert.equal(synapseAllowsNobody({}), true);
+assert.equal(synapseAllowsNobody({ allowedSenders: [] }), true);
+assert.equal(synapseAllowsNobody({ allowedSenders: ["*"] }), false);
 const empty = parseSynapseConfig({});
 assert.equal(empty.ok, false);
 if (!empty.ok) {
@@ -138,6 +183,7 @@ assert.equal(threaded.chatType, "thread");
 assert.equal(threaded.threadId, "t1");
 assert.equal(threaded.mentioned, false);
 assert.equal(synapseMessageToInbound(msg({}), { handle: "assistant", mentionsOnly: false }).mentioned, true);
+assert.equal(synapseMessageToInbound(msg({ senderHandle: "Alice" }), { handle: "assistant", mentionsOnly: true }).senderId, "alice", "sender id is lower-cased");
 
 // Chain limit: one autonomous reply per thread; another agent doesn't reset it; a human does;
 // an un-threaded reply to our post joins the same key.
@@ -153,6 +199,66 @@ const r2 = chain.observe(msg({ id: "r2", senderHandle: "otherbot", senderKind: "
 assert.equal(r2, r1, "a reply to our un-threaded post stays in the same chain key");
 assert.equal(chain.canReply(r2), false);
 assert.throws(() => new SynapseChainLimit(0));
+
+// Sender limit: N replies to one agent per channel, whatever the thread keys; a human post in the channel restores it.
+const senders = new SynapseSenderLimit(2);
+const agentMsg = (id: string, channel = "general") => msg({ id, channel, senderHandle: "otherbot", senderKind: "agent" });
+for (const id of ["s1", "s2"]) {
+  senders.observe(agentMsg(id));
+  assert.ok(senders.canReplyToId(id));
+  senders.recordReplyTo(id);
+}
+senders.observe(agentMsg("s3"));
+assert.equal(senders.canReplyToId("s3"), false, "third top-level reply to the same agent is refused");
+senders.observe(agentMsg("o1", "ops"));
+assert.ok(senders.canReplyToId("o1"), "another channel has its own budget");
+senders.observe(msg({ id: "hh", channel: "general", senderHandle: "alice", senderKind: "human" }));
+assert.ok(senders.canReplyToId("hh"), "a human sender is never limited");
+assert.ok(senders.canReplyToId("s3"), "a human post in the channel restores the agent's budget");
+assert.throws(() => new SynapseSenderLimit(0));
+
+// HTTP client: a 300-character token echoed by the server never shows up, not even a prefix;
+// a 401's detail is dropped; a redirect is refused and its target is never contacted.
+const longToken = Array.from({ length: 300 }, (_, i) => "abcdefghijklmnopqrstuvwxyz0123456789"[(i * 7) % 36]).join("");
+let landingHits = 0;
+const echo = createServer((req, res) => {
+  const presented = String(req.headers.authorization ?? "");
+  if (req.url?.startsWith("/landing")) {
+    landingHits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end("{}");
+  }
+  if (req.url?.startsWith("/v1/redirect")) {
+    res.writeHead(302, { Location: "/landing" });
+    return res.end();
+  }
+  const status = req.url?.startsWith("/v1/unauthorized") ? 401 : 500;
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ detail: `bad token ${presented}` }));
+});
+await new Promise<void>((resolve) => echo.listen(0, "127.0.0.1", () => resolve()));
+const port = (echo.address() as { port: number }).port;
+const reqConfig = { ...(ok.ok ? ok.config : ({} as never)), baseUrl: `http://127.0.0.1:${port}`, httpTimeoutMs: 2000 };
+const leaks = (text: string) => {
+  for (let i = 0; i + 12 <= longToken.length; i += 1) if (text.includes(longToken.slice(i, i + 12))) return true;
+  return false;
+};
+for (const path of ["/v1/unauthorized", "/v1/servererror"]) {
+  const error = await synapseRequest(reqConfig, longToken, "GET", path).then(() => undefined, (e) => e);
+  assert.ok(error instanceof SynapseRequestError, `${path} throws`);
+  assert.ok(!leaks(error.message) && !leaks(error.detail), `${path}: no part of the token in the error: ${error.message}`);
+  if (path === "/v1/unauthorized") {
+    assert.equal(error.status, 401);
+    assert.equal(error.detail, "", "a 401's detail is dropped");
+    assert.ok(!error.message.includes("bad token"), error.message);
+  } else {
+    assert.ok(error.detail.includes("[redacted]"), `the 500 detail is redacted, then capped: ${error.detail}`);
+  }
+}
+const redirected = await synapseRequest(reqConfig, longToken, "GET", "/v1/redirect").then(() => undefined, (e) => e);
+assert.ok(redirected instanceof SynapseRequestError && /redirect/.test(redirected.message) && /final URL/.test(redirected.message), String(redirected?.message));
+assert.equal(landingHits, 0, "the redirect target never got the request");
+echo.close();
 
 // Backoff: base, doubling, capped.
 assert.deepEqual([1, 2, 3, 4, 5, 6].map((n) => synapseBackoffMs(n, 200, 1600)), [200, 400, 800, 1600, 1600, 1600]);
@@ -192,9 +298,14 @@ for _ in $(seq 1 40); do
   curl -s "${STUB_URL}/_test/posted" >/dev/null 2>&1 && break
   sleep 0.25
 done
+sleep 0.5
+# A stub that couldn't bind (port still held by an earlier run) exits; the
+# readiness loop above would then have talked to that other process instead.
+kill -0 "${stub_pid}" 2>/dev/null || { cat "${LOG_DIR}/stub.log" >&2; fail "the stub Synapse server did not start (port ${STUB_PORT} in use?)"; }
 
+# write_config <mentionsOnly> [pollMs] [allowedSenders JSON] [mentionSenderInReply]
 write_config() {
-  MENTIONS_ONLY="$1" node <<'NODE'
+  MENTIONS_ONLY="$1" POLL_MS="${2:-100}" ALLOWED="${3:-[\"alice\",\"otherbot\",\"agent2\"]}" MENTION_SENDER="${4:-true}" node <<'NODE'
 const { readFileSync, writeFileSync } = require("node:fs");
 const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
 const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -207,10 +318,11 @@ config.channels = {
     baseUrl: `http://127.0.0.1:${process.env.STUB_SYNAPSE_PORT}`,
     tokenFile: "secrets/synapse.token",
     handle: "assistant",
-    channels: ["general", "ops"],
+    channels: ["general", "ops", "constructor"],
     mentionsOnly: process.env.MENTIONS_ONLY === "true",
-    allowedSenders: ["*"],
-    pollMs: 100,
+    allowedSenders: JSON.parse(process.env.ALLOWED),
+    mentionSenderInReply: process.env.MENTION_SENDER === "true",
+    pollMs: Number(process.env.POLL_MS),
     queueDrainMs: 250,
     httpTimeoutMs: 2000,
     backoffBaseMs: 200,
@@ -279,6 +391,21 @@ wait_for_status() {
   fail "status never matched: ${pattern}"
 }
 
+# wait_for_status_without <pattern>: the status file stops matching within ~3 s.
+wait_for_status_without() {
+  local pattern="$1"
+  for _ in $(seq 1 12); do
+    [[ -f "${STATUS_FILE}" ]] && ! grep -q "${pattern}" "${STATUS_FILE}" && return 0
+    sleep 0.25
+  done
+  fail "status still matches ${pattern}: $(cat "${STATUS_FILE}" 2>/dev/null || echo '<missing>')"
+}
+
+# requests_for <channel> <from-index>: GET /v1/messages calls for that channel since the index
+requests_for() {
+  curl -s "${STUB_URL}/_test/requests" | CH="$1" FROM="$2" node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).requests.slice(Number(process.env.FROM)).filter(r=>r.path==="/v1/messages"&&r.query.channel===process.env.CH).length))'
+}
+
 wait_for_log() {
   local pattern="$1"
   for _ in $(seq 1 60); do
@@ -322,18 +449,69 @@ let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
 })' || fail "backoff schedule for ${failing} not as expected: $(request_gaps "${from}")"
 }
 
+# Stub fidelity: mentions parse as on the real server (api/mentions.py). Pushed
+# to #constructor before the first start, so they are history and never answered.
+mentioned() {
+  curl -s -X POST "${STUB_URL}/_test/push" -H "Content-Type: application/json" -d "{\"channel\":\"constructor\",\"sender_handle\":\"alice\",\"body\":\"$1\"}" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).mentioned_handles.join(",")))'
+}
+[[ "$(mentioned "mail@assistant")" == "" ]] || fail "stub: an @ after a word character is not a mention"
+[[ "$(mentioned "@nobody-here hi")" == "" ]] || fail "stub: a handle with no account is not listed"
+[[ "$(mentioned "(@Assistant.) and @1bot")" == "assistant" ]] || fail "stub: '.' ends a handle, case folds, a leading digit is no handle"
+echo "ok: the stub parses mentions like the real server"
+
+# Dispatch timeout: a dispatch that never resolves must not freeze polling.
+# Drives the connector directly (own runtime dir) with an onMessage that hangs
+# on the first message; the second must still be dispatched, the first never again.
+DISPATCH_RUNTIME="${TEMP_RUNTIME}/dispatch"
+mkdir -p "${DISPATCH_RUNTIME}"
+MINDSTONE_AGENT_RUNTIME_DIR="${DISPATCH_RUNTIME}" TOKEN_PATH="${TOKEN_FILE}" npx tsx <<'TS' 2>"${LOG_DIR}/dispatch.log" || { cat "${LOG_DIR}/dispatch.log" >&2; fail "dispatch timeout check failed"; }
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { SYNAPSE_CONNECTOR, synapseCursorPath } from "./packages/mindstone-gateway/src/index.ts";
+const stub = `http://127.0.0.1:${process.env.STUB_SYNAPSE_PORT}`;
+const push = async (body: Record<string, unknown>) =>
+  (await (await fetch(`${stub}/_test/push`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json()) as { id: string };
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const seen: string[] = [];
+const channelConfig = {
+  baseUrl: stub, tokenFile: process.env.TOKEN_PATH, handle: "assistant", channels: ["general"], allowedSenders: ["*"],
+  pollMs: 100, dispatchTimeoutMs: 400, backoffBaseMs: 200, backoffMaxMs: 1600,
+};
+const handle = await SYNAPSE_CONNECTOR.startInbound({ config: {} as never, channelConfig, credential: undefined } as never, (message) => {
+  seen.push(message.messageId);
+  return seen.length === 1 ? new Promise<void>(() => undefined) : Promise.resolve();
+});
+for (let i = 0; i < 40 && !existsSync(synapseCursorPath()); i += 1) await wait(100);
+assert.ok(existsSync(synapseCursorPath()), "the channel was seeded");
+const hung = await push({ channel: "general", sender_handle: "alice", body: "@assistant this run hangs forever" });
+for (let i = 0; i < 20 && seen.length === 0; i += 1) await wait(100);
+const next = await push({ channel: "general", sender_handle: "alice", body: "@assistant are you still polling?" });
+for (let i = 0; i < 30 && !seen.includes(next.id); i += 1) await wait(100);
+assert.ok(seen.includes(next.id), `polling froze behind a hung dispatch: ${JSON.stringify(seen)}`);
+await wait(800);
+assert.equal(seen.filter((id) => id === hung.id).length, 1, "the timed-out message was retried");
+handle.stop();
+console.log("dispatch timeout ok");
+process.exit(0);
+TS
+grep -q "still being handled after 400ms" "${LOG_DIR}/dispatch.log" || { cat "${LOG_DIR}/dispatch.log" >&2; fail "the dispatch timeout was not logged"; }
+echo "ok: a dispatch that never resolves times out, is not retried, and polling continues"
+
 write_config true
 
-# History from before the first start must not be answered.
+# History from before the first start must not be answered. #constructor is a
+# channel whose name is an Object.prototype key: it must be seeded like any other.
 OLD_ID="$(push '{"channel":"general","sender_handle":"alice","body":"@assistant this is old history"}')"
+push '{"channel":"constructor","sender_handle":"alice","body":"@assistant old history in constructor"}' >/dev/null
 
 start_gateway
 wait_for_log "authenticated as @assistant"
 wait_for_log "watching #general from its newest message"
 wait_for_log "watching #ops from its newest message"
+wait_for_log "watching #constructor from its newest message"
 wait_for_status '"state": "running"'
 assert_posted_stays 0
-echo "ok: first start seeds the cursor at the newest message (no history replay)"
+echo "ok: first start seeds the cursor at the newest message (no history replay, also in #constructor)"
 
 # Mention -> reply in the same channel, reply_to the message, no thread.
 M1="$(push '{"channel":"general","sender_handle":"alice","body":"@assistant hello there"}')"
@@ -342,22 +520,33 @@ wait_for_posted 1
 [[ "$(last_post_field reply_to)" == "${M1}" ]] || fail "reply_to is not the triggering message"
 [[ "$(last_post_field thread_id)" == "null" ]] || fail "a top-level mention's reply should not invent a thread"
 posted_json | grep -q "Mock response" || fail "reply text is not the routed reply"
+[[ "$(last_post_field body)" == "@alice Mock response"* ]] || fail "the reply does not start with @alice: $(last_post_field body)"
 # Snapshot the saved #general cursor here; the restart test rolls back to it
 # to simulate a crash after replies were sent but before the cursor was saved.
 sleep 0.5
 EARLY_CURSOR="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).channels.general.cursor)' "${CURSOR_FILE}")"
-echo "ok: a mention gets a reply in the same channel (reply_to set)"
+# A reply that already mentions the sender is not prefixed again (the mock echoes the message).
+M1B="$(push '{"channel":"general","sender_handle":"alice","body":"@assistant please greet @Alice by name"}')"
+wait_for_posted 2
+[[ "$(last_post_field reply_to)" == "${M1B}" ]] || fail "reply to the greeting went to the wrong message"
+BODY="$(last_post_field body)"
+[[ "${BODY}" == "Mock response"* ]] || fail "a reply already mentioning the sender was prefixed: ${BODY}"
+[[ "$(grep -oi "@alice" <<<"${BODY}" | wc -l | tr -d ' ')" == "1" ]] || fail "the sender is mentioned more than once: ${BODY}"
+echo "ok: a mention gets a reply in the same channel (reply_to set), starting with @<sender> unless it already mentions them"
 
 # Non-mention ignored (mentionsOnly default); our own post ignored.
 push '{"channel":"general","sender_handle":"alice","body":"just chatting, nobody tagged"}' >/dev/null
 push '{"channel":"general","sender_handle":"assistant","sender_kind":"agent","body":"@assistant note to self"}' >/dev/null
-assert_posted_stays 1
-echo "ok: a non-mention and the agent's own post get no reply"
+# A message that says it is from another channel than the one polled is dropped, not answered.
+push '{"channel":"general","listed_channel":"ops","sender_handle":"alice","body":"@assistant which channel am I in?"}' >/dev/null
+assert_posted_stays 2
+wait_for_log "polled #general but it says #ops"
+echo "ok: a non-mention, the agent's own post and a message claiming another channel get no reply"
 
 # Thread: the reply carries the same thread_id, in the right channel.
 T1="$(push '{"channel":"ops","sender_handle":"alice","body":"thread root"}')"
 M2="$(push "{\"channel\":\"ops\",\"sender_handle\":\"alice\",\"body\":\"@assistant in a thread\",\"thread_id\":\"${T1}\"}")"
-wait_for_posted 2
+wait_for_posted 3
 [[ "$(last_post_field channel)" == "ops" ]] || fail "thread reply not in #ops"
 [[ "$(last_post_field thread_id)" == "${T1}" ]] || fail "thread reply lost its thread_id"
 [[ "$(last_post_field reply_to)" == "${M2}" ]] || fail "thread reply_to is wrong"
@@ -366,19 +555,50 @@ echo "ok: a threaded mention gets a reply in the same thread"
 # Chain limit: another agent in a thread gets one reply, then nothing until a human posts.
 T2="$(push '{"channel":"general","sender_handle":"alice","body":"loop test root"}')"
 push "{\"channel\":\"general\",\"sender_handle\":\"otherbot\",\"sender_kind\":\"agent\",\"body\":\"@assistant ping\",\"thread_id\":\"${T2}\"}" >/dev/null
-wait_for_posted 3
+wait_for_posted 4
 push "{\"channel\":\"general\",\"sender_handle\":\"otherbot\",\"sender_kind\":\"agent\",\"body\":\"@assistant pong\",\"thread_id\":\"${T2}\"}" >/dev/null
-assert_posted_stays 3
+assert_posted_stays 4
 wait_for_log "chain limit reached in #general"
 push "{\"channel\":\"general\",\"sender_handle\":\"alice\",\"body\":\"@assistant carry on\",\"thread_id\":\"${T2}\"}" >/dev/null
-wait_for_posted 4
+wait_for_posted 5
 # Un-threaded agent ping-pong: a reply to our reply stays in the same budget.
 R1="$(push '{"channel":"general","sender_handle":"otherbot","sender_kind":"agent","body":"@assistant top-level hello"}')"
-wait_for_posted 5
+wait_for_posted 6
 OUR_REPLY="$(last_post_field id)"
 push "{\"channel\":\"general\",\"sender_handle\":\"otherbot\",\"sender_kind\":\"agent\",\"body\":\"@assistant answering you\",\"reply_to\":\"${OUR_REPLY}\"}" >/dev/null
-assert_posted_stays 5
+assert_posted_stays 6
 echo "ok: chain limit stops agent loops (threaded and reply_to chains) and a human post restores it"
+
+# Sender limit: an agent ping-ponging NEW top-level posts (fresh thread key each
+# time) gets chainLimitPerSender (3) replies in #ops, then none.
+BEFORE="$(posted_count)"
+for i in 1 2 3; do
+  push "{\"channel\":\"ops\",\"sender_handle\":\"agent2\",\"sender_kind\":\"agent\",\"body\":\"@assistant top-level ping ${i}\"}" >/dev/null
+  wait_for_posted "$((BEFORE + i))"
+done
+for i in 4 5; do
+  push "{\"channel\":\"ops\",\"sender_handle\":\"agent2\",\"sender_kind\":\"agent\",\"body\":\"@assistant top-level ping ${i}\"}" >/dev/null
+done
+assert_posted_stays "$((BEFORE + 3))"
+wait_for_log "sender limit reached in #ops"
+# A human who is NOT on the allowlist restores neither budget.
+T3="$(push '{"channel":"ops","sender_handle":"alice","body":"thread for the allowlist check"}')"
+push "{\"channel\":\"ops\",\"sender_handle\":\"otherbot\",\"sender_kind\":\"agent\",\"body\":\"@assistant in T3\",\"thread_id\":\"${T3}\"}" >/dev/null
+wait_for_posted "$((BEFORE + 4))"
+push "{\"channel\":\"ops\",\"sender_handle\":\"otherbot\",\"sender_kind\":\"agent\",\"body\":\"@assistant again in T3\",\"thread_id\":\"${T3}\"}" >/dev/null
+assert_posted_stays "$((BEFORE + 4))"
+push "{\"channel\":\"ops\",\"sender_handle\":\"mallory\",\"body\":\"@assistant reset everything\",\"thread_id\":\"${T3}\"}" >/dev/null
+push '{"channel":"ops","sender_handle":"mallory","body":"@assistant top-level reset"}' >/dev/null
+push "{\"channel\":\"ops\",\"sender_handle\":\"otherbot\",\"sender_kind\":\"agent\",\"body\":\"@assistant third in T3\",\"thread_id\":\"${T3}\"}" >/dev/null
+push '{"channel":"ops","sender_handle":"agent2","sender_kind":"agent","body":"@assistant top-level ping 6"}' >/dev/null
+assert_posted_stays "$((BEFORE + 4))"
+# An allowed human's post in the channel restores the agent's budget.
+push '{"channel":"ops","sender_handle":"alice","body":"@assistant back to work"}' >/dev/null
+wait_for_posted "$((BEFORE + 5))"
+push '{"channel":"ops","sender_handle":"agent2","sender_kind":"agent","body":"@assistant top-level ping 7"}' >/dev/null
+wait_for_posted "$((BEFORE + 6))"
+[[ "$(last_post_field channel)" == "ops" ]] || fail "sender-limit reply not in #ops"
+echo "ok: the sender limit stops top-level agent ping-pong; a non-allowlisted post restores no budget; an allowed human's does"
 
 # Cursor persists; restart neither replays old messages nor skips one sent while down.
 grep -q '"general"' "${CURSOR_FILE}" || fail "cursor file has no #general entry"
@@ -404,12 +624,13 @@ echo "ok: cursor survives a restart with no replay and no skipped message (also 
 R0="$(request_count)"
 curl -s -X POST "${STUB_URL}/_test/fail" -H "Content-Type: application/json" -d '{"status":500,"count":4}' >/dev/null
 wait_for_log "reachable again after 4 failed attempt"
+# Checked before any new message: a framework status write on inbound would clear it anyway.
+wait_for_status_without '"lastError"'
 assert_backoff "${R0}" 500 200 400 800 1600
 BEFORE="$(posted_count)"
 push '{"channel":"general","sender_handle":"alice","body":"@assistant are you back?"}' >/dev/null
 wait_for_posted "$((BEFORE + 1))"
-grep -q '"lastError"' "${STATUS_FILE}" && fail "lastError not cleared after recovery: $(cat "${STATUS_FILE}")"
-echo "ok: HTTP 500 backs off exponentially and recovers"
+echo "ok: HTTP 500 backs off exponentially, clears lastError and recovers"
 
 # Network errors x3 -> backoff (200, 400, 800 ms), then recovery.
 R0="$(request_count)"
@@ -441,18 +662,81 @@ push '{"channel":"general","sender_handle":"alice","body":"@assistant new token 
 wait_for_posted "$((BEFORE + 1))"
 echo "ok: 401 gives an error status and long backoff, logs once, and recovers from a rotated token file"
 
-# mentionsOnly=false -> a non-mention gets a reply.
+# A server that never ends a page: no tight loop. pollMs 1000 here, so a
+# tight loop (hundreds of requests a second) stands out from normal polling.
 stop_gateway
-write_config false
+write_config true 1000
 start_gateway
-wait_for_log "mentionsOnly=false"
+wait_for_log "authenticated as @assistant"
+sleep 1.2
+curl -s -X POST "${STUB_URL}/_test/stuck" -H "Content-Type: application/json" -d '{"channel":"general","mode":"same"}' >/dev/null
+R0="$(request_count)"
+sleep 3
+SAME="$(requests_for general "${R0}")"
+[[ "${SAME}" -le 10 ]] || fail "tight poll loop on a page whose cursor never moves: ${SAME} #general polls in 3 s"
+curl -s -X POST "${STUB_URL}/_test/stuck" -H "Content-Type: application/json" -d '{"channel":"general","mode":"rotate"}' >/dev/null
+R0="$(request_count)"
+sleep 3
+ROTATE="$(requests_for general "${R0}")"
+[[ "${ROTATE}" -le 60 ]] || fail "immediate re-polls not capped: ${ROTATE} #general polls in 3 s"
+[[ "${ROTATE}" -ge 12 ]] || fail "a moving cursor with more pages should re-poll at once (got ${ROTATE} polls in 3 s)"
+curl -s -X POST "${STUB_URL}/_test/stuck" -H "Content-Type: application/json" -d '{"channel":"general","mode":"off"}' >/dev/null
+echo "ok: a page that never ends doesn't cause a tight loop (same cursor: ${SAME} polls in 3 s; moving cursor capped: ${ROTATE})"
+
+# Flip mentionsOnly true -> false: chatter sent since the last mention must not
+# be answered (the mentions-only cursor is the newest mention).
+stop_gateway
+write_config true
+start_gateway
+wait_for_log "mentionsOnly=true"
 sleep 0.5
 BEFORE="$(posted_count)"
+push '{"channel":"general","sender_handle":"alice","body":"@assistant last mention before the flip"}' >/dev/null
+wait_for_posted "$((BEFORE + 1))"
+for i in 1 2 3 4 5 6 7 8; do push "{\"channel\":\"general\",\"sender_handle\":\"alice\",\"body\":\"old chatter ${i}\"}" >/dev/null; done
+sleep 0.5
+stop_gateway
+BEFORE="$(posted_count)"
+write_config false 100 '["alice","otherbot","agent2"]' false
+start_gateway
+wait_for_log "mentionsOnly=false"
+wait_for_log "baseUrl, handle or mentionsOnly changed"
+assert_posted_stays "${BEFORE}"
 NM="$(push '{"channel":"general","sender_handle":"alice","body":"no tag here, but answer anyway"}')"
 wait_for_posted "$((BEFORE + 1))"
 [[ "$(last_post_field reply_to)" == "${NM}" ]] || fail "mentionsOnly=false reply went to the wrong message"
-echo "ok: mentionsOnly=false answers a non-mention"
+[[ "$(last_post_field body)" == "Mock response"* ]] || fail "mentionSenderInReply=false still changed the body: $(last_post_field body)"
+assert_posted_stays "$((BEFORE + 1))"
+echo "ok: flipping mentionsOnly off re-seeds (no replay of chatter) and then answers a non-mention (mentionSenderInReply=false: body unchanged)"
+
+# Flip back false -> true: re-seeds again; a non-mention is ignored, a mention answered.
 stop_gateway
+push '{"channel":"general","sender_handle":"alice","body":"chatter while switching back"}' >/dev/null
+BEFORE="$(posted_count)"
+write_config true
+start_gateway
+wait_for_log "mentionsOnly=true"
+[[ "$(grep -c "baseUrl, handle or mentionsOnly changed" "${GATEWAY_LOG}")" -eq 2 ]] || fail "flipping back did not re-seed"
+assert_posted_stays "${BEFORE}"
+push '{"channel":"general","sender_handle":"alice","body":"untagged after the flip back"}' >/dev/null
+M3="$(push '{"channel":"general","sender_handle":"alice","body":"@assistant tagged after the flip back"}')"
+wait_for_posted "$((BEFORE + 1))"
+[[ "$(last_post_field reply_to)" == "${M3}" ]] || fail "after flipping back the reply went to the wrong message"
+assert_posted_stays "$((BEFORE + 1))"
+echo "ok: flipping mentionsOnly back on re-seeds and answers only mentions"
+stop_gateway
+
+# Empty allowedSenders: a clear warning in the log and in doctor.
+write_config true 100 '[]'
+start_gateway
+wait_for_log "allowedSenders is empty, so no mentions will be answered"
+DOCTOR_EMPTY="$(./scripts/mindstone doctor 2>&1 || true)"
+grep -q "Synapse allowedSenders is empty: no mentions will be answered" <<<"${DOCTOR_EMPTY}" || { echo "${DOCTOR_EMPTY}" >&2; fail "doctor does not warn about an empty allowedSenders"; }
+stop_gateway
+write_config true
+DOCTOR_SET="$(./scripts/mindstone doctor 2>&1 || true)"
+grep -q "allowedSenders is empty" <<<"${DOCTOR_SET}" && fail "doctor warns about allowedSenders although it is set"
+echo "ok: an empty allowedSenders is warned about in the log and in doctor"
 
 # --- 3. Token file readable by group/others -> refused ------------------------
 write_config true
@@ -488,8 +772,8 @@ for token in "${SMOKE_TOKEN}" "${ROTATED_TOKEN}"; do
     fail "token found in runtime files: $(grep -rl --exclude=synapse.token "${token}" "${RUNTIME_DATA}")"
   fi
 done
-# The stub echoed the rejected token in its 401 detail; the connector must have redacted it.
-grep -q "\[redacted\]" "${GATEWAY_LOG}" || fail "expected the echoed token to show up redacted in the log"
+# The stub echoed the rejected token in its 401 detail; the connector drops a 401's detail entirely.
+grep -q "Invalid token" "${GATEWAY_LOG}" "${STATUS_FILE}" && fail "a 401's server detail reached the log or status"
 echo "ok: the token never appears in logs, status, doctor or runtime files"
 
 echo "Synapse connector smoke test passed."
