@@ -1,6 +1,6 @@
 import type { MindStoneConfig } from "../config/types.js";
 import { resolveConfiguredSessionKey, resolveSessionKey } from "../routing/session.js";
-import type { ConnectorInboundMessage } from "./connector.js";
+import type { ConnectorInboundContext, ConnectorInboundMessage } from "./connector.js";
 
 /** Lower-cased, trimmed chat type, or undefined when absent (#61). One normalizer for every check. */
 export function normalizeConnectorChatType(chatType: unknown): string | undefined {
@@ -118,9 +118,10 @@ export function isOwnerChannelMessage(
 /**
  * Whether a connector turn is the owner's, for audience and the transcript's
  * ownerTurn: the owner's direct message (#61), or the owner's turn in one of
- * the connector's ownerChannels. Audience only: session keys still collapse
- * on isConnectorOwnerMessage alone, so a channel owner turn keeps its own
- * per-surface or per-thread session.
+ * the connector's ownerChannels. Session keys still collapse into the
+ * canonical session on isConnectorOwnerMessage alone, so a channel owner turn
+ * keeps a per-surface or per-thread session, marked "-owner" by
+ * connectorSessionKey so non-owner turns in that thread never share it.
  */
 export function isConnectorOwnerTurn(params: {
   config: MindStoneConfig | undefined;
@@ -150,10 +151,30 @@ export function connectorToolSenders(config: MindStoneConfig | undefined, connec
 }
 
 /**
+ * The channels where toolSenders keep their tools: `channels.<id>.toolChannels`,
+ * normalized like ownerChannels ("*" never counts). Empty or missing means
+ * every channel the connector serves (the behaviour before the setting).
+ */
+export function connectorToolChannels(config: MindStoneConfig | undefined, connectorId: string): string[] {
+  const section = (config?.channels as Record<string, unknown> | undefined)?.[connectorId];
+  const list = section && typeof section === "object" ? (section as Record<string, unknown>).toolChannels : undefined;
+  if (!Array.isArray(list)) return [];
+  const keys = list
+    .filter((value): value is string => typeof value === "string")
+    .map(connectorChannelKey)
+    .filter((value): value is string => value !== undefined && value !== "*");
+  return [...new Set(keys)];
+}
+
+/**
  * Whether a connector turn keeps the normal tool set (built-in tools and
- * skills) without being an owner turn: a verified sender in toolSenders, in
- * any chat the connector serves. It never changes the audience: the turn
- * still gets no USER.md, memory index, owner recall or owner-only rules.
+ * skills) without being an owner turn: a verified sender in toolSenders, in a
+ * channel listed in toolChannels (any chat the connector serves when that
+ * list is empty). It never changes the audience: no USER.md, memory index,
+ * owner recall or owner-only rules are injected. The tools themselves run as
+ * the gateway user, so they can read anything that user can, USER.md, memory,
+ * transcripts and tokens included: list only trusted people, and use
+ * toolChannels to keep tools out of channels with outside members.
  */
 export function isConnectorToolSender(params: {
   config: MindStoneConfig | undefined;
@@ -161,11 +182,46 @@ export function isConnectorToolSender(params: {
   message: ConnectorInboundMessage;
 }): boolean {
   const sender = typeof params.message.senderId === "string" ? ownerIdKey(params.message.senderId) : undefined;
-  return (
-    params.message.senderVerified !== false &&
-    sender !== undefined &&
-    connectorToolSenders(params.config, params.connectorId).includes(sender)
-  );
+  if (params.message.senderVerified === false || sender === undefined) return false;
+  if (!connectorToolSenders(params.config, params.connectorId).includes(sender)) return false;
+  const toolChannels = connectorToolChannels(params.config, params.connectorId);
+  if (toolChannels.length === 0) return true;
+  const channel = typeof params.message.chatId === "string" ? connectorChannelKey(params.message.chatId) : undefined;
+  return channel !== undefined && toolChannels.includes(channel);
+}
+
+/** The fixed line that stands in for an earlier message a tool turn doesn't quote. */
+export const CONNECTOR_CONTEXT_UNTRUSTED_LINE = "(message from a sender outside the trusted list omitted)";
+
+/**
+ * The earlier messages a turn WITH tools may see (an owner turn, or a tool
+ * sender's): only messages from a sender in toolSenders, the agent's own
+ * posts, and the owner's posts when the turn is in one of ownerChannels.
+ * Every other message is marked omitted, so the block says something was
+ * there without quoting it: anyone in the channel can post, and a planted
+ * instruction must not reach a turn whose tools can read the host. A message
+ * whose sender the connector didn't identify (no senderId) is never trusted.
+ * A turn without tools keeps the full history; it has nothing to misuse.
+ */
+export function trustConnectorContextForToolTurn(params: {
+  config: MindStoneConfig | undefined;
+  connectorId: string;
+  message: ConnectorInboundMessage;
+  context: ConnectorInboundContext;
+}): ConnectorInboundContext {
+  const trusted = new Set(connectorToolSenders(params.config, params.connectorId));
+  const channel = typeof params.message.chatId === "string" ? connectorChannelKey(params.message.chatId) : undefined;
+  if (channel !== undefined && connectorOwnerChannels(params.config, params.connectorId).includes(channel)) {
+    for (const owner of connectorOwnerSenders(params.config, params.connectorId)) trusted.add(owner);
+  }
+  return {
+    ...params.context,
+    messages: params.context.messages.map((entry) => {
+      const id = typeof entry.senderId === "string" ? ownerIdKey(entry.senderId) : undefined;
+      if (entry.fromSelf === true || (id !== undefined && trusted.has(id))) return entry;
+      return { sender: "", text: "", omitted: true };
+    }),
+  };
 }
 
 /**
@@ -178,7 +234,8 @@ export function isConnectorToolSender(params: {
  * (#61). Every other turn gets its own per-surface key in either mode, keyed
  * by connector as well as chat so two connectors can't share one, and never
  * reads the owner's DM history. An owner turn in an ownerChannels channel
- * (isConnectorOwnerTurn) is not a DM, so it keeps its per-surface key too.
+ * (isConnectorOwnerTurn) is not a DM, so it keeps a per-surface key too, one
+ * marked "-owner" so it never shares a session with non-owner turns there.
  */
 export function connectorSessionKey(params: {
   config: MindStoneConfig | undefined;
@@ -197,10 +254,24 @@ export function connectorSessionKey(params: {
     threadId: params.message.threadId,
   };
   if (isConnectorOwnerMessage(params)) return resolveConfiguredSessionKey(params.config, input);
+  // A turn's tool results (file reads, memory reads) are saved in its Pi
+  // session, and the next turn in that session resumes them. So an owner
+  // turn in an ownerChannels channel ("<chatType>-owner") and a tool sender's
+  // turn ("<chatType>-tools") each keep a session of their own, apart from
+  // the plain turns in the same thread or channel; a plain turn never resumes
+  // what a tool turn read. An owner channel turn is still never the owner's
+  // DM (canonical) session.
+  const lane = chatType === "direct"
+    ? undefined
+    : isConnectorOwnerTurn(params)
+      ? "owner"
+      : isConnectorToolSender(params)
+        ? "tools"
+        : undefined;
   return resolveSessionKey({
     ...input,
     channel: `${params.connectorId}:${input.channel}`,
-    chatType: chatType === "direct" ? "nonowner-direct" : input.chatType,
+    chatType: chatType === "direct" ? "nonowner-direct" : lane ? `${input.chatType}-${lane}` : input.chatType,
   });
 }
 

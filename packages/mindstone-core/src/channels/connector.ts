@@ -48,8 +48,24 @@ export type ConnectorInboundMessage = {
   context?: ConnectorInboundContext;
 };
 
-/** One quoted earlier message. */
-export type ConnectorContextMessage = { sender: string; timestamp?: string; text: string };
+/**
+ * One quoted earlier message. `senderId` is the sender as the connector
+ * verified it (the same form as an inbound senderId), and `fromSelf` marks the
+ * agent's own posts: on a turn with tools, only messages from trusted senders
+ * are quoted (trustConnectorContextForToolTurn), and a message without a
+ * senderId is never trusted. `omitted` replaces the message with one fixed
+ * line saying something was there.
+ */
+export type ConnectorContextMessage = {
+  sender: string;
+  timestamp?: string;
+  text: string;
+  senderId?: string;
+  fromSelf?: boolean;
+  omitted?: boolean;
+  /** In a channel's history, the thread a reply belongs to (its id), so the agent can tell threads apart. */
+  thread?: string;
+};
 
 export type ConnectorInboundContext = {
   /** Where the history comes from, e.g. "#general" or "#general (thread)". */
@@ -60,6 +76,8 @@ export type ConnectorInboundContext = {
   messages: ConnectorContextMessage[];
   /** Per quoted message, in characters. */
   maxCharsPerMessage?: number;
+  /** True when the history is incomplete: the connector paged back as far as it may without reaching the thread's start. */
+  partial?: boolean;
 };
 
 export type ConnectorOutboundMessage = {
@@ -113,7 +131,7 @@ export type MindStoneConnector = {
   /**
    * With answerEveryTrigger: how long the Gateway waits for a triggered turn
    * before it aborts the run and posts the no-answer reply (Synapse: its
-   * dispatchTimeoutMs). Undefined means no deadline.
+   * turnTimeoutMs). Undefined means no deadline.
    */
   answerDeadlineMs?(channelConfig: Record<string, unknown>): number | undefined;
   /** Setup wizard adapter. */

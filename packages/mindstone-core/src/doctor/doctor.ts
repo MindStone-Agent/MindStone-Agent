@@ -17,6 +17,7 @@ import {
   connectorAccessPolicyFromChannelConfig,
   connectorOwnerChannels,
   connectorOwnerSenders,
+  connectorToolChannels,
   connectorToolSenders,
   configuredConnectorIds,
   evaluateConnectorAccess,
@@ -626,10 +627,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     );
   }
   // toolSenders keep the built-in tools and skills on their (non-owner)
-  // turns. An entry the connector's access rules turn away never gets a turn,
-  // so it does nothing.
+  // turns, in toolChannels when that is set. The tools run unsandboxed as the
+  // gateway user. An entry the connector's access rules turn away never gets
+  // a turn, so it does nothing.
   const toolSenderEntries = connectorIds
-    .map((connectorId) => ({ connectorId, senders: connectorToolSenders(config, connectorId) }))
+    .map((connectorId) => ({ connectorId, senders: connectorToolSenders(config, connectorId), channels: connectorToolChannels(config, connectorId) }))
     .filter((entry) => entry.senders.length > 0);
   if (toolSenderEntries.length > 0) {
     check(
@@ -637,7 +639,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "info",
       "connectors.tool_senders",
       "Connectors with toolSenders give those senders the agent's tools",
-      `${toolSenderEntries.map((entry) => `${entry.connectorId}: ${entry.senders.join(", ")}`).join("; ")}: their turns can run the configured built-in tools (commands on this host) and skills, in every chat the connector serves; they still get no USER.md or memory`,
+      `${toolSenderEntries
+        .map((entry) => `${entry.connectorId}: ${entry.senders.join(", ")} (tools in ${entry.channels.length ? entry.channels.map((channel) => `#${channel}`).join(", ") : "every channel; set toolChannels to limit them"})`)
+        .join("; ")}: USER.md and memory are not put in their prompts, but their tools run unsandboxed as the gateway user and can read anything it can, USER.md, memory, transcripts and tokens included; list only trusted people, and use toolChannels to keep tools out of channels with outside members`,
     );
     const unreachable = toolSenderEntries.flatMap((entry) => {
       const section = (config?.channels as Record<string, unknown> | undefined)?.[entry.connectorId];

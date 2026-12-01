@@ -9,6 +9,7 @@
 //   Q-NO-FINAL  : "INTERMEDIATE-NF" + read call, then an empty final message
 //   Q-RUN-FAIL  : "INTERMEDIATE-RF" + read call, then HTTP 400 (the run fails after a tool call)
 //   Q-HANG      : waits STUB_OPENAI_HANG_MS (default 8000) before answering "LATE-ANSWER"
+//   Q-SLOW      : waits STUB_OPENAI_SLOW_MS (default 5000) before answering "SLOW-ANSWER"
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -40,6 +41,7 @@ function plan(messages) {
     if (toolResults === 1) return { content: "INTERMEDIATE-TWO", toolCalls: [call(2)] };
     return { content: "FINAL-ANSWER-OK" };
   }
+  if (userText.includes("Q-SLOW")) return { content: "SLOW-ANSWER", delayMs: Number(process.env.STUB_OPENAI_SLOW_MS ?? 5000) };
   if (userText.includes("Q-HANG")) return { content: "LATE-ANSWER", delayMs: Number(process.env.STUB_OPENAI_HANG_MS ?? 8000) };
   if (userText.includes("Q-RUN-FAIL")) {
     if (toolResults === 0) return { content: "INTERMEDIATE-RF", toolCalls: [call(1)] };

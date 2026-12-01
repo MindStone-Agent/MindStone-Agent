@@ -5,6 +5,7 @@ import {
   connectorAccessPolicyFromChannelConfig,
   connectorChannelKey,
   connectorDataDir,
+  connectorSessionKey,
   evaluateConnectorAccess,
   readConnectorRuntimeStatus,
   registerConnector,
@@ -38,6 +39,12 @@ import {
  * that channel, default 3), which also
  * holds when the other agent never threads or sets reply_to.
  *
+ * Turns: polling never waits for an agent run. Each accepted mention is
+ * queued and started when a slot is free (maxConcurrentTurns, default 2) and
+ * no earlier turn in its Gateway session is running, so one session's turns
+ * run in arrival order while other sessions' run alongside. turnTimeoutMs
+ * (default 10 minutes) bounds each turn through the Gateway's deadline.
+ *
  * The token is read from `tokenFile` only, and the connector refuses to start
  * when that file is readable by group or others. It never appears in logs,
  * errors or status: every string the connector logs or writes to status passes
@@ -51,8 +58,20 @@ const DEFAULT_LIMIT = 20;
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const DEFAULT_CHAIN_LIMIT = 1;
 const DEFAULT_SENDER_CHAIN_LIMIT = 3;
-/** One agent run longer than this stops holding up polling (the original client's 180 s, after a 16-hour freeze). */
-const DEFAULT_DISPATCH_TIMEOUT_MS = 180_000;
+/** How long one turn may run before the Gateway aborts it and posts the fixed no-answer reply. */
+const DEFAULT_TURN_TIMEOUT_MS = 600_000;
+const MIN_TURN_TIMEOUT_MS = 10_000;
+const MAX_TURN_TIMEOUT_MS = 7_200_000;
+/** Turns (in different sessions) that may run at once; more wait in arrival order. */
+const DEFAULT_MAX_CONCURRENT_TURNS = 2;
+const MAX_CONCURRENT_TURNS = 8;
+/**
+ * A turn whose handler still hasn't settled this long after turnTimeoutMs
+ * (capped at turnTimeoutMs itself) gives its slot back, so a handler that
+ * never settles can't hold a slot for good. The Gateway's own deadline
+ * normally settles it at turnTimeoutMs.
+ */
+const TURN_RELEASE_GRACE_MS = 60_000;
 /** Immediate re-polls of one channel in a row (the server said "more") before a normal pollMs wait. */
 const MAX_IMMEDIATE_REPOLLS = 10;
 const DEFAULT_BACKOFF_BASE_MS = 5_000;
@@ -60,8 +79,10 @@ const DEFAULT_BACKOFF_MAX_MS = 5 * 60_000;
 const DEFAULT_AUTH_BACKOFF_MS = 15 * 60_000;
 const DEFAULT_CONTEXT_MESSAGES = 20;
 const DEFAULT_CONTEXT_MAX_CHARS = 500;
-/** The server's page cap: how far back a thread's earlier messages are looked for. */
+/** The server's page cap, used for each history page. */
 const CONTEXT_THREAD_SCAN = 200;
+/** History pages fetched at most (1000 messages): how far back the trigger and a thread's start are looked for. */
+const CONTEXT_MAX_PAGES = 5;
 /** The server's limit on one message body is 16 000 characters; longer replies are split. */
 const MAX_BODY_CHARS = 15_000;
 /** Message ids remembered per channel, so a page re-read after a crash isn't dispatched twice. */
@@ -102,8 +123,19 @@ export type SynapseConnectorConfig = {
    * @-mentions the agent there: the connector sees no other posts).
    */
   chainLimitPerSender: number;
-  /** How long one dispatched message may hold up polling before the poller moves on. */
-  dispatchTimeoutMs: number;
+  /**
+   * How long one turn may run. Past it the Gateway aborts the run and posts
+   * the fixed no-answer reply once; a late answer is never posted. It never
+   * holds up polling: polling doesn't wait for turns. The deprecated
+   * `dispatchTimeoutMs` maps here.
+   */
+  turnTimeoutMs: number;
+  /**
+   * Turns that may run at once, each in a different session. Further
+   * mentions wait in arrival order; none is dropped. Turns in one session
+   * always run one at a time, in arrival order.
+   */
+  maxConcurrentTurns: number;
   /** A reply starts with "@<sender> " unless it already mentions the sender, so the sender is notified. */
   mentionSenderInReply: boolean;
   backoffBaseMs: number;
@@ -115,7 +147,8 @@ export type SynapseConnectorConfig = {
   contextMaxChars: number;
 };
 
-export type SynapseConfigResult = { ok: true; config: SynapseConnectorConfig } | { ok: false; errors: string[] };
+/** `warnings`: accepted settings that should change (a deprecated name), logged at start. */
+export type SynapseConfigResult = { ok: true; config: SynapseConnectorConfig; warnings: string[] } | { ok: false; errors: string[] };
 
 /** Accepts "general", "#general" or "channel:general"; returns the slug, or undefined when it isn't one. */
 export function normalizeSynapseChannel(raw: string): string | undefined {
@@ -241,7 +274,20 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
   const httpTimeoutMs = optionalInt(s, "httpTimeoutMs", DEFAULT_HTTP_TIMEOUT_MS, 100, 300_000, errors);
   const chainLimitPerThread = optionalInt(s, "chainLimitPerThread", DEFAULT_CHAIN_LIMIT, 1, 100, errors);
   const chainLimitPerSender = optionalInt(s, "chainLimitPerSender", DEFAULT_SENDER_CHAIN_LIMIT, 1, 100, errors);
-  const dispatchTimeoutMs = optionalInt(s, "dispatchTimeoutMs", DEFAULT_DISPATCH_TIMEOUT_MS, 100, 3_600_000, errors);
+  const warnings: string[] = [];
+  const maxConcurrentTurns = optionalInt(s, "maxConcurrentTurns", DEFAULT_MAX_CONCURRENT_TURNS, 1, MAX_CONCURRENT_TURNS, errors);
+  let turnTimeoutMs = optionalInt(s, "turnTimeoutMs", DEFAULT_TURN_TIMEOUT_MS, MIN_TURN_TIMEOUT_MS, MAX_TURN_TIMEOUT_MS, errors);
+  if (s.dispatchTimeoutMs !== undefined) {
+    // Deprecated alias. Validated on its old range, so every config that
+    // started before still starts, and its value becomes the turn timeout.
+    const legacy = optionalInt(s, "dispatchTimeoutMs", DEFAULT_TURN_TIMEOUT_MS, 100, 3_600_000, errors);
+    if (s.turnTimeoutMs !== undefined) {
+      warnings.push("dispatchTimeoutMs is deprecated and ignored because turnTimeoutMs is set; remove dispatchTimeoutMs");
+    } else {
+      turnTimeoutMs = legacy;
+      warnings.push(`dispatchTimeoutMs is deprecated; using it as turnTimeoutMs (${legacy}ms). Rename it to turnTimeoutMs: polling no longer waits for turns, so it only bounds each turn`);
+    }
+  }
   const backoffBaseMs = optionalInt(s, "backoffBaseMs", DEFAULT_BACKOFF_BASE_MS, 50, 3_600_000, errors);
   const backoffMaxMs = optionalInt(s, "backoffMaxMs", DEFAULT_BACKOFF_MAX_MS, 50, 24 * 3_600_000, errors);
   const authBackoffMs = optionalInt(s, "authBackoffMs", DEFAULT_AUTH_BACKOFF_MS, 100, 24 * 3_600_000, errors);
@@ -252,6 +298,7 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
   if (errors.length) return { ok: false, errors };
   return {
     ok: true,
+    warnings,
     config: {
       baseUrl,
       tokenFile,
@@ -263,7 +310,8 @@ export function parseSynapseConfig(section: Record<string, unknown> | undefined)
       httpTimeoutMs,
       chainLimitPerThread,
       chainLimitPerSender,
-      dispatchTimeoutMs,
+      turnTimeoutMs,
+      maxConcurrentTurns,
       mentionSenderInReply,
       backoffBaseMs,
       backoffMaxMs,
@@ -491,7 +539,7 @@ async function listMessages(
   config: SynapseConnectorConfig,
   token: string,
   channel: string,
-  options: { since?: string | null; mentionsMe?: boolean; limit: number; order: "asc" | "desc" },
+  options: { since?: string | null; before?: string; mentionsMe?: boolean; limit: number; order: "asc" | "desc" },
 ): Promise<SynapsePage> {
   const data = await synapseRequest<Record<string, unknown> | undefined>(config, token, "GET", "/v1/messages", {
     query: {
@@ -499,6 +547,7 @@ async function listMessages(
       limit: options.limit,
       order: options.order,
       since: options.since ?? undefined,
+      before: options.before,
       mentions_me: options.mentionsMe ? "true" : undefined,
     },
   });
@@ -746,24 +795,40 @@ export function synapseMessageToInbound(message: SynapseMessage, config: Pick<Sy
 }
 
 /**
- * The messages before `trigger` from a newest-first page, oldest first: up to
+ * The messages before `trigger` from newest-first pages, oldest first: up to
  * `count`, from the trigger's thread (its root included) when it is in one,
- * else from the channel. The agent's own posts are kept: they are part of
- * the conversation. Undefined when the trigger isn't in the page, so the
- * caller can say the history is unavailable rather than empty.
+ * else from the channel. The agent's own posts are kept (they are part of
+ * the conversation) and marked fromSelf; every message carries the verified
+ * sender id, so a turn with tools can quote only trusted senders. In a
+ * channel's history a thread reply is labelled with its thread. Undefined
+ * when the trigger isn't in the pages, so the caller can say the history is
+ * unavailable rather than empty.
  *
- * The server has no thread filter and its cursors are opaque, so the page is
- * the channel's newest messages and the thread is picked out here.
+ * The server has no thread filter, so the pages are the channel's messages
+ * (paged back with `before`) and the thread is picked out here.
  */
-export function synapseContextFromPage(trigger: SynapseMessage, newestFirst: SynapseMessage[], count: number): ConnectorContextMessage[] | undefined {
+export function synapseContextFromPage(
+  trigger: SynapseMessage,
+  newestFirst: SynapseMessage[],
+  count: number,
+  ownHandle?: string,
+): ConnectorContextMessage[] | undefined {
   const index = newestFirst.findIndex((message) => message.id === trigger.id);
   if (index < 0) return undefined;
   let earlier = newestFirst.slice(index + 1);
   if (trigger.threadId) earlier = earlier.filter((message) => message.threadId === trigger.threadId || message.id === trigger.threadId);
+  const own = ownHandle ? normalizeHandle(ownHandle) : undefined;
   return earlier
     .slice(0, Math.max(0, count))
     .reverse()
-    .map((message) => ({ sender: message.senderHandle, timestamp: message.createdAt || undefined, text: message.body }));
+    .map((message) => ({
+      sender: message.senderHandle,
+      senderId: synapseSenderId(message.senderHandle),
+      ...(own && normalizeHandle(message.senderHandle) === own ? { fromSelf: true } : {}),
+      ...(!trigger.threadId && message.threadId ? { thread: message.threadId } : {}),
+      timestamp: message.createdAt || undefined,
+      text: message.body,
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -895,6 +960,8 @@ function startPoller(params: {
   chain: SynapseChainLimit;
   senders: SynapseSenderLimit;
   access: ConnectorAccessPolicy;
+  /** The Gateway config, for the session key turns are ordered by. */
+  gatewayConfig: ConnectorContext["config"];
   onMessage: (message: ConnectorInboundMessage) => Promise<void>;
 }): ConnectorInboundHandle {
   const { config, chain, senders, access, onMessage } = params;
@@ -924,18 +991,47 @@ function startPoller(params: {
   /**
    * The earlier messages for a triggered turn (contextMessages). Same token
    * and request path as the poll; a failure never stops the turn, it only
-   * makes the block say the history is unavailable.
+   * makes the block say the history is unavailable. Pages back (`before`
+   * with order=desc, the server's scrollback) up to CONTEXT_MAX_PAGES pages
+   * to find the trigger and, in a thread, the thread's earlier messages;
+   * when it stops before the thread's start with fewer than wanted, the block
+   * is marked partial.
    */
   const fetchContext = async (message: SynapseMessage, slug: string): Promise<ConnectorInboundContext> => {
     const label = `#${slug}${message.threadId ? " (thread)" : ""}`;
     try {
-      const limit = message.threadId ? CONTEXT_THREAD_SCAN : Math.min(CONTEXT_THREAD_SCAN, config.contextMessages + config.limit + 1);
-      const page = await listMessages(config, token, slug, { limit, order: "desc" });
-      const earlier = synapseContextFromPage(message, page.messages, config.contextMessages);
-      if (!earlier) throw new Error("the triggering message was not among the newest messages");
+      const pages: SynapseMessage[] = [];
+      let before: string | undefined;
+      let reachedStart = false;
+      for (let n = 0; n < CONTEXT_MAX_PAGES; n += 1) {
+        const limit = n === 0 && !message.threadId ? Math.min(CONTEXT_THREAD_SCAN, config.contextMessages + config.limit + 1) : CONTEXT_THREAD_SCAN;
+        const page = await listMessages(config, token, slug, { limit, order: "desc", before });
+        pages.push(...page.messages);
+        if (!page.nextCursor || page.messages.length === 0) {
+          reachedStart = true;
+          break;
+        }
+        const index = pages.findIndex((entry) => entry.id === message.id);
+        if (index >= 0) {
+          const older = pages.slice(index + 1);
+          if (!message.threadId && older.length >= config.contextMessages) break;
+          if (message.threadId) {
+            if (older.some((entry) => entry.id === message.threadId)) break; // the thread's root: nothing earlier in it
+            if (older.filter((entry) => entry.threadId === message.threadId).length >= config.contextMessages) break;
+          }
+        }
+        before = page.nextCursor;
+      }
+      const earlier = synapseContextFromPage(message, pages, config.contextMessages, config.handle);
+      if (!earlier) throw new Error(`the triggering message was not among the newest ${pages.length} messages`);
+      const partial =
+        Boolean(message.threadId) &&
+        !reachedStart &&
+        earlier.length < config.contextMessages &&
+        !pages.some((entry) => entry.id === message.threadId);
       if (contextFailing) log(`fetching earlier messages for context works again (#${slug})`);
       contextFailing = false;
-      return { label, status: "ok", messages: earlier, maxCharsPerMessage: config.contextMaxChars };
+      return { label, status: "ok", messages: earlier, maxCharsPerMessage: config.contextMaxChars, ...(partial ? { partial: true } : {}) };
     } catch (error) {
       if (!contextFailing) {
         log(`could not fetch earlier messages in #${slug} for context (${error instanceof Error ? error.message : String(error)}); answering without them`);
@@ -974,30 +1070,108 @@ function startPoller(params: {
       sleepTimer = undefined;
     });
 
-  /**
-   * Hands one message to the framework, but never waits longer than
-   * dispatchTimeoutMs: `onMessage` covers the whole agent run, and one hung
-   * run must not freeze polling on every channel. On timeout the message
-   * counts as handled (it isn't retried) and the run may still finish in the
-   * background; its reply, if any, still goes through sendOutbound's limits.
-   */
-  const dispatch = async (inbound: ConnectorInboundMessage, slug: string) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const run = onMessage(inbound);
-    const timedOut = await Promise.race([
-      run.then(() => false),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(true), config.dispatchTimeoutMs);
-        timer.unref?.();
-      }),
-    ]).finally(() => clearTimeout(timer));
-    if (timedOut) {
-      run.catch(() => undefined); // still running; a later failure is the framework's to report
-      log(`message ${inbound.messageId} in #${slug} was still being handled after ${config.dispatchTimeoutMs}ms; marked handled (not retried) and polling continues while it finishes in the background`);
-    }
+  // -------------------------------------------------------------------------
+  // Turns. The poller never waits for one: `onMessage` covers the whole
+  // agent run (minutes, for a tool-heavy agent), so an accepted mention is
+  // queued here and polling carries on. One FIFO list serves two rules:
+  //   - at most maxConcurrentTurns turns run at once;
+  //   - a turn starts only when no earlier turn in its session is running.
+  //     The session is the Gateway's own key (connectorSessionKey, the same
+  //     call and config the Gateway makes), so "same session" here is exactly
+  //     the Gateway's. Scanning the list in order and skipping busy sessions
+  //     keeps each session in arrival order while other sessions overtake.
+  // Nothing is dropped: a mention waits until a slot and its session free up.
+  // The per-turn deadline is the Gateway's (answerDeadlineMs = turnTimeoutMs),
+  // which aborts the run and posts the no-answer reply; a turn starts its
+  // clock only when it leaves this list, so waiting never counts against it.
+  // -------------------------------------------------------------------------
+  type QueuedTurn = { inbound: ConnectorInboundMessage; message: SynapseMessage; slug: string; sessionKey: string };
+  const waiting: QueuedTurn[] = [];
+  const busySessions = new Set<string>();
+  let inFlight = 0;
+  let lastLoad = "0/0";
+
+  /** Status has no field for these, so the counts go to the log whenever they change. */
+  const reportLoad = () => {
+    const load = `${inFlight}/${waiting.length}`;
+    if (load === lastLoad) return;
+    lastLoad = load;
+    log(`turns: ${inFlight} in flight, ${waiting.length} queued (maxConcurrentTurns ${config.maxConcurrentTurns})`);
   };
 
-  const handleMessage = async (message: SynapseMessage, slug: string) => {
+  /**
+   * The loop limits again, as the turn leaves the queue: an earlier turn may
+   * have spent the budget while this one waited, and a minutes-long run whose
+   * reply sendOutbound would refuse is skipped. Agent senders only: a reply
+   * to a human is never held back (the same exemption as sendOutbound).
+   */
+  const stillWithinLimits = (message: SynapseMessage): boolean => {
+    if (message.senderKind === "human") return true;
+    const key = chain.keyFor({ channel: message.channel, messageId: message.id, threadId: message.threadId, replyTo: message.replyTo });
+    if (!chain.canReply(key)) {
+      log(`chain limit reached in #${message.channel} while ${message.id} was queued; its turn is skipped`);
+      return false;
+    }
+    if (!senders.canReplyToId(message.id)) {
+      log(`sender limit reached in #${message.channel} while ${message.id} was queued; its turn is skipped`);
+      return false;
+    }
+    return true;
+  };
+
+  const startTurn = (turn: QueuedTurn) => {
+    inFlight += 1;
+    busySessions.add(turn.sessionKey);
+    let released = false;
+    let backstop: ReturnType<typeof setTimeout> | undefined;
+    const release = () => {
+      if (released) return;
+      released = true;
+      clearTimeout(backstop);
+      inFlight -= 1;
+      busySessions.delete(turn.sessionKey);
+      pump();
+    };
+    const graceMs = Math.min(TURN_RELEASE_GRACE_MS, config.turnTimeoutMs);
+    backstop = setTimeout(() => {
+      log(`message ${turn.inbound.messageId} in #${turn.slug}: its turn had not settled ${config.turnTimeoutMs + graceMs}ms after it started; its slot is released (anything it returns later still goes through the send-time limits)`);
+      release();
+    }, config.turnTimeoutMs + graceMs);
+    backstop.unref?.();
+    void (async () => {
+      // Context is fetched as the turn starts, not when the mention was
+      // polled, so a turn that waited behind its session sees the replies
+      // posted meanwhile. fetchContext never throws.
+      if (config.contextMessages > 0) turn.inbound.context = await fetchContext(turn.message, turn.slug);
+      await onMessage(turn.inbound);
+    })()
+      .catch((error) => log(`message ${turn.inbound.messageId} in #${turn.slug}: turn failed (${error instanceof Error ? error.message : String(error)})`))
+      .finally(release);
+  };
+
+  /** Starts every waiting turn that may start now, oldest first. */
+  function pump(): void {
+    if (stopped) return;
+    for (let i = 0; i < waiting.length && inFlight < config.maxConcurrentTurns; ) {
+      const turn = waiting[i]!;
+      if (busySessions.has(turn.sessionKey)) {
+        i += 1; // an earlier turn in this session is running; later ones in it stay behind this one
+        continue;
+      }
+      waiting.splice(i, 1);
+      if (stillWithinLimits(turn.message)) startTurn(turn);
+    }
+    reportLoad();
+  }
+
+  /** Queues one accepted mention as a turn; returns at once. */
+  const dispatch = (inbound: ConnectorInboundMessage, message: SynapseMessage, slug: string) => {
+    const sessionKey = connectorSessionKey({ config: params.gatewayConfig, connectorId: CONNECTOR_ID, message: inbound });
+    waiting.push({ inbound, message, slug, sessionKey });
+    pump();
+  };
+
+  const handleMessage = (message: SynapseMessage, slug: string) => {
     if (message.channel && message.channel !== slug) {
       // The server only returns the polled channel's messages; anything else
       // is dropped rather than answered in a channel it didn't come from.
@@ -1012,8 +1186,9 @@ function startPoller(params: {
     const inbound = synapseMessageToInbound(message, config);
     if (!senderAllowed(access, inbound)) {
       // Not allowed: it must not restore either loop budget. The framework
-      // still sees it, so it is counted as denied.
-      await dispatch(inbound, slug);
+      // still sees it, so it is counted as denied. No turn runs for it, so
+      // it takes no slot and doesn't wait behind one.
+      void onMessage(inbound).catch(() => undefined);
       return;
     }
     const key = chain.observe(message);
@@ -1036,8 +1211,7 @@ function startPoller(params: {
       return;
     }
     senderNoticeKeys.delete(senderKey);
-    if (config.contextMessages > 0) inbound.context = await fetchContext(message, slug);
-    await dispatch(inbound, slug);
+    dispatch(inbound, message, slug);
   };
 
   /** Polls one channel once. Returns true when the server says more messages are waiting. */
@@ -1066,9 +1240,14 @@ function startPoller(params: {
       }
       throw error;
     }
+    // Each mention is queued as a turn (never awaited), then its id goes into
+    // `recent` and the cursor moves past it: it is never dispatched twice. The
+    // limit: a gateway that dies while a turn runs or waits loses that reply
+    // (the Gateway's no-answer reply can't be posted by a process that's gone,
+    // and the message isn't re-read after the restart).
     for (const message of page.messages) {
       if (!message.id || loop.recent.includes(message.id)) continue;
-      await handleMessage(message, slug);
+      handleMessage(message, slug);
       loop.recent.push(message.id);
       if (loop.recent.length > RECENT_IDS_KEEP) loop.recent.splice(0, loop.recent.length - RECENT_IDS_KEEP);
       persist();
@@ -1218,6 +1397,8 @@ function startPoller(params: {
     stop: () => {
       stopped = true;
       wake?.();
+      if (waiting.length) log(`stopped with ${waiting.length} queued mention(s) not started; they are not answered`);
+      waiting.length = 0;
     },
   };
 }
@@ -1237,11 +1418,12 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
   // A silent mention looks like a dropped message, and Synapse has no delete:
   // a turn with no final text gets one fixed reply, never intermediate text.
   answerEveryTrigger: true,
-  // The same bound the poll loop's dispatch uses: past it the Gateway aborts
-  // the run and posts the no-answer reply, and a late result is not posted.
+  // turnTimeoutMs, per turn: past it the Gateway aborts the run and posts the
+  // no-answer reply once, and a late result is not posted. The connector
+  // starts a turn only when it may run, so the clock never counts queueing.
   answerDeadlineMs(channelConfig) {
     const parsed = parseSynapseConfig(channelConfig);
-    return parsed.ok ? parsed.config.dispatchTimeoutMs : undefined;
+    return parsed.ok ? parsed.config.turnTimeoutMs : undefined;
   },
 
   async startInbound(ctx, onMessage): Promise<ConnectorInboundHandle> {
@@ -1254,6 +1436,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
       throw new Error(message);
     }
     const config = parsed.config;
+    for (const warning of parsed.warnings) log(warning);
     const token = readSynapseToken(config.tokenFile);
     if (!token.ok) {
       log(`not started: ${token.error}`);
@@ -1273,6 +1456,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
       chain,
       senders,
       access: connectorAccessPolicyFromChannelConfig(ctx.channelConfig),
+      gatewayConfig: ctx.config,
       onMessage,
     });
     return {

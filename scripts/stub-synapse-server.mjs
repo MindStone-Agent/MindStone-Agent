@@ -2,7 +2,7 @@
 // Local stub of the Synapse REST API for smoke tests. Implements the
 // connector's call surface with the real server's shapes:
 //   GET  /v1/auth/me                                   -> { handle, kind, account_id, display_name }
-//   GET  /v1/messages?channel&since&mentions_me&limit&order
+//   GET  /v1/messages?channel&since&before&mentions_me&limit&order
 //        -> { messages, next_cursor, head_cursor }; cursor = base64url("<created_at>|<id>"),
 //           strict (created_at, id) ordering, limit+1 has-more check. As on the real
 //           server, 400 only for a MALFORMED cursor; a well-formed one is a position
@@ -16,6 +16,7 @@
 //   POST /_test/push   {channel, sender_handle, sender_kind?, body, thread_id?, reply_to?, listed_channel?} -> message
 //                      (listed_channel: the channel the message CLAIMS in GET responses, to test a mismatch)
 //   GET  /_test/posted                     -> messages posted through POST /v1/messages
+//   POST /_test/clear-posted               -> forget the posted list (later checks count from zero)
 //   GET  /_test/requests                   -> [{ t, method, path, query, status }] for /v1/* calls
 //   POST /_test/fail   {status, count}     -> the next <count> /v1/* calls answer <status>
 //                      (with order: only GET /v1/messages calls with that order, e.g. history fetches)
@@ -101,6 +102,7 @@ function decodeCursor(cursor) {
 }
 /** Strictly after the cursor position: (created_at > ts) OR (created_at == ts AND id > mid). */
 const after = (m, [ts, id]) => m.created_at > ts || (m.created_at === ts && m.id > id);
+const samePosition = (m, [ts, id]) => m.created_at === ts && m.id === id;
 
 const server = createServer(async (req, res) => {
   try {
@@ -112,6 +114,10 @@ const server = createServer(async (req, res) => {
         return json(res, 200, publicMessage(createMessage(body)));
       }
       if (req.method === "GET" && url.pathname === "/_test/posted") return json(res, 200, { posted });
+      if (req.method === "POST" && url.pathname === "/_test/clear-posted") {
+        posted.length = 0;
+        return json(res, 200, { ok: true });
+      }
       if (req.method === "GET" && url.pathname === "/_test/requests") return json(res, 200, { requests });
       if (req.method === "POST" && url.pathname === "/_test/fail") {
         const body = await readBody(req);
@@ -185,6 +191,17 @@ const server = createServer(async (req, res) => {
           return reply(200, { messages: [publicMessage(a)], next_cursor: encodeCursor(a), head_cursor: encodeCursor(head) });
         }
         rows = rows.filter((m) => after(m, position));
+      }
+      const before = url.searchParams.get("before");
+      if (before) {
+        // Scrollback, as on the real server: strictly older than the cursor.
+        let position;
+        try {
+          position = decodeCursor(before);
+        } catch {
+          return reply(400, { detail: "Invalid `before` cursor" });
+        }
+        rows = rows.filter((m) => !after(m, position) && !samePosition(m, position));
       }
       if (url.searchParams.get("mentions_me") === "true") rows = rows.filter((m) => m.mentioned_handles.includes(HANDLE));
       rows = order === "desc" ? [...rows].reverse() : rows;
