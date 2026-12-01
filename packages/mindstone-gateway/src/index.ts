@@ -5866,7 +5866,10 @@ async function handleConnectorInbound(params: {
     chatId: message.chatId,
     threadId: message.threadId,
     inReplyToMessageId: message.messageId,
-    metadata: message.chatType ? { chatType: message.chatType } : {},
+    // toolTurn: a turn with tools (owner or tool sender) wrote this reply. A
+    // connector may trust such own posts as context in later tool turns
+    // (Synapse); any other own post could be an echo a plain turn was asked for.
+    metadata: { ...(message.chatType ? { chatType: message.chatType } : {}), ...(ownerTurn || toolsAllowed ? { toolTurn: true } : {}) },
   };
   const connector = getConnector(connectorId);
 

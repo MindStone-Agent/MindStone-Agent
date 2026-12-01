@@ -196,7 +196,9 @@ export const CONNECTOR_CONTEXT_UNTRUSTED_LINE = "(message from a sender outside 
 /**
  * The earlier messages a turn WITH tools may see (an owner turn, or a tool
  * sender's): only messages from a sender in toolSenders, the agent's own
- * posts, and the owner's posts when the turn is in one of ownerChannels.
+ * posts that a turn with tools wrote (trustedSelf; any other own post may be
+ * an echo a plain turn was asked for, so it is omitted like an outsider's),
+ * and the owner's posts when the turn is in one of ownerChannels.
  * Every other message is marked omitted, so the block says something was
  * there without quoting it: anyone in the channel can post, and a planted
  * instruction must not reach a turn whose tools can read the host. A message
@@ -217,8 +219,9 @@ export function trustConnectorContextForToolTurn(params: {
   return {
     ...params.context,
     messages: params.context.messages.map((entry) => {
+      if (entry.fromSelf === true) return entry.trustedSelf === true ? entry : { sender: "", text: "", omitted: true };
       const id = typeof entry.senderId === "string" ? ownerIdKey(entry.senderId) : undefined;
-      if (entry.fromSelf === true || (id !== undefined && trusted.has(id))) return entry;
+      if (id !== undefined && trusted.has(id)) return entry;
       return { sender: "", text: "", omitted: true };
     }),
   };

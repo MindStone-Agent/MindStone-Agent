@@ -12,19 +12,23 @@ const CLOSE_MARKER = "[End of earlier messages]";
 /**
  * Quoted text on one line, unable to pass for a framing marker. Structural,
  * not a phrase match (a phrase list misses double spaces, tabs, NBSP and
- * lookalikes): zero-width and bidi-control characters are removed; line
+ * lookalikes): zero-width, bidi-control and other invisible characters
+ * (soft hyphen, variation selectors, tag characters) are removed; line
  * breaks, control characters and every kind of whitespace (NBSP and the
  * U+2000 range included) become one space, so no quoted text starts a line
- * of its own; and every square bracket, ASCII or fullwidth, becomes a
- * parenthesis, so quoted text can't contain the "[" that every marker
- * starts with.
+ * of its own; and every square bracket, ASCII, fullwidth or a lookalike,
+ * becomes a parenthesis, so quoted text can't contain the "[" that every
+ * marker starts with.
  */
 function neutralize(text: string): string {
   return text
-    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    // Invisible characters: zero-width, bidi controls, soft hyphen, the
+    // Mongolian vowel separator, variation selectors and tag characters.
+    .replace(/[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff]|[\u{e0000}-\u{e007f}]/gu, "")
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+/g, " ")
-    .replace(/[[\uff3b]/g, "(")
-    .replace(/[\]\uff3d]/g, ")")
+    // Square brackets and their lookalikes: ASCII, fullwidth, ⟦ 【 ﹝ ⁅ 〔 〘 〚.
+    .replace(/[[\uff3b\u27e6\u3010\ufe5d\u2045\u3014\u3018\u301a]/g, "(")
+    .replace(/[\]\uff3d\u27e7\u3011\ufe5e\u2046\u3015\u3019\u301b]/g, ")")
     .trim();
 }
 

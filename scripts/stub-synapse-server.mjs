@@ -17,6 +17,7 @@
 //                      (listed_channel: the channel the message CLAIMS in GET responses, to test a mismatch)
 //   GET  /_test/posted                     -> messages posted through POST /v1/messages
 //   POST /_test/clear-posted               -> forget the posted list (later checks count from zero)
+//   POST /_test/ignore-before {on}         -> act like an older server without `before`: ignore it
 //   GET  /_test/requests                   -> [{ t, method, path, query, status }] for /v1/* calls
 //   POST /_test/fail   {status, count}     -> the next <count> /v1/* calls answer <status>
 //                      (with order: only GET /v1/messages calls with that order, e.g. history fetches)
@@ -44,6 +45,7 @@ const requests = [];
 let failNext = { status: 0, count: 0, order: undefined };
 let dropNext = 0;
 let stuck = { channel: "", mode: "off", flip: 0 };
+let ignoreBefore = false;
 let seq = 0;
 const BASE_TIME = Date.parse("2026-01-01T00:00:00.000Z");
 
@@ -114,6 +116,11 @@ const server = createServer(async (req, res) => {
         return json(res, 200, publicMessage(createMessage(body)));
       }
       if (req.method === "GET" && url.pathname === "/_test/posted") return json(res, 200, { posted });
+      if (req.method === "POST" && url.pathname === "/_test/ignore-before") {
+        const body = await readBody(req);
+        ignoreBefore = body.on === true;
+        return json(res, 200, { ok: true });
+      }
       if (req.method === "POST" && url.pathname === "/_test/clear-posted") {
         posted.length = 0;
         return json(res, 200, { ok: true });
@@ -192,7 +199,7 @@ const server = createServer(async (req, res) => {
         }
         rows = rows.filter((m) => after(m, position));
       }
-      const before = url.searchParams.get("before");
+      const before = ignoreBefore ? null : url.searchParams.get("before");
       if (before) {
         // Scrollback, as on the real server: strictly older than the cursor.
         let position;

@@ -10,6 +10,9 @@
 //   Q-RUN-FAIL  : "INTERMEDIATE-RF" + read call, then HTTP 400 (the run fails after a tool call)
 //   Q-HANG      : waits STUB_OPENAI_HANG_MS (default 8000) before answering "LATE-ANSWER"
 //   Q-SLOW      : waits STUB_OPENAI_SLOW_MS (default 5000) before answering "SLOW-ANSWER"
+//   Q-EMPTY     : an empty answer, no tool calls (a turn with no text at all)
+//   Q-ECHO      : "ECHO-SENTINEL as you asked" (a plain turn that echoes what it was asked to)
+//   Q-TOOLREPLY : "TOOLREPLY-SENTINEL done" (a reply written by a turn with tools)
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -32,8 +35,11 @@ function plan(messages) {
       break;
     }
   }
-  const userText = lastUser >= 0 ? textOf(messages[lastUser].content) : "";
-  plan.lastTrigger = userText.split("\n\n").at(-1);
+  // Markers are read from the trigger only (the last paragraph): a framed
+  // history block before it can quote earlier markers.
+  const fullText = lastUser >= 0 ? textOf(messages[lastUser].content) : "";
+  const userText = fullText.split("\n\n").at(-1) ?? "";
+  plan.lastTrigger = userText;
   const toolResults = messages.slice(lastUser + 1).filter((message) => message?.role === "tool").length;
   const call = (n) => ({ id: `call_${n}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: "README.md" }) } });
   if (userText.includes("Q-TOOL-TURN")) {
@@ -41,6 +47,9 @@ function plan(messages) {
     if (toolResults === 1) return { content: "INTERMEDIATE-TWO", toolCalls: [call(2)] };
     return { content: "FINAL-ANSWER-OK" };
   }
+  if (userText.includes("Q-EMPTY")) return { content: "" };
+  if (userText.includes("Q-ECHO")) return { content: "ECHO-SENTINEL as you asked" };
+  if (userText.includes("Q-TOOLREPLY")) return { content: "TOOLREPLY-SENTINEL done" };
   if (userText.includes("Q-SLOW")) return { content: "SLOW-ANSWER", delayMs: Number(process.env.STUB_OPENAI_SLOW_MS ?? 5000) };
   if (userText.includes("Q-HANG")) return { content: "LATE-ANSWER", delayMs: Number(process.env.STUB_OPENAI_HANG_MS ?? 8000) };
   if (userText.includes("Q-RUN-FAIL")) {

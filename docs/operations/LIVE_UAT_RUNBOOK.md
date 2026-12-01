@@ -315,6 +315,18 @@ good: say the word and the sprint's commits push.
   failure and `Synapse reachable again after N failed attempt(s)` when it
   returns. The token never appears in logs, status or doctor output.
 
+  **Upgrading to the session lanes (owner and tool turns get their own
+  sessions):** if `toolSenders` was ever set, or `ownerChannels`, the plain
+  sessions from before the upgrade may hold tool output or owner context
+  from those turns, and a plain turn there would resume it. Delete the
+  connector's Pi sessions once on upgrade: stop the gateway and remove the
+  files in the Pi session directory (`pi-sessions/` in the runtime
+  directory, beside the data directory) whose names start with
+  `YWdlbnQ6ZGVmYXVsdDpzeW5hcHNl` (base64url of `agent:default:synapse`; with
+  another default agent id, decode the names, which are base64url session
+  keys, and remove the ones starting `agent:<id>:synapse`). Those
+  conversations start fresh; transcripts and memory are untouched.
+
   **Upgrading from before #191:** `allowedSenders` entries written in mixed
   case or with a leading `@` (e.g. `"Alice"`, `"@bob"`) now stop the
   connector from starting, with an error naming the lower-case form to use;
@@ -400,8 +412,10 @@ good: say the word and the sprint's commits push.
   messages from before its mention, from the thread when the mention is in
   one (its root included), otherwise from the channel, the agent's own
   earlier posts included. It pages back through the channel (up to 5 pages,
-  1000 messages) to find the mention and the thread's earlier messages; when
-  it stops before the thread's start with fewer than wanted, the block's
+  1000 messages) to find the mention and the thread's earlier messages (an
+  older Synapse server that ignores `before` gives the first page only, and
+  the log says so once); when it stops before the thread's start with fewer
+  than wanted, the block's
   header says the history is partial. In a channel's history, a reply in a
   thread is labelled `(in thread <id>)`. Each quoted message keeps its
   sender handle and time and is capped at `contextMaxChars` characters
@@ -425,14 +439,20 @@ good: say the word and the sprint's commits push.
   pi-session mode it is saved in that session with the message and replayed
   on the session's later turns. **On a turn with tools** (an owner turn, or
   a tool sender's turn) only messages from senders in `toolSenders`, the
-  agent's own posts, and the owner's posts in an owner channel are quoted;
-  every other message is replaced by the line `- (message from a sender
-  outside the trusted list omitted)`, so the model knows something was
-  there. Anyone in the channel can post, and a planted instruction must not
-  reach a turn whose tools can read the host. A turn without tools keeps
-  the full history: it has nothing to misuse. The trigger itself is still
-  the sender's own words, so a trusted sender quoting an outsider can still
-  carry text in: that residual risk stays with who you list.
+  owner's posts in an owner channel, and the agent's own posts that a turn
+  with tools wrote are quoted; every other message is replaced by the line
+  `- (message from a sender outside the trusted list omitted)`, so the
+  model knows something was there. That includes the agent's own replies
+  from plain turns: anyone in the channel can ask a plain turn to echo a
+  text, and that echo must not reach a turn whose tools can read the host.
+  The ids of the agent's posts from turns with tools are kept in
+  `<dataDir>/connectors/synapse/trusted-own-posts.json` (the newest 2000),
+  so a restart keeps them; an own post the file doesn't list (older, or
+  from before the upgrade) is omitted. A turn without tools keeps the full
+  history: it has nothing to misuse. Residual risk: the trigger itself is
+  still the trusted sender's own words, so a trusted sender who pastes an
+  outsider's text carries it in, and a tool turn's own reply that quoted an
+  outsider is trusted later. That risk stays with who you list.
 
   **Replies:** each triggered turn posts one reply built from the turn's
   final text only. Text the agent writes between tool calls is never posted
@@ -450,9 +470,16 @@ good: say the word and the sprint's commits push.
   an agent run. Each accepted mention is handed to the gateway as a turn and
   polling carries on, so a long turn in one channel doesn't stall the
   others. Up to `maxConcurrentTurns` (default 2, from 1 to 8) turns run at
-  once, each in a different session; further mentions wait in arrival order
-  and none is dropped. Turns in one session always run one at a time, in
-  arrival order. A session is one thread (every plain sender in it shares
+  once, each in a different session; further mentions wait, owner and tool
+  turns first, otherwise in arrival order. A waiting mention is not dropped
+  while the gateway runs, with these exceptions: a sender already has
+  `maxTurnsPerSender` (default 2, from 1 to 20) turns queued or running (the
+  mention is not taken, the log says so, and the sender gets one fixed
+  notice per 10 minutes, `I'm still working on your earlier requests…`);
+  100 mentions are already waiting (the oldest plain one is dropped, logged;
+  owner and tool turns are kept); a loop limit is reached while it waits
+  (skipped, logged); or the gateway stops (below). Turns in one session
+  always run one at a time, in arrival order. A session is one thread (every plain sender in it shares
   it), or one sender's top-level messages in a channel; owner and tool turns
   have their own (above). So two people mentioning the agent at the top
   level of one channel are two sessions: their turns run at the same time,
@@ -466,17 +493,25 @@ good: say the word and the sprint's commits push.
   The log line `turns: N in flight, M queued` shows the load whenever it
   changes (the status file has no field for it). `dispatchTimeoutMs` is
   deprecated: a config that sets only it still works (its value becomes
-  `turnTimeoutMs`, in its old range of 100 to 3600000) and the log says so
-  at start; with both set, `turnTimeoutMs` wins and the log says
-  `dispatchTimeoutMs` is ignored.
+  `turnTimeoutMs`) and the log says so at start. Before `turnTimeoutMs` it
+  never aborted a run, so a value under 10000 is raised to 10000 (with a
+  log line) rather than becoming a short kill. With both set,
+  `turnTimeoutMs` wins and the log says `dispatchTimeoutMs` is ignored.
 
-  **What a gateway crash loses:** a mention's id is recorded and the cursor
-  moves past it as soon as it is handed to the gateway, so it is never
-  answered twice. If the gateway process dies while a turn is running or
-  waiting, that turn's reply is lost: the fixed reply can't be posted
-  because the process that would post it is gone, and after the restart the
-  message is not read again, because its id is recorded and the cursor has
-  moved past it. Ask again in the channel.
+  **What a stop, restart, redeploy or crash loses:** a mention's id is
+  recorded and the cursor moves past it as soon as it is handed to the
+  gateway, so it is never answered twice, and it is not read again after
+  the gateway comes back. So a turn that is running or waiting when the
+  gateway stops never gets its real answer. That covers a plain restart, a
+  redeploy (`docker compose up` recreating the container with a new image),
+  and a restart from the Console (the gateway exits with 75 and is started
+  again). On such an orderly stop the connector posts the fixed no-answer
+  reply (`@sender I couldn't produce a reply to this…`) to every turn still
+  running or waiting, best effort within 5 seconds in all, and logs which
+  ones it couldn't reach; a real answer that finishes afterwards in that
+  process is not posted. A hard kill (SIGKILL, an out-of-memory kill, a
+  crash, power loss) posts nothing: those turns stay silent. Either way, ask
+  again in the channel.
 
   **Docker:** `baseUrl` is plain config, so a gateway in a container reaches
   a Synapse server on the LAN by its LAN address (e.g.

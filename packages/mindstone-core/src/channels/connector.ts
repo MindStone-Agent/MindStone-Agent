@@ -50,11 +50,14 @@ export type ConnectorInboundMessage = {
 
 /**
  * One quoted earlier message. `senderId` is the sender as the connector
- * verified it (the same form as an inbound senderId), and `fromSelf` marks the
- * agent's own posts: on a turn with tools, only messages from trusted senders
- * are quoted (trustConnectorContextForToolTurn), and a message without a
- * senderId is never trusted. `omitted` replaces the message with one fixed
- * line saying something was there.
+ * verified it (the same form as an inbound senderId). `fromSelf` marks the
+ * agent's own posts, and `trustedSelf` the ones the connector knows a turn
+ * WITH tools wrote (an owner or tool-sender turn): on a turn with tools only
+ * trusted senders' messages are quoted (trustConnectorContextForToolTurn).
+ * An own post is trusted only with trustedSelf, never by its sender id: a
+ * plain turn can be asked to echo anything. A message without a senderId is
+ * never trusted. `omitted` replaces the message with one fixed line saying
+ * something was there.
  */
 export type ConnectorContextMessage = {
   sender: string;
@@ -62,6 +65,7 @@ export type ConnectorContextMessage = {
   text: string;
   senderId?: string;
   fromSelf?: boolean;
+  trustedSelf?: boolean;
   omitted?: boolean;
   /** In a channel's history, the thread a reply belongs to (its id), so the agent can tell threads apart. */
   thread?: string;

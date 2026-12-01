@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
@@ -588,7 +588,23 @@ async function acquirePiSessionCrossProcessLock(
       closeSync(fd);
       fd = undefined;
       heldPiSessionLockFiles.add(lockFile);
+      // Heartbeat: keep the lock's mtime fresh while it is held, so the
+      // age rule (staleMs, 10 minutes by default) can't take a live lock
+      // from a long turn. Touched only while the file still holds our token.
+      const heartbeat = staleMs > 0
+        ? setInterval(() => {
+            if (readLockToken(lockFile) !== token) return;
+            try {
+              const now = new Date();
+              utimesSync(lockFile, now, now);
+            } catch {
+              // gone or unwritable: the next acquirer's rules decide
+            }
+          }, Math.max(50, Math.floor(staleMs / 4)))
+        : undefined;
+      heartbeat?.unref?.();
       return () => {
+        if (heartbeat) clearInterval(heartbeat);
         heldPiSessionLockFiles.delete(lockFile);
         if (readLockToken(lockFile) !== token) return;
         try {
