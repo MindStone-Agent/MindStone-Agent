@@ -470,16 +470,24 @@ good: say the word and the sprint's commits push.
   an agent run. Each accepted mention is handed to the gateway as a turn and
   polling carries on, so a long turn in one channel doesn't stall the
   others. Up to `maxConcurrentTurns` (default 2, from 1 to 8) turns run at
-  once, each in a different session; further mentions wait, owner and tool
-  turns first, otherwise in arrival order. A waiting mention is not dropped
-  while the gateway runs, with these exceptions: a sender already has
-  `maxTurnsPerSender` (default 2, from 1 to 20) turns queued or running (the
-  mention is not taken, the log says so, and the sender gets one fixed
-  notice per 10 minutes, `I'm still working on your earlier requests…`);
-  100 mentions are already waiting (the oldest plain one is dropped, logged;
-  owner and tool turns are kept); a loop limit is reached while it waits
-  (skipped, logged); or the gateway stops (below). Turns in one session
-  always run one at a time, in arrival order. A session is one thread (every plain sender in it shares
+  once, each in a different session; one sender's turns hold at most
+  `maxConcurrentTurns` minus one of them (when there is more than one), so
+  another sender can always start. Further mentions wait, owner and tool
+  turns first, otherwise in arrival order; a plain mention has no wait
+  limit while owner or tool turns keep arriving ahead of it. A waiting
+  mention is not dropped while the gateway runs, with these exceptions: a
+  sender already has `maxTurnsPerSender` (default 2, from 1 to 20) turns
+  queued or running (the mention is not taken and the log says so; a human
+  sender gets one fixed notice per 10 minutes, `I'm still working on your
+  earlier requests…`, human senders only, since a notice to an agent would
+  only feed a loop); 100 mentions are already waiting (the oldest plain one
+  is dropped, logged; when all 100 are owner or tool turns, the new mention
+  is refused instead, logged, and none of them is dropped); a loop limit is
+  reached while it waits (skipped, logged); or the gateway stops (below).
+  The busy notice and the no-answer reply at stop never count against the
+  loop limits, and under `sendPolicy: "approval_required"` neither is
+  posted (the log says so). Turns in one session always run one at a time,
+  in arrival order. A session is one thread (every plain sender in it shares
   it), or one sender's top-level messages in a channel; owner and tool turns
   have their own (above). So two people mentioning the agent at the top
   level of one channel are two sessions: their turns run at the same time,
@@ -505,11 +513,15 @@ good: say the word and the sprint's commits push.
   gateway stops never gets its real answer. That covers a plain restart, a
   redeploy (`docker compose up` recreating the container with a new image),
   and a restart from the Console (the gateway exits with 75 and is started
-  again). On such an orderly stop the connector posts the fixed no-answer
-  reply (`@sender I couldn't produce a reply to this…`) to every turn still
-  running or waiting, best effort within 5 seconds in all, and logs which
-  ones it couldn't reach; a real answer that finishes afterwards in that
-  process is not posted. A hard kill (SIGKILL, an out-of-memory kill, a
+  again). On such an orderly stop the connector logs `stopping with N
+  turn(s) running or queued; posting the no-answer reply`, then posts the
+  fixed no-answer reply (`@sender I couldn't produce a reply to this…`) to
+  every turn still running or waiting that hasn't already had its real
+  answer, best effort within 5 seconds in all, and logs how many it posted
+  and which it couldn't; a real answer that finishes afterwards in that
+  process is not posted. The gateway allows 10 seconds for its whole
+  shutdown, and `mindstone gateway stop` / `restart` wait 11 seconds before
+  forcing it, so this isn't cut short. A hard kill (SIGKILL, an out-of-memory kill, a
   crash, power loss) posts nothing: those turns stay silent. Either way, ask
   again in the channel.
 

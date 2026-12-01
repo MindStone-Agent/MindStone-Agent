@@ -9,26 +9,35 @@ export const CONNECTOR_CONTEXT_MAX_TOTAL_CHARS = 12_000;
 const OPEN_MARKER = "[Earlier messages";
 const CLOSE_MARKER = "[End of earlier messages]";
 
+/** Invisible characters by Unicode property, not by list: format, default-ignorable, variation selectors. */
+const INVISIBLE_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}]/gu;
+const ASCII_MAX = "\u007f";
+
 /**
- * Quoted text on one line, unable to pass for a framing marker. Structural,
- * not a phrase match (a phrase list misses double spaces, tabs, NBSP and
- * lookalikes): zero-width, bidi-control and other invisible characters
- * (soft hyphen, variation selectors, tag characters) are removed; line
- * breaks, control characters and every kind of whitespace (NBSP and the
- * U+2000 range included) become one space, so no quoted text starts a line
- * of its own; and every square bracket, ASCII, fullwidth or a lookalike,
- * becomes a parenthesis, so quoted text can't contain the "[" that every
- * marker starts with.
+ * Quoted text on one line, unable to pass for a framing marker. Structural
+ * and by Unicode property, not a phrase or character list (lists always miss
+ * a lookalike):
+ * - every format (Cf), default-ignorable and variation-selector character is
+ *   removed, except a zero-width joiner or non-joiner between two non-ASCII
+ *   characters, where Persian, Indic scripts and emoji sequences need them
+ *   (the same rule the skill-proposal check uses);
+ * - line breaks, control characters and every kind of whitespace become one
+ *   space, so no quoted text starts a line of its own;
+ * - every opening bracket (Ps) becomes "(" and every closing one (Pe) ")",
+ *   so quoted text can't contain the "[" that every marker starts with, nor
+ *   any lookalike of it.
  */
 function neutralize(text: string): string {
   return text
-    // Invisible characters: zero-width, bidi controls, soft hyphen, the
-    // Mongolian vowel separator, variation selectors and tag characters.
-    .replace(/[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff]|[\u{e0000}-\u{e007f}]/gu, "")
+    .replace(INVISIBLE_RE, (char: string, offset: number, whole: string) => {
+      if (char !== "\u200c" && char !== "\u200d") return "";
+      const before = whole[offset - 1];
+      const after = whole[offset + 1];
+      return before !== undefined && after !== undefined && before > ASCII_MAX && after > ASCII_MAX ? char : "";
+    })
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+/g, " ")
-    // Square brackets and their lookalikes: ASCII, fullwidth, ⟦ 【 ﹝ ⁅ 〔 〘 〚.
-    .replace(/[[\uff3b\u27e6\u3010\ufe5d\u2045\u3014\u3018\u301a]/g, "(")
-    .replace(/[\]\uff3d\u27e7\u3011\ufe5e\u2046\u3015\u3019\u301b]/g, ")")
+    .replace(/\p{Ps}/gu, "(")
+    .replace(/\p{Pe}/gu, ")")
     .trim();
 }
 

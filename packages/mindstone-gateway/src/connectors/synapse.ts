@@ -7,6 +7,7 @@ import {
   connectorDataDir,
   connectorSessionKey,
   evaluateConnectorAccess,
+  resolveConnectorSendPolicy,
   isConnectorOwnerTurn,
   isConnectorToolSender,
   CONNECTOR_NO_ANSWER_REPLY,
@@ -146,14 +147,16 @@ export type SynapseConnectorConfig = {
   turnTimeoutMs: number;
   /**
    * Turns that may run at once, each in a different session. Further
-   * mentions wait in arrival order; none is dropped. Turns in one session
-   * always run one at a time, in arrival order.
+   * mentions wait (owner and tool turns first, otherwise in arrival order);
+   * one sender's turns hold at most maxConcurrentTurns - 1 of the slots
+   * (when there is more than one), so another sender can always start.
+   * Turns in one session always run one at a time, in arrival order.
    */
   maxConcurrentTurns: number;
   /**
    * Turns one sender may have queued or running at once. A mention past it is
-   * not taken (logged), and the sender gets one fixed notice per window, so
-   * one allowed sender can't fill every slot.
+   * not taken (logged); a human sender gets one fixed notice per window (an
+   * agent sender none: a notice would only feed an agent loop).
    */
   maxTurnsPerSender: number;
   /** A reply starts with "@<sender> " unless it already mentions the sender, so the sender is notified. */
@@ -932,6 +935,20 @@ const trustedOwnPosts = new SynapseTrustedOwnPosts();
 /** Message ids that got the no-answer reply because the connector stopped; a later reply to them is not posted. */
 const answeredAtStop = new Set<string>();
 
+/** Message ids that already got a real reply (newest kept); the no-answer reply at stop skips them. */
+const answeredReplies = new Set<string>();
+const ANSWERED_REPLIES_KEEP = 5_000;
+
+function rememberAnswered(messageId: string | undefined): void {
+  if (!messageId) return;
+  answeredReplies.delete(messageId);
+  answeredReplies.add(messageId);
+  if (answeredReplies.size > ANSWERED_REPLIES_KEEP) {
+    const oldest = answeredReplies.values().next().value;
+    if (oldest !== undefined) answeredReplies.delete(oldest);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Durable cursor state
 // ---------------------------------------------------------------------------
@@ -1064,8 +1081,12 @@ function startPoller(params: {
   /** The Gateway config, for the session key turns are ordered by. */
   gatewayConfig: ConnectorContext["config"];
   onMessage: (message: ConnectorInboundMessage) => Promise<void>;
-  /** Posts a fixed reply to an inbound message (the busy notice, the no-answer reply at stop) through sendOutbound. */
-  notify: (inbound: ConnectorInboundMessage, text: string, options?: { atStop?: boolean }) => Promise<void>;
+  /**
+   * Posts a fixed reply to an inbound message (the busy notice, the no-answer
+   * reply at stop). Resolves true only when something was actually posted.
+   * Fixed replies never count against the loop budgets.
+   */
+  notify: (inbound: ConnectorInboundMessage, text: string, options?: { atStop?: boolean }) => Promise<boolean>;
 }): ConnectorInboundHandle {
   const { config, chain, senders, access, onMessage } = params;
   let token = params.token;
@@ -1117,7 +1138,7 @@ function startPoller(params: {
         const seen = new Set(pages.map((entry) => entry.id));
         const repeated = n > 0 && page.messages.some((entry) => seen.has(entry.id));
         if (repeated) {
-          if (!pagingRepeatLogged) log(`#${slug}: the server returned a page already seen when paging history back (it may not support \`before\`); using the first page only`);
+          if (!pagingRepeatLogged) log(`#${slug}: the server returned a page already seen when paging history back (it may not support \`before\`); stopped paging there and kept the ${pages.length} message(s) already fetched`);
           pagingRepeatLogged = true;
           break;
         }
@@ -1211,10 +1232,15 @@ function startPoller(params: {
   const waiting: QueuedTurn[] = [];
   const running = new Set<QueuedTurn>();
   const busySessions = new Set<string>();
+  /** Turns running per sender: at most maxConcurrentTurns - 1 each when there is more than one slot. */
+  const runningBySender = new Map<string, number>();
+  const runningCapPerSender = config.maxConcurrentTurns > 1 ? config.maxConcurrentTurns - 1 : 1;
   /** Turns queued or running per sender (maxTurnsPerSender). */
   const senderLoad = new Map<string, number>();
   /** When each sender was last told they're past maxTurnsPerSender. */
   const busyNoticeAt = new Map<string, number>();
+  /** Senders whose busy notice is being posted right now (so a burst doesn't post several). */
+  const busyNoticePending = new Set<string>();
   let lastLoad = "0/0";
 
   const addLoad = (sender: string, delta: number) => {
@@ -1254,6 +1280,7 @@ function startPoller(params: {
   const startTurn = (turn: QueuedTurn) => {
     running.add(turn);
     busySessions.add(turn.sessionKey);
+    runningBySender.set(turn.sender, (runningBySender.get(turn.sender) ?? 0) + 1);
     let released = false;
     let backstop: ReturnType<typeof setTimeout> | undefined;
     const release = () => {
@@ -1262,6 +1289,9 @@ function startPoller(params: {
       clearTimeout(backstop);
       running.delete(turn);
       busySessions.delete(turn.sessionKey);
+      const left = (runningBySender.get(turn.sender) ?? 1) - 1;
+      if (left > 0) runningBySender.set(turn.sender, left);
+      else runningBySender.delete(turn.sender);
       addLoad(turn.sender, -1);
       pump();
     };
@@ -1271,7 +1301,6 @@ function startPoller(params: {
       // see the replies posted while it waited (they come after its
       // trigger); the session itself carries those. fetchContext never throws.
       if (config.contextMessages > 0) turn.inbound.context = await fetchContext(turn.message, turn.slug);
-      if (released) return;
       // The slot backstop starts after the fetch (up to 5 history pages),
       // so a slow history fetch can't eat into the turn's own time.
       const graceMs = Math.min(TURN_RELEASE_GRACE_MS, config.turnTimeoutMs);
@@ -1286,14 +1315,25 @@ function startPoller(params: {
       .finally(release);
   };
 
-  /** Starts every waiting turn that may start now: owner and tool turns first, then the rest, each oldest first. */
+  /**
+   * Starts every waiting turn that may start now: owner and tool turns
+   * first, then the rest, each oldest first. A sender already running
+   * runningCapPerSender turns waits; so does every later turn in that
+   * turn's session (blocked below), so a session never runs out of order.
+   */
   function pump(): void {
     if (stopped) return;
     for (const pass of [true, false]) {
+      const blocked = new Set<string>();
       for (let i = 0; i < waiting.length && running.size < config.maxConcurrentTurns; ) {
         const turn = waiting[i]!;
-        if (turn.priority !== pass || busySessions.has(turn.sessionKey)) {
-          i += 1; // another pass's turn, or an earlier turn in this session is running
+        if (turn.priority !== pass || busySessions.has(turn.sessionKey) || blocked.has(turn.sessionKey)) {
+          i += 1; // another pass's turn, or an earlier turn in this session is running or waiting
+          continue;
+        }
+        if ((runningBySender.get(turn.sender) ?? 0) >= runningCapPerSender) {
+          blocked.add(turn.sessionKey); // this sender holds its share of the slots; later turns in the session stay behind
+          i += 1;
           continue;
         }
         waiting.splice(i, 1);
@@ -1309,13 +1349,19 @@ function startPoller(params: {
     const sender = inbound.senderId ?? "";
     const load = senderLoad.get(sender) ?? 0;
     if (load >= config.maxTurnsPerSender) {
-      log(`@${sender} already has ${load} turn(s) queued or running (maxTurnsPerSender ${config.maxTurnsPerSender}); message ${message.id} in #${slug} is not taken`);
+      const human = message.senderKind === "human";
+      log(`@${sender} already has ${load} turn(s) queued or running (maxTurnsPerSender ${config.maxTurnsPerSender}); message ${message.id} in #${slug} is not taken${human ? "" : " (an agent sender: no notice)"}`);
+      // Human senders only: a notice to an agent would only feed a loop.
       const last = busyNoticeAt.get(sender) ?? 0;
-      if (Date.now() - last >= SENDER_BUSY_NOTICE_WINDOW_MS) {
-        busyNoticeAt.set(sender, Date.now());
-        void params.notify(inbound, SYNAPSE_SENDER_BUSY_NOTICE).catch((error) =>
-          log(`could not post the busy notice to @${sender} (${error instanceof Error ? error.message : String(error)})`),
-        );
+      if (human && Date.now() - last >= SENDER_BUSY_NOTICE_WINDOW_MS && !busyNoticePending.has(sender)) {
+        busyNoticePending.add(sender);
+        void params
+          .notify(inbound, SYNAPSE_SENDER_BUSY_NOTICE)
+          .then((posted) => {
+            if (posted) busyNoticeAt.set(sender, Date.now()); // the window starts only when a notice actually went out
+          })
+          .catch((error) => log(`could not post the busy notice to @${sender} (${error instanceof Error ? error.message : String(error)})`))
+          .finally(() => busyNoticePending.delete(sender));
       }
       return;
     }
@@ -1325,14 +1371,14 @@ function startPoller(params: {
       isConnectorToolSender({ config: params.gatewayConfig, connectorId: CONNECTOR_ID, message: inbound });
     if (waiting.length >= MAX_WAITING_TURNS) {
       const oldestPlain = waiting.findIndex((turn) => !turn.priority);
-      if (oldestPlain < 0 && !priority) {
+      if (oldestPlain < 0) {
+        // Every waiting turn is an owner or tool turn: none is dropped; the new one is refused.
         log(`${waiting.length} mentions are already waiting, all owner or tool turns; message ${message.id} in #${slug} is not taken`);
         return;
       }
-      const dropAt = oldestPlain >= 0 ? oldestPlain : 0;
-      const [dropped] = waiting.splice(dropAt, 1);
+      const [dropped] = waiting.splice(oldestPlain, 1);
       addLoad(dropped!.sender, -1);
-      log(`${MAX_WAITING_TURNS} mentions were waiting; the oldest${dropped!.priority ? "" : " plain"} one (message ${dropped!.inbound.messageId} in #${dropped!.slug}) is dropped`);
+      log(`${MAX_WAITING_TURNS} mentions were waiting; the oldest plain one (message ${dropped!.inbound.messageId} in #${dropped!.slug}) is dropped`);
     }
     addLoad(sender, 1);
     waiting.push({ inbound, message, slug, sessionKey, sender, priority });
@@ -1575,33 +1621,44 @@ function startPoller(params: {
       const unfinished = [...running, ...waiting];
       waiting.length = 0;
       if (!unfinished.length) return;
+      // Logged first, so a stop cut short still says what it was doing.
+      log(`stopping with ${unfinished.length} turn(s) running or queued; posting the no-answer reply`);
       const deadline = Date.now() + STOP_FALLBACK_BUDGET_MS;
       let posted = 0;
+      let alreadyAnswered = 0;
       const skipped: string[] = [];
       for (const turn of unfinished) {
         const id = turn.inbound.messageId ?? "";
-        const left = deadline - Date.now();
-        if (left <= 0) {
-          skipped.push(id);
+        if (id && answeredReplies.has(id)) {
+          alreadyAnswered += 1; // its real reply already went out
           continue;
         }
-        if (id) answeredAtStop.add(id);
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          skipped.push(`${id} (out of time)`);
+          continue;
+        }
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          await Promise.race([
+          const sent = await Promise.race([
             params.notify(turn.inbound, CONNECTOR_NO_ANSWER_REPLY, { atStop: true }),
-            new Promise((_, reject) => {
+            new Promise<boolean>((_, reject) => {
               timer = setTimeout(() => reject(new Error("out of time")), left);
             }),
           ]);
-          posted += 1;
+          if (sent) {
+            posted += 1;
+            if (id) answeredAtStop.add(id); // a later real reply to it from this process is not posted
+          } else {
+            skipped.push(`${id} (not posted)`);
+          }
         } catch (error) {
           skipped.push(`${id} (${error instanceof Error ? error.message : String(error)})`);
         } finally {
           clearTimeout(timer);
         }
       }
-      log(`stopping with ${unfinished.length} turn(s) running or queued: posted the no-answer reply for ${posted}${skipped.length ? `; not posted for ${skipped.length}: ${skipped.join(", ")}` : ""}`);
+      log(`stopped with ${unfinished.length} turn(s) running or queued: posted the no-answer reply for ${posted}${alreadyAnswered ? `; ${alreadyAnswered} already answered` : ""}${skipped.length ? `; not posted for ${skipped.length}: ${skipped.join(", ")}` : ""}`);
     },
   };
 }
@@ -1618,6 +1675,80 @@ export function synapseTurnSessionKey(gatewayConfig: ConnectorContext["config"],
 
 /** Posted (once per sender per window) when a sender is past maxTurnsPerSender. */
 export const SYNAPSE_SENDER_BUSY_NOTICE = "I'm still working on your earlier requests, so I didn't take this one. Please ask again once one of them is answered.";
+
+
+/**
+ * Posts one reply (the connector's only send path). Returns the ids of the
+ * messages actually posted: empty when the reply was refused (a loop limit,
+ * or a mention that already got the no-answer reply at stop). Fixed replies
+ * (metadata.fixedNotice: the busy notice, the no-answer reply at stop) never
+ * count against the loop budgets and never mark a mention answered.
+ */
+async function postSynapseReply(ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<string[]> {
+  const config = active?.config ?? requireConfig(ctx);
+  const chain = active?.chain;
+  const senders = active?.senders;
+  const channel = message.chatId ? normalizeSynapseChannel(message.chatId) : undefined;
+  if (!channel) throw new Error("Synapse outbound requires the channel slug (chatId)");
+  if (!config.channels.includes(channel)) throw new Error(`Synapse outbound refused: #${channel} is not in channels.synapse.channels`);
+  // A mention that got the no-answer reply when the connector stopped gets
+  // nothing more from this process (its run may still finish meanwhile).
+  if (message.inReplyToMessageId && answeredAtStop.has(message.inReplyToMessageId) && message.metadata?.answeredAtStop !== true) {
+    log(`a reply to ${message.inReplyToMessageId} was not posted: it already got the no-answer reply when the connector stopped`);
+    return [];
+  }
+  const token = readSynapseToken(config.tokenFile);
+  if (!token.ok) throw new Error(token.error);
+  rememberToken(token.token);
+
+  const key = chain?.keyFor({ channel, messageId: message.inReplyToMessageId ?? "", threadId: message.threadId, replyTo: message.inReplyToMessageId });
+  // Both limits are for autonomous replies, to an agent's message. A reply
+  // to a human's message is never blocked: two overlapping human-triggered
+  // runs in one thread both post. A reply whose trigger this run didn't
+  // poll (a restart, a proactive send) is still checked.
+  const toHuman = senders?.senderOf(message.inReplyToMessageId)?.agent === false;
+  if (!toHuman && chain && key && !chain.canReply(key)) {
+    log(`chain limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
+    return [];
+  }
+  if (!toHuman && senders && !senders.canReplyToId(message.inReplyToMessageId)) {
+    log(`sender limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
+    return [];
+  }
+
+  // The sender is known only for a message this run polled; a proactive send
+  // (or a reply queued before a restart) is posted as written. The mention
+  // goes in before splitting, so only the first part carries it.
+  const text = config.mentionSenderInReply
+    ? synapseMentionSender(message.text, senders?.senderOf(message.inReplyToMessageId)?.sender, config.handle)
+    : message.text;
+  const posted: string[] = [];
+  try {
+    for (const body of splitSynapseBody(text)) {
+      const result = await postMessage(config, token.token, {
+        channel,
+        body,
+        threadId: message.threadId,
+        replyTo: message.inReplyToMessageId,
+      });
+      if (result.id) posted.push(result.id);
+    }
+  } catch (error) {
+    // The queue retries a throw; the message carries status and path, never the token.
+    throw new Error(redactSynapseSecrets(error instanceof Error ? error.message : String(error)));
+  }
+  // A fixed reply (the busy notice, the no-answer reply at stop) is not an
+  // answer: it spends no loop budget and doesn't mark the mention answered.
+  if (message.metadata?.fixedNotice !== true && posted.length > 0) {
+    if (chain && key) chain.recordReply(key, posted);
+    senders?.recordReplyTo(message.inReplyToMessageId);
+    rememberAnswered(message.inReplyToMessageId);
+  }
+  // A reply a turn WITH tools wrote (the Gateway marks it): its posts may be
+  // quoted in later tool turns. Every other own post stays untrusted.
+  if (message.metadata?.toolTurn === true) trustedOwnPosts.add(posted);
+  return posted;
+}
 
 // ---------------------------------------------------------------------------
 // Connector
@@ -1663,6 +1794,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
     const chain = new SynapseChainLimit(config.chainLimitPerThread);
     const senders = new SynapseSenderLimit(config.chainLimitPerSender);
     active = { config, chain, senders };
+    const sendPolicy = resolveConnectorSendPolicy({ connectorDefault: SYNAPSE_CONNECTOR.defaultSendPolicy, channelConfig: ctx.channelConfig });
     if (synapseAllowsNobody(ctx.channelConfig)) {
       log('allowedSenders is empty, so no mentions will be answered (access fails closed); list the sender handles, or ["*"] for everyone in the channels');
     }
@@ -1674,14 +1806,22 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
       access: connectorAccessPolicyFromChannelConfig(ctx.channelConfig),
       gatewayConfig: ctx.config,
       onMessage,
-      notify: (inbound, text, options) =>
-        SYNAPSE_CONNECTOR.sendOutbound(ctx, {
+      notify: async (inbound, text, options) => {
+        // Under approval_required nothing is posted without a decision: the
+        // fixed replies are skipped too (said in the log).
+        if (sendPolicy === "approval_required") {
+          log(`sendPolicy is approval_required, so the ${options?.atStop ? "no-answer reply at stop" : "busy notice"} to message ${inbound.messageId ?? "(unknown)"} is not posted`);
+          return false;
+        }
+        const posted = await postSynapseReply(ctx, {
           text,
           chatId: inbound.chatId,
           threadId: inbound.threadId,
           inReplyToMessageId: inbound.messageId,
-          metadata: { ...(inbound.chatType ? { chatType: inbound.chatType } : {}), ...(options?.atStop ? { answeredAtStop: true } : {}) },
-        }),
+          metadata: { ...(inbound.chatType ? { chatType: inbound.chatType } : {}), fixedNotice: true, ...(options?.atStop ? { answeredAtStop: true } : {}) },
+        });
+        return posted.length > 0;
+      },
     });
     trustedOwnPosts.reload();
     return {
@@ -1693,63 +1833,7 @@ export const SYNAPSE_CONNECTOR: MindStoneConnector = {
   },
 
   async sendOutbound(ctx, message: ConnectorOutboundMessage): Promise<void> {
-    const config = active?.config ?? requireConfig(ctx);
-    const chain = active?.chain;
-    const senders = active?.senders;
-    const channel = message.chatId ? normalizeSynapseChannel(message.chatId) : undefined;
-    if (!channel) throw new Error("Synapse outbound requires the channel slug (chatId)");
-    if (!config.channels.includes(channel)) throw new Error(`Synapse outbound refused: #${channel} is not in channels.synapse.channels`);
-    // A mention that got the no-answer reply when the connector stopped gets
-    // nothing more from this process (its run may still finish meanwhile).
-    if (message.inReplyToMessageId && answeredAtStop.has(message.inReplyToMessageId) && message.metadata?.answeredAtStop !== true) {
-      log(`a reply to ${message.inReplyToMessageId} was not posted: it already got the no-answer reply when the connector stopped`);
-      return;
-    }
-    const token = readSynapseToken(config.tokenFile);
-    if (!token.ok) throw new Error(token.error);
-    rememberToken(token.token);
-
-    const key = chain?.keyFor({ channel, messageId: message.inReplyToMessageId ?? "", threadId: message.threadId, replyTo: message.inReplyToMessageId });
-    // Both limits are for autonomous replies, to an agent's message. A reply
-    // to a human's message is never blocked: two overlapping human-triggered
-    // runs in one thread both post. A reply whose trigger this run didn't
-    // poll (a restart, a proactive send) is still checked.
-    const toHuman = senders?.senderOf(message.inReplyToMessageId)?.agent === false;
-    if (!toHuman && chain && key && !chain.canReply(key)) {
-      log(`chain limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
-      return;
-    }
-    if (!toHuman && senders && !senders.canReplyToId(message.inReplyToMessageId)) {
-      log(`sender limit reached in #${channel}; a queued reply to ${message.inReplyToMessageId ?? "(unknown)"} was not posted`);
-      return;
-    }
-
-    // The sender is known only for a message this run polled; a proactive send
-    // (or a reply queued before a restart) is posted as written. The mention
-    // goes in before splitting, so only the first part carries it.
-    const text = config.mentionSenderInReply
-      ? synapseMentionSender(message.text, senders?.senderOf(message.inReplyToMessageId)?.sender, config.handle)
-      : message.text;
-    const posted: string[] = [];
-    try {
-      for (const body of splitSynapseBody(text)) {
-        const result = await postMessage(config, token.token, {
-          channel,
-          body,
-          threadId: message.threadId,
-          replyTo: message.inReplyToMessageId,
-        });
-        if (result.id) posted.push(result.id);
-      }
-    } catch (error) {
-      // The queue retries a throw; the message carries status and path, never the token.
-      throw new Error(redactSynapseSecrets(error instanceof Error ? error.message : String(error)));
-    }
-    if (chain && key) chain.recordReply(key, posted);
-    senders?.recordReplyTo(message.inReplyToMessageId);
-    // A reply a turn WITH tools wrote (the Gateway marks it): its posts may be
-    // quoted in later tool turns. Every other own post stays untrusted.
-    if (message.metadata?.toolTurn === true) trustedOwnPosts.add(posted);
+    await postSynapseReply(ctx, message);
   },
 
   async probe(ctx) {
