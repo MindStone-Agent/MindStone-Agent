@@ -91,7 +91,7 @@ import {
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
 } from "@mindstone-agent/core";
-import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, calendarProviderFromContext, formatUpcomingEvents } from "@mindstone-agent/gateway";
+import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
 
 type Command = "chat" | "tui" | "config" | "onboard" | "reset" | "auth" | "gateway" | "identity" | "persona" | "skill" | "kb" | "packs" | "channels" | "approvals" | "calendar" | "status" | "doctor" | "memory" | "help";
@@ -993,11 +993,17 @@ function startManagedGateway(): GatewayManagedState {
   }
 }
 
+/** How long `gateway stop` / `restart` waits before SIGKILL: the gateway's shutdown cap plus a second. */
+export const GATEWAY_STOP_WAIT_MS = SHUTDOWN_CAP_MS + 1_000;
+
 async function stopManagedGateway(options: { force?: boolean } = {}): Promise<GatewayManagedState> {
   const state = getManagedGatewayState();
   if (!state.pid || !state.running) return state;
   process.kill(state.pid, options.force ? "SIGKILL" : "SIGTERM");
-  const deadline = Date.now() + 5000;
+  // The gateway's own shutdown cap plus a second: an orderly stop (connectors
+  // posting their no-answer replies, in-flight work finishing) is never cut
+  // short by this SIGKILL.
+  const deadline = Date.now() + GATEWAY_STOP_WAIT_MS;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
     if (!isProcessRunning(state.pid)) break;

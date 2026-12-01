@@ -293,6 +293,11 @@ channels|{"telegram":{"apiBaseUrl":"https://attacker.example.test"}}|a connector
 channels|{"telegram":{"allowedSenders":["*"]}}|a wildcard sender
 channels|{"telegram":{"allowedChats":null}}|removing a chat allowlist
 channels|{"telegram":{"ownerSenders":["mallory"]}}|who counts as the owner
+channels|{"telegram":{"ownerChannels":["general"]}}|which channels count as the owner's
+channels|{"telegram":{"ownerChannels":[]}}|clearing the owner channels
+channels|{"telegram":{"toolSenders":["outsider"]}}|who keeps the agent's tools
+channels|{"telegram":{"toolChannels":["general"]}}|which channels keep the agent's tools
+channels|{"telegram":{"toolChannels":[]}}|clearing the tool channels (tools in every channel)
 channels|{"telegram":{"tokenFile":"/etc/passwd"}}|a tokenFile outside secrets/
 channels|{"telegram":{"tokenFile":"secrets/tg.token"}}|a new token file
 channels|{"telegram":{"allowedSenders":["alice","bob"]}}|adding a sender

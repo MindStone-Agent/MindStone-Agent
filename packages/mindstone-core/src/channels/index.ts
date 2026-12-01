@@ -4,6 +4,7 @@ export * from "./connector.js";
 export * from "./credentials.js";
 export * from "./access.js";
 export * from "./session.js";
+export * from "./context.js";
 export * from "./queue.js";
 export * from "./runtime-status.js";
 export * from "./approval.js";

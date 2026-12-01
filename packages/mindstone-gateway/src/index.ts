@@ -31,6 +31,7 @@ import { PiMindStoneProvider, piProviderCredential, piProviderCredentialType, se
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
+import { PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
@@ -62,6 +63,8 @@ export {
   disablePiCacheWarmingUnlessSet,
   buildPiSessionResourceLoaderOptions,
   PiSessionExecutor,
+  piSessionFinalText,
+  PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY,
   repairPiSessionFileTailIfNeeded,
   withPiSessionFileLock,
   type PiSessionEventCallback,
@@ -105,6 +108,7 @@ export {
   synapseAllowsNobody,
   synapseMentionSender,
   synapseMentionedHandles,
+  synapseContextFromPage,
   synapseMessageToInbound,
   synapseRequest,
   type SynapseConnectorConfig,
@@ -208,7 +212,11 @@ import {
   readConnectorRuntimeStatus,
   resolveConnectorCredential,
   shouldTriggerConnectorReply,
-  isConnectorOwnerMessage,
+  isConnectorOwnerTurn,
+  isConnectorToolSender,
+  trustConnectorContextForToolTurn,
+  formatConnectorContextBlock,
+  CONNECTOR_NO_ANSWER_REPLY,
   writeConnectorRuntimeStatus,
   type ConnectorContext,
   type ConnectorInboundHandle,
@@ -548,8 +556,9 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
 }
 
 /**
- * Who a route answers (#61, #70). "owner": the owner's own surfaces and
- * verified direct messages. "non_owner": group/channel turns, other senders,
+ * Who a route answers (#61, #70). "owner": the owner's own surfaces,
+ * verified direct messages, and the owner's turns in a connector's
+ * ownerChannels. "non_owner": other group/channel turns, other senders,
  * unverified senders. "tenant": an App Engine run scoped to an app, tenant or
  * user; it gets the non-owner treatment for the owner's context (no USER.md,
  * memory index, private invariants or handoff) but keeps its scoped recall.
@@ -563,10 +572,17 @@ type RouteAudience = "owner" | "non_owner" | "tenant";
  * templates (a `/name` message would expand the owner's), context files or
  * built-in tools. MindStone's own pruning/compaction extensions still
  * run.
+ *
+ * `toolsAllowed` (a connector's toolSenders) gives a non-owner turn back the
+ * configured built-in tools and skills, and nothing else: discovered and
+ * extra extensions stay off, because the MindStone adapter extension injects
+ * USER.md and the owner's recall; prompt templates and context files stay
+ * off too. The owner always has tools.
  */
 export function piSessionRunnerOptions(
   config: MindStoneConfig | undefined,
   audience: RouteAudience,
+  toolsAllowed = false,
 ): ConstructorParameters<typeof PiSessionAgentRunner>[0] {
   const paths = runtimePathsFromEnv();
   const options: ConstructorParameters<typeof PiSessionAgentRunner>[0] = {
@@ -594,12 +610,12 @@ export function piSessionRunnerOptions(
     ...options,
     noDiscoveredExtensions: true,
     additionalExtensionPaths: [],
-    additionalSkillPaths: [],
+    additionalSkillPaths: toolsAllowed ? options.additionalSkillPaths : [],
     additionalPromptTemplatePaths: [],
-    noSkills: true,
+    noSkills: toolsAllowed ? options.noSkills : true,
     noPromptTemplates: true,
     noContextFiles: true,
-    builtinTools: [],
+    builtinTools: toolsAllowed ? options.builtinTools : [],
   };
 }
 
@@ -607,8 +623,9 @@ function resolveRunner(
   config: MindStoneConfig | undefined,
   provider: MindStoneModelProvider,
   audience: RouteAudience = "owner",
+  toolsAllowed = false,
 ): AgentRunner {
-  if (resolveRoutingMode(config) === "pi-session") return new PiSessionAgentRunner(piSessionRunnerOptions(config, audience));
+  if (resolveRoutingMode(config) === "pi-session") return new PiSessionAgentRunner(piSessionRunnerOptions(config, audience, toolsAllowed));
   void provider;
   return createProviderRouteAgentRunner();
 }
@@ -1359,13 +1376,28 @@ async function runConfiguredRouteUncounted(input: {
   agentId: string;
   /**
    * Who the turn answers (#61, #70). "owner": the owner's own surfaces
-   * (webchat, REST, OpenAI endpoints, agent-only App Engine runs) and verified
-   * direct messages. "non_owner": other connector turns; no autoRecall, USER.md,
+   * (webchat, REST, OpenAI endpoints, agent-only App Engine runs), verified
+   * direct messages and the owner's turns in ownerChannels (isConnectorOwnerTurn).
+   * "non_owner": other connector turns; no autoRecall, USER.md,
    * memory index, owner-only invariants or handoff. "tenant": an app-, tenant-
    * or user-scoped App Engine run; like non_owner but keeps its scoped recall.
    * Required so no caller can leave it to a default.
    */
   audience: RouteAudience;
+  /**
+   * A non-owner turn that keeps the normal tool set: built-in tools and
+   * skills (a connector's toolSenders). The audience is unchanged, so owner
+   * context stays out. The owner always has tools; absent means no.
+   */
+  toolsAllowed?: boolean;
+  /**
+   * A connector's framed history block (contextMessages). It is prepended to
+   * this turn's user message, so in pi-session mode it is saved in the Pi
+   * session with that message and replayed on the session's later turns.
+   */
+  connectorContext?: string;
+  /** Called with the run's id once it is registered, so a caller can abort exactly this run. */
+  onRunStarted?: (runId: string) => void;
   config: MindStoneConfig | undefined;
   configPath?: string;
   metadata?: Record<string, unknown>;
@@ -1410,6 +1442,7 @@ async function runConfiguredRouteUncounted(input: {
     agentId: input.agentId,
     metadata: { provider: provider.id, model: model.id },
   });
+  input.onRunStarted?.(run.id);
 
   const workflowOutcome = runMindStoneWorkflow({
     config: input.config,
@@ -1442,7 +1475,10 @@ async function runConfiguredRouteUncounted(input: {
     // Walked once and shared: the recall provider and the invariant tier both
     // read the same files, and the tier must not depend on the vector store.
     const fileMemoryDocuments = discoverFileMemoryDocuments({ config: input.config });
-    const runner = resolveRunner(input.config, provider, input.audience);
+    // One decision for every tool surface this turn: the Pi runner's built-in
+    // tools and skills, and the installed-skills prompt.
+    const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
+    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed);
     const streamOptions = resolveRunnerStreamOptions(input.config);
     // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
     const personaResult = input.route?.personaId
@@ -1487,6 +1523,7 @@ async function runConfiguredRouteUncounted(input: {
         contextManagement: input.config?.contextManagement,
         reservedTokens: resolveReservedPromptTokens(input.metadata),
         handoffReplay,
+        connectorContext: input.connectorContext ? { promptText: input.connectorContext } : undefined,
         identityFormation: input.audience === "owner" ? input.identityFormation : undefined,
         // With this install's ids, so a proposal never copies the example's (#160).
         ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
@@ -1524,8 +1561,9 @@ async function runConfiguredRouteUncounted(input: {
           documents: fileMemoryDocuments,
           maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
         },
-        // Installed skills, and how to propose one (#104): the owner's turns only.
-        skills: { enabled: input.audience === "owner", skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // Installed skills (#104): the owner's turns, and toolSenders' turns.
+        // Proposing a skill stays the owner's (allowSkill below).
+        skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
         signal: run.abortController.signal,
         metadata: input.metadata,
         runContext: {
@@ -1752,6 +1790,9 @@ async function runConfiguredRouteUncounted(input: {
       runId: run.id,
       metadata: {
         event: "assistant_response",
+        // How many proposal blocks the reply carried: a connector tells a
+        // proposal-only reply (deliberately silent) from no answer.
+        ...(proposalDiscipline.proposals.length ? { proposals: proposalDiscipline.proposals.length } : {}),
         provider: provider.id,
         model: model.id,
         usage: route.result.usage,
@@ -5647,6 +5688,44 @@ async function handleConnectorInbound(params: {
   const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
   const sessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
   const source = connectorTranscriptSource({ connectorId, message });
+  // One decision for the transcript's ownerTurn and the run's audience: the
+  // owner's DM, or the owner's turn in an ownerChannels channel. The session
+  // key above collapses on DMs only, so a channel owner turn keeps its own.
+  const ownerTurn = isConnectorOwnerTurn({ config: ctx.config, connectorId, message });
+
+  // toolSenders keep tools on a non-owner turn (in toolChannels, when set);
+  // the audience above is unchanged.
+  const toolsAllowed = isConnectorToolSender({ config: ctx.config, connectorId, message });
+  // Earlier messages the connector fetched (Synapse contextMessages): their
+  // own transcript event, kept out of recall, so channel history is never
+  // stored as the sender's words; the prompt gets the same framed block. On
+  // a turn with tools (owner or tool sender) only trusted senders' messages
+  // are quoted: anyone in the channel can post, and a planted instruction
+  // must not reach a turn whose tools can read the host. A turn without
+  // tools keeps the full history.
+  const context = message.context && (ownerTurn || toolsAllowed)
+    ? trustConnectorContextForToolTurn({ config: ctx.config, connectorId, message, context: message.context })
+    : message.context;
+  const contextBlock = context ? formatConnectorContextBlock(context) : undefined;
+  if (contextBlock) {
+    appendTranscriptEntry({
+      sessionKey,
+      agentId,
+      role: "event",
+      text: contextBlock,
+      source,
+      metadata: {
+        event: "connector_context",
+        connector: connectorId,
+        messageId: message.messageId,
+        status: context?.status,
+        messages: context?.messages.length ?? 0,
+        omitted: context?.messages.filter((entry) => entry.omitted).length ?? 0,
+        partial: context?.partial === true,
+        ownerTurn,
+      },
+    });
+  }
 
   appendTranscriptEntry({
     sessionKey,
@@ -5665,7 +5744,7 @@ async function handleConnectorInbound(params: {
       triggered: trigger.respond,
       triggerReason: trigger.reason,
       // Read by the memory backfill: non-owner turns stay out of the owner's recall (#62).
-      ownerTurn: isConnectorOwnerMessage({ config: ctx.config, connectorId, message }),
+      ownerTurn,
     },
   });
   writeConnectorRuntimeStatus({
@@ -5678,43 +5757,119 @@ async function handleConnectorInbound(params: {
   if (!trigger.respond) return;
 
   const loadedConfig = loadGatewayConfig();
-  const routed = await runConfiguredRoute({
+  // A connector that answers every trigger (Synapse) never leaves a mention
+  // silent: a failed run, a thrown error, a run past the connector's
+  // deadline and a turn with no final text all post the one fixed reply,
+  // with one log line saying why. The reply is otherwise the turn's final
+  // text only (the pi-session runner never returns text written between
+  // tool calls).
+  const connectorImpl = getConnector(connectorId);
+  const answerEveryTrigger = connectorImpl?.answerEveryTrigger === true;
+  const deadlineMs = answerEveryTrigger ? connectorImpl?.answerDeadlineMs?.(channelConfig) : undefined;
+  let runId: string | undefined;
+  const route = runConfiguredRoute({
     sessionKey,
     agentId,
-    audience: isConnectorOwnerMessage({ config: ctx.config, connectorId, message }) ? "owner" : "non_owner",
+    audience: ownerTurn ? "owner" : "non_owner",
+    toolsAllowed,
+    connectorContext: contextBlock,
     config: loadedConfig.config,
     configPath: loadedConfig.path,
-    metadata: { connector: connectorId },
-  });
-  if (!routed.routed) return;
-  if (routed.status !== 200) {
-    // A failed run's text is an internal error, never a reply: it goes to the
-    // runtime status (and the transcript already holds routing_failed), not
-    // into the chat, which may be a shared group (#63).
-    const error = (routed.body as { error?: unknown } | undefined)?.error;
+    // A connector that answers every trigger posts the turn's final text
+    // only; every other connector keeps the last non-empty assistant text.
+    metadata: { connector: connectorId, ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}) },
+    onRunStarted: (id) => {
+      runId = id;
+    },
+  }).then(
+    (routed) => ({ kind: "routed" as const, routed }),
+    (error: unknown) => ({ kind: "threw" as const, error }),
+  );
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = deadlineMs && deadlineMs > 0
+    ? await Promise.race([
+        route,
+        new Promise<{ kind: "timeout" }>((resolve) => {
+          deadlineTimer = setTimeout(() => resolve({ kind: "timeout" }), deadlineMs);
+          deadlineTimer.unref?.();
+        }),
+      ]).finally(() => clearTimeout(deadlineTimer))
+    : await route;
+
+  const noAnswer = (reason: string): string => {
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${reason}); posting the no-answer reply\n`);
+    return CONNECTOR_NO_ANSWER_REPLY;
+  };
+  const recordFailure = (lastError: string) =>
     writeConnectorRuntimeStatus({
       connectorId,
       state: "running",
-      lastError: `run failed for an inbound message (status ${routed.status}): ${typeof error === "string" ? error : "unknown error"}`,
+      lastError,
       inboundCount: running.inboundCount,
       deniedCount: running.deniedCount,
       updatedAt: new Date().toISOString(),
     });
-    return;
+  let replyText: string | undefined;
+  if (outcome.kind === "timeout") {
+    // Abort this run only (another surface's run on the same session key is
+    // left alone), which frees its Pi session lock for the next turn;
+    // whatever the run returns later is not posted.
+    if (runId) runManager.abort(runId);
+    recordFailure(`run for an inbound message passed its ${deadlineMs}ms deadline and was aborted`);
+    replyText = noAnswer(`it ran past ${deadlineMs}ms and was aborted`);
+  } else if (outcome.kind === "threw") {
+    const error = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+    recordFailure(`run failed for an inbound message: ${error}`);
+    if (!answerEveryTrigger) return;
+    replyText = noAnswer(`the run threw: ${error.slice(0, 200)}`);
+  } else {
+    const routed = outcome.routed;
+    if (!routed.routed) {
+      // No model provider is configured, so nothing ran.
+      recordFailure("an inbound message was not answered: no model provider is configured");
+      if (!answerEveryTrigger) return;
+      replyText = noAnswer("no model provider is configured");
+    } else if (routed.status !== 200) {
+      // A failed run's text is an internal error, never a reply: it goes to the
+      // runtime status (and the transcript already holds routing_failed), not
+      // into the chat, which may be a shared group (#63).
+      const error = (routed.body as { error?: unknown } | undefined)?.error;
+      const detail = typeof error === "string" ? error : "unknown error";
+      recordFailure(`run failed for an inbound message (status ${routed.status}): ${detail}`);
+      if (!answerEveryTrigger) return;
+      replyText = noAnswer(`the run failed (status ${routed.status}): ${detail.slice(0, 200)}`);
+    } else {
+      const body = routed.body as { entry?: { text?: string; metadata?: Record<string, unknown> } } | undefined;
+      // Proposal blocks (memory writes, mutations) are already extracted into
+      // pending ProposedActions by the core chat turn (issues #21/#22) — the
+      // routed text arrives here pre-stripped.
+      replyText = body?.entry?.text;
+      if (!replyText?.trim()) {
+        const proposalOnly = typeof body?.entry?.metadata?.proposals === "number" && body.entry.metadata.proposals > 0;
+        if (proposalOnly) {
+          // The reply was only proposal blocks: they wait for approval, nothing to post.
+          process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} replied with proposals only; nothing posted\n`);
+          return;
+        }
+        if (!answerEveryTrigger) {
+          process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended with no text; nothing posted\n`);
+          recordFailure("a turn for an inbound message ended with no text; nothing was posted");
+          return;
+        }
+        replyText = noAnswer("no final text");
+      }
+    }
   }
-  const body = routed.body as { entry?: { text?: string } } | undefined;
-  // Proposal blocks (memory writes, mutations) are already extracted into
-  // pending ProposedActions by the core chat turn (issues #21/#22) — the
-  // routed text arrives here pre-stripped.
-  const replyText = body?.entry?.text;
-  if (!replyText?.trim()) return; // no reply, or the reply was only proposal blocks
 
   const outbound = {
     text: replyText,
     chatId: message.chatId,
     threadId: message.threadId,
     inReplyToMessageId: message.messageId,
-    metadata: message.chatType ? { chatType: message.chatType } : {},
+    // toolTurn: a turn with tools (owner or tool sender) wrote this reply. A
+    // connector may trust such own posts as context in later tool turns
+    // (Synapse); any other own post could be an echo a plain turn was asked for.
+    metadata: { ...(message.chatType ? { chatType: message.chatType } : {}), ...(ownerTurn || toolsAllowed ? { toolTurn: true } : {}) },
   };
   const connector = getConnector(connectorId);
 

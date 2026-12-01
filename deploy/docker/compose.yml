@@ -35,6 +35,12 @@ services:
     # A small init as PID 1: it passes the gateway's exit code (75 after a
     # restart from the Console) to Docker, which starts it again.
     init: true
+    # A stable hostname: Pi session locks name the host that holds them, and a
+    # lock from another host is never judged stale. Docker's default hostname
+    # is the container id, which changes on every recreate (a new image), so
+    # a lock left by the old container would hold that session for up to 10
+    # minutes. Never run two live gateways with this hostname on one data dir.
+    hostname: mindstone-gateway
     restart: unless-stopped
     env_file: gateway.env
     environment:
