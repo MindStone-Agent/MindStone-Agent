@@ -3183,7 +3183,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
 
   const enterpriseMatch = /^\/admin\/providers\/enterprise\/([a-z-]{1,40})$/.exec(url.pathname);
   if (req.method === "POST" && enterpriseMatch) {
-    // An enterprise model endpoint (#126): Azure OpenAI / AI Foundry, Amazon
+    // An enterprise model endpoint (#126): Azure OpenAI in Microsoft Foundry, Amazon
     // Bedrock, Google Vertex AI or an OpenAI-compatible enterprise gateway.
     // Keys come from stored secrets and only ever go to the address chosen
     // here (#80); everything is written for that one provider.

@@ -1,5 +1,5 @@
 /**
- * Enterprise model endpoints (#126): Azure OpenAI / AI Foundry, Amazon
+ * Enterprise model endpoints (#126): Azure OpenAI in Microsoft Foundry, Amazon
  * Bedrock, Google Vertex AI, and an OpenAI-compatible enterprise gateway.
  *
  * Each kind is one custom provider in Pi's isolated models.json, plus a Pi
@@ -56,11 +56,11 @@ export const ENTERPRISE_KINDS: Record<EnterpriseKind, EnterpriseKindInfo> = {
   "azure-openai": {
     kind: "azure-openai",
     providerId: "enterprise-azure",
-    name: "Azure OpenAI / AI Foundry",
+    name: "Azure OpenAI in Microsoft Foundry",
     api: "azure-openai-responses",
     listsModels: false,
     fields: [
-      { name: "endpoint", label: "Endpoint", type: "url", required: true, hint: "https://<resource>.openai.azure.com, or an Azure AI Foundry or API Management address ending in /openai/v1" },
+      { name: "endpoint", label: "Endpoint", type: "url", required: true, hint: "https://<resource>.openai.azure.com, or a Microsoft Foundry or API Management address ending in /openai/v1" },
       { name: "models", label: "Deployment names", type: "list", required: true, hint: "The names of your model deployments" },
       { name: "apiVersion", label: "API version", type: "text", required: false, hint: "Leave empty for the v1 API" },
       { name: "secret", label: "API key", type: "secret", required: true },
