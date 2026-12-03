@@ -223,6 +223,7 @@ The Console makes only its first account an admin. When it already has accounts,
 Options go after `bash -s --`:
 - `--dir <path>`: the install folder. It must be new, empty, or an earlier stack install (it carries a `.mindstone-stack` marker file). The installer resolves the path physically first (following `..` and any symlinked parent, as `/tmp` is on macOS), then refuses any other folder, a symlink given as the folder itself, your home folder, and any folder that contains it.
 - `--ref <git ref>` and `--console-ref <git ref>`: the MindStone-Agent and Console versions to build, `main` by default.
+- `--source <path>` and `--console-source <path>`: build from local checkouts instead, such as a fork or a private copy cloned with your own credentials. The compose file and the Console's config come from the checkouts too, and `.env` keeps both paths for later runs; `--from-github` goes back to GitHub. To serve the stack to other people (HTTPS, accounts, branding, a cloud provider), see [docs/operations/STACK_DEPLOYMENT.md](docs/operations/STACK_DEPLOYMENT.md).
 - `--admin-name <name>`.
 - `--with-ollama` runs Ollama in the stack too, and `--without-ollama` goes back to Ollama on this machine. If you switch after setup is done, also change the Ollama provider's address in the Console (Settings, **Your setup**, model provider): chat keeps the address it was set up with, while memory follows the new one.
 - `--ollama-url <url>`: Ollama as the gateway container sees it, ending in `/v1`. Inside the container `localhost` is the container itself, so the installer warns about it.
@@ -1041,7 +1042,7 @@ Your changes go in `compose.override.yml` beside `compose.yml`: the installer in
 
 Restarting the gateway from the Console works: the service declares `MINDSTONE_AGENT_SUPERVISOR=docker` and `restart: unless-stopped`, so the gateway exits with code 75 and Docker starts it again (`docs/operations/GATEWAY_RESTART.md`). The gateway's own port can't be changed from the Console's settings in this stack: it listens on 19789 inside the container, and `MINDSTONE_GATEWAY_PORT` moves the host port.
 
-To build from local checkouts instead of the git URLs, set `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT` in `.env` to their paths.
+To build from local checkouts instead of the git URLs, run the installer with `--source` and `--console-source`; it keeps their paths in `.env` as `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT`. A build context set there by hand that isn't an absolute path (a git URL, say) is left as it is.
 
 ### The Pi container
 
@@ -1144,6 +1145,7 @@ Do not run live validation unless you intentionally want to use configured model
 
 Current operational docs:
 
+- [Deploying the stack for other people](docs/operations/STACK_DEPLOYMENT.md)
 - [Runtime Isolation Model](docs/operations/ISOLATION.md)
 - [Local Models Setup](docs/operations/LOCAL_MODELS.md)
 - [Gateway API Reference](docs/gateway/API_REFERENCE.md)
