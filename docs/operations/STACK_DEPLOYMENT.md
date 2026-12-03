@@ -1,0 +1,111 @@
+# Deploying the stack for other people
+
+`install-stack.sh` sets up the whole stack (the gateway, the MindStone Console and MongoDB) on one Docker host, as described in the README's [path A](../../README.md#a-the-whole-stack-in-docker). This page covers what changes when other people use it over the network: which code to install, HTTPS, accounts, branding and a cloud model provider.
+
+## 1. Choose the code
+
+**From GitHub, pinned.** Give both versions explicitly so a later re-run doesn't move to a newer `main`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | \
+  bash -s -- --ref <tag or commit> --console-ref <tag or commit> --admin-email <admin email>
+```
+
+**From a fork or a private copy.** Clone both repositories with your own git credentials, then run the installer from your MindStone-Agent checkout and point it at both:
+
+```bash
+git clone <your MindStone-Agent repository> MindStone-Agent
+git clone <your mindstone-console repository> mindstone-console
+cd MindStone-Agent
+./install-stack.sh --source . --console-source ../mindstone-console --admin-email <admin email>
+```
+
+With `--source` and `--console-source` the images are built from the checkouts as they are (uncommitted changes included), and the compose file and the Console's config come from them too, not from GitHub. The installer prints each checkout's commit. It keeps both paths in `<install dir>/.env`, so updating is `git pull` in each checkout followed by `./install-stack.sh` again. `--from-github` goes back to building from GitHub. A checkout's path may hold only letters, digits and `. _ / @ + -`.
+
+Run from a checkout without `--source`, the installer still installs from GitHub: its log names the repository it builds (`github.com/MindStone-Agent/MindStone-Agent at main`) and warns that this checkout isn't it. This is the bash installer only; on Windows, run it in WSL.
+
+## 2. Install without prompts
+
+`--admin-email` creates the Console admin without asking anything. The password is generated into `<install dir>/admin-password` (mode 600) and never printed. Sign in, change it if you like, and delete the file. The install folder is `~/.mindstone-stack` unless `--dir` says otherwise.
+
+## 3. Serve it over HTTPS
+
+Both ports are published on `127.0.0.1` only: the Console on 3080 and the gateway on 19789. Put a reverse proxy with TLS on the same host in front of the Console, and leave the gateway port unexposed. The Console reaches the gateway over the stack's own network, and the host port is only there for the CLI and checks.
+
+**HTTPS is needed to sign in.** The Console runs in production mode, so its session cookies are marked `Secure` unless `DOMAIN_SERVER` is a localhost address. Browsers drop `Secure` cookies on plain HTTP at any address other than localhost, so sign-in fails without an error message. For a short plain-HTTP trial on a private network only, set `SESSION_COOKIE_SECURE=false` in `console.env`.
+
+Set the public address in `<install dir>/console.env`:
+
+```bash
+DOMAIN_CLIENT=https://console.example.com
+DOMAIN_SERVER=https://console.example.com
+```
+
+The Console uses these for links and redirects, and `DOMAIN_CLIENT` sets the base path when it is served under a sub-path. `TRUST_PROXY` defaults to `1`, which trusts one proxy hop; raise it if more proxies sit in front.
+
+Caddy obtains the certificate itself:
+
+```
+console.example.com {
+    reverse_proxy 127.0.0.1:3080
+}
+```
+
+With nginx, turn buffering off, or replies stop streaming and arrive all at once (the Console also sends `X-Accel-Buffering: no` on its streams):
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_read_timeout 600s;
+    client_max_body_size 50m;
+}
+```
+
+After editing `console.env`, apply it with `cd <install dir> && docker compose up -d`. Compose recreates the Console with the new settings, and a plain restart doesn't pick them up.
+
+## 4. Accounts
+
+Sign-up from the page is off (`ALLOW_REGISTRATION=false`). Otherwise anyone who could reach the page could register. The admin adds people:
+
+```bash
+cd <install dir> && docker compose exec console npm run create-user
+```
+
+It asks for the email, name, username and password. Or give them as arguments: `npm run create-user -- <email> "<name>" <username> --email-verified=true`, and it asks only for the password.
+
+## 5. Branding
+
+The Console reads its brand from its environment at runtime, so a stock image takes a brand with no rebuild. Put these in `<install dir>/console.env`, then run `docker compose up -d`:
+
+| Setting | What it does |
+|---|---|
+| `APP_TITLE` | The product name: the page title and the sign-in page |
+| `CUSTOM_FOOTER` | The footer text (Markdown links allowed) |
+| `BRAND_LOGO_URL` | The logo on the sign-in pages: an `https://` URL, or a path on the Console's own server starting with `/` (a path needs the file in the image or a mounted volume, so a stock image usually takes a URL) |
+| `BRAND_FAVICON_URL` | The favicon, with the same rules |
+| `REACT_APP_THEME_<TOKEN>` | A color as three numbers from 0 to 255, such as `REACT_APP_THEME_ACCENT_PRIMARY="16 94 140"` |
+
+The color tokens that matter most are `ACCENT_PRIMARY` and `ACCENT_PRIMARY_HOVER` (accents), `LINK` (links) and `SURFACE_SUBMIT` and `SURFACE_SUBMIT_HOVER` (buttons). Any token the Console's theme defines can be set the same way (the list is in `packages/client/src/theme/types` in mindstone-console). The same colors apply in light and dark mode, so set accent tokens: a surface or text color would also apply in dark mode. Each person's own light or dark choice is kept. A value that isn't three numbers, or a logo URL that isn't `https://` or same-origin, is ignored, with a warning in the Console's log (`docker compose logs console`). Remove a setting and run `docker compose up -d` to go back to the default.
+
+In `console.env` the installer fills in empty secrets and sets only the gateway's address and token; it never replaces other values, so the brand survives updates.
+
+## 6. A cloud model provider
+
+Guided setup's provider step offers the enterprise endpoints as well as Ollama. The same endpoints can be added later under **Model providers**, which needs **Advanced settings** turned on from the settings page. For Azure, choose **Azure OpenAI in Microsoft Foundry** and fill in:
+
+- **Endpoint:** `https://<resource>.openai.azure.com`, or a Microsoft Foundry or API Management address ending in `/openai/v1`;
+- **Deployment names:** your model deployments, one per line or separated by commas;
+- **API version:** empty for the v1 API;
+- **API key:** stored on the gateway and sent only to the endpoint.
+
+Memory needs an embedding model. With an Azure endpoint, an embedding deployment (such as `text-embedding-3-small`) can serve it, so no Ollama is needed. Without one, run Ollama in the stack with `--with-ollama` and let guided setup download the embedding model.
+
+## 7. Data and backups
+
+Everything the stack keeps is in the install folder (secrets in `gateway.env` and `console.env`, the Console's database, uploads and logs in `data/`) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.
