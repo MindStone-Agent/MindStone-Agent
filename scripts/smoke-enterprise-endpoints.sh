@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enterprise model endpoints smoke (#126): Azure OpenAI / AI Foundry, Amazon
+# Enterprise model endpoints smoke (#126): Azure OpenAI in Microsoft Foundry, Amazon
 # Bedrock, Google Vertex AI and an OpenAI-compatible enterprise gateway,
 # registered through the admin API.
 #   - keys only from stored secrets, with the provider-key guards (#80): never a
