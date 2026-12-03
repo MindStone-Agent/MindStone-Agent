@@ -22,6 +22,8 @@ cd MindStone-Agent
 
 With `--source` and `--console-source` the images are built from the checkouts as they are (uncommitted changes included), and the compose file and the Console's config come from them too, not from GitHub. The installer prints each checkout's commit. It keeps both paths in `<install dir>/.env`, so updating is `git pull` in each checkout followed by `./install-stack.sh` again. `--from-github` goes back to building from GitHub. A checkout's path may hold only letters, digits and `. _ / @ + -`.
 
+Run from a checkout without `--source`, the installer still installs from GitHub: its log names the repository it builds (`github.com/MindStone-Agent/MindStone-Agent at main`) and warns that this checkout isn't it. This is the bash installer only; on Windows, run it in WSL.
+
 ## 2. Install without prompts
 
 `--admin-email` creates the Console admin without asking anything. The password is generated into `<install dir>/admin-password` (mode 600) and never printed. Sign in, change it if you like, and delete the file. The install folder is `~/.mindstone-stack` unless `--dir` says otherwise.
@@ -49,11 +51,13 @@ console.example.com {
 }
 ```
 
-With nginx, turn buffering off, or replies stop streaming and arrive all at once:
+With nginx, turn buffering off, or replies stop streaming and arrive all at once (the Console also sends `X-Accel-Buffering: no` on its streams):
 
 ```nginx
 location / {
     proxy_pass http://127.0.0.1:3080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -73,6 +77,8 @@ Sign-up from the page is off (`ALLOW_REGISTRATION=false`). Otherwise anyone who 
 cd <install dir> && docker compose exec console npm run create-user
 ```
 
+It asks for the email, name, username and password. Or give them as arguments: `npm run create-user -- <email> "<name>" <username> --email-verified=true`, and it asks only for the password.
+
 ## 5. Branding
 
 The Console reads its brand from its environment at runtime, so a stock image takes a brand with no rebuild. Put these in `<install dir>/console.env`, then run `docker compose up -d`:
@@ -81,11 +87,11 @@ The Console reads its brand from its environment at runtime, so a stock image ta
 |---|---|
 | `APP_TITLE` | The product name: the page title and the sign-in page |
 | `CUSTOM_FOOTER` | The footer text (Markdown links allowed) |
-| `BRAND_LOGO_URL` | The logo: an `https://` URL, or a path on the Console's own server starting with `/` |
+| `BRAND_LOGO_URL` | The logo on the sign-in pages: an `https://` URL, or a path on the Console's own server starting with `/` (a path needs the file in the image or a mounted volume, so a stock image usually takes a URL) |
 | `BRAND_FAVICON_URL` | The favicon, with the same rules |
 | `REACT_APP_THEME_<TOKEN>` | A color as three numbers from 0 to 255, such as `REACT_APP_THEME_ACCENT_PRIMARY="16 94 140"` |
 
-The color tokens that matter most are `ACCENT_PRIMARY` and `ACCENT_PRIMARY_HOVER` (accents), `LINK` (links) and `SURFACE_SUBMIT` and `SURFACE_SUBMIT_HOVER` (buttons). Any token the Console's theme defines can be set the same way. A value that isn't three numbers, or a logo URL that isn't `https://` or same-origin, is ignored, with a warning in the Console's log (`docker compose logs console`). Remove a setting and run `docker compose up -d` to go back to the default.
+The color tokens that matter most are `ACCENT_PRIMARY` and `ACCENT_PRIMARY_HOVER` (accents), `LINK` (links) and `SURFACE_SUBMIT` and `SURFACE_SUBMIT_HOVER` (buttons). Any token the Console's theme defines can be set the same way (the list is in `packages/client/src/theme/types` in mindstone-console). The same colors apply in light and dark mode, so set accent tokens: a surface or text color would also apply in dark mode. Each person's own light or dark choice is kept. A value that isn't three numbers, or a logo URL that isn't `https://` or same-origin, is ignored, with a warning in the Console's log (`docker compose logs console`). Remove a setting and run `docker compose up -d` to go back to the default.
 
 The installer fills only the Console's secrets in `console.env` and never replaces other values, so the brand survives updates.
 
@@ -94,7 +100,7 @@ The installer fills only the Console's secrets in `console.env` and never replac
 Guided setup's provider step offers the enterprise endpoints as well as Ollama. The same endpoints can be added later under **Model providers**, which needs **Advanced settings** turned on from the settings page. For Azure, choose **Azure OpenAI in Microsoft Foundry** and fill in:
 
 - **Endpoint:** `https://<resource>.openai.azure.com`, or a Microsoft Foundry or API Management address ending in `/openai/v1`;
-- **Deployment names:** your model deployments, one per line;
+- **Deployment names:** your model deployments, one per line or separated by commas;
 - **API version:** empty for the v1 API;
 - **API key:** stored on the gateway and sent only to the endpoint.
 
