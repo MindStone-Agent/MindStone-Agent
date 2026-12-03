@@ -93,7 +93,7 @@ The Console reads its brand from its environment at runtime, so a stock image ta
 
 The color tokens that matter most are `ACCENT_PRIMARY` and `ACCENT_PRIMARY_HOVER` (accents), `LINK` (links) and `SURFACE_SUBMIT` and `SURFACE_SUBMIT_HOVER` (buttons). Any token the Console's theme defines can be set the same way (the list is in `packages/client/src/theme/types` in mindstone-console). The same colors apply in light and dark mode, so set accent tokens: a surface or text color would also apply in dark mode. Each person's own light or dark choice is kept. A value that isn't three numbers, or a logo URL that isn't `https://` or same-origin, is ignored, with a warning in the Console's log (`docker compose logs console`). Remove a setting and run `docker compose up -d` to go back to the default.
 
-The installer fills only the Console's secrets in `console.env` and never replaces other values, so the brand survives updates.
+In `console.env` the installer fills in empty secrets and sets only the gateway's address and token; it never replaces other values, so the brand survives updates.
 
 ## 6. A cloud model provider
 
