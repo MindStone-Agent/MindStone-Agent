@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# Streamed chat completions smoke (#209): with stream:true the reply goes out as the model writes it.
+#   - text arrives in many chunks spread over time, not as one chunk at the end
+#   - text written before a tool call is shown and kept, with an empty line before what follows
+#   - a proposal block is never shown; what was shown is exactly what is stored
+#   - a turn that fails after text was shown keeps the text and ends with a line saying it stopped, then [DONE]
+#   - a model call that breaks off and is retried is not shown twice
+#   - without stream the answer is JSON, as before
+#   - the filter that decides what may be shown, checked against the proposal stripper over random replies
+# A stub OpenAI-compatible provider on base+48 answers Pi; the gateway is on base+47. Synthetic text only.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-chat-stream-smoke.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 47))"
+STUB_PORT="$((SMOKE_PORT_BASE + 48))"
+cleanup() {
+  for pid in "${gateway_pid:-}" "${stub_pid:-}"; do
+    if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; fi
+  done
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+cd "${PROJECT_ROOT}"
+echo "== Streamed chat completions smoke test =="
+npm run build:mindstone
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+
+# The filter on its own: over random replies cut at random places, what it shows is always the start of
+# the stored reply (proposal blocks out), and the whole of it at the end.
+node --input-type=module <<'JS' || { echo "FAIL: the reply stream filter" >&2; exit 1; }
+import { ReplyStreamFilter, extractActionProposals } from "./packages/mindstone-core/dist/index.js";
+let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+const pick = (a) => a[Math.floor(rnd() * a.length)];
+const P = (k, body) => "```mindstone-" + k + "-proposal\n" + body + "\n```";
+const pieces = [
+  "Hello there.", "Here is a list:\n- one\n- two", "Use `npm test` to run it.", "  indented text", "",
+  "```js\nconst a = `x`;\nconsole.log(a);\n```", "~~~\nplain tilde block\n~~~", "```\nbare fence\n```",
+  P("memory", '{"path":"a.md","content":"x"}'), P("skill", '{"id":"s","label":"l","description":"d"}'),
+  "```\nmindstone-memory-proposal\n{\"path\":\"b.md\",\"content\":\"y\"}\n```",
+  "Text then a block ```mindstone-memory-proposal\n{\"path\":\"c.md\",\"content\":\"z\"}\n```",
+  "```mindstone-memory-proposal\n{\"path\":\"never.md\"", "````md\n```mindstone-memory-proposal\n{}\n```\n````",
+  "A line ending in backticks ```", "``", "~~ strike ~~", "trailing spaces   ", "\n\n", "`", "code: ```inline``` done",
+  "```mindstone-calendar-proposal\n{\"operation\":\"create\"}```", "x ```mindstone-", "```python", "end.",
+];
+let fails = 0, runs = 0, lagMax = 0;
+for (let n = 0; n < 4000; n++) {
+  const segs = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => Array.from({ length: 1 + Math.floor(rnd() * 6) }, () => pick(pieces)).join(pick(["\n", "\n\n", " ", ""])));
+  const joined = segs.map((s) => s.trim()).filter(Boolean).join("\n\n");
+  const final = extractActionProposals(joined).text;
+  const f = new ReplyStreamFilter(); let shown = "", ok = true;
+  for (const seg of segs) {
+    let i = 0;
+    while (i < seg.length) { const k = 1 + Math.floor(rnd() * 9); shown += f.push(seg.slice(i, i + k)); i += k; if (!final.startsWith(shown)) { ok = false; break; } }
+    if (!ok) break; f.segmentBreak();
+  }
+  if (ok) { shown += f.finish(final); if (shown !== final || f.diverged) ok = false; }
+  runs++; if (!ok) { fails++; if (fails <= 3) console.log("FAIL", JSON.stringify(segs), "\nshown:", JSON.stringify(shown), "\nfinal:", JSON.stringify(final)); }
+}
+// Prose lag: how far behind the raw text plain prose is shown.
+const prose = "The quick brown fox jumps over the lazy dog. ".repeat(40); const g = new ReplyStreamFilter(); let s2 = "";
+for (let i = 0; i < prose.length; i += 4) { s2 += g.push(prose.slice(i, i + 4)); lagMax = Math.max(lagMax, Math.min(i + 4, prose.length) - s2.length); }
+const code = "```js\n" + "const x = 1;\n".repeat(30); const h = new ReplyStreamFilter(); let s3 = "";
+for (let i = 0; i < code.length; i += 5) s3 += h.push(code.slice(i, i + 5));
+// A part that fails and is retried: the repeated start is shown once.
+const r = new ReplyStreamFilter(); let s4 = r.push("First part."); r.segmentBreak();
+s4 += r.push("The answer is fo"); r.segmentBreak({ failed: true });
+s4 += r.push("The ans"); r.segmentBreak({ failed: true });
+for (const piece of ["The an", "swer is forty", "-two."]) s4 += r.push(piece);
+r.segmentBreak(); s4 += r.finish("First part.\n\nThe answer is forty-two.");
+if (s4 !== "First part.\n\nThe answer is forty-two." || r.diverged) { fails++; console.log("FAIL retry:", JSON.stringify(s4)); }
+// A retry that says something else is a part of its own.
+const d = new ReplyStreamFilter(); let s5 = d.push("Old start"); d.segmentBreak({ failed: true }); s5 += d.push("Ol"); s5 += d.push("ive branch"); d.segmentBreak();
+if (s5 !== "Old start\n\nOlive branch") { fails++; console.log("FAIL diverging retry:", JSON.stringify(s5)); }
+if (lagMax > 3) { fails++; console.log("FAIL plain prose is shown", lagMax, "characters late"); }
+if (s3.length < code.length - 3) { fails++; console.log("FAIL an open code block is held back:", s3.length, "of", code.length); }
+console.log("filter checks:", runs, "random replies,", fails, "failures");
+process.exit(fails ? 1 : 0);
+JS
+URL="http://127.0.0.1:${GATEWAY_PORT}"
+OUT="${TEMP_RUNTIME}/out"
+STUB_LOG="${TEMP_RUNTIME}/stub.log"
+STUB_FLAGS="${TEMP_RUNTIME}/stub-flags"
+WORK="${TEMP_RUNTIME}/work"
+mkdir -p "${OUT}" "${STUB_FLAGS}" "${TEMP_RUNTIME}/stub-pi-agent" "${WORK}"
+echo "the note says hello" >"${WORK}/note.txt"
+fail() { echo "FAIL: $*" >&2; echo "--- gateway log tail ---" >&2; tail -n 25 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
+
+WORK="${WORK}" python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"])
+p = root / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c.setdefault("gateway", {})["auth"] = {"mode": "none"}
+c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": ["read"], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+c["workspace"] = {"root": os.environ["WORK"]}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+
+# The stub provider. A request whose messages hold no tool result is the first of a turn: it writes some
+# text and calls the read tool. The request after the tool result writes the answer, with a proposal block
+# in the middle, a few characters at a time.
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_FLAGS="${STUB_FLAGS}" WORK="${WORK}" node -e '
+const fs = require("fs");
+const flag = (name) => fs.existsSync(process.env.STUB_FLAGS + "/" + name);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const PROPOSAL = "```mindstone-memory-proposal\n{\"path\":\"stream-smoke.md\",\"content\":\"PROPOSAL-BODY-NOT-SHOWN\"}\n```";
+const ANSWER = "The note says hello.\n\n" + PROPOSAL + "\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```";
+require("http").createServer((req, res) => {
+  let raw = "";
+  req.on("data", (chunk) => { raw += chunk; });
+  req.on("end", async () => {
+    let body = {}; try { body = JSON.parse(raw); } catch {}
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const afterTool = messages.some((m) => m.role === "tool");
+    fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ stream: body.stream === true, afterTool }) + "\n");
+    const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(chunk({ role: "assistant", content: "" }, null));
+    const say = async (text, size, ms) => { for (let i = 0; i < text.length; i += size) { res.write(chunk({ content: text.slice(i, i + size) }, null)); await sleep(ms); } };
+    if (flag("plain")) { await say("  One plain answer, no tools.  ", 4, 25); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    if (!afterTool) {
+      await say("Let me read the note first.\n", 5, 40);
+      res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: process.env.WORK + "/note.txt" }) } }] }, null));
+      res.write(chunk({}, "tool_calls"));
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (flag("break-after-tool")) { await say("Half an ans", 4, 40); res.destroy(); return; }
+    if (flag("break-once") && !fs.existsSync(process.env.STUB_FLAGS + "/broke")) { fs.writeFileSync(process.env.STUB_FLAGS + "/broke", ""); await say("The note says he", 4, 40); res.destroy(); return; }
+    await say(ANSWER, 6, 30);
+    res.write(chunk({}, "stop"));
+    res.end("data: [DONE]\n\n");
+  });
+}).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
+stub_pid=$!
+STUB_PORT="${STUB_PORT}" node --input-type=module -e '
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/stub-pi-agent", "stub", { baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
+if (!result.wrote) { console.error("could not register the stub provider: " + result.error); process.exit(1); }'
+
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+
+# stream NAME CONVERSATION TEXT: a streamed turn; each content chunk is written to ${OUT}/NAME.json with when it arrived.
+stream() {
+  URL="${URL}" node --input-type=module -e '
+import fs from "node:fs";
+const [name, conversation, text] = process.argv.slice(1);
+const started = Date.now();
+const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": conversation }, body: JSON.stringify({ model: "mindstone/default", stream: true, messages: [{ role: "user", content: text }] }), signal: AbortSignal.timeout(90000) });
+const chunks = []; let buffer = "", done = false, finish = null; const decoder = new TextDecoder();
+for await (const part of response.body) {
+  buffer += decoder.decode(part, { stream: true });
+  let at;
+  while ((at = buffer.indexOf("\n\n")) >= 0) {
+    const data = buffer.slice(0, at).replace(/^data: /, ""); buffer = buffer.slice(at + 2);
+    if (data === "[DONE]") { done = true; continue; }
+    const parsed = JSON.parse(data); const choice = parsed.choices[0];
+    if (choice.finish_reason) finish = choice.finish_reason;
+    if (choice.delta.content) chunks.push({ at: Date.now() - started, text: choice.delta.content });
+  }
+}
+fs.writeFileSync(name, JSON.stringify({ status: response.status, type: response.headers.get("content-type"), chunks, text: chunks.map((c) => c.text).join(""), done, finish, ms: Date.now() - started }));' "${OUT}/$1.json" "$2" "$3"
+}
+check() { node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const bad = []; new Function("r", "bad", process.argv[2])(r, bad); if (bad.length) { console.error(bad.join("; ") + "\n" + JSON.stringify({ ...r, chunks: r.chunks.length }).slice(0, 1500)); process.exit(1); }' "${OUT}/$1.json" "$2"; }
+
+EXPECTED="$(node -e 'process.stdout.write("Let me read the note first.\n\nThe note says hello.\n\n\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```")')"
+
+# A turn with text, a tool call, and an answer that carries a proposal block.
+stream tool conv-stream-1 "What does the note say?"
+EXPECTED="${EXPECTED}" check tool '
+if (r.status !== 200 || !/text\/event-stream/.test(r.type)) bad.push("not a 200 event stream");
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+if (r.text !== process.env.EXPECTED) bad.push("the streamed text is not the reply with its parts an empty line apart and the proposal block out");
+if (r.text.includes("mindstone-memory-proposal") || r.text.includes("PROPOSAL-BODY")) bad.push("a proposal block was shown");
+if (r.chunks.length < 15) bad.push("only " + r.chunks.length + " content chunks");
+const first = r.chunks[0]?.at ?? 0, last = r.chunks.at(-1)?.at ?? 0;
+if (last - first < 700) bad.push("the text arrived within " + (last - first) + " ms: not as it was written");
+let seen = "", preToolAt;
+for (const c of r.chunks) { seen += c.text; if (preToolAt === undefined && seen.includes("Let me read the note first.")) preToolAt = c.at; }
+if (preToolAt === undefined || r.ms - preToolAt < 500) bad.push("text before the tool call was not shown well before the answer was finished");
+' || fail "a streamed turn with a tool call"
+grep -q '"afterTool":true' "${STUB_LOG}" || fail "the stub never saw the tool result: the tool call did not run"
+
+# What was shown is what is stored.
+# stored: the last stored assistant reply that carries the note answer.
+stored() {
+  node --input-type=module -e '
+import fs from "node:fs";
+import path from "node:path";
+const dir = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } }; walk(dir);
+const texts = [];
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) { if (!line.trim()) continue; try { const e = JSON.parse(line); if (e.role === "assistant" && typeof e.text === "string" && e.text.includes("The note says hello")) texts.push(e.text); } catch {} }
+process.stdout.write(texts.at(-1) ?? "");'
+}
+STORED="$(stored)"
+[[ "${STORED}" == "${EXPECTED}" ]] || fail "the stored reply is not what was streamed: $(printf '%s' "${STORED}" | head -c 400)"
+
+# A plain answer: leading and trailing whitespace is not shown, and it still arrives in pieces.
+touch "${STUB_FLAGS}/plain"
+stream plain conv-stream-2 "Say something plain."
+check plain '
+if (r.text !== "One plain answer, no tools.") bad.push("the plain reply is " + JSON.stringify(r.text));
+if (r.chunks.length < 4) bad.push("only " + r.chunks.length + " chunks");
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a plain streamed turn"
+
+# Without stream: JSON, and the reply is the last message only, as before.
+curl -s --max-time 60 -o "${OUT}/json" -H 'Content-Type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-stream-3' \
+  -d '{"model":"mindstone/default","messages":[{"role":"user","content":"plain json"}]}' "${URL}/v1/chat/completions"
+grep -q '"object": \?"chat.completion"' "${OUT}/json" || { cat "${OUT}/json"; fail "a request without stream was not answered as JSON"; }
+grep -q 'One plain answer, no tools.' "${OUT}/json" || { cat "${OUT}/json"; fail "the JSON answer has no reply"; }
+rm "${STUB_FLAGS}/plain"
+
+# The model call breaks after the tool call, part way through the answer: what was shown stays, and a line says it stopped.
+touch "${STUB_FLAGS}/break-after-tool"
+stream broken conv-stream-4 "What does the note say?"
+check broken '
+if (r.status !== 200) bad.push("status " + r.status);
+if (!/^Let me read the note first\.\n\nHalf an ans\n\n\[The reply stopped here[^\]]*\]$/.test(r.text)) bad.push("not the text shown before the failure, once, then a line saying the reply stopped");
+if (!r.done || r.finish !== "stop") bad.push("the stream did not end with a stop chunk and [DONE]");
+' || fail "a turn that fails after text was shown"
+rm "${STUB_FLAGS}/break-after-tool"
+
+# The model call breaks once and its retry succeeds: the start the retry repeats is not shown twice,
+# and what was shown is the whole reply, as stored.
+touch "${STUB_FLAGS}/break-once"
+stream retried conv-stream-5 "What does the note say?"
+EXPECTED="${EXPECTED}" check retried '
+if (r.text !== process.env.EXPECTED) bad.push("a retried model call did not leave the reply as it is when nothing fails");
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a model call that fails once and is retried"
+[[ -f "${STUB_FLAGS}/broke" ]] || fail "the stub never broke a call: the retry case tested nothing"
+STORED="$(stored)"
+[[ "${STORED}" == "${EXPECTED}" ]] || fail "after a retried model call the stored reply is not what was streamed (the broken-off text was kept?): $(printf '%s' "${STORED}" | head -c 400)"
+rm "${STUB_FLAGS}/break-once"
+
+echo "PASS: a streamed reply arrives as it is written; text before a tool call is shown and kept; a proposal block is never shown; what is shown is what is stored; whitespace at the ends is not shown; a failure part way keeps the text and says so; a retried model call is not shown twice; without stream the answer is JSON"

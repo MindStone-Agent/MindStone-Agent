@@ -352,7 +352,7 @@ export function openAiStreamFrames(input: { id: string; model: string; content: 
 }
 
 /** A turn's reply as it is written: text, or the end of one of the model's messages (a tool call or another message follows). */
-export type ReplyStreamEvent = { type: "text"; text: string } | { type: "break" };
+export type ReplyStreamEvent = { type: "text"; text: string } | { type: "break"; failed: boolean };
 
 /**
  * An OpenAI-style streamed chat completion written as the reply arrives
@@ -490,10 +490,11 @@ async function runGatewayRunner(input: {
       textInMessage = true;
       input.onReplyStream({ type: "text", text: event.text });
     } else if (event.type === "substrate_event") {
-      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown };
+      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown };
       if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
         textInMessage = false;
-        input.onReplyStream({ type: "break" });
+        // failed: the model call broke off. It may be retried, and then writes the message again.
+        input.onReplyStream({ type: "break", failed: substrate.stopReason === "error" || substrate.stopReason === "aborted" });
       } else if (substrate.type === "message_update" && substrate.assistantStreamEventType === "text_start" && textInMessage) {
         input.onReplyStream({ type: "text", text: "\n" });
       }
@@ -5662,6 +5663,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // (text before a tool call included), not only its last message.
     const live = input.stream === true ? openAiLiveStream(res, { id: `chatcmpl-${randomUUID()}`, model }) : undefined;
     const shown = new ReplyStreamFilter();
+    // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
+    let endedOnFailure = false;
     const failStream = (): void => {
       // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
       live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
@@ -5680,8 +5683,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         ...(live
           ? {
               onReplyStream: (event: ReplyStreamEvent) => {
-                if (event.type === "break") shown.segmentBreak();
-                else live.write(shown.push(event.text));
+                if (event.type === "break") {
+                  shown.segmentBreak({ failed: event.failed });
+                  endedOnFailure = event.failed;
+                } else {
+                  endedOnFailure = false;
+                  live.write(shown.push(event.text));
+                }
               },
             }
           : {}),
@@ -5696,6 +5704,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       throw error;
     }
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    if (live && routed.routed && routed.status === 200 && endedOnFailure && live.started) {
+      // The route finished, but its last model call broke off: what was shown is not the whole answer.
+      failStream();
+      return;
+    }
     if (live && routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; runId?: string };
       // What is left of the stored reply: held-back text, and any note the gateway added.

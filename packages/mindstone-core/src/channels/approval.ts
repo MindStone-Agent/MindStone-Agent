@@ -683,7 +683,9 @@ function splitProposalBlocks(replyText: string): { text: string; blocks: Array<{
  * - whitespace at the end is held until text follows it.
  *
  * A reply written in several parts (text, a tool call, more text) is the
- * parts, each trimmed, with an empty line between: `segmentBreak()`.
+ * parts, each trimmed, with an empty line between: `segmentBreak()`. A part
+ * whose model call failed is written again when the call is retried; the
+ * start of the retry that repeats what was already shown is not shown twice.
  */
 export class ReplyStreamFilter {
   /** The reply so far, before proposal blocks are taken out. */
@@ -696,6 +698,12 @@ export class ReplyStreamFilter {
   #join = "";
   /** The current part has text: whitespace before a part's first text is dropped. */
   #partHasText = false;
+  /** Where the current part starts in #raw. */
+  #partStart = 0;
+  /** A failed part's text that its retry is expected to write again. */
+  #repeat = "";
+  /** How much of the retry has matched #repeat so far (and so was not added again). */
+  #repeated = "";
   #shown = "";
   /** Set by `finish` when what was shown is not the start of the stored reply. */
   diverged = false;
@@ -704,21 +712,53 @@ export class ReplyStreamFilter {
   push(delta: string): string {
     let text = delta;
     if (!this.#partHasText) {
-      text = text.replace(/^\s+/, "");
+      if (!this.#repeated) text = text.replace(/^\s+/, "");
       if (!text) return "";
+      if (this.#repeat) {
+        // A retry of a part that failed: what it repeats is already there.
+        const expected = this.#repeat.slice(this.#repeated.length);
+        if (expected.startsWith(text)) {
+          this.#repeated += text;
+          return "";
+        }
+        if (text.startsWith(expected)) {
+          // Past the repeated start: the rest carries on from where the failed part stopped.
+          text = text.slice(expected.length);
+          this.#repeat = "";
+          this.#repeated = "";
+          this.#join = "";
+          this.#partHasText = true;
+          if (!text) return "";
+          this.#raw += text;
+          return this.#show(this.#candidate());
+        }
+        // The retry says something else: it is a part of its own, whole.
+        text = `${this.#repeated}${text}`;
+        this.#repeat = "";
+        this.#repeated = "";
+      }
       this.#partHasText = true;
       // A break is only written once text follows it.
       if (this.#raw) this.#raw += this.#join;
       this.#join = "";
+      this.#partStart = this.#raw.length;
     }
     this.#raw += text;
     return this.#show(this.#candidate());
   }
 
-  /** The model's message ended (a tool call, or the next message, follows). */
-  segmentBreak(): void {
+  /**
+   * The model's message ended (a tool call, or the next message, follows).
+   * `failed`: the model call broke off; if it is retried, the retry starts
+   * the same part again.
+   */
+  segmentBreak(options: { failed?: boolean } = {}): void {
     this.#raw = this.#raw.replace(/\s+$/, "");
     if (this.#settledChars > this.#raw.length) this.#resettle();
+    // A retry that was still repeating ended early: nothing of it was new.
+    this.#repeated = "";
+    // A retry that failed while still repeating leaves the same text to be repeated by the next one.
+    this.#repeat = options.failed ? (this.#partHasText ? this.#raw.slice(this.#partStart) : this.#repeat) : "";
     this.#partHasText = false;
     this.#join = "\n\n";
   }

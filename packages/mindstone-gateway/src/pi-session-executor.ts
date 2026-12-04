@@ -884,8 +884,10 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
       if (capture.events.length > limit) capture.events.splice(0, capture.events.length - limit);
       rememberAssistantText(event.message);
       if (type === "message_end" && event.message?.role === "assistant") {
+        // A message whose model call broke off is not part of the reply: a retry writes it again.
+        const brokeOff = summary.stopReason === "error" || summary.stopReason === "aborted";
         const finished = textFromContent(event.message.content).trim();
-        if (finished) capture.completedAssistantTexts.push(finished);
+        if (finished && !brokeOff) capture.completedAssistantTexts.push(finished);
       }
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
