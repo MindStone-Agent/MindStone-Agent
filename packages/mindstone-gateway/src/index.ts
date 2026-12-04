@@ -5677,6 +5677,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
       live!.end();
     };
+    // The client went away before the reply ended (Stop in the Console, a closed tab, a dropped
+    // connection): nobody is waiting for this turn, so it is stopped. Only this run: another
+    // surface's run on the same session is left alone. Stopping it frees the session for the
+    // conversation's next message, which would otherwise wait for a reply nobody reads.
+    let runId: string | undefined;
+    let clientGone = false;
+    const onClientClose = (): void => {
+      if (res.writableEnded || clientGone) return;
+      clientGone = true;
+      console.info("[mindstone] [chat] the client went away before the reply ended; the turn is stopped");
+      if (runId) runManager.abort(runId);
+    };
+    res.on("close", onClientClose);
     let routed: Awaited<ReturnType<typeof runConfiguredRoute>>;
     try {
       routed = await runConfiguredRoute({
@@ -5687,6 +5700,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         configPath: loadedConfig.path,
         metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}) },
         identityFormation,
+        onRunStarted: (id) => {
+          runId = id;
+          // The client left before the run was registered.
+          if (clientGone) runManager.abort(id);
+        },
         ...(live
           ? {
               onReplyStream: (event: ReplyStreamEvent) => {
@@ -5702,7 +5720,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           : {}),
       });
     } catch (error) {
+      res.off("close", onClientClose);
       if (identityFormation) releaseIdentityFormation(agentId);
+      // Nobody is there to be told: the stop is already in the log.
+      if (clientGone) return;
       if (live?.started) {
         console.error(`[mindstone] [chat] the turn failed after part of the reply was streamed: ${error instanceof Error ? error.message : String(error)}`);
         failStream();
@@ -5710,7 +5731,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       throw error;
     }
+    res.off("close", onClientClose);
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    if (clientGone) return;
     if (live && routed.routed && routed.status === 200 && endedOnFailure) {
       // The route finished, but its last model call broke off: what was shown is not the whole answer,
       // and when nothing was shown the line alone says why the reply is empty.
