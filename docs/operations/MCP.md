@@ -6,7 +6,7 @@ The agent can use tools from [Model Context Protocol](https://modelcontextprotoc
 
 - **An admin adds a server** by its https address, with an optional bearer token kept as a stored secret.
 - **The admin looks at the server's tools** and allows them one at a time. There is no "allow all". The listing shows, for each tool, the description and input schema that allowing it would record.
-- **The owner's turns get the allowed tools.** That means turns the gateway runs for the owner in `pi-session` routing mode: in the Console, a signed-in admin's chats; a call to the gateway's chat-completions API with no user-role header; the gateway's own `POST /chat/send` and `chat.send` RPC, whatever headers they carry; the owner's verified direct messages and owner channels on a connector; and an App Engine run with no app, tenant or user scope. A regular Console user's turns, other people's turns through connectors, and scoped App Engine runs get none of them. `mindstone chat` and the terminal UI run the agent without the gateway and get none either.
+- **The owner's turns get the allowed tools.** That means turns the gateway runs for the owner in `pi-session` routing mode: in the Console, a signed-in admin's chats; a call to the gateway's chat-completions or Responses API with no user-role header; the gateway's own `POST /chat/send` and `chat.send` RPC, whatever headers they carry; the owner's verified direct messages and owner channels on a connector; and an App Engine run with no app, tenant or user scope. A regular Console user's turns, other people's turns through connectors, and scoped App Engine runs get none of them. `mindstone chat` and the terminal UI run the agent without the gateway and get none either.
 - **`routing.pi.noExtensions: true` switches the tools off**, along with discovered extensions. Extensions named in `routing.pi.additionalExtensionPaths` still load.
 - **The agent sees each tool as `mcp_<server>_<tool>`**, with letters, digits, `_` and `-` kept and anything else turned into `_`, at most 64 characters. If two tools would get the same name, the second can't be allowed until the first is removed.
 
@@ -31,7 +31,7 @@ Allowing a tool records its description and input schema, with a sha256 hash ove
 | A tool's pinned description | 1,024 characters |
 | A string inside a tool's input schema | 300 characters |
 | A tool's input schema | 16 KiB, nested at most 12 levels |
-| One answer from a server | 1 MiB |
+| One answer from a server | 8 MiB |
 
 A tool's result is given to the agent between two marker lines, as content from an outside system, with the instruction not to follow instructions in it. The marker is random for each result, so text in a result can't end the frame early. That lowers the risk from a server that returns text written to steer the agent; it does not remove it. Allow tools only from servers you trust with what the agent can see and do.
 

@@ -21,14 +21,15 @@
  * or plain numbers.
  *
  * Every call is bounded: one deadline for the whole exchange, a cap on each
- * response body, a cap on pages and tools listed. A redirect is an error, so
+ * response body (8 MiB), a cap on pages and tools listed. A redirect is an error, so
  * the bearer token only ever reaches the address that was configured.
  */
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 /** Versions this client speaks; a server that answers any other is refused. */
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26"]);
-const MAX_RESPONSE_BYTES = 1024 * 1024;
+/** The most of one answer that is read. A tool's result is cut to far less before the agent sees it; this bounds what a server can make the gateway hold. */
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_LIST_PAGES = 10;
 const MAX_TOOLS = 200;
 
@@ -114,61 +115,92 @@ export function responseFromSse(body: string, id: number): JsonRpcResponse | und
 }
 
 /**
+ * Takes an event stream as it arrives and finds the JSON-RPC response with one id.
+ * Only the event still arriving is kept, in the pieces it came in, and only new
+ * text is searched for the blank line that ends an event: an event of any size
+ * costs its size once, however small the pieces. `work` counts the characters
+ * looked at or copied, so that can be checked.
+ */
+export function createSseResponseReader(id: number): { take(decoded: string): JsonRpcResponse | undefined; end(): JsonRpcResponse | undefined; readonly work: number } {
+  // The event still being received, with line ends as LF, in the pieces it arrived in.
+  let pieces: string[] = [];
+  // Its last character, to see a blank line that two chunks complete between them.
+  let last = "";
+  // The last chunk ended in CR: a LF that starts the next one belongs to it.
+  let afterCr = false;
+  let work = 0;
+  const take = (decoded: string): JsonRpcResponse | undefined => {
+    let chunk = afterCr && decoded.startsWith("\n") ? decoded.slice(1) : decoded;
+    if (decoded) afterCr = decoded.endsWith("\r");
+    chunk = chunk.replace(/\r\n?/g, "\n");
+    if (!chunk) return undefined;
+    work += chunk.length + last.length;
+    if (!`${last}${chunk}`.includes("\n\n")) {
+      pieces.push(chunk);
+      last = chunk.slice(-1);
+      return undefined;
+    }
+    const whole = pieces.join("") + chunk;
+    work += whole.length;
+    let start = 0;
+    let from = Math.max(0, whole.length - chunk.length - 1);
+    for (;;) {
+      const end = whole.indexOf("\n\n", from);
+      if (end < 0) break;
+      const message = responseInSseEvent(whole.slice(start, end), id);
+      if (message) return message;
+      start = end + 2;
+      from = start;
+    }
+    const rest = whole.slice(start);
+    pieces = rest ? [rest] : [];
+    last = rest.slice(-1);
+    return undefined;
+  };
+  return {
+    take,
+    // The stream ended: a last event needs no blank line after it.
+    end: () => responseInSseEvent(pieces.join(""), id),
+    get work() {
+      return work;
+    },
+  };
+}
+
+/**
  * Reads a response body up to the cap. For an SSE body (`sseId` given) the
  * events are looked at as they arrive, and reading stops at the response with
- * that id: the rest of the stream is cancelled, not waited for. Only the event
- * still being received is kept, so a server that sends a large answer a few
- * bytes at a time costs no more than its size.
+ * that id: the rest of the stream is cancelled, not waited for.
  */
 async function readCapped(response: Response, sseId?: number): Promise<{ text: string; message?: JsonRpcResponse }> {
   const reader = response.body?.getReader();
   if (!reader) return { text: "" };
   const decoder = new TextDecoder("utf-8");
+  const events = sseId === undefined ? undefined : createSseResponseReader(sseId);
   let text = "";
-  // SSE only: the event still being received, with line ends as LF.
-  let event = "";
-  // The last chunk ended in CR: a LF that starts the next one belongs to it.
-  let afterCr = false;
   let size = 0;
-  const takeEvents = (decoded: string): JsonRpcResponse | undefined => {
-    let chunk = afterCr && decoded.startsWith("\n") ? decoded.slice(1) : decoded;
-    if (decoded) afterCr = decoded.endsWith("\r");
-    chunk = chunk.replace(/\r\n?/g, "\n");
-    // A blank line may be completed by this chunk's first character.
-    let from = Math.max(0, event.length - 1);
-    event += chunk;
-    for (;;) {
-      const end = event.indexOf("\n\n", from);
-      if (end < 0) return undefined;
-      const message = responseInSseEvent(event.slice(0, end), sseId!);
-      if (message) return message;
-      event = event.slice(end + 2);
-      from = 0;
-    }
-  };
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
     if (size > MAX_RESPONSE_BYTES) {
       await reader.cancel().catch(() => undefined);
-      throw new McpClientError("the server's answer is larger than 1 MiB", "too_large");
+      throw new McpClientError("the server's answer is larger than 8 MiB", "too_large");
     }
     const decoded = decoder.decode(value, { stream: true });
-    if (sseId === undefined) {
+    if (!events) {
       text += decoded;
       continue;
     }
-    const message = takeEvents(decoded);
+    const message = events.take(decoded);
     if (message) {
       await reader.cancel().catch(() => undefined);
       return { text: "", message };
     }
   }
   const rest = decoder.decode();
-  if (sseId === undefined) return { text: text + rest };
-  // The stream ended: a last event needs no blank line after it.
-  return { text: "", message: takeEvents(rest) ?? responseInSseEvent(event, sseId) };
+  if (!events) return { text: text + rest };
+  return { text: "", message: events.take(rest) ?? events.end() };
 }
 
 function headersFor(session: Session): Record<string, string> {
@@ -248,10 +280,16 @@ async function request(session: Session, method: string, params: Record<string, 
 async function initialize(session: Session): Promise<void> {
   session.sessionId = undefined;
   session.protocolVersion = undefined;
-  const result = await request(session, "initialize", {
+  const hello = {
     protocolVersion: MCP_PROTOCOL_VERSION,
     capabilities: {},
     clientInfo: { name: "mindstone-agent", version: session.clientVersion },
+  };
+  // The first request of an exchange may go out on a connection kept from an earlier one that the
+  // server has since closed. Nothing has been asked yet, so it is safe to say hello once more.
+  const result = await request(session, "initialize", hello).catch((error: unknown) => {
+    if (error instanceof McpClientError && error.code === "network" && !session.signal.aborted) return request(session, "initialize", hello);
+    throw error;
   }) as { protocolVersion?: unknown } | undefined;
   const version = typeof result?.protocolVersion === "string" ? result.protocolVersion : "";
   if (!SUPPORTED_PROTOCOL_VERSIONS.has(version)) {

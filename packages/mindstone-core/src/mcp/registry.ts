@@ -159,7 +159,11 @@ export function mcpSchemaHash(description: string, inputSchema: unknown): string
 const MCP_UNSEEN_CHARS = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\u2028\u2029\ufe00-\ufe0f\u{e0100}-\u{e01ef}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0]/gu;
 
 function seenText(text: string, max: number): string {
-  return text.replace(MCP_UNSEEN_CHARS, (char) => (char === "\t" || char === "\n" || char === "\r" ? char : "")).slice(0, max);
+  const cut = text.replace(MCP_UNSEEN_CHARS, (char) => (char === "\t" || char === "\n" || char === "\r" ? char : "")).slice(0, max);
+  // A cut in the middle of a two-unit character would leave half of one, which the next cleaning would remove:
+  // the half is dropped here, so cleaned text cleans to itself.
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
 /** A server's description of a tool as it is pinned: unseen characters out, cut to the limit. The rest is the server's own words. */
@@ -187,7 +191,7 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
       const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
         const cleanKey = seenText(key, MCP_MAX_SCHEMA_STRING_CHARS);
-        if (Object.hasOwn(out, cleanKey)) throw new McpRegistryError("that tool's input schema has two fields with the same name once unseen characters are removed", "schema_invalid");
+        if (Object.hasOwn(out, cleanKey)) throw new McpRegistryError("that tool's input schema has two fields with the same name once cleaned and cut to 300 characters", "schema_invalid");
         out[cleanKey] = clean(item, depth + 1);
       }
       return { ...out };
