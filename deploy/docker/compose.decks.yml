@@ -10,7 +10,8 @@
 # - a network of its own, internal, that only the gateway and the deck service are on: the deck
 #   service has no route to the internet, the host or the stack's other services;
 # - MINDSTONE_DECKS_MCP_URL on the gateway: the one plain-http MCP address the gateway accepts,
-#   and only when a server's address is this exact one.
+#   and only when a server's address is this exact one;
+# - no DNS search domains on the gateway, so "decks" can only ever mean the stack's deck service.
 # The tool is still nothing until an admin adds the server on the Console's MCP page with the
 # address http://decks:8080/mcp and allows build_deck.
 #
@@ -21,6 +22,11 @@ services:
     environment:
       MINDSTONE_DECKS_MCP_URL: http://decks:8080/mcp
     networks: [decks]
+    # No search domains on the gateway: when the deck service is stopped or gone, the bare name
+    # "decks" must fail to resolve, not become decks.<your host's search domain> on another machine,
+    # which would then get the deck's text and hand back a file. Docker answers for the stack's own
+    # services by name either way.
+    dns_search: ["."]
 
   decks:
     build:

@@ -19,8 +19,10 @@ import gc
 import hmac
 import json
 import os
+import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import deck
@@ -31,6 +33,9 @@ SERVER_VERSION = "0.1.0"
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 #: A request body past this is not read: the largest deck description is far smaller.
 MAX_BODY_BYTES = 512 * 1024
+#: A refused request's body up to this size is read and dropped before the answer, so the caller sees
+#: the answer instead of a reset connection. A larger one is not read: the connection is just closed.
+MAX_DISCARD_BYTES = 4 * 1024 * 1024
 PPTX_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 TOOL = {
@@ -78,6 +83,12 @@ TOOL = {
         "required": ["title", "slides"],
     },
 }
+
+#: Connections open at once, each its own thread: well under the container's 128 processes.
+MAX_CONNECTIONS = 32
+#: A connection's whole life, in seconds. The socket timeout bounds each read; this bounds a caller
+#: that sends a byte at a time. A deck takes well under a second to build.
+CONNECTION_SECONDS = 60
 
 #: One deck at a time: building holds the whole file in memory.
 _building = threading.Lock()
@@ -145,19 +156,34 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args) -> None:  # No request log: a deck's text is the person's own.
         return
 
-    def _send(self, status: int, body: dict | None = None, close: bool = False) -> None:
-        """Answers. `close`: the request's body was not read, so the connection can't carry another request."""
+    def _send(self, status: int, body: dict | None = None) -> None:
+        """Answers, and closes the connection: one request a connection, so nothing unread can be taken for the next."""
         raw = b"" if body is None else json.dumps(body).encode("utf-8")
-        if close:
-            self.close_connection = True
+        self.close_connection = True
         self.send_response(status)
         if body is not None:
             self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(raw)))
-        if close:
-            self.send_header("connection", "close")
+        self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(raw)
+
+    def _refuse(self, status: int, body: dict | None = None) -> None:
+        """Refuses a POST whose body was not read: drops a body of a sane size first, then answers."""
+        try:
+            left = int(self.headers.get("content-length", ""))
+        except ValueError:
+            left = -1
+        if 0 < left <= MAX_DISCARD_BYTES and self.headers.get("transfer-encoding") is None:
+            try:
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 64 * 1024))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+            except OSError:
+                return
+        self._send(status, body)
 
     def _allowed(self) -> bool:
         if _token is None:
@@ -165,34 +191,35 @@ class Handler(BaseHTTPRequestHandler):
         given = self.headers.get("authorization", "")
         return hmac.compare_digest(given.encode("utf-8"), ("Bearer " + _token).encode("utf-8"))
 
-    def _has_body(self) -> bool:
-        """The request announces a body. It is never read, so the connection is closed after the answer."""
-        return self.headers.get("transfer-encoding") is not None or self.headers.get("content-length", "0").strip() not in ("", "0")
-
     def do_GET(self) -> None:
         if self.path == "/health":
-            self._send(200, {"ok": True}, close=self._has_body())
+            self._send(200, {"ok": True})
         else:
             # No event stream is offered: the protocol's answer to GET on the endpoint is 405.
-            self._send(405 if self.path == "/mcp" else 404, close=self._has_body())
+            self._send(405 if self.path == "/mcp" else 404)
 
     def do_DELETE(self) -> None:
-        self._send(405 if self.path == "/mcp" else 404, close=True)
+        self._send(405 if self.path == "/mcp" else 404)
 
     def do_POST(self) -> None:
+        if len(self.headers.get_all("content-length") or []) > 1 or self.headers.get("transfer-encoding") is not None:
+            # Two lengths, or a length and chunks: which one counts is ambiguous, so neither does, and
+            # nothing of the body is read.
+            self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "one Content-Length and no Transfer-Encoding, please"}})
+            return
         if self.path != "/mcp":
-            self._send(404, close=True)
+            self._refuse(404)
             return
         if not self._allowed():
-            self._send(401, close=True)
+            self._refuse(401)
             return
         try:
             length = int(self.headers.get("content-length", ""))
         except ValueError:
-            self._send(411, close=True)
+            self._send(411)
             return
         if length < 0 or length > MAX_BODY_BYTES:
-            self._send(413, close=True)
+            self._refuse(413)
             return
         try:
             message = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -203,10 +230,63 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, body)
 
 
+class Server(ThreadingHTTPServer):
+    """A thread a connection, at most MAX_CONNECTIONS at once, each cut after CONNECTION_SECONDS."""
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._open: dict[socket.socket, float] = {}
+        self._open_lock = threading.Lock()
+        threading.Thread(target=self._reap, daemon=True).start()
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            # Full: closed at once, rather than a thread the container may not have.
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        with self._open_lock:
+            self._open[request] = time.monotonic() + CONNECTION_SECONDS
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._open_lock:
+                self._open.pop(request, None)
+            self._slots.release()
+
+    def handle_error(self, request, client_address) -> None:
+        """One line, the kind of failure only; a caller that went away is not worth a line."""
+        kind = sys.exc_info()[0]
+        if kind is not None and not issubclass(kind, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            print(f"{SERVER_NAME}: a connection failed: {kind.__name__}", file=sys.stderr, flush=True)
+
+    def _reap(self) -> None:
+        while True:
+            time.sleep(1)
+            now = time.monotonic()
+            with self._open_lock:
+                late = [request for request, deadline in self._open.items() if deadline < now]
+            for request in late:
+                try:
+                    request.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
 def main() -> None:
     global _brand, _token
     try:
         _brand = deck.load_brand(os.environ.get("DECKS_BRAND_DIR"))
+        deck.check_brand(_brand)
     except (deck.DeckError, ValueError, OSError) as error:
         raise SystemExit(f"{SERVER_NAME}: the brand pack can't be used: {error}") from None
     token_file = os.environ.get("DECKS_TOKEN_FILE")
@@ -216,8 +296,7 @@ def main() -> None:
         if not _token:
             raise SystemExit("DECKS_TOKEN_FILE is empty")
     host, port = os.environ.get("DECKS_HOST", "0.0.0.0"), int(os.environ.get("DECKS_PORT", "8080"))
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
+    server = Server((host, port), Handler)
     print(f"{SERVER_NAME} {SERVER_VERSION} listening on {host}:{port}" + (" with a brand pack" if _brand.template or _brand.layouts or _brand.font else ""), file=sys.stderr, flush=True)
     server.serve_forever()
 

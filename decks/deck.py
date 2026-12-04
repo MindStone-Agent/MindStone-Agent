@@ -21,6 +21,7 @@ blank presentation at 16:9.
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
@@ -28,7 +29,9 @@ import re
 import zipfile
 from dataclasses import dataclass
 
+from lxml import etree
 from pptx import Presentation
+from pptx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Inches, Pt
 
@@ -53,6 +56,13 @@ WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10
 #: The extension in presentation.xml that holds PowerPoint's sections (p14:sectionLst).
 SECTIONS_EXT = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
 
+#: Relationship attributes (r:id, r:embed, ...) live in this namespace.
+R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+#: Elements that only point at a slide and can go with it: an outline-view entry, a jump-to-slide link.
+SLIDE_POINTERS = {qn("p:sld"), qn("a:hlinkClick"), qn("a:hlinkHover")}
+#: A template's own XML is read without entities or network.
+SAFE_XML = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+
 #: python-pptx's own blank presentation: the layouts every kind falls back to.
 PLAIN_LAYOUTS = {"title": "Title Slide", "bullets": "Title and Content", "section": "Section Header", "two_column": "Two Content", "table": "Title Only"}
 
@@ -73,6 +83,12 @@ def load_brand(folder: str | None) -> Brand:
     """Reads `brand.json` from the folder. A missing folder or file is no brand; a bad one is an error at start."""
     if not folder:
         return Brand()
+    if os.path.isdir(folder):
+        # A folder the service can't read would look empty, and the decks would quietly be plain.
+        try:
+            os.listdir(folder)
+        except OSError:
+            raise DeckError("the brand folder can't be read by the service: it runs as uid 1000") from None
     path = os.path.join(folder, "brand.json")
     if not os.path.isfile(path):
         return Brand()
@@ -89,9 +105,10 @@ def load_brand(folder: str | None) -> Brand:
             raise DeckError("brand.json: the template file is not in the brand folder")
         # Opened once here, so a file that isn't a presentation stops the start instead of every deck.
         try:
-            Presentation(template)
+            opened = Presentation(template)
         except Exception as error:
             raise DeckError(f"brand.json: the template can't be opened as a .pptx ({type(error).__name__})") from None
+        _check_template(opened)
     layouts = raw.get("layouts")
     if layouts is not None and (not isinstance(layouts, dict) or any(key not in KINDS or not isinstance(value, str) for key, value in layouts.items())):
         raise DeckError("brand.json: layouts must map " + ", ".join(KINDS) + " to layout names")
@@ -183,6 +200,49 @@ def file_name(wanted: object, title: str) -> str:
     return (base or "deck") + ".pptx"
 
 
+def _check_template(prs) -> None:
+    """Refuses a template whose decks would carry something the person didn't ask for.
+
+    Every deck is a copy of the template, so: a plain presentation only (no macros, no show or template
+    file under a .pptx name), and nothing fetched from outside the file when it is opened (a linked
+    picture or object at a web or network address can leak the reader's address or credentials). An
+    ordinary hyperlink, followed only when clicked, is fine.
+    """
+    if prs.part.content_type != CT.PML_PRESENTATION_MAIN:
+        raise DeckError("brand.json: the template must be a plain presentation (.pptx), not macro-enabled, a show or a template; save it as a PowerPoint Presentation")
+    for part in prs.part.package.iter_parts():
+        if "vbaproject" in str(part.partname).lower():
+            raise DeckError("brand.json: the template carries macros; save it as a PowerPoint Presentation (.pptx)")
+        for rel in part.rels.values():
+            if rel.is_external and rel.reltype != RT.HYPERLINK:
+                raise DeckError(f"brand.json: the template links to a file outside itself ({rel.reltype.rsplit('/', 1)[-1]} at an address); put that file inside the template instead")
+
+
+#: What a deck says about itself: nothing of the template's or python-pptx's own history.
+APP_PROPERTIES = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                  b'<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+                  b'<Application>MindStone</Application></Properties>')
+
+
+def _fresh_metadata(prs, title: str) -> None:
+    """The file's properties are this deck's: the template's author, dates, preview and slide titles stay behind."""
+    props = prs.core_properties
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
+    props.title, props.author, props.last_modified_by = title, "MindStone", "MindStone"
+    for field in ("subject", "keywords", "comments", "category", "content_status", "identifier", "language", "version"):
+        setattr(props, field, "")
+    props.created, props.modified, props.revision = now, now, 1
+    props.last_printed = now
+    package = prs.part.package
+    for rid, rel in list(package._rels.items()):
+        if rel.reltype == RT.THUMBNAIL:
+            # A picture of the template's first slide, shown in file previews.
+            package._rels.pop(rid)
+        elif rel.reltype == RT.EXTENDED_PROPERTIES:
+            # app.xml lists the template's slide titles, its company and its manager.
+            rel.target_part._blob = APP_PROPERTIES
+
+
 def _layout(prs, brand: Brand, kind: str):
     by_name = {layout.name: layout for layout in prs.slide_layouts}
     wanted = (brand.layouts or {}).get(kind)
@@ -226,30 +286,107 @@ def _box(slide, prs, left: float, top: float, width: float, height: float):
     return slide.shapes.add_textbox(Emu(int(prs.slide_width * left)), Emu(int(prs.slide_height * top)), Emu(int(prs.slide_width * width)), Emu(int(prs.slide_height * height)))
 
 
-def _drop_template_slides(prs) -> None:
-    """Removes the template's own slides, and what in presentation.xml names them.
+def _xml_of(part):
+    """A part's XML to edit, and a function that keeps the edit. python-pptx parses only some parts."""
+    element = getattr(part, "_element", None)
+    if element is not None:
+        return element, lambda: None
+    root = etree.fromstring(part.blob, SAFE_XML)
+    def keep() -> None:
+        part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    return root, keep
 
-    A custom show (p:custShowLst) also refers to a slide by its relationship, and python-pptx keeps a
-    relationship that is referred to twice: the slide would stay in the file, and the deck's first
-    slide would be written over the same part name. PowerPoint's sections (p14:sectionLst) name slides
-    by id. Both name only the template's slides, so both go.
+
+def _part_related(prs, reltype):
+    try:
+        return prs.part.part_related_by(reltype)
+    except KeyError:
+        return None
+
+
+def _drop_template_slides(prs) -> None:
+    """Removes the template's own slides, and everything in the file that points at them.
+
+    A slide still pointed at by any part is still written, under a name the deck's own slides then
+    reuse. So every pointer goes: the slide list's entries; a custom show (p:custShowLst) and the
+    slide-show setting that names it (presProps); PowerPoint's sections (p14:sectionLst, by slide id);
+    an outline-view entry (viewProps); a jump-to-slide link on a master or layout. A pointer of any
+    other kind is refused, naming keep_template_slides.
     """
     pres = prs.part._element
-    for show_list in pres.findall(qn("p:custShowLst")):
-        pres.remove(show_list)
+    if pres.findall(qn("p:custShowLst")):
+        for show_list in pres.findall(qn("p:custShowLst")):
+            pres.remove(show_list)
+        props = _part_related(prs, RT.PRES_PROPS)
+        if props is not None:
+            root, keep = _xml_of(props)
+            for show in root.iter(qn("p:custShow")):
+                show.getparent().remove(show)
+            keep()
     ext_list = pres.find(qn("p:extLst"))
     if ext_list is not None:
         for ext in ext_list.findall(qn("p:ext")):
             if ext.get("uri") == SECTIONS_EXT:
                 ext_list.remove(ext)
     ids = prs.slides._sldIdLst
-    dropped = []
+    dropped_parts = set()
     for entry in list(ids):
-        dropped.append(entry.rId)
-        prs.part.drop_rel(entry.rId)
+        dropped_parts.add(prs.part.related_part(entry.rId))
         ids.remove(entry)
-    if any(rid in prs.part.rels for rid in dropped):
-        raise DeckError("the brand's template refers to its own slides in a way this service can't remove; save it without its slides, or set keep_template_slides")
+        prs.part.rels.pop(entry.rId)
+    # Every part still in the file, walked from the package without going into a dropped slide.
+    seen, pending = set(), [prs.part]
+    while pending:
+        part = pending.pop()
+        if part in seen or part in dropped_parts:
+            continue
+        seen.add(part)
+        for rid, rel in list(part.rels.items()):
+            if rel.is_external:
+                continue
+            if rel.target_part not in dropped_parts:
+                pending.append(rel.target_part)
+                continue
+            root, keep = _xml_of(part)
+            for element in [e for e in root.iter() if any(k.startswith(R_NS) and v == rid for k, v in e.attrib.items())]:
+                if element.tag not in SLIDE_POINTERS:
+                    raise DeckError("the brand's template points at its own slides in a way this service can't remove; set keep_template_slides to true in brand.json, or save the template without its slides")
+                element.getparent().remove(element)
+            keep()
+            part.rels.pop(rid)
+
+
+def _add_to_last_section(prs, slide_ids: list[int]) -> None:
+    """With the template's slides kept and sections in it, the deck's slides join the last section."""
+    ext_list = prs.part._element.find(qn("p:extLst"))
+    if ext_list is None:
+        return
+    for ext in ext_list.findall(qn("p:ext")):
+        if ext.get("uri") != SECTIONS_EXT:
+            continue
+        sections = ext.findall(".//{http://schemas.microsoft.com/office/powerpoint/2010/main}section")
+        if not sections:
+            return
+        target = sections[-1].find("{http://schemas.microsoft.com/office/powerpoint/2010/main}sldIdLst")
+        if target is None:
+            target = etree.SubElement(sections[-1], "{http://schemas.microsoft.com/office/powerpoint/2010/main}sldIdLst")
+        for slide_id in slide_ids:
+            etree.SubElement(target, "{http://schemas.microsoft.com/office/powerpoint/2010/main}sldId", id=str(slide_id))
+
+
+def check_brand(brand: Brand) -> None:
+    """Builds a small deck on the brand at start, so a template that can't carry a deck stops the start."""
+    if not brand.template:
+        return
+    sample = {"title": "Brand check", "slides": [{"layout": kind, "title": kind, "notes": "notes", **extra} for kind, extra in (
+        ("title", {"subtitle": "s"}), ("section", {}), ("bullets", {"bullets": ["a"]}), ("two_column", {"left": ["a"], "right": ["b"]}),
+        ("table", {"table": {"columns": ["a"], "rows": [["b"]]}}))]}
+    try:
+        build(sample, brand)
+    except DeckError as error:
+        raise DeckError(f"a test deck can't be built on the brand pack: {error}") from None
+    except Exception as error:
+        raise DeckError(f"a test deck can't be built on the brand pack ({type(error).__name__})") from None
 
 
 def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]:
@@ -262,6 +399,7 @@ def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]
     elif not brand.keep_template_slides:
         # A template usually carries sample slides: the deck is only what was asked for.
         _drop_template_slides(prs)
+    kept = len(prs.slides)
     for entry in deck["slides"]:
         kind = entry["layout"]
         slide = prs.slides.add_slide(_layout(prs, brand, kind))
@@ -294,8 +432,13 @@ def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]
                             if brand.font:
                                 run.font.name = brand.font
         if entry["notes"]:
-            slide.notes_slide.notes_text_frame.text = entry["notes"]
-    prs.core_properties.title = deck["title"]
+            frame = slide.notes_slide.notes_text_frame
+            # A notes page with no text area on the brand's master has nowhere to put notes.
+            if frame is not None:
+                frame.text = entry["notes"]
+    if brand.template and brand.keep_template_slides:
+        _add_to_last_section(prs, [entry.id for entry in list(prs.slides._sldIdLst)[kept:]])
+    _fresh_metadata(prs, deck["title"])
     out = io.BytesIO()
     prs.save(out)
     data = out.getvalue()
@@ -304,5 +447,5 @@ def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]
     # Two parts under one name make a file PowerPoint repairs or refuses: never hand one out.
     names = zipfile.ZipFile(io.BytesIO(data)).namelist()
     if len(names) != len(set(names)):
-        raise DeckError("the deck came out with two parts under one name; the brand's template may need saving again in PowerPoint")
-    return data, {"title": deck["title"], "slides": len(deck["slides"])}
+        raise DeckError("the deck came out with two parts under one name; set keep_template_slides to true in brand.json, or save the template without its slides")
+    return data, {"title": deck["title"], "slides": len(prs.slides)}

@@ -25,8 +25,10 @@ It is off unless you add it. Nothing about the stack changes until you do.
    - **No `compose.override.yml` yet:** copy `deploy/docker/compose.decks.yml` there under the
      name `compose.override.yml`.
    - **You already have a `compose.override.yml`:** do not replace it. Add the `decks` service,
-     the `decks` network, and the gateway's `MINDSTONE_DECKS_MCP_URL` and `decks` network entry
-     from `compose.decks.yml` to the file you have.
+     the `decks` network, and the gateway's three entries (`MINDSTONE_DECKS_MCP_URL`, the `decks`
+     network and `dns_search: ["."]`) from `compose.decks.yml` to the file you have. If yours
+     already sets `dns_search` for the gateway, replace that with `["."]`: Compose adds the two
+     lists together, and a search domain left in undoes it (see "The address").
    The installers use `compose.override.yml` and never overwrite it. If you run Compose yourself,
    the file also works as a third file as it is:
    `docker compose -f compose.yml -f compose.override.yml -f compose.decks.yml up -d --build`
@@ -56,6 +58,12 @@ variable `MINDSTONE_DECKS_MCP_URL`, which `compose.decks.yml` sets to `http://de
 - The server still has to be added by an admin, and its tool allowed with its hash, like any
   other. Nothing is allowed for you.
 - Redirects are not followed, as for every MCP server.
+- The gateway has no DNS search domains while the deck service is on (`dns_search: ["."]` in
+  the file). Without that, if the deck service were stopped or removed, the bare name `decks`
+  could resolve through your host's search domain to another machine (`decks.yourcompany.com`),
+  which would get the deck's text. Docker still answers for the stack's own services by name. The
+  one effect: a model or MCP address the gateway reaches by a short name that only your search
+  domain completes stops resolving; use the full name.
 
 The service can require a bearer token (`DECKS_TOKEN_FILE`, a file holding it), but the override
 file does not set one. With none, anything that runs in the gateway's container can call the deck
@@ -69,7 +77,8 @@ Without a brand pack the decks are plain: python-pptx's blank presentation at 16
 your own slide master, put a folder named `brand` beside `compose.override.yml`, holding:
 
 - your master as a `.pptx` (a `.potx` has to be saved as `.pptx` first);
-- files the service can read: it runs as uid 1000, so make them readable by that user or by all;
+- files the service can read: it runs as uid 1000, so make the folder and files readable by that
+  user or by all. A folder it can't read stops the start;
 - `brand.json`:
 
 ```json
@@ -93,13 +102,24 @@ your own slide master, put a folder named `brand` beside `compose.override.yml`,
   asks for that kind.
 - `font`: applied to the text the service writes. Leave it out to keep the master's fonts.
 - `keep_template_slides`: `true` keeps the slides the master file already holds, ahead of the
-  deck's. Left out, they are dropped, with the master's custom shows and sections, which name
-  only those slides.
+  deck's, and the deck's slides join the master's last section if it has sections. Left out,
+  they are dropped, with everything that points at them: custom shows (and a slide show set to
+  one), sections, outline-view entries, and jump-to-slide links on the master or its layouts.
 
-The folder is mounted read-only. The service reads it when it starts: restart the `decks` service
-after changing it. A brand pack that is wrong (a template that is not there, a layout kind that
-does not exist, a template that can't be opened as a presentation) stops the service from
-starting, and its log says why.
+The master must be a plain presentation: a macro-enabled file, a show or a template under a
+`.pptx` name is refused. So is one that links to a picture or object at an outside address, which
+PowerPoint would fetch when a deck is opened; embed it instead. Ordinary web links are fine.
+
+A deck's file properties are its own: author and last editor "MindStone", the deck's title, and
+the time it was built. The master's author, dates, preview picture, company and slide titles do
+not carry over. If the master's notes page has no text area, speaker notes have nowhere to go and
+are left out.
+
+The folder is mounted read-only. The service checks it when it starts, by building a test deck of
+every kind on it, so restart the `decks` service after changing it. A brand pack that is wrong (a
+template that is not there or can't be opened, a layout name the template does not have, a
+template refused above, a folder the service can't read) stops the service from starting, and its
+log says why.
 
 ## What a deck can hold
 
@@ -119,7 +139,8 @@ Kinds of slide: `title` (title and subtitle), `section` (a divider), `bullets` (
 or charts yet.
 
 A deck past a limit is not built; the agent is told which limit and can try again. One deck is
-built at a time. Text a slide can't hold (control characters, and the code points XML forbids) is
+built at a time. The service takes one request a connection and at most 32 connections at once,
+and closes any connection after 60 seconds. Text a slide can't hold (control characters, and the code points XML forbids) is
 dropped.
 
 The gateway's own limits apply on top ([MCP.md](MCP.md), [FILES.md](FILES.md)): a tool call has

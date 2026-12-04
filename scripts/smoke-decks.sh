@@ -169,7 +169,7 @@ show_slides = etree.SubElement(etree.SubElement(show_list, f"{{{P}}}custShow", n
 for e in entries: etree.SubElement(show_slides, f"{{{P}}}sld").set(f"{{{R}}}id", e.rId)
 ext_list = root.find(f"{{{P}}}extLst")
 if ext_list is None: ext_list = etree.SubElement(root, f"{{{P}}}extLst")
-section = etree.SubElement(etree.SubElement(etree.SubElement(ext_list, f"{{{P}}}ext", uri=deck.SECTIONS_EXT), f"{{{P14}}}sectionLst"), f"{{{P14}}}section", name="Samples", id="{11111111-2222-3333-4444-555555555555}")
+section = etree.SubElement(etree.SubElement(etree.SubElement(ext_list, f"{{{P}}}ext", uri=deck.SECTIONS_EXT), f"{{{P14}}}sectionLst", nsmap={"p14": P14}), f"{{{P14}}}section", name="Samples", id="{11111111-2222-3333-4444-555555555555}")
 section_ids = etree.SubElement(section, f"{{{P14}}}sldIdLst")
 for e in entries: etree.SubElement(section_ids, f"{{{P14}}}sldId", id=str(e.id))
 shown.save(os.path.join(folder, "shown.pptx"))
@@ -191,11 +191,166 @@ for keep in (False, True):
     else:
         if len(result.slides) != 4 or len(sample_parts) != 3: bad.append(f"{label}: {len(result.slides)} slides, sample text in {len(sample_parts)} parts")
         live = {str(e.id) for e in result.slides._sldIdLst}; rels = set(result.part.rels)
-        if not set(re.findall(r'<p14:sldId id="(\d+)"', xml)) <= live or not set(re.findall(r'<p:sld r:id="(rId\d+)"', xml)) <= rels: bad.append(f"{label}: a section or custom show names a slide that is not there")
+        tree = etree.fromstring(archive.read("ppt/presentation.xml"))
+        section_ids = {e.get("id") for e in tree.iter(f"{{{P14}}}sldId")}; show_rids = {e.get(f"{{{R}}}id") for e in tree.iter(f"{{{P}}}sld")}
+        if not section_ids or not show_rids: bad.append(f"{label}: the sections or custom show were lost, so the check below would prove nothing")
+        if not section_ids <= live or not show_rids <= rels: bad.append(f"{label}: a section or custom show names a slide that is not there")
+# Every relationship reference in every part of a deck resolves: nothing points at a part that is gone.
+def dangling(data):
+    from pptx.opc.package import OpcPackage
+    out = []
+    package = Presentation(io.BytesIO(data)).part.package
+    for part in package.iter_parts():
+        try: root = part._element if getattr(part, "_element", None) is not None else etree.fromstring(part.blob)
+        except Exception: continue
+        for element in root.iter():
+            for key, value in element.attrib.items():
+                if key.startswith("{%s}" % R) and value not in part.rels: out.append(f"{part.partname}: {etree.QName(element).localname} {value}")
+    return out
+# A master whose sample slides are pointed at from elsewhere too: a jump-to-slide button on a layout, the
+# outline view (viewProps), and the slide show set to the custom show (presProps).
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+linked = Presentation()
+samples = []
+for n in range(2):
+    s = linked.slides.add_slide(linked.slide_layouts[1]); s.shapes.title.text = f"SAMPLE-SLIDE-{n}"; samples.append(s)
+# python-pptx can't add a shape to a layout: build the button on the second sample slide (a link between
+# two sample slides, both dropped), then copy it onto a layout with a link of the layout's own.
+import copy
+button = samples[1].shapes.add_textbox(0, 0, 914400, 457200); button.text_frame.text = "Back to agenda"
+button.click_action.target_slide = samples[0]
+layout = linked.slide_layouts[1]
+copied = copy.deepcopy(button._element)
+for link in copied.iter(f"{{http://schemas.openxmlformats.org/drawingml/2006/main}}hlinkClick"):
+    link.set(f"{{{R}}}id", layout.part.relate_to(samples[0].part, RT.SLIDE))
+layout.shapes._spTree.append(copied)
+root = linked.part._element; entries = list(linked.slides._sldIdLst)
+show_list = etree.Element(f"{{{P}}}custShowLst"); root.find(f"{{{P}}}notesSz").addnext(show_list)
+show_slides = etree.SubElement(etree.SubElement(show_list, f"{{{P}}}custShow", name="Short", id="0"), f"{{{P}}}sldLst")
+for e in entries: etree.SubElement(show_slides, f"{{{P}}}sld").set(f"{{{R}}}id", e.rId)
+view = linked.part.part_related_by(RT.VIEW_PROPS)
+view_root = etree.fromstring(view.blob)
+outline = etree.Element(f"{{{P}}}outlineViewPr"); etree.SubElement(etree.SubElement(outline, f"{{{P}}}cViewPr"), f"{{{P}}}origin", x="0", y="0")
+outline_list = etree.SubElement(outline, f"{{{P}}}sldLst")
+for sample in samples: etree.SubElement(outline_list, f"{{{P}}}sld", collapse="1").set(f"{{{R}}}id", view.relate_to(sample.part, RT.SLIDE))
+(view_root.find(f"{{{P}}}slideViewPr") if view_root.find(f"{{{P}}}slideViewPr") is not None else view_root.find(f"{{{P}}}normalViewPr")).addnext(outline)
+view._blob = etree.tostring(view_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+props = linked.part.part_related_by(RT.PRES_PROPS)
+props_root = etree.fromstring(props.blob)
+show_pr = props_root.find(f"{{{P}}}showPr")
+if show_pr is None: show_pr = etree.SubElement(props_root, f"{{{P}}}showPr"); props_root.insert(0, show_pr)
+etree.SubElement(show_pr, f"{{{P}}}custShow", id="0")
+props._blob = etree.tostring(props_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+linked.save(os.path.join(folder, "linked.pptx"))
+if dangling(open(os.path.join(folder, "linked.pptx"), "rb").read()): bad.append("the linked test template itself has dangling references: the check below would prove nothing")
+for keep in (False, True):
+    json.dump({"template": "linked.pptx", "keep_template_slides": keep}, open(os.path.join(folder, "brand.json"), "w"))
+    label = "linked master, " + ("keeping" if keep else "dropping") + " its slides"
+    try:
+        brand_linked = deck.load_brand(folder); deck.check_brand(brand_linked)
+        data, built = deck.build({"title": "t", "slides": [{"title": "MINE", "bullets": ["x"]}]}, brand_linked)
+    except Exception as error:
+        bad.append(f"{label}: {type(error).__name__}: {error}"); continue
+    archive = zipfile.ZipFile(io.BytesIO(data)); names = archive.namelist()
+    if len(names) != len(set(names)): bad.append(f"{label}: two parts under one name")
+    parts = [n for n in set(names) if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+    sample_parts = [n for n in parts if b"SAMPLE-SLIDE-" in archive.read(n)]
+    want = 3 if keep else 1
+    if built["slides"] != want or len(Presentation(io.BytesIO(data)).slides) != want: bad.append(f"{label}: answer says {built['slides']} slides, file holds {len(Presentation(io.BytesIO(data)).slides)}, expected {want}")
+    if not keep and sample_parts: bad.append(f"{label}: sample slides left in {sample_parts}")
+    if keep and len(sample_parts) != 2: bad.append(f"{label}: {len(sample_parts)} sample slides kept, not 2")
+    for problem in dangling(data): bad.append(f"{label}: a reference to a part that is gone: {problem}")
+    if not keep and b"custShow" in archive.read("ppt/presProps.xml"): bad.append(f"{label}: the slide show still names the removed custom show")
+# The earlier custom-show-and-sections master: no dangling references, and with its slides kept the deck's slide joins its section.
+for keep in (False, True):
+    json.dump({"template": "shown.pptx", "keep_template_slides": keep}, open(os.path.join(folder, "brand.json"), "w"))
+    data, built = deck.build({"title": "t", "slides": [{"title": "MINE"}]}, deck.load_brand(folder))
+    for problem in dangling(data): bad.append(f"shown master, keep={keep}: a reference to a part that is gone: {problem}")
+    tree = etree.fromstring(zipfile.ZipFile(io.BytesIO(data)).read("ppt/presentation.xml"))
+    if keep and {e.get("id") for e in tree.iter(f"{{{P14}}}sldId")} != {str(e.id) for e in Presentation(io.BytesIO(data)).slides._sldIdLst}: bad.append("shown master, kept: not every slide is in a section")
+    if built["slides"] != (4 if keep else 1): bad.append(f"shown master, keep={keep}: the answer counts {built['slides']} slides")
+# A master whose notes page has no text area: a deck with notes is still built (the notes have nowhere to go).
+bare = Presentation(); master = bare.notes_master
+for shape in list(master.placeholders):
+    if shape.placeholder_format.type is not None and "BODY" in str(shape.placeholder_format.type): shape._element.getparent().remove(shape._element)
+bare.save(os.path.join(folder, "bare-notes.pptx"))
+json.dump({"template": "bare-notes.pptx"}, open(os.path.join(folder, "brand.json"), "w"))
+try:
+    deck.check_brand(deck.load_brand(folder))
+    deck.build({"title": "t", "slides": [{"title": "s", "notes": "said aloud"}]}, deck.load_brand(folder))
+except Exception as error: bad.append(f"a master whose notes page has no text area: {type(error).__name__}: {error}")
+# A brand the start-up check refuses: a test deck can't be built on it.
+json.dump({"template": "master.pptx", "layouts": {"table": "No Such Layout"}}, open(os.path.join(folder, "brand.json"), "w"))
+try: deck.check_brand(deck.load_brand(folder)); bad.append("a brand pack no deck can be built on passed the start-up check")
+except deck.DeckError as error:
+    if "a test deck can't be built on the brand pack" not in str(error): bad.append(f"the start-up check refused with {error!r}")
+# A brand folder the service can't read stops the start instead of giving plain decks.
+locked = os.path.join(os.environ["BRAND_DIR"] + "-locked"); os.makedirs(locked); open(os.path.join(locked, "brand.json"), "w").write("{}"); os.chmod(locked, 0)
+try:
+    if os.geteuid() != 0:
+        try: deck.load_brand(locked); bad.append("a brand folder the service can't read was taken as no brand")
+        except deck.DeckError as error:
+            if "can't be read by the service" not in str(error): bad.append(f"an unreadable brand folder: {error!r}")
+finally: os.chmod(locked, 0o700)
+# A template is refused at start if its decks would fetch from outside the file, or carry macros.
+risky = Presentation()
+risky.slide_masters[0].part.relate_to("file://attacker.example/share/logo.png", RT.IMAGE, is_external=True)
+risky.save(os.path.join(folder, "risky.pptx"))
+fine = Presentation(); fine.slide_masters[0].part.relate_to("https://example.com/", RT.HYPERLINK, is_external=True)
+fine.save(os.path.join(folder, "fine.pptx"))
+macro_path = os.path.join(folder, "macro.pptx")
+Presentation().save(macro_path)
+with zipfile.ZipFile(macro_path) as source: members = {name: source.read(name) for name in source.namelist()}
+members["[Content_Types].xml"] = members["[Content_Types].xml"].replace(b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml", b"application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml")
+if b"macroEnabled" not in members["[Content_Types].xml"]: bad.append("the macro test template was not made macro-enabled: the check below would prove nothing")
+with zipfile.ZipFile(macro_path, "w") as target:
+    for name, raw in members.items(): target.writestr(name, raw)
+for name, words in [("risky.pptx", "links to a file outside itself"), ("macro.pptx", "plain presentation")]:
+    json.dump({"template": name}, open(os.path.join(folder, "brand.json"), "w"))
+    try: deck.load_brand(folder); bad.append(f"{name}: accepted")
+    except deck.DeckError as error:
+        if words not in str(error): bad.append(f"{name}: refused with {error!r}")
+json.dump({"template": "fine.pptx"}, open(os.path.join(folder, "brand.json"), "w"))
+try: deck.load_brand(folder)
+except deck.DeckError as error: bad.append(f"a template with an ordinary web link was refused: {error!r}")
+# A deck's file properties are its own: no template author, dates, preview picture or slide titles.
+branded_meta = Presentation(); branded_meta.core_properties.author = "BRAND-AUTHOR"; branded_meta.core_properties.keywords = "BRAND-KEYWORDS"
+branded_meta.save(os.path.join(folder, "meta.pptx"))
+with zipfile.ZipFile(os.path.join(folder, "meta.pptx")) as source: members = {name: source.read(name) for name in source.namelist()}
+members["docProps/app.xml"] = members["docProps/app.xml"].replace(b"<Application>", b"<Company>BRAND-COMPANY</Company><Application>")
+with zipfile.ZipFile(os.path.join(folder, "meta.pptx"), "w") as target:
+    for name, raw in members.items(): target.writestr(name, raw)
+json.dump({"template": "meta.pptx"}, open(os.path.join(folder, "brand.json"), "w"))
+for label, made in [("plain", deck.build(one(bullets=["x"]))[0]), ("branded", deck.build(one(bullets=["x"]), deck.load_brand(folder))[0])]:
+    archive = zipfile.ZipFile(io.BytesIO(made)); props = Presentation(io.BytesIO(made)).core_properties
+    docprops = b"".join(archive.read(n) for n in archive.namelist() if n.startswith("docProps/"))
+    if any(n.startswith("docProps/thumbnail") for n in archive.namelist()): bad.append(f"{label}: the template's preview picture is in the deck")
+    for leak in (b"Steve Canny", b"BRAND-AUTHOR", b"BRAND-KEYWORDS", b"BRAND-COMPANY", b"TitlesOfParts"):
+        if leak in docprops: bad.append(f"{label}: the deck's properties carry {leak.decode()}")
+    if props.author != "MindStone" or props.title != "t" or props.created.year < 2025: bad.append(f"{label}: properties {props.author!r} {props.title!r} {props.created}")
+# The size cap refuses a deck over it.
+saved_cap = deck.MAX_DECK_BYTES; deck.MAX_DECK_BYTES = 1000
+try: deck.build(one(bullets=["x"])); bad.append("a deck over the size cap was built")
+except deck.DeckError as error:
+    if "over the" not in str(error) or "MiB limit" not in str(error): bad.append(f"the size cap refused with {error!r}")
+finally: deck.MAX_DECK_BYTES = saved_cap
 if deck.load_brand(None) != deck.Brand() or deck.load_brand(os.path.join(folder, "nothing-here")) != deck.Brand(): bad.append("no brand folder is not the plain brand")
 if bad: print("\n".join(bad)); sys.exit(1)
 print("deck builder checks passed")
 PY
+
+# --- A brand pack no deck can be built on stops the server's start, and says why.
+BAD_BRAND="${TEMP_RUNTIME}/bad-brand"; mkdir -p "${BAD_BRAND}"
+"${PY}" -c "import sys; from pptx import Presentation; Presentation().save(sys.argv[1])" "${BAD_BRAND}/master.pptx"
+printf '%s' '{"template": "master.pptx", "layouts": {"table": "No Such Layout"}}' >"${BAD_BRAND}/brand.json"
+( cd "${PROJECT_ROOT}/decks" && DECKS_HOST=127.0.0.1 DECKS_PORT="${DECKS_PORT}" DECKS_BRAND_DIR="${BAD_BRAND}" exec "${PY}" server.py ) >"${TEMP_RUNTIME}/bad-brand.log" 2>&1 &
+bad_brand_pid=$!
+for _ in $(seq 1 60); do kill -0 "${bad_brand_pid}" 2>/dev/null || break; sleep 0.25; done
+if kill -0 "${bad_brand_pid}" 2>/dev/null; then kill "${bad_brand_pid}"; wait "${bad_brand_pid}" 2>/dev/null || true; fail "the server started on a brand pack no deck can be built on: $(head -c 300 "${TEMP_RUNTIME}/bad-brand.log")"; fi
+bad_brand_status=0; wait "${bad_brand_pid}" || bad_brand_status=$?
+[[ "${bad_brand_status}" -ne 0 ]] || fail "the server exited 0 on a brand pack no deck can be built on"
+grep -q "the brand pack can't be used: a test deck can't be built on the brand pack" "${TEMP_RUNTIME}/bad-brand.log" || fail "the server's refusal to start doesn't say why: $(head -c 300 "${TEMP_RUNTIME}/bad-brand.log")"
+echo "ok: a brand pack no deck can be built on stops the server's start"
 
 # --- The server's handling of a fault, and memory across builds, in its own process.
 "${PY}" - <<'PY' || fail "the deck server's fault handling (see above)"
@@ -216,6 +371,32 @@ if "build_deck failed: RuntimeError" not in log.getvalue(): bad.append(f"a fault
 if "PERSONS-OWN-DECK-TEXT" in log.getvalue(): bad.append("a fault's message, which can carry the deck's text, is in the log")
 if not server._building.acquire(blocking=False): bad.append("the build lock is held after a fault")
 else: server._building.release()
+# The connection cap and a connection's whole life, with short limits in this process.
+import socket, threading, time
+server.MAX_CONNECTIONS, server.CONNECTION_SECONDS = 3, 2
+httpd = server.Server(("127.0.0.1", 0), server.Handler); port = httpd.server_address[1]
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+def closed_within(sock, seconds):
+    sock.settimeout(seconds)
+    try: return sock.recv(1) == b""
+    except (socket.timeout, TimeoutError): return False
+    except OSError: return True
+drip = socket.create_connection(("127.0.0.1", port)); drip.sendall(b"GET /health HTTP/1.1\r\n")
+held = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
+time.sleep(0.3)
+extra = socket.create_connection(("127.0.0.1", port))
+if not closed_within(extra, 1.0): bad.append("a connection past the cap was not closed at once")
+started = time.monotonic()
+while time.monotonic() - started < 5:
+    try: drip.sendall(b"X")
+    except OSError: break
+    if closed_within(drip, 0.5): break
+if time.monotonic() - started > 4.5: bad.append("a connection sending a byte at a time was not cut after its time")
+for sock in held + [drip, extra]: sock.close()
+time.sleep(3.5)
+check = socket.create_connection(("127.0.0.1", port)); check.settimeout(3); check.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+if not check.recv(200).startswith(b"HTTP/1.1 200"): bad.append("the server does not serve again once connections are freed")
+httpd.shutdown()
 if bad: print("\n".join(bad)); sys.exit(1)
 print("deck server fault checks passed")
 PY
@@ -236,6 +417,21 @@ growth = peak_mb() - start
 # Without collecting after each build this grows by about 10 MB a deck (150 MB over 15); with it, a few MB in all.
 if growth > 60: print(f"memory grew {growth:.0f} MB over 15 of the largest decks"); sys.exit(1)
 print(f"memory checks passed (grew {growth:.0f} MB over 15 of the largest decks)")
+PY
+
+# --- The override file: the gateway has no DNS search domains, so a missing deck service can't be stood in for.
+"${PY}" - <<'PY' || fail "the deck override file (see above)"
+import re, sys
+text = open("deploy/docker/compose.decks.yml").read()
+gateway = re.search(r"^  gateway:\n((?:    .*\n|\s*#.*\n|\n)+?)(?=^  \S)", text, re.M)
+bad = []
+if not gateway: bad.append("no gateway entry in compose.decks.yml")
+else:
+    body = gateway.group(1)
+    if not re.search(r'^    dns_search: \["\."\]\s*$', body, re.M): bad.append('the gateway entry does not set dns_search: ["."]')
+    if "MINDSTONE_DECKS_MCP_URL: http://decks:8080/mcp" not in body or not re.search(r"^    networks: \[decks\]", body, re.M): bad.append("the gateway entry lost its address or network")
+if bad: print("\n".join(bad)); sys.exit(1)
+print("override file checks passed")
 PY
 
 # --- The address rule on its own.
@@ -340,6 +536,25 @@ if (r.status !== 400 || r.json?.error?.code !== -32700) bad.push("deeply nested 
   });
   if (!/^HTTP\/1\.1 200/.test(reply) || !/connection: close/i.test(reply) || /still open/.test(reply)) bad.push("a GET with a body: " + JSON.stringify(reply.slice(0, 200)));
 }
+// Every answer closes its connection, and a request with two lengths, or a length and chunks, is refused.
+{
+  const net = await import("node:net");
+  const raw = (text) => new Promise((resolve, reject) => {
+    const socket = net.connect(Number(new URL(url).port), "127.0.0.1", () => socket.write(text));
+    let data = ""; socket.on("data", (chunk) => { data += chunk; }); socket.on("end", () => resolve(data)); socket.on("error", reject);
+    setTimeout(() => { socket.destroy(); resolve(data + "\n[still open after 3 s]"); }, 3000);
+  });
+  const ping = JSON.stringify({ jsonrpc: "2.0", id: 13, method: "ping" });
+  const auth = "Authorization: Bearer DECKS-SERVER-TOKEN-7731\r\n";
+  let reply = await raw(`POST /mcp HTTP/1.1\r\nHost: x\r\n${auth}Content-Type: application/json\r\nContent-Length: ${ping.length}\r\n\r\n${ping}`);
+  if (!/^HTTP\/1\.1 200/.test(reply) || !/connection: close/i.test(reply) || /still open/.test(reply)) bad.push("an answer did not close its connection: " + JSON.stringify(reply.slice(0, 160)));
+  reply = await raw(`POST /mcp HTTP/1.1\r\nHost: x\r\n${auth}Content-Length: ${ping.length}\r\nContent-Length: 0\r\n\r\n${ping}`);
+  if (!/^HTTP\/1\.1 400/.test(reply) || (reply.match(/HTTP\/1\.1/g) ?? []).length !== 1) bad.push("two Content-Lengths: " + JSON.stringify(reply.slice(0, 160)));
+  reply = await raw(`POST /mcp HTTP/1.1\r\nHost: x\r\n${auth}Content-Length: ${ping.length}\r\nTransfer-Encoding: chunked\r\n\r\n${ping}`);
+  if (!/^HTTP\/1\.1 400/.test(reply)) bad.push("a Content-Length with chunks: " + JSON.stringify(reply.slice(0, 160)));
+  reply = await raw(`GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 40\r\n\r\n${ping}`);
+  if ((reply.match(/HTTP\/1\.1/g) ?? []).length !== 1) bad.push("a body after a GET was answered as a second request: " + JSON.stringify(reply.slice(0, 200)));
+}
 r = await rpc({ jsonrpc: "2.0", id: 12, method: "ping" });
 if (r.json?.result === undefined) bad.push("the server no longer answers after the odd requests: " + r.text.slice(0, 120));
 for (const [method, path, want] of [["GET", "/mcp", 405], ["DELETE", "/mcp", 405], ["GET", "/other", 404], ["POST", "/other", 404]]) {
@@ -417,4 +632,4 @@ if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("ok: an owner turn's build_deck call goes to the stack's address and its deck is stored; with the address unset it is refused at the call");
 NODE
 
-echo "PASS: the deck builder (slides, limits, text XML can't hold, file names, a brand pack, a master with a custom show and sections), the deck server (MCP, the .pptx as an embedded resource, token, limits, faults answered, memory flat), the gateway's rule that accepts the stack's deck address exactly and nothing else, and an owner turn's call through it"
+echo "PASS: the deck builder (slides, limits, text XML can't hold, file names, a brand pack and its start check, masters whose slides are pointed at, refused masters, fresh file properties), the deck server (MCP, the .pptx as an embedded resource, token, limits, faults answered, memory flat, one request a connection, connection cap and lifetime), the override file, the gateway's rule that accepts the stack's deck address exactly and nothing else, and an owner turn's call through it"
