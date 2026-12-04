@@ -40,12 +40,20 @@ const HEARTBEAT_MS = 15_000;
 const KEEP_OUTPUT_LOGS = 50;
 const EXIT_GRACE_MS = 200;
 // A clean environment: nothing from the server's own (the token file path, the port) reaches a command.
+// With the egress proxy (#220, MINDSTONE_SANDBOX_EGRESS_PROXY from the stack), commands are told to use
+// it: curl, git, pip and npm read these. It is the only way out (the sandbox's network is internal),
+// and it lets through only the names on sandbox.egress.allow.
+const EGRESS_PROXY = /^http:\/\/[a-z0-9.-]+:\d{1,5}$/.test(process.env.MINDSTONE_SANDBOX_EGRESS_PROXY ?? "") ? process.env.MINDSTONE_SANDBOX_EGRESS_PROXY : undefined;
 const COMMAND_ENV = {
   PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
   HOME: WORKSPACE,
   LANG: "C.UTF-8",
   TERM: "dumb",
   TMPDIR: "/tmp",
+  ...(EGRESS_PROXY ? {
+    HTTP_PROXY: EGRESS_PROXY, HTTPS_PROXY: EGRESS_PROXY, http_proxy: EGRESS_PROXY, https_proxy: EGRESS_PROXY,
+    NO_PROXY: "gateway,localhost,127.0.0.1", no_proxy: "gateway,localhost,127.0.0.1",
+  } : {}),
 };
 
 const sha = (value) => createHash("sha256").update(value).digest();
