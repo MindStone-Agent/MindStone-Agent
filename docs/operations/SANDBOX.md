@@ -15,6 +15,7 @@ Without it, enabling built-in tools on gateway turns (`routing.pi.gatewayBuiltin
 
 3. Check it with `docker compose exec gateway ./scripts/mindstone doctor`:
    - `sandbox.token` should pass;
+   - `sandbox.address` should pass: the sandbox's address is on the gateway's own network;
    - `sandbox.tools` lists the tools that run there.
 
 ## Who gets it, and which tools
@@ -60,6 +61,7 @@ To wipe every conversation's files: `docker compose restart sandbox`.
 ## When something is wrong, nothing runs on the gateway
 
 - **No token, or a short or unreadable one:** the turn is refused before the model is asked. The conversation's transcript records why, and `mindstone doctor` fails `sandbox.token`.
+- **The gateway only connects to the sandbox on its own networks.** Before each call it resolves the sandbox's address, and every address must be on one of the gateway's own stack networks: a network it is attached to that isn't its default route, and not the network's gateway address or the gateway's own; the call then goes to that checked address. Otherwise the call fails ("the sandbox address resolves off the stack network: refusing"), the gateway logs that line, and `mindstone doctor` fails `sandbox.address`. A sandbox that is stopped and doesn't resolve fails the call too, and the doctor warns.
 - **The sandbox can't be reached:** each tool call fails with "the sandbox can't be reached", and the model sees that error. A sandbox that stops answering (frozen) fails a call after 60 seconds of silence: a running command sends a heartbeat every 15.
 - **A wrong token:** each call fails with `unauthorized`.
 - **Stopping a turn** (Stop in the Console, a closed connection) aborts the tool call, and the sandbox kills the command's whole process group.
@@ -75,7 +77,7 @@ To wipe every conversation's files: `docker compose restart sandbox`.
 - **Egress allowlist** (#220): a proxy with a domain allowlist, edited through approvals, so package installs can work.
 - **Files don't survive a restart of the sandbox.** A persistent, size-limited workspace needs a volume with a quota on the host. That's a follow-up; an unlimited volume would let one command fill the stack's disk.
 - **One sandbox per install, shared across the owner's conversations.** Per-conversation containers need something that can create containers. That will be a separate broker, never the gateway (#223, with the Azure Container Apps and AKS backends).
-- **Native installs** have no sandbox service. `MINDSTONE_SANDBOX_URL` and `MINDSTONE_SANDBOX_TOKEN_FILE` in the gateway's environment can point at a sandbox container you run yourself, but the stack is the supported setup.
+- **Native installs** have no sandbox service. `MINDSTONE_SANDBOX_URL` and `MINDSTONE_SANDBOX_TOKEN_FILE` in the gateway's environment can point at a sandbox container you run yourself, but the stack is the supported setup. The address must be plain `http` to a host on a network the gateway's machine is attached to, other than its default route (`http://127.0.0.1:8080` for one on the same machine; `localhost` works too).
 - **Pi's `read` tool checks whether a path exists on the gateway's own disk** before reading it from the sandbox. It uses that check only to pick between macOS file-name spellings (screenshot names, NFD forms). It's an existence check only: nothing on the gateway is read or sent.
 
 Smoke: `scripts/smoke-sandbox.sh` (needs Docker with Compose).

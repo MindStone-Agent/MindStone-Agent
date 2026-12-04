@@ -199,6 +199,8 @@ import {
   type ProposedAction,
   ConnectorDeliveryQueue,
   getMindStoneDoctorReport,
+  stackAddressDoctorHosts,
+  stackAddressDoctorResult,
   probeMemoryEmbeddingProvider,
   resolveMemoryEmbeddingProviderConfig,
   buildIdentityFormationPrompt,
@@ -2827,6 +2829,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // the Console proxy's 15 s timeout. Titles and details are masked.
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const timedOut = `timed out after ${DOCTOR_PROBE_MS / 1000} s`;
+    // The stack addresses are checked here, without waiting on the doctor's child process.
+    const stackAddressChecks = Promise.all(stackAddressDoctorHosts().map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)] as const));
     const [providerDiscovery, embeddingProbe] = await Promise.all([
       withTimeout(
         (async () => {
@@ -2845,7 +2849,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         ? withTimeout(probeMemoryEmbeddingProvider(gateConfig.config), DOCTOR_PROBE_MS, { providerId: String(gateConfig.config.memory.embeddingProvider), model: "", baseUrl: "", error: timedOut })
         : Promise.resolve(undefined),
     ]);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe });
+    const stackAddressResults = Object.fromEntries(await stackAddressChecks);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, stackAddressResults });
     sendJson(res, 200, {
       ok: true,
       report: {
