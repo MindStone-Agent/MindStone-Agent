@@ -262,6 +262,66 @@ function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
 }
 
+/** How many models are asked about; the rest are kept unasked. */
+const OLLAMA_SHOW_MAX = 100;
+const OLLAMA_SHOW_BATCH = 8;
+
+/**
+ * Of an Ollama server's model ids, the ones that can chat. Ollama's
+ * OpenAI-compatible list (`/v1/models`) names every pulled model, embedding
+ * models included, so the chat-model picker offered `nomic-embed-text`.
+ * Ollama's own API says what each model does: `POST /api/show` answers
+ * `capabilities`, such as ["completion", "tools"] or ["embedding"]. A model
+ * is dropped only when the server says so itself: it lists capabilities and
+ * "completion" is not among them. Anything else keeps the model: no answer,
+ * an error, an older Ollama with no `capabilities`, or a base URL that isn't
+ * Ollama's `/v1`. If every model would be dropped, all are kept, so a
+ * registration never ends with no models because of this check.
+ */
+export async function ollamaChatModelIds(params: {
+  /** The OpenAI-compatible base URL, ending in /v1. */
+  baseUrl: string;
+  ids: string[];
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ids: string[]; dropped: string[] }> {
+  const base = normalizeBaseUrl(params.baseUrl);
+  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [] };
+  const root = base.slice(0, -"/v1".length);
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const cannotChat = async (id: string): Promise<boolean> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 4_000);
+    try {
+      const response = await fetchImpl(`${root}/api/show`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: id }),
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (!response.ok) return false;
+      const body = await response.json() as { capabilities?: unknown };
+      const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.filter((value): value is string => typeof value === "string") : [];
+      return capabilities.length > 0 && !capabilities.includes("completion");
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+  const asked = params.ids.slice(0, OLLAMA_SHOW_MAX);
+  const dropped = new Set<string>();
+  for (let start = 0; start < asked.length; start += OLLAMA_SHOW_BATCH) {
+    const batch = asked.slice(start, start + OLLAMA_SHOW_BATCH);
+    const verdicts = await Promise.all(batch.map(cannotChat));
+    batch.forEach((id, index) => { if (verdicts[index]) dropped.add(id); });
+  }
+  const ids = params.ids.filter((id) => !dropped.has(id));
+  if (ids.length === 0) return { ids: params.ids, dropped: [] };
+  return { ids, dropped: [...dropped] };
+}
+
 /**
  * List models from an OpenAI-compatible endpoint (`GET <baseUrl>/models`). Works for
  * Ollama (local and Cloud), LM Studio, vLLM, and other OpenAI-compatible servers.

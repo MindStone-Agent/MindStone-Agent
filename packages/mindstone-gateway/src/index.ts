@@ -264,6 +264,7 @@ import {
   parseEnterpriseRegistration,
   removeIsolatedProvider,
   literalConfigValue,
+  ollamaChatModelIds,
   probeOpenAiCompatibleModels,
   readIsolatedModelsConfig,
   upsertIsolatedProvider,
@@ -763,7 +764,8 @@ function openAiModels(config: MindStoneConfig | undefined): unknown {
  */
 export const TITLE_MODEL = "mindstone/title";
 const TITLE_INPUT_MAX_CHARS = 4000;
-const TITLE_MAX_TOKENS = 32;
+/** Room for a thinking model's reasoning before the title; the title itself is cut to TITLE_MAX_CHARS. */
+const TITLE_MAX_TOKENS = 256;
 const TITLE_MAX_CHARS = 80;
 const TITLE_TIMEOUT_MS = 12_000;
 /** The gateway's own instruction: the request's messages are only the text to title. */
@@ -3588,6 +3590,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       models = probe.models.slice(0, 500).map((model) => model.id);
+      // A local Ollama lists its embedding models too; they aren't chat models
+      // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
+      if (presetId === "ollama") {
+        models = (await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models })).ids;
+      }
     }
     const registeredModels = models;
     await withAdminWriteLock(() => {

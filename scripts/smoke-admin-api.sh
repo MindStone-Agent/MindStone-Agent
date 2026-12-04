@@ -535,6 +535,15 @@ require("http").createServer((req, res) => {
   require("fs").appendFileSync(process.env.FAKE_LOG, JSON.stringify({ url: req.url, auth: req.headers.authorization ?? null }) + "\n");
   if (req.url === "/v1/models") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "fake-large" }, { id: "fake-small" }, { id: "bad‮id" }, { id: "fake-large" }] })); return; }
   if (req.url === "/text/models") { res.writeHead(200); res.end("INTERNAL-SECRET-TEXT not json"); return; }
+  // The native Ollama API says what a model can do. "fake-small" is an embedding model; "fake-large" has no answer (kept).
+  if (req.url === "/api/show" && req.method === "POST") {
+    let raw = ""; req.on("data", (c) => { raw += c; }); req.on("end", () => {
+      let model = ""; try { model = JSON.parse(raw).model; } catch {}
+      if (model === "fake-small") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ capabilities: ["embedding"] })); return; }
+      res.writeHead(404, { "content-type": "application/json" }); res.end(JSON.stringify({ error: "not found" }));
+    });
+    return;
+  }
   if (req.url === "/huge/models") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "x".repeat(2 * 1024 * 1024) }] })); return; }
   res.writeHead(404); res.end();
 }).listen(Number(process.env.FAKE_PORT), "127.0.0.1");' &
@@ -611,6 +620,14 @@ expect "$(post /admin/providers/ollama '{"baseUrl":"http://127.0.0.1:9/v1"}')" 4
 # A single-label host, such as the Docker stack's "ollama" service (#171), is local:
 # checked (and unreachable here), not refused as public.
 expect "$(post /admin/providers/ollama '{"baseUrl":"http://ollama-smoke-unresolvable:9/v1"}')" 422 "a single-label host is a local server"
+# A local Ollama's listing leaves out the models Ollama itself says can't chat (embedding models, #205):
+# "fake-small" answers capabilities ["embedding"]; "fake-large" has no answer and is kept. The same listing
+# through the openai-compatible preset (above) keeps both, so only the Ollama preset asks.
+expect "$(post /admin/providers/ollama '{"baseUrl":"'"${LOCAL}"'"}')" 200 "a local Ollama registered from its listing"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-large"]))process.exit(1)' "${BODY}" || { echo "a local Ollama's listing should leave out its embedding model: $(cat "${BODY}")" >&2; exit 1; }
+grep -q '"url":"/api/show"' "${FAKE_LOG}" || { echo "the Ollama preset never asked /api/show, so the check above proves nothing" >&2; exit 1; }
+expect "$(post /admin/providers/ollama '{"baseUrl":"'"${LOCAL}"'","models":["fake-small"]}')" 200 "a model the caller names is kept, embedding or not"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-small"]))process.exit(1)' "${BODY}" || { echo "named models should be registered as given: $(cat "${BODY}")" >&2; exit 1; }
 expect "$(post /admin/providers/ollama '{"models":["llama3"]}')" 200 "a local server with explicit models"
 # Headers set on the host don't follow a provider re-registered from the Console.
 node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.readFileSync(f,"utf8")); c.providers.lmstudio.headers={"X-Host":"HOSTHDR-SENTINEL"}; c.providers.lmstudio.baseUrl="https://user:HOSTPW-SENTINEL@lm.example/v1"; c.providers.lmstudio.apiKey="sk-ab$CDEF"; fs.writeFileSync(f, JSON.stringify(c,null,2))' "${MODELS_JSON}"
