@@ -397,12 +397,18 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       );
     }
     if (localTools.length > 0 && gatewayTools.length === 0) {
+      // Before #49 this one setting also gave built-ins to the Console and to channels' toolSenders.
+      // A channel with toolSenders is the install that loses tools on update: a warning, with the fix.
+      const withToolSenders = externalChannels.filter((id) => connectorToolSenders(config, id).length > 0);
+      const keep = `set routing.pi.gatewayBuiltinTools to ${JSON.stringify(localTools)} to keep them on gateway turns (the Console, channels and their toolSenders)`;
       check(
         checks,
-        "info",
+        withToolSenders.length > 0 ? "warn" : "info",
         "piSession.localBuiltinTools",
-        "routing.pi.builtinTools applies to the terminal chat only",
-        `${localTools.join(", ")} for mindstone chat and the TUI; gateway turns (the Console, channels) use routing.pi.gatewayBuiltinTools, which is empty`,
+        withToolSenders.length > 0
+          ? `toolSenders on ${withToolSenders.join(", ")} get no built-in tools: routing.pi.builtinTools is the terminal chat's only`
+          : "routing.pi.builtinTools applies to the terminal chat only",
+        `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools is empty. ${keep}`,
       );
     }
     // Project resources: the terminal's opt-in only; gateway turns never load them (#49).

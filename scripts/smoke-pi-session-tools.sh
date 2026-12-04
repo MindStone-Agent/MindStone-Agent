@@ -321,6 +321,13 @@ expect("gateway setting with no valid name", c, "piSession.gatewayBuiltinTools",
 c = report({ builtinTools: ["bash"] }, telegram);
 expect("terminal built-ins only", c, "piSession.localBuiltinTools", "info");
 expect("terminal built-ins only", c, "piSession.gatewayBuiltinTools", "pass");
+if (!c["piSession.localBuiltinTools"].detail.includes('set routing.pi.gatewayBuiltinTools to ["bash"]')) fail("the migration line should name the key and value to set: " + c["piSession.localBuiltinTools"].detail);
+// The install that loses tools on update: a channel's toolSenders relied on routing.pi.builtinTools.
+c = report({ builtinTools: ["read", "bash"] }, { synapse: { enabled: true, allowedSenders: ["*"], toolSenders: ["gauge"] } });
+expect("terminal built-ins with a channel's toolSenders", c, "piSession.localBuiltinTools", "warn");
+if (!/synapse/.test(c["piSession.localBuiltinTools"].title)) fail("the warning should name the channel: " + c["piSession.localBuiltinTools"].title);
+c = report({ builtinTools: ["read"] }, { synapse: { enabled: false, toolSenders: ["gauge"] } });
+expect("toolSenders on a channel that is off", c, "piSession.localBuiltinTools", "info");
 c = report({ trustProjectResources: true }, undefined);
 expect("project resources trusted", c, "piSession.projectResources", "info");
 if (!/terminal/.test(c["piSession.projectResources"].title)) fail("the trusted line should say it is the terminal's: " + c["piSession.projectResources"].title);
