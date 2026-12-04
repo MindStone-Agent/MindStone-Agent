@@ -70,7 +70,7 @@ function Install-MindStoneStack {
     $MongoUser = '999:999'
     # Everything the installer creates in the install folder, and nothing else:
     # the printed delete removes exactly these.
-    $CreatedFiles = @('compose.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'admin-password', '.admin-created', $Marker)
+    $CreatedFiles = @('compose.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'search.env', 'admin-password', '.admin-created', $Marker)
     # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env
     # only: the installer's own docker compose commands run without them.
     $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID)$'
@@ -564,7 +564,7 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 
     # The commands that delete what the installer created, and nothing else.
     function Show-DeleteCommand([string]$Project, [bool]$MongoInVolume) {
-        $volumes = "${Project}_gateway-runtime ${Project}_pi-agent ${Project}_pi-sessions ${Project}_console-data"
+        $volumes = "${Project}_gateway-runtime ${Project}_pi-agent ${Project}_pi-sessions ${Project}_console-data ${Project}_meili-data"
         if ($MongoInVolume) { $volumes += " ${Project}_$MongoVolume" }
         $dirQ = Format-Quoted $S.InstallDir
         $files = (($CreatedFiles | ForEach-Object { Format-Quoted $_ }) -join ', ')
@@ -1056,6 +1056,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # printed. A re-run keeps them.
         $gatewayEnv = [IO.Path]::Combine($S.InstallDir, 'gateway.env')
         $consoleEnv = [IO.Path]::Combine($S.InstallDir, 'console.env')
+        $searchEnv = [IO.Path]::Combine($S.InstallDir, 'search.env')
         $createdConsoleEnv = $false
         if (-not [IO.File]::Exists($consoleEnv)) {
             $example = [IO.File]::ReadAllText([IO.Path]::Combine($S.InstallDir, 'console.env.example')).Replace("`r`n", "`n")
@@ -1063,8 +1064,10 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             $createdConsoleEnv = $true
         }
         if (-not [IO.File]::Exists($gatewayEnv)) { Write-FileAtomic $gatewayEnv '' }
+        if (-not [IO.File]::Exists($searchEnv)) { Write-FileAtomic $searchEnv '' }
         Protect-Path $consoleEnv
         Protect-Path $gatewayEnv
+        Protect-Path $searchEnv
 
         # A new random value, only when KEY has none.
         foreach ($fill in @(
@@ -1073,6 +1076,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
                 @($consoleEnv, 'JWT_SECRET', 32),
                 @($consoleEnv, 'JWT_REFRESH_SECRET', 32),
                 @($consoleEnv, 'MINDSTONE_ADMIN_TOKEN', 32),
+                @($consoleEnv, 'MEILI_MASTER_KEY', 32),
                 @($gatewayEnv, 'MINDSTONE_AGENT_GATEWAY_TOKEN', 32))) {
             if (-not (Get-EnvValue $fill[0] $fill[1])) {
                 Write-EnvValue $fill[0] $fill[1] (Get-RandomHex $fill[2])
@@ -1086,6 +1090,10 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             if (-not $createdConsoleEnv) { Write-InstallLog 'console.env: the gateway token was brought in line with gateway.env.' }
         }
         $gatewayToken = $null
+        # The search index's key is the same in both files: console.env holds it.
+        $meiliKey = Get-EnvValue $consoleEnv 'MEILI_MASTER_KEY'
+        if ((Get-EnvValue $searchEnv 'MEILI_MASTER_KEY') -cne $meiliKey) { Write-EnvValue $searchEnv 'MEILI_MASTER_KEY' $meiliKey }
+        $meiliKey = $null
         # The admin credential's plaintext lives only in console.env; the gateway gets its sha256.
         Write-EnvValue $gatewayEnv 'MINDSTONE_ADMIN_TOKEN_SHA256' (Get-Sha256Hex ($Utf8NoBom.GetBytes((Get-EnvValue $consoleEnv 'MINDSTONE_ADMIN_TOKEN'))))
         # The Console reaches the gateway on the stack's network (compose.yml sets it too).
@@ -1095,9 +1103,9 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-EnvValue $consoleEnv 'ALLOW_REGISTRATION' 'false'
         }
 
-        $secretCount = @((Read-EnvLine $consoleEnv) | Where-Object { $_ -cmatch '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN)=.+' }).Count
-        if ($secretCount -ne 6) { Exit-Install "console.env should have 6 secrets set; it has $secretCount." }
-        Write-InstallLog "Secrets are in $consoleEnv and $gatewayEnv (readable by you only)."
+        $secretCount = @((Read-EnvLine $consoleEnv) | Where-Object { $_ -cmatch '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+' }).Count
+        if ($secretCount -ne 7) { Exit-Install "console.env should have 7 secrets set; it has $secretCount." }
+        Write-InstallLog "Secrets are in $consoleEnv, $gatewayEnv and $searchEnv (readable by you only)."
 
         # ---------------------------------------------------------------------
         # Build and start
