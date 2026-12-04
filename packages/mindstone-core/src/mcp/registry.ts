@@ -181,15 +181,17 @@ const MCP_SCHEMA_KEYWORDS_LIST = new Set(["prefixItems", "anyOf", "oneOf", "allO
 /** Schemas by field name: the keys are names, never keywords, and each value must be a schema. */
 const MCP_SCHEMA_KEYWORDS_NAMED = new Set(["properties", "$defs", "definitions", "dependentSchemas"]);
 /** Plain data, kept as it is (cleaned): never read as a schema. */
-const MCP_SCHEMA_KEYWORDS_DATA = new Set(["enum", "const", "default", "examples", "required", "dependentRequired", "type"]);
+const MCP_SCHEMA_KEYWORDS_DATA = new Set(["enum", "const", "default", "examples"]);
+/** Lists of names: `required` and each entry of `dependentRequired` are lists of strings, `type` a string or a list of them. */
+const MCP_SCHEMA_KEYWORDS_NAMES = new Set(["required", "dependentRequired", "type"]);
 /** A string, number, boolean or null. */
 const MCP_SCHEMA_KEYWORDS_PLAIN = new Set([
   "description", "title", "format", "$schema", "nullable", "deprecated", "readOnly", "writeOnly",
   "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
   "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "minProperties", "maxProperties", "minContains", "maxContains",
 ]);
-/** The only places a `$ref` may point: the whole schema, or one named definition. */
-const MCP_SCHEMA_REF = /^#(?:\/(?:\$defs|definitions)\/[A-Za-z0-9_.-]+)?$/;
+/** Schemas a pinned schema may hold once its references are written out; far above what 16 KiB can hold without references. */
+const MCP_MAX_SCHEMA_NODES = 20000;
 
 /** A server's description of a tool as it is pinned: unseen characters out, cut to the limit. The rest is the server's own words. */
 export function mcpPinnedDescription(description: string | undefined): string {
@@ -216,9 +218,13 @@ export function mcpPinnedDescription(description: string | undefined): string {
  * - Under `properties`, `$defs`, `definitions` and `dependentSchemas` the keys
  *   are field names (a field may be named "pattern"), and each must be
  *   described by a schema: an object or a boolean.
- * - A `$ref` may point at the whole schema (`#`) or at one named definition
- *   (`#/$defs/<name>`, `#/definitions/<name>`), nowhere else: a pointer
- *   elsewhere would have a list of names, or a piece of data, read as a schema.
+ * - References are written out. A `$ref` must point inside the schema, along
+ *   schema positions only (`#/$defs/<name>`, `#/properties/<name>`,
+ *   `#/items`, ...), and is replaced by what it points at; `$defs` and
+ *   `definitions` are then left out. A schema that refers to itself is
+ *   refused. What is pinned has no references at all, so the checker walks a
+ *   plain tree whose size is the size that was pinned: a reference used twice
+ *   costs twice, here, and not once per path at every call.
  * - A field named `__proto__`, `constructor` or `prototype`, anywhere, is
  *   refused: code that walks a schema by field name can reach the objects
  *   every other object is built on.
@@ -265,8 +271,9 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
     const out: Array<[string, unknown]> = [];
     for (const [key, item] of keysOf(value as object)) {
       if (key === "$ref") {
+        // Kept for the next step, which replaces it by what it points at.
         const ref = typeof item === "string" ? seenText(item, MCP_MAX_SCHEMA_STRING_CHARS) : "";
-        if (!MCP_SCHEMA_REF.test(ref)) refuse("that tool's input schema has a $ref that points outside its own named definitions");
+        if (ref !== "#" && !ref.startsWith("#/")) refuse("that tool's input schema has a $ref that points outside the schema");
         out.push([key, ref]);
       } else if (MCP_SCHEMA_KEYWORDS_ONE.has(key)) {
         if (isSchema(item)) out.push([key, schema(item, deeper(depth))]);
@@ -277,6 +284,14 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
         if (typeof item === "object" && item !== null && !Array.isArray(item)) out.push([key, named(item, deeper(depth))]);
       } else if (MCP_SCHEMA_KEYWORDS_DATA.has(key)) {
         out.push([key, data(item, deeper(depth))]);
+      } else if (MCP_SCHEMA_KEYWORDS_NAMES.has(key)) {
+        const names = (value: unknown): value is string[] => Array.isArray(value) && value.every((each) => typeof each === "string");
+        const cleanNames = (value: string[]): string[] => value.map((each) => seenText(each, MCP_MAX_SCHEMA_STRING_CHARS));
+        if (key === "type" && typeof item === "string") out.push([key, seenText(item, MCP_MAX_SCHEMA_STRING_CHARS)]);
+        else if (key !== "dependentRequired" && names(item)) out.push([key, cleanNames(item)]);
+        else if (key === "dependentRequired" && typeof item === "object" && item !== null && !Array.isArray(item) && Object.values(item).every(names)) {
+          out.push([key, Object.fromEntries(keysOf(item).map(([name, list]) => [name, cleanNames(list as string[])]))]);
+        }
       } else if (MCP_SCHEMA_KEYWORDS_PLAIN.has(key)) {
         if (typeof item === "string") out.push([key, seenText(item, MCP_MAX_SCHEMA_STRING_CHARS)]);
         else if (typeof item === "number" || typeof item === "boolean" || item === null) out.push([key, item]);
@@ -285,7 +300,68 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
     }
     return Object.fromEntries(out);
   };
-  const cleaned = schema(inputSchema, 0) as Record<string, unknown>;
+  // What a $ref points at: found by walking schema positions only, from the top. A pointer into a
+  // list of names, into data, or at something that isn't there is refused.
+  const pointedAt = (root: unknown, ref: string): unknown => {
+    const outside = (): never => refuse("that tool's input schema has a $ref that does not point at a schema inside it");
+    const segments = ref === "#" ? [] : ref.slice(2).split("/").map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~"));
+    let at: unknown = root;
+    for (let index = 0; index < segments.length; index += 1) {
+      if (typeof at !== "object" || at === null || Array.isArray(at)) outside();
+      const key = segments[index]!;
+      if (!Object.hasOwn(at as object, key)) outside();
+      const child = (at as Record<string, unknown>)[key];
+      const indexed = MCP_SCHEMA_KEYWORDS_LIST.has(key) || (key === "items" && Array.isArray(child));
+      if (MCP_SCHEMA_KEYWORDS_NAMED.has(key) || indexed) {
+        index += 1;
+        const name = segments[index];
+        if (name === undefined || !Object.hasOwn(child as object, name)) outside();
+        at = (child as Record<string, unknown>)[name!];
+      } else if (MCP_SCHEMA_KEYWORDS_ONE.has(key)) {
+        at = child;
+      } else {
+        outside();
+      }
+      if (!isSchema(at)) outside();
+    }
+    return at;
+  };
+  // The schema with every reference replaced by what it points at, and the definitions left out.
+  let nodes = 0;
+  const writtenOut = (root: unknown, value: unknown, trail: readonly string[]): unknown => {
+    if (typeof value === "boolean") return value;
+    nodes += 1;
+    if (nodes > MCP_MAX_SCHEMA_NODES) throw new McpRegistryError("that tool's input schema is too large once its references are written out", "schema_too_large");
+    const each = (item: unknown): unknown => writtenOut(root, item, trail);
+    const own: Array<[string, unknown]> = [];
+    let target: unknown;
+    let refers = false;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "$ref") {
+        const ref = item as string;
+        if (trail.includes(ref)) refuse("that tool's input schema refers to itself, which can't be used");
+        target = writtenOut(root, pointedAt(root, ref), [...trail, ref]);
+        refers = true;
+      } else if (key === "$defs" || key === "definitions") {
+        continue;
+      } else if (MCP_SCHEMA_KEYWORDS_ONE.has(key)) {
+        own.push([key, Array.isArray(item) ? item.map(each) : each(item)]);
+      } else if (MCP_SCHEMA_KEYWORDS_LIST.has(key)) {
+        own.push([key, (item as unknown[]).map(each)]);
+      } else if (MCP_SCHEMA_KEYWORDS_NAMED.has(key)) {
+        own.push([key, Object.fromEntries(Object.entries(item as Record<string, unknown>).map(([name, entry]) => [name, each(entry)]))]);
+      } else {
+        own.push([key, item]);
+      }
+    }
+    if (!refers) return Object.fromEntries(own);
+    // A reference with other keywords beside it means both hold.
+    return own.length === 0 ? target : { allOf: [target, Object.fromEntries(own)] };
+  };
+  const first = schema(inputSchema, 0);
+  // Cleaned once more after the references are written out, so that the limits hold for what is
+  // pinned, and so that what is pinned cleans to itself.
+  const cleaned = schema(writtenOut(first, first, []), 0) as Record<string, unknown>;
   if (cleaned.type !== "object") throw new McpRegistryError('that tool\'s input schema is not an object schema ("type": "object")', "schema_invalid");
   if (Buffer.byteLength(JSON.stringify(cleaned), "utf-8") > MCP_MAX_SCHEMA_BYTES) throw new McpRegistryError("that tool's input schema is larger than 16 KiB", "schema_too_large");
   return cleaned;

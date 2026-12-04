@@ -397,8 +397,8 @@ const rePreview = mcpToolPreview(reTool);
 const reText = JSON.stringify(rePreview.inputSchema);
 if (/\+\)\+|\(a\|aa\)|\\\\w/.test(reText)) fail("a regular expression is left in a pinned schema: " + reText);
 const reProps = rePreview.inputSchema.properties;
-if (reProps?.pattern?.type !== "string" || reProps.pattern.description !== "what to look for" || reProps.patternProperties?.properties?.deep?.items?.type !== "string" || rePreview.inputSchema.$defs?.pattern?.type !== "string" || rePreview.inputSchema.required?.[0] !== "pattern") fail("a field named pattern, or the rest of the schema, did not survive: " + reText);
-if ("pattern" in rePreview.inputSchema || "patternProperties" in rePreview.inputSchema || "pattern" in reProps.pattern || "patternProperties" in reProps.patternProperties || reProps.any.anyOf.some((each) => "pattern" in each) || "pattern" in reProps.any.anyOf[1].additionalProperties || "pattern" in rePreview.inputSchema.$defs.pattern) fail("a pattern keyword is left: " + reText);
+if (reProps?.pattern?.type !== "string" || reProps.pattern.description !== "what to look for" || reProps.patternProperties?.properties?.deep?.items?.type !== "string" || "$defs" in rePreview.inputSchema || rePreview.inputSchema.required?.[0] !== "pattern") fail("a field named pattern, or the rest of the schema, did not survive: " + reText);
+if ("pattern" in rePreview.inputSchema || "patternProperties" in rePreview.inputSchema || "pattern" in reProps.pattern || "patternProperties" in reProps.patternProperties || reProps.any.anyOf.some((each) => "pattern" in each) || "pattern" in reProps.any.anyOf[1].additionalProperties) fail("a pattern keyword is left: " + reText);
 const rePinned = pinMcpTool({ registry: { servers: [] }, serverId: "s", tool: reTool, expectedHash: rePreview.schemaHash, allowedBy: "smoke", now: "2026-01-01T00:00:00.000Z" });
 if (!mcpPinnedToolIsIntact("s", rePinned) || JSON.stringify(rePinned.inputSchema) !== reText) fail("a tool whose schema had patterns is not pinned as shown");
 // The pinned schema is rebuilt from known keywords, so nothing the argument check gives a meaning of its
@@ -409,7 +409,19 @@ const hostile = [
   ["a name list entry that is not a schema", { type: "object", $defs: { pattern: RE }, properties: { q: { type: "string" } } }, "refused"],
   ["a $ref at definitions", { type: "object", definitions: { pattern: { type: "string" } }, properties: { q: { $ref: "#/definitions" } } }, "refused"],
   ["a $ref into properties", { type: "object", properties: { q: { type: "object", properties: { pattern: { type: "string" } } }, r: { $ref: "#/properties/q/properties" } } }, "refused"],
-  ["a $ref at a field", { type: "object", properties: { q: { type: "string" }, r: { $ref: "#/properties/q" } } }, "refused"],
+  ["a schema that refers to itself", { type: "object", properties: { q: { allOf: [{ $ref: "#" }, { $ref: "#" }] } } }, "refused"],
+  ["a definition that refers to itself", { type: "object", $defs: { a: { type: "object", properties: { next: { $ref: "#/$defs/a" } } } }, properties: { q: { $ref: "#/$defs/a" } } }, "refused"],
+  ["two definitions that refer to each other", { type: "object", $defs: { a: { anyOf: [{ $ref: "#/$defs/b" }] }, b: { not: { $ref: "#/$defs/a" } } }, properties: { q: { $ref: "#/$defs/a" } } }, "refused"],
+  ["a chain of definitions each used twice", { type: "object", $defs: Object.fromEntries(Array.from({ length: 41 }, (_, i) => ["d" + i, i === 40 ? { type: "string" } : { oneOf: [{ $ref: "#/$defs/d" + (i + 1) }, { $ref: "#/$defs/d" + (i + 1) }] }])), properties: { q: { $ref: "#/$defs/d0" } } }, "refused"],
+  ["a $ref to a definition that is not there", { type: "object", $defs: { a: { type: "string" } }, properties: { q: { $ref: "#/$defs/b" } } }, "refused"],
+  ["a $ref to something every object has", { type: "object", $defs: { a: { type: "string" } }, properties: { q: { $ref: "#/$defs/toString" } } }, "refused"],
+  ["a $ref at data that looks like a schema", { type: "object", properties: { a: { const: { type: "string" } }, q: { $ref: "#/properties/a/const" } } }, "refused"],
+  ["a $ref at a default that looks like a schema", { type: "object", $defs: { a: { default: { type: "string" } } }, properties: { q: { $ref: "#/$defs/a/default" } } }, "refused"],
+  ["a $ref to what every list of names is built on", { type: "object", $defs: { a: { type: "string" } }, properties: { q: { $ref: "#/$defs/__proto__" } } }, "refused"],
+  ["a $ref to a list entry that is not there", { type: "object", properties: { q: { anyOf: [{ type: "string" }] }, r: { $ref: "#/properties/q/anyOf/1" } } }, "refused"],
+  ["a $ref to a list entry by a name", { type: "object", properties: { q: { anyOf: [{ type: "string" }] }, r: { $ref: "#/properties/q/anyOf/length" } } }, "refused"],
+  ["a $ref with an address before the pointer", { type: "object", $defs: { a: { type: "string" } }, properties: { q: { $ref: "http://x.example/y#/$defs/a" } } }, "refused"],
+  ["a list where named schemas belong", { type: "object", properties: { q: [{ type: "string" }] } }, "refused"],
   ["a $ref into a const", { type: "object", $defs: { a: { const: { properties: { pattern: RE } } } }, properties: { q: { $ref: "#/$defs/a/const/properties" } } }, "refused"],
   ["a $ref with an encoded path", { type: "object", $defs: { a: { type: "string" } }, properties: { q: { $ref: "#/$defs/a%2Fproperties" } } }, "refused"],
   ["a $ref with an escaped path", { type: "object", $defs: { a: { type: "string" } }, properties: { q: { $ref: "#/$defs/a~1properties" } } }, "refused"],
@@ -417,17 +429,24 @@ const hostile = [
   ["a $ref to an anchor", { type: "object", properties: { q: { $ref: "#n" } } }, "refused"],
   ["a $ref that is not text", { type: "object", properties: { q: { $ref: { pattern: RE } } } }, "refused"],
   ["an $id to point at", { type: "object", $defs: { a: { $id: "http://x.example/y", type: "string", pattern: RE } }, properties: { q: { $ref: "#/$defs/a" } } }, ["$id", "pattern"]],
-  ["a dynamic anchor", { type: "object", $defs: { a: { $dynamicAnchor: "n", $anchor: "m", type: "string" } }, properties: { q: { $dynamicRef: "#n", $recursiveRef: "#", type: "string" } } }, ["$dynamicAnchor", "$anchor", "$dynamicRef", "$recursiveRef"]],
-  ["the kind key of the checker", { type: "object", "~kind": "Object", properties: { "(a+)+": { type: "string", "~kind": "String", "~optional": true } } }, ["~kind", "~optional"]],
+  ["a dynamic anchor", { type: "object", $recursiveAnchor: true, $defs: { a: { $dynamicAnchor: "n", $anchor: "m", type: "string" } }, properties: { q: { $dynamicRef: "#n", $recursiveRef: "#", type: "string" } } }, ["$dynamicAnchor", "$anchor", "$dynamicRef", "$recursiveRef", "$recursiveAnchor"]],
+  ["the kind key of the checker", { type: "object", "~kind": "Object", "~refine": [{}], "~codec": {}, "~unsafe": true, properties: { "(a+)+": { type: "string", "~kind": "String", "~optional": true, "~readonly": true, "~immutable": true } } }, ["~kind", "~optional", "~refine", "~codec", "~unsafe", "~readonly", "~immutable"]],
+  ["a list where one schema belongs, and a list with something that is no schema", { type: "object", properties: { q: { not: [{}], anyOf: [{}, "x"], prefixItems: [{}, 3], items: [{}, "x"], required: 5, type: { a: 1 }, dependentRequired: { a: "b" } } } }, ["not", "anyOf", "prefixItems", "items", "required", "dependentRequired"]],
   ["a field named properties that holds a pattern", { type: "object", properties: { properties: { type: "string", pattern: RE }, $defs: { type: "string", pattern: RE } } }, ["pattern"]],
   ["a pattern in a list of schemas inside a named list", { type: "object", properties: { a: { anyOf: [{ type: "string", pattern: RE }], items: [{ pattern: RE }], prefixItems: [{ pattern: RE }] } } }, ["pattern"]],
-  ["property name rules", { type: "object", propertyNames: { pattern: RE }, patternProperties: { [RE]: {} }, unevaluatedProperties: { pattern: RE }, dependencies: { a: { pattern: RE } } }, ["propertyNames", "patternProperties", "unevaluatedProperties", "dependencies", "pattern"]],
+  ["property name rules", { type: "object", propertyNames: { pattern: RE }, patternProperties: { [RE]: {} }, unevaluatedProperties: { pattern: RE }, unevaluatedItems: { pattern: RE }, additionalItems: { pattern: RE }, dependencies: { a: { pattern: RE } } }, ["propertyNames", "patternProperties", "unevaluatedProperties", "unevaluatedItems", "additionalItems", "dependencies", "pattern"]],
   ["a plain keyword that holds something else", { type: "object", properties: { q: { type: "string", format: { pattern: RE }, title: [RE], minLength: { a: 1 }, description: { b: 2 } } } }, ["format", "title", "minLength", "description"]],
   ["a keyword nobody knows", { type: "object", properties: { q: { type: "string", "x-anything": { pattern: RE }, regex: RE } } }, ["x-anything", "regex", "pattern"]],
 ];
 // Every key at a schema position of a pinned schema, with its path: names under a name list and keys inside data are not schema keys.
 const NAMED = new Set(["properties", "$defs", "definitions", "dependentSchemas"]);
 const DATA = new Set(["enum", "const", "default", "examples", "required", "dependentRequired", "type"]);
+const refuseWhy = (inputSchema) => { try { mcpToolPreview({ name: "h", description: "d", inputSchema }); return "pinned"; } catch (error) { return error.reason + ": " + error.message; } };
+// The refusals say what is wrong.
+if (!/refers to itself/.test(refuseWhy({ type: "object", properties: { q: { $ref: "#" } } }))) fail("a schema that refers to itself: " + refuseWhy({ type: "object", properties: { q: { $ref: "#" } } }));
+if (!/does not point at a schema inside it/.test(refuseWhy({ type: "object", $defs: { pattern: { type: "string" } }, properties: { q: { $ref: "#/$defs" } } }))) fail("a $ref at a list of names is not refused for that");
+// Nothing that is pinned holds a reference or a list of definitions: they are written out.
+const NEVER_PINNED = ["$ref", "$defs", "definitions"];
 const schemaKeys = (schema, found = []) => {
   if (Array.isArray(schema)) { for (const each of schema) schemaKeys(each, found); return found; }
   if (typeof schema !== "object" || schema === null) return found;
@@ -443,36 +462,64 @@ for (const [label, inputSchema, want] of hostile) {
   let preview, refused;
   try { preview = mcpToolPreview({ name: "h", description: "d", inputSchema: JSON.parse(JSON.stringify(inputSchema)) }); } catch (error) { refused = error; }
   if (want === "refused") {
-    if (refused?.reason !== "schema_invalid") fail("a schema that should be refused is pinned (" + label + "): " + JSON.stringify(preview?.inputSchema));
+    if (refused?.reason !== "schema_invalid" && refused?.reason !== "schema_too_large") fail("a schema that should be refused is pinned (" + label + "): " + JSON.stringify(preview?.inputSchema)?.slice(0, 600));
     if (mcpPinnedToolIsIntact("s", { ...rePinned, inputSchema, schemaHash: mcpSchemaHash(rePinned.description, inputSchema) })) fail("a stored schema that should be refused is given to a turn (" + label + ")");
     continue;
   }
   if (!preview) fail("a schema that only needs a key left out was refused (" + label + "): " + refused?.message);
-  const kept = schemaKeys(preview.inputSchema).filter((key) => want.includes(key));
+  const kept = schemaKeys(preview.inputSchema).filter((key) => want.includes(key) || NEVER_PINNED.includes(key));
   if (kept.length) fail("a pinned schema keeps " + kept.join(", ") + " (" + label + "): " + JSON.stringify(preview.inputSchema));
   if (mcpPinnedToolIsIntact("s", { ...rePinned, inputSchema, schemaHash: mcpSchemaHash(rePinned.description, inputSchema) })) fail("a stored schema with " + want.join(", ") + " is given to a turn (" + label + ")");
 }
-// What ordinary tools use is kept whole, word for word, and pins to itself.
-const ordinary = { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", title: "Search", description: "Search the docs.", additionalProperties: false, required: ["query"],
-  properties: {
-    query: { type: "string", description: "What to look for.", minLength: 1, maxLength: 200, format: "uri", default: "x", examples: ["a", "b"] },
-    pattern: { type: ["string", "null"], description: "A field named pattern." },
-    limit: { type: "integer", minimum: 1, maximum: 50, exclusiveMinimum: 0, multipleOf: 1, default: 10 },
-    mode: { enum: ["fast", "deep", null, 3], default: "fast" },
-    fixed: { const: { pattern: "*", properties: { a: 1 }, list: [1, "two", { three: 3 }] } },
+if (JSON.stringify(mcpToolPreview({ name: "t", description: "d", inputSchema: { type: "object", properties: { q: { type: { a: 1 }, required: 5 }, r: { type: ["string", 3] } } } }).inputSchema) !== JSON.stringify({ type: "object", properties: { q: {}, r: {} } })) fail("a type or a required list that is not a list of names is kept");
+// What ordinary tools use is kept word for word, with each reference replaced by what it points at
+// and the lists of definitions left out; and what is pinned pins to itself.
+const Tag = { type: "string", maxLength: 20 };
+const queryField = { type: "string", description: "What to look for.", minLength: 1, maxLength: 200, format: "uri", default: "x", examples: ["a", "b"] };
+const plain = {
+  query: queryField,
+  pattern: { type: ["string", "null"], description: "A field named pattern." },
+  limit: { type: "integer", minimum: 1, maximum: 50, exclusiveMinimum: 0, exclusiveMaximum: 51, multipleOf: 1, default: 10 },
+  mode: { enum: ["fast", "deep", null, 3], default: "fast" },
+  fixed: { const: { pattern: "*", properties: { a: 1 }, list: [1, "two", { three: 3 }] } },
+  pair: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }], items: false },
+  triple: { type: "array", items: [{ type: "string" }, true, { type: "number" }], contains: { type: "string" }, minContains: 1, maxContains: 2 },
+  cond: { if: { type: "string" }, then: { minLength: 1 }, else: true },
+  bag: { type: "object", additionalProperties: { type: "string" }, minProperties: 0, maxProperties: 9, dependentRequired: { pattern: ["flags"] }, dependentSchemas: { pattern: { required: ["flags"] } } },
+  flag: { type: "boolean", nullable: true, deprecated: false, readOnly: false, writeOnly: false },
+};
+const head = { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", title: "Search", description: "Search the docs.", additionalProperties: false, required: ["query"] };
+const ordinary = { ...head, properties: { ...plain,
     tags: { type: "array", items: { $ref: "#/$defs/Tag" }, minItems: 0, maxItems: 5, uniqueItems: true },
-    pair: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }], items: false },
-    either: { anyOf: [{ type: "string" }, { $ref: "#/definitions/old.name-1" }], oneOf: [{ type: "string" }, { type: "number" }], allOf: [{}], not: { type: "null" } },
-    cond: { if: { type: "string" }, then: { minLength: 1 }, else: true },
-    tree: { $ref: "#" },
-    bag: { type: "object", additionalProperties: { type: "string" }, minProperties: 0, maxProperties: 9, dependentRequired: { pattern: ["flags"] }, dependentSchemas: { pattern: { required: ["flags"] } } },
-    flag: { type: "boolean", nullable: true, deprecated: false, readOnly: false, writeOnly: false },
+    either: { anyOf: [{ type: "string" }, { $ref: "#/definitions/old name~1one" }], oneOf: [{ type: "string" }, { type: "number" }], allOf: [{}], not: { type: "null" } },
+    again: { $ref: "#/properties/query" },
+    described: { $ref: "#/$defs/Ta​g", description: "One tag." },
+    nested: { $ref: "#/$defs/Pair" },
+    second: { $ref: "#/properties/pair/prefixItems/1" },
   },
-  $defs: { Tag: { type: "string", maxLength: 20 } }, definitions: { "old.name-1": { type: "number" } } };
+  $defs: { Tag, Pair: { type: "object", properties: { left: { $ref: "#/$defs/Tag" }, right: { $ref: "#/$defs/Tag" } } } }, definitions: { "old name/one": { type: "number" } } };
+const ordinaryPinnedAs = { ...head, properties: { ...plain,
+    tags: { type: "array", items: Tag, minItems: 0, maxItems: 5, uniqueItems: true },
+    either: { anyOf: [{ type: "string" }, { type: "number" }], oneOf: [{ type: "string" }, { type: "number" }], allOf: [{}], not: { type: "null" } },
+    again: queryField,
+    described: { allOf: [Tag, { description: "One tag." }] },
+    nested: { type: "object", properties: { left: Tag, right: Tag } },
+    second: { type: "number" },
+  } };
 const ordinaryPreview = mcpToolPreview({ name: "o", description: "d", inputSchema: ordinary });
-if (JSON.stringify(ordinaryPreview.inputSchema) !== JSON.stringify(ordinary)) fail("an ordinary schema is not pinned as it is:\n" + JSON.stringify(ordinaryPreview.inputSchema) + "\n" + JSON.stringify(ordinary));
+if (JSON.stringify(ordinaryPreview.inputSchema) !== JSON.stringify(ordinaryPinnedAs)) fail("an ordinary schema is not pinned as it is, with its references written out:\n" + JSON.stringify(ordinaryPreview.inputSchema) + "\n" + JSON.stringify(ordinaryPinnedAs));
 const ordinaryPinned = pinMcpTool({ registry: { servers: [] }, serverId: "s", tool: { name: "o", description: "d", inputSchema: ordinary }, expectedHash: ordinaryPreview.schemaHash, allowedBy: "smoke", now: "2026-01-01T00:00:00.000Z" });
 if (!mcpPinnedToolIsIntact("s", JSON.parse(JSON.stringify(ordinaryPinned)))) fail("an ordinary pinned tool is not given to a turn");
+if (JSON.stringify(mcpToolPreview({ name: "o", description: "d", inputSchema: ordinaryPreview.inputSchema }).inputSchema) !== JSON.stringify(ordinaryPinnedAs)) fail("what is pinned does not pin to itself");
+// The limit on nesting holds for what is pinned: 12 levels pin, 13 do not, counted in schemas, in data, and after references are written out.
+const nest = (levels, wrap, inner) => Array.from({ length: levels }).reduce((within) => wrap(within), inner);
+const itemsDeep = (levels) => ({ type: "object", properties: { q: nest(levels, (within) => ({ type: "array", items: within }), { type: "string" }) } });
+const dataDeep = (levels) => ({ type: "object", properties: { q: { const: nest(levels, (within) => [within], 1) } } });
+const refDeep = (levels) => ({ type: "object", $defs: { deep: nest(levels, (within) => ({ type: "array", items: within }), { type: "string" }) }, properties: { q: { type: "array", items: { $ref: "#/$defs/deep" } } } });
+const most = (make) => { let levels = 0; while (levels < 40 && refuseWhy(make(levels + 1)) === "pinned") levels += 1; return levels; };
+const limits = [most(itemsDeep), most(dataDeep), most(refDeep)];
+if (limits.some((levels) => levels < 5 || levels > 12) || limits[2] >= limits[0]) fail("the nesting limit is not what it was, or does not count what a reference brings in: " + JSON.stringify(limits));
+for (const [make, levels] of [[itemsDeep, limits[0]], [dataDeep, limits[1]], [refDeep, limits[2]]]) if (!/nested too deeply/.test(refuseWhy(make(levels + 1)))) fail("one level past the limit is refused for another reason: " + refuseWhy(make(levels + 1)));
 // Unseen characters go from data and names as well, and a refused name is refused inside data too.
 const dataClean = mcpToolPreview({ name: "d", description: "d", inputSchema: { type: "object", properties: { "na​me": { const: { "ke​y": "va‮lue" }, enum: ["a​b"] } }, required: ["na​me"] } }).inputSchema;
 if (JSON.stringify(dataClean) !== JSON.stringify({ type: "object", properties: { name: { const: { key: "value" }, enum: ["ab"] } }, required: ["name"] })) fail("data or names in a schema are not cleaned: " + JSON.stringify(dataClean));

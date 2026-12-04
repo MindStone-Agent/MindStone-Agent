@@ -296,9 +296,8 @@ async function initialize(session: Session): Promise<void> {
   }) as { protocolVersion?: unknown } | undefined;
   const version = typeof result?.protocolVersion === "string" ? result.protocolVersion : "";
   if (!SUPPORTED_PROTOCOL_VERSIONS.has(version)) {
-    // The version is the server's text: shown only when it is a plain date, as real versions are.
-    const shown = /^\d{4}-\d{2}-\d{2}$/.test(version) ? ` (${version})` : "";
-    throw new McpClientError(`the server speaks an MCP version this client does not${shown}`, "protocol");
+    // The version is the server's text: it is not shown.
+    throw new McpClientError("the server speaks an MCP version this client does not", "protocol");
   }
   session.protocolVersion = version;
   const accepted = await post(session, { jsonrpc: "2.0", method: "notifications/initialized" });
