@@ -1,5 +1,5 @@
 import { loadConfiguredIdentities } from "../identity/index.js";
-import { loadMindStoneConfig, resolveConfigPath, type LoadedMindStoneConfig } from "../config/index.js";
+import { loadMindStoneConfig, readAgentDescription, resolveConfigPath, type LoadedMindStoneConfig } from "../config/index.js";
 import { resolveContextManagementPolicy, type ResolvedContextManagementPolicy } from "../context/index.js";
 import type { MindStoneRoutingConfig } from "../config/index.js";
 import { getCurrentHandoffStatus, type CurrentHandoffStatus } from "../lifecycle/index.js";
@@ -23,6 +23,12 @@ export type MindStoneAgentStatus = {
   identityExists: boolean;
   userExists: boolean;
   name?: string;
+  /**
+   * The agent's configured one-line description (`agents.<id>.description`),
+   * for a client to show under the agent's name. Absent when none is set or
+   * the configured value doesn't pass readAgentDescription.
+   */
+  description?: string;
   error?: string;
 };
 
@@ -81,16 +87,22 @@ export type MindStoneSystemStatus = {
 
 function summarizeAgents(loadedConfig: LoadedMindStoneConfig): MindStoneAgentStatus[] {
   const agents = loadedConfig.config?.agents ?? {};
-  return loadConfiguredIdentities(loadedConfig).map((loaded) => ({
-    agentId: loaded.agentId,
-    configuredId: agents[loaded.agentId]?.id,
-    identityPath: loaded.identityPath,
-    userPath: loaded.userPath,
-    identityExists: loaded.identityExists,
-    userExists: loaded.userExists,
-    name: loaded.identity?.name,
-    error: loaded.error,
-  }));
+  return loadConfiguredIdentities(loadedConfig).map((loaded) => {
+    // From the config field only, never from the identity file's text. A value
+    // that doesn't pass the check (edited by hand) is left out.
+    const description = readAgentDescription((agents[loaded.agentId] as { description?: unknown } | undefined)?.description).description;
+    return {
+      agentId: loaded.agentId,
+      configuredId: agents[loaded.agentId]?.id,
+      identityPath: loaded.identityPath,
+      userPath: loaded.userPath,
+      identityExists: loaded.identityExists,
+      userExists: loaded.userExists,
+      name: loaded.identity?.name,
+      ...(description === undefined ? {} : { description }),
+      error: loaded.error,
+    };
+  });
 }
 
 export function getMindStoneSystemStatus(env: NodeJS.ProcessEnv = process.env): MindStoneSystemStatus {

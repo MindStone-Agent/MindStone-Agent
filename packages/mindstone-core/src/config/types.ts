@@ -17,6 +17,13 @@ export type MindStoneAgentConfig = {
   contextWindowTokens?: number;
   /** Selected onboarding profile that seeded this agent. */
   profileId?: string;
+  /**
+   * One line of display text (at most 160 characters) that a client can show
+   * under the agent's name. Everyone who can see the agent in a client's menu
+   * can read it, so nothing private belongs here. It is never put in a prompt.
+   * Checked by readAgentDescription.
+   */
+  description?: string;
 };
 
 export type MindStoneFileMemoryConfig = {
