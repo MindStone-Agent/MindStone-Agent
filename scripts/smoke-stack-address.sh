@@ -77,7 +77,13 @@ const local = [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", cid
 const name = "mindstone-sandbox.invalid";
 let lookups = 0;
 const stackFetch = createStackFetch({ label: "sandbox", resolve: async () => { lookups += 1; return [{ address: "127.0.0.1", family: 4 }]; }, interfaces: () => local, log: () => {} });
-let response = await stackFetch(`http://${name}:${port}/echo`, { method: "POST", body: JSON.stringify({ a: 1 }), headers: { "content-type": "application/json" } });
+let response;
+try {
+  response = await stackFetch(`http://${name}:${port}/echo`, { method: "POST", body: JSON.stringify({ a: 1 }), headers: { "content-type": "application/json" } });
+} catch (error) {
+  console.error(`the connection did not go to the checked address (the name was looked up again): ${error.code ?? error}`);
+  process.exit(1);
+}
 ok(response.status === 200 && (await response.text()) === 'hello {"a":1}', "a POST through the check gets its answer");
 ok(seenHosts.at(-1) === `${name}:${port}`, "the Host header is the service's name: " + seenHosts.at(-1));
 ok(response.headers.get("x-two") === "a, b", "repeated headers come through");
