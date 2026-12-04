@@ -2,11 +2,14 @@
 export const AGENT_DESCRIPTION_MAX_CHARS = 160;
 
 /**
- * Characters an agent description may not hold: C0 and C1 controls (tab,
- * newline and CR among them), the line and paragraph separators, and the
- * zero-width and bidirectional formatting characters.
+ * What an agent description may not hold: control characters (tab, newline
+ * and CR among them), format characters (zero-width, bidirectional and tag
+ * characters, the soft hyphen), unpaired surrogates, the line and paragraph
+ * separators, a few letters that render as nothing, and a run of five or more
+ * combining marks. Format characters include the zero-width joiner, so an
+ * emoji built from several joined ones is refused too.
  */
-const AGENT_DESCRIPTION_REFUSED = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/;
+const AGENT_DESCRIPTION_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u034F\u115F\u1160\u3164\uFFA0\u2800]|\p{M}{5,}/u;
 
 /**
  * Reads an `agents.<id>.description` value: one line of display text that a

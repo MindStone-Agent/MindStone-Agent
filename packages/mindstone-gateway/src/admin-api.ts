@@ -459,7 +459,7 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "agents.*.profileId", value: isId },
   // Display text only: a client shows it under the agent's name. It names no
   // variable, URL, file or directory, opens the agent to nobody and is never
-  // put in a prompt. One line, bounded, no control or bidi characters.
+  // put in a prompt. One line, bounded, no control or format characters.
   { pattern: "agents.*.description", value: isAgentDescription },
   // Automatic recall is on by default (#106). Turning it back on after the
   // owner turned it off still needs the permission: it indexes and recalls the

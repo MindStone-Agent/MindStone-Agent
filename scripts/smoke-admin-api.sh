@@ -302,6 +302,15 @@ a description with a bidi isolate|"safe" + String.fromCharCode(0x2066) + "txt"
 a description with a zero-width space|"zero" + String.fromCharCode(0x200B) + "width"
 a description with a byte order mark|String.fromCharCode(0xFEFF) + "bom"
 a description with a line separator|"line" + String.fromCharCode(0x2028) + "two"
+a description with an Arabic letter mark|"abc" + String.fromCharCode(0x061C) + "def"
+a description with a deprecated format character|"abc" + String.fromCharCode(0x206A) + "def"
+a description with a soft hyphen|"soft" + String.fromCharCode(0xAD) + "hyphen"
+a description with a combining grapheme joiner|"join" + String.fromCharCode(0x034F) + "er"
+a description with tag characters|"Helpful" + String.fromCodePoint(0xE0069, 0xE0067)
+a description with an unpaired surrogate|"half" + String.fromCharCode(0xD83D)
+a description with a blank filler letter|"fill" + String.fromCharCode(0x3164)
+a description with a flood of combining marks|"Z" + String.fromCharCode(0x301).repeat(5)
+a description that ends with a newline|"Ends with a newline\n"
 a number as a description|42
 a boolean as a description|true
 a list as a description|["one line"]
