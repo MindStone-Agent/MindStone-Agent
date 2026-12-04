@@ -865,7 +865,7 @@ export type PiSessionRewind = {
    * it was, so the turns that were taken back are in the conversation again.
    */
   undo(): void;
-  /** The turn's message was given to the session (the model was asked). Matters when nothing was rewound: the message is then in the session, on top of what it held. */
+  /** The turn's message was handed to the session. Matters when nothing was rewound: the message is then on top of what the session held (unless an extension took the text, which the caller is not told apart from). */
   asked(): void;
 };
 
@@ -1386,7 +1386,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       }
 
       const { capture, record } = createPiSessionEventCapture();
-      // Set when the turn's message is handed to the session: from then on it is in the session file.
+      // Set when the turn's message is handed to the session. Pi then adds it to the session file, unless an
+      // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
       const unsubscribe = session.subscribe?.((event) => {
