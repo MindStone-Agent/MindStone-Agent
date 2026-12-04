@@ -87,6 +87,11 @@ is("said to be the first message, with a history: the saying changes nothing", t
 is("said to be the first message, the whole conversation sent: nothing taken back", turnsTakenBack(stored, stored, [U("four")], { firstMessage: true }), undefined);
 is("said to be the first message, nothing stored", turnsTakenBack(undefined, [], [U("one")], { firstMessage: true }), undefined);
 is("said to be the first message, a history that is not the path's start", turnsTakenBack(stored, [U("other"), A("x")], [U("two, edited")], { firstMessage: true }), undefined);
+// #252: a caller that sends whole conversations trims long ones, so with no history even the first message's text proves nothing without the no-parent id.
+is("whole conversations, no history, the first message's text, not said to be the first", turnsTakenBack(stored, [], [U("one")], { wholeConversation: true }), undefined);
+is("whole conversations, no history, another message, not said to be the first", turnsTakenBack(stored, [], [U("four")], { wholeConversation: true }), undefined);
+is("whole conversations, no history, the first message's text, said to be the first (its reply regenerated)", turnsTakenBack(stored, [], [U("one")], { wholeConversation: true, firstMessage: true }), { kept: [], dropped: [h("one"), h("two"), h("three")] });
+is("whole conversations, with a history: the rule for a history is unchanged", turnsTakenBack(stored, stored.slice(0, 4), [U("three")], { wholeConversation: true }), { kept: [h("one"), h("two")], dropped: [h("three")] });
 is("a window trimmed to the last reply", turnsTakenBack(stored, [A("r3")], [U("four")]), undefined);
 is("a window trimmed to the last two turns", turnsTakenBack(stored, stored.slice(2), [U("four")]), undefined);
 is("the same user messages with a reply in other words", turnsTakenBack(stored, [U("one"), A("r1 reworded"), U("two"), A("r2")], [U("three")]), undefined);
@@ -263,6 +268,7 @@ async function turn(label, conversation, messages, options = {}) {
   const headers = { "content-type": "application/json", "x-mindstone-user-id": options.user ?? "smoke-admin", "x-mindstone-user-role": options.role ?? "admin" };
   if (conversation) headers["x-mindstone-conversation-id"] = conversation;
   if (options.history) headers["x-mindstone-history"] = options.history;
+  if (options.parent) headers["x-mindstone-parent-message-id"] = options.parent;
   const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
   const body = await response.json().catch(() => ({}));
   if (response.status !== 200 && !options.mayFail) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
@@ -363,30 +369,81 @@ expect("an edited first message is added when the caller does not say it is the 
 // The Console says its requests always hold the whole conversation (x-mindstone-history: full), so its
 // request with no history is the first message edited (#248). Any other value says nothing.
 const FULL = "full";
+// The Console's parent for a conversation's first message (LibreChat's Constants.NO_PARENT), sent as
+// x-mindstone-parent-message-id from {{LIBRECHAT_BODY_USERPARENTMESSAGEID}}: the parent its client gave the user message (#252).
+const ROOT = "00000000-0000-0000-0000-000000000000";
+const FIRST = { history: FULL, parent: ROOT };
 const g1 = U("Name a metal.");
-t = await turn("first", "conv-g", [g1], { history: FULL });
+t = await turn("first", "conv-g", [g1], FIRST);
 // Any other value of the header says nothing: the message is added.
 for (const [n, other] of ["Full", "partial", "true"].entries()) {
   t = await turn("first", "conv-g2-" + n, [U("Name a gas.")], { history: other });
   const g2a = A(t.reply);
-  t = await turn("no history, a header that is not the word", "conv-g2-" + n, [U("Name a tree.")], { history: other });
+  // With the first message's parent too: the history header must still be the word.
+  t = await turn("no history, a header that is not the word", "conv-g2-" + n, [U("Name a tree.")], { history: other, parent: ROOT });
   expect("a header that is not \"full\" (" + other + ") leaves the message added", t.saw, [U("Name a gas."), g2a, U("Name a tree.")]);
 }
-t = await turn("edited first message, whole conversations", "conv-g", [U("Name a river.")], { history: FULL });
+t = await turn("edited first message, whole conversations", "conv-g", [U("Name a river.")], FIRST);
 expect("an edited first message of a one-turn conversation: the new message alone", t.saw, [U("Name a river.")]);
 // The path record followed it: regenerating that reply takes one turn back, not the old conversation.
-t = await turn("regenerate after an edited first message", "conv-g", [U("Name a river.")], { history: FULL });
+t = await turn("regenerate after an edited first message", "conv-g", [U("Name a river.")], FIRST);
 expect("a regenerate after an edited first message: the message alone", t.saw, [U("Name a river.")]);
 // The same in a longer conversation: every turn after the first goes with it.
 const hHeld = [];
 for (const text of ["Name a bird.", "And a fish."]) { hHeld.push(U(text)); t = await turn("conv-h setup", "conv-h", [...hHeld]); hHeld.push(A(t.reply)); }
-t = await turn("edited first message of two turns", "conv-h", [U("Name a mammal.")], { history: FULL });
+t = await turn("edited first message of two turns", "conv-h", [U("Name a mammal.")], FIRST);
 expect("an edited first message of a two-turn conversation: the new message alone", t.saw, [U("Name a mammal.")]);
 const h1a = A(t.reply);
 t = await turn("the turn after the edited first message", "conv-h", [U("Name a mammal."), h1a, U("And a reptile.")]);
 expect("after an edited first message the conversation goes on from it", t.saw, [U("Name a mammal."), h1a, U("And a reptile.")]);
 t = await turn("regenerate the turn after the edited first message", "conv-h", [U("Name a mammal."), h1a, U("And a reptile.")], { history: FULL });
 expect("the record followed the edited first message: a regenerate sees the turn once", t.saw, [U("Name a mammal."), h1a, U("And a reptile.")]);
+
+// #252: the Console trims a long conversation to its context budget, newest messages first. A large
+// newest message can leave it sending that message alone, with the whole-conversation header; its
+// parent is the previous reply, not the root. The session keeps every turn.
+{
+  const held = [];
+  for (let i = 1; i <= 6; i += 1) { held.push(U(`Turn ${i}: remember the number ${i * 7}.`)); const r = await turn("conv-trim252 setup", "conv-trim252", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const pasted = U("Here is a long document to summarise:\n" + "lorem ipsum dolor sit amet ".repeat(4000).trimEnd());
+  t = await turn("a long conversation trimmed to its newest message", "conv-trim252", [pasted], { history: FULL, parent: "msg-6-reply" });
+  expect("trimmed to the newest message (its parent the previous reply): the session keeps every turn", t.saw, [...held, pasted]);
+  held.push(pasted, A(t.reply));
+  // The same without the parent header (an older Console, or a Console path that has no parent to send:
+  // it sends the header empty) or with any other value: kept.
+  for (const [label, options] of [["no parent header", { history: FULL }], ["a value that is not an id", { history: FULL, parent: "{{LIBRECHAT_BODY_USERPARENTMESSAGEID}}" }], ["a look-alike of the root", { history: FULL, parent: ROOT.toUpperCase().replace(/0/g, "O") }]]) {
+    const next = U("And one more: " + label + ".");
+    t = await turn("trimmed, " + label, "conv-trim252", [next], options);
+    expect("trimmed to the newest message, " + label + ": the session keeps every turn", t.saw, [...held, next]);
+    held.push(next, A(t.reply));
+  }
+  // Once a trimmed window is what the gateway last answered, an edit of the first message (the root
+  // parent) is added, not taken back: the recorded path no longer matches the session's turns, and the
+  // session check refuses (known limit, as on main for any trimmed conversation). Nothing is lost.
+  const edited = U("Turn 1, edited: remember 99.");
+  t = await turn("edited first message after trimming", "conv-trim252", [edited], FIRST);
+  expect("an edited first message after a trimmed turn is added, never a wipe", t.saw, [...held, edited]);
+}
+
+// #252: the first message's own text, sent alone late in a conversation whose recorded path still starts
+// with it (a large first paste sent again, or a later message edited to it, and trimmed to itself). It is
+// the path's first message again, but its parent is a reply, or there is no parent header: a Console
+// that sends whole conversations says nothing by an empty history, so the session keeps every turn.
+for (const [label, options] of [["a reply as its parent", { history: FULL, parent: "msg-3-reply" }], ["no parent header", { history: FULL }]]) {
+  const conversation = "conv-first-again-" + label.replace(/ /g, "-");
+  const held = [];
+  for (let i = 1; i <= 3; i += 1) { held.push(U(i === 1 ? "A large first paste: " + "alpha beta gamma ".repeat(200).trimEnd() : `Turn ${i}.`)); const r = await turn(conversation + " setup", conversation, [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const again = U(held[0].content);
+  t = await turn("the first message's text alone, " + label, conversation, [again], options);
+  expect("the first message's text sent alone, " + label + ": the session keeps every turn", t.saw, [...held, again]);
+}
+// Control: the same text with the root parent (its reply regenerated) takes the turns back.
+{
+  const held = [];
+  for (let i = 1; i <= 3; i += 1) { held.push(U(i === 1 ? "First, to regenerate." : `Turn ${i}.`)); const r = await turn("conv-first-root setup", "conv-first-root", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  t = await turn("the first reply regenerated, the root parent", "conv-first-root", [U("First, to regenerate.")], FIRST);
+  expect("the first reply regenerated (the root parent): the first message alone", t.saw, [U("First, to regenerate.")]);
+}
 
 // --- What must never take a turn out of the model's context. Each starts from three answered turns.
 async function three(conversation, texts = ["one", "two", "three"], options = {}) {
@@ -612,8 +669,8 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
-[[ "${EVENTS}" == "22" ]] || fail "expected 22 rewinds in the transcripts (the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "22" ]] || fail "expected 22 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "${EVENTS}" == "23" ]] || fail "expected 23 rewinds in the transcripts (#252's root-parent control is one; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "23" ]] || fail "expected 23 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
