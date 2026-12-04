@@ -244,7 +244,7 @@ import fs from "node:fs";
 const [name, conversation, text] = process.argv.slice(1);
 const started = Date.now();
 const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": conversation }, body: JSON.stringify({ model: "mindstone/default", stream: true, messages: [{ role: "user", content: text }] }), signal: AbortSignal.timeout(90000) });
-const chunks = []; let buffer = "", done = false, finish = null; const decoder = new TextDecoder();
+const chunks = []; const notes = []; let buffer = "", done = false, finish = null; const decoder = new TextDecoder();
 for await (const part of response.body) {
   buffer += decoder.decode(part, { stream: true });
   let at;
@@ -254,9 +254,11 @@ for await (const part of response.body) {
     const parsed = JSON.parse(data); const choice = parsed.choices[0];
     if (choice.finish_reason) finish = choice.finish_reason;
     if (choice.delta.content) chunks.push({ at: Date.now() - started, text: choice.delta.content });
+    // A line about a tool in use comes beside the reply, as reasoning: kept with how much of the reply had arrived by then.
+    if (choice.delta.reasoning_content) notes.push({ at: Date.now() - started, text: choice.delta.reasoning_content, after: chunks.map((c) => c.text).join("") });
   }
 }
-fs.writeFileSync(name, JSON.stringify({ status: response.status, type: response.headers.get("content-type"), chunks, text: chunks.map((c) => c.text).join(""), done, finish, ms: Date.now() - started }));' "${OUT}/$1.json" "$2" "$3"
+fs.writeFileSync(name, JSON.stringify({ status: response.status, type: response.headers.get("content-type"), chunks, notes, text: chunks.map((c) => c.text).join(""), done, finish, ms: Date.now() - started }));' "${OUT}/$1.json" "$2" "$3"
 }
 check() { node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const bad = []; new Function("r", "bad", process.argv[2])(r, bad); if (bad.length) { console.error(bad.join("; ") + "\n" + JSON.stringify({ ...r, chunks: r.chunks.length }).slice(0, 1500)); process.exit(1); }' "${OUT}/$1.json" "$2"; }
 
@@ -277,6 +279,13 @@ for (const c of r.chunks) { seen += c.text; if (preToolAt === undefined && seen.
 if (preToolAt === undefined || r.ms - preToolAt < 500) bad.push("text before the tool call was not shown well before the answer was finished");
 ' || fail "a streamed turn with a tool call"
 grep -q '"afterTool":true' "${STUB_LOG}" || fail "the stub never saw the tool result: the tool call did not run"
+# The tool the agent used is named beside the reply, once, after the text written before the call and
+# before the answer; it is no part of the reply's text (checked above) nor of what is stored (below).
+check tool '
+if (r.notes.length !== 1 || r.notes[0].text !== "Using read\n") bad.push("the tool in use was not named once beside the reply: " + JSON.stringify(r.notes));
+else if (!r.notes[0].after.includes("Let me read the note first.") || r.notes[0].after.includes("The note says")) bad.push("the tool was named at the wrong point of the reply: after " + JSON.stringify(r.notes[0].after));
+if (r.text.includes("Using read")) bad.push("the line about the tool is in the reply text");
+' || fail "the tool in use is named beside the reply"
 
 # What was shown is what is stored.
 # stored [TEXT]: the last stored assistant reply that carries TEXT (the note answer by default).
@@ -294,6 +303,7 @@ process.stdout.write(texts.at(-1) ?? "");'
 STORED="$(stored)"
 [[ "${STORED}" == "${EXPECTED}" ]] || fail "the stored reply is not what was streamed: $(printf '%s' "${STORED}" | head -c 400)"
 
+# A turn that uses no tool names none.
 # A plain answer: leading and trailing whitespace is not shown, and it still arrives in pieces.
 touch "${STUB_FLAGS}/plain"
 stream plain conv-stream-2 "Say something plain."

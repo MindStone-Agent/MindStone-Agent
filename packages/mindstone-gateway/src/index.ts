@@ -352,7 +352,21 @@ export function openAiStreamFrames(input: { id: string; model: string; content: 
 }
 
 /** A turn's reply as it is written: text, or the end of one of the model's messages (a tool call or another message follows). */
-export type ReplyStreamEvent = { type: "text"; text: string } | { type: "break"; failed: boolean };
+export type ReplyStreamEvent =
+  | { type: "text"; text: string }
+  | { type: "break"; failed: boolean }
+  /** The agent started running a tool, or the tool finished (`failed`: it ended in an error). */
+  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean };
+
+/**
+ * The line a client is shown when the agent uses a tool. The name is the
+ * tool's own, cut down to what a tool name may hold: it is shown as it is.
+ */
+export function toolUseNote(name: string, phase: "start" | "end", failed = false): string {
+  const shown = name.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 80) || "a tool";
+  if (phase === "start") return `Using ${shown}\n`;
+  return failed ? `${shown} did not work\n` : "";
+}
 
 /**
  * An OpenAI-style streamed chat completion written as the reply arrives
@@ -363,6 +377,12 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
   readonly started: boolean;
   /** Text to show now; empty text sends nothing. */
   write(text: string): void;
+  /**
+   * A line about what the agent is doing (a tool it uses), sent beside the
+   * reply and not as part of it: a `reasoning_content` delta, which chat
+   * clients show apart from the answer. Empty text sends nothing.
+   */
+  note(text: string): void;
   /** The stop chunk and [DONE]. */
   end(): void;
 } {
@@ -386,6 +406,11 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
       if (!text || ended || res.writableEnded || res.destroyed) return;
       start();
       res.write(chunk({ content: text }, null));
+    },
+    note(text) {
+      if (!text || ended || res.writableEnded || res.destroyed) return;
+      start();
+      res.write(chunk({ reasoning_content: text }, null));
     },
     end() {
       if (ended || res.writableEnded || res.destroyed) return;
@@ -493,8 +518,10 @@ async function runGatewayRunner(input: {
       textInMessage = true;
       newBlock = false;
     } else if (event.type === "substrate_event") {
-      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown };
-      if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
+      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown; toolName?: unknown; toolResultIsError?: unknown };
+      if ((substrate.type === "tool_execution_start" || substrate.type === "tool_execution_end") && typeof substrate.toolName === "string" && substrate.toolName) {
+        input.onReplyStream({ type: "tool", name: substrate.toolName, phase: substrate.type === "tool_execution_start" ? "start" : "end", failed: substrate.toolResultIsError === true });
+      } else if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
         textInMessage = false;
         newBlock = false;
         // failed: the model call broke off. It may be retried, and then writes the message again.
@@ -5709,7 +5736,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         ...(live
           ? {
               onReplyStream: (event: ReplyStreamEvent) => {
-                if (event.type === "break") {
+                if (event.type === "tool") {
+                  // Said beside the reply, not in it: what is stored and what is compared stay the reply alone.
+                  live.note(toolUseNote(event.name, event.phase, event.failed));
+                } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
                   endedOnFailure = event.failed;
                 } else {
