@@ -122,6 +122,8 @@ Exa's keyless use has a free rate limit. With your own Exa key, Exa expects an `
 
 The server is reached from the gateway's host, so the host needs outbound HTTPS to it. Inside a network that blocks it, use an internal MCP server instead. Private addresses need `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` on the gateway; see MCP.md.
 
+Give an internal server, or an internal model endpoint, by its fully qualified name (`mcp.corp.example.com`, not `mcp`). The gateway's DNS search domain is pinned so that the stack's own service names resolve only on the stack's networks, and so a bare short name that only the host's search domain would complete doesn't resolve for the gateway. The stack's own names (`sandbox`, `ollama` with `--with-ollama`) and `host.docker.internal` work as before.
+
 ## 8. Data and backups
 
 Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.

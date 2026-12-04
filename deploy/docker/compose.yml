@@ -56,6 +56,10 @@ services:
       MINDSTONE_SANDBOX_TOKEN_FILE: /home/node/.mindstone-sandbox/token
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # The DNS search domain is pinned, so the stack's service names (sandbox, ollama) resolve only on
+    # the stack's own networks. host.docker.internal comes from extra_hosts above and is unaffected.
+    # An address the gateway reaches must be a stack service name or a fully qualified name.
+    dns_search: ["."]
     networks: [app, sandbox]
     volumes:
       - gateway-runtime:/home/node/.mindstone-agent
