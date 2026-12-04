@@ -273,7 +273,13 @@ import fs from "node:fs";
 const bad = [];
 const url = process.env.DECKS_URL;
 const rpc = async (body, headers = { authorization: "Bearer DECKS-SERVER-TOKEN-7731" }) => {
-  const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  let response;
+  try {
+    response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+  } catch (error) {
+    // The server dropped the connection without an answer.
+    return { status: "no answer (" + (error.cause?.code ?? error.message) + ")", json: undefined, text: "" };
+  }
   const text = await response.text();
   let json; try { json = JSON.parse(text); } catch {}
   return { status: response.status, json, text };
