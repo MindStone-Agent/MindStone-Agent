@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { appendFileSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, openSync, closeSync, fsyncSync, readSync, fstatSync } from "node:fs";
+import { appendFileSync, chmodSync, constants as fsConstants, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, openSync, closeSync, fsyncSync, readSync, fstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative as relativePath, resolve as resolvePath, sep } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -33,7 +33,8 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
-import { SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
+import { FILE_ID, contentDisposition, fileLink, formatSize, readStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
+import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
@@ -272,6 +273,7 @@ import {
   literalConfigValue,
   MCP_CALL_TIMEOUT_MS,
   MCP_MAX_CALLS_PER_SESSION,
+  MCP_MAX_FILE_BYTES,
   MCP_MAX_RESULT_CHARS,
   MCP_MAX_SERVERS,
   MCP_MAX_TOOLS_PER_SERVER,
@@ -667,8 +669,26 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
  */
 type RouteAudience = "owner" | "non_owner" | "tenant";
 
+/** Whose turn a file comes from (#219): kept in the file's meta, so per-user access can come later. */
+export type GatewayTurnInfo = { sessionKey?: string; audience?: RouteAudience };
+
+/** The files.ttlHours the config sets now, read when a file is stored. */
+function fileTtlHours(paths: MindStoneRuntimePaths): unknown {
+  const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+  return loaded.config?.files?.ttlHours;
+}
+
+/** Audits a stored file (#219): id, name, size and hash, never the bytes. */
+function auditStoredFile(paths: MindStoneRuntimePaths, meta: { id: string; name: string; size: number; sha256: string }, source: Record<string, unknown>, turn?: GatewayTurnInfo): void {
+  try {
+    appendAdminAudit(paths.dataDir, { userId: "agent", action: "file_stored", id: meta.id, name: meta.name, size: meta.size, sha256: meta.sha256, ...source, ...(turn?.sessionKey ? { sessionKey: turn.sessionKey } : {}) });
+  } catch {
+    // An audit line that can't be written never fails the turn.
+  }
+}
+
 /** The MCP extension for an owner turn: the allowed tools, with each call audited (never its arguments or result). */
-export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExtensionFactory {
+export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTurnInfo): MindStonePiExtensionFactory {
   return mcpExtensionFactory({
     paths,
     allowPrivateHosts: process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1",
@@ -686,6 +706,25 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExte
         appendAdminAudit(paths.dataDir, { userId: "agent", action: "mcp_tool_called", ...event });
       } catch {
         // An audit line that can't be written never fails the turn.
+      }
+    },
+    // Files out (#219): a file an allowed tool returned is stored; the model reads the gateway's line.
+    storeFile: (file, from) => {
+      try {
+        const meta = storeFileBytes({
+          dataDir: paths.dataDir,
+          name: file.name,
+          bytes: file.bytes,
+          source: { kind: "mcp", server: from.server, tool: from.tool, ...(file.declaredType ? { declaredType: file.declaredType } : {}) },
+          sessionKey: turn?.sessionKey,
+          audience: turn?.audience,
+          ttlHours: fileTtlHours(paths),
+          maxBytes: MCP_MAX_FILE_BYTES,
+        });
+        auditStoredFile(paths, meta, { source: "mcp", server: from.server, tool: from.tool }, turn);
+        return { ok: true, line: `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)} (the user downloads it from the MindStone Console; the link expires ${meta.expiresAt})` };
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : "it could not be stored" };
       }
     },
   }) as unknown as MindStonePiExtensionFactory;
@@ -715,6 +754,24 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExte
  * config: a config setting could send any file the gateway can read to any address as the token.
  * A missing token file refuses the turn later.
  */
+/** The sandbox's share_file (#219): streams a sandbox file into the store, up to 50 MB. */
+function sandboxShareFile(paths: MindStoneRuntimePaths, turn: GatewayTurnInfo): NonNullable<PiSessionSandboxOptions["shareFile"]> {
+  return async ({ path, stream }) => {
+    const meta = await storeFileStream({
+      dataDir: paths.dataDir,
+      name: path,
+      stream,
+      source: { kind: "sandbox", path },
+      sessionKey: turn.sessionKey,
+      audience: turn.audience,
+      ttlHours: fileTtlHours(paths),
+      maxBytes: SANDBOX_SHARE_MAX_BYTES,
+    });
+    auditStoredFile(paths, meta, { source: "sandbox" }, turn);
+    return { line: `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)}`, expiresAt: meta.expiresAt };
+  };
+}
+
 export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv = process.env): PiSessionSandboxOptions {
   const configured = config?.routing?.pi?.gatewayBuiltinTools;
   const tools = configured === undefined ? [...SANDBOX_TOOL_NAMES] : sandboxToolNames(configured);
@@ -731,6 +788,7 @@ export function piSessionRunnerOptions(
   config: MindStoneConfig | undefined,
   audience: RouteAudience,
   toolsAllowed = false,
+  turn?: GatewayTurnInfo,
 ): ConstructorParameters<typeof PiSessionAgentRunner>[0] {
   const paths = runtimePathsFromEnv();
   const options: ConstructorParameters<typeof PiSessionAgentRunner>[0] = {
@@ -759,10 +817,10 @@ export function piSessionRunnerOptions(
   // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
   const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
   if (sandbox) options.builtinTools = [];
-  if (audience === "owner" && sandbox) options.sandbox = sandbox;
+  if (audience === "owner" && sandbox) options.sandbox = { ...sandbox, shareFile: sandboxShareFile(paths, { ...turn, audience }) };
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
-  if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths)] };
+  if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths, { ...turn, audience })] };
   return {
     ...options,
     // Not the owner's turn: the tools statement points to an administrator.
@@ -783,8 +841,9 @@ function resolveRunner(
   provider: MindStoneModelProvider,
   audience: RouteAudience = "owner",
   toolsAllowed = false,
+  turn?: GatewayTurnInfo,
 ): AgentRunner {
-  if (resolveRoutingMode(config) === "pi-session") return new PiSessionAgentRunner(piSessionRunnerOptions(config, audience, toolsAllowed));
+  if (resolveRoutingMode(config) === "pi-session") return new PiSessionAgentRunner(piSessionRunnerOptions(config, audience, toolsAllowed, turn));
   void provider;
   return createProviderRouteAgentRunner();
 }
@@ -1726,7 +1785,7 @@ async function runConfiguredRouteUncounted(input: {
     // One decision for every tool surface this turn: the Pi runner's built-in
     // tools and skills, and the installed-skills prompt.
     const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
-    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed);
+    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey });
     const streamOptions = resolveRunnerStreamOptions(input.config);
     // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
     const personaResult = input.route?.personaId
@@ -2489,6 +2548,33 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (req.method === "GET" && url.pathname === "/admin/permissions") {
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
+    return;
+  }
+  // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for
+  // now (the admin credential, and the Console's admin role). Expired or unknown ids are 404.
+  const fileMatch = /^\/admin\/files\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "GET" && fileMatch) {
+    const id = fileMatch[1]!;
+    const stored = FILE_ID.test(id) ? readStoredFile(paths.dataDir, id) : undefined;
+    if (!stored) {
+      sendJson(res, 404, { ok: false, error: "no such file, or it has expired" });
+      return;
+    }
+    try {
+      appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "file_downloaded", id, name: stored.meta.name, size: stored.meta.size, sha256: stored.meta.sha256 });
+    } catch {
+      // An audit line that can't be written doesn't stop the download.
+    }
+    res.writeHead(200, {
+      "content-type": stored.meta.type,
+      "content-length": String(stored.meta.size),
+      "content-disposition": contentDisposition(stored.meta.name),
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox; default-src 'none'",
+      "cache-control": "no-store",
+      "x-mindstone-file-sha256": stored.meta.sha256,
+    });
+    createReadStream(stored.path).on("error", () => res.destroy()).pipe(res);
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/mcp") {

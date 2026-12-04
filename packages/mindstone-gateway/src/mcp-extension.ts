@@ -20,6 +20,7 @@ import {
   parseEnterpriseUrl,
   readMcpRegistry,
   type McpPinnedTool,
+  type McpResultFile,
   type McpServerEntry,
   type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
@@ -52,7 +53,15 @@ export type McpExtensionOptions = {
   /** Recorded for each call: the server, the tool and how it ended. Never arguments or results. */
   onCall?(event: { server: string; tool: string; outcome: "ok" | "tool_error" | "refused" | "failed"; reason?: string; ms: number }): void;
   callTool?: typeof mcpCallTool;
+  /**
+   * Files out (#219): stores a file an allowed tool returned and gives back the line the model reads
+   * ("stored <name>, <size>: <link>"), written by the gateway. Without it, files are not kept.
+   */
+  storeFile?(file: McpResultFile, from: { server: string; tool: string }): { ok: true; line: string } | { ok: false; reason: string };
 };
+
+/** At most this many files are stored from one turn's MCP calls (#219). */
+export const MCP_MAX_FILES_PER_SESSION = 3;
 
 function text(value: string, details?: Record<string, unknown>): PiToolResult {
   return { content: [{ type: "text", text: value }], ...(details ? { details } : {}) };
@@ -89,6 +98,22 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
     if (typeof api.registerTool !== "function") return;
     const callTool = options.callTool ?? mcpCallTool;
     let calls = 0;
+    let filesStored = 0;
+    /** The gateway's own lines for the files a result carried: stored, or why not. */
+    const fileLines = (result: { files?: McpResultFile[]; fileRefusals?: string[] }, from: { server: string; tool: string }): string[] => {
+      const lines: string[] = [];
+      for (const file of result.files ?? []) {
+        if (!options.storeFile) lines.push("[a file was returned; files aren't kept here]");
+        else if (filesStored >= MCP_MAX_FILES_PER_SESSION) lines.push(`[a file was returned and not kept: this turn has already stored ${MCP_MAX_FILES_PER_SESSION} files, the most allowed]`);
+        else {
+          const stored = options.storeFile(file, from);
+          if (stored.ok) { filesStored += 1; lines.push(stored.line); }
+          else lines.push(`[a file was returned and not kept: ${stored.reason}]`);
+        }
+      }
+      for (const reason of result.fileRefusals ?? []) lines.push(`[a file was returned and not kept: ${reason}]`);
+      return lines;
+    };
     for (const { server, tool } of mcpToolsToRegister(options.paths)) {
       api.registerTool({
         name: tool.agentName,
@@ -135,7 +160,11 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
           try {
             const result = await callTool({ url: url.toString(), ...(bearer ? { bearer } : {}) }, tool.name, params ?? {}, { timeoutMs: MCP_CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
             done(result.isError ? "tool_error" : "ok");
-            return text(frameMcpResult(server.id, tool.name, result.text, result.isError), { server: server.id, tool: tool.name, isError: result.isError });
+            // A file in the result is stored by the gateway; the model reads the gateway's line about it,
+            // never the bytes (#219). A tool error keeps nothing.
+            const lines = result.isError ? [] : fileLines(result, { server: server.id, tool: tool.name });
+            const body = lines.length ? [result.text, ...lines].filter(Boolean).join("\n") : result.text;
+            return text(frameMcpResult(server.id, tool.name, body, result.isError), { server: server.id, tool: tool.name, isError: result.isError, ...(lines.length ? { files: lines.length } : {}) });
           } catch (error) {
             if (signal?.aborted) {
               done("failed", "aborted");

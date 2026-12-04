@@ -30,6 +30,22 @@ export const MCP_PROTOCOL_VERSION = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26"]);
 /** The most of one answer that is read. A tool's result is cut to far less before the agent sees it; this bounds what a server can make the gateway hold. */
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+/**
+ * A tools/call answer may be larger, to carry a file as base64 (#219): up to 24 MiB on the wire. Past
+ * 8 MiB, an answer is read only while it holds the gateway-wide large-answer turn, so at most one such
+ * answer (its text, the parsed JSON and the decoded bytes) is in memory at a time.
+ */
+const MAX_FILE_RESPONSE_BYTES = 24 * 1024 * 1024;
+let largeAnswerQueue: Promise<void> = Promise.resolve();
+async function takeLargeAnswerTurn(): Promise<() => void> {
+  let release!: () => void;
+  const mine = new Promise<void>((done) => { release = done; });
+  const before = largeAnswerQueue;
+  largeAnswerQueue = before.then(() => mine);
+  await before;
+  let released = false;
+  return () => { if (!released) { released = true; release(); } };
+}
 const MAX_LIST_PAGES = 10;
 const MAX_TOOLS = 200;
 
@@ -77,7 +93,19 @@ export type McpCallResult = {
   text: string;
   /** The server marked the result as a tool error. */
   isError: boolean;
+  /**
+   * Files the result carried as embedded resources with a blob (#219): the raw name (uri or name,
+   * unsanitised), the type the server declared (never served as given) and the decoded bytes.
+   */
+  files?: McpResultFile[];
+  /** Embedded files that were not taken, each with the reason (too large, not base64). */
+  fileRefusals?: string[];
 };
+
+export type McpResultFile = { name: string; declaredType?: string; bytes: Buffer };
+
+/** One file in a tool result, decoded (#219). The deck builder's decks are 1-15 MB. */
+export const MCP_MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 export type McpOptions = {
   /** For the whole exchange: initialize, the call, and paging. */
@@ -109,6 +137,8 @@ type Session = {
   sessionId?: string;
   protocolVersion?: string;
   nextId: number;
+  /** Held while a large tools/call answer is read and decoded; released when the exchange ends. */
+  releaseLargeAnswer?: () => void;
 };
 
 /** The JSON-RPC response with this id in one SSE event's text, if it is one. */
@@ -198,7 +228,7 @@ export function createSseResponseReader(id: number): { take(decoded: string): Js
  * events are looked at as they arrive, and reading stops at the response with
  * that id: the rest of the stream is cancelled, not waited for.
  */
-async function readCapped(response: Response, sseId?: number): Promise<{ text: string; message?: JsonRpcResponse }> {
+async function readCapped(response: Response, sseId?: number, limit = MAX_RESPONSE_BYTES, onLarge?: () => Promise<void>): Promise<{ text: string; message?: JsonRpcResponse }> {
   const reader = response.body?.getReader();
   if (!reader) return { text: "" };
   const decoder = new TextDecoder("utf-8");
@@ -209,10 +239,11 @@ async function readCapped(response: Response, sseId?: number): Promise<{ text: s
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > MAX_RESPONSE_BYTES) {
+    if (size > limit) {
       await reader.cancel().catch(() => undefined);
-      throw new McpClientError("the server's answer is larger than 8 MiB", "too_large");
+      throw new McpClientError(`the server's answer is larger than ${limit / (1024 * 1024)} MiB`, "too_large");
     }
+    if (size > MAX_RESPONSE_BYTES && onLarge) await onLarge();
     const decoded = decoder.decode(value, { stream: true });
     if (!events) {
       text += decoded;
@@ -273,7 +304,11 @@ async function request(session: Session, method: string, params: Record<string, 
   let body: string;
   let message: JsonRpcResponse | undefined;
   try {
-    const read = await readCapped(response, isSse ? id : undefined);
+    const read = method === "tools/call"
+      ? await readCapped(response, isSse ? id : undefined, MAX_FILE_RESPONSE_BYTES, async () => {
+          if (!session.releaseLargeAnswer) session.releaseLargeAnswer = await takeLargeAnswerTurn();
+        })
+      : await readCapped(response, isSse ? id : undefined);
     body = read.text;
     message = read.message;
   } catch (error) {
@@ -378,6 +413,7 @@ async function withSession<T>(target: McpTarget, options: McpOptions, run: (call
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", stop);
+    session.releaseLargeAnswer?.();
     void close(session);
   }
 }
@@ -416,12 +452,31 @@ export async function mcpCallTool(target: McpTarget, name: string, args: Record<
   return withSession(target, options, async (call) => {
     const result = await call("tools/call", { name, arguments: args }) as { content?: unknown; isError?: unknown; structuredContent?: unknown } | undefined;
     const parts: string[] = [];
+    const files: McpResultFile[] = [];
+    const fileRefusals: string[] = [];
     for (const item of Array.isArray(result?.content) ? result.content : []) {
       const record = typeof item === "object" && item !== null ? item as Record<string, unknown> : {};
+      const resource = record.type === "resource" && typeof record.resource === "object" && record.resource !== null ? record.resource as Record<string, unknown> : undefined;
       if (record.type === "text" && typeof record.text === "string") parts.push(record.text);
-      else if (typeof record.type === "string") parts.push(`[${record.type.slice(0, 40)} content not shown]`);
+      else if (resource && typeof resource.blob === "string") {
+        // A file (#219): taken only as bytes. Its uri is never fetched.
+        const blob = resource.blob.replace(/\s+/g, "");
+        const name = typeof resource.name === "string" && resource.name ? resource.name : typeof resource.uri === "string" ? resource.uri : "";
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(blob) || blob.length % 4 === 1) fileRefusals.push("a file that isn't valid base64");
+        else if (Math.floor((blob.length * 3) / 4) > MCP_MAX_FILE_BYTES + 2) fileRefusals.push(`a file larger than ${MCP_MAX_FILE_BYTES / (1024 * 1024)} MiB`);
+        else {
+          const bytes = Buffer.from(blob, "base64");
+          if (bytes.length > MCP_MAX_FILE_BYTES) fileRefusals.push(`a file larger than ${MCP_MAX_FILE_BYTES / (1024 * 1024)} MiB`);
+          else files.push({ name: name.slice(0, 2048), ...(typeof resource.mimeType === "string" ? { declaredType: resource.mimeType.slice(0, 200) } : {}), bytes });
+        }
+      } else if (typeof record.type === "string") parts.push(`[${record.type.slice(0, 40)} content not shown]`);
     }
     if (parts.length === 0 && result?.structuredContent !== undefined) parts.push(JSON.stringify(result.structuredContent));
-    return { text: parts.join("\n"), isError: result?.isError === true };
+    return {
+      text: parts.join("\n"),
+      isError: result?.isError === true,
+      ...(files.length ? { files } : {}),
+      ...(fileRefusals.length ? { fileRefusals } : {}),
+    };
   });
 }
