@@ -501,7 +501,7 @@ if (!store.undoApproval(a.id, a.decidedAt)) process.exit(1);'
 rm -f "${QUEUE_LOCK}"
 wait "${recheck_pid}" 2>/dev/null || true
 [[ "$(queued SYNTHETIC-DRAFT-RECHECK)" == "0" ]] || { echo "a repair queued an approval that was undone while it waited: $(cat "${TEMP_RUNTIME}/recheck.log")" >&2; exit 1; }
-grep -q "changed while it was being queued" "${TEMP_RUNTIME}/recheck.log" || { echo "expected the repair to say the approval changed: $(cat "${TEMP_RUNTIME}/recheck.log")" >&2; exit 1; }
+grep -q "while it was being queued; nothing was queued" "${TEMP_RUNTIME}/recheck.log" || { echo "expected the repair to say the approval changed: $(cat "${TEMP_RUNTIME}/recheck.log")" >&2; exit 1; }
 # A pending action that somehow has a queued send (a lost update) can't be "rejected" as if nothing were sent.
 LOST_ID="$(propose SYNTHETIC-DRAFT-LOSTUPDATE)"
 queue_raw "${LOST_ID}" SYNTHETIC-DRAFT-LOSTUPDATE
@@ -555,7 +555,7 @@ kill "${toucher_pid}" 2>/dev/null || true; wait "${toucher_pid}" 2>/dev/null || 
 rm -f "${QUEUE_LOCK}"
 wait "${race3_pid}" 2>/dev/null || true
 [[ "$(queued SYNTHETIC-DRAFT-RACE3)" == "0" ]] || { echo "an approve queued a send that changed while it waited: $(cat "${TEMP_RUNTIME}/race3.log")" >&2; exit 1; }
-grep -q "changed while it was being queued" "${TEMP_RUNTIME}/race3.log" || { echo "expected the approve to say the approval changed: $(cat "${TEMP_RUNTIME}/race3.log")" >&2; exit 1; }
+grep -q "while it was being queued; nothing was queued" "${TEMP_RUNTIME}/race3.log" || { echo "expected the approve to say the approval changed: $(cat "${TEMP_RUNTIME}/race3.log")" >&2; exit 1; }
 
 # --- 4. Gateway: failed and empty runs post nothing ---
 node <<'NODE'
@@ -692,6 +692,14 @@ enqueueConnectorReply("lost-unit", { text: "never queued", chatId: "c" }, runnin
 await stopConfiguredConnectors();
 chmodSync(queue.path, 0o600);
 assert.equal(logged.filter((line) => line.includes("was LOST: the gateway stopped")).length, 1, "a reply still waiting to be queued at stop should be logged as LOST once");
+// A reply whose retry was refused too is still waiting, so a stop says it is lost.
+chmodSync(queue.path, 0o000);
+enqueueConnectorReply("lost-unit", { text: "refused twice", chatId: "c2" }, running as never, () => never, [50, 60_000]);
+for (let i = 0; i < 80 && !logged.some((line) => line.includes("could not queue a reply (attempt 2)")); i += 1) await sleep(25);
+assert.ok(logged.some((line) => line.includes("could not queue a reply (attempt 2)")), "control: the retry was never refused");
+await stopConfiguredConnectors();
+chmodSync(queue.path, 0o600);
+assert.equal(logged.filter((line) => line.includes("was LOST: the gateway stopped")).length, 2, "a reply whose retry was refused should be logged as LOST at stop");
 console.log("reply retry checks passed");
 process.exit(0);
 TS

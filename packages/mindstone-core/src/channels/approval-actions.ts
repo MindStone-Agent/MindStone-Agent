@@ -266,7 +266,9 @@ export function approveProposedAction(
   if (repair && queueTarget) {
     const { queued, refused } = new ConnectorDeliveryQueue(queueTarget.connectorId).enqueueForApproval(queueTarget.message, action.id, {
       now: now(),
-      // Re-read under the queue lock: still approved, still "queuing", same decision.
+      // Re-read under the queue lock: still approved, still "queuing", same decision. A backstop: with
+      // the approvals lock (#76) no command changes an approval while its approve waits here, so this
+      // refuses only a record edited by hand or one that can't be read.
       stillApproved: () => {
         const current = store.get(action.id);
         return current?.status === "approved" && current.queueState === "queuing" && current.decidedAt === action.decidedAt;
@@ -274,7 +276,7 @@ export function approveProposedAction(
     });
     if (refused) {
       throw new ApprovalActionError(
-        `${action.id} changed while it was being queued (undone or decided again); nothing was queued. Check it with mindstone approvals show ${action.id}`,
+        `${action.id} changed or could not be read while it was being queued; nothing was queued. If mindstone approvals show ${action.id} still says approved, approve it again to queue it`,
         "changed",
         409,
       );
@@ -334,10 +336,10 @@ export function approveProposedAction(
     }
     if (refused) {
       throw new ApprovalActionError(
-        `${action.id} changed while it was being queued (undone or decided again); nothing was queued. Check it with mindstone approvals show ${action.id}`,
+        `${action.id} changed or could not be read while it was being queued; nothing was queued. If mindstone approvals show ${action.id} still says approved, approve it again to queue it`,
         "changed",
         409,
-        `${action.id} changed while it was being queued (undone or decided again); nothing was queued`,
+        `${action.id} changed or could not be read while it was being queued; nothing was queued. If it still shows as approved, approve it again to queue it`,
       );
     }
     store.markQueued(decided.id, decided.decidedAt);
