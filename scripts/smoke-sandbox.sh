@@ -236,7 +236,7 @@ sandbox_exec() { docker exec -u 0 "${SANDBOX_ID}" sh -c "$1"; }
 
 # --- The proof --------------------------------------------------------------------
 [[ "$(turn hostname 'TOOL:bash:{"command":"hostname"}')" == 200 ]] || fail "the hostname turn"
-[[ "$(last_tools)" == '["bash","edit","read","write"]' ]] || fail "the model should be offered exactly bash, edit, read, write: $(last_tools)"
+[[ "$(last_tools)" == '["bash","edit","read","share_file","write"]' ]] || fail "the model should be offered exactly bash, edit, read, share_file, write: $(last_tools)"
 R="$(tool_result)"
 expect_in "mindstone-sandbox" "${R}" "bash hostname"
 expect_out "$(hostname)" "${R}" "bash hostname (the gateway's host name)"
@@ -329,6 +329,22 @@ echo "ok: invalid bytes don't spill sandbox output onto the gateway's disk"
 [[ "$(turn fill 'TOOL:bash:{"command":"dd if=/dev/zero of=/workspace/fill bs=1M count=200 2>&1; rm -f /workspace/fill"}' 120)" == 200 ]] || fail "the disk-fill turn"
 expect_in "No space left" "$(tool_result)" "filling the workspace"
 echo "ok: the workspace has a fixed size (filling it fails with no space left)"
+
+# share_file (#219): a sandbox file is copied into the gateway's store; the model gets the gateway's line
+# with the download link; the stored bytes are the sandbox file's; a file over 50 MB is refused.
+docker exec -u 1000 "${SANDBOX_ID}" sh -c "mkdir -p /workspace/share && printf 'SHARED-REPORT-MARK\n' > /workspace/share/report.md && head -c 52428900 /dev/zero > /workspace/share/huge.zip"
+[[ "$(turn share 'TOOL:share_file:{"path":"/workspace/share/report.md"}')" == 200 ]] || fail "the share_file turn"
+R="$(tool_result)"
+SHARED_ID="$(grep -oE '/api/mindstone/files/[0-9a-f]{32}/report\.md' <<<"${R}" | head -1 | cut -d/ -f5)"
+[[ -n "${SHARED_ID}" ]] || fail "share_file should answer with the gateway's line and link: ${R:0:400}"
+[[ "$(cat "${TEMP_RUNTIME}/mindstone/files/${SHARED_ID}/blob")" == "SHARED-REPORT-MARK" ]] || fail "the stored file isn't the sandbox's"
+grep -q '"kind": "sandbox"' "${TEMP_RUNTIME}/mindstone/files/${SHARED_ID}/meta.json" || fail "the stored file's source should be the sandbox"
+FILES_BEFORE="$(ls "${TEMP_RUNTIME}/mindstone/files" | wc -l | tr -d ' ')"
+[[ "$(turn share2 'TOOL:share_file:{"path":"/workspace/share/huge.zip"}' 120)" == 200 ]] || fail "the oversized share_file turn"
+expect_in "larger than" "$(tool_result)" "share_file over 50 MB (refused by the sandbox or by the store)"
+[[ "$(ls "${TEMP_RUNTIME}/mindstone/files" | wc -l | tr -d ' ')" == "${FILES_BEFORE}" ]] || fail "a refused share_file left a file in the store"
+docker exec -u 1000 "${SANDBOX_ID}" rm -f /workspace/share/huge.zip
+echo "ok: share_file stores a sandbox file and answers with the download link; over 50 MB is refused"
 
 # Stop: the turn's client goes away while `sleep 600` runs; the command's process group must die.
 SLEEP_TAG="$((RANDOM + 600000))"

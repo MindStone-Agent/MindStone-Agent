@@ -211,21 +211,26 @@ export async function storeFileStream(input: StoreInput & { stream: Readable | A
   let size = 0;
   try {
     const out = createWriteStream(join(entry.dir, "blob"), { mode: 0o600 });
-    const closed = new Promise<void>((resolveClose, rejectClose) => {
-      out.on("close", resolveClose);
-      out.on("error", rejectClose);
-    });
+    let streamError: Error | undefined;
+    out.on("error", (error) => { streamError = error; });
+    const closed = new Promise<void>((resolveClose) => out.on("close", () => resolveClose()));
     try {
       for await (const part of input.stream as AsyncIterable<Uint8Array>) {
         size += part.length;
         if (size > input.maxBytes) throw new Error(`the file is larger than ${formatSize(input.maxBytes)}`);
+        if (streamError) throw streamError;
         hash.update(part);
-        if (!out.write(part)) await new Promise<void>((drained) => out.once("drain", () => drained()));
+        if (!out.write(part)) await new Promise<void>((drained) => { out.once("drain", () => drained()); out.once("close", () => drained()); });
       }
-    } finally {
       out.end();
+      await closed;
+      if (streamError) throw streamError;
+    } catch (error) {
+      // Closed before the folder goes, so nothing writes into a removed folder afterwards.
+      out.destroy();
+      await closed;
+      throw error;
     }
-    await closed;
     return finish(input, entry, size, hash.digest("hex"));
   } catch (error) {
     rmSync(entry.dir, { recursive: true, force: true });
