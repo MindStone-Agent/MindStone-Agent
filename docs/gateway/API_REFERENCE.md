@@ -329,7 +329,7 @@ Optional fields:
 
 | Field | Notes |
 | --- | --- |
-| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). |
+| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). A non-owner may name every configured agent unless `routing.nonOwnerAgents` (a list of agent ids in the config file) is set; then only those agents and `default`, and a request for any other agent is answered by `default` (#137). `GET /v1/models` sent with a non-owner role lists the same agents. `metadata.contextWindowTokens` and `metadata.reservedTokens` are read for the owner only (#137). |
 | `user` | Used as source sender ID when present. |
 | `metadata.agentId` | Optional MindStone agent ID. Defaults to `default`. |
 | `metadata.sessionKey` | Optional explicit MindStone session key. |
@@ -400,7 +400,7 @@ Optional fields:
 
 | Field | Notes |
 | --- | --- |
-| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). |
+| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). A non-owner may name every configured agent unless `routing.nonOwnerAgents` (a list of agent ids in the config file) is set; then only those agents and `default`, and a request for any other agent is answered by `default` (#137). `GET /v1/models` sent with a non-owner role lists the same agents. `metadata.contextWindowTokens` and `metadata.reservedTokens` are read for the owner only (#137). |
 | `user` | Used as source sender ID when present. |
 | `metadata.agentId` | Optional MindStone agent ID. Defaults to `default`. |
 | `metadata.sessionKey` | Optional explicit MindStone session key. |

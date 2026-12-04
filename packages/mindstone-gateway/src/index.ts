@@ -875,8 +875,9 @@ function maybeRecordPromptWindowEvent(input: {
 /** Personas as models: one entry per configured agent, `mindstone/<agentId>`, so an OpenAI-compatible
  *  client's model picker is the persona selector. An agent's `defaultModel` and `routing.defaultModel`
  *  are listed too when they differ, for clients that were configured against them. */
-function openAiModels(config: MindStoneConfig | undefined): unknown {
-  const agents = config?.agents ?? {};
+function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner"): unknown {
+  // A regular user's list holds the agents they may address (#137).
+  const agents = Object.fromEntries(Object.entries(config?.agents ?? {}).filter(([agentId]) => mayAddressAgent(config, agentId, audience)));
   const ids: string[] = [];
   const push = (id: string | undefined): void => { if (id && !ids.includes(id)) ids.push(id); };
   for (const [agentId, agent] of Object.entries(agents)) { push(`mindstone/${agentId}`); push(agent.defaultModel); }
@@ -970,11 +971,24 @@ async function conversationTitle(config: MindStoneConfig | undefined, agentId: s
 }
 
 /** `mindstone/<agentId>` names a configured agent; anything else falls back to the metadata or the default. */
-export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown): string {
+export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
-  if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1])) return m[1];
+  if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   return "default";
+}
+
+/**
+ * Whether a turn of this audience may address this agent by name (#137). The
+ * owner may address any. Anyone else may address every agent until an admin
+ * sets `routing.nonOwnerAgents`; then only the agents it lists, and `default`.
+ * A value that is not a list of names limits them to `default`.
+ */
+function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, audience: RouteAudience): boolean {
+  if (audience === "owner" || agentId === "default") return true;
+  const allowed: unknown = config?.routing?.nonOwnerAgents;
+  if (allowed === undefined) return true;
+  return Array.isArray(allowed) && allowed.includes(agentId);
 }
 
 /**
@@ -1190,6 +1204,13 @@ async function awaitRecallIndex(ms = 5_000): Promise<void> {
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
  *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
+/** Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown role is not the owner. */
+function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
+  const forwarded = forwardedUser(req);
+  if (forwarded.userRole) return forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner";
+  return req.headers["x-mindstone-user-role"] !== undefined ? "non_owner" : "owner";
+}
+
 function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string } {
   const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
   return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id") };
@@ -1222,16 +1243,14 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     } {
   const forwarded = forwardedUser(req);
   const roleHeaderSent = req.headers["x-mindstone-user-role"] !== undefined;
-  const audience: RouteAudience = forwarded.userRole
-    ? (forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner")
-    : roleHeaderSent ? "non_owner" : "owner";
+  const audience: RouteAudience = requestAudience(req);
   const requestMetadata = typeof input.metadata === "object" && input.metadata !== null ? input.metadata as Record<string, unknown> : {};
   const metadata0 = audience === "owner"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = { ...metadata0, ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}), ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}) };
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
-  const agentId = agentIdFromModel(config, model, metadata.agentId);
+  const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
   const senderId = audience === "owner"
     ? forwarded.userId ?? (typeof input.user === "string" ? input.user : model)
@@ -5659,7 +5678,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModels(loadedConfig.config));
+    sendJson(res, 200, openAiModels(loadedConfig.config, requestAudience(req)));
     return;
   }
 

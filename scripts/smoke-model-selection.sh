@@ -121,6 +121,31 @@ config "beta/stub-model"
 expect "$(cli)" BETA-ANSWERED "the CLI should use the model chosen in setup for the default agent"
 expect "$(cli --agent research)" ALPHA-ANSWERED "the CLI should use the research agent's own model"
 expect "$(chat admin mindstone/research c6)" ALPHA-ANSWERED "the Console should use the research agent's own model"
+# 5b. Which agents a non-owner may name (#137). Unset: every agent, as above for the owner. A list: those
+# and "default"; any other agent is answered by "default". The owner is not limited.
+allow() { ALLOW="$1" node -e '
+const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
+const c = JSON.parse(fs.readFileSync(p, "utf8"));
+if (process.env.ALLOW === "unset") delete c.routing.nonOwnerAgents; else c.routing.nonOwnerAgents = JSON.parse(process.env.ALLOW);
+fs.writeFileSync(p, JSON.stringify(c, null, 2));
+'; }
+models() { curl -s -H "Authorization: Bearer model-selection-smoke-token" ${1:+-H "x-mindstone-user-role: $1"} "${BASE}/v1/models"; }
+doctor() { env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" ./scripts/mindstone doctor 2>&1 || true; }
+expect "$(chat user mindstone/research d1)" ALPHA-ANSWERED "with no list, a non-owner should reach the research agent"
+expect "$(doctor)" "Regular users can address every agent" "the doctor should state the default"
+allow '[]'
+expect "$(chat user mindstone/research d2)" BETA-ANSWERED "with an empty list, a non-owner naming the research agent should get the default agent"
+expect "$(chat admin mindstone/research d3)" ALPHA-ANSWERED "the owner is not limited by the list"
+[[ "$(models user)" != *'"mindstone/research"'* && "$(models user)" == *'"mindstone/default"'* ]] || { echo "a non-owner's model list should hold the default agent and not the research agent: $(models user)" >&2; exit 1; }
+[[ "$(models admin)" == *'"mindstone/research"'* && "$(models)" == *'"mindstone/research"'* ]] || { echo "the owner's model list should hold every agent" >&2; exit 1; }
+expect "$(doctor)" "Regular users can address only the agents an admin listed" "the doctor should state the limit"
+allow '["research","nobody"]'
+expect "$(chat user mindstone/research d4)" ALPHA-ANSWERED "a listed agent should answer a non-owner"
+expect "$(chat user mindstone/default d5)" BETA-ANSWERED "the default agent is always allowed"
+expect "$(doctor)" "not configured as agents: nobody" "the doctor should name a listed id that is not an agent"
+allow '"research"'
+expect "$(chat user mindstone/research d6)" BETA-ANSWERED "a value that is not a list limits a non-owner to the default agent"
+allow unset
 # 6. Routing mode "pi" (the Pi provider) follows the same rules.
 config "beta/stub-model" "" pi
 expect "$(chat admin mindstone/default c7)" BETA-ANSWERED "pi mode: a Console chat should use the model chosen in setup"
