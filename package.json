@@ -55,6 +55,7 @@
     "smoke:local-route": "./scripts/smoke-local-route.sh",
     "smoke:persona": "./scripts/smoke-persona.sh",
     "smoke:workflow": "./scripts/smoke-workflow.sh",
+    "smoke:qa-skill": "./scripts/smoke-qa-skill.sh",
     "smoke:skill": "./scripts/smoke-skill.sh",
     "smoke:kb": "./scripts/smoke-kb.sh",
     "smoke:packs": "./scripts/smoke-packs.sh",
