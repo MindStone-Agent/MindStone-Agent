@@ -1477,13 +1477,21 @@ function entryForAudience(entry: TranscriptEntry | undefined, audience: RouteAud
 }
 
 /**
- * A reply's entry for a scoped run (app, tenant or user): the owner-only
- * provider diagnostics are left out (the #258 audience rule). They hold the
- * session file's path and what a provider said when an earlier attempt failed.
+ * A reply's entry for a scoped run (app, tenant or user), without what is the
+ * owner's (the #258 audience rule): the provider diagnostics, which hold the
+ * session file's path and what a provider said when an earlier attempt
+ * failed; and the ids of the chunks recall used, which name the gateway's own
+ * stores (a transcript's id holds its session key). What recall did (the
+ * query and the counts) stays.
  */
-function entryWithoutProviderDiagnostics(entry: TranscriptEntry | undefined): TranscriptEntry | undefined {
-  if (!entry?.metadata || !("providerDiagnostics" in entry.metadata)) return entry;
+function entryForScopedRun(entry: TranscriptEntry | undefined): TranscriptEntry | undefined {
+  if (!entry?.metadata) return entry;
   const { providerDiagnostics: _diagnostics, ...metadata } = entry.metadata;
+  const recall = metadata.memoryRecall;
+  if (recall && typeof recall === "object" && "chunkIds" in recall) {
+    const { chunkIds: _ids, ...kept } = recall as Record<string, unknown>;
+    metadata.memoryRecall = kept;
+  }
   return { ...entry, metadata };
 }
 
@@ -5825,7 +5833,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const answered = routed.body as Record<string, unknown> & { entry?: TranscriptEntry };
       const routedBody = routed.status !== 200
         ? failureBodyForAudience(routed.body, runAudience)
-        : runAudience === "owner" ? answered : { ...answered, entry: entryWithoutProviderDiagnostics(answered.entry) };
+        : runAudience === "owner" ? answered : { ...answered, entry: entryForScopedRun(answered.entry) };
       sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
       return;
     }
