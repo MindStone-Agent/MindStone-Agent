@@ -3752,7 +3752,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         return true;
       };
-      const failed = () => refuse(409, { error: "the isolated auth.json can't be written; fix it on the gateway host" }, { reason: "auth_unwritable", provider: providerId });
+      // Also when the wait for Pi's lock ran out: something on the host is using the file.
+      const failed = () => refuse(409, { error: "the isolated auth.json is in use or can't be written on the gateway host; try again in a moment" }, { reason: "auth_unwritable", provider: providerId });
       if (req.method === "DELETE") {
         let change: Awaited<ReturnType<typeof changePiProviderApiKey>>;
         try {
@@ -3796,7 +3797,16 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
         return;
       }
-      if (isGatewayCredentialValue(value, loaded.config, configPath)) {
+      // By value too: the credential in use, and what any configured credential file holds (one that
+      // another setting takes precedence over is still the gateway's).
+      const hostFileValues = hostCredentialFiles(loaded.config, configPath).map((file) => {
+        try {
+          return readFileSync(file, "utf-8").trim();
+        } catch {
+          return "";
+        }
+      });
+      if (isGatewayCredentialValue(value, loaded.config, configPath) || hostFileValues.some((held) => held.length > 0 && held === value)) {
         refuseHostCredential();
         return;
       }
@@ -5638,6 +5648,8 @@ const HOSTED_KEY_PROVIDERS: Record<string, { name: string; env: string }> = {
 function readPiAuth(path: string): { data: Record<string, unknown>; error?: boolean } {
   let text: string;
   try {
+    // Not through a symlink, as a key change refuses one.
+    if (!lstatSync(path).isFile()) return { data: {}, error: true };
     text = readFileSync(path, "utf-8");
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? { data: {} } : { data: {}, error: true };

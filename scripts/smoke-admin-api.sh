@@ -1201,17 +1201,28 @@ expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable ad
 expect "$(post /admin/auth/nope '{"secret":"anth.key"}')" 404 "an unknown provider"
 expect "$(post /admin/auth/anthropic '{"apiKey":"sk-PLAIN-98"}')" 400 "a key in the body"
 expect "$(post /admin/auth/anthropic '{"secret":"anth.key","apiKey":"sk-PLAIN-98"}')" 400 "a key alongside the secret"
-expect "$(post /admin/auth/anthropic '{"secret":"../config.json"}')" 400 "a traversal secret name"
+# A regular file outside secrets/, so only the name check can refuse it.
+printf 'TRAVERSAL-VALUE-98\n' > "${TEMP_RUNTIME}/mindstone/trav98"
+expect "$(post /admin/auth/anthropic '{"secret":"../trav98"}')" 400 "a traversal secret name"
 expect "$(post /admin/auth/anthropic '{"secret":"missing.key"}')" 400 "a secret that isn't stored"
 [[ -e "${TEMP_RUNTIME}/mindstone/secrets/gateway-token" ]] || printf 'GW-TOKEN-SENTINEL-98\n' > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
 expect "$(post /admin/auth/anthropic '{"secret":"gateway-token"}')" 422 "the gateway token file as a provider key"
+# A copy of what the gateway's token file holds, under another name: refused by value, whichever credential is in use.
+expect "$(post /admin/secrets/copiedfile98.key "{\"value\":\"$(tr -d '\n' < "${TEMP_RUNTIME}/mindstone/secrets/gateway-token")\"}")" 200 "storing a copy of the gateway token file's content"
+expect "$(post /admin/auth/anthropic '{"secret":"copiedfile98.key"}')" 422 "a secret holding what the gateway's token file holds"
 expect "$(post /admin/secrets/copied98.key '{"value":"'"${ADMIN_SMOKE_TOKEN}"'"}')" 200 "storing a copy of the service token"
 expect "$(post /admin/auth/anthropic '{"secret":"copied98.key"}')" 422 "a secret holding the service token"
 printf 'CONNECTOR-TOKEN-98\n' > "${TEMP_RUNTIME}/mindstone/secrets/example"
 expect "$(post /admin/auth/anthropic '{"secret":"example"}')" 422 "a connector's token as a provider key"
+if grep -q 'CONNECTOR-TOKEN-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
+# Unreadable, so only the by-file check can be what refuses it.
+chmod 000 "${TEMP_RUNTIME}/mindstone/secrets/example"
+expect "$(post /admin/auth/anthropic '{"secret":"example"}')" 422 "a connector's token file that can't be read"
+chmod 600 "${TEMP_RUNTIME}/mindstone/secrets/example"
 # A copy of the connector's token under another name is still refused (by value).
 expect "$(post /admin/secrets/copiedconn98.key '{"value":"CONNECTOR-TOKEN-98"}')" 200 "storing a copy of a connector token"
 expect "$(post /admin/auth/anthropic '{"secret":"copiedconn98.key"}')" 422 "a secret holding a connector's token"
+if grep -q 'CONNECTOR-TOKEN-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
 # auth.json that is a symlink is refused and left as it is.
 [[ -e "${AUTHJSON}" ]] && mv "${AUTHJSON}" "${AUTHJSON}.aside"
 ln -s "${TEMP_RUNTIME}/elsewhere-auth.json" "${AUTHJSON}"
@@ -1233,7 +1244,10 @@ grep -q '"userId":"smoke-admin","action":"provider_key_stored","provider":"anthr
 # Keys that look like templates stay literal through Pi's own resolver, and no command runs.
 PWNED98="${TEMP_RUNTIME}/pwned98"
 expect "$(post /admin/secrets/tmpl98.key '{"value":"${ADMIN_SMOKE_TOKEN}x$HOME"}')" 200 "storing a template-looking key"
+# A looser existing auth.json is narrowed by the write.
+chmod 644 "${AUTHJSON}"
 expect "$(post /admin/auth/openai '{"secret":"tmpl98.key"}')" 200 "setting a template-looking key"
+[[ "$(mode_of "${AUTHJSON}")" == 600 ]] || { echo "a looser auth.json was not narrowed" >&2; exit 1; }
 expect "$(post /admin/secrets/cmd98.key '{"value":"!touch '"${PWNED98}"'; echo k"}')" 200 "storing a command-looking key"
 expect "$(post /admin/auth/groq '{"secret":"cmd98.key"}')" 200 "setting a command-looking key"
 AUTHJSON="${AUTHJSON}" PWNED98="${PWNED98}" node --input-type=module -e '
@@ -1278,6 +1292,32 @@ wait "${holder_pid}"
 rm -f "${AUTHJSON}.held"
 [[ "$(auth_field mistral)" != none ]] || { echo "a key set during a refresh was lost when the refresh wrote back" >&2; exit 1; }
 [[ "$(auth_field xai)" == *REFRESHED-98* ]] || { echo "the refresh was lost when the key was set" >&2; exit 1; }
+# The wait for that lock is bounded: with the lock held past it, the set is refused in under 10 s (the
+# Console's proxy gives up at 15), nothing is changed, and other admin writes are not held behind it.
+AUTHJSON="${AUTHJSON}" node --input-type=module -e '
+const { FileAuthStorageBackend } = await import(process.argv[1]);
+const fs = await import("node:fs");
+await new FileAuthStorageBackend(process.env.AUTHJSON).withLockAsync(async () => {
+  fs.writeFileSync(process.env.AUTHJSON + ".held", "");
+  await new Promise((resolve) => setTimeout(resolve, 13000));
+  return { result: undefined };
+});' "${PROJECT_ROOT}/vendor/pi/packages/coding-agent/dist/core/auth-storage.js" &
+holder_pid=$!
+for _ in $(seq 1 50); do [[ -e "${AUTHJSON}.held" ]] && break; sleep 0.1; done
+[[ -e "${AUTHJSON}.held" ]] || { echo "control: the lock holder never took the lock" >&2; exit 1; }
+WAIT_STARTED=$(date +%s)
+expect "$(post /admin/auth/deepseek '{"secret":"anth.key"}')" 409 "setting a key while the lock is held too long"
+grep -q 'in use' "${BODY}" || { echo "the refusal does not say the file is in use: $(cat "${BODY}")" >&2; exit 1; }
+expect "$(post /admin/secrets/afterwait98.key '{"value":"x-98"}')" 200 "another admin write after the bounded wait"
+WAITED=$(( $(date +%s) - WAIT_STARTED ))
+[[ "${WAITED}" -ge 7 && "${WAITED}" -lt 11 ]] || { echo "the wait for the lock was ${WAITED} s, expected about 8" >&2; exit 1; }
+wait "${holder_pid}"
+rm -f "${AUTHJSON}.held"
+[[ "$(auth_field deepseek)" == none ]] || { echo "a set that gave up on the lock still wrote the key" >&2; exit 1; }
+# The audit names providers and secrets, never a value.
+AUDIT_VALUES="SENTINEL-98\\|CONNECTOR-TOKEN-98\\|TRAVERSAL-VALUE-98\\|sk-PLAIN-98\\|${ADMIN_SMOKE_TOKEN}\\|touch ${PWNED98}"
+if grep -q "${AUDIT_VALUES}" "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl"; then echo "the audit holds a value: $(grep -o ".\\{60\\}\\(${AUDIT_VALUES}\\).\\{20\\}" "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" | head -2)" >&2; exit 1; fi
+grep -q '"action":"provider_key_stored"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "control: the audit has no provider key entries" >&2; exit 1; }
 printf '{"advancedSettings":false}\n' > "${PERMS}"
 echo "hosted provider key assertions passed"
 

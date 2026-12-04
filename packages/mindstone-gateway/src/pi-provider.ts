@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
@@ -53,7 +53,7 @@ type PiProviderModules = {
   ModelRegistry: new (runtime: PiModelRuntime) => PiRegistry;
   AuthStorage: { create(path: string): PiAuthStorage };
   FileAuthStorageBackend: new (path: string) => {
-    withLockAsync<T>(fn: (current: string | undefined) => Promise<{ result: T; next?: string }>): Promise<T>;
+    withLockAsync<T>(fn: (current: string | undefined) => Promise<{ result: T; next?: string }>, options?: { signal?: AbortSignal }): Promise<T>;
   };
 };
 
@@ -160,16 +160,21 @@ export async function setPiProviderCredential(agentDir: string, provider: string
 
 export type PiApiKeyChange = "stored" | "removed" | "not_api_key" | "not_found" | "unreadable";
 
+/** How long a key change waits for Pi's lock on auth.json before it gives up: under the Console proxy's own limit. */
+export const PI_AUTH_LOCK_WAIT_MS = 8_000;
+
 /**
  * Sets (or, with undefined, removes) a provider's API key in the isolated Pi
  * auth.json, but only where the provider has an API key or nothing: a sign-in
  * made on the host (OAuth) is never replaced or removed. The read, the check
  * and the write happen under Pi's own lock on the file, the one a token
- * refresh holds, so neither can write over the other. `key` is stored as
- * given: the caller escapes it (Pi resolves auth.json keys as templates).
- * auth.json that is a symlink, or isn't a JSON object, is left alone.
+ * refresh holds, so neither can write over the other. The wait for that
+ * lock is bounded (`lockWaitMs`): past it this throws, and nothing is
+ * changed. `key` is stored as given: the caller escapes it (Pi resolves
+ * auth.json keys as templates). auth.json that is a symlink, or isn't a JSON
+ * object, is left alone.
  */
-export async function changePiProviderApiKey(agentDir: string, provider: string, key: string | undefined, projectRoot?: string): Promise<PiApiKeyChange> {
+export async function changePiProviderApiKey(agentDir: string, provider: string, key: string | undefined, projectRoot?: string, lockWaitMs = PI_AUTH_LOCK_WAIT_MS): Promise<PiApiKeyChange> {
   const modules = await loadPiProviderModules(resolve(projectRoot ?? projectRootFromEnv()));
   const path = join(resolve(agentDir), "auth.json");
   const unsafe = (): boolean => {
@@ -180,8 +185,9 @@ export async function changePiProviderApiKey(agentDir: string, provider: string,
     }
   };
   if (unsafe()) return "unreadable";
-  // Pi applies 0600 only when it creates the file, so an existing one is narrowed first.
-  if (existsSync(path)) chmodSync(path, 0o600);
+  // Pi applies 0600 only when it creates the file, so one that others can read or write is narrowed
+  // first. A stricter mode is left as it is.
+  if (existsSync(path) && (statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
   return new modules.FileAuthStorageBackend(path).withLockAsync<PiApiKeyChange>(async (content) => {
     if (unsafe()) return { result: "unreadable" };
     let data: Record<string, unknown>;
@@ -200,7 +206,7 @@ export async function changePiProviderApiKey(agentDir: string, provider: string,
       return { result: "removed", next: JSON.stringify(rest, null, 2) };
     }
     return { result: "stored", next: JSON.stringify({ ...data, [provider]: { type: "api_key", key } }, null, 2) };
-  });
+  }, { signal: AbortSignal.timeout(lockWaitMs) });
 }
 
 /**
