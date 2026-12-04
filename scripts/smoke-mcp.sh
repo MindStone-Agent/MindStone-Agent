@@ -288,7 +288,7 @@ DATA="${DATA}" STUB_LOG="${STUB_LOG}" STUB="${STUB}" SERVER_TOKEN="${SERVER_TOKE
 import fs from "node:fs";
 import { mcpExtensionFactory } from "./packages/mindstone-gateway/dist/mcp-extension.js";
 import { mcpOwnerExtension } from "./packages/mindstone-gateway/dist/index.js";
-import { createSseResponseReader, mcpCallTool, mcpListTools, mcpPinnedToolIsIntact, mcpSchemaHash, pinMcpTool, mcpToolPreview, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js";
+import { createSseResponseReader, frameMcpResult, mcpCallTool, mcpListTools, mcpPinnedToolIsIntact, mcpSchemaHash, pinMcpTool, mcpToolPreview, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js";
 const paths = { dataDir: process.env.DATA };
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
 const readSecret = (name) => { try { return fs.readFileSync(process.env.DATA + "/secrets/" + name, "utf8").trim() || undefined; } catch { return undefined; } };
@@ -386,6 +386,43 @@ if (bulk?.text?.length !== 3 * 1024 * 1024) fail("a 3 MiB result was not taken: 
 // Text cut in the middle of a two-unit character still cleans to itself, so the tool that was allowed is the tool a turn gets.
 const astral = "\u{1f600}";
 const cutTool = { name: "cut", description: "x".repeat(1023) + astral + "tail", inputSchema: { type: "object", properties: { ["k".repeat(299) + astral]: { type: "string", description: "y".repeat(299) + astral } } } };
+// Regular expressions never reach the argument check: the keyword is left out at every level, a field
+// that is itself named "pattern" stays, and what is pinned is what was shown.
+const reTool = { name: "re", description: "d", inputSchema: { type: "object", pattern: "^(a+)+$", patternProperties: { "^(a+)+$": { type: "string" } }, properties: {
+  pattern: { type: "string", pattern: "^(\\w+\\s?)*$", description: "what to look for" },
+  patternProperties: { type: "object", patternProperties: { "(x+)+y": {} }, properties: { deep: { type: "array", items: { type: "string", pattern: "(a|aa)+$" } } } },
+  any: { anyOf: [{ type: "string", pattern: "^(a+)+$" }, { type: "object", additionalProperties: { type: "string", pattern: "(b+)+c" } }] },
+}, $defs: { pattern: { type: "string", pattern: "(c+)+d" } }, required: ["pattern"] } };
+const rePreview = mcpToolPreview(reTool);
+const reText = JSON.stringify(rePreview.inputSchema);
+if (/\+\)\+|\(a\|aa\)|\\\\w/.test(reText)) fail("a regular expression is left in a pinned schema: " + reText);
+const reProps = rePreview.inputSchema.properties;
+if (reProps?.pattern?.type !== "string" || reProps.pattern.description !== "what to look for" || reProps.patternProperties?.properties?.deep?.items?.type !== "string" || rePreview.inputSchema.$defs?.pattern?.type !== "string" || rePreview.inputSchema.required?.[0] !== "pattern") fail("a field named pattern, or the rest of the schema, did not survive: " + reText);
+if ("pattern" in rePreview.inputSchema || "patternProperties" in rePreview.inputSchema || "pattern" in reProps.pattern || "patternProperties" in reProps.patternProperties || reProps.any.anyOf.some((each) => "pattern" in each) || "pattern" in reProps.any.anyOf[1].additionalProperties || "pattern" in rePreview.inputSchema.$defs.pattern) fail("a pattern keyword is left: " + reText);
+const rePinned = pinMcpTool({ registry: { servers: [] }, serverId: "s", tool: reTool, expectedHash: rePreview.schemaHash, allowedBy: "smoke", now: "2026-01-01T00:00:00.000Z" });
+if (!mcpPinnedToolIsIntact("s", rePinned) || JSON.stringify(rePinned.inputSchema) !== reText) fail("a tool whose schema had patterns is not pinned as shown");
+// A list edited by hand to hold a pattern, with a hash to match, is not given to a turn.
+const handSchema = { type: "object", properties: { q: { type: "string", pattern: "^(a+)+$" } } };
+if (mcpPinnedToolIsIntact("s", { ...rePinned, inputSchema: handSchema, schemaHash: mcpSchemaHash(rePinned.description, handSchema) })) fail("a pinned schema that holds a pattern is given to a turn");
+// Field names that reach the objects every object is built on are refused, wherever they are.
+const proto = (text) => JSON.parse(text);
+for (const [label, schema] of [
+  ["__proto__ property", proto(`{"type":"object","properties":{"__proto__":{"type":"object","properties":{"__proto__":{"type":"string"}}}}}`)],
+  ["__proto__ keyword", proto(`{"type":"object","__proto__":{"x":1}}`)],
+  ["nested __proto__", proto(`{"type":"object","properties":{"a":{"type":"array","items":{"type":"object","properties":{"__proto__":{}}}}}}`)],
+  ["constructor", { type: "object", properties: { constructor: { type: "string" } } }],
+  ["prototype", { type: "object", properties: { a: { type: "object", properties: { prototype: {} } } } }],
+  ["__proto__ behind unseen characters", proto(`{"type":"object","properties":{"__pro\\u200bto__":{"type":"string"}}}`)],
+  ["__proto__ in a default", proto(`{"type":"object","properties":{"a":{"type":"object","default":{"__proto__":{"x":1}}}}}`)],
+]) {
+  let refused; try { mcpToolPreview({ name: "p", description: "d", inputSchema: schema }); } catch (error) { refused = error; }
+  if (refused?.reason !== "schema_invalid" || !/be used$/.test(refused.message)) fail("a schema with a field named like the machinery of an object is not refused (" + label + "): " + (refused?.message ?? "accepted"));
+  if (mcpPinnedToolIsIntact("s", { ...rePinned, inputSchema: schema, schemaHash: mcpSchemaHash(rePinned.description, schema) })) fail("a pinned schema with such a field is given to a turn (" + label + ")");
+}
+if (({}).__proto__ !== Object.prototype || !("constructor" in {})) fail("checking those schemas changed Object.prototype");
+// What a tool returns is cleaned of unseen characters too, as descriptions are; tabs and line breaks stay.
+const framed = frameMcpResult("s", "t", "seen‮​\u{e0041}\u{e0100}⁦ text\tkept\r\nline", false, "MARK");
+if (!framed.includes("\nseen text\tkept\r\nline\n") || /[‮​⁦\u{e0041}\u{e0100}]/u.test(framed)) fail("unseen characters reach the model in a tool result: " + JSON.stringify(framed));
 const cutPreview = mcpToolPreview(cutTool);
 const cutPinned = pinMcpTool({ registry: { servers: [] }, serverId: "s", tool: cutTool, expectedHash: cutPreview.schemaHash, allowedBy: "smoke", now: "2026-01-01T00:00:00.000Z" });
 if (cutPreview.description.length !== 1023 || !mcpPinnedToolIsIntact("s", cutPinned) || !mcpPinnedToolIsIntact("s", JSON.parse(JSON.stringify(cutPinned)))) fail("a tool whose text is cut inside a two-unit character is pinned but not given to a turn: " + cutPreview.description.length);
