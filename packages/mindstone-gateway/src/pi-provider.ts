@@ -292,6 +292,34 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     }
   }
 
+  /**
+   * One short answer to one prompt from the routing model, with no tools, no
+   * session and nothing stored: a conversation title (#205). The model is
+   * resolved as a chat's is (the named one, else the configured default).
+   */
+  async completeBrief(input: { modelId?: string; system: string; user: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"] }> {
+    const { runtime, registry } = await this.#load();
+    const piModel = await this.#resolvePiModel(input.modelId);
+    const auth = await registry.getApiKeyAndHeaders(piModel);
+    if (!auth.ok) throw new Error(auth.error);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+    try {
+      const assistant = await runtime.completeSimple(piModel, {
+        systemPrompt: input.system,
+        messages: [{ role: "user", content: input.user, timestamp: Date.now() }],
+        tools: [],
+      }, { signal: controller.signal, maxTokens: input.maxTokens });
+      const record = (assistant ?? {}) as { stopReason?: unknown };
+      if (record.stopReason === "error" || record.stopReason === "aborted") {
+        throw new Error(controller.signal.aborted ? `no answer within ${Math.round(input.timeoutMs / 1000)} s` : "the model returned an error");
+      }
+      return { text: textFromAssistantMessage(assistant), model: `${piModel.provider}/${piModel.id}`, usage: usageFromAssistantMessage(assistant) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {
     const { runtime, registry } = await this.#load();
     const piModel = await this.#resolvePiModel(request.model.id);

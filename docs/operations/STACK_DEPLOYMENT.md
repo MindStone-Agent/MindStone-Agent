@@ -108,4 +108,4 @@ Memory needs an embedding model. With an Azure endpoint, an embedding deployment
 
 ## 7. Data and backups
 
-Everything the stack keeps is in the install folder (secrets in `gateway.env` and `console.env`, the Console's database, uploads and logs in `data/`) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.
+Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.
