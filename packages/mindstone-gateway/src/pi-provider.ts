@@ -369,13 +369,17 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
    * session and nothing stored: a conversation title (#205). The model is
    * resolved as a chat's is (the named one, else the configured default).
    */
-  async completeBrief(input: { modelId?: string; system: string; user: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"] }> {
+  async completeBrief(input: { modelId?: string; system: string; user: string; maxTokens: number; timeoutMs: number; signal?: AbortSignal }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"] }> {
     const { runtime, registry } = await this.#load();
     const piModel = await this.#resolvePiModel(input.modelId);
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+    // The caller's own stop (its client went away) ends the call too.
+    const stop = () => controller.abort();
+    if (input.signal?.aborted) controller.abort();
+    input.signal?.addEventListener("abort", stop, { once: true });
     try {
       const assistant = await runtime.completeSimple(piModel, {
         systemPrompt: input.system,
@@ -389,6 +393,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       return { text: textFromAssistantMessage(assistant), model: `${piModel.provider}/${piModel.id}`, usage: usageFromAssistantMessage(assistant) };
     } finally {
       clearTimeout(timer);
+      input.signal?.removeEventListener("abort", stop);
     }
   }
 

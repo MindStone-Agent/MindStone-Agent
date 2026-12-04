@@ -269,7 +269,7 @@ async function turn(label, conversation, messages, options = {}) {
   if (conversation) headers["x-mindstone-conversation-id"] = conversation;
   if (options.history) headers["x-mindstone-history"] = options.history;
   if (options.parent) headers["x-mindstone-parent-message-id"] = options.parent;
-  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: options.model ?? "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
   const body = await response.json().catch(() => ({}));
   if (response.status !== 200 && !options.mayFail) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
   const saw = JSON.parse(fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").at(-1));
@@ -443,6 +443,40 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
   for (let i = 1; i <= 3; i += 1) { held.push(U(i === 1 ? "First, to regenerate." : `Turn ${i}.`)); const r = await turn("conv-first-root setup", "conv-first-root", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
   t = await turn("the first reply regenerated, the root parent", "conv-first-root", [U("First, to regenerate.")], FIRST);
   expect("the first reply regenerated (the root parent): the first message alone", t.saw, [U("First, to regenerate.")]);
+}
+
+// #275: the Console's summarization asks for a checkpoint with every turn but the newest, then its own
+// instruction. Sent with mindstone/summary, it is one model call that stores nothing and is never read
+// against the conversation's path: the next turn sees every turn, the newest included.
+{
+  const held = [];
+  for (let i = 1; i <= 4; i += 1) { held.push(U(`Fact ${i}: remember the number ${i * 11}.`)); const r = await turn("conv-sum275 setup", "conv-sum275", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const checkpoint = U("Hold on, before you continue I need you to write me a checkpoint of everything so far.");
+  const before = calls();
+  t = await turn("a summary request", "conv-sum275", [...held.slice(0, -2), checkpoint], { history: FULL, parent: "msg-3-reply", model: "mindstone/summary" });
+  if (calls() !== before + 1) fail("a summary request is not exactly one model call: " + (calls() - before));
+  if (!t.reply) fail("a summary request was answered with nothing");
+  const sent = JSON.stringify(t.saw);
+  if (!sent.includes("Fact 1: remember the number 11.") || !sent.includes("Fact 3: remember the number 33.")) fail("the summary call did not carry the conversation: " + sent.slice(0, 400));
+  if (sent.includes("Fact 4: remember the number 44.")) fail("the summary call carried a turn the client left out: " + sent.slice(0, 400));
+  if (sent.lastIndexOf("write me a checkpoint") < sent.lastIndexOf("Fact 3")) fail("the client's instruction is not the last thing the summary call carried");
+  // The same streamed (the Console's summarizer may stream): an SSE answer with the summary, and still nothing stored.
+  const streamed = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-sum275", "x-mindstone-history": FULL, "x-mindstone-parent-message-id": "msg-3-reply" }, body: JSON.stringify({ model: "mindstone/summary", stream: true, messages: [...held.slice(0, -2), checkpoint] }), signal: AbortSignal.timeout(120000) });
+  const sse = await streamed.text();
+  const pieces = sse.split("\n").filter((line) => line.startsWith("data: ") && line !== "data: [DONE]").map((line) => JSON.parse(line.slice(6)).choices?.[0]?.delta?.content ?? "").join("");
+  if (streamed.status !== 200 || !pieces || !sse.includes("data: [DONE]")) fail("a streamed summary request: status " + streamed.status + ", " + sse.slice(0, 300));
+  const next = U("Fact 5: remember the number 55.");
+  t = await turn("the turn after a summary", "conv-sum275", [...held, next], { history: FULL, parent: "msg-4-reply" });
+  expect("after a summary request, the next turn sees every turn, the newest included", t.saw, [...held, next]);
+}
+// Control: the same request as an ordinary chat reads as an edit of the newest turn and takes it back
+// (what #275 was). This is one of the rewinds counted at the end.
+{
+  const held = [];
+  for (let i = 1; i <= 4; i += 1) { held.push(U(`Note ${i}.`)); const r = await turn("conv-sum275c setup", "conv-sum275c", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const checkpoint = U("Hold on, before you continue I need you to write me a checkpoint of everything so far.");
+  t = await turn("a summary request sent as a chat", "conv-sum275c", [...held.slice(0, -2), checkpoint], { history: FULL, parent: "msg-3-reply" });
+  expect("control: a summary request sent as an ordinary chat takes the newest turn back", t.saw, [...held.slice(0, -2), checkpoint]);
 }
 
 // --- What must never take a turn out of the model's context. Each starts from three answered turns.
@@ -669,8 +703,8 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
-[[ "${EVENTS}" == "23" ]] || fail "expected 23 rewinds in the transcripts (#252's root-parent control is one; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "23" ]] || fail "expected 23 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "${EVENTS}" == "24" ]] || fail "expected 24 rewinds in the transcripts (#252's root-parent control and #275's control are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "24" ]] || fail "expected 24 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
