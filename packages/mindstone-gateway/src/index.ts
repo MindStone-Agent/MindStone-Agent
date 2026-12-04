@@ -1258,9 +1258,19 @@ function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
  *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string } {
+/**
+ * Whether the client says every request of its holds the whole conversation
+ * (`x-mindstone-history: full`, which the Console's config sets). Such a
+ * client's request with no history is the conversation's first message, sent
+ * or edited. No header, or any other value, says nothing.
+ */
+function sendsWholeConversation(history: string | undefined): boolean {
+  return history === "full";
+}
+
+function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string } {
   const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id") };
+  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history") };
 }
 
 /**
@@ -6057,7 +6067,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { firstMessage: sendsWholeConversation(forwarded.history) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.
