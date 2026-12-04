@@ -56,7 +56,7 @@ export function sandboxToolNames(tools: unknown): SandboxToolName[] {
  * so two keys never share a folder and no key can climb out of the workspace.
  */
 export function sandboxWorkdirForSession(sessionKey: string): string {
-  const slug = sessionKey.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+/, "").slice(0, 48) || "session";
+  const slug = sessionKey.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/\.{2,}/g, "_").replace(/^[._-]+/, "").slice(0, 48) || "session";
   const hash = createHash("sha256").update(sessionKey).digest("hex").slice(0, 12);
   return posix.join(SANDBOX_WORKSPACE_ROOT, `${slug}-${hash}`);
 }
@@ -199,10 +199,29 @@ export function createSandboxToolDefinitions(input: {
   return names.map((name) => {
     const definition = make[name]();
     if (definition.name !== name) throw new Error(`sandbox: Pi's ${name} tool factory made a tool named ${definition.name}`);
+    const execute = definition.execute as ((...args: unknown[]) => unknown) | undefined;
+    if (typeof execute !== "function") throw new Error(`sandbox: Pi's ${name} tool has no execute`);
     return {
       ...definition,
       description: `${definition.description ?? ""} ${SANDBOX_NOTE} Working folder: ${cwd}.`.trim(),
+      // Pi's tools resolve paths and run commands in `ctx.cwd || cwd`, and ctx.cwd is the gateway's
+      // working directory. The sandbox's tools see the conversation's sandbox folder instead.
+      execute: (toolCallId: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) =>
+        execute.call(definition, toolCallId, params, signal, onUpdate, withSandboxCwd(ctx, cwd)),
     };
+  });
+}
+
+/** The tool context with cwd replaced, everything else read from the original (getters, private fields). */
+function withSandboxCwd(ctx: unknown, cwd: string): unknown {
+  if (!ctx || typeof ctx !== "object") return { cwd };
+  return new Proxy(ctx as object, {
+    get: (target, property) => {
+      if (property === "cwd") return cwd;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+    has: (target, property) => property === "cwd" || Reflect.has(target, property),
   });
 }
 
