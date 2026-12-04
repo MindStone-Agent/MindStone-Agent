@@ -31,7 +31,7 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { PiSessionModelCallFailedError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
@@ -462,6 +462,37 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
       res.end();
     },
   };
+}
+
+/** The `code` of a failed route whose model never answered (PiSessionModelCallFailedError). */
+const MODEL_CALL_FAILED_CODE = "model_call_failed";
+
+function modelCallFailed(body: unknown): boolean {
+  return (body as { code?: unknown } | undefined)?.code === MODEL_CALL_FAILED_CODE;
+}
+
+/**
+ * What a client is told when a routed turn failed. A model that never answered
+ * is said as that (#147): the owner is told what the provider said, with
+ * credentials in the usual forms masked (the route masks them before it stores
+ * the failure); anyone else only that it failed.
+ */
+function routingFailureMessage(body: unknown, audience: RouteAudience): string {
+  if (!modelCallFailed(body)) return "MindStone routing failed";
+  const detail = typeof (body as { error?: unknown }).error === "string" ? (body as { error: string }).error : "";
+  return audience === "owner" ? detail.slice(0, 400) : "the model did not answer: its provider returned an error";
+}
+
+/**
+ * A failed route's body for a caller that is not the owner (an app-, tenant-
+ * or user-scoped run): the same refusal without the failure's own text or its
+ * transcript entry, which can carry a provider's words.
+ */
+function failureBodyForAudience(body: unknown, audience: RouteAudience): Record<string, unknown> {
+  const record = body as Record<string, unknown>;
+  if (audience === "owner") return record;
+  const { entry: _entry, ...rest } = record;
+  return { ...rest, error: routingFailureMessage(body, audience) };
 }
 
 /** What a streamed reply ends with when the turn fails after some of it was shown: the text stays, and this says it is not the whole answer. */
@@ -2278,16 +2309,20 @@ async function runConfiguredRouteUncounted(input: {
     };
   } catch (error) {
     runManager.fail(run.id);
+    // A model that never answered (#147): the provider's words are kept with credentials masked, then cut.
+    const modelFailed = error instanceof PiSessionModelCallFailedError;
+    const text = modelFailed ? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
+    if (modelFailed) console.warn(`[mindstone] [route] run ${run.id} failed (${provider.id}/${model.id}): ${text}`);
     const entry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,
       role: "event",
-      text: error instanceof Error ? error.message : String(error),
+      text,
       source,
       runId: run.id,
       metadata: { event: "routing_failed", provider: provider.id, model: model.id, ...(input.scope ? { scope: input.scope } : {}) },
     });
-    return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, entry } };
+    return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, ...(modelFailed ? { code: MODEL_CALL_FAILED_CODE } : {}), entry } };
   }
 }
 
@@ -5930,7 +5965,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       route: personaId || workflowId ? { personaId, workflowId } : undefined,
     });
     if (routed.routed) {
-      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...(routed.body as Record<string, unknown>) });
+      // A scoped caller is not told what a failure said (#147): that can be a provider's own words.
+      const runAudience: RouteAudience = scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner";
+      const routedBody = routed.status === 200 ? (routed.body as Record<string, unknown>) : failureBodyForAudience(routed.body, runAudience);
+      sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
       return;
     }
     sendJson(res, 501, {
@@ -6178,7 +6216,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError("MindStone routing failed", "routing_error", "routing_error"));
+      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
       return;
     }
 
@@ -6431,9 +6469,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const shown = new ReplyStreamFilter();
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
-    const failStream = (): void => {
-      // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
-      live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
+    const failStream = (failure?: unknown): void => {
+      if (!shown.shown && modelCallFailed(failure)) {
+        // Nothing was shown and the model never answered (#147): the line says so, to the owner with what the provider said.
+        live!.write(`[The model did not answer: ${audience === "owner" ? routingFailureMessage(failure, audience) : "its provider returned an error"}]`);
+      } else {
+        // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
+        live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
+      }
       live!.end();
     };
     // The client went away before the reply ended (Stop in the Console, a closed tab, a dropped
@@ -6523,10 +6566,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
-    if (live && routed.routed && routed.status === 200 && endedOnFailure) {
-      // The route finished, but its last model call broke off: what was shown is not the whole answer,
-      // and when nothing was shown the line alone says why the reply is empty.
-      failStream();
+    if (live && routed.routed && endedOnFailure) {
+      // The route finished, or failed because its model never answered (#147), and its last model call
+      // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
+      // says why the reply is empty.
+      failStream(routed.status === 200 ? undefined : routed.body);
       return;
     }
     if (live && routed.routed && routed.status === 200) {
@@ -6566,7 +6610,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError("MindStone routing failed", "routing_error", "routing_error"));
+      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
       return;
     }
 

@@ -7,9 +7,19 @@ import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, Min
 type PiModel = {
   id: string;
   name: string;
+  api: string;
   provider: string;
   contextWindow: number;
   maxTokens: number;
+};
+
+const EMPTY_USAGE = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
 type PiAuthStatus = {
@@ -215,6 +225,18 @@ export type PiModelTestResult =
   | { ok: true; model: string; reply: string; latencyMs: number }
   | { ok: false; model?: string; error: string; latencyMs?: number };
 
+/**
+ * Takes a provider's own key, header values and secret settings (keys, tokens,
+ * the key file's path) out of a text: a provider's error can quote the request.
+ */
+function providerSecretRedactor(auth: { apiKey?: unknown; headers?: Record<string, unknown>; env?: Record<string, unknown> }): (text: string) => string {
+  const secretEnv = Object.entries(auth.env ?? {}).filter(([name]) => /KEY|SECRET|TOKEN|CREDENTIALS|PASSWORD/i.test(name)).map(([, value]) => value);
+  const known = [auth.apiKey, ...Object.values(auth.headers ?? {}), ...secretEnv]
+    .filter((value): value is string => typeof value === "string" && value.length >= 8)
+    .sort((a, b) => b.length - a.length);
+  return (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
+}
+
 export class PiMindStoneProvider implements MindStoneModelProvider {
   readonly id = "pi";
   readonly #projectRoot: string;
@@ -309,11 +331,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     if (!auth.ok) return { ok: false, model: id, error: auth.error };
     // A provider's error can quote the request; its own key, header values
     // and secret settings (keys, tokens, the key file's path) are never shown.
-    const secretEnv = Object.entries(auth.env ?? {}).filter(([name]) => /KEY|SECRET|TOKEN|CREDENTIALS|PASSWORD/i.test(name)).map(([, value]) => value);
-    const known = [auth.apiKey, ...Object.values(auth.headers ?? {}), ...secretEnv]
-      .filter((value): value is string => typeof value === "string" && value.length >= 8)
-      .sort((a, b) => b.length - a.length);
-    const redact = (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
+    const redact = providerSecretRedactor(auth);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
@@ -375,16 +393,48 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
 
-    const messages = request.messages.map((message) => ({
-      role: message.role === "tool" ? "user" : message.role,
-      content: message.text ?? (typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "")),
-      timestamp: Date.now(),
-    }));
-    const context = { messages, tools: [] };
+    // Pi's Context takes system text as systemPrompt (it folds it into a leading
+    // system message). Recall, identity, invariants, the memory index and the
+    // handoff arrive here as system messages and are lifted into it, in order.
+    // Assistant history must be a full AssistantMessage (content blocks,
+    // api/provider/model, usage): a bare { role, content: string } makes the
+    // request fail inside Pi, which surfaced as an empty reply.
+    const now = Date.now();
+    const systemParts: string[] = [];
+    const messages: unknown[] = [];
+    for (const message of request.messages) {
+      const text = message.text ?? (typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? ""));
+      if (message.role === "system") {
+        if (text) systemParts.push(text);
+      } else if (message.role === "assistant") {
+        messages.push({
+          role: "assistant",
+          content: [{ type: "text", text }],
+          api: piModel.api,
+          provider: piModel.provider,
+          model: piModel.id,
+          usage: EMPTY_USAGE,
+          stopReason: "stop",
+          timestamp: now,
+        });
+      } else {
+        messages.push({ role: "user", content: text, timestamp: now });
+      }
+    }
+    const context = { ...(systemParts.length > 0 ? { systemPrompt: systemParts.join("\n\n") } : {}), messages, tools: [] };
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
     });
+    // Pi reports provider failures as a message with stopReason "error" rather
+    // than throwing. Passing that through as an empty reply hides the failure.
+    // A provider's error can quote the request, so its own key, header values
+    // and secret settings are taken out, as in testModel. A request stopped in
+    // flight ("aborted") is not a provider failure and is returned as before.
+    const failure = assistant as { stopReason?: string; errorMessage?: string };
+    if (failure?.stopReason === "error") {
+      throw new Error(`Pi provider request failed: ${providerSecretRedactor(auth)(failure.errorMessage ?? "unknown error")}`);
+    }
 
     return {
       role: "assistant",
