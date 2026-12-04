@@ -270,7 +270,7 @@ import {
   vertexServiceAccountPath,
   enterpriseProviderOrigins,
   parseEnterpriseRegistration,
-  parseEnterpriseUrl,
+  parseMcpServerUrl,
   removeIsolatedProvider,
   literalConfigValue,
   MCP_CALL_TIMEOUT_MS,
@@ -1470,10 +1470,36 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
  */
 function entryForAudience(entry: TranscriptEntry | undefined, audience: RouteAudience): TranscriptEntry | undefined {
   if (!entry || audience === "owner" || !entry.metadata) return entry;
-  if (!("personaContext" in entry.metadata) && !("personaComponents" in entry.metadata)) return entry;
-  // Nor its skills and knowledge bases (#125).
-  const { personaContext: _hidden, personaComponents: _components, ...metadata } = entry.metadata;
+  if (!("personaContext" in entry.metadata) && !("personaComponents" in entry.metadata) && !("providerDiagnostics" in entry.metadata)) return entry;
+  // Nor its skills and knowledge bases (#125), nor the provider diagnostics (the #258 audience rule).
+  const { personaContext: _hidden, personaComponents: _components, providerDiagnostics: _diagnostics, ...metadata } = entry.metadata;
   return { ...entry, metadata };
+}
+
+/**
+ * A reply's entry for a scoped run (app, tenant or user): the owner-only
+ * provider diagnostics are left out (the #258 audience rule). They hold the
+ * session file's path and what a provider said when an earlier attempt failed.
+ */
+function entryWithoutProviderDiagnostics(entry: TranscriptEntry | undefined): TranscriptEntry | undefined {
+  if (!entry?.metadata || !("providerDiagnostics" in entry.metadata)) return entry;
+  const { providerDiagnostics: _diagnostics, ...metadata } = entry.metadata;
+  return { ...entry, metadata };
+}
+
+/**
+ * Provider diagnostics as they are stored and sent: every error text in them
+ * (what a provider said when a model call failed) with credentials masked, as
+ * a failed turn's own error is (#258).
+ */
+function maskDiagnosticErrors<T>(value: T): T {
+  const walk = (node: unknown, key?: string): unknown => {
+    if (typeof node === "string") return key !== undefined && /error/i.test(key) ? maskInlineSecrets(node) : node;
+    if (Array.isArray(node)) return node.map((item) => walk(item, key));
+    if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([name, item]) => [name, walk(item, name)]));
+    return node;
+  };
+  return walk(value) as T;
 }
 
 function isTranscriptRole(value: unknown): value is TranscriptRole {
@@ -1731,6 +1757,13 @@ function withoutOwnerProfile(
 ): ReturnType<typeof loadRouteIdentityContext> {
   if (!context || audience === "owner") return context;
   return { ...context, userMarkdown: undefined, userPath: undefined };
+}
+
+/** What a reply says about the identity context, without where its files are on the host. */
+function withoutHostPaths<T>(context: T): T {
+  if (!context || typeof context !== "object") return context;
+  const { identityPath: _identity, userPath: _user, ...rest } = context as Record<string, unknown>;
+  return rest as T;
 }
 
 /** Where the gateway records that an agent's identity formation has started (#102). */
@@ -2252,7 +2285,7 @@ async function runConfiguredRouteUncounted(input: {
             }
           : {}),
         ...(input.scope ? { scope: input.scope } : {}),
-        providerDiagnostics: providerDiagnosticsFromChatResult(route.result),
+        providerDiagnostics: maskDiagnosticErrors(providerDiagnosticsFromChatResult(route.result)),
       },
     });
     runManager.complete(run.id);
@@ -2268,7 +2301,8 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
-        identityContext: route.identityContext,
+        // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
+        identityContext: input.audience === "owner" ? route.identityContext : withoutHostPaths(route.identityContext),
         personaContext: route.personaContext,
         ...(personaComponents ? { personaComponents } : {}),
         workflow: workflowOutcome
@@ -3830,7 +3864,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let listingHandled: () => void = () => undefined;
     // The server's tools as it lists them now, asked with its stored secret.
     const listLive = async (server: McpServerEntry): Promise<McpTool[] | undefined> => {
-      const address = parseEnterpriseUrl(server.url, "url", { allowPrivateHosts });
+      const address = parseMcpServerUrl(server.url, "url", { allowPrivateHosts });
       if ("error" in address) {
         refuse(400, { error: address.error }, { reason: "address", mcpServer: serverId });
         return undefined;
@@ -3886,7 +3920,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (action === "save") {
         const unknown = Object.keys(body).filter((key) => key !== "url" && key !== "secret");
         if (unknown.length) throw new McpRegistryError(`unknown field: ${unknown[0]} (a token is given as "secret", the name of a stored secret, never as a value)`, "invalid");
-        const address = parseEnterpriseUrl(body.url, "url", { allowPrivateHosts });
+        const address = parseMcpServerUrl(body.url, "url", { allowPrivateHosts });
         if ("error" in address) throw new McpRegistryError(address.error, "address");
         if (body.secret !== undefined && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret", "invalid");
         if (typeof body.secret === "string") {
@@ -5967,7 +6001,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (routed.routed) {
       // A scoped caller is not told what a failure said (#147): that can be a provider's own words.
       const runAudience: RouteAudience = scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner";
-      const routedBody = routed.status === 200 ? (routed.body as Record<string, unknown>) : failureBodyForAudience(routed.body, runAudience);
+      const answered = routed.body as Record<string, unknown> & { entry?: TranscriptEntry };
+      const routedBody = routed.status !== 200
+        ? failureBodyForAudience(routed.body, runAudience)
+        : runAudience === "owner" ? answered : { ...answered, entry: entryWithoutProviderDiagnostics(answered.entry) };
       sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
       return;
     }

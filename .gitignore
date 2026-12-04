@@ -19,3 +19,7 @@ transcripts/
 logs/
 .runtime/*
 !.runtime/README.md
+
+# The deck service: its local test environment.
+decks/.venv/
+decks/__pycache__/
