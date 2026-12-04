@@ -26,6 +26,13 @@ const whole = [
   ["a GitHub token", "ghp_" + "SENT0123456789abcdefghij"],
   ["a GitHub fine-grained token", "github_pat_" + "SENT0123456789_abcdefghij"],
   ["a GitLab token", "glpat-" + "SENT0123456789_abcdef-x"],
+  ["a GitLab token with a dotted suffix", "glpat-" + "SENT0123456789_abcdef-xyz01" + ".01.0z4gasmyq"],
+  ["an sk- key with a project segment", "sk-proj-" + "SENTab-cd_ef-gh_ij-kl"],
+  ["a Slack user token", "xoxp-" + "123456789012-SENTabcdef"],
+  ["a GitHub OAuth token", "gho_" + "SENT0123456789abcdefghij"],
+  ["a GitHub server token", "ghs_" + "SENT0123456789abcdefghij"],
+  ["a Google API key that ends in a hyphen", "AIza" + "SENT".repeat(8) + "ab-"],
+  ["an AWS access key id before an underscore", "AKIA" + "SENT0123456789AB", "_backup"],
   ["an npm token", "npm_" + "SENT".repeat(9)],
   ["an AWS access key id", "AKIA" + "SENT0123456789AB"],
   ["an AWS temporary key id", "ASIA" + "SENT0123456789AB"],
@@ -35,10 +42,14 @@ const whole = [
   ["a PGP private key block", "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nSENTbody\n-----END PGP PRIVATE KEY BLOCK-----"],
   ["a private key with no END line", "-----BEGIN PRIVATE KEY-----\nSENTbody\nSENTmore"],
 ];
-for (const [label, secret] of whole) {
-  const out = redactSecrets(`before ${secret} after`);
-  assert.ok(secret.includes("SENT") || secret.startsWith("sk-A1"), `${label}: the fixture has no sentinel`);
-  assert.equal(out, `before ${REDACTED_SECRET}${label.includes("no END") ? "" : " after"}`, `${label}: ${out}`);
+for (const [label, secret, tail = ""] of whole) {
+  // In a sentence, in quotes, and as a query value: the key is masked whole each time.
+  const out = redactSecrets(`before ${secret}${tail} after`);
+  assert.equal(out, `before ${REDACTED_SECRET}${tail}${label.includes("no END") ? "" : " after"}`, `${label}: ${out}`);
+  if (secret.includes("\n")) continue;
+  assert.equal(redactSecrets(`"${secret}"`), `"${REDACTED_SECRET}"`, `${label} in quotes`);
+  assert.equal(redactSecrets(`?key=${secret}&a=1`), `?key=${REDACTED_SECRET}&a=1`, `${label} in a query`);
+  assert.equal(redactSecrets(secret), REDACTED_SECRET, `${label} alone`);
 }
 
 // 2. Ordinary text is left alone.
@@ -49,6 +60,16 @@ for (const plain of [
   "AKIA is a prefix; AKIA1234 is too short.",
   "npm_config_registry is a variable name",
   "Meeting notes: ship the release on Friday.",
+  "sk-learn-pipeline-configuration-v2",
+  ".sk-chasing-dots-container and sk-spinner-wandering-cubes",
+  "branch sk-fix-login-redirect-loop, file sk-2024-11-quarterly-report-final.pdf",
+  "https://example.sk/sk-produkty-a-sluzby-pre-firmy",
+  "sk-abcdefghijklmno is one character short",
+  "npm_lifecycleeventnameforthisscriptrunnerprocess01",
+  "npm_package_dependencies_typescript_version_number_x",
+  "#ASIANDEVELOPMENTBANK and ASIAPACIFICECONOMICS",
+  "xoxz-0123456789ab is not a Slack prefix",
+  "ghx_0123456789abcdefghijkl is not a GitHub prefix",
 ]) assert.equal(redactSecrets(plain), plain, `changed ordinary text: ${plain}`);
 
 // 3. Linear time: 264 KiB of text built from each pattern's own prefix and
@@ -59,6 +80,10 @@ const fill = (unit) => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE)
 const hostile = {
   "sk- repeated": fill("sk-"),
   "sk- with short segments": fill("sk-a-"),
+  "sk- then fifteen characters": fill("sk-aaaaaaaaaaaaaaa."),
+  "sk-proj- repeated": fill("sk-proj-"),
+  "ASIA with no digit": fill("ASIAAAAAAAAAAAAAAAAA "),
+  "glpat- with dots": fill("glpat-aaaaaaaaaaaaaaaaaaaa.a."),
   "eyJ- repeated": fill("eyJ-"),
   "-eyJ repeated": fill("-eyJ"),
   "eyJ with dots": fill("eyJaaaaaaaaaa."),
