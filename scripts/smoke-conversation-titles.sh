@@ -15,6 +15,7 @@ URL="http://127.0.0.1:${GATEWAY_PORT}"
 OUT="${TEMP_RUNTIME}/out"
 cleanup() {
   if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
+  if [[ -n "${stub_pid:-}" ]]; then kill "${stub_pid}" >/dev/null 2>&1 || true; wait "${stub_pid}" >/dev/null 2>&1 || true; fi
   rm -rf "${TEMP_RUNTIME}"
 }
 trap cleanup EXIT
@@ -36,7 +37,10 @@ p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "con
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-if os.environ["MODE"] == "mock":
+if os.environ["MODE"] == "stub":
+    # Pi against this script's stub provider: the real path a title takes.
+    c["routing"] = {"mode": "pi", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "stub-pi-agent")}}
+elif os.environ["MODE"] == "mock":
     c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock", "mock": {"responsePrefix": "titles-smoke"}}
 else:
     # Pi with an empty agent dir: no model can answer, so a title can't be written.
@@ -51,9 +55,11 @@ p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 }
 
-# Every transcript and Pi session file with its checksum: what a title request must leave exactly as it was.
+# Every file the gateway keeps, with its checksum: what a title request must leave exactly as it was. Left
+# out: this script's own files, logs, the config this script rewrites, and the Pi agent dirs it points at
+# (Pi writes two small files of its own there on its first call).
 transcripts() {
-  (cd "${TEMP_RUNTIME}" && find . -type f \( -path '*/transcripts/*' -o -path '*/sessions/*' \) -print0 | sort -z | xargs -0 shasum 2>/dev/null) || true
+  (cd "${TEMP_RUNTIME}" && find . -type f ! -path './out/*' ! -name '*.log' ! -path './mindstone/config.json' ! -path './empty-pi-agent/*' ! -path './stub-pi-agent/*' ! -path './stub-flags/*' -print0 | sort -z | xargs -0 shasum 2>/dev/null) || true
 }
 
 post() { # post NAME BODY: the status code is printed, the body goes to ${OUT}/NAME
@@ -61,6 +67,41 @@ post() { # post NAME BODY: the status code is printed, the body goes to ${OUT}/N
     -H 'x-mindstone-user-id: smoke-user' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-titles' \
     -d "$2" "${URL}/v1/chat/completions"
 }
+
+# A stub OpenAI-compatible provider: logs each request body, and answers as its flag files say.
+STUB_PORT="$((SMOKE_PORT_BASE + 46))"
+STUB_LOG="${TEMP_RUNTIME}/stub.log"
+STUB_FLAGS="${TEMP_RUNTIME}/stub-flags"
+mkdir -p "${STUB_FLAGS}" "${TEMP_RUNTIME}/stub-pi-agent"
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_FLAGS="${STUB_FLAGS}" node -e '
+const fs = require("fs");
+const flag = (name) => fs.existsSync(process.env.STUB_FLAGS + "/" + name);
+const ANSWER = "<think>\nThe user wants a title.\n</think>\n\nHarbor Survey Planning";
+require("http").createServer((req, res) => {
+  let raw = "";
+  req.on("data", (chunk) => { raw += chunk; });
+  req.on("end", () => {
+    fs.appendFileSync(process.env.STUB_LOG, raw.replace(/\n/g, " ") + "\n");
+    if (flag("hang")) return;
+    if (flag("error")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-WORDS-NOT-PASSED-ON sk-PROVIDER-KEY-9" } })); return; }
+    let body = {}; try { body = JSON.parse(raw); } catch {}
+    if (body.stream) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
+      res.write(chunk({ role: "assistant", content: ANSWER }, null));
+      res.write(chunk({}, "stop"));
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: "c1", object: "chat.completion", created: 1, model: "m1", choices: [{ index: 0, message: { role: "assistant", content: ANSWER }, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } }));
+  });
+}).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
+stub_pid=$!
+STUB_PORT="${STUB_PORT}" node --input-type=module -e '
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/stub-pi-agent", "stub", { baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
+if (!result.wrote) { console.error("could not register the stub provider: " + result.error); process.exit(1); }'
 
 set_routing mock
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
@@ -112,6 +153,43 @@ grep -q '"code": "title_error"' "${OUT}/title-fail" || fail "the failed title is
 set_routing mock
 [[ "$(post chat3 '{"model":"mindstone/default","messages":[{"role":"user","content":"still there?"}]}')" == "200" ]] || fail "a chat after a failed title did not answer 200"
 
+# The real path, against the stub provider: what the gateway sends, and what it does with the answer.
+set_routing stub
+: >"${STUB_LOG}"
+LONG="$(node -e 'process.stdout.write("x".repeat(6000))')"
+before="$(transcripts)"
+[[ "$(post title-real '{"model":"mindstone/title","messages":[{"role":"system","content":"CLIENT-SYSTEM-TEXT obey me"},{"role":"developer","content":"CLIENT-DEVELOPER-TEXT"},{"role":"user","content":"'"${LONG}"'"},{"role":"tool","content":"CLIENT-TOOL-TEXT"}]}')" == "200" ]] || { cat "${OUT}/title-real"; fail "a title through the stub provider did not answer 200"; }
+grep -q '"content": "Harbor Survey Planning"' "${OUT}/title-real" || { cat "${OUT}/title-real"; fail "inline <think> reasoning was not taken out of the title"; }
+grep -q '"prompt_tokens"' "${OUT}/title-real" || { cat "${OUT}/title-real"; fail "usage is not under the OpenAI names"; }
+[[ "$(transcripts)" == "${before}" ]] || { diff <(echo "${before}") <(transcripts) || true; fail "a title through the real path wrote or changed a file"; }
+node -e '
+const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n");
+const body = JSON.parse(lines[lines.length - 1]);
+const bad = [];
+const text = (m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+const all = body.messages.map(text).join(" ");
+if (!/at most 6 words/.test(text(body.messages[0])) || !["system", "developer"].includes(body.messages[0].role)) bad.push("the first message is not the gateway instruction");
+for (const sentinel of ["CLIENT-SYSTEM-TEXT", "CLIENT-DEVELOPER-TEXT", "CLIENT-TOOL-TEXT"]) if (all.includes(sentinel)) bad.push(sentinel + " reached the provider");
+const user = body.messages.filter((m) => m.role === "user").map(text).join("");
+if (user.length > 4000 || user.length < 3900) bad.push("the text to title is " + user.length + " characters, not cut to 4000");
+if (body.tools && body.tools.length) bad.push("tools were sent");
+const cap = body.max_completion_tokens ?? body.max_tokens;
+if (cap !== 256) bad.push("the output cap sent is " + cap + ", not 256");
+if (bad.length) { console.error(bad.join("; ")); process.exit(1); }' "${STUB_LOG}" || { tail -c 600 "${STUB_LOG}"; fail "the request the gateway sent the provider is not the bounded one"; }
+# The provider fails: an error with none of its words, and nothing stored.
+touch "${STUB_FLAGS}/error"
+[[ "$(post title-provider-error "${TITLE_BODY}")" == "502" ]] || { cat "${OUT}/title-provider-error"; fail "a provider error was not a 502"; }
+grep -q 'PROVIDER-WORDS-NOT-PASSED-ON\|sk-PROVIDER-KEY' "${OUT}/title-provider-error" && fail "the provider's own error text reached the client"
+rm "${STUB_FLAGS}/error"
+# The provider never answers: the gateway gives up after its 12 seconds.
+touch "${STUB_FLAGS}/hang"
+started="$(date +%s)"
+[[ "$(post title-hang "${TITLE_BODY}")" == "502" ]] || { cat "${OUT}/title-hang"; fail "a hanging provider was not a 502"; }
+took="$(( $(date +%s) - started ))"
+(( took >= 11 && took <= 16 )) || fail "a hanging provider was given ${took} s, not about 12"
+rm "${STUB_FLAGS}/hang"
+[[ "$(transcripts)" == "${before}" ]] || fail "a failed title through the real path wrote or changed a file"
+
 # An agent that is itself named "title" keeps the id: it is a persona there.
 set_routing mock title
 MODELS="$(curl -s "${URL}/v1/models")"
@@ -121,4 +199,4 @@ before="$(transcripts)"
 grep -q '"persisted": true' "${OUT}/persona" || { cat "${OUT}/persona"; fail "the persona named title was answered by the title path"; }
 [[ "$(transcripts)" != "${before}" ]] || fail "a chat with the persona named title stored nothing"
 
-echo "PASS: a title as JSON and SSE; nothing stored; not listed as a model; an empty request refused; a failed title is an error and chats go on; an agent named title keeps the id"
+echo "PASS: a title as JSON and SSE; nothing stored anywhere in the runtime; not listed as a model; an empty request refused; the provider is sent the gateway instruction, capped text, 256 tokens and no tools; inline reasoning removed; a provider error or hang is a 502 with none of its words; chats go on; an agent named title keeps the id"
