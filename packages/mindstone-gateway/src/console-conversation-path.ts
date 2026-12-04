@@ -100,10 +100,17 @@ export type TurnsTakenBack = { kept: string[]; dropped: string[] };
  * - the request's history is the exact start of the stored path, replies
  *   included, ends on a reply (or is empty), and the path goes on from there
  *   with a user message;
- * - and, for an empty history, the new message is the conversation's first
- *   message again (the first reply regenerated). Any other request with no
- *   history says nothing about the session: a caller may send only its newest
- *   message, or a summary in place of the history.
+ * - and, for an empty history, one of:
+ *   - the new message is the conversation's first message again (the first
+ *     reply regenerated);
+ *   - the caller says its requests always hold the whole conversation
+ *     (`firstMessage`: the Console's config sends `x-mindstone-history:
+ *     full`), so a request with no history is the first message, and with a
+ *     path already stored it is the first message edited (#248).
+ *   Any other request with no history says nothing about the session: a
+ *   caller may send only its newest message, or a summary in place of the
+ *   history. The length of the stored path does not settle it either: a
+ *   caller that sent three turns and then a summary looks the same.
  *
  * This is the first of two checks. `stored` is only what the last request
  * held, so a caller that never sends its history can still match it by saying
@@ -116,6 +123,7 @@ export function turnsTakenBack(
   stored: readonly ConversationPathEntry[] | undefined,
   history: readonly ConversationPathEntry[] | undefined,
   newTurn: readonly ConversationPathEntry[] | undefined,
+  options: { firstMessage?: boolean } = {},
 ): TurnsTakenBack | undefined {
   if (!stored || !history || !newTurn || newTurn.length !== 1 || newTurn[0]!.role !== "user") return undefined;
   if (history.length >= stored.length) return undefined;
@@ -125,7 +133,7 @@ export function turnsTakenBack(
   if (history.length > 0 && history[history.length - 1]!.role !== "assistant") return undefined;
   const next = stored[history.length]!;
   if (next.role !== "user") return undefined;
-  if (history.length === 0 && next.hash !== newTurn[0]!.hash) return undefined;
   const users = (entries: readonly ConversationPathEntry[]) => entries.filter((entry) => entry.role === "user").map((entry) => entry.hash);
+  if (history.length === 0 && next.hash !== newTurn[0]!.hash && options.firstMessage !== true) return undefined;
   return { kept: users(history), dropped: users(stored.slice(history.length)) };
 }

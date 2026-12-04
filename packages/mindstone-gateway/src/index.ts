@@ -31,7 +31,7 @@ import { PiMindStoneProvider, piProviderCredential, piProviderCredentialType, se
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
@@ -389,17 +389,41 @@ export function openAiStreamFrames(input: { id: string; model: string; content: 
 }
 
 /** A turn's reply as it is written: text, or the end of one of the model's messages (a tool call or another message follows). */
-export type ReplyStreamEvent = { type: "text"; text: string } | { type: "break"; failed: boolean };
+export type ReplyStreamEvent =
+  | { type: "text"; text: string }
+  | { type: "break"; failed: boolean }
+  /** The agent started running a tool, or the tool finished (`failed`: it ended in an error). */
+  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean };
+
+/**
+ * The line a client is shown when the model calls a tool. It says what is
+ * known at that moment and no more: the name is the one the model called, which
+ * may be a tool the turn does not have, so the line says "Calling", and a
+ * call that comes back as an error (a refusal, a tool that is not there, a
+ * command that exits non-zero) says so without saying why. The name is cut
+ * down to the characters the gateway's own tool names use, 64 at most.
+ */
+export function toolUseNote(name: string, phase: "start" | "end", failed = false): string {
+  const shown = name.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "a tool";
+  if (phase === "start") return `Calling ${shown}\n`;
+  return failed ? `${shown} returned an error\n` : "";
+}
 
 /**
  * An OpenAI-style streamed chat completion written as the reply arrives
- * (#209). Nothing is sent until there is something to send, so a turn that
- * fails before its first text can still answer with a plain error status.
+ * (#209). Nothing is sent until there is text or a tool note to send, so a
+ * turn that fails before either can still answer with a plain error status.
  */
 export function openAiLiveStream(res: ServerResponse, input: { id: string; model: string }): {
   readonly started: boolean;
   /** Text to show now; empty text sends nothing. */
   write(text: string): void;
+  /**
+   * A line about what the agent is doing (a tool it uses), sent beside the
+   * reply and not as part of it: a `reasoning_content` delta, which chat
+   * clients show apart from the answer. Empty text sends nothing.
+   */
+  note(text: string): void;
   /** The stop chunk and [DONE]. */
   end(): void;
 } {
@@ -423,6 +447,11 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
       if (!text || ended || res.writableEnded || res.destroyed) return;
       start();
       res.write(chunk({ content: text }, null));
+    },
+    note(text) {
+      if (!text || ended || res.writableEnded || res.destroyed) return;
+      start();
+      res.write(chunk({ reasoning_content: text }, null));
     },
     end() {
       if (ended || res.writableEnded || res.destroyed) return;
@@ -536,8 +565,10 @@ async function runGatewayRunner(input: {
       textInMessage = true;
       newBlock = false;
     } else if (event.type === "substrate_event") {
-      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown };
-      if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
+      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown; toolName?: unknown; toolResultIsError?: unknown };
+      if ((substrate.type === "tool_execution_start" || substrate.type === "tool_execution_end") && typeof substrate.toolName === "string" && substrate.toolName) {
+        input.onReplyStream({ type: "tool", name: substrate.toolName, phase: substrate.type === "tool_execution_start" ? "start" : "end", failed: substrate.toolResultIsError === true });
+      } else if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
         textInMessage = false;
         newBlock = false;
         // failed: the model call broke off. It may be retried, and then writes the message again.
@@ -1330,9 +1361,19 @@ function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
  *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string } {
+/**
+ * Whether the client says every request of its holds the whole conversation
+ * (`x-mindstone-history: full`, which the Console's config sets). Such a
+ * client's request with no history is the conversation's first message, sent
+ * or edited. No header, or any other value, says nothing.
+ */
+function sendsWholeConversation(history: string | undefined): boolean {
+  return history === "full";
+}
+
+function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string } {
   const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id") };
+  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history") };
 }
 
 /**
@@ -6157,7 +6198,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { firstMessage: sendsWholeConversation(forwarded.history) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.
@@ -6229,6 +6270,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (runId) runManager.abort(runId);
     };
     res.on("close", onClientClose);
+    // A streamed turn that is stopped keeps what was shown (the client still shows it). Messages the
+    // model had finished are in the session already; only what was shown of the model call that was
+    // cut is added to it, and the filter knows which part of the shown text that is.
+    const stoppedShown = (): string => (clientGone && live ? shown.shown.trim() : "");
+    const keepStoppedReply = (): void => {
+      const text = stoppedShown();
+      if (!text) return;
+      recordConversationPath(text);
+      try {
+        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true } });
+      } catch {
+        // The transcript line is for whoever reads it later; the stop goes on without it.
+      }
+    };
     let routed: Awaited<ReturnType<typeof runConfiguredRoute>>;
     try {
       routed = await runConfiguredRoute({
@@ -6237,7 +6292,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         audience,
         config: loadedConfig.config,
         configPath: loadedConfig.path,
-        metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}), ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}) },
+        metadata: {
+          ...metadata,
+          model,
+          ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true, [PI_SESSION_STOPPED_REPLY_METADATA_KEY]: () => (clientGone ? { cutCallText: shown.shownOfUnfinishedCalls, anyShown: shown.shown.trim() !== "" } : undefined) } : {}),
+          ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}),
+        },
         identityFormation,
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
         onRunStarted: (id) => {
@@ -6246,7 +6306,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         ...(live
           ? {
               onReplyStream: (event: ReplyStreamEvent) => {
-                if (event.type === "break") {
+                if (event.type === "tool") {
+                  // Said beside the reply, not in it: what is stored and what is compared stay the reply alone.
+                  live.note(toolUseNote(event.name, event.phase, event.failed));
+                } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
                   endedOnFailure = event.failed;
                 } else {
@@ -6261,7 +6324,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       res.off("close", onClientClose);
       if (identityFormation) releaseIdentityFormation(agentId);
       // Nobody is there to be told: the stop is already in the log.
-      if (clientGone) return;
+      if (clientGone) {
+        keepStoppedReply();
+        return;
+      }
       if (live?.started) {
         console.error(`[mindstone] [chat] the turn failed after part of the reply was streamed: ${error instanceof Error ? error.message : String(error)}`);
         failStream();
@@ -6271,6 +6337,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     res.off("close", onClientClose);
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    // (A route that came back whole stored its own reply: nothing is kept on top of it.)
+    if (stoppedShown() && !(routed.routed && routed.status === 200)) {
+      keepStoppedReply();
+      return;
+    }
     recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && routed.status === 200 && endedOnFailure) {
