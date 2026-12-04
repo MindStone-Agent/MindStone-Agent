@@ -93,6 +93,46 @@ if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("ok: store: names, types, Content-Disposition, expiry on read and on write, caps for bytes and streams");
 NODE
 
+# --- One large answer at a time ----------------------------------------------------
+# Past 8 MiB, a tools/call answer is read only while it holds the gateway-wide turn: a second large answer
+# that has fully arrived does not finish until the first one is done.
+node --input-type=module <<'NODE' || fail "the large-answer queue"
+import { mcpCallTool } from "./packages/mindstone-core/dist/index.js";
+const big = (tag) => JSON.stringify({ jsonrpc: "2.0", id: 2, result: { content: [{ type: "text", text: tag }, { type: "resource", resource: { uri: `file:///${tag}.zip`, blob: Buffer.alloc(7 * 1024 * 1024, 1).toString("base64") } }] } });
+const gates = new Map();
+const fakeFetch = (tag) => async (_url, init) => {
+  const message = JSON.parse(init?.body ?? "{}");
+  const json = (obj, extra = {}) => new Response(JSON.stringify(obj), { status: 200, headers: { "content-type": "application/json", ...extra } });
+  if (init?.method === "DELETE") return new Response(null, { status: 204 });
+  if (message.method === "initialize") return json({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: tag, version: "1" } } }, { "mcp-session-id": tag });
+  if (message.method !== "tools/call") return new Response(null, { status: 202 });
+  const bytes = new TextEncoder().encode(big(tag));
+  let release;
+  const held = new Promise((r) => { release = r; });
+  gates.set(tag, release);
+  const stream = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(bytes.subarray(0, 9 * 1024 * 1024));
+      if (tag === "first") await held; // the first answer stops past 8 MiB until released
+      controller.enqueue(bytes.subarray(9 * 1024 * 1024));
+      controller.close();
+    },
+  });
+  return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+};
+const order = [];
+const first = mcpCallTool({ url: "https://first.test/mcp" }, "t", {}, { fetchImpl: fakeFetch("first"), timeoutMs: 20_000 }).then((r) => { order.push("first"); return r; });
+await new Promise((r) => setTimeout(r, 300));
+const second = mcpCallTool({ url: "https://second.test/mcp" }, "t", {}, { fetchImpl: fakeFetch("second"), timeoutMs: 20_000 }).then((r) => { order.push("second"); return r; });
+await new Promise((r) => setTimeout(r, 700));
+if (order.length) { console.error("a second large answer finished while the first held the turn: " + order.join(",")); process.exit(1); }
+gates.get("first")();
+const [a, b] = await Promise.all([first, second]);
+if (order.join(",") !== "first,second") { console.error("order: " + order.join(",")); process.exit(1); }
+if (a.files?.[0]?.bytes.length !== 7 * 1024 * 1024 || b.files?.[0]?.bytes.length !== 7 * 1024 * 1024) { console.error("the files didn't come through"); process.exit(1); }
+console.log("ok: one large answer at a time: a second one waits for the first, then both come through");
+NODE
+
 # --- A gateway with an allowed MCP server whose tools return files -----------------
 python3 - <<'PY'
 import json, os, pathlib
