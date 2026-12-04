@@ -26,6 +26,7 @@
  */
 
 import { createStackFetch } from "../security/stack-address.js";
+import { mcpStackUrl } from "./address.js";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 /** Versions this client speaks; a server that answers any other is refused. */
@@ -433,12 +434,12 @@ async function close(session: Session): Promise<void> {
  * gateway is attached to. Every other address keeps the ordinary fetch and its own rules.
  */
 function fetchFor(target: McpTarget, env: NodeJS.ProcessEnv = process.env): typeof fetch {
-  const stack = env.MINDSTONE_DECKS_MCP_URL;
+  const stack = mcpStackUrl(env);
   if (!stack) return fetch;
   try {
-    if (new URL(target.url).href === new URL(stack).href) return createStackFetch({ label: "deck service" });
+    if (new URL(target.url).href === stack.href) return createStackFetch({ label: "deck service" });
   } catch {
-    // Not URLs: the ordinary fetch, which will fail on its own.
+    // Not a URL: the ordinary fetch, which will fail on its own.
   }
   return fetch;
 }
