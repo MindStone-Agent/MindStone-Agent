@@ -707,6 +707,8 @@ export class ReplyStreamFilter {
   #partHasText = false;
   /** Where the current part starts in #raw. */
   #partStart = 0;
+  /** How much of #raw belongs to parts whose model call ended normally. */
+  #finishedChars = 0;
   /** A failed part's text that its retry is expected to write again. */
   #repeat = "";
   /** How much of the retry has matched #repeat so far (and so was not added again). */
@@ -786,6 +788,7 @@ export class ReplyStreamFilter {
       this.#partStart = this.#raw.length - this.#repeated.length;
     }
     this.#raw = this.#raw.replace(/\s+$/, "");
+    if (!options.failed) this.#finishedChars = this.#raw.length;
     if (this.#settledChars > this.#raw.length) this.#resettle();
     // A retry that broke off while still repeating added nothing new, and leaves the same text to be
     // repeated by the next one.
@@ -815,6 +818,20 @@ export class ReplyStreamFilter {
   /** Everything shown so far. */
   get shown(): string {
     return this.#shown;
+  }
+
+  /**
+   * What has been shown past the parts whose model call ended normally: the
+   * shown text of a call that is still writing, or that broke off or was
+   * stopped. Empty when nothing of such a call was shown, and when what was
+   * shown is not the start of the reply. Text of a finished part that was
+   * held back at its end and shown later belongs to that part, and is not in
+   * this.
+   */
+  get shownOfUnfinishedCalls(): string {
+    const finished = splitProposalBlocks(this.#raw.slice(0, this.#finishedChars)).text.trim();
+    if (!this.#shown.startsWith(finished)) return "";
+    return this.#shown.slice(finished.length).trim();
   }
 
   /** The reply so far, before proposal blocks are taken out: parts trimmed, an empty line between. */

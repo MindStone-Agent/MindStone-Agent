@@ -35,6 +35,9 @@ URL="http://127.0.0.1:${GATEWAY_PORT}"
 STUB_LOG="${TEMP_RUNTIME}/stub.log"
 : >"${STUB_LOG}"
 mkdir -p "${TEMP_RUNTIME}/stub-pi-agent" "${TEMP_RUNTIME}/work"
+echo "the note says hello" >"${TEMP_RUNTIME}/work/note.txt"
+STUB_CTL="${TEMP_RUNTIME}/stub.ctl"
+echo '{}' >"${STUB_CTL}"
 fail() { echo "FAIL: $*" >&2; echo "--- stub log" >&2; cat "${STUB_LOG}" >&2 || true; echo "--- gateway log" >&2; tail -n 20 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
 
 WORK="${TEMP_RUNTIME}/work" python3 - <<'PY'
@@ -44,7 +47,7 @@ p = root / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": ["read"], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
@@ -53,7 +56,11 @@ PY
 # in all); any other question is answered at once. Each call is written down: when it starts, with the
 # user and assistant messages it was sent; when it has written its last word ("done"); or when the caller
 # closed the connection first ("cut", with how many words had been written).
-STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" node -e '
+# A question that starts with "tool" is a turn in two model calls, when the control file says
+# {"tools": true}: the first writes a sentence that ends in a backtick and calls the read tool; the
+# second, after the tool result, writes the 80 slow words, or with {"tools": true, "wait": true}
+# writes nothing for eight seconds. Without that in the control file such a question is answered at once.
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" WORK="${TEMP_RUNTIME}/work" node -e '
 const fs = require("fs");
 const log = (line) => fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(line) + "\n");
 require("http").createServer((req, res) => {
@@ -68,7 +75,16 @@ require("http").createServer((req, res) => {
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     res.writeHead(200, { "content-type": "text/event-stream" });
     const finish = () => { res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); log({ at: "done", asked }); };
-    if (!asked.startsWith("slow")) { res.write(chunk({ role: "assistant", content: "quick reply to: " + asked }, null)); finish(); return; }
+    let ctl = {}; try { ctl = JSON.parse(fs.readFileSync(process.env.STUB_CTL, "utf8")); } catch {}
+    const toolTurn = asked.startsWith("tool") && ctl.tools === true;
+    const afterTool = (Array.isArray(body.messages) ? body.messages : []).some((m) => m.role === "tool");
+    if (toolTurn && !afterTool) {
+      res.write(chunk({ role: "assistant", content: "I will read `note.txt`" }, null));
+      res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: process.env.WORK + "/note.txt" }) } }] }, null));
+      res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return;
+    }
+    if (toolTurn && ctl.wait === true) { const held = setTimeout(finish, 8000); res.on("close", () => clearTimeout(held)); return; }
+    if (!asked.startsWith("slow") && !toolTurn) { res.write(chunk({ role: "assistant", content: "quick reply to: " + asked }, null)); finish(); return; }
     let words = 0, over = false;
     const timer = setInterval(() => {
       words += 1;
@@ -88,7 +104,7 @@ if (!result.wrote) { console.error("could not register the stub provider: " + re
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 
-URL="${URL}" STUB_LOG="${STUB_LOG}" node --input-type=module <<'JS' || fail "a stopped turn (see above)"
+URL="${URL}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node --input-type=module <<'JS' || fail "a stopped turn (see above)"
 import fs from "node:fs";
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
 const U = (content) => ({ role: "user", content });
@@ -199,25 +215,55 @@ await streamedThenStopped("conv-same-2", [U("slow eight")], 12, async () => {
 });
 await logged("the stopped running request", (l) => l.at === "cut" && l.asked === "slow eight");
 if (await second !== want) fail("a waiting request was not answered whole after the running one on its conversation was stopped");
+// --- A turn in two model calls, stopped in the second: the first message and the tool result are in the
+// session already, so only the second call's shown text is added. The first message ends in a backtick,
+// which the stream holds back until more text comes; it still belongs to the first message.
+const ctl = (orders) => fs.writeFileSync(process.env.STUB_CTL, JSON.stringify(orders));
+const A = (content) => ({ role: "assistant", content });
+ctl({ tools: true });
+await streamedThenStopped("conv-tool", [U("tool one")], 4);
+await logged("the second call of a tool turn, stopped", (l) => l.at === "cut" && l.asked === "tool one");
+ctl({});
+reply = await answer("the message after a stopped tool turn", "conv-tool", [U("tool one"), U("next")]);
+const afterToolTurn = stubLog().find((l) => l.at === "start" && l.asked === "next" && l.seen[0] === "user:tool one");
+const cutPart = (afterToolTurn?.seen[2] ?? "").replace(/^assistant:/, "");
+if (afterToolTurn?.seen.length !== 4 || afterToolTurn.seen[1] !== "assistant:I will read `note.txt`" || !/^word1( word\d+)*$/.test(cutPart) || !allWords.startsWith(cutPart) || afterToolTurn.seen[3] !== "user:next") fail("after a tool turn stopped in its second call the model was sent " + JSON.stringify(afterToolTurn?.seen));
+
+// --- A streamed regenerate stopped after its first message was shown, while the second call had
+// written nothing yet: the shown message is the reply the client now holds, so the regenerate stands.
+// The reply it replaced is gone from what the model is sent, and nothing is added (the first message
+// is in the session whole).
+const r1 = await answer("a first turn", "conv-regen-tool", [U("first")]);
+const r2 = await answer("a second turn, answered at once", "conv-regen-tool", [U("first"), A(r1), U("tool two")]);
+ctl({ tools: true, wait: true });
+await streamedThenStopped("conv-regen-tool", [U("first"), A(r1), U("tool two")], 1);
+ctl({});
+await sleep(300);
+reply = await answer("the message after it", "conv-regen-tool", [U("first"), A(r1), U("tool two"), A("I will read `note.txt`"), U("after")]);
+const afterRegen = stubLog().find((l) => l.at === "start" && l.asked === "after");
+if (JSON.stringify(afterRegen?.seen) !== JSON.stringify(["user:first", "assistant:" + r1, "user:tool two", "assistant:I will read `note.txt`", "user:after"])) fail("after a streamed regenerate stopped past its first message the model was sent " + JSON.stringify(afterRegen?.seen) + " (the old reply was " + JSON.stringify(r2) + ")");
+
 // A streamed turn read to its end is not a stop.
 const full = await request("conv-full", [U("quick five")], { stream: true });
 const fullText = await full.text();
 if (!fullText.includes("quick reply to: quick five") || !fullText.trimEnd().endsWith("data: [DONE]")) fail("a streamed turn read to its end: " + JSON.stringify(fullText.slice(-200)));
 const cuts = stubLog().filter((l) => l.at === "cut").map((l) => l.asked).sort();
-if (JSON.stringify(cuts) !== JSON.stringify(["slow eight", "slow four", "slow one", "slow two"])) fail("model calls cut short: " + JSON.stringify(cuts));
+if (JSON.stringify(cuts) !== JSON.stringify(["slow eight", "slow four", "slow one", "slow two", "tool one"])) fail("model calls cut short: " + JSON.stringify(cuts));
 if (stubLog().some((l) => l.asked === "slow seven")) fail("a request that was stopped while it waited still reached the model");
 console.log("stop checks passed");
 JS
 
 # Each stop is in the gateway log, and only those.
 STOPS="$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log" || true)"
-[[ "${STOPS}" == "5" ]] || fail "expected 5 stops in the gateway log, found ${STOPS}"
+[[ "${STOPS}" == "7" ]] || fail "expected 7 stops in the gateway log, found ${STOPS}"
 
 # The part of a streamed reply that was shown is in the transcript as that turn's reply, marked as
-# stopped: one for each streamed turn that was stopped after text (slow one, slow four, slow eight).
+# stopped: one for each streamed turn that was stopped after text (slow one, slow four, slow eight, and
+# the two tool turns). The tool turn stopped in its second call holds both of its parts there.
 KEPT="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h '"stopped": \?true' {} + 2>/dev/null | grep -c '"role": \?"assistant"' || true)"
-[[ "${KEPT}" == "3" ]] || fail "expected 3 stopped replies in the transcripts, found ${KEPT}"
+[[ "${KEPT}" == "5" ]] || fail "expected 5 stopped replies in the transcripts, found ${KEPT}"
+find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h '"stopped": \?true' {} + | grep -q 'I will read `note.txt`\\n\\nword1' || fail "the transcript's stopped reply of the tool turn does not hold both parts"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "1" ]] || fail "expected one turn taken back (the stopped streamed regenerate that stands), found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 grep -q 'could not be kept in the session' "${TEMP_RUNTIME}/gateway.log" && fail "a stopped reply could not be kept in the session"
-grep -q 'conversation taken back' "${TEMP_RUNTIME}/gateway.log" && fail "going on after a stop took turns back"
 
 echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question and the shown part of the reply still in it, a turn in another conversation and another request on the same conversation are untouched, and a turn read to its end is not a stop"

@@ -937,12 +937,18 @@ export function rewindPiSession(sessionManager: unknown, request: unknown, reope
 /**
  * Request metadata key: a function the caller gives for a turn it may stop
  * (a streamed chat completion whose client can go away). Called once the
- * turn has been stopped, it returns the text of the cut model call that the
- * caller had already shown, or undefined. That text is then kept in the
- * session as the model's message: the runtime leaves a stopped message out of
- * what the model is sent next, and the client still shows it.
+ * turn has been stopped, it says what the caller had already shown, or
+ * returns undefined when the stop was not the caller's:
+ * - `cutCallText`: the shown text of the model call that was cut. It is kept
+ *   in the session as the model's message: the runtime leaves a stopped
+ *   message out of what the model is sent next, and the client still shows it.
+ * - `anyShown`: some of the reply was shown at all, from this call or from
+ *   messages the model had finished. The turn then stands (a regenerate or
+ *   edit is not put back): the client holds a reply for it.
  */
 export const PI_SESSION_STOPPED_REPLY_METADATA_KEY = "__mindstoneStoppedReply";
+
+export type PiSessionStoppedReply = { cutCallText: string; anyShown: boolean };
 
 type PiSessionMessageEntryLike = { type?: unknown; message?: Record<string, unknown> };
 
@@ -1446,27 +1452,28 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         // A stopped turn whose caller had shown some of the reply: that text stays, as the model's
         // message, and the turn stands as answered with it.
         const stoppedReplyOf = request.metadata?.[PI_SESSION_STOPPED_REPLY_METADATA_KEY];
-        let stoppedReply: string | undefined;
+        let stopped: PiSessionStoppedReply | undefined;
         if (request.signal?.aborted && typeof stoppedReplyOf === "function") {
           try {
-            const shown: unknown = stoppedReplyOf();
-            if (typeof shown === "string" && shown.trim()) stoppedReply = shown;
+            const told = stoppedReplyOf() as Partial<PiSessionStoppedReply> | undefined;
+            if (told && typeof told.cutCallText === "string" && typeof told.anyShown === "boolean") stopped = { cutCallText: told.cutCallText, anyShown: told.anyShown };
           } catch {
-            stoppedReply = undefined;
+            stopped = undefined;
           }
         }
-        let kept = false;
-        if (stoppedReply) {
+        if (stopped?.cutCallText.trim()) {
+          let kept = false;
           try {
-            kept = keepStoppedPiSessionReply(modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd), stoppedReply);
+            kept = keepStoppedPiSessionReply(modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd), stopped.cutCallText);
           } catch {
             kept = false;
           }
           if (!kept) console.warn("[mindstone] [chat] a stopped reply could not be kept in the session; the model will not be sent it");
         }
-        // Not answered (no text, an error, a stop with nothing kept): what was taken back for this turn
-        // is put back, once the session has written all it will.
-        if (kept) rewind.settle();
+        // A stopped turn of which something was shown stands: the client holds a reply for it. Otherwise,
+        // not answered (no text, an error, a stop before anything was shown): what was taken back for this
+        // turn is put back, once the session has written all it will.
+        if (stopped?.anyShown) rewind.settle();
         else rewind.undo();
       }
     }, { signal: request.signal });

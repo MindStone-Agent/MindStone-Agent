@@ -5752,10 +5752,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (runId) runManager.abort(runId);
     };
     res.on("close", onClientClose);
-    // A streamed turn that is stopped keeps what was shown (the client still shows it). How much of
-    // the shown text belongs to messages the model had finished: those are in the session already,
-    // and only what came after them, from the model call that was cut, is added to it.
-    let shownAtLastMessage = 0;
+    // A streamed turn that is stopped keeps what was shown (the client still shows it). Messages the
+    // model had finished are in the session already; only what was shown of the model call that was
+    // cut is added to it, and the filter knows which part of the shown text that is.
     const stoppedShown = (): string => (clientGone && live ? shown.shown.trim() : "");
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
@@ -5778,7 +5777,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         metadata: {
           ...metadata,
           model,
-          ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true, [PI_SESSION_STOPPED_REPLY_METADATA_KEY]: () => (clientGone ? shown.shown.slice(shownAtLastMessage).trim() : undefined) } : {}),
+          ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true, [PI_SESSION_STOPPED_REPLY_METADATA_KEY]: () => (clientGone ? { cutCallText: shown.shownOfUnfinishedCalls, anyShown: shown.shown.trim() !== "" } : undefined) } : {}),
           ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}),
         },
         identityFormation,
@@ -5792,7 +5791,6 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                 if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
                   endedOnFailure = event.failed;
-                  if (!event.failed && !clientGone) shownAtLastMessage = shown.shown.length;
                 } else {
                   endedOnFailure = false;
                   live.write(shown.push(event.text));
@@ -5818,7 +5816,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     res.off("close", onClientClose);
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
-    if (stoppedShown()) {
+    // (A route that came back whole stored its own reply: nothing is kept on top of it.)
+    if (stoppedShown() && !(routed.routed && routed.status === 200)) {
       keepStoppedReply();
       return;
     }
