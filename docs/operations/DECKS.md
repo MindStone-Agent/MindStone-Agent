@@ -76,7 +76,8 @@ your own slide master, put a folder named `brand` beside `compose.override.yml`,
 
 - your master as a `.pptx` (a `.potx` has to be saved as `.pptx` first);
 - files the service can read: it runs as uid 1000, so make the folder and files readable by that
-  user or by all. A folder it can't read stops the start;
+  user or by all. A folder it can't read stops the start, and so does a `brand.json` that is a
+  link to a file outside the folder (only the folder is mounted), so put the files themselves there;
 - `brand.json`:
 
 ```json

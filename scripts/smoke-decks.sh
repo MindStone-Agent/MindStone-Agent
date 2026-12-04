@@ -370,6 +370,15 @@ for keep in (False, True):
     if keep and not (b"KEPT-COMMENT" in everything and b"COMMENT-PERSON" in everything): bad.append("commented master, kept: the kept slide's comment or its author list is gone")
     if not keep and (b"KEPT-COMMENT" in everything or b"COMMENT-PERSON" in everything or b"AUTHOR-PERSON" in everything): bad.append("commented master, dropped: a comment or an author list is in the deck")
     for problem in dangling(made): bad.append(f"commented master, keep={keep}: a reference to a part that is gone: {problem}")
+# The same with a modern (2018-style) comment only: the kept slide keeps it and authors.xml.
+modern = Presentation(os.path.join(folder, "history.pptx"))
+modern_part = Part(PackURI("/ppt/comments/modernComment_100_1.xml"), "application/vnd.ms-powerpoint.comments+xml", modern.part.package, b'<?xml version="1.0" encoding="UTF-8"?><p188:cmLst xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main"><p188:cm id="{1}" authorId="{2}"><p188:txBody>MODERN-COMMENT</p188:txBody></p188:cm></p188:cmLst>')
+modern.slides[0].part.relate_to(modern_part, "http://schemas.microsoft.com/office/2018/10/relationships/comments")
+modern.save(os.path.join(folder, "modern.pptx"))
+json.dump({"template": "modern.pptx", "keep_template_slides": True}, open(os.path.join(folder, "brand.json"), "w"))
+made, _ = deck.build(one(bullets=["x"]), deck.load_brand(folder))
+everything = b"".join(zipfile.ZipFile(io.BytesIO(made)).read(n) for n in zipfile.ZipFile(io.BytesIO(made)).namelist())
+if not (b"MODERN-COMMENT" in everything and b"AUTHOR-PERSON" in everything): bad.append("modern-comment master, kept: the comment or authors.xml is gone")
 # A brand.json that is a link pointing nowhere inside the container stops the start; so does a brand path that is a file.
 linked_folder = os.environ["BRAND_DIR"] + "-dangling"; os.makedirs(linked_folder)
 os.symlink("/nowhere/brand.json", os.path.join(linked_folder, "brand.json"))
