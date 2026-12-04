@@ -188,10 +188,53 @@ const MCP_SCHEMA_KEYWORDS_NAMES = new Set(["required", "dependentRequired", "typ
 const MCP_SCHEMA_KEYWORDS_PLAIN = new Set([
   "description", "title", "format", "$schema", "nullable", "deprecated", "readOnly", "writeOnly",
   "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-  "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "minProperties", "maxProperties", "minContains", "maxContains",
+  "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "minContains", "maxContains",
 ]);
 /** Schemas a pinned schema may hold once its references are written out; far above what 16 KiB can hold without references. */
 const MCP_MAX_SCHEMA_NODES = 20000;
+/** References inside references: how far one may lead before it is refused. */
+const MCP_MAX_SCHEMA_REF_TRAIL = 64;
+/** The most alternatives one `anyOf`, `oneOf`, `allOf` or `prefixItems` may list. */
+const MCP_MAX_SCHEMA_ALTERNATIVES = 100;
+/**
+ * What the arguments of one call may hold. The agent runtime checks them
+ * against the pinned schema inside the gateway, and that check costs the
+ * schema's size times the number of values in the arguments; with the schema
+ * limited too, this bounds it. A value is an object, a list, or anything in one.
+ */
+export const MCP_MAX_ARGUMENT_VALUES = 500;
+export const MCP_MAX_ARGUMENT_BYTES = 256 * 1024;
+
+/** Why a call's arguments can't be used, or undefined when they can. Counts without recursion, and stops at the limit. */
+export function mcpArgumentsRefusal(args: unknown): string | undefined {
+  let values = 0;
+  const pending: unknown[] = [args];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    values += 1;
+    if (values > MCP_MAX_ARGUMENT_VALUES) return `the arguments hold more than ${MCP_MAX_ARGUMENT_VALUES} values (objects, lists and what is in them), the most one MCP tool call may carry; send less in one call`;
+    if (Array.isArray(value)) {
+      if (value.length > MCP_MAX_ARGUMENT_VALUES) return `the arguments hold a list of more than ${MCP_MAX_ARGUMENT_VALUES} items, the most one MCP tool call may carry; send less in one call`;
+      for (const item of value) pending.push(item);
+    } else if (typeof value === "object" && value !== null) {
+      let fields = 0;
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        fields += 1;
+        if (fields > MCP_MAX_ARGUMENT_VALUES) return `the arguments hold an object of more than ${MCP_MAX_ARGUMENT_VALUES} fields, the most one MCP tool call may carry; send less in one call`;
+        pending.push((value as Record<string, unknown>)[key]);
+      }
+    }
+  }
+  let bytes = 0;
+  try {
+    bytes = Buffer.byteLength(JSON.stringify(args) ?? "", "utf-8");
+  } catch {
+    return "the arguments can't be written as JSON";
+  }
+  if (bytes > MCP_MAX_ARGUMENT_BYTES) return `the arguments are larger than ${MCP_MAX_ARGUMENT_BYTES / 1024} KiB, the most one MCP tool call may carry`;
+  return undefined;
+}
 
 /** A server's description of a tool as it is pinned: unseen characters out, cut to the limit. The rest is the server's own words. */
 export function mcpPinnedDescription(description: string | undefined): string {
@@ -230,6 +273,16 @@ export function mcpPinnedDescription(description: string | undefined): string {
  *   every other object is built on.
  */
 export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
+  try {
+    return pinnedSchema(inputSchema);
+  } catch (error) {
+    if (error instanceof McpRegistryError) throw error;
+    // Whatever a schema does to the code that reads it (run it out of stack or memory, say), the tool is unusable, not the listing.
+    throw new McpRegistryError("that tool's input schema can't be read", "schema_invalid");
+  }
+}
+
+function pinnedSchema(inputSchema: unknown): Record<string, unknown> {
   if (typeof inputSchema !== "object" || inputSchema === null || Array.isArray(inputSchema) || (inputSchema as { type?: unknown }).type !== "object") {
     throw new McpRegistryError('that tool\'s input schema is not an object schema ("type": "object")', "schema_invalid");
   }
@@ -237,6 +290,10 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
     throw new McpRegistryError(message, "schema_invalid");
   };
   const isSchema = (value: unknown): boolean => typeof value === "boolean" || (typeof value === "object" && value !== null && !Array.isArray(value));
+  // In a list of alternatives and under a field name, "anything" and "nothing" are written as
+  // objects: the checker keeps what it has worked out for an object, and works a boolean out again
+  // for every value it meets.
+  const listed = (value: unknown, depth: number): unknown => (typeof value === "boolean" ? (value ? {} : { not: {} }) : schema(value, depth));
   const deeper = (depth: number): number => {
     if (depth >= MCP_MAX_SCHEMA_DEPTH) refuse("that tool's input schema is nested too deeply");
     return depth + 1;
@@ -263,7 +320,7 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
   const named = (value: object, depth: number): Record<string, unknown> =>
     Object.fromEntries(keysOf(value).map(([key, item]) => {
       if (!isSchema(item)) refuse(`that tool's input schema has a field, ${key.slice(0, 60)}, that is not described by a schema`);
-      return [key, schema(item, deeper(depth))];
+      return [key, listed(item, deeper(depth))];
     }));
   // One schema: only the keywords listed above, each read as what it is.
   const schema = (value: unknown, depth: number): unknown => {
@@ -279,7 +336,8 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
         if (isSchema(item)) out.push([key, schema(item, deeper(depth))]);
         else if (key === "items" && Array.isArray(item) && item.every(isSchema)) out.push([key, item.map((each) => schema(each, deeper(depth)))]);
       } else if (MCP_SCHEMA_KEYWORDS_LIST.has(key)) {
-        if (Array.isArray(item) && item.every(isSchema)) out.push([key, item.map((each) => schema(each, deeper(depth)))]);
+        if (Array.isArray(item) && item.length > MCP_MAX_SCHEMA_ALTERNATIVES) refuse(`that tool's input schema lists more than ${MCP_MAX_SCHEMA_ALTERNATIVES} alternatives in one ${key}`);
+        if (Array.isArray(item) && item.every(isSchema)) out.push([key, item.map((each) => listed(each, deeper(depth)))]);
       } else if (MCP_SCHEMA_KEYWORDS_NAMED.has(key)) {
         if (typeof item === "object" && item !== null && !Array.isArray(item)) out.push([key, named(item, deeper(depth))]);
       } else if (MCP_SCHEMA_KEYWORDS_DATA.has(key)) {
@@ -327,36 +385,56 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
     return at;
   };
   // The schema with every reference replaced by what it points at, and the definitions left out.
+  // The write-out is stopped as soon as it is too large, by count and by size: a definition used
+  // many times is small where it is written and large once it is written out.
   let nodes = 0;
+  let bytes = 0;
+  const ownBytes = new WeakMap<object, number>();
+  const tooLarge = (): never => {
+    throw new McpRegistryError("that tool's input schema is too large once its references are written out", "schema_too_large");
+  };
   const writtenOut = (root: unknown, value: unknown, trail: readonly string[]): unknown => {
     if (typeof value === "boolean") return value;
     nodes += 1;
-    if (nodes > MCP_MAX_SCHEMA_NODES) throw new McpRegistryError("that tool's input schema is too large once its references are written out", "schema_too_large");
+    if (nodes > MCP_MAX_SCHEMA_NODES) tooLarge();
+    let own = ownBytes.get(value as object);
+    if (own === undefined) {
+      own = 2;
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        own += key.length + 4;
+        const isChild = key === "$defs" || key === "definitions" || MCP_SCHEMA_KEYWORDS_ONE.has(key) || MCP_SCHEMA_KEYWORDS_LIST.has(key) || MCP_SCHEMA_KEYWORDS_NAMED.has(key);
+        if (!isChild) own += JSON.stringify(item)?.length ?? 0;
+      }
+      ownBytes.set(value as object, own);
+    }
+    bytes += own;
+    if (bytes > 2 * MCP_MAX_SCHEMA_BYTES) tooLarge();
     const each = (item: unknown): unknown => writtenOut(root, item, trail);
-    const own: Array<[string, unknown]> = [];
+    const kept: Array<[string, unknown]> = [];
     let target: unknown;
     let refers = false;
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
       if (key === "$ref") {
         const ref = item as string;
         if (trail.includes(ref)) refuse("that tool's input schema refers to itself, which can't be used");
+        if (trail.length >= MCP_MAX_SCHEMA_REF_TRAIL) refuse("that tool's input schema has references inside references, too many deep");
         target = writtenOut(root, pointedAt(root, ref), [...trail, ref]);
         refers = true;
       } else if (key === "$defs" || key === "definitions") {
         continue;
       } else if (MCP_SCHEMA_KEYWORDS_ONE.has(key)) {
-        own.push([key, Array.isArray(item) ? item.map(each) : each(item)]);
+        kept.push([key, Array.isArray(item) ? item.map(each) : each(item)]);
       } else if (MCP_SCHEMA_KEYWORDS_LIST.has(key)) {
-        own.push([key, (item as unknown[]).map(each)]);
+        kept.push([key, (item as unknown[]).map(each)]);
       } else if (MCP_SCHEMA_KEYWORDS_NAMED.has(key)) {
-        own.push([key, Object.fromEntries(Object.entries(item as Record<string, unknown>).map(([name, entry]) => [name, each(entry)]))]);
+        kept.push([key, Object.fromEntries(Object.entries(item as Record<string, unknown>).map(([name, entry]) => [name, each(entry)]))]);
       } else {
-        own.push([key, item]);
+        kept.push([key, item]);
       }
     }
-    if (!refers) return Object.fromEntries(own);
+    if (!refers) return Object.fromEntries(kept);
     // A reference with other keywords beside it means both hold.
-    return own.length === 0 ? target : { allOf: [target, Object.fromEntries(own)] };
+    return kept.length === 0 ? target : { allOf: [target, Object.fromEntries(kept)] };
   };
   const first = schema(inputSchema, 0);
   // Cleaned once more after the references are written out, so that the limits hold for what is

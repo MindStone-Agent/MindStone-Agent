@@ -14,6 +14,7 @@ import {
   MCP_MAX_CALLS_PER_SESSION,
   McpClientError,
   frameMcpResult,
+  mcpArgumentsRefusal,
   mcpCallTool,
   mcpPinnedToolIsIntact,
   parseEnterpriseUrl,
@@ -30,6 +31,8 @@ type PiToolDefinition = {
   label: string;
   description: string;
   parameters: unknown;
+  /** Called with a call's arguments before the runtime checks them against `parameters`; a throw ends the call as an error. */
+  prepareArguments?(args: unknown): unknown;
   execute(toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<PiToolResult>;
 };
 
@@ -92,6 +95,14 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
         label: `${server.id}: ${tool.name}`,
         description: `A tool of the MCP server "${server.id}", an outside system. ${tool.description}`.trim(),
         parameters: tool.inputSchema,
+        // The runtime checks the arguments against the schema inside the gateway, at a cost of the
+        // schema's size times the values in the arguments. This runs first and bounds the second.
+        prepareArguments: (args) => {
+          const why = mcpArgumentsRefusal(args);
+          if (!why) return args;
+          options.onCall?.({ server: server.id, tool: tool.name, outcome: "refused", reason: "arguments", ms: 0 });
+          throw new Error(`Not called: ${why}.`);
+        },
         execute: async (_toolCallId, params, signal) => {
           const started = Date.now();
           const done = (outcome: "ok" | "tool_error" | "refused" | "failed", reason?: string) => {

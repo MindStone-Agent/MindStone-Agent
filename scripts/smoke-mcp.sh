@@ -288,7 +288,7 @@ DATA="${DATA}" STUB_LOG="${STUB_LOG}" STUB="${STUB}" SERVER_TOKEN="${SERVER_TOKE
 import fs from "node:fs";
 import { mcpExtensionFactory } from "./packages/mindstone-gateway/dist/mcp-extension.js";
 import { mcpOwnerExtension } from "./packages/mindstone-gateway/dist/index.js";
-import { createSseResponseReader, frameMcpResult, mcpCallTool, mcpListTools, mcpPinnedToolIsIntact, mcpSchemaHash, pinMcpTool, mcpToolPreview, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js";
+import { createSseResponseReader, frameMcpResult, mcpArgumentsRefusal, mcpCallTool, mcpListTools, mcpPinnedToolIsIntact, mcpSchemaHash, pinMcpTool, mcpToolPreview, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js";
 const paths = { dataDir: process.env.DATA };
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
 const readSecret = (name) => { try { return fs.readFileSync(process.env.DATA + "/secrets/" + name, "utf8").trim() || undefined; } catch { return undefined; } };
@@ -313,6 +313,14 @@ let started = Date.now();
 out = (await tools.get("mcp_stub_hang").execute("4", {})).content[0].text;
 if (!out.includes("answered") || Date.now() - started > 5000) fail("an open stream held the call for " + (Date.now() - started) + " ms: " + out);
 if (events.map((e) => e.outcome).join(",") !== "ok,ok,ok,ok" || events.some((e) => "arguments" in e || "result" in e || "text" in e)) fail("calls are not reported by outcome only: " + JSON.stringify(events));
+// The arguments are looked at before the runtime checks them against the schema: a call that holds
+// too much is refused there, recorded, and never sent.
+if (typeof echo.prepareArguments !== "function") fail("the tool has nothing that looks at its arguments before they are checked");
+const fine = { text: "n", list: Array.from({ length: 400 }, (_, i) => i) };
+if (echo.prepareArguments(fine) !== fine) fail("ordinary arguments were not passed on as they are");
+let refusedCall; try { echo.prepareArguments({ list: Array.from({ length: 600 }, () => 0) }); } catch (error) { refusedCall = error; }
+if (!/^Not called: the arguments hold/.test(refusedCall?.message ?? "") || events.at(-1)?.outcome !== "refused" || events.at(-1)?.reason !== "arguments" || sent() !== 4) fail("a call with too many values was not refused before the check: " + refusedCall?.message + " " + JSON.stringify(events.at(-1)) + " sent " + sent());
+events.pop();
 // The call cap: 20 a session are sent and answered; the 21st is not sent.
 for (let i = 0; i < 16; i += 1) { out = await echo.execute("c" + i, { text: "n" + i }); if (!out.content[0].text.includes("echo: n" + i)) fail("call " + (i + 5) + " of 20 did not go through: " + JSON.stringify(out)); }
 if (sent() !== 20 || events.length !== 20 || events.some((e) => e.outcome !== "ok")) fail("20 calls should have been sent and answered, the stub saw " + sent());
@@ -484,6 +492,7 @@ const plain = {
   fixed: { const: { pattern: "*", properties: { a: 1 }, list: [1, "two", { three: 3 }] } },
   pair: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }], items: false },
   triple: { type: "array", items: [{ type: "string" }, true, { type: "number" }], contains: { type: "string" }, minContains: 1, maxContains: 2 },
+  open: { type: "object", additionalProperties: true, not: false },
   cond: { if: { type: "string" }, then: { minLength: 1 }, else: true },
   bag: { type: "object", additionalProperties: { type: "string" }, minProperties: 0, maxProperties: 9, dependentRequired: { pattern: ["flags"] }, dependentSchemas: { pattern: { required: ["flags"] } } },
   flag: { type: "boolean", nullable: true, deprecated: false, readOnly: false, writeOnly: false },
@@ -499,7 +508,7 @@ const ordinary = { ...head, properties: { ...plain,
   },
   $defs: { Tag, Pair: { type: "object", properties: { left: { $ref: "#/$defs/Tag" }, right: { $ref: "#/$defs/Tag" } } } }, definitions: { "old name/one": { type: "number" } } };
 const ordinaryPinnedAs = { ...head, properties: { ...plain,
-    tags: { type: "array", items: Tag, minItems: 0, maxItems: 5, uniqueItems: true },
+    tags: { type: "array", items: Tag, minItems: 0, maxItems: 5 },
     either: { anyOf: [{ type: "string" }, { type: "number" }], oneOf: [{ type: "string" }, { type: "number" }], allOf: [{}], not: { type: "null" } },
     again: queryField,
     described: { allOf: [Tag, { description: "One tag." }] },
@@ -511,6 +520,55 @@ if (JSON.stringify(ordinaryPreview.inputSchema) !== JSON.stringify(ordinaryPinne
 const ordinaryPinned = pinMcpTool({ registry: { servers: [] }, serverId: "s", tool: { name: "o", description: "d", inputSchema: ordinary }, expectedHash: ordinaryPreview.schemaHash, allowedBy: "smoke", now: "2026-01-01T00:00:00.000Z" });
 if (!mcpPinnedToolIsIntact("s", JSON.parse(JSON.stringify(ordinaryPinned)))) fail("an ordinary pinned tool is not given to a turn");
 if (JSON.stringify(mcpToolPreview({ name: "o", description: "d", inputSchema: ordinaryPreview.inputSchema }).inputSchema) !== JSON.stringify(ordinaryPinnedAs)) fail("what is pinned does not pin to itself");
+// What the arguments of one call may hold: 500 values and 256 KiB, counted without recursion.
+const values = (n) => Array.from({ length: n }, () => 0);
+for (const [label, args, refused] of [
+  ["499 items in a list (500 values)", values(499), false],
+  ["500 items in a list (501 values)", values(500), true],
+  ["a few values", { query: "x", tags: ["a", "b"], deep: { a: { b: [1, 2, { c: null }] } } }, false],
+  ["nothing", undefined, false],
+  ["250 objects of one field", Array.from({ length: 250 }, () => ({ p: null })), true],
+  ["249 objects of one field (499 values)", Array.from({ length: 249 }, () => ({ p: null })), false],
+  ["an object of 600 fields", Object.fromEntries(values(600).map((_, i) => ["k" + i, 0])), true],
+  ["a list of a million items", values(1000000), true],
+  ["lists inside lists, 100,000 deep", (() => { let v = []; for (let i = 0; i < 100000; i += 1) v = [v]; return v; })(), true],
+  ["one string of 200 KiB", { text: "x".repeat(200 * 1024) }, false],
+  ["one string of 300 KiB", { text: "x".repeat(300 * 1024) }, true],
+]) {
+  const why = mcpArgumentsRefusal(args);
+  if ((why !== undefined) !== refused) fail("arguments with " + label + " were " + (why === undefined ? "accepted" : "refused: " + why));
+}
+// "Anything" and "nothing" are written as objects in a list of alternatives and under a field name,
+// and kept as they are where one schema stands alone.
+const booleans = mcpToolPreview({ name: "b", description: "d", inputSchema: { type: "object", properties: { any: true, none: false, pick: { anyOf: [true, false], oneOf: [false], allOf: [true], prefixItems: [false, true], items: false, additionalProperties: true, not: false } }, additionalProperties: false } }).inputSchema;
+if (JSON.stringify(booleans) !== JSON.stringify({ type: "object", properties: { any: {}, none: { not: {} }, pick: { anyOf: [{}, { not: {} }], oneOf: [{ not: {} }], allOf: [{}], prefixItems: [{ not: {} }, {}], items: false, additionalProperties: true, not: false } }, additionalProperties: false })) fail("booleans are not written as objects where the checker works them out again: " + JSON.stringify(booleans));
+// A list of alternatives holds 100 at most; uniqueItems is left out.
+for (const key of ["anyOf", "oneOf", "allOf", "prefixItems"]) {
+  if (refuseWhy({ type: "object", properties: { q: { [key]: Array.from({ length: 100 }, () => ({ type: "null" })) } } }) !== "pinned") fail("100 alternatives in one " + key + " are refused");
+  if (!/more than 100 alternatives/.test(refuseWhy({ type: "object", properties: { q: { [key]: Array.from({ length: 101 }, () => ({ type: "null" })) } } }))) fail("101 alternatives in one " + key + " are not refused: " + refuseWhy({ type: "object", properties: { q: { [key]: Array.from({ length: 101 }, () => false) } } }).slice(0, 80));
+}
+if ("uniqueItems" in mcpToolPreview({ name: "u", description: "d", inputSchema: { type: "object", properties: { a: { type: "array", uniqueItems: true } } } }).inputSchema.properties.a) fail("uniqueItems is kept");
+// Writing references out is stopped as soon as the result is too large, and whatever a schema does
+// to the code that reads it, the answer is that the tool is unusable.
+const many = (uses, definition) => ({ type: "object", $defs: { big: definition }, properties: Object.fromEntries(Array.from({ length: uses }, (_, i) => ["p" + i, { $ref: "#/$defs/big" }])) });
+const blownAt = process.hrtime.bigint();
+const blown = refuseWhy(many(9900, { enum: Array.from({ length: 4000 }, (_, i) => "value " + i) }));
+const blownMs = Number(process.hrtime.bigint() - blownAt) / 1e6;
+if (!/^schema_too_large: .*too large once its references are written out/.test(blown)) fail("a definition with a long list, used 9,900 times, is not refused as too large: " + blown.slice(0, 120));
+if (blownMs > 2000) fail("refusing it took " + Math.round(blownMs) + " ms: the write-out was not stopped early");
+if (!/^schema_too_large/.test(refuseWhy(many(80, { type: "string", description: "x".repeat(250), enum: ["a", "b", "c"] })))) fail("a small schema that is over 16 KiB once written out is not refused as too large");
+if (refuseWhy(many(30, { type: "string", description: "x".repeat(250), enum: ["a", "b", "c"] })) !== "pinned") fail("a schema that is under 16 KiB once written out is refused: " + refuseWhy(many(30, { type: "string", description: "x".repeat(250), enum: ["a", "b", "c"] })));
+if (refuseWhy({ type: "object", properties: { q: { type: "string" } }, $defs: Object.fromEntries(Array.from({ length: 400 }, (_, i) => ["unused" + i, { type: "string", description: "x".repeat(80) }])) }) !== "pinned") fail("definitions nobody refers to count against the size limit");
+const chain = (links) => ({ type: "object", $defs: Object.fromEntries(Array.from({ length: links }, (_, i) => ["d" + i, i === links - 1 ? { type: "string" } : { $ref: "#/$defs/d" + (i + 1) }])), properties: { q: { $ref: "#/$defs/d0" } } });
+if (refuseWhy(chain(60)) !== "pinned") fail("a chain of 60 references is refused: " + refuseWhy(chain(60)));
+if (!/references inside references/.test(refuseWhy(chain(70)))) fail("a chain of 70 references is not refused for that: " + refuseWhy(chain(70)));
+if (!/^schema_invalid/.test(refuseWhy(chain(6000)))) fail("a chain of 6,000 references is not refused as unusable: " + refuseWhy(chain(6000)).slice(0, 100));
+let nestedTooFar = { type: "string" }; for (let i = 0; i < 20000; i += 1) nestedTooFar = { not: nestedTooFar };
+if (!/^schema_invalid/.test(refuseWhy({ type: "object", properties: { q: nestedTooFar } }))) fail("a schema nested 20,000 deep is not refused as unusable");
+// A pointer into a list of schemas, a name with an escape in it, and a pointer that is not one.
+const pointers = mcpToolPreview({ name: "p", description: "d", inputSchema: { type: "object", $defs: { "~1": { type: "integer" }, "/": { type: "boolean" } }, properties: { t: { type: "array", items: [{ type: "string" }, { type: "number" }] }, second: { $ref: "#/properties/t/items/1" }, tilde: { $ref: "#/$defs/~01" }, slash: { $ref: "#/$defs/~1" } } } }).inputSchema.properties;
+if (JSON.stringify([pointers.second, pointers.tilde, pointers.slash]) !== JSON.stringify([{ type: "number" }, { type: "integer" }, { type: "boolean" }])) fail("pointers are not followed as written: " + JSON.stringify(pointers));
+for (const ref of ["zz$defs/a", "12properties/q", "$defs/a", "/$defs/a", ""]) if (!/points outside the schema/.test(refuseWhy({ type: "object", $defs: { a: { type: "string" } }, properties: { q: { type: "string" }, r: { $ref: ref } } }))) fail("a $ref that is no pointer into the schema is not refused: " + JSON.stringify(ref));
 // The limit on nesting holds for what is pinned: 12 levels pin, 13 do not, counted in schemas, in data, and after references are written out.
 const nest = (levels, wrap, inner) => Array.from({ length: levels }).reduce((within) => wrap(within), inner);
 const itemsDeep = (levels) => ({ type: "object", properties: { q: nest(levels, (within) => ({ type: "array", items: within }), { type: "string" }) } });
