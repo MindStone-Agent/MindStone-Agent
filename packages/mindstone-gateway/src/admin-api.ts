@@ -389,6 +389,7 @@ export const EDITABLE_SECTIONS = [
   "packs",
   "personas",
   "routing",
+  "sandbox",
   "session",
   "skills",
   "workflows",

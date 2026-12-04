@@ -564,7 +564,7 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 
     # The commands that delete what the installer created, and nothing else.
     function Show-DeleteCommand([string]$Project, [bool]$MongoInVolume) {
-        $volumes = "${Project}_gateway-runtime ${Project}_pi-agent ${Project}_pi-sessions ${Project}_console-data ${Project}_meili-data"
+        $volumes = "${Project}_gateway-runtime ${Project}_pi-agent ${Project}_pi-sessions ${Project}_console-data ${Project}_meili-data ${Project}_sandbox-token"
         if ($MongoInVolume) { $volumes += " ${Project}_$MongoVolume" }
         $dirQ = Format-Quoted $S.InstallDir
         $files = (($CreatedFiles | ForEach-Object { Format-Quoted $_ }) -join ', ')

@@ -25,7 +25,7 @@ import {
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
-import { getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import type { MindStoneConfig } from "../config/types.js";
@@ -388,7 +388,40 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const gatewayTools = piSessionSafety.builtinTools.gateway;
     const localTools = piSessionSafety.builtinTools.local;
     const externalChannels = configuredConnectorIds(config).filter((id) => id !== "loopback");
-    if (gatewayTools.length === 0) {
+    // Sandbox mode (#218): the owner's built-ins run in the sandbox container; other turns get none.
+    const sandboxOn = config?.sandbox?.enabled === true;
+    if (sandboxOn) {
+      const configured = config?.routing?.pi?.gatewayBuiltinTools;
+      const sandboxTools = configured === undefined ? [...PI_ENABLEABLE_BUILTIN_TOOL_NAMES] : enabledPiBuiltinTools(configured);
+      const url = env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080";
+      const tokenFile = env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+      let tokenProblem: string | undefined;
+      if (!tokenFile) tokenProblem = "no token file: MINDSTONE_SANDBOX_TOKEN_FILE is not set in the gateway's environment (the Docker stack sets it)";
+      else {
+        try {
+          if (readFileSync(tokenFile, "utf8").trim().length < 32) tokenProblem = `the token in ${tokenFile} is too short`;
+        } catch (error) {
+          tokenProblem = `${tokenFile} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`;
+        }
+      }
+      check(
+        checks,
+        tokenProblem ? "fail" : "pass",
+        "sandbox.token",
+        tokenProblem ? "Sandbox is on but its token can't be used: sandbox turns are refused" : "Sandbox token is readable",
+        tokenProblem ?? tokenFile,
+      );
+      check(
+        checks,
+        "info",
+        "sandbox.tools",
+        "Sandbox is on: the owner's gateway turns run these built-ins in the sandbox, other gateway turns get none",
+        `${sandboxTools.join(", ") || "none"} at ${url}`,
+      );
+    }
+    if (sandboxOn) {
+      check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway built-ins run in the sandbox only", "sandbox.enabled is true");
+    } else if (gatewayTools.length === 0) {
       check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway turns have no Pi built-in tools", "routing.pi.gatewayBuiltinTools is empty");
     } else if (externalChannels.length > 0) {
       check(

@@ -314,11 +314,13 @@ memory|{"embeddingProvider":"openai:text-embedding-3-small"}|a new embedding pro
 routing|{"pi":{"builtinTools":["bash"]}}|Pi built-in tools
 routing|{"pi":{"gatewayBuiltinTools":["bash"]}}|Pi built-in tools for gateway turns
 routing|{"pi":{"trustProjectResources":true}}|loading the workspace's Pi resources
+sandbox|{"enabled":true}|turning the sandbox on
+sandbox|{"url":"http://attacker.example.test:8080"}|pointing the sandbox elsewhere
 agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
 personas|{"active":"../x"}|a persona id with a path
 workspace|{"root":"/"}|workspace
 CASES
-grep -q 'attacker\|mallory\|"bash"\|trustProjectResources\|includeNonOwner\|/etc/passwd\|"bob"\|tg.token' "${CONFIG}" && { echo "a refused patch was written" >&2; exit 1; }
+grep -q 'attacker\|mallory\|"bash"\|"sandbox"\|trustProjectResources\|includeNonOwner\|/etc/passwd\|"bob"\|tg.token' "${CONFIG}" && { echo "a refused patch was written" >&2; exit 1; }
 expect "$(patch routing '{"mode":"bogus"}')" 422 "an invalid change"
 grep -q '"bogus"' "${CONFIG}" && { echo "an invalid patch was written" >&2; exit 1; }
 # Malformed patches.
