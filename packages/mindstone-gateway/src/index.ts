@@ -33,7 +33,8 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
-import { FILE_ID, contentDisposition, fileLink, formatSize, readStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
+import { FILE_ID, contentDisposition, fileLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
+import { pipeline } from "node:stream";
 import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
@@ -710,6 +711,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
     },
     // Files out (#219): a file an allowed tool returned is stored; the model reads the gateway's line.
     storeFile: (file, from) => {
+      let storedId: string | undefined;
       try {
         const meta = storeFileBytes({
           dataDir: paths.dataDir,
@@ -721,9 +723,13 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
           ttlHours: fileTtlHours(paths),
           maxBytes: MCP_MAX_FILE_BYTES,
         });
+        storedId = meta.id;
+        const line = `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)} (the user downloads it from the MindStone Console; the link expires ${meta.expiresAt})`;
         auditStoredFile(paths, meta, { source: "mcp", server: from.server, tool: from.tool }, turn);
-        return { ok: true, line: `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)} (the user downloads it from the MindStone Console; the link expires ${meta.expiresAt})` };
+        return { ok: true, line };
       } catch (error) {
+        // Nothing stays stored that the model wasn't told about.
+        if (storedId) removeStoredFile(paths.dataDir, storedId);
         return { ok: false, reason: error instanceof Error ? error.message : "it could not be stored" };
       }
     },
@@ -767,8 +773,15 @@ function sandboxShareFile(paths: MindStoneRuntimePaths, turn: GatewayTurnInfo): 
       ttlHours: fileTtlHours(paths),
       maxBytes: SANDBOX_SHARE_MAX_BYTES,
     });
+    let line: string;
+    try {
+      line = `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)}`;
+    } catch (error) {
+      removeStoredFile(paths.dataDir, meta.id);
+      throw error;
+    }
     auditStoredFile(paths, meta, { source: "sandbox" }, turn);
-    return { line: `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)}`, expiresAt: meta.expiresAt };
+    return { line, expiresAt: meta.expiresAt };
   };
 }
 
@@ -2560,11 +2573,6 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 404, { ok: false, error: "no such file, or it has expired" });
       return;
     }
-    try {
-      appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "file_downloaded", id, name: stored.meta.name, size: stored.meta.size, sha256: stored.meta.sha256 });
-    } catch {
-      // An audit line that can't be written doesn't stop the download.
-    }
     res.writeHead(200, {
       "content-type": stored.meta.type,
       "content-length": String(stored.meta.size),
@@ -2574,7 +2582,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       "cache-control": "no-store",
       "x-mindstone-file-sha256": stored.meta.sha256,
     });
-    createReadStream(stored.path).on("error", () => res.destroy()).pipe(res);
+    try {
+      appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "file_downloaded", id, name: stored.meta.name, size: stored.meta.size, sha256: stored.meta.sha256 });
+    } catch {
+      // An audit line that can't be written doesn't stop the download.
+    }
+    // pipeline closes the file if the client goes away.
+    pipeline(createReadStream(stored.path), res, () => undefined);
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/mcp") {

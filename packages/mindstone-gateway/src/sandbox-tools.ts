@@ -37,6 +37,8 @@ export type PiSessionSandboxOptions = {
 
 /** The largest sandbox file share_file takes (#219). It streams to disk, never held whole. */
 export const SANDBOX_SHARE_MAX_BYTES = 50 * 1024 * 1024;
+/** share_file calls one turn may make (#219). */
+export const SANDBOX_SHARE_MAX_PER_TURN = 5;
 
 type BashOperations = {
   exec: (command: string, cwd: string, options: { onData: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; env?: unknown }) => Promise<{ exitCode: number | null }>;
@@ -294,6 +296,7 @@ function createShareFileTool(input: {
   openRead: (path: string, signal?: AbortSignal) => Promise<AsyncIterable<Uint8Array>>;
   shareFile: NonNullable<PiSessionSandboxOptions["shareFile"]>;
 }): PiToolDefinition {
+  let shared = 0;
   return {
     name: "share_file",
     label: "share_file",
@@ -307,6 +310,8 @@ function createShareFileTool(input: {
     execute: async (_toolCallId: unknown, params: unknown, signal?: AbortSignal) => {
       const raw = typeof (params as { path?: unknown } | undefined)?.path === "string" ? (params as { path: string }).path : "";
       if (!raw.trim()) throw new Error("share_file needs the file's path");
+      if (shared >= SANDBOX_SHARE_MAX_PER_TURN) throw new Error(`this turn has already shared ${SANDBOX_SHARE_MAX_PER_TURN} files, the most allowed`);
+      shared += 1;
       const home = raw === "~" || raw.startsWith("~/") ? SANDBOX_WORKSPACE_ROOT + raw.slice(1) : raw;
       const path = posix.resolve(input.cwd, home);
       const stream = await input.openRead(path, signal);

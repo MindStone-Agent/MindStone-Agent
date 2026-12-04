@@ -67,7 +67,9 @@ export function sanitizeFileName(raw: unknown): string {
     // not a URL: used as it is
   }
   name = name.split(/[\\/]/).pop() ?? "";
-  name = name.normalize("NFC").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").replace(/["<>|:*?]/g, "_").trim();
+  // A lone surrogate (half of a character) can't be percent-encoded: dropped, as are control,
+  // format and separator characters.
+  name = name.replace(/[\p{Cs}]/gu, "").normalize("NFC").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").replace(/["<>|:*?]/g, "_").trim();
   name = name.replace(/^\.+/, "");
   const dot = name.lastIndexOf(".");
   let stem = dot > 0 ? name.slice(0, dot) : name;
@@ -78,7 +80,9 @@ export function sanitizeFileName(raw: unknown): string {
   }
   stem = stem.replace(/\.+$/, "").trim() || "file";
   const room = MAX_NAME_CHARS - ext.length - 1;
-  if (stem.length > room) stem = stem.slice(0, room);
+  // Cut on whole characters, never inside one.
+  const chars = Array.from(stem);
+  if (chars.length > room) stem = chars.slice(0, room).join("");
   return `${stem}.${ext}`;
 }
 
@@ -204,6 +208,15 @@ export function storeFileBytes(input: StoreInput & { bytes: Buffer }): StoredFil
   }
 }
 
+/** Waits for a backed-up stream to drain or close, removing both listeners either way. */
+function drainOrClose(out: NodeJS.WritableStream): Promise<void> {
+  return new Promise<void>((done) => {
+    const finish = () => { out.removeListener("drain", finish); out.removeListener("close", finish); done(); };
+    out.once("drain", finish);
+    out.once("close", finish);
+  });
+}
+
 /** Stores a stream (a sandbox file) to disk as it arrives, refusing it past maxBytes. */
 export async function storeFileStream(input: StoreInput & { stream: Readable | AsyncIterable<Uint8Array> }): Promise<StoredFileMeta> {
   const entry = newEntry(input);
@@ -220,7 +233,7 @@ export async function storeFileStream(input: StoreInput & { stream: Readable | A
         if (size > input.maxBytes) throw new Error(`the file is larger than ${formatSize(input.maxBytes)}`);
         if (streamError) throw streamError;
         hash.update(part);
-        if (!out.write(part)) await new Promise<void>((drained) => { out.once("drain", () => drained()); out.once("close", () => drained()); });
+        if (!out.write(part)) await drainOrClose(out);
       }
       out.end();
       await closed;
@@ -250,4 +263,9 @@ export function readStoredFile(dataDir: string, id: string, now = Date.now()): {
     return undefined;
   }
   return { meta, path };
+}
+
+/** Removes one stored file (a store whose follow-up failed, so nothing half-reported stays). */
+export function removeStoredFile(dataDir: string, id: string): void {
+  if (FILE_ID.test(id)) rmSync(join(filesDir(dataDir), id), { recursive: true, force: true });
 }

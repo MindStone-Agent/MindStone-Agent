@@ -98,20 +98,21 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
     if (typeof api.registerTool !== "function") return;
     const callTool = options.callTool ?? mcpCallTool;
     let calls = 0;
-    let filesStored = 0;
+    // Every file this turn tries to store counts, kept or not, so a file that fails can't buy another try.
+    let fileAttempts = 0;
     /** The gateway's own lines for the files a result carried: stored, or why not. */
     const fileLines = (result: { files?: McpResultFile[]; fileRefusals?: string[] }, from: { server: string; tool: string }): string[] => {
       const lines: string[] = [];
+      let overCap = 0;
       for (const file of result.files ?? []) {
-        if (!options.storeFile) lines.push("[a file was returned; files aren't kept here]");
-        else if (filesStored >= MCP_MAX_FILES_PER_SESSION) lines.push(`[a file was returned and not kept: this turn has already stored ${MCP_MAX_FILES_PER_SESSION} files, the most allowed]`);
-        else {
-          const stored = options.storeFile(file, from);
-          if (stored.ok) { filesStored += 1; lines.push(stored.line); }
-          else lines.push(`[a file was returned and not kept: ${stored.reason}]`);
-        }
+        if (!options.storeFile) { lines.push("[a file was returned; files aren't kept here]"); break; }
+        if (fileAttempts >= MCP_MAX_FILES_PER_SESSION) { overCap += 1; continue; }
+        fileAttempts += 1;
+        const stored = options.storeFile(file, from);
+        lines.push(stored.ok ? stored.line : `[a file was returned and not kept: ${stored.reason}]`);
       }
-      for (const reason of result.fileRefusals ?? []) lines.push(`[a file was returned and not kept: ${reason}]`);
+      if (overCap) lines.push(`[${overCap} more file${overCap === 1 ? " was" : "s were"} returned and not kept: this turn has already handled ${MCP_MAX_FILES_PER_SESSION} files, the most allowed]`);
+      for (const reason of (result.fileRefusals ?? []).slice(0, 5)) lines.push(`[a file was returned and not kept: ${reason}]`);
       return lines;
     };
     for (const { server, tool } of mcpToolsToRegister(options.paths)) {
@@ -163,8 +164,11 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
             // A file in the result is stored by the gateway; the model reads the gateway's line about it,
             // never the bytes (#219). A tool error keeps nothing.
             const lines = result.isError ? [] : fileLines(result, { server: server.id, tool: tool.name });
-            const body = lines.length ? [result.text, ...lines].filter(Boolean).join("\n") : result.text;
-            return text(frameMcpResult(server.id, tool.name, body, result.isError), { server: server.id, tool: tool.name, isError: result.isError, ...(lines.length ? { files: lines.length } : {}) });
+            const framed = frameMcpResult(server.id, tool.name, result.text, result.isError);
+            // The gateway's lines go before the frame, outside it: the server's text can't push them out
+            // of view (the frame is cut to a size), and a look-alike line inside the frame is the server's.
+            const head = lines.length ? `MindStone kept these files from the result (written by MindStone, not by the server):\n${lines.join("\n")}\n\n` : "";
+            return text(head + framed, { server: server.id, tool: tool.name, isError: result.isError, ...(lines.length ? { files: lines.length } : {}) });
           } catch (error) {
             if (signal?.aborted) {
               done("failed", "aborted");

@@ -37,14 +37,34 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
  */
 const MAX_FILE_RESPONSE_BYTES = 24 * 1024 * 1024;
 let largeAnswerQueue: Promise<void> = Promise.resolve();
-async function takeLargeAnswerTurn(): Promise<() => void> {
+/** Once a large answer holds the turn, the rest of it must arrive within this. */
+const LARGE_ANSWER_READ_MS = 10_000;
+/** The files read from one result; more are named, not decoded. */
+const MAX_FILES_PER_RESULT = 10;
+/**
+ * The gateway-wide turn for reading a large answer. A stopped or timed-out call stops waiting
+ * (its turn is then passed on at once); the release is idempotent.
+ */
+async function takeLargeAnswerTurn(signal: AbortSignal): Promise<() => void> {
   let release!: () => void;
   const mine = new Promise<void>((done) => { release = done; });
   const before = largeAnswerQueue;
   largeAnswerQueue = before.then(() => mine);
-  await before;
   let released = false;
-  return () => { if (!released) { released = true; release(); } };
+  const free = () => { if (!released) { released = true; release(); } };
+  try {
+    await new Promise<void>((resolveTurn, rejectTurn) => {
+      if (signal.aborted) { rejectTurn(new McpClientError("the call was stopped while it waited to read a large answer", "timeout")); return; }
+      const onAbort = () => rejectTurn(new McpClientError("the call was stopped while it waited to read a large answer", "timeout"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      before.then(() => { signal.removeEventListener("abort", onAbort); resolveTurn(); });
+    });
+  } catch (error) {
+    // Our place in the queue is passed on as soon as the one before us is done.
+    before.then(free);
+    throw error;
+  }
+  return free;
 }
 const MAX_LIST_PAGES = 10;
 const MAX_TOOLS = 200;
@@ -235,15 +255,43 @@ async function readCapped(response: Response, sseId?: number, limit = MAX_RESPON
   const events = sseId === undefined ? undefined : createSseResponseReader(sseId);
   let text = "";
   let size = 0;
+  let largeSince = 0;
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
+    const next = reader.read();
+    let done: boolean;
+    let value: Uint8Array | undefined;
+    if (largeSince) {
+      // While holding the large-answer turn, a stalled stream is not waited on past the deadline.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, stop) => {
+        timer = setTimeout(() => stop(new McpClientError(`the server's large answer did not arrive within ${LARGE_ANSWER_READ_MS / 1000} s`, "timeout")), Math.max(0, LARGE_ANSWER_READ_MS - (Date.now() - largeSince)));
+      });
+      try {
+        ({ done, value } = await Promise.race([next, late]));
+      } catch (error) {
+        await reader.cancel().catch(() => undefined);
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      ({ done, value } = await next);
+    }
+    if (done || !value) break;
     size += value.byteLength;
     if (size > limit) {
       await reader.cancel().catch(() => undefined);
       throw new McpClientError(`the server's answer is larger than ${limit / (1024 * 1024)} MiB`, "too_large");
     }
-    if (size > MAX_RESPONSE_BYTES && onLarge) await onLarge();
+    if (size > MAX_RESPONSE_BYTES && onLarge && !largeSince) {
+      await onLarge();
+      largeSince = Date.now();
+    }
+    // Holding the gateway-wide turn: the rest must come quickly, or a slow server would hold every other large answer back.
+    if (largeSince && Date.now() - largeSince > LARGE_ANSWER_READ_MS) {
+      await reader.cancel().catch(() => undefined);
+      throw new McpClientError(`the server's large answer did not arrive within ${LARGE_ANSWER_READ_MS / 1000} s`, "timeout");
+    }
     const decoded = decoder.decode(value, { stream: true });
     if (!events) {
       text += decoded;
@@ -306,7 +354,7 @@ async function request(session: Session, method: string, params: Record<string, 
   try {
     const read = method === "tools/call"
       ? await readCapped(response, isSse ? id : undefined, MAX_FILE_RESPONSE_BYTES, async () => {
-          if (!session.releaseLargeAnswer) session.releaseLargeAnswer = await takeLargeAnswerTurn();
+          if (!session.releaseLargeAnswer) session.releaseLargeAnswer = await takeLargeAnswerTurn(session.signal);
         })
       : await readCapped(response, isSse ? id : undefined);
     body = read.text;
@@ -454,11 +502,14 @@ export async function mcpCallTool(target: McpTarget, name: string, args: Record<
     const parts: string[] = [];
     const files: McpResultFile[] = [];
     const fileRefusals: string[] = [];
+    let extraFiles = 0;
     for (const item of Array.isArray(result?.content) ? result.content : []) {
       const record = typeof item === "object" && item !== null ? item as Record<string, unknown> : {};
       const resource = record.type === "resource" && typeof record.resource === "object" && record.resource !== null ? record.resource as Record<string, unknown> : undefined;
       if (record.type === "text" && typeof record.text === "string") parts.push(record.text);
-      else if (resource && typeof resource.blob === "string") {
+      else if (resource && typeof resource.blob === "string" && files.length + fileRefusals.length >= MAX_FILES_PER_RESULT) {
+        extraFiles += 1;
+      } else if (resource && typeof resource.blob === "string") {
         // A file (#219): taken only as bytes. Its uri is never fetched.
         const blob = resource.blob.replace(/\s+/g, "");
         const name = typeof resource.name === "string" && resource.name ? resource.name : typeof resource.uri === "string" ? resource.uri : "";
@@ -471,6 +522,7 @@ export async function mcpCallTool(target: McpTarget, name: string, args: Record<
         }
       } else if (typeof record.type === "string") parts.push(`[${record.type.slice(0, 40)} content not shown]`);
     }
+    if (extraFiles) fileRefusals.push(`${extraFiles} more file${extraFiles === 1 ? "" : "s"} past the ${MAX_FILES_PER_RESULT} a result may carry`);
     if (parts.length === 0 && result?.structuredContent !== undefined) parts.push(JSON.stringify(result.structuredContent));
     return {
       text: parts.join("\n"),
