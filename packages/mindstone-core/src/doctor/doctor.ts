@@ -7,7 +7,7 @@ import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEna
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
-import { discoverMindStoneSkills, skillsDirFromConfig } from "../skills/index.js";
+import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, skillsDirFromConfig } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -579,6 +579,20 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       ? `${skills.length} skills, ${brokenSkills.length} broken: ${brokenSkills.map((skill) => skill.id).join(", ")}`
       : `${skills.length} skills at ${skillsDir}${draftSkills.length ? ` (${draftSkills.length} draft(s) pending install)` : ""}`,
   );
+  // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
+  // which looks like a skill that doesn't work. Say which.
+  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir);
+  if (skillsPrompt.installed > 0) {
+    check(
+      checks,
+      skillsPrompt.listedOnly.length > 0 ? "warn" : "pass",
+      "skills.promptBudget",
+      "Installed skills fit the prompt budget",
+      skillsPrompt.listedOnly.length > 0
+        ? `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room`
+        : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+    );
+  }
 
   // Pack checks (design §9). Never contacts a registry — receipt/lock/trust state only.
   try {
