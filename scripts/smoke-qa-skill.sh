@@ -109,6 +109,9 @@ let prompt = buildMindStoneSkillsPrompt(skillsDir);
 assert.deepEqual(prompt.inPrompt, ["integration-builder", "qa"]);
 assert.deepEqual(prompt.listedOnly, []);
 assert.ok(prompt.promptText.includes("Independence is the active ingredient"), "QA instructions are not in the prompt");
+// Asked to create a skill, the agent is told to give the way to the Approvals page as a link the Console opens.
+assert.ok(prompt.promptText.includes("[Approvals](/mindstone/approvals)"), "the skill-proposal instruction has no link to the Approvals page");
+assert.ok(buildMindStoneSkillsPrompt(`${skillsDir}-none`).promptText.includes("[Approvals](/mindstone/approvals)"), "with no skills installed the proposal instruction lost its link");
 assert.ok(prompt.promptText.includes("A QA receipt as text"), "QA outputs are not in the prompt");
 const qaBlock = renderMindStoneSkillForPrompt(loaded.skill.artifact, loaded.skill.skillMarkdown ?? "").length;
 const ib = loadMindStoneSkill(skillsDir, "integration-builder");
