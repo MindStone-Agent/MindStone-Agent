@@ -609,6 +609,8 @@ export function piSessionRunnerOptions(
   if (audience === "owner") return options;
   return {
     ...options,
+    // Not the owner's turn: the tools statement points to an administrator.
+    ownerTurn: false,
     noDiscoveredExtensions: true,
     additionalExtensionPaths: [],
     additionalSkillPaths: toolsAllowed ? options.additionalSkillPaths : [],
