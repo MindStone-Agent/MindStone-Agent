@@ -1,0 +1,47 @@
+/**
+ * The sandbox's egress allow-list (#220), as the gateway hands it to the egress proxy. The proxy is
+ * the authority: it checks every entry again and refuses what it can't use, so an entry this module
+ * keeps and the proxy drops is refused, never let through. These rules match the proxy's
+ * (sandbox/egress/proxy.mjs `normalHost`, `parseAllowList`); scripts/smoke-egress-proxy.sh checks
+ * that both decide the same on a shared set of entries.
+ */
+
+import type { MindStoneConfig } from "../config/types.js";
+
+/** A host name as the proxy compares it, or undefined when it isn't a DNS name of two labels or more. */
+export function normalEgressHost(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  let host = raw.trim().toLowerCase();
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (host.length === 0 || host.length > 253) return undefined;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":") || host.startsWith("[")) return undefined;
+  const labels = host.split(".");
+  if (labels.length < 2) return undefined;
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return undefined;
+  }
+  if (/^\d+$/.test(labels[labels.length - 1]!)) return undefined;
+  return host;
+}
+
+/** One allow-list entry, normalised (`example.com` or `*.example.com`), or undefined when the proxy would drop it. */
+export function normalEgressEntry(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  const wildcard = trimmed.startsWith("*.");
+  const host = normalEgressHost(wildcard ? trimmed.slice(2) : trimmed);
+  return host ? (wildcard ? `*.${host}` : host) : undefined;
+}
+
+/** The entries of `sandbox.egress.allow`, normalised and without repeats, and what was dropped. */
+export function sandboxEgressAllowList(config: MindStoneConfig | undefined): { allow: string[]; dropped: string[] } {
+  const raw: unknown = config?.sandbox?.egress?.allow;
+  const allow: string[] = [];
+  const dropped: string[] = [];
+  for (const entry of Array.isArray(raw) ? raw : []) {
+    const normal = normalEgressEntry(entry);
+    if (normal === undefined) dropped.push(String(entry).slice(0, 300));
+    else if (!allow.includes(normal)) allow.push(normal);
+  }
+  return { allow, dropped };
+}

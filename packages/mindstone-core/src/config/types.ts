@@ -198,6 +198,14 @@ export type MindStoneSandboxConfig = {
   enabled?: boolean;
   /** A command's timeout when the model gives none, in seconds. Defaults to 300 (the sandbox caps it at 1800). */
   commandTimeoutSeconds?: number;
+  /**
+   * The sandbox's way out (#220): the egress proxy lets HTTPS (port 443) and plain HTTP (port 80)
+   * through to these names only. `example.com` is that name; `*.example.com` any name under it (not
+   * the name itself). Addresses, `localhost` and single names are never allowed, and nor is any name
+   * that resolves to a private or reserved address. Empty or unset: nothing gets out. Additions
+   * normally come through approvals (an approved `sandbox_egress_allow` proposal).
+   */
+  egress?: { allow?: string[] };
 };
 
 export type MindStoneRunnerStreamConfig = {
