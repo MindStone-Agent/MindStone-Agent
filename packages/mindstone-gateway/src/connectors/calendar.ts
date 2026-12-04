@@ -224,6 +224,8 @@ function resolveExtraCredential(ctx: ConnectorContext, envKey: string, fileKey: 
   if (!resolved?.present) {
     throw new Error(`calendar ${label} unresolved (${envKey}/${fileKey})${resolved && !resolved.present ? `: ${resolved.error}` : ""}`);
   }
+  // The client id is not a secret; the client secret is.
+  if (envKey === "clientSecretEnv") ctx.registerSecret?.(resolved.value);
   return resolved.value;
 }
 

@@ -109,13 +109,15 @@ require("http").createServer((req, res) => {
     // With the flag set, the first request of a session answers 404 once: the session is gone.
     if (flag("drop-session-once") && !dropped) { dropped = true; res.writeHead(404); res.end(); return; }
     if (message.method === "tools/list" && req.url === "/many") { json({ tools: many() }); return; }
+    // With the flag set, the listing is 200 tools with schemas near the recorded limit: an answer of several megabytes.
+    if (message.method === "tools/list" && flag("wide-list")) { json({ tools: Array.from({ length: 200 }, (_, i) => ({ name: "w" + i, description: "Wide.", inputSchema: { type: "object", properties: Object.fromEntries(Array.from({ length: 1400 }, (_, k) => ["k" + k, {}])) } })) }); return; }
     if (message.method === "tools/list" && !flag("refuse-list")) {
       const all = tools();
       // With the flag set, a listing takes a while, and how many are in progress at once is written down.
       if (flag("slow-list") && (!message.params || !message.params.cursor)) {
         global.listings = (global.listings || 0) + 1;
         require("fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ listingsAtOnce: global.listings }) + "\n");
-        setTimeout(() => json({ tools: all.slice(0, 2), nextCursor: "page-2" }), 300); return;
+        setTimeout(() => json({ tools: all.slice(0, 2), nextCursor: "page-2" }), 800); return;
       }
       if (flag("slow-list")) global.listings -= 1;
       if (!message.params || !message.params.cursor) { json({ tools: all.slice(0, 2), nextCursor: "page-2" }); return; }
@@ -259,6 +261,40 @@ wait "${list_pids[@]}"
 rm "${STUB_FLAGS}/slow-list"
 for n in 1 2 3; do [[ "$(cat "${BODY}.code${n}")" == "200" ]] || { echo "FAIL one of three listings asked for at once: $(cat "${BODY}.code${n}") $(head -c 300 "${BODY}.list${n}")" >&2; exit 1; }; done
 [[ "$(grep -c '"listingsAtOnce":1}' "${STUB_LOG}")" == "3" ]] && ! grep -q '"listingsAtOnce":[2-9]' "${STUB_LOG}" || { echo "FAIL three listings asked for at once were not run one at a time: $(grep listingsAtOnce "${STUB_LOG}" | tr '\n' ' ')" >&2; exit 1; }
+
+# Only so many listings may hold or wait: of twelve asked for at once, eight are answered and four are
+# told to try again; none fails another way, and none of the four reaches the server.
+touch "${STUB_FLAGS}/slow-list"
+BEFORE_LISTINGS="$(grep -c 'listingsAtOnce' "${STUB_LOG}" || true)"
+list_pids=()
+for n in $(seq 1 12); do curl -s --max-time 90 -o "${BODY}.many${n}" -w '%{http_code}\n' -X POST "${ADMIN[@]}" -d '{}' "${BASE}/admin/mcp/servers/stub/discover" >"${BODY}.manycode${n}" & list_pids+=("$!"); done
+wait "${list_pids[@]}"
+OK_LISTINGS="$(cat "${BODY}".manycode* | grep -c '^200$' || true)"; BUSY_LISTINGS="$(cat "${BODY}".manycode* | grep -c '^429$' || true)"
+[[ "${OK_LISTINGS}" == "8" && "${BUSY_LISTINGS}" == "4" ]] || { echo "FAIL twelve listings at once: ${OK_LISTINGS} answered and ${BUSY_LISTINGS} told to try again (8 and 4 expected): $(cat "${BODY}".manycode* | sort | uniq -c | tr '\n' ' ')" >&2; exit 1; }
+grep -q 'too many tool listings are in progress' "${BODY}.many"* || { echo "FAIL a listing that was turned away does not say why" >&2; exit 1; }
+[[ "$(( $(grep -c 'listingsAtOnce' "${STUB_LOG}") - BEFORE_LISTINGS ))" == "8" ]] || { echo "FAIL the server was asked $(( $(grep -c 'listingsAtOnce' "${STUB_LOG}") - BEFORE_LISTINGS )) times for twelve listings at once, not 8" >&2; exit 1; }
+! grep -q '"listingsAtOnce":[2-9]' "${STUB_LOG}" || { echo "FAIL listings overlapped at the server" >&2; exit 1; }
+# A listing whose admin has gone while it waited is not asked of the server, and the queue goes on.
+BEFORE_LISTINGS="$(grep -c 'listingsAtOnce' "${STUB_LOG}" || true)"
+list_pids=()
+curl -s --max-time 90 -o /dev/null -X POST "${ADMIN[@]}" -d '{}' "${BASE}/admin/mcp/servers/stub/discover" & list_pids+=("$!")
+sleep 0.1
+for n in 1 2 3; do curl -s --max-time 0.2 -o /dev/null -X POST "${ADMIN[@]}" -d '{}' "${BASE}/admin/mcp/servers/stub/discover" & list_pids+=("$!"); done
+wait "${list_pids[@]}" || true
+expect "$(post /admin/mcp/servers/stub/discover '{}')" 200 "a listing after three that were given up"
+[[ "$(( $(grep -c 'listingsAtOnce' "${STUB_LOG}") - BEFORE_LISTINGS ))" == "2" ]] || { echo "FAIL the server was asked $(( $(grep -c 'listingsAtOnce' "${STUB_LOG}") - BEFORE_LISTINGS )) times: the first listing, the last one, and none of the three given up while they waited" >&2; exit 1; }
+rm "${STUB_FLAGS}/slow-list"
+# The queue is held until the answer has been taken, not only until the server has been heard: an admin
+# who asks for a long listing and does not read it holds the next listing back until they go (3 s here).
+touch "${STUB_FLAGS}/wide-list"
+( exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}"; printf 'POST /admin/mcp/servers/stub/discover HTTP/1.1\r\nHost: smoke\r\nAuthorization: Bearer %s\r\nx-mindstone-admin-token: %s\r\nx-mindstone-user-role: admin\r\nx-mindstone-user-id: smoke-admin\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}' "${MCP_SMOKE_TOKEN}" "${MCP_SMOKE_ADMIN_TOKEN}" >&3; sleep 3 ) &
+unread_pid=$!
+sleep 0.5
+HELD_FROM="$(date +%s)"
+expect "$(post /admin/mcp/servers/stub/discover '{}')" 200 "a listing behind one whose answer is not being read"
+(( $(date +%s) - HELD_FROM >= 2 )) || { echo "FAIL a listing did not wait for the one before it to be answered: it took $(( $(date +%s) - HELD_FROM )) s behind an answer nobody was reading for 3 s" >&2; exit 1; }
+wait "${unread_pid}" || true
+rm "${STUB_FLAGS}/wide-list"
 
 # The server changes what it says about echo: shown as changed, and the pinned text stays.
 touch "${STUB_FLAGS}/echo-changed"

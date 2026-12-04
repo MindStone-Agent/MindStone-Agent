@@ -313,7 +313,7 @@ These endpoints provide compatibility for clients expecting OpenAI-style HTTP AP
 
 Enabled when either `/v1/chat/completions` or `/v1/responses` is enabled.
 
-Returns an OpenAI-style model list derived from configured agents/default model, or `mindstone/default` when no agents are configured. `mindstone/title` (conversation titles, below) is not listed, so no model picker offers it.
+Returns an OpenAI-style model list derived from configured agents/default model, or `mindstone/default` when no agents are configured. With `routing.nonOwnerAgents` set, a request that carries a non-admin `x-mindstone-user-role` lists only the agents that role may name, their model ids, and `routing.defaultModel`. `mindstone/title` (conversation titles, below) is not listed, so no model picker offers it.
 
 ### `POST /v1/chat/completions`
 
@@ -329,7 +329,7 @@ Optional fields:
 
 | Field | Notes |
 | --- | --- |
-| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). |
+| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). A Console user who is not an admin may name every configured agent unless `routing.nonOwnerAgents` (a list of agent ids in the config file) is set; then only those agents and the agent with the id `default`, and a request for any other agent is answered by `default` without saying so (the response's `model` still echoes what was asked for) (#137). A value that is not a list of names limits them to `default`. An App Engine run (`/agents/<agentId>/runs`) is not limited by this list: its agent is the one in its URL. `metadata.contextWindowTokens` and `metadata.reservedTokens` are read for the owner only (#137). |
 | `user` | Used as source sender ID when present. |
 | `metadata.agentId` | Optional MindStone agent ID. Defaults to `default`. |
 | `metadata.sessionKey` | Optional explicit MindStone session key. |
@@ -409,7 +409,7 @@ Optional fields:
 
 | Field | Notes |
 | --- | --- |
-| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). |
+| `model` | Defaults to `mindstone/default`. `mindstone/<agentId>` names an agent and means that agent's model: its own `defaultModel`, else `routing.defaultModel`. Any other id is the model itself, but only for the owner; a non-owner (a Console user, a tenant) always gets the agent's model (#134). A Console user who is not an admin may name every configured agent unless `routing.nonOwnerAgents` (a list of agent ids in the config file) is set; then only those agents and the agent with the id `default`, and a request for any other agent is answered by `default` without saying so (the response's `model` still echoes what was asked for) (#137). A value that is not a list of names limits them to `default`. An App Engine run (`/agents/<agentId>/runs`) is not limited by this list: its agent is the one in its URL. `metadata.contextWindowTokens` and `metadata.reservedTokens` are read for the owner only (#137). |
 | `user` | Used as source sender ID when present. |
 | `metadata.agentId` | Optional MindStone agent ID. Defaults to `default`. |
 | `metadata.sessionKey` | Optional explicit MindStone session key. |

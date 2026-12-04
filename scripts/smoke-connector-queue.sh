@@ -9,7 +9,8 @@ set -euo pipefail
 #      process during a drain is kept; three processes enqueueing at once
 #      lose nothing; CLI approve decides first (a draft rejected while the
 #      confirm prompt is open is never queued) and undoes the approval when
-#      the queue is locked
+#      the queue is locked; the approvals file under three processes at once
+#      (one proposes, two decide the same actions) loses and doubles nothing
 #   4. through the gateway: a failed run posts nothing to the chat (DM or
 #      group) and stays recorded in the transcript; a whitespace-only reply
 #      posts nothing
@@ -135,6 +136,62 @@ for (let n = 0; n < 300; n += 1) q.enqueue({ text: process.argv[2] + "-" + n });
   await Promise.all(["a", "b", "c"].map(run));
   const kept = new ConnectorDeliveryQueue("unit-stress").pending().length;
   assert.equal(kept, 900, `three processes enqueued 900 entries; ${kept} were kept`);
+}
+// 3m. The approvals file under three processes at once (#76): one proposes, two decide the same
+// actions (one approves, one rejects) and undo and redo what they won. No proposal is lost, each
+// action is decided by exactly one of them, and the file agrees with what each was told.
+{
+  const { ApprovalStore } = await import("./packages/mindstone-core/src/index.ts");
+  const { readFileSync } = await import("node:fs");
+  const path = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/approvals-stress/actions.json`;
+  const store = new ApprovalStore({ path });
+  const ids = Array.from({ length: 200 }, (_, n) => store.propose({ kind: "connector_send", connectorId: "unit-approvals", summary: "seed-" + n, send: { text: "t" } }).id);
+  const child = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/approvals-child.ts`;
+  writeFileSync(child, `import { writeFileSync } from "node:fs";
+import { ApprovalStore } from "${process.env.PROJECT_ROOT}/packages/mindstone-core/src/index.ts";
+const [path, mode, out, startAt, ...given] = process.argv.slice(2);
+// The rejecter works from the other end, so the two deciders meet in the middle and each wins a share.
+const ids = mode === "rejected" ? given.reverse() : given;
+// All three start their writes at the same moment, however long each took to load.
+while (Date.now() < Number(startAt)) { /* wait */ }
+const real = new ApprovalStore({ path });
+// A short random pause before every write: a process that writes in a tight loop keeps the lock from the others, and nothing interleaves.
+const nap = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 3);
+const store = { propose: (a: Parameters<ApprovalStore["propose"]>[0]) => (nap(), real.propose(a)), decide: (id: string, d: Parameters<ApprovalStore["decide"]>[1]) => (nap(), real.decide(id, d)), undoApproval: (id: string, at: string) => (nap(), real.undoApproval(id, at)), markQueued: (id: string, at: string) => (nap(), real.markQueued(id, at)) };
+const won: string[] = [];
+if (mode === "propose") {
+  for (let n = 0; n < 200; n += 1) won.push(store.propose({ kind: "connector_send", connectorId: "unit-approvals", summary: "new-" + n, send: { text: "t" } }).id);
+} else {
+  for (const id of ids) {
+    const now = mode + "-" + id;
+    try { store.decide(id, { status: mode as "approved" | "rejected", now, ...(mode === "approved" ? { queueState: "queuing" as const } : {}) }); } catch (error) { if (!/decisions are immutable/.test(String(error))) throw error; continue; }
+    // An approval is undone and made again, as a failed queue step does: more writes in the window.
+    if (mode === "approved") { if (!store.undoApproval(id, now)) throw new Error("undo refused for " + id); try { store.decide(id, { status: "approved", now, queueState: "queuing" }); } catch { continue; } if (!store.markQueued(id, now)) throw new Error("markQueued refused for " + id); }
+    won.push(id);
+  }
+}
+writeFileSync(out, JSON.stringify(won));
+`);
+  const { spawn } = await import("node:child_process");
+  const startAt = String(Date.now() + 4000);
+  const run = (mode: string) =>
+    new Promise<string[]>((resolve, reject) => {
+      const out = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/approvals-${mode}.json`;
+      const proc = spawn("npx", ["tsx", child, path, mode, out, startAt, ...ids], { stdio: "inherit", env: process.env });
+      proc.on("exit", (code) => (code === 0 ? resolve(JSON.parse(readFileSync(out, "utf8"))) : reject(new Error(`approvals child ${mode} exited ${code}`))));
+    });
+  const [proposed, approved, rejected] = await Promise.all(["propose", "approved", "rejected"].map(run));
+  const actions = new ApprovalStore({ path }).list();
+  const byId = new Map(actions.map((action) => [action.id, action]));
+  assert.equal(actions.length, 400, `200 seeded and 200 proposed while they were decided; ${actions.length} are in the file`);
+  assert.equal(proposed.filter((id) => byId.get(id)?.status === "pending").length, 200, "a proposal made while others were decided was lost or changed");
+  assert.equal(approved.filter((id) => rejected.includes(id)).length, 0, "an action was both approved and rejected");
+  // The rejecter may also win an action in the moment the approver has undone it; either way one final decision stands.
+  assert.equal(ids.filter((id) => byId.get(id)?.status === "pending").length, 0, `every seeded action was decided; ${ids.filter((id) => byId.get(id)?.status === "pending").length} are pending`);
+  for (const id of approved) assert.deepEqual([byId.get(id)?.status, byId.get(id)?.queueState], ["approved", "queued"], `the approver was told ${id} is approved and queued; the file says ${JSON.stringify(byId.get(id))}`);
+  for (const id of rejected) assert.equal(byId.get(id)?.status, "rejected", `the rejecter was told ${id} is rejected; the file says ${byId.get(id)?.status}`);
+  assert.equal(approved.length + rejected.length, 200, `each seeded action has one winner: ${approved.length} approved, ${rejected.length} rejected`);
+  assert.ok(approved.length > 0 && rejected.length > 0, `the two deciders did not overlap (${approved.length} approved, ${rejected.length} rejected): the race was not run`);
 }
 // 3e. An unreadable or corrupt queue file is never replaced by a write (#77 review).
 {
