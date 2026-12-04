@@ -670,6 +670,245 @@ function splitProposalBlocks(replyText: string): { text: string; blocks: Array<{
   return { text: kept.join("\n"), blocks };
 }
 
+/**
+ * A reply as it can be shown while the model is still writing it (#209).
+ *
+ * What is shown has to be the start of what will be stored, and what is stored
+ * is the reply with its proposal blocks taken out (`splitProposalBlocks`) and
+ * trimmed. So text is let through as it arrives, except what could still turn
+ * out to be part of a proposal block:
+ * - a line that may be opening a fence is held until the line is complete;
+ * - a proposal block is held until it closes, and then leaves an empty line;
+ * - an ordinary fenced block (code) is let through as it is written;
+ * - whitespace at the end is held until text follows it.
+ *
+ * A reply written in several parts (text, a tool call, more text) is the
+ * parts, each trimmed, with an empty line between: `segmentBreak()`. A part
+ * whose model call broke off stays in the reply. When the call is retried and
+ * the retry starts with the same text, that start is not written twice: the
+ * retry carries on from where the broken-off part stopped. A retry that says
+ * something else is a part of its own after it.
+ *
+ * `raw` is the reply so far before proposal blocks are taken out. Feeding the
+ * finished messages of a turn through a filter, one `push` and one
+ * `segmentBreak` each, gives the same reply the live text gave: that is how
+ * the stored reply is made to be what was shown.
+ */
+export class ReplyStreamFilter {
+  /** The reply so far, before proposal blocks are taken out. */
+  #raw = "";
+  /** How much of #raw is settled: whole lines, outside any fence. */
+  #settledChars = 0;
+  /** The settled part with its proposal blocks taken out; ends in a line break when non-empty. */
+  #settledText = "";
+  /** What goes between the text so far and the next text. */
+  #join = "";
+  /** The current part has text: whitespace before a part's first text is dropped. */
+  #partHasText = false;
+  /** Where the current part starts in #raw. */
+  #partStart = 0;
+  /** A failed part's text that its retry is expected to write again. */
+  #repeat = "";
+  /** How much of the retry has matched #repeat so far (and so was not added again). */
+  #repeated = "";
+  /** Whitespace a retry ended a piece on while it was still matching #repeat. */
+  #heldSpace = "";
+  #shown = "";
+  /** Set by `finish` when what was shown is not the start of the stored reply. */
+  diverged = false;
+
+  /** More of the model's text. Returns what can be shown now (possibly nothing). */
+  push(delta: string): string {
+    let text = delta;
+    if (!this.#partHasText) {
+      if (this.#repeat) {
+        // A retry of a part that broke off. What it repeats is already there, so it is compared
+        // with that text piece by piece and nothing is added while it matches. Whitespace at the
+        // end of a piece is held until more text shows whether it belongs: text that ends there is
+        // trimmed, as a finished message's text is.
+        let incoming = `${this.#heldSpace}${text}`;
+        this.#heldSpace = "";
+        if (!this.#repeated) incoming = incoming.replace(/^\s+/, "");
+        const body = incoming.replace(/\s+$/, "");
+        if (!body) {
+          if (this.#repeated) this.#heldSpace = incoming;
+          return "";
+        }
+        const expected = this.#repeat.slice(this.#repeated.length);
+        if (expected.startsWith(body)) {
+          this.#repeated += body;
+          this.#heldSpace = incoming.slice(body.length);
+          return "";
+        }
+        if (body.startsWith(expected)) {
+          // Past the repeated start: the rest carries on from where the broken-off part stopped.
+          const rest = incoming.slice(expected.length);
+          this.#repeat = "";
+          this.#repeated = "";
+          this.#join = "";
+          this.#partHasText = true;
+          this.#raw += rest;
+          return this.#show(this.#candidate());
+        }
+        // The retry says something else: it is a part of its own, whole.
+        text = `${this.#repeated}${incoming}`;
+        this.#repeat = "";
+        this.#repeated = "";
+      } else {
+        text = text.replace(/^\s+/, "");
+        if (!text) return "";
+      }
+      this.#partHasText = true;
+      // A break is only written once text follows it.
+      if (this.#raw) this.#raw += this.#join;
+      this.#join = "";
+      this.#partStart = this.#raw.length;
+    }
+    this.#raw += text;
+    return this.#show(this.#candidate());
+  }
+
+  /**
+   * The model's message ended (a tool call, or the next message, follows).
+   * `failed`: the model call broke off; if it is retried, the retry starts
+   * the same part again.
+   */
+  segmentBreak(options: { failed?: boolean } = {}): void {
+    // Whitespace a retry ended on is not text.
+    this.#heldSpace = "";
+    // A message with no text changes nothing: what a broken-off part is waiting to have repeated stays.
+    if (!this.#partHasText && !this.#repeated) return;
+    // A retry that finished having written only part of the broken-off text is a part of its own.
+    // One that wrote exactly that text again adds nothing: the text is already there, once.
+    if (this.#repeated && !options.failed && this.#repeated !== this.#repeat) {
+      this.#raw += `${this.#join}${this.#repeated}`;
+      this.#partHasText = true;
+      this.#partStart = this.#raw.length - this.#repeated.length;
+    }
+    this.#raw = this.#raw.replace(/\s+$/, "");
+    if (this.#settledChars > this.#raw.length) this.#resettle();
+    // A retry that broke off while still repeating added nothing new, and leaves the same text to be
+    // repeated by the next one.
+    this.#repeated = "";
+    this.#repeat = options.failed ? (this.#partHasText ? this.#raw.slice(this.#partStart) : this.#repeat) : "";
+    this.#partHasText = false;
+    this.#join = "\n\n";
+  }
+
+  /**
+   * The reply as it is stored. Returns what is left to show. If what was
+   * shown is not the start of it, nothing more is shown and `diverged` is set.
+   */
+  finish(finalText: string): string {
+    const final = finalText.replace(/^\s+/, "");
+    if (!final.startsWith(this.#shown)) {
+      this.diverged = true;
+      // What was shown isn't the start of the stored reply. The filter's own text is still shown to its end,
+      // so a reply is never left cut off.
+      return this.#show(splitProposalBlocks(this.#raw).text.trim());
+    }
+    const rest = final.slice(this.#shown.length);
+    this.#shown = final;
+    return rest;
+  }
+
+  /** Everything shown so far. */
+  get shown(): string {
+    return this.#shown;
+  }
+
+  /** The reply so far, before proposal blocks are taken out: parts trimmed, an empty line between. */
+  get raw(): string {
+    return this.#raw.replace(/\s+$/, "");
+  }
+
+  #show(candidate: string): string {
+    // Never take back what was shown: a candidate that isn't a continuation shows nothing new.
+    if (candidate.length <= this.#shown.length || !candidate.startsWith(this.#shown)) return "";
+    const more = candidate.slice(this.#shown.length);
+    this.#shown = candidate;
+    return more;
+  }
+
+  #resettle(): void {
+    this.#settledChars = 0;
+    this.#settledText = "";
+  }
+
+  /** What may be shown of the reply so far: no leading or trailing whitespace. */
+  #candidate(): string {
+    // Read as if the reply ended here: whitespace at the end is never shown, and is trimmed away if the
+    // part does end here, which can change what the last line is (a fence opener followed only by
+    // spaces is one, once they are gone).
+    const lines = this.#raw.replace(/\s+$/, "").slice(this.#settledChars).split("\n");
+    // The last element is the line still being written.
+    const complete = lines.length - 1;
+    // The complete lines, read the way splitProposalBlocks reads them: a proposal fence opened after
+    // text on a line becomes two lines when the walk reaches it. `source` says which line each came from.
+    const work = lines.slice(0, complete);
+    const source = work.map((_, index) => index);
+    let i = 0;
+    // The walk stopped at a fence that isn't closed yet; `plain`: an ordinary one.
+    let open = false;
+    let plain = false;
+    while (i < work.length) {
+      const line = work[i]!;
+      const inline = PROPOSAL_INLINE_OPENER.exec(line);
+      if (inline) {
+        work.splice(i, 1, inline[1]!, inline[2]!);
+        source.splice(i, 1, source[i]!, source[i]!);
+        continue;
+      }
+      const opener = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(line);
+      if (!opener || (opener[1]![0] === "`" && opener[2]!.includes("`"))) {
+        i += 1;
+        continue;
+      }
+      const marker = opener[1]!;
+      const bare = !opener[2]!.trim() && marker === "```";
+      // A bare fence may name its kind on the next line, which isn't complete yet.
+      if (bare && i + 1 >= work.length) {
+        open = true;
+        break;
+      }
+      const kindOnNextLine = bare ? PROPOSAL_INFO.exec(work[i + 1]!.trim())?.[1] : undefined;
+      const kind = PROPOSAL_INFO.exec(opener[2]!.trim())?.[1] ?? kindOnNextLine;
+      const bodyStart = kindOnNextLine && !PROPOSAL_INFO.test(opener[2]!.trim()) ? i + 2 : i + 1;
+      const close = new RegExp(`^ {0,3}\\${marker[0]}{${marker.length},}[ \\t\\r]*$`);
+      const closesInline = (text: string) => kind !== undefined && marker === "```" && /\S[ \t]*```[ \t]*\r?$/.test(text);
+      let j = bodyStart;
+      while (j < work.length && !close.test(work[j]!) && !closesInline(work[j]!)) j += 1;
+      if (j < work.length) {
+        i = j + 1;
+        continue;
+      }
+      // Not closed yet. An ordinary fence is text whether or not it closes, so it is let through as written.
+      open = true;
+      plain = !kind;
+      break;
+    }
+    // Only whole lines of the reply are settled: text split off the front of the line the walk stopped in stays unsettled.
+    let settleTo = i;
+    while (settleTo > 0 && settleTo < work.length && source[settleTo] === source[settleTo - 1]) settleTo -= 1;
+    if (settleTo > 0) {
+      const sourceLines = settleTo < work.length ? source[settleTo]! : complete;
+      this.#settledText += `${splitProposalBlocks(work.slice(0, settleTo).join("\n")).text}\n`;
+      this.#settledChars += lines.slice(0, sourceLines).join("\n").length + 1;
+    }
+    let tail: string;
+    if (open) {
+      // Text before the unclosed fence on its own line; then, for an ordinary fence, everything in it so far.
+      const before = work.slice(settleTo, i);
+      tail = (plain ? [...before, ...work.slice(i), lines[complete]!] : before).join("\n");
+    } else {
+      const partial = lines[complete]!;
+      // A line that may yet open a fence is held whole; otherwise a tail that may yet open a proposal fence is.
+      tail = /^ {0,3}(?:[`~]| *$)/.test(partial) ? "" : partial.replace(/[ \t]*`{1,3}[a-z-]{0,40}[ \t\r]*$/, "");
+    }
+    return `${this.#settledText}${tail}`.trim();
+  }
+}
+
 export type ExtractedActionProposals = {
   /** Reply text with every proposal block stripped. */
   text: string;
@@ -690,7 +929,18 @@ export type ExtractedActionProposals = {
   skill?: SkillInstallPayload;
 };
 
-export function extractActionProposals(replyText: string): ExtractedActionProposals {
+export function extractActionProposals(
+  replyText: string,
+  options: {
+    /**
+     * The reply is every part a streamed turn wrote (#209): a model call that
+     * broke off after writing a block leaves the block in the reply, and its
+     * retry writes it again. The same block twice, word for word, is then one
+     * proposal. Any other reply is read as before: each block counts.
+     */
+    repeatedBlocksOnce?: boolean;
+  } = {},
+): ExtractedActionProposals {
   const mutations: ConnectorMutationPayload[] = [];
   let memory: MemoryWritePayload | undefined;
   let persona: PersonaProposalPayload | undefined;
@@ -701,9 +951,13 @@ export function extractActionProposals(replyText: string): ExtractedActionPropos
   let skillProposalError: string | undefined;
   let skill: SkillInstallPayload | undefined;
   const split = splitProposalBlocks(replyText);
+  const seenBlocks = options.repeatedBlocksOnce ? new Set<string>() : undefined;
   for (const { kind: fenceKind, body } of split.blocks) {
     // An empty block is noise, not a proposal: dropped without a word, as before.
     if (!body.trim()) continue;
+    const blockKey = `${fenceKind}\n${body.trim()}`;
+    if (seenBlocks?.has(blockKey)) continue;
+    seenBlocks?.add(blockKey);
     // Counted once each, whatever happens while reading it (#125 review).
     if (fenceKind === "persona") personaBlocks += 1;
     if (fenceKind === "skill") skillBlocks += 1;
@@ -837,8 +1091,10 @@ export function applyActionProposalDiscipline(params: {
    * propose again rather than leave a card that can only be rejected.
    */
   componentCatalog?: () => PersonaComponentCatalog | undefined;
+  /** The reply is every part a streamed turn wrote: see `extractActionProposals`. */
+  repeatedBlocksOnce?: boolean;
 }): { text: string; content: unknown; events: TranscriptEntry[]; proposals: ProposedAction[] } {
-  const extracted = extractActionProposals(params.replyText);
+  const extracted = extractActionProposals(params.replyText, { repeatedBlocksOnce: params.repeatedBlocksOnce === true });
   // Sanitize content always: proposals may exist in content even when text
   // is already clean (diverging shapes), and a ~~~ or bare-fence block has
   // no "```mindstone-" to probe for (#105 review).

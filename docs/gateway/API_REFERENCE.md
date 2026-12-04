@@ -317,7 +317,7 @@ Returns an OpenAI-style model list derived from configured agents/default model,
 
 ### `POST /v1/chat/completions`
 
-Non-streaming OpenAI chat-completions-compatible endpoint.
+OpenAI chat-completions-compatible endpoint, answered as JSON or, with `stream: true`, as server-sent events.
 
 Required body fields:
 
@@ -351,7 +351,13 @@ Behavior:
 - Persists the new turn (and any kept client system prompt) to the canonical transcript.
 - In routed modes, returns a non-streaming `chat.completion` response and includes a `mindstone` metadata object.
 - Without a configured provider, returns `501 not_implemented` with `mindstone.persisted: true` and transcript entries.
-- With `stream: true`, the routed answer is sent as server-sent events: one content chunk, a stop chunk, then `[DONE]`.
+- With `stream: true`, the routed answer is sent as server-sent events in the OpenAI chunk format: content chunks, a stop chunk, then `[DONE]` (#209).
+  - In `pi-session` routing the text goes out as the model writes it. In the other routed modes it goes out as one content chunk when the answer is ready.
+  - Text the model writes before a tool call is sent too, and it stays in the reply: the stored reply of a streamed turn is every part the model wrote, each trimmed, with an empty line between. Without `stream` the stored reply is the last part with text, as before.
+  - What is sent is the start of what is stored. A proposal block is never sent: a line that could be opening one is held until it is complete, and a proposal block is held until it closes and then leaves an empty line. An ordinary fenced block is sent as it is written. Whitespace at the very start and end is not sent. Notes the gateway adds to a reply (a proposal that wasn't saved) come at the end.
+  - A model call that breaks off leaves the text it had written, shown and stored. When the call is retried and the retry starts with that same text, it carries on from there and the text isn't written twice; a retry that says something else follows it as a part of its own. A proposal block that a streamed reply holds twice, word for word, is one proposal (a broken-off call and its retry each wrote it); in a reply without `stream` each block counts, as before.
+  - If the turn ends on a model call that failed, the text sent so far stays and the stream ends with `[The reply stopped here: the turn failed before it was finished.]`, a stop chunk and `[DONE]`. That holds when nothing was sent yet (a model that can't be reached after its retries): the line is then the whole stream. The line is not part of the stored reply. A turn that the gateway itself can't run (an error before the model is called) answers with an error status, as without `stream`.
+  - A client that disconnects doesn't stop the turn: it runs to its end and is stored.
 
 Example:
 
