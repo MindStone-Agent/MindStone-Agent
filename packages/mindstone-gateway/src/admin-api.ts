@@ -15,6 +15,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import {
   resolveMemoryEmbeddingProviderConfig,
   getMindStoneSystemStatus,
+  readAgentDescription,
   resolveGatewayAuthRequirement,
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
@@ -403,6 +404,8 @@ const inRange = (min: number, max: number): Check => (value) =>
   value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= min && value <= max);
 const isShortText: Check = (value) => value === undefined || (typeof value === "string" && value.length <= 200 && !/[\r\n]/.test(value));
 const isNote: Check = (value) => value === undefined || (typeof value === "string" && value.length <= 4000);
+/** An agent's one-line description (display text): removed, or a value core's check accepts. An empty string clears it. */
+const isAgentDescription: Check = (value) => value === undefined || readAgentDescription(value).valid;
 const isId: Check = (value) => value === undefined || (typeof value === "string" && PLAIN_ID.test(value));
 const oneOf = (...allowed: string[]): Check => (value) => value === undefined || (typeof value === "string" && allowed.includes(value));
 /** Only turning something off is free. */
@@ -454,6 +457,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "agents.*.defaultModel", value: isShortText },
   { pattern: "agents.*.contextWindowTokens", value: inRange(1024, 10_000_000) },
   { pattern: "agents.*.profileId", value: isId },
+  // Display text only: a client shows it under the agent's name. It names no
+  // variable, URL, file or directory, opens the agent to nobody and is never
+  // put in a prompt. One line, bounded, no control or format characters.
+  { pattern: "agents.*.description", value: isAgentDescription },
   // Automatic recall is on by default (#106). Turning it back on after the
   // owner turned it off still needs the permission: it indexes and recalls the
   // owner's memory files, which a tenant run can still see (#71; chat
