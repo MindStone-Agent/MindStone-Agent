@@ -11,7 +11,7 @@
 #   service has no route to the internet, the host or the stack's other services;
 # - MINDSTONE_DECKS_MCP_URL on the gateway: the one plain-http MCP address the gateway accepts,
 #   and only when a server's address is this exact one;
-# - no DNS search domains on the gateway, so "decks" can only ever mean the stack's deck service.
+# - a pinned DNS search domain on the gateway, so stack service names resolve only on the stack.
 # The tool is still nothing until an admin adds the server on the Console's MCP page with the
 # address http://decks:8080/mcp and allows build_deck.
 #
@@ -22,10 +22,8 @@ services:
     environment:
       MINDSTONE_DECKS_MCP_URL: http://decks:8080/mcp
     networks: [decks]
-    # No search domains on the gateway: when the deck service is stopped or gone, the bare name
-    # "decks" must fail to resolve, not become decks.<your host's search domain> on another machine,
-    # which would then get the deck's text and hand back a file. Docker answers for the stack's own
-    # services by name either way.
+    # The gateway's DNS search domain is pinned, so the stack's service names resolve only on the
+    # stack's own networks.
     dns_search: ["."]
 
   decks:

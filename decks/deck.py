@@ -205,8 +205,8 @@ def _check_template(prs) -> None:
 
     Every deck is a copy of the template, so: a plain presentation only (no macros, no show or template
     file under a .pptx name), and nothing fetched from outside the file when it is opened (a linked
-    picture or object at a web or network address can leak the reader's address or credentials). An
-    ordinary hyperlink, followed only when clicked, is fine.
+    picture or object at a web or network address). An ordinary hyperlink, followed only when
+    clicked, is fine.
     """
     if prs.part.content_type != CT.PML_PRESENTATION_MAIN:
         raise DeckError("brand.json: the template must be a plain presentation (.pptx), not macro-enabled, a show or a template; save it as a PowerPoint Presentation")

@@ -294,7 +294,7 @@ try:
 finally: os.chmod(locked, 0o700)
 # A template is refused at start if its decks would fetch from outside the file, or carry macros.
 risky = Presentation()
-risky.slide_masters[0].part.relate_to("file://attacker.example/share/logo.png", RT.IMAGE, is_external=True)
+risky.slide_masters[0].part.relate_to("file://files.example/share/logo.png", RT.IMAGE, is_external=True)
 risky.save(os.path.join(folder, "risky.pptx"))
 fine = Presentation(); fine.slide_masters[0].part.relate_to("https://example.com/", RT.HYPERLINK, is_external=True)
 fine.save(os.path.join(folder, "fine.pptx"))
@@ -419,7 +419,7 @@ if growth > 60: print(f"memory grew {growth:.0f} MB over 15 of the largest decks
 print(f"memory checks passed (grew {growth:.0f} MB over 15 of the largest decks)")
 PY
 
-# --- The override file: the gateway has no DNS search domains, so a missing deck service can't be stood in for.
+# --- The override file: the gateway's DNS search domain is pinned.
 "${PY}" - <<'PY' || fail "the deck override file (see above)"
 import re, sys
 text = open("deploy/docker/compose.decks.yml").read()

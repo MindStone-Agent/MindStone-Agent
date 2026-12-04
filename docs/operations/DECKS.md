@@ -28,7 +28,7 @@ It is off unless you add it. Nothing about the stack changes until you do.
      the `decks` network, and the gateway's three entries (`MINDSTONE_DECKS_MCP_URL`, the `decks`
      network and `dns_search: ["."]`) from `compose.decks.yml` to the file you have. If yours
      already sets `dns_search` for the gateway, replace that with `["."]`: Compose adds the two
-     lists together, and a search domain left in undoes it (see "The address").
+     lists together (see "The address").
    The installers use `compose.override.yml` and never overwrite it. If you run Compose yourself,
    the file also works as a third file as it is:
    `docker compose -f compose.yml -f compose.override.yml -f compose.decks.yml up -d --build`
@@ -58,12 +58,10 @@ variable `MINDSTONE_DECKS_MCP_URL`, which `compose.decks.yml` sets to `http://de
 - The server still has to be added by an admin, and its tool allowed with its hash, like any
   other. Nothing is allowed for you.
 - Redirects are not followed, as for every MCP server.
-- The gateway has no DNS search domains while the deck service is on (`dns_search: ["."]` in
-  the file). Without that, if the deck service were stopped or removed, the bare name `decks`
-  could resolve through your host's search domain to another machine (`decks.yourcompany.com`),
-  which would get the deck's text. Docker still answers for the stack's own services by name. The
-  one effect: a model or MCP address the gateway reaches by a short name that only your search
-  domain completes stops resolving; use the full name.
+- The file pins the gateway's DNS search domain (`dns_search: ["."]`), so the stack's service
+  names resolve only on the stack's own networks. One effect: a model or MCP address the gateway
+  reaches by a bare short name that only your host's search domain completes no longer resolves;
+  use the fully qualified name.
 
 The service can require a bearer token (`DECKS_TOKEN_FILE`, a file holding it), but the override
 file does not set one. With none, anything that runs in the gateway's container can call the deck
