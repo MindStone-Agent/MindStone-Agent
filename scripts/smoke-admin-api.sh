@@ -131,25 +131,84 @@ console.log("secret path rule ok");'
 
 # 0b. Two rules checked directly. GET /status drops a host path a later status field might add:
 #     an absolute path under a key that names a location, or one under a runtime directory under
-#     any key; URL routes stay. And setup's first agent: with no agent configured, creating the
-#     one routing names as the default is free; any other new agent needs the permission.
+#     any key; URL routes stay; a block copied whole goes through the same walk; a cycle, very
+#     deep input and a "__proto__" key are safe. And setup's first agent: with no agent
+#     configured, creating the one routing names as the default is free; any other new agent
+#     needs the permission, and so does removing an agent.
 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx -e '
 import assert from "node:assert/strict";
-import { dropHostPaths } from "'"${PROJECT_ROOT}"'/packages/mindstone-gateway/src/public-status.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { dropHostPaths, publicSystemStatus, STATUS_WALK_MAX_DEPTH } from "'"${PROJECT_ROOT}"'/packages/mindstone-gateway/src/public-status.ts";
 import { isAdvancedChange } from "'"${PROJECT_ROOT}"'/packages/mindstone-gateway/src/admin-api.ts";
 const input = {
   futureDir: "/elsewhere/x", cachePath: "/elsewhere/y", file: "/elsewhere/z", dir: "C:\\elsewhere",
   note: "/srv/rt/mindstone/a.md", list: ["/srv/rt/b", "kept"], nested: { deep: { dataDir: "/srv/rt", count: 2 } },
-  profile: "/not-a-location", name: "/a name with a slash", relPath: "agents/default", sibling: "/srv/rt-other/x",
+  label: "/not-a-location", name: "/a name with a slash", relPath: "agents/default", sibling: "/srv/rt-other/x",
   webchat: { path: "/webchat" }, gateway: { routes: { health: "/health" } },
+  // The other location names, in any letter case, and their plurals.
+  root: "/elsewhere/k1", cwd: "/elsewhere/k2", home: "/elsewhere/k3", folder: "/elsewhere/k4", directory: "/elsewhere/k5",
+  paths: ["/elsewhere/k6"], logDirs: ["/elsewhere/k7"], files: "/elsewhere/k8", projectRoot: "/elsewhere/k9", cacheFolder: "/elsewhere/k10",
+  workDirectory: "/elsewhere/k11", DATADIR: "/elsewhere/k12", filepath: "/elsewhere/k13", profile: "/elsewhere/k14",
+  // A file: URL and a home-relative path are absolute paths too; under another key they stay unless they are in the runtime.
+  socketFile: "file:///elsewhere/k15", stateDir: "~/elsewhere/k16", link: "file:///srv/rt/k17", link2: "file:///other/kept", tilde: "~/kept-elsewhere",
+  inHome: path.join(os.homedir(), "rt-home", "k18"), inHomeTilde: "~/rt-home/k19",
 };
 // Control: every value the copy must lose is in the input.
-for (const lost of ["/elsewhere/x", "/elsewhere/y", "/elsewhere/z", "C:\\\\elsewhere", "/srv/rt/mindstone/a.md", "/srv/rt/b", "\"/srv/rt\""]) assert.ok(JSON.stringify(input).includes(lost), lost);
-assert.deepEqual(dropHostPaths(input, ["/srv/rt"]), {
+const lostValues = ["/elsewhere/x", "/elsewhere/y", "/elsewhere/z", "C:\\\\elsewhere", "/srv/rt/mindstone/a.md", "/srv/rt/b", "\"/srv/rt\"",
+  ...Array.from({ length: 19 }, (_, i) => "k" + (i + 1) + "\"")];
+for (const lost of lostValues) assert.ok(JSON.stringify(input).includes(lost), lost);
+const walked = dropHostPaths(input, ["/srv/rt", path.join(os.homedir(), "rt-home")]);
+assert.deepEqual(walked, {
   list: ["kept"], nested: { deep: { count: 2 } },
-  profile: "/not-a-location", name: "/a name with a slash", relPath: "agents/default", sibling: "/srv/rt-other/x",
+  label: "/not-a-location", name: "/a name with a slash", relPath: "agents/default", sibling: "/srv/rt-other/x",
   webchat: { path: "/webchat" }, gateway: { routes: { health: "/health" } },
+  paths: [], logDirs: [], link2: "file:///other/kept", tilde: "~/kept-elsewhere",
 });
+// An own "__proto__" key is a key like any other: its content is walked, it stays an own key of
+// the copy, the copy keeps the ordinary prototype, and it serialises as it was given.
+const protoInput = JSON.parse("{\"__proto__\":{\"dir\":\"/x\",\"keep\":1},\"constructor\":\"/srv/rt\",\"n\":2}");
+const protoCopy = dropHostPaths(protoInput, ["/srv/rt"]);
+assert.equal(JSON.stringify(protoCopy), "{\"__proto__\":{\"keep\":1},\"n\":2}", "an own __proto__ key is copied as a key");
+assert.equal(Object.getPrototypeOf(protoCopy), Object.prototype, "the copy keeps the ordinary prototype");
+assert.ok(Object.hasOwn(protoCopy, "__proto__") && ({}).dir === undefined && protoCopy.keep === undefined, "nothing reached a prototype");
+// A cycle and very deep input end: the repeated object and what lies past the depth limit are dropped.
+const cycle = { a: 1, list: [] }; cycle.self = cycle; cycle.list.push(cycle, "kept");
+assert.deepEqual(dropHostPaths(cycle, []), { a: 1, list: ["kept"] }, "an object inside itself is dropped");
+const shared = { n: 1 };
+assert.deepEqual(dropHostPaths({ one: shared, two: shared }, []), { one: { n: 1 }, two: { n: 1 } }, "the same object in two places is not a cycle");
+let deep = { leaf: "/srv/rt/x" }; for (let i = 0; i < 200000; i += 1) deep = { level: i, a: deep };
+const deepCopy = dropHostPaths(deep, ["/srv/rt"]);
+let levels = 0; for (let at = deepCopy; at && typeof at === "object"; at = at.a) levels += 1;
+assert.equal(levels, STATUS_WALK_MAX_DEPTH, "the copy stops at the depth limit");
+assert.ok(!JSON.stringify(deepCopy).includes("/srv/rt"), "nothing past the limit is published");
+// publicSystemStatus sends the blocks it copies whole (gateway, webchat, contextManagement, routing)
+// through the same walk: a path a later field adds to one of them is not published.
+const realDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "status-walk-")));
+fs.mkdirSync(path.join(realDir, "real"));
+fs.symlinkSync(path.join(realDir, "real"), path.join(realDir, "link"));
+const synthetic = {
+  ok: true,
+  // The data dir is given through a symlink: a value in its real form is in the runtime too.
+  paths: { root: "/srv/app", runtimeDir: "/srv/rt", dataDir: path.join(realDir, "link"), missing: "/srv/not-there" },
+  config: { path: "/srv/etc/config.json", exists: true, agentCount: 1 },
+  agents: [{ agentId: "default", identityPath: "/srv/rt/i.md", identityExists: true, userExists: true, name: "Agent" }],
+  transcripts: { dir: "/srv/rt/t", sessionCount: 0, entryCount: 0 },
+  handoff: { exists: false, path: "/srv/rt/h.md" },
+  gateway: { host: "127.0.0.1", port: 1, socketPath: "/var/run/gateway-98.sock", note: path.join(realDir, "real", "seen-98"), routes: { health: "/health" } },
+  webchat: { path: "/webchat", assetsDir: "/opt/assets-98" },
+  memory: { sqlite: { present: false, sqliteVec: { available: false } } },
+  contextManagement: { mode: "auto_compact", stateFile: "/var/lib/state-98" },
+  routing: { mode: "mock", cwd: "/work/dir-98" },
+  piSessionSafety: {}, personas: {}, skills: {}, knowledgebases: {}, connectors: [],
+};
+for (const lost of ["gateway-98.sock", "seen-98", "assets-98", "state-98", "dir-98"]) assert.ok(JSON.stringify(synthetic).includes(lost), lost);
+const published = publicSystemStatus(synthetic);
+fs.rmSync(realDir, { recursive: true, force: true });
+assert.deepEqual(published.gateway, { host: "127.0.0.1", port: 1, routes: { health: "/health" } }, "a path in a block copied whole is dropped");
+assert.deepEqual([published.webchat, published.contextManagement, published.routing], [{ path: "/webchat" }, { mode: "auto_compact" }, { mode: "mock" }]);
+assert.ok(!/-98|\/srv\//.test(JSON.stringify(published)), JSON.stringify(published));
 const first = { agents: { default: { id: "default", profileId: "analyst" } } };
 assert.equal(isAdvancedChange("agents.default.profileId", first, {}), false, "the first agent, default, is free");
 assert.equal(isAdvancedChange("agents.default.profileId", first, { agents: {} }), false, "the first agent with an empty agents section");
@@ -160,6 +219,16 @@ assert.equal(isAdvancedChange("agents.default.profileId", { ...named, ...first }
 const one = { agents: { default: { id: "default" } } };
 assert.equal(isAdvancedChange("agents.second.defaultModel", { agents: { ...one.agents, second: { defaultModel: "m" } } }, one), true, "a second agent");
 assert.equal(isAdvancedChange("agents.default.defaultModel", { agents: { default: { id: "default", defaultModel: "m" } } }, one), false, "a safe setting of an agent that exists");
+// The first-agent case does not apply while another agent exists, whatever routing names.
+const other = { agents: { other: { id: "other" } } };
+assert.equal(isAdvancedChange("agents.default.profileId", { agents: { ...other.agents, default: { profileId: "analyst" } } }, other), true, "default while another agent exists");
+// Removing an agent needs the permission, so a config cannot be emptied to reach the first-agent case.
+assert.equal(isAdvancedChange("agents.default.id", { agents: {} }, one), true, "removing the only agent");
+assert.equal(isAdvancedChange("agents.default.id", {}, one), true, "removing the agents section");
+assert.equal(isAdvancedChange("agents.default", { agents: {} }, { agents: { default: {} } }), true, "removing an agent with no settings");
+assert.equal(isAdvancedChange("agents.other.id", { agents: { default: { id: "default" } } }, { agents: { ...one.agents, ...other.agents } }), true, "removing one of two agents");
+assert.equal(isAdvancedChange("agents.default.id", { agents: { default: "text" } }, one), true, "an agent replaced by something that is not an object");
+assert.equal(isAdvancedChange("agents.default.id", { agents: { default: {} } }, one), false, "removing a safe setting leaves the agent, and stays free");
 console.log("status path rule and first-agent rule ok");'
 
 # 1. Auth "none": the admin API does not exist, admin credential and role or not.
@@ -418,6 +487,32 @@ a new agent with a profile|profileId|{"newagent98":{"profileId":"analyst"}}
 ROWS
 grep -q 'newagent98' "${REAL_CONFIG}" && { echo "a refused agent reached the config" >&2; exit 1; }
 [[ "$(curl -s "${ADMIN[@]}" "${BASE}/admin/status")" != *newagent98* ]] || { echo "a refused agent is in status" >&2; exit 1; }
+# Removing an agent needs the permission too. Otherwise three free patches would create an agent
+# under any id: point routing at the id, remove the only agent, then create "the first agent".
+# The one agent here is given safe settings only, so nothing but the removal itself is refused.
+models() { curl -s "${AUTH[@]}" "${BASE}/v1/models"; }
+cp -p "${REAL_CONFIG}" "${REAL_CONFIG}.aside98"
+python3 - "${REAL_CONFIG}" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+c = json.loads(p.read_text())
+c["agents"] = {"default": {"id": "default", "defaultModel": "mindstone/mock"}}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+expect "$(patch gateway '{"http":{"chatCompletions":{"enabled":true}}}')" 200 "turning on the model list"
+[[ "$(models)" == *'"mindstone/default"'* ]] || { echo "control: /v1/models should list the default agent: $(models)" >&2; exit 1; }
+expect "$(patch routing '{"defaultAgentId":"evil98"}')" 200 "pointing routing at an id no agent has"
+AGENTS_SUM="$(cksum < "${REAL_CONFIG}")"
+expect "$(patch agents '{"default":null}')" 403 "removing the only agent without the permission"
+grep -q '"agents.default.id"' "${BODY}" || { echo "the refusal should name the removed agent: $(cat "${BODY}")" >&2; exit 1; }
+expect "$(patch agents '{"evil98":{"id":"evil98","profileId":"analyst"}}')" 403 "creating the agent routing names while another exists"
+grep -q '"agents.evil98.id"' "${BODY}" || { echo "the refusal should name the new agent: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(cksum < "${REAL_CONFIG}")" == "${AGENTS_SUM}" ]] || { echo "a refused removal or creation changed the config" >&2; exit 1; }
+has agents.default.id '"default"' || { echo "the default agent was removed without the permission" >&2; exit 1; }
+[[ "$(models)" == *'"mindstone/default"'* && "$(models)" != *evil98* ]] || { echo "/v1/models lists an agent made without the permission: $(models)" >&2; exit 1; }
+# Back to the config from before this case (routing, the model list switch and the agent's paths).
+cp -p "${REAL_CONFIG}.aside98" "${REAL_CONFIG}" && rm "${REAL_CONFIG}.aside98"
+[[ -L "${CONFIG}" && "$(mode_of "${REAL_CONFIG}")" == "640" ]] || { echo "control: the config was not put back as it was" >&2; exit 1; }
 # Cleared by an empty string (kept as "", published as nothing) or by null (the key is removed).
 expect "$(patch agents '{"default":{"description":""}}')" 200 "clearing a description with an empty string"
 [[ "$(description_key)" == '""' && "$(agent_description)" == "200 absent" ]] || { echo "an empty description should not be published: $(description_key) / $(agent_description)" >&2; exit 1; }
@@ -1400,11 +1495,10 @@ expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 403 "setting a pr
 [[ "$(auth_field anthropic)" == none ]] || { echo "a refused key reached auth.json" >&2; exit 1; }
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings for provider keys"
 # A refused request creates nothing: with no auth.json, a removal has nothing to remove, and
-# Pi's lock (which creates the file and its folder) is never taken.
+# Pi's lock (which creates the file when there is none) is never taken.
 [[ -e "${AUTHJSON}" ]] && mv "${AUTHJSON}" "${AUTHJSON}.aside98"
 expect "$(del /admin/auth/openai)" 404 "removing a key with no auth.json"
 [[ ! -e "${AUTHJSON}" && ! -L "${AUTHJSON}" ]] || { echo "a refused removal created auth.json: $(cat "${AUTHJSON}")" >&2; exit 1; }
-[[ ! -e "${AUTHJSON}.lock" ]] || { echo "a refused removal left a lock" >&2; exit 1; }
 if [[ -e "${AUTHJSON}.aside98" ]]; then mv "${AUTHJSON}.aside98" "${AUTHJSON}"; fi
 # What's refused: an unknown provider, a key in the body, a bad or missing secret, gateway credentials, connector tokens.
 expect "$(post /admin/auth/nope '{"secret":"anth.key"}')" 404 "an unknown provider"
@@ -1460,10 +1554,10 @@ node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 grep -q '"userId":"smoke-admin","action":"provider_key_stored","provider":"anthropic","keySource":"secret:anth.key"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the key was not audited" >&2; exit 1; }
 # A key this API stored can be replaced by it; the entry keeps its mark.
 expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 200 "replacing a key this API stored"
-# An API key put in auth.json on the host (a literal one, and a reference to a variable) is the
-# host's: listed as set up on the host, never replaced or removed here, and the file is left
-# exactly as it was, its mode included.
-node -e 'const f=process.argv[1]; const fs=require("fs"); const a=JSON.parse(fs.readFileSync(f,"utf8")); a.together={type:"api_key",key:"HOST-KEY-SENTINEL-98"}; a.fireworks={type:"api_key",key:"$FIREWORKS_API_KEY"}; fs.writeFileSync(f, JSON.stringify(a,null,2))' "${AUTHJSON}"
+# An API key put in auth.json on the host (a literal one, a reference to a variable, and one
+# marked by some other tool: only this API's own mark counts) is the host's: listed as set up on
+# the host, never replaced or removed here, and the file is left exactly as it was, its mode included.
+node -e 'const f=process.argv[1]; const fs=require("fs"); const a=JSON.parse(fs.readFileSync(f,"utf8")); a.together={type:"api_key",key:"HOST-KEY-SENTINEL-98"}; a.fireworks={type:"api_key",key:"$FIREWORKS_API_KEY"}; a.nvidia={type:"api_key",key:"HOST-KEY-SENTINEL-98",managedBy:"other"}; fs.writeFileSync(f, JSON.stringify(a,null,2))' "${AUTHJSON}"
 chmod 640 "${AUTHJSON}"
 HOST_SUM="$(cksum < "${AUTHJSON}")"
 [[ "$(auth_field together)" == '{"type":"api_key","key":"HOST-KEY-SENTINEL-98"}' ]] || { echo "control: the host-made entry is not in auth.json: $(auth_field together)" >&2; exit 1; }
@@ -1473,10 +1567,11 @@ node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 const bad=[];
 if (by("together").auth!=="set up on the host"||by("together").onHost!==true) bad.push("together: "+JSON.stringify(by("together")));
 if (by("fireworks").auth!=="env: FIREWORKS_API_KEY"||by("fireworks").onHost!==true) bad.push("fireworks: "+JSON.stringify(by("fireworks")));
+if (by("nvidia").auth!=="set up on the host"||by("nvidia").onHost!==true) bad.push("nvidia: "+JSON.stringify(by("nvidia")));
 if (by("anthropic").auth!=="stored key"||"onHost" in by("anthropic")) bad.push("anthropic: "+JSON.stringify(by("anthropic")));
 if (by("cerebras").auth!==null||"onHost" in by("cerebras")) bad.push("cerebras: "+JSON.stringify(by("cerebras")));
 if (bad.length) { console.error("unexpected hosted provider rows: "+bad.join("; ")); process.exit(1); }' "${BODY}" || exit 1
-for provider in together fireworks; do
+for provider in together fireworks nvidia; do
   expect "$(post "/admin/auth/${provider}" '{"secret":"anth.key"}')" 409 "replacing ${provider}'s host-made key"
   grep -q 'set up on the gateway host' "${BODY}" || { echo "the refusal does not say the key is the host's: $(cat "${BODY}")" >&2; exit 1; }
   grep -q 'HOST-KEY-SENTINEL-98' "${BODY}" && { echo "a refusal echoed a host-made key" >&2; exit 1; }
@@ -1486,9 +1581,17 @@ done
 [[ "$(cksum < "${AUTHJSON}")" == "${HOST_SUM}" ]] || { echo "a refused change rewrote auth.json" >&2; exit 1; }
 [[ "$(mode_of "${AUTHJSON}")" == 640 ]] || { echo "a refused change altered auth.json's mode: $(mode_of "${AUTHJSON}")" >&2; exit 1; }
 grep -q '"reason":"host_made","provider":"together"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the refusal was not audited" >&2; exit 1; }
-# Taken out on the host, the provider can be set here again.
-node -e 'const f=process.argv[1]; const fs=require("fs"); const a=JSON.parse(fs.readFileSync(f,"utf8")); delete a.together; delete a.fireworks; fs.writeFileSync(f, JSON.stringify(a,null,2))' "${AUTHJSON}"
+# Taken out on the host with `mindstone auth remove`, the provider can be set here again, and
+# the new entry carries the mark. The command removes that provider only.
+REMOVE_OUT="$(MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" "${CLI[@]}" auth remove together)" || { echo "mindstone auth remove failed: ${REMOVE_OUT}" >&2; exit 1; }
+[[ "${REMOVE_OUT}" == *"Removed the together entry (api_key)"* ]] || { echo "mindstone auth remove should say what it removed: ${REMOVE_OUT}" >&2; exit 1; }
+grep -q 'HOST-KEY-SENTINEL-98' <<<"${REMOVE_OUT}" && { echo "mindstone auth remove printed a key" >&2; exit 1; }
+[[ "$(auth_field together)" == none && "$(auth_field fireworks)" != none && "$(auth_field nvidia)" != none && "$(auth_field anthropic)" == *'"managedBy":"mindstone-admin-api"'* ]] || { echo "mindstone auth remove changed the wrong entries" >&2; exit 1; }
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" "${CLI[@]}" auth remove fireworks >/dev/null
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" "${CLI[@]}" auth remove nvidia >/dev/null
+[[ "$(auth_field fireworks)" == none && "$(auth_field nvidia)" == none ]] || { echo "mindstone auth remove left an entry" >&2; exit 1; }
 expect "$(post /admin/auth/together '{"secret":"anth.key"}')" 200 "setting a key once the host-made one is gone"
+[[ "$(auth_field together)" == '{"type":"api_key","key":"sk-ant-SENTINEL-98","managedBy":"mindstone-admin-api"}' ]] || { echo "the key set after the removal should carry the mark: $(auth_field together)" >&2; exit 1; }
 [[ "$(mode_of "${AUTHJSON}")" == 600 ]] || { echo "a write should narrow a looser auth.json" >&2; exit 1; }
 expect "$(del /admin/auth/together)" 200 "removing a key this API stored"
 # Keys that look like templates stay literal through Pi's own resolver, and no command runs.
@@ -1513,6 +1616,7 @@ expect "$(del /admin/auth/xai)" 409 "removing an OAuth login"
 [[ "$(auth_field xai)" == *OAUTH-SENTINEL-98* ]] || { echo "an OAuth login was changed" >&2; exit 1; }
 expect "$(get /admin/auth)" 200 "listing with an OAuth login"
 grep -q 'OAUTH-SENTINEL-98' "${BODY}" && { echo "the list showed an OAuth token" >&2; exit 1; }
+node -e 'const x=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).providers.find((p)=>p.providerId==="xai"); if(!x||x.auth!=="signed in (OAuth)"||x.onHost!==true){console.error("an OAuth login should be listed as signed in, with onHost: "+JSON.stringify(x));process.exit(1)}' "${BODY}" || exit 1
 # Remove a stored key: only that entry goes; the other key and the OAuth login stay.
 expect "$(del /admin/auth/openai)" 200 "removing a stored key"
 [[ "$(auth_field openai)" == none && "$(auth_field anthropic)" != none && "$(auth_field xai)" == *OAUTH-SENTINEL-98* ]] || { echo "the remove changed the wrong entries" >&2; exit 1; }

@@ -537,7 +537,9 @@ function valueAt(root: unknown, path: string): unknown {
 /**
  * Setup's first agent: with no agent configured, the Console's persona step
  * creates the one that routing names as the default ("default" when it names
- * none). Only that id, and only while the config has no agents.
+ * none). Only that id, and only while the config has no agents. A config
+ * can't be brought back to that state without the permission: removing an
+ * agent needs it (isAdvancedChange).
  */
 function isSetupFirstAgent(agentId: string, previousConfig: unknown): boolean {
   const agents = valueAt(previousConfig, "agents");
@@ -563,8 +565,16 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   // patch sends: a new entry is listed in /v1/models and can be addressed.
   // Changing a safe setting of an agent that exists stays free.
   const agent = /^agents\.([^.]+)(\.|$)/.exec(path);
-  if (agent && valueAt(previousConfig, `agents.${agent[1]}`) === undefined
-    && !isSetupFirstAgent(agent[1]!, previousConfig)) return true;
+  if (agent) {
+    const before = valueAt(previousConfig, `agents.${agent[1]}`);
+    const after = valueAt(nextConfig, `agents.${agent[1]}`);
+    if (before === undefined && !isSetupFirstAgent(agent[1]!, previousConfig)) return true;
+    // Removing an agent needs the permission too, whichever settings it had:
+    // with the last one gone, the first-agent case above would let the next
+    // patch create one under any id routing was pointed at. An entry replaced
+    // by something that is not an object counts as removed.
+    if (before !== undefined && (!after || typeof after !== "object" || Array.isArray(after))) return true;
+  }
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;
   return !rule.value(valueAt(nextConfig, path), valueAt(previousConfig, path));

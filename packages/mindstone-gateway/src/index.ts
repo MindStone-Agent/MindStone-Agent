@@ -43,7 +43,7 @@ import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
-export { PiMindStoneProvider } from "./pi-provider.js";
+export { PiMindStoneProvider, removePiProviderEntry, type PiProviderEntryRemoval } from "./pi-provider.js";
 export {
   buildMindStonePiExtensionFactories,
   createMindStoneCompactionSafeguardExtension,

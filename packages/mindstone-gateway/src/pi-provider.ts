@@ -179,6 +179,26 @@ export function isAdminApiKeyEntry(entry: unknown): boolean {
   return record.type === "api_key" && record.managedBy === PI_ADMIN_API_KEY_MARK;
 }
 
+/** Whether auth.json is something other than a regular file (a symlink, a directory) or can't be looked at. A missing one is not. */
+function authFileUnsafe(path: string): boolean {
+  try {
+    return !lstatSync(path).isFile();
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+/** auth.json's content as an object (none or blank is an empty one), or undefined when it isn't a JSON object. */
+function parseAuthJson(content: string | undefined): Record<string, unknown> | undefined {
+  try {
+    const parsed = content === undefined || !content.trim() ? {} : (JSON.parse(content.replace(/^\uFEFF/, "")) as unknown);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Sets (or, with undefined, removes) a provider's API key in the isolated Pi
  * auth.json, but only where the provider has nothing or an API key this
@@ -190,32 +210,21 @@ export function isAdminApiKeyEntry(entry: unknown): boolean {
  * is changed. `key` is stored as given: the caller escapes it (Pi resolves
  * auth.json keys as templates). auth.json that is a symlink, or isn't a JSON
  * object, is left alone. A change that is refused leaves the file as it was,
- * its mode included, and a removal with no auth.json creates none.
+ * its mode included, and a removal with no auth.json creates none. One
+ * exception: Pi's lock creates an empty auth.json when there is none, so
+ * storing a key that gives up waiting for the lock can leave that empty file.
  */
 export async function changePiProviderApiKey(agentDir: string, provider: string, key: string | undefined, projectRoot?: string, lockWaitMs = PI_AUTH_LOCK_WAIT_MS): Promise<PiApiKeyChange> {
   const modules = await loadPiProviderModules(resolve(projectRoot ?? projectRootFromEnv()));
   const path = join(resolve(agentDir), "auth.json");
-  const unsafe = (): boolean => {
-    try {
-      return !lstatSync(path).isFile();
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code !== "ENOENT";
-    }
-  };
-  if (unsafe()) return "unreadable";
+  if (authFileUnsafe(path)) return "unreadable";
   // Pi's lock creates auth.json (and its folder) when there is none. A removal
   // has nothing to remove then, so it is answered before the lock.
   if (key === undefined && !existsSync(path)) return "not_found";
   return new modules.FileAuthStorageBackend(path).withLockAsync<PiApiKeyChange>(async (content) => {
-    if (unsafe()) return { result: "unreadable" };
-    let data: Record<string, unknown>;
-    try {
-      const parsed = content === undefined || !content.trim() ? {} : (JSON.parse(content.replace(/^\uFEFF/, "")) as unknown);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { result: "unreadable" };
-      data = parsed as Record<string, unknown>;
-    } catch {
-      return { result: "unreadable" };
-    }
+    if (authFileUnsafe(path)) return { result: "unreadable" };
+    const data = parseAuthJson(content);
+    if (!data) return { result: "unreadable" };
     const current = Object.hasOwn(data, provider) ? (data[provider] as { type?: unknown } | undefined) : undefined;
     if (current !== undefined && (current === null || typeof current !== "object" || current.type !== "api_key")) return { result: "not_api_key" };
     if (current !== undefined && !isAdminApiKeyEntry(current)) return { result: "host_made" };
@@ -228,6 +237,40 @@ export async function changePiProviderApiKey(agentDir: string, provider: string,
       return { result: "removed", next: JSON.stringify(rest, null, 2) };
     }
     return { result: "stored", next: JSON.stringify({ ...data, [provider]: { type: "api_key", key, managedBy: PI_ADMIN_API_KEY_MARK } }, null, 2) };
+  }, { signal: AbortSignal.timeout(lockWaitMs) });
+}
+
+/** `type` is the removed entry's own ("api_key", "oauth"), when it had one. */
+export type PiProviderEntryRemoval = { result: "removed" | "not_found" | "unreadable"; type?: string };
+
+/**
+ * Removes a provider's entry from the isolated Pi auth.json, whoever stored it
+ * and whatever its type: the host's own command (`mindstone auth remove`).
+ * The admin API never calls this. The read and the write happen under Pi's
+ * own lock on the file, with the same bounded wait as changePiProviderApiKey
+ * (past it this throws). With no auth.json, or no entry for the provider, the
+ * answer is "not_found" and nothing is created or written. auth.json that is
+ * a symlink, or isn't a JSON object, is left alone ("unreadable"). The other
+ * providers' entries are kept as they are.
+ */
+export async function removePiProviderEntry(agentDir: string, provider: string, projectRoot?: string, lockWaitMs = PI_AUTH_LOCK_WAIT_MS): Promise<PiProviderEntryRemoval> {
+  const path = join(resolve(agentDir), "auth.json");
+  if (authFileUnsafe(path)) return { result: "unreadable" };
+  // Before the lock, which would create the file.
+  if (!existsSync(path)) return { result: "not_found" };
+  const modules = await loadPiProviderModules(resolve(projectRoot ?? projectRootFromEnv()));
+  return new modules.FileAuthStorageBackend(path).withLockAsync<PiProviderEntryRemoval>(async (content) => {
+    if (authFileUnsafe(path)) return { result: { result: "unreadable" } };
+    const data = parseAuthJson(content);
+    if (!data) return { result: { result: "unreadable" } };
+    if (!Object.hasOwn(data, provider)) return { result: { result: "not_found" } };
+    const entry = data[provider] as { type?: unknown } | null;
+    if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
+    const { [provider]: _removed, ...rest } = data;
+    return {
+      result: { result: "removed", ...(entry && typeof entry === "object" && typeof entry.type === "string" ? { type: entry.type } : {}) },
+      next: JSON.stringify(rest, null, 2),
+    };
   }, { signal: AbortSignal.timeout(lockWaitMs) });
 }
 

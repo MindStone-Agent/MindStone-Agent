@@ -45,7 +45,7 @@ Current first-pass runtime behavior:
 - The event includes token counts, utilization, warning/target thresholds, `keepRecentTokens`, computed `reserveTokens`, and the recommended action.
 - If `emergencyAutoHandoff` is enabled and the required threshold is reached, Gateway writes a local emergency handoff artifact and appends a compact checkpoint entry to runtime `LOG.md`.
 - The current handoff is written to `transcripts/.handoff.md` and may be overwritten by the next compaction boundary; durable continuity belongs in LOG, transcripts, journals, and structured memory, not in archived handoff files.
-- `/status`, `mindstone status`, and `mindstone doctor` report current handoff presence/path/size/hash where available.
+- `mindstone status`, `mindstone doctor` and `GET /admin/status` report current handoff presence/path/size/hash where available. `GET /status` reports presence, size, hash, update time and token estimate, without the path.
 - On a subsequent routed model call, Gateway replays the current handoff ephemerally into prompt context if that handoff hash has not already been replayed in the session, then records a `handoff_replayed` transcript event with `durable: false`.
 - After `handoff_replayed`, Gateway records a `post_compact_maintenance` scaffold event with `archive`, `backfill`, and `dreamCycle` statuses; it does not automatically write durable memory or journals.
 - Gateway records an explicit substrate compaction coordination result with `requested`, `available`, `substrate`, and `reason` fields.

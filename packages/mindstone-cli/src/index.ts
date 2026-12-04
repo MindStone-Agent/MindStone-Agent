@@ -91,7 +91,7 @@ import {
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
 } from "@mindstone-agent/core";
-import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents } from "@mindstone-agent/gateway";
+import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, removePiProviderEntry } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
 
 type Command = "chat" | "tui" | "config" | "onboard" | "reset" | "auth" | "gateway" | "identity" | "persona" | "skill" | "kb" | "packs" | "channels" | "approvals" | "calendar" | "status" | "doctor" | "memory" | "help";
@@ -114,6 +114,8 @@ function usage(): string {
     "  mindstone reset        Reset the isolated local runtime after typed destructive confirmation",
     "  mindstone auth login <provider> [--dry-run]",
     "                         Connect a subscription/OAuth provider through MindStone's isolated auth flow",
+    "  mindstone auth remove <provider>",
+    "                         Remove a provider's entry (an API key or a sign-in) from the isolated auth.json",
     "  mindstone gateway [status|run|start|stop|restart|logs|install|uninstall]",
     "                         Manage the local MindStone Gateway process/service",
     "  mindstone identity activate [--agent ID] [--dry-run] [--force] [--yes] [--json]",
@@ -1624,6 +1626,28 @@ async function runIdentityCommand(argv: string[]): Promise<void> {
   if (result.backupPath) output.write(`Backup: ${result.backupPath}\n`);
 }
 
+/**
+ * `mindstone auth remove <provider>`: takes one provider's entry out of the
+ * isolated auth.json, under Pi's own lock on the file. Nothing is created:
+ * with no auth.json, or no entry for the provider, it fails and says so.
+ */
+async function runAuthRemove(argv: string[]): Promise<void> {
+  const providerId = argv[4];
+  if (!providerId || providerId.startsWith("--")) {
+    throw new Error("Provider is required. Example: mindstone auth remove anthropic");
+  }
+  const paths = runtimePathsFromEnv();
+  const authPath = join(paths.piAgentDir, "auth.json");
+  const removal = await removePiProviderEntry(paths.piAgentDir, providerId, paths.root);
+  if (removal.result === "unreadable") {
+    throw new Error(`Nothing was changed: ${authPath} is not a regular file holding a JSON object (a symlink is refused).`);
+  }
+  if (removal.result === "not_found") {
+    throw new Error(`Nothing was changed: ${authPath} has no entry for ${providerId}.`);
+  }
+  output.write(`Removed the ${providerId} entry${removal.type ? ` (${removal.type})` : ""} from the isolated auth file: ${authPath}\n`);
+}
+
 async function runAuthCommand(argv: string[]): Promise<void> {
   const subcommand = argv[3] ?? "help";
   if (subcommand === "help" || subcommand === "--help" || subcommand === "-h") {
@@ -1633,17 +1657,27 @@ async function runAuthCommand(argv: string[]): Promise<void> {
         "",
         "Usage:",
         "  mindstone auth login <provider> [--dry-run]",
+        "  mindstone auth remove <provider>",
         "",
         "Examples:",
         "  mindstone auth login openai-codex",
         "  mindstone auth login anthropic",
+        "  mindstone auth remove anthropic",
         "",
         "Notes:",
         "  Credentials are stored in MindStone-Agent's isolated .runtime/pi-agent/auth.json.",
         "  Global Pi auth is not used.",
+        "  remove takes one provider's entry out of that file, an API key or a sign-in,",
+        "  and leaves the other providers' entries as they are. It exits with an error",
+        "  when the file has no entry for the provider. After it, the provider's key can",
+        "  be set again from the Console.",
       ].join("\n"),
     );
     output.write("\n");
+    return;
+  }
+  if (subcommand === "remove") {
+    await runAuthRemove(argv);
     return;
   }
   if (subcommand !== "login") throw new Error(`Unknown auth subcommand: ${subcommand}`);

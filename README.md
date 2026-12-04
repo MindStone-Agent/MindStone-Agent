@@ -584,6 +584,14 @@ Connect a provider account through MindStone’s isolated auth path:
 mindstone auth login openai-codex
 ```
 
+To take a provider's entry (an API key or a sign-in) out of that isolated auth file again:
+
+```bash
+mindstone auth remove openai-codex
+```
+
+It removes that provider only, says what it removed, and exits with an error when the file has no entry for the provider.
+
 MindStone-Agent does not require or use your global Pi auth directory for its normal runtime. Credentials are stored under the project/runtime isolation path.
 
 ## Runtime isolation
@@ -622,6 +630,7 @@ mindstone doctor
 mindstone onboard
 mindstone config
 mindstone auth login openai-codex
+mindstone auth remove openai-codex
 mindstone channels
 mindstone identity activate
 mindstone memory status
