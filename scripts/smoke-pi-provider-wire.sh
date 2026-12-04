@@ -69,6 +69,7 @@ const result = await provider.completeChat({
   messages: [
     { role: "system", text: "IDENTITY-CANARY you are the test agent" },
     { role: "system", text: "RECALL-CANARY <relevant-memories>the sky is green</relevant-memories>" },
+    { role: "system", text: "HANDOFF-CANARY Current MindStone handoff replay" },
     { role: "user", text: "first question" },
     { role: "assistant", text: "ASSISTANT-CANARY first answer" },
     { role: "user", text: "second question" },
@@ -86,9 +87,41 @@ const text = (m: { content: unknown }) => (typeof m.content === "string" ? m.con
 const system = sent.filter((m) => m.role === "system" || m.role === "developer").map(text).join("\n");
 assert.match(system, /IDENTITY-CANARY/, "identity system message did not reach the provider");
 assert.match(system, /RECALL-CANARY/, "recall system message did not reach the provider");
+assert.match(system, /HANDOFF-CANARY/, "handoff system message did not reach the provider");
+assert.ok(system.indexOf("IDENTITY-CANARY") < system.indexOf("RECALL-CANARY") && system.indexOf("RECALL-CANARY") < system.indexOf("HANDOFF-CANARY"), "system messages did not go out in the order given");
+assert.ok(sent.some((m) => m.role === "user" && /first question/.test(text(m))), "the earlier user turn did not reach the provider");
 assert.ok(sent.some((m) => m.role === "assistant" && /ASSISTANT-CANARY/.test(text(m))), "assistant history did not reach the provider");
 assert.equal(text(sent[sent.length - 1]).includes("second question"), true, "latest user turn is not last");
-console.log(`ok: ${sent.length} messages on the wire; system, recall, assistant history and latest user turn all present`);
+console.log(`ok: ${sent.length} messages on the wire; system, recall, handoff, assistant history and both user turns present`);
+
+// A provider that refuses the request: raised as an error, not returned as an empty reply, and the
+// provider's own key is not in the message even when the provider quotes it back.
+const { createServer } = await import("node:http");
+const refusing = createServer((req, res) => {
+  res.writeHead(401, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { message: `REFUSED-CANARY Incorrect API key provided: ${String(req.headers.authorization ?? "").replace(/^Bearer /, "")}` } }));
+});
+await new Promise<void>((resolve) => refusing.listen(0, "127.0.0.1", resolve));
+const refusingPort = (refusing.address() as { port: number }).port;
+const reg2 = upsertIsolatedProvider(agentDir, "refusing", { name: "Refusing server", baseUrl: `http://127.0.0.1:${refusingPort}/v1`, api: "openai-completions", apiKey: "stub-key-SECRET-0123456789", models: [{ id: "stub-model" }] });
+assert.ok(reg2.wrote, `second provider registration failed: ${reg2.error ?? "unknown"}`);
+const provider2 = new PiMindStoneProvider({ agentDir, defaultProvider: "refusing", defaultModel: "stub-model" });
+const model2 = (await provider2.listModels()).find((m) => m.id === "refusing/stub-model");
+assert.ok(model2, "refusing model not registered");
+let raised: Error | undefined;
+try {
+  const empty = await provider2.completeChat({ agentId: "default", sessionKey: "agent:default:main", model: model2, transcriptEntries: [], messages: [{ role: "user", text: "anyone there?" }] });
+  assert.fail(`a refused request came back as a reply: ${JSON.stringify(empty.text)}`);
+} catch (error) {
+  raised = error as Error;
+} finally {
+  refusing.close();
+}
+assert.match(raised!.message, /^Pi provider request failed: /, `not the provider failure: ${raised!.message}`);
+assert.match(raised!.message, /REFUSED-CANARY/, "control: the provider's own words are not in the error");
+assert.ok(!raised!.message.includes("stub-key-SECRET-0123456789"), "the provider's key is in the raised error");
+assert.match(raised!.message, /\[redacted\]/, "control: the provider did not quote the key back, so the check above proves nothing");
+console.log("ok: a refused request is raised as an error, without the provider's key");
 TS
 
 echo "== Pi provider wire smoke test passed =="

@@ -177,6 +177,18 @@ export type PiModelTestResult =
   | { ok: true; model: string; reply: string; latencyMs: number }
   | { ok: false; model?: string; error: string; latencyMs?: number };
 
+/**
+ * Takes a provider's own key, header values and secret settings (keys, tokens,
+ * the key file's path) out of a text: a provider's error can quote the request.
+ */
+function providerSecretRedactor(auth: { apiKey?: unknown; headers?: Record<string, unknown>; env?: Record<string, unknown> }): (text: string) => string {
+  const secretEnv = Object.entries(auth.env ?? {}).filter(([name]) => /KEY|SECRET|TOKEN|CREDENTIALS|PASSWORD/i.test(name)).map(([, value]) => value);
+  const known = [auth.apiKey, ...Object.values(auth.headers ?? {}), ...secretEnv]
+    .filter((value): value is string => typeof value === "string" && value.length >= 8)
+    .sort((a, b) => b.length - a.length);
+  return (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
+}
+
 export class PiMindStoneProvider implements MindStoneModelProvider {
   readonly id = "pi";
   readonly #projectRoot: string;
@@ -271,11 +283,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     if (!auth.ok) return { ok: false, model: id, error: auth.error };
     // A provider's error can quote the request; its own key, header values
     // and secret settings (keys, tokens, the key file's path) are never shown.
-    const secretEnv = Object.entries(auth.env ?? {}).filter(([name]) => /KEY|SECRET|TOKEN|CREDENTIALS|PASSWORD/i.test(name)).map(([, value]) => value);
-    const known = [auth.apiKey, ...Object.values(auth.headers ?? {}), ...secretEnv]
-      .filter((value): value is string => typeof value === "string" && value.length >= 8)
-      .sort((a, b) => b.length - a.length);
-    const redact = (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
+    const redact = providerSecretRedactor(auth);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
@@ -337,13 +345,12 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
 
-    // Pi's Context carries system text in `systemPrompt`; its Message union has
-    // no system role, and every provider converter skips (or, on Mistral, throws
-    // on) a `role: "system"` message. Recall, identity, invariants, the memory
-    // index and the handoff all arrive here as system messages, so they must be
-    // lifted out, in order. Assistant history must be a real AssistantMessage
-    // (content blocks): a bare string makes transformMessages throw
-    // `content.flatMap is not a function`, which surfaced as an empty reply.
+    // Pi's Context takes system text as systemPrompt (it folds it into a leading
+    // system message). Recall, identity, invariants, the memory index and the
+    // handoff arrive here as system messages and are lifted into it, in order.
+    // Assistant history must be a full AssistantMessage (content blocks,
+    // api/provider/model, usage): a bare { role, content: string } makes the
+    // request fail inside Pi, which surfaced as an empty reply.
     const now = Date.now();
     const systemParts: string[] = [];
     const messages: unknown[] = [];
@@ -373,9 +380,12 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     });
     // Pi reports provider failures as a message with stopReason "error" rather
     // than throwing. Passing that through as an empty reply hides the failure.
+    // A provider's error can quote the request, so its own key, header values
+    // and secret settings are taken out, as in testModel. A request stopped in
+    // flight ("aborted") is not a provider failure and is returned as before.
     const failure = assistant as { stopReason?: string; errorMessage?: string };
     if (failure?.stopReason === "error") {
-      throw new Error(`Pi provider request failed: ${failure.errorMessage ?? "unknown error"}`);
+      throw new Error(`Pi provider request failed: ${providerSecretRedactor(auth)(failure.errorMessage ?? "unknown error")}`);
     }
 
     return {
