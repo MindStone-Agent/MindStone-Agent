@@ -114,7 +114,7 @@ The agent gets outside tools from MCP servers the admin adds. Nothing is set up 
 
 Web search, with no key needed:
 1. Turn on **Advanced settings** on the settings page.
-2. Open **MCP servers** (`/mindstone/mcp`). Add a server named `exa` at `https://mcp.exa.ai/mcp`, with no token.
+2. Open **MCP servers** (`/mindstone/mcp`). Add a server named `exa` at `https://mcp.exa.ai/mcp`, and leave **Token (optional)** empty.
 3. Its tools are listed under it. Allow **web_search_exa** (and **web_fetch_exa** to read a page).
 4. In a new chat, ask something current. The agent searches and cites its sources.
 
