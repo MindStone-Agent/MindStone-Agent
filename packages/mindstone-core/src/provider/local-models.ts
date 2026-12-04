@@ -197,7 +197,7 @@ export function upsertIsolatedProvider(
   agentDir: string,
   providerId: string,
   provider: IsolatedProviderConfig,
-  options: { dryRun?: boolean; replace?: boolean } = {},
+  options: { dryRun?: boolean; replace?: boolean; removeModelIds?: string[] } = {},
 ): UpsertIsolatedProviderResult {
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) {
@@ -211,7 +211,9 @@ export function upsertIsolatedProvider(
     : {
         ...existing,
         ...provider,
-        models: mergeModelLists(existing?.models, provider.models),
+        // removeModelIds: ids a fresh listing leaves out on purpose (a local Ollama's
+        // embedding models), taken out of what an earlier registration stored too.
+        models: mergeModelLists(existing?.models, provider.models)?.filter((model) => !options.removeModelIds?.includes(model.id)),
       };
   const nextConfig: IsolatedModelsConfig = {
     providers: { ...current.config.providers, [providerId]: merged },
@@ -260,6 +262,89 @@ export type ProbeModelsResult =
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
+}
+
+/** How many models are asked about; the rest are kept unasked. */
+const OLLAMA_SHOW_MAX = 100;
+const OLLAMA_SHOW_BATCH = 8;
+const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Of an Ollama server's model ids, the ones that can chat. Ollama's
+ * OpenAI-compatible list (`/v1/models`) names every pulled model, embedding
+ * models included, so the chat-model picker offered `nomic-embed-text`.
+ * Ollama's own API says what each model does: `POST /api/show` answers
+ * `capabilities`, such as ["completion", "tools"] or ["embedding"]. A model
+ * is dropped only when the server says so itself: it lists capabilities and
+ * "completion" is not among them. Anything else keeps the model: no answer,
+ * an error, an older Ollama with no `capabilities`, or a base URL that isn't
+ * Ollama's `/v1`. If every model would be dropped, all are kept, so a
+ * registration never ends with no models because of this check.
+ */
+export async function ollamaChatModelIds(params: {
+  /** The OpenAI-compatible base URL, ending in /v1. */
+  baseUrl: string;
+  ids: string[];
+  /** For all the lookups together: registration answers inside the Console proxy's 15 seconds. */
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ids: string[]; dropped: string[] }> {
+  const base = normalizeBaseUrl(params.baseUrl);
+  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [] };
+  const root = base.slice(0, -"/v1".length);
+  const fetchImpl = params.fetchImpl ?? fetch;
+  // One deadline for every lookup: a server that stops answering costs this long, once.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 6_000);
+  const cannotChat = async (id: string): Promise<boolean> => {
+    if (controller.signal.aborted) return false;
+    try {
+      const response = await fetchImpl(`${root}/api/show`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: id }),
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (!response.ok) return false;
+      // A model's description is small. Reading stops at the cap, so a server that
+      // never stops sending can't fill the gateway's memory.
+      const reader = response.body?.getReader();
+      if (!reader) return false;
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > OLLAMA_SHOW_MAX_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return false;
+        }
+        chunks.push(value);
+      }
+      const text = Buffer.concat(chunks).toString("utf-8");
+      const body = JSON.parse(text) as { capabilities?: unknown };
+      const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.filter((value): value is string => typeof value === "string") : [];
+      return capabilities.length > 0 && !capabilities.includes("completion");
+    } catch {
+      return false;
+    }
+  };
+  const asked = params.ids.slice(0, OLLAMA_SHOW_MAX);
+  const dropped = new Set<string>();
+  try {
+    for (let start = 0; start < asked.length; start += OLLAMA_SHOW_BATCH) {
+      const batch = asked.slice(start, start + OLLAMA_SHOW_BATCH);
+      const verdicts = await Promise.all(batch.map(cannotChat));
+      batch.forEach((id, index) => { if (verdicts[index]) dropped.add(id); });
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
+  const ids = params.ids.filter((id) => !dropped.has(id));
+  if (ids.length === 0) return { ids: params.ids, dropped: [] };
+  return { ids, dropped: [...dropped] };
 }
 
 /**
