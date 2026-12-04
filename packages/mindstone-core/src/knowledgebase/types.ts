@@ -28,6 +28,11 @@ export type MindStoneKbIndexEntry = {
   /** Source path relative to the KB's sources dir. */
   sourcePath: string;
   sourceTitle?: string;
+  /**
+   * An uploaded document's original file name (#279): what its citations and
+   * recall text show instead of its generated path.
+   */
+  displayName?: string;
   /** Heading of the section this entry covers, when the source has headings. */
   section?: string;
   /** Human-readable citation, e.g. "guides/setup.md § Install". */

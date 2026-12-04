@@ -203,6 +203,96 @@ alike.
 - A private KB's `vectors.json` must not be a link, like its other files.
 - `mindstone kb search` is still word match.
 
+## Uploaded documents (#279)
+
+An admin can add a document to a persona's private knowledge base through the
+admin API, without touching the host. The Console's page for it is a separate
+change in the Console's repository. Shared collections under
+`<dataDir>/knowledgebases/` are not covered: their documents are still placed
+on the host.
+
+- **What is accepted.** One document a request, as JSON:
+  `{ "kind": "document", "title": "<the file's name>", "content": "<its text>" }`
+  to `POST /admin/personas/<id>/knowledgebases/<kb>/sources`. The name must
+  end in `.md` or `.txt` (in any case); any other name is refused with `415`
+  and a message that names the two types. The gateway does not inspect the
+  text beyond refusing a NUL character and text that is not valid UTF-8
+  (`400` `not_text`), and an empty file (`400` `empty_document`).
+- **Limits.** 5 MiB of text a document (`413` `too_large`), in a request of
+  at most 12 MiB (`413` `request_too_large`, refused from the declared length
+  or while the body is read, so the rest is never kept). A KB holds at most
+  200 documents (`409` `too_many_documents`) and 20 MiB of them
+  (`409` `knowledgebase_full`); every markdown file under `sources/` counts,
+  however it got there. The same limits come back from the list route as
+  `limits`, so a page can state them. The per-KB limits exist because
+  `index.json` holds every section's text and is read on each turn that
+  recalls, and because the embedding pass has 120 seconds.
+- **How it is stored.** In the KB's `sources/` as
+  `doc-<time>-<random>.md`, a name the gateway makes; no part of the request
+  is used as a file name or a path. The file is created exclusively. A
+  `.txt` file is stored as markdown like any other. The file starts with a
+  short header the gateway writes (`mindstone-upload: 1`, the title, the
+  type, the time), and the text follows exactly as it was sent. A `sources`
+  folder that is a link, or that is not a folder inside the KB, is refused
+  (`422`), like any other link in a private KB.
+- **The title.** The file's name is kept as the document's title: the last
+  part of a path only, on one line, with zero-width and bidirectional
+  formatting characters removed and control characters turned into spaces,
+  at most 120 characters with the extension kept. Citations and recall text show this title, never the
+  generated name. A second document with a title already in the KB (compared
+  without case) is refused (`409` `document_exists`); remove the first to
+  replace it.
+- **Indexing.** After an upload or a removal the gateway indexes the KB
+  again in the background, the same ingest the ingest route runs, embedding
+  included. It waits until nothing has changed for 1.5 seconds (10 seconds
+  at most after the first change), and changes that arrive while a run is
+  going share one more run after it. A run takes one of the gateway's two
+  ingest slots, so the ingest route answers `409` `ingest_running` for that
+  KB meanwhile. If the KB has URL sources, the run fetches them under the
+  ingest route's rules, and needs the advanced-settings permission to be
+  granted at that moment; without it the documents are stored and the state
+  says why.
+- **The list and the index state.**
+  `GET /admin/personas/<id>/knowledgebases/<kb>/sources` returns `documents`
+  (`id`, `title`, `size` in bytes of the document's own text, `addedAt`,
+  `uploaded`), `index` and `limits`. `index.state` is `indexing` while a run
+  is waiting or going, `ready`, or `error` with `message` in plain words and
+  no host path. `error` covers a failed run, documents the index does not
+  hold yet, and a KB with no usable vectors: with no embedding provider set
+  up, or one that failed, the documents are stored and found by matching
+  words, and the message says so. Files that were put under `sources/`
+  another way (on the host, or as pasted text) are listed with
+  `uploaded: false`, their path as title and their last change as `addedAt`.
+  A pending run is kept in memory only: after a gateway restart before it
+  ran, the state is `error` until the KB is indexed again, by the ingest
+  route or by the next upload or removal. The older `sources.text` list in
+  the same answer names every markdown file directly under `sources/`, so it
+  shows an uploaded document by its generated id.
+- **Removing.** `DELETE /admin/personas/<id>/knowledgebases/<kb>/sources/<document id>`
+  removes a document this route stored, and the KB is indexed again. A file
+  that was not uploaded is refused (`409` `not_uploaded`): remove it on the
+  host. When the last document goes and the KB has no URL sources, its
+  `index.json` and `vectors.json` are removed too, so nothing of it is
+  recalled.
+- **Who may call.** The admin API's usual gate: the service token, the admin
+  credential and the admin role, with the user id on writes. No
+  advanced-settings permission is needed, as for pasted text. Each upload
+  and removal is audited with the document id and its size, and each
+  background run with its entry count; the audit log never holds the text,
+  the title or a host path.
+- **What recall shows.** As for every KB source, recall puts a summary and a
+  citation for each section in the prompt, not the whole text: the first
+  paragraph of the document and of each `##` section, up to 400 characters
+  each. A fact deeper in a long section is not shown to the model by recall.
+- **Not covered.** PDF and Word files. Pasting text as a document (the
+  older `{ "kind": "text" }` source, 60,000 characters under a name the
+  caller picks, is unchanged and is not indexed until an ingest; its limit
+  of 100 sources a KB counts uploaded documents too). Shared
+  collections. Removing files that were not uploaded. There are no CLI
+  commands for uploads.
+
+Checked in `scripts/smoke-kb-upload.sh` (`npm run smoke:kb-upload`).
+
 ## External sources (#23)
 
 Beyond `sources/*.md`, a KB may declare **external sources** in `kb.json` —

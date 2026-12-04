@@ -335,6 +335,12 @@ import {
   workflowForEditing,
   referencedWorkflowIds,
   PRIVATE_KB_LIMITS,
+  KB_DOCUMENT_LIMITS,
+  addPrivateKnowledgebaseDocument,
+  listPrivateKnowledgebaseDocuments,
+  removePrivateKnowledgebaseDocument,
+  clearKnowledgebaseIndex,
+  mindStoneKbStatus,
   workflowIdsInUse,
 } from "@mindstone-agent/core";
 
@@ -3064,9 +3070,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     try {
-      const sources = listPrivateKnowledgebaseSources(join(personasDir, id), privateKbSourcesMatch[2]!);
+      const kbId = privateKbSourcesMatch[2]!;
+      const sources = listPrivateKnowledgebaseSources(join(personasDir, id), kbId);
+      // Its documents with the index state and the upload limits (#279), so the page states them from here.
+      const documents = listPrivateKnowledgebaseDocuments(join(personasDir, id), kbId);
       // A URL's credentials are masked, as config reads mask them.
-      sendJson(res, 200, { ok: true, sources: { ...sources, urls: sources.urls.map((source) => ({ ...source, url: maskUrlCredentials(source.url) })) } });
+      sendJson(res, 200, {
+        ok: true,
+        sources: { ...sources, urls: sources.urls.map((source) => ({ ...source, url: maskUrlCredentials(source.url) })) },
+        documents,
+        index: privateKbIndexState(join(personasDir, id), id, kbId, documents.length + sources.urls.length, kbEmbedder(gateConfig.config)),
+        limits: { ...KB_DOCUMENT_LIMITS },
+      });
     } catch (error) {
       if (error instanceof PersonaComposeError) {
         sendJson(res, error.status, { ok: false, error: error.message, code: error.code });
@@ -3561,7 +3576,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   const privateKbSourceWriteMatch = /^\/admin\/personas\/([A-Za-z0-9_-][A-Za-z0-9._-]{0,127})\/knowledgebases\/([a-z0-9][a-z0-9-]{0,39})\/(sources|ingest|reembed)$/.exec(url.pathname);
   if (req.method === "POST" && privateKbSourceWriteMatch) {
-    const body = await readAdminBody(req, res);
+    // An uploaded document (#279) is one JSON request of up to KB_DOCUMENT_LIMITS.maxRequestBytes;
+    // every other body on these routes keeps the admin API's 256 KB.
+    const body = privateKbSourceWriteMatch[3] === "sources" ? await readKbSourceBody(req, res) : await readAdminBody(req, res);
     if (!body) return;
     const [, id, kbId, action] = privateKbSourceWriteMatch as unknown as [string, string, string, "sources" | "ingest" | "reembed"];
     const personasDir = personasDirFromConfig(gateConfig.config, paths);
@@ -3584,6 +3601,24 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       noteKbReembedReset();
       appendAdminAudit(paths.dataDir, { userId, action: "kb_reembed_reset", persona: id, knowledgebase: kbId });
       sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (action === "sources" && body.kind === "document") {
+      // An uploaded document (#279): stored under a generated name with its file name as
+      // title, then indexed in the background. No advanced-settings permission, as for pasted text.
+      await withAdminWriteLock(() => {
+        try {
+          const unknown = Object.keys(body).find((key) => !["kind", "title", "content"].includes(key));
+          if (unknown) throw new PersonaComposeError(`unknown field: ${unknown}`, "invalid_document", 400);
+          const added = addPrivateKnowledgebaseDocument(join(personasDir, id), kbId, { title: body.title, content: body.content });
+          // Ids and sizes only: never the text, the title or a host path.
+          appendAdminAudit(paths.dataDir, { userId, action: "persona_kb_document_added", persona: id, knowledgebase: kbId, document: added.id, bytes: added.size, titleLength: added.title.length });
+          queuePrivateKbReindex(id, kbId);
+          sendJson(res, 201, { ok: true, document: added, index: { state: "indexing" } });
+        } catch (error) {
+          if (!composeRefusal(error, { persona: id, knowledgebase: kbId })) throw error;
+        }
+      });
       return;
     }
     if (action === "sources") {
@@ -3638,6 +3673,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       });
       if (!result.ok) throw new PersonaComposeError(publicKbText(result.error, root), "ingest_failed", 422);
       appendAdminAudit(paths.dataDir, { userId, action: "persona_kb_ingested", persona: id, knowledgebase: kbId, entries: result.entryCount, vectors: result.vectors.state });
+      notePrivateKbIngested(ingestKey, result.vectors);
       sendJson(res, 200, {
         ok: true,
         knowledgebase: {
@@ -3654,6 +3690,36 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     } finally {
       PRIVATE_KB_INGESTS.delete(ingestKey);
     }
+    return;
+  }
+
+  const privateKbDocumentMatch = /^\/admin\/personas\/([A-Za-z0-9_-][A-Za-z0-9._-]{0,127})\/knowledgebases\/([a-z0-9][a-z0-9-]{0,39})\/sources\/([^/]{1,512})$/.exec(url.pathname);
+  if (req.method === "DELETE" && privateKbDocumentMatch) {
+    // Remove an uploaded document (#279); the KB is indexed again in the background.
+    // A file put under sources/ another way is refused: it isn't this route's to delete.
+    const [, id, kbId, segment] = privateKbDocumentMatch as unknown as [string, string, string, string];
+    const personasDir = personasDirFromConfig(gateConfig.config, paths);
+    if (!adminPersonaOnDisk(personasDir, id)) {
+      refuse(404, { error: `no persona named "${id}"`, code: "not_found" }, { reason: "not_found", persona: id });
+      return;
+    }
+    let documentId: string | undefined;
+    try {
+      documentId = decodeURIComponent(segment);
+    } catch {
+      documentId = undefined;
+    }
+    await withAdminWriteLock(() => {
+      try {
+        if (documentId === undefined || documentId.includes("\0")) throw new PersonaComposeError("no document with that id in this knowledge base", "not_found", 404);
+        const removed = removePrivateKnowledgebaseDocument(join(personasDir, id), kbId, documentId);
+        appendAdminAudit(paths.dataDir, { userId, action: "persona_kb_document_removed", persona: id, knowledgebase: kbId, document: removed.id, bytes: removed.size });
+        queuePrivateKbReindex(id, kbId);
+        sendJson(res, 200, { ok: true, removed: { id: removed.id }, index: { state: "indexing" } });
+      } catch (error) {
+        if (!composeRefusal(error, { persona: id, knowledgebase: kbId })) throw error;
+      }
+    });
     return;
   }
 
@@ -5622,6 +5688,168 @@ function approvalSummary(action: ProposedAction) {
 const PRIVATE_KB_INGESTS = new Set<string>();
 const MAX_PRIVATE_KB_INGESTS = 2;
 
+/**
+ * Indexing a private KB after an upload or a removal (#279), in the
+ * background: the request that stored the document has answered already.
+ * One job per KB, as "<persona>/<kb>". Changes are gathered: a run starts
+ * once nothing has changed for `quietMs` (or `maxWaitMs` after the first
+ * change), and a change that comes while a run is going starts one more run
+ * after it, however many there were. A run takes one of the gateway's two
+ * ingest slots, like the ingest route, and waits for one when both are taken.
+ * The job's state is kept in memory only: after a restart the index state is
+ * read from the KB's own files.
+ */
+type KbReindexJob = {
+  timer?: NodeJS.Timeout;
+  firstChangeAt?: number;
+  running: boolean;
+  again: boolean;
+  /** Why the last run failed, in plain words with no host path. */
+  error?: string;
+  /** Why the last run left the KB without vectors (the embedder's fixed reason). */
+  vectorsNote?: string;
+};
+const KB_REINDEX_JOBS = new Map<string, KbReindexJob>();
+const KB_REINDEX_TIMING = { quietMs: 1500, maxWaitMs: 10_000, slotPollMs: 250, slotWaitMs: 10 * 60_000 };
+
+function queuePrivateKbReindex(personaId: string, kbId: string): void {
+  const key = `${personaId}/${kbId}`;
+  let job = KB_REINDEX_JOBS.get(key);
+  if (!job) {
+    job = { running: false, again: false };
+    KB_REINDEX_JOBS.set(key, job);
+  }
+  if (job.running) {
+    job.again = true;
+    return;
+  }
+  const now = Date.now();
+  job.firstChangeAt ??= now;
+  if (job.timer) clearTimeout(job.timer);
+  const delay = Math.max(0, Math.min(KB_REINDEX_TIMING.quietMs, job.firstChangeAt + KB_REINDEX_TIMING.maxWaitMs - now));
+  const queued = job;
+  job.timer = setTimeout(() => {
+    void runPrivateKbReindex(key, personaId, kbId, queued);
+  }, delay);
+}
+
+async function runPrivateKbReindex(key: string, personaId: string, kbId: string, job: KbReindexJob): Promise<void> {
+  job.timer = undefined;
+  job.firstChangeAt = undefined;
+  job.running = true;
+  const paths = runtimePathsFromEnv();
+  try {
+    const waitUntil = Date.now() + KB_REINDEX_TIMING.slotWaitMs;
+    while (PRIVATE_KB_INGESTS.has(key) || PRIVATE_KB_INGESTS.size >= MAX_PRIVATE_KB_INGESTS) {
+      if (Date.now() > waitUntil) throw new PersonaComposeError("Other knowledge bases were being indexed for too long. Ingest this one to index it.", "ingest_busy", 409);
+      await new Promise<void>((resolve) => setTimeout(resolve, KB_REINDEX_TIMING.slotPollMs));
+    }
+    PRIVATE_KB_INGESTS.add(key);
+    try {
+      // Read now, not when the document came in: the config or the permission may have changed since.
+      const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+      const personasDir = personasDirFromConfig(config, paths);
+      if (!adminPersonaOnDisk(personasDir, personaId)) throw new PersonaComposeError("The persona is no longer there.", "not_found", 404);
+      const personaDir = join(personasDir, personaId);
+      const sources = listPrivateKnowledgebaseSources(personaDir, kbId);
+      const documents = listPrivateKnowledgebaseDocuments(personaDir, kbId);
+      const root = ensurePersonaKnowledgebasesDir(personaDir);
+      if (documents.length === 0 && sources.urls.length === 0) {
+        // Nothing left to index: the old index would still be recalled, so it goes too.
+        if (!clearKnowledgebaseIndex(root, kbId, { noLinks: true })) throw new PersonaComposeError("The knowledge base can't be loaded.", "ingest_failed", 422);
+        job.error = undefined;
+        job.vectorsNote = undefined;
+        appendAdminAudit(paths.dataDir, { userId: "gateway", action: "persona_kb_reindexed", persona: personaId, knowledgebase: kbId, entries: 0, vectors: "none" });
+        return;
+      }
+      // The ingest route's own rules for URL sources: fetching them needs the permission, ten at most.
+      if (sources.urls.length > 0 && !readAdminPermissions(paths.dataDir).advancedSettings) {
+        throw new PersonaComposeError("This knowledge base has URL sources, and fetching them needs the advanced-settings permission. Ingest it from the persona editor once that is granted.", "advanced", 403);
+      }
+      if (sources.urls.length > PRIVATE_KB_LIMITS.urlSources) {
+        throw new PersonaComposeError(`A private knowledge base is ingested with at most ${PRIVATE_KB_LIMITS.urlSources} URL sources; this one has ${sources.urls.length}.`, "too_many_sources", 422);
+      }
+      const result = await ingestMindStoneKnowledgebase(root, kbId, {
+        now: new Date().toISOString(),
+        noLinks: true,
+        fetchTimeoutMs: KB_URL_FETCH_LIMITS.timeoutMs,
+        maxFetchBytes: KB_URL_FETCH_LIMITS.maxBytes,
+        privateKbUrls: {},
+        embedder: createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
+      });
+      if (!result.ok) throw new PersonaComposeError(`Indexing failed: ${publicKbText(result.error, root)}`, "ingest_failed", 422);
+      job.error = undefined;
+      job.vectorsNote = result.vectors.state === "ready" ? undefined : result.vectors.reason;
+      appendAdminAudit(paths.dataDir, { userId: "gateway", action: "persona_kb_reindexed", persona: personaId, knowledgebase: kbId, entries: result.entryCount, vectors: result.vectors.state });
+    } finally {
+      PRIVATE_KB_INGESTS.delete(key);
+    }
+  } catch (error) {
+    // Only this module's own messages are shown: any other error may name a host path.
+    job.error = error instanceof PersonaComposeError ? error.message : "Indexing failed. The gateway log has the reason.";
+    job.vectorsNote = undefined;
+    if (!(error instanceof PersonaComposeError)) console.warn(`[mindstone] indexing knowledge base ${key} after an upload failed: ${error instanceof Error ? error.message : String(error)}`);
+    try {
+      appendAdminAudit(paths.dataDir, { userId: "gateway", action: "persona_kb_reindex_failed", persona: personaId, knowledgebase: kbId, reason: error instanceof PersonaComposeError ? error.code : "error" });
+    } catch {
+      // The audit file can't be written: the state still says what happened.
+    }
+  } finally {
+    job.running = false;
+    if (job.again) {
+      job.again = false;
+      queuePrivateKbReindex(personaId, kbId);
+    }
+  }
+}
+
+/** An ingest from the ingest route succeeded: what a background run recorded before it no longer applies. */
+function notePrivateKbIngested(key: string, vectors: { state: string; reason?: string }): void {
+  const job = KB_REINDEX_JOBS.get(key);
+  if (!job) return;
+  job.error = undefined;
+  job.vectorsNote = vectors.state === "ready" ? undefined : vectors.reason;
+}
+
+/**
+ * A private KB's index state for the Console (#279): `indexing` while a
+ * background run is waiting or going; `error` with the reason in plain words
+ * and no host path; otherwise `ready`. `error` covers a failed run, documents
+ * the index doesn't hold yet (a restart before a run, a file changed on the
+ * host), and a KB without usable vectors, which is still searched by words.
+ */
+function privateKbIndexState(
+  personaDir: string,
+  personaId: string,
+  kbId: string,
+  sourceCount: number,
+  embedder: { id: string; model: string } | undefined,
+): { state: "indexing" | "ready" | "error"; message?: string; entryCount: number; indexedAt?: string } {
+  const job = KB_REINDEX_JOBS.get(`${personaId}/${kbId}`);
+  const root = readablePersonaKnowledgebasesDir(personaDir);
+  let status: ReturnType<typeof mindStoneKbStatus> = { kbId, error: "missing" };
+  try {
+    if (root) status = mindStoneKbStatus(root, kbId, { embedder, noLinks: true });
+  } catch {
+    // A file under sources/ that can't be read (a dangling link): reported as a KB that can't be loaded.
+  }
+  const counts = "error" in status ? { entryCount: 0 } : { entryCount: status.entryCount, ...(status.ingestedAt ? { indexedAt: status.ingestedAt } : {}) };
+  if (job && (job.running || job.timer)) return { state: "indexing", ...counts };
+  if (job?.error) return { state: "error", message: job.error, ...counts };
+  if ("error" in status) return { state: "error", message: "The knowledge base can't be loaded.", ...counts };
+  // Nothing to index, and nothing indexed: there is nothing to wait for.
+  if (sourceCount === 0 && !status.indexed) return { state: "ready", ...counts };
+  if (!status.indexed || status.staleCount > 0) {
+    return { state: "error", message: "Some documents are not in the index yet, or changed after it was made. Ingest this knowledge base to index it again.", ...counts };
+  }
+  if (status.vectors.state !== "ready") {
+    const reason = job?.vectorsNote ?? status.vectors.reason;
+    const why = !embedder || reason === "no embedder is configured" ? "no embedding provider is set up" : reason ?? "it has not been embedded";
+    return { state: "error", message: `The documents are stored and can be found by matching words, but not by meaning: ${why}.`, ...counts };
+  }
+  return { state: "ready", ...counts };
+}
+
 /** What a workflow written through the admin API may name: personas on disk by exact id, installed skills. */
 function adminWorkflowContext(personasDir: string, skillsDir: string): Parameters<typeof validateWorkflowDefinition>[1] {
   const installed = new Set(discoverMindStoneSkills(skillsDir).filter((skill) => skill.source === "installed" && !skill.error).map((skill) => skill.id));
@@ -5742,6 +5970,96 @@ async function readAdminBody(req: IncomingMessage, res: ServerResponse): Promise
     sendJson(res, 400, { ok: false, error: tooLarge ? "request body too large" : "invalid JSON body" });
   }
   return undefined;
+}
+
+/**
+ * The body of a private KB's `sources` request (#279). A document is one JSON
+ * object of up to KB_DOCUMENT_LIMITS.maxRequestBytes; a longer body is refused
+ * as soon as its declared length or the bytes read pass that, and nothing
+ * past the limit is kept. Any other kind keeps the admin API's 256 KB.
+ */
+async function readKbSourceBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | undefined> {
+  const raw = await readBodyCapped(req, KB_DOCUMENT_LIMITS.maxRequestBytes);
+  if (raw === "too_large") {
+    // The rest of the upload is read and dropped for a moment, so the answer reaches the sender, then the connection goes.
+    req.on("data", () => undefined);
+    req.resume();
+    setTimeout(() => req.destroy(), 2000).unref();
+    sendJson(res, 413, { ok: false, error: `This file is too large to add: one document holds at most ${Math.round(KB_DOCUMENT_LIMITS.maxDocumentBytes / 1024 / 1024)} MB of text.`, code: "request_too_large" }, { connection: "close" });
+    return undefined;
+  }
+  let body: unknown;
+  try {
+    const text = raw.toString("utf-8");
+    body = text.trim().length > 0 ? JSON.parse(text) : {};
+  } catch {
+    // Never the parser's own message: it quotes a piece of the body back.
+    sendJson(res, 400, { ok: false, error: "invalid JSON body" });
+    return undefined;
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
+    return undefined;
+  }
+  const record = body as Record<string, unknown>;
+  if (record.kind !== "document") {
+    if (raw.byteLength > 256 * 1024) {
+      sendJson(res, 400, { ok: false, error: "request body too large" });
+      return undefined;
+    }
+    return record;
+  }
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    sendJson(res, 400, { ok: false, error: "This file is not plain text (it is not valid UTF-8), so it was not added.", code: "not_text" });
+    return undefined;
+  }
+  return record;
+}
+
+/** A request body of at most `maxBytes`, or "too_large": decided from the declared length, then while reading. */
+function readBodyCapped(req: IncomingMessage, maxBytes: number): Promise<Buffer | "too_large"> {
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > maxBytes) return Promise.resolve("too_large");
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const onData = (chunk: Buffer) => {
+      bytes += chunk.byteLength;
+      if (bytes > maxBytes) {
+        chunks.length = 0;
+        stop();
+        req.pause();
+        resolve("too_large");
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      stop();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (error: Error) => {
+      stop();
+      reject(error);
+    };
+    // A sender that goes away mid-body ends the wait.
+    const onClose = () => {
+      stop();
+      reject(new Error("request aborted"));
+    };
+    const stop = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("close", onClose);
+    };
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("close", onClose);
+  });
 }
 
 /** Whether anything, even a dangling link, has this name. */

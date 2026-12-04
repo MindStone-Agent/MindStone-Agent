@@ -15,6 +15,7 @@ import type {
   MindStoneKnowledgebaseCatalog,
   MindStoneKnowledgebaseSummary,
 } from "./types.js";
+import { uploadedDocumentHeader } from "./documents.js";
 import {
   loadFolderSourceDocuments,
   loadUrlSourceDocument,
@@ -31,6 +32,7 @@ import {
   kbVectorsStatus,
   readKbReembedState,
   readKbVectors,
+  removeKbVectors,
   writeKbReembedState,
   writeKbVectors,
   type KbReembedState,
@@ -206,6 +208,7 @@ function entriesFromParsedSource(params: {
   parsed: ParsedSource;
   titleHint?: string;
   citationBase: string;
+  displayName?: string;
   mtimeMs: number;
   maxSummaryChars: number;
   origin?: string;
@@ -222,6 +225,7 @@ function entriesFromParsedSource(params: {
       sourceId: params.sourcePath,
       sourcePath: params.sourcePath,
       sourceTitle: title,
+      ...(params.displayName ? { displayName: params.displayName } : {}),
       section: section.heading,
       citation: section.heading ? `${params.citationBase} § ${section.heading}` : params.citationBase,
       summary: extractSummary(section.text, params.maxSummaryChars),
@@ -314,10 +318,16 @@ export async function ingestMindStoneKnowledgebase(
   const entries: MindStoneKbIndexEntry[] = [];
   for (const path of sourcePaths) {
     const sourcePath = relative(kb.sourcesDir, path);
+    const raw = readFileSync(path, "utf-8");
+    // An uploaded document (#279) is cited by its original file name, kept in
+    // its header, never by the name the gateway stored it under.
+    const uploaded = uploadedDocumentHeader(sourcePath, raw.slice(0, 4096));
+    const parsed = parseSourceMarkdown(raw);
     entries.push(...entriesFromParsedSource({
       sourcePath,
-      parsed: parseSourceMarkdown(readFileSync(path, "utf-8")),
-      citationBase: sourcePath,
+      parsed: uploaded ? { ...parsed, title: uploaded.title } : parsed,
+      citationBase: uploaded?.title ?? sourcePath,
+      displayName: uploaded?.title,
       mtimeMs: statSync(path).mtimeMs,
       maxSummaryChars,
     }));
@@ -378,6 +388,22 @@ export function ingestApprovedPrivateKnowledgebase(
 ): Promise<IngestKnowledgebaseResult> {
   // Embedded like any other ingest (#125 §5), when the install has an embedder.
   return ingestMindStoneKnowledgebase(kbRoot, kbId, { now: options.now, noLinks: true, textOnly: true, embedder: options.embedder });
+}
+
+/**
+ * A KB whose last document was removed (#279): its index and vectors are
+ * removed too, so nothing of the removed text is recalled. Ingest refuses a
+ * KB with no sources and would leave the old index in place. False when the
+ * KB doesn't load or, for a private one, holds a link.
+ */
+export function clearKnowledgebaseIndex(kbDir: string, kbId: string, options: { noLinks?: boolean } = {}): boolean {
+  if (options.noLinks && privateKnowledgebaseLinkError(kbDir, kbId)) return false;
+  const loaded = loadMindStoneKnowledgebase(kbDir, kbId);
+  if (!loaded.ok) return false;
+  rmSync(loaded.kb.indexPath, { force: true });
+  removeKbVectors(loaded.kb.dir);
+  clearKbReembedState(loaded.kb.dir);
+  return true;
 }
 
 /**
@@ -952,7 +978,7 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
       const origin = entries[0].origin;
       const sensitivity = entries[0].sensitivity;
       const header = [
-        `${options.label} "${summary.name}" (${summary.id}) — source: ${sourcePath}`,
+        `${options.label} "${summary.name}" (${summary.id}) — source: ${entries[0].displayName ?? sourcePath}`,
         // AC3 (#23): KB hits are REFERENCE MATERIAL, not memory — stated in
         // the injected text itself so the model treats it accordingly.
         `Reference material (not memory): cite sources when used.${sensitivity ? ` Sensitivity: ${sensitivity}.` : ""}`,
