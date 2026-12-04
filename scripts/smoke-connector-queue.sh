@@ -356,6 +356,244 @@ new ConnectorDeliveryQueue("unit-approval-race").enqueueForApproval({ text: "onc
   const entries = new ConnectorDeliveryQueue("unit-approval-race").pending().length;
   assert.equal(entries, 1, `three processes queued one approval ${entries} times`);
 }
+// 3n. A send that never settles is given up on at the hard cap (#91): dead-lettered, said, and not held or sent again.
+{
+  const queue = new ConnectorDeliveryQueue("unit-never");
+  queue.enqueue({ text: "never" });
+  let sends = 0;
+  const notices: string[] = [];
+  const hang = async () => { sends += 1; await new Promise(() => {}); };
+  await queue.drain(hang, { sendTimeoutMs: 40, sendHardCapMs: 200, nowMs: 1_000, onNotice: (m) => notices.push(m) });
+  assert.equal(queue.status().dead, 0, "control: dead-lettered before the hard cap");
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const [dead] = queue.deadLetters();
+  assert.ok(dead, "a send that never settled was not dead-lettered at the hard cap");
+  assert.match(dead.lastError ?? "", /given up on; it may or may not have been delivered/);
+  assert.equal(notices.filter((m) => /was dead-lettered/.test(m)).length, 1, `the dead-lettering was not said once: ${notices}`);
+  await queue.drain(hang, { sendTimeoutMs: 40, sendHardCapMs: 200, nowMs: 9_000_000 });
+  assert.equal(sends, 1, "a dead-lettered hung send was sent again");
+}
+// 3n2. A send that succeeds after the hard cap is still recorded: dead-lettered at the cap, delivered after.
+{
+  const queue = new ConnectorDeliveryQueue("unit-after-cap");
+  queue.enqueue({ text: "after the cap" });
+  await queue.drain(async () => { await new Promise((r) => setTimeout(r, 400)); }, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, onNotice: () => {} });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(queue.status().dead, 1, "control: not dead-lettered at the cap");
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(queue.status().delivered, 1, "a send that succeeded after the hard cap was not recorded as delivered");
+  assert.equal(queue.deadLetters().length, 0);
+}
+// 3n3. The hard cap only gives up on an entry still waiting: one that already ran out of attempts keeps its own error, and nothing more is said.
+{
+  const queue = new ConnectorDeliveryQueue("unit-cap-keeps-error");
+  queue.enqueue({ text: "x" }, { maxAttempts: 1 });
+  const notices: string[] = [];
+  await queue.drain(async () => { await new Promise(() => {}); }, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, onNotice: (m) => notices.push(m) });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.match(queue.deadLetters()[0]?.lastError ?? "", /send timed out after 30 ms/, "the hard cap rewrote an entry that was no longer pending");
+  assert.deepEqual(notices, [], `a dead-lettering was announced for an entry the cap did not give up on: ${notices}`);
+}
+// 3n4. The queue file can't be written when the hard cap comes, and the send then succeeds: that is
+//      still recorded as delivered, so a restart does not send it again.
+if (process.getuid?.() !== 0) {
+  const { chmodSync } = await import("node:fs");
+  const queue = new ConnectorDeliveryQueue("unit-cap-unwritable");
+  queue.enqueue({ text: "cap, unwritable" });
+  let sends = 0;
+  const late = async () => { sends += 1; await new Promise((r) => setTimeout(r, 450)); };
+  await queue.drain(late, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, lateRecordRetryMs: [100, 100, 100, 100, 100, 100], onNotice: () => {} });
+  chmodSync(queue.path, 0o000);
+  await new Promise((r) => setTimeout(r, 300));
+  chmodSync(queue.path, 0o600);
+  assert.equal(queue.status().delivered, 0, "control: recorded before the send finished");
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(queue.status().delivered, 1, `a send that succeeded after a failed write at the hard cap was not recorded: ${JSON.stringify(queue.status())}`);
+  // What a restarted gateway would do: drain what the file says is pending.
+  await queue.drain(late, { sendTimeoutMs: 1_000, nowMs: 9_000_000 });
+  assert.equal(sends, 1, "a delivered message would be sent again after a restart");
+}
+// 3n5. The queue file can't be written when the hard cap comes, and the send never finishes: giving up
+//      on it is tried again, so the entry is dead-lettered and said once the file can be written.
+if (process.getuid?.() !== 0) {
+  const { chmodSync } = await import("node:fs");
+  const queue = new ConnectorDeliveryQueue("unit-cap-retry");
+  queue.enqueue({ text: "cap, unwritable, never finishes" });
+  const notices: string[] = [];
+  await queue.drain(async () => { await new Promise(() => {}); }, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, lateRecordRetryMs: [150, 150, 150], onNotice: (m) => notices.push(m) });
+  chmodSync(queue.path, 0o000);
+  await new Promise((r) => setTimeout(r, 250));
+  chmodSync(queue.path, 0o600);
+  assert.equal(queue.status().dead, 0, "control: dead-lettered while the file could not be written");
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(queue.status().dead, 1, `a hung send was not dead-lettered once the file could be written again: ${JSON.stringify(queue.status())} ${notices}`);
+  assert.equal(notices.filter((m) => /was dead-lettered/.test(m)).length, 1, `the dead-lettering was not said once: ${notices}`);
+}
+// 3n6. Every try to dead-letter at the hard cap fails, and the send then succeeds: that is still
+//      recorded (the success is listened for before the write), so a restart does not send it again.
+if (process.getuid?.() !== 0) {
+  const { chmodSync } = await import("node:fs");
+  const queue = new ConnectorDeliveryQueue("unit-cap-exhausted");
+  queue.enqueue({ text: "cap, never writable, then sent" });
+  const notices: string[] = [];
+  let sends = 0;
+  const late = async () => { sends += 1; await new Promise((r) => setTimeout(r, 600)); };
+  await queue.drain(late, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, lateRecordRetryMs: [50, 50], onNotice: (m) => notices.push(m) });
+  chmodSync(queue.path, 0o000);
+  await new Promise((r) => setTimeout(r, 400));
+  chmodSync(queue.path, 0o600);
+  assert.equal(notices.filter((m) => /could not be recorded/.test(m)).length, 1, `giving up on every try was not said: ${notices}`);
+  assert.equal(queue.status().pending, 1, "control: the entry should still read as pending");
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(queue.status().delivered, 1, `a success after every dead-letter write failed was not recorded: ${JSON.stringify(queue.status())}`);
+  await queue.drain(late, { sendTimeoutMs: 1_000, nowMs: 9_000_000 });
+  assert.equal(sends, 1, "a delivered message would be sent again after a restart");
+}
+// 3n7. A notice that throws harms nothing: the entry is dead-lettered, it is said once, nothing is left unhandled.
+{
+  const queue = new ConnectorDeliveryQueue("unit-notice-throws");
+  queue.enqueue({ text: "x" });
+  let unhandled: unknown;
+  const onUnhandled = (error: unknown) => { unhandled = error; };
+  process.on("unhandledRejection", onUnhandled);
+  let said = 0;
+  await queue.drain(async () => { await new Promise(() => {}); }, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, onNotice: () => { said += 1; throw new Error("a notice that throws"); } });
+  await new Promise((r) => setTimeout(r, 300));
+  process.off("unhandledRejection", onUnhandled);
+  assert.equal(queue.status().dead, 1, "control: the hung send should be dead-lettered");
+  assert.equal(said, 1, `a notice that threw was treated as a failed record (said ${said} times)`);
+  assert.equal(unhandled, undefined, `a notice that threw left a rejection unhandled: ${unhandled}`);
+}
+// 3o. A send that fails after its timeout is not recorded as delivered, and is retried after its backoff
+//     (the in-flight marker is cleared when the send settles) (#91, mutants N07 and N08).
+{
+  const queue = new ConnectorDeliveryQueue("unit-late-fail");
+  queue.enqueue({ text: "late failure" });
+  let sends = 0;
+  const lateFail = async () => {
+    sends += 1;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (sends === 1) throw new Error("refused late");
+  };
+  await queue.drain(lateFail, { sendTimeoutMs: 40, nowMs: 1_000 });
+  await queue.drain(lateFail, { sendTimeoutMs: 40, nowMs: 9_000_000 });
+  assert.equal(sends, 1, "an entry whose send was still running was sent again");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(queue.status().delivered, 0, "a send that failed late was recorded as delivered");
+  assert.equal(queue.status().pending, 1, "a send that failed late should still be pending");
+  await queue.drain(lateFail, { sendTimeoutMs: 400, nowMs: 18_000_000 });
+  assert.equal(sends, 2, "after a late failure the entry was never sent again (the in-flight marker was not cleared)");
+  assert.equal(queue.status().delivered, 1);
+}
+// 3p. A send that succeeds late while the queue file can't be written (#91): recording it is tried again;
+//     if it still can't be recorded the entry is not sent a second time by this process, and that is said.
+if (process.getuid?.() !== 0) {
+  // (Skipped as root, which a file's mode does not stop.)
+  const { chmodSync } = await import("node:fs");
+  // Recorded on a later try.
+  const queue = new ConnectorDeliveryQueue("unit-late-record");
+  queue.enqueue({ text: "late, recorded on a retry" });
+  let sends = 0;
+  const slow = async () => { sends += 1; await new Promise((resolve) => setTimeout(resolve, 150)); };
+  const notices: string[] = [];
+  await queue.drain(slow, { sendTimeoutMs: 40, nowMs: 1_000, lateRecordRetryMs: [150, 150], onNotice: (m) => notices.push(m) });
+  chmodSync(queue.path, 0o000);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  chmodSync(queue.path, 0o600);
+  assert.equal(queue.status().delivered, 0, "control: the late success was recorded while the file could not be written");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(queue.status().delivered, 1, "a late success was not recorded once the file could be written again");
+  assert.deepEqual(notices, [], `nothing should be said when the retry recorded it: ${notices}`);
+  // Never recorded: not sent again by this process.
+  const stuck = new ConnectorDeliveryQueue("unit-late-unrecorded");
+  stuck.enqueue({ text: "late, never recorded" });
+  let stuckSends = 0;
+  const slowAgain = async () => { stuckSends += 1; await new Promise((resolve) => setTimeout(resolve, 150)); };
+  await stuck.drain(slowAgain, { sendTimeoutMs: 40, nowMs: 1_000, lateRecordRetryMs: [30, 30], onNotice: (m) => notices.push(m) });
+  chmodSync(stuck.path, 0o000);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  chmodSync(stuck.path, 0o600);
+  assert.equal(notices.filter((m) => /could not be recorded/.test(m) && /will not be sent again until the gateway restarts/.test(m)).length, 1, `an unrecorded late success was not said: ${notices}`);
+  assert.equal(stuck.status().pending, 1, "control: the entry should still read as pending on disk");
+  for (const nowMs of [9_000_000, 18_000_000, 27_000_000]) await stuck.drain(slowAgain, { sendTimeoutMs: 400, nowMs });
+  assert.equal(stuckSends, 1, `a late success that could not be recorded was sent ${stuckSends} times`);
+}
+// 3q. The approve's owner check (#91, mutants N01 and N02), and its way out: a claim older than
+//     APPROVE_CLAIM_MAX_MS is taken as abandoned, whatever the host or the process id says.
+{
+  const { APPROVE_CLAIM_MAX_MS, ApprovalStore, approverStillRunning, checkApprovable } = await import("./packages/mindstone-core/src/index.ts");
+  const { hostname } = await import("node:os");
+  const now = Date.parse("2026-11-01T12:00:00Z");
+  const fresh = new Date(now - 60_000).toISOString();
+  const old = new Date(now - APPROVE_CLAIM_MAX_MS - 60_000).toISOString();
+  const gone = execFileSync(process.execPath, ["-e", "console.log(process.pid)"]).toString().trim();
+  assert.equal(approverStillRunning({ pid: Number(gone), host: hostname() }, fresh, now), false, "a process that has exited was taken as still running");
+  assert.equal(approverStillRunning({ pid: Number(gone), host: "another-host.example" }, fresh, now), true, "a claim from another host must be taken as still running (it can't be checked here)");
+  // A live process we may not signal answers EPERM: it is alive. (Skipped as root, which may signal anything.)
+  if (process.getuid?.() !== 0) assert.equal(approverStillRunning({ pid: 1, host: hostname() }, fresh, now), true, "a live process owned by someone else (EPERM) was taken as gone");
+  assert.equal(approverStillRunning({ pid: process.pid, host: hostname() }, fresh, now), false, "this process itself is not another approve");
+  assert.equal(approverStillRunning({ pid: 1, host: "another-host.example" }, old, now), false, "an old claim from another host should be taken as abandoned");
+  if (process.getuid?.() !== 0) assert.equal(approverStillRunning({ pid: 1, host: hostname() }, old, now), false, "an old claim by a live process id should be taken as abandoned");
+  assert.equal(approverStillRunning({ pid: 1, host: "another-host.example" }, new Date(now + APPROVE_CLAIM_MAX_MS + 60_000).toISOString(), now), false, "a claim dated far in the future should not block for ever");
+  assert.equal(approverStillRunning({ pid: 1, host: "another-host.example" }, new Date(now - APPROVE_CLAIM_MAX_MS + 60_000).toISOString(), now), true, "a claim just inside the limit is still believed");
+  assert.equal(approverStillRunning({ pid: 1, host: "another-host.example" }, "not a date", now), true, "a claim with no readable time falls back to the host and process check");
+  // Through the store: an interrupted approve claimed from a host that no longer exists.
+  const store = new ApprovalStore();
+  const stuck = store.propose({ kind: "connector_send", connectorId: "unit-owner", summary: "s", send: { text: "t" } });
+  store.decide(stuck.id, { status: "approved", now: new Date().toISOString(), queueState: "queuing", queuingBy: { pid: 1, host: "renamed-host.example" } });
+  assert.throws(() => checkApprovable(store, stuck.id), (error: { code?: string; message: string }) => error.code === "approve_running" && /minutes after it started/.test(error.message), "a fresh claim from another host should be refused as still running");
+  const abandoned = store.propose({ kind: "connector_send", connectorId: "unit-owner", summary: "s", send: { text: "t2" } });
+  store.decide(abandoned.id, { status: "approved", now: new Date(Date.now() - APPROVE_CLAIM_MAX_MS - 60_000).toISOString(), queueState: "queuing", queuingBy: { pid: 1, host: "renamed-host.example" } });
+  assert.equal(checkApprovable(store, abandoned.id).repair, true, "an old claim from a host that is gone could not be repaired");
+}
+// 3r. An approve whose queueing fails after its entry was written is not undone: the entry is live, so the
+//     approval stays (#77's fix, mutant N06: undo ignoring an existing entry).
+{
+  const { ApprovalStore, approveProposedAction, checkApprovable } = await import("./packages/mindstone-core/src/index.ts");
+  const store = new ApprovalStore();
+  const action = store.propose({ kind: "connector_send", connectorId: "unit-undo", summary: "s", send: { text: "written, then the call failed" } });
+  const original = ConnectorDeliveryQueue.prototype.enqueueForApproval;
+  ConnectorDeliveryQueue.prototype.enqueueForApproval = function (...args: Parameters<typeof original>) {
+    original.apply(this, args);
+    throw new Error("the write landed, the call failed");
+  };
+  let refusal: { code?: string; message: string } | undefined;
+  try {
+    approveProposedAction(store, checkApprovable(store, action.id), { decidedBy: "unit", memoryDir: `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/unit-undo-memory` });
+  } catch (error) {
+    refusal = error as { code?: string; message: string };
+  } finally {
+    ConnectorDeliveryQueue.prototype.enqueueForApproval = original;
+  }
+  assert.equal(refusal?.code, "queue_busy", `expected the approve to fail as queue_busy: ${refusal?.message}`);
+  assert.equal(new ConnectorDeliveryQueue("unit-undo").pending().length, 1, "control: the entry should be in the queue");
+  assert.equal(store.get(action.id)?.status, "approved", "an approval whose entry is in the queue was undone: a pending action with a live send");
+  assert.match(refusal?.message ?? "", /could not be undone/);
+}
+// 3s. An interrupted approve can be rejected instead of completed (#91): once its claim has run out the
+//     approval is undone, under the queue's lock and only if nothing was queued, and the action is rejected.
+{
+  const { APPROVE_CLAIM_MAX_MS, ApprovalStore, rejectProposedAction } = await import("./packages/mindstone-core/src/index.ts");
+  const store = new ApprovalStore();
+  const claim = (text: string, at: number) => {
+    const a = store.propose({ kind: "connector_send", connectorId: "unit-reject", summary: "s", send: { text } });
+    store.decide(a.id, { status: "approved", now: new Date(at).toISOString(), queueState: "queuing", queuingBy: { pid: 1, host: "renamed-host.example" } });
+    return a.id;
+  };
+  const code = (run: () => unknown) => { try { run(); return "ok"; } catch (error) { return (error as { code?: string }).code ?? String(error); } };
+  const fresh = claim("fresh claim", Date.now());
+  assert.equal(code(() => rejectProposedAction(store, fresh, { decidedBy: "unit" })), "approve_running", "an approve that may still be running was rejected under it");
+  assert.equal(store.get(fresh)?.status, "approved");
+  const old = claim("old claim", Date.now() - APPROVE_CLAIM_MAX_MS - 60_000);
+  assert.equal(rejectProposedAction(store, old, { decidedBy: "unit", note: "not sending this" }).status, "rejected", "an interrupted approve could not be rejected after its claim ran out");
+  assert.equal(new ConnectorDeliveryQueue("unit-reject").pending().length, 0, "rejecting an interrupted approve queued its send");
+  assert.equal(store.get(old)?.queueState, undefined);
+  // One whose send did get queued is not rejected: that would not stop it.
+  const queued = claim("old claim, already queued", Date.now() - APPROVE_CLAIM_MAX_MS - 60_000);
+  new ConnectorDeliveryQueue("unit-reject").enqueueForApproval({ text: "old claim, already queued" }, queued);
+  assert.equal(code(() => rejectProposedAction(store, queued, { decidedBy: "unit" })), "already_queued", "an approval whose send is queued was rejected");
+  assert.equal(store.get(queued)?.status, "approved");
+}
 console.log("queue unit assertions passed");
 TS
 

@@ -695,7 +695,7 @@ const actions = [
   { id: e.C, kind: "memory_write", connectorId: "email", summary: "note", status: "pending", memory: { path: "notes/uat.md", content: "MEMORY-SENTINEL-C" } },
   { id: e.D, kind: "connector_mutation", connectorId: "calendar", summary: "create event", status: "pending", mutation: { connectorId: "calendar", operation: "create", resource: "event", data: { title: "MUTATION-SENTINEL-D" } } },
   // An approve still running (pid 1 is always alive) and one that was killed (no such pid).
-  { ...send(e.E, "DRAFT-SENTINEL-E"), status: "approved", decidedAt: "2026-09-27T12:01:00.000Z", decidedBy: "cli", queueState: "queuing", queuingBy: { pid: 1, host: e.HOST_NAME } },
+  { ...send(e.E, "DRAFT-SENTINEL-E"), status: "approved", decidedAt: new Date().toISOString(), decidedBy: "cli", queueState: "queuing", queuingBy: { pid: 1, host: e.HOST_NAME } }, // decided just now: a claim older than ten minutes is taken as abandoned (#91)
   { ...send(e.G, "DRAFT-SENTINEL-G"), status: "approved", decidedAt: "2026-09-27T12:02:00.000Z", decidedBy: "cli", queueState: "queuing", queuingBy: { pid: 999999, host: e.HOST_NAME } },
   // Pending, but its send is already queued (a lost update): rejecting it would not stop it.
   send(e.F, "DRAFT-SENTINEL-F"),
