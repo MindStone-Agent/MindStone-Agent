@@ -308,6 +308,7 @@ import {
   buildMindStoneSkillsPrompt,
   skillDraftsDir,
   skillsDirFromConfig,
+  uninstallMindStoneSkill,
   validateSkillId,
   isRealDirectory,
   readablePersonaKnowledgebasesDir,
@@ -3403,6 +3404,38 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id });
       sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
+    });
+    return;
+  }
+  const skillUninstallMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
+  if (req.method === "DELETE" && skillUninstallMatch) {
+    // Uninstall a skill (#117): its installed folder is deleted, so it leaves
+    // the owner's prompt from the next turn. The same permission as install,
+    // for the same reason. Drafts and built-ins are not touched: "drafts" is
+    // not a skill id, so DELETE /admin/skills/drafts is a 404.
+    const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
+    const id = skillUninstallMatch[1]!;
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "uninstalling a skill needs the advanced-settings permission" }, { reason: "advanced", skill: id });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      let result: ReturnType<typeof uninstallMindStoneSkill>;
+      try {
+        result = uninstallMindStoneSkill(skillsDir, id);
+      } catch {
+        // A file-system error names a host path: neither the answer nor the audit repeats it.
+        refuse(500, { error: `the files of skill "${id}" could not be removed; check the skills directory on the gateway host`, code: "uninstall_failed" }, { reason: "uninstall_failed", skill: id });
+        return;
+      }
+      if (!result.ok) {
+        // Not installed (or not a skill id): 404. A link, or a folder outside the skills directory: 409.
+        const [status, code] = result.code === "unsafe_path" ? [409, "unsafe_path"] : [404, "not_found"];
+        refuse(status, { error: result.code === "unsafe_path" ? result.error : `no installed skill named "${id}"`, code }, { reason: code, skill: id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "skill_uninstalled", skill: id });
+      sendJson(res, 200, { ok: true, id });
     });
     return;
   }
