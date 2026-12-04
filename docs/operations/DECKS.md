@@ -21,9 +21,16 @@ It is off unless you add it. Nothing about the stack changes until you do.
 
 ## Turning it on
 
-1. In the stack's folder, copy `deploy/docker/compose.decks.yml` to `compose.override.yml`. If you
-   already have a `compose.override.yml`, merge the file's `services` and `networks` into it. The
-   installers use `compose.override.yml` and never overwrite it.
+1. In the stack's folder, add the deck service to the stack's own settings. Use one of:
+   - **No `compose.override.yml` yet:** copy `deploy/docker/compose.decks.yml` there under the
+     name `compose.override.yml`.
+   - **You already have a `compose.override.yml`:** do not replace it. Add the `decks` service,
+     the `decks` network, and the gateway's `MINDSTONE_DECKS_MCP_URL` and `decks` network entry
+     from `compose.decks.yml` to the file you have.
+   The installers use `compose.override.yml` and never overwrite it. If you run Compose yourself,
+   the file also works as a third file as it is:
+   `docker compose -f compose.yml -f compose.override.yml -f compose.decks.yml up -d --build`
+   (leave out the middle one if you have none).
 2. Run the install command again. It builds the `decks` image and starts the service.
 3. In the Console, with advanced settings on, open the MCP page and add a server:
    - address `http://decks:8080/mcp`

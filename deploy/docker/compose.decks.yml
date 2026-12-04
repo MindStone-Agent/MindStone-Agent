@@ -1,7 +1,9 @@
 # The deck service, for a MindStone stack that should build PowerPoint decks. Off unless you add it:
-# copy this file into the stack's folder as compose.override.yml (or merge it into the one you
-# have) and run the install command again. The installers use compose.override.yml and never
-# overwrite it. Guide: docs/operations/DECKS.md.
+# copy this file into the stack's folder as compose.override.yml and run the install command
+# again. If you already have a compose.override.yml, do not replace it: add this file's decks
+# service, decks network and the gateway's two entries to yours. The installers use
+# compose.override.yml and never overwrite it. With Compose by hand, the file also works as it
+# is: docker compose -f compose.yml -f compose.decks.yml up -d --build. Guide: docs/operations/DECKS.md.
 #
 # What it adds:
 # - a `decks` service: an MCP server with one tool, build_deck, that returns a .pptx;
