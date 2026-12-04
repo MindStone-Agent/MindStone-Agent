@@ -54,8 +54,12 @@ export type MindStoneDoctorEmbeddingProbe = {
 
 export type MindStoneDoctorOptions = {
   env?: NodeJS.ProcessEnv;
+  /** Running in a Docker container; defaults to whether /.dockerenv exists (#242). */
+  inContainer?: boolean;
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
   embeddingProbe?: MindStoneDoctorEmbeddingProbe;
+  /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
+  containerMarkerPath?: string;
 };
 
 function check(
@@ -353,14 +357,27 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
   }
 
-  const piSessionSafety = getPiSessionSafetyStatus({ config, piAgentDir: paths.piAgentDir, piSessionDir: paths.piSessionDir, homeDir: env.HOME });
+  const piSessionSafety = getPiSessionSafetyStatus({
+    config,
+    piAgentDir: paths.piAgentDir,
+    piSessionDir: paths.piSessionDir,
+    homeDir: env.HOME,
+    configuredAgentDir: env.PI_CODING_AGENT_DIR,
+    inContainer: options.inContainer ?? existsSync(options.containerMarkerPath ?? "/.dockerenv"),
+  });
   if (routingMode === "pi-session") {
+    // $HOME/.pi/agent is where a Pi install of the person's own keeps its keys and sessions, so the
+    // route must not use it. In the container image it is the stack's own directory (the image sets
+    // PI_CODING_AGENT_DIR to it and nothing else lives there), so there the check passes, and says why
+    // (#242). Status decides it (globalDirIsContainersOwn), so the Console's System Status page agrees.
     check(
       checks,
       piSessionSafety.usesGlobalPiAgentDir ? "fail" : "pass",
       "piSession.isolation",
       "Pi-session route does not use global Pi agent dir",
-      piSessionSafety.isolatedAgentDir,
+      piSessionSafety.globalDirIsContainersOwn
+        ? `${piSessionSafety.isolatedAgentDir} (in a container: this is the image's own agent directory, set by PI_CODING_AGENT_DIR, not a Pi install shared with a host)`
+        : piSessionSafety.isolatedAgentDir,
     );
     check(
       checks,

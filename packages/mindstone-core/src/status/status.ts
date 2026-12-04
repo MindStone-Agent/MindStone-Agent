@@ -129,6 +129,8 @@ export function getMindStoneSystemStatus(env: NodeJS.ProcessEnv = process.env): 
       config: loadedConfig.config,
       piAgentDir: paths.piAgentDir,
       piSessionDir: paths.piSessionDir,
+      homeDir: env.HOME,
+      configuredAgentDir: env.PI_CODING_AGENT_DIR,
     }),
     personas: (() => {
       const personasDir = personasDirFromConfig(loadedConfig.config, paths);
