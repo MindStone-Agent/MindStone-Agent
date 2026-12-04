@@ -6547,7 +6547,7 @@ export const CONNECTOR_ENQUEUE_RETRY_MS = [1_000, 5_000, 30_000, 120_000, 600_00
  * of retries, loses it; that is logged as a lost reply. Returns the queue
  * when the first attempt succeeded.
  */
-function enqueueConnectorReply(
+export function enqueueConnectorReply(
   connectorId: string,
   outbound: ConnectorOutboundMessage,
   running: RunningConnector,
@@ -6586,6 +6586,9 @@ function enqueueConnectorReply(
         });
         if (pending.stopped) return;
         if (attempt(n)) {
+          // Queued: from here it is the queue's to deliver, so a stop during the drain must not log
+          // it as lost (it is sent on restart, and a manual re-send would double it) (#91).
+          pendingReplyRetries.delete(pending);
           await drain(queue);
           return;
         }
