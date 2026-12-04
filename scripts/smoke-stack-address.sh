@@ -166,13 +166,26 @@ raw.close();
 const both = createStackFetch({ label: "sandbox", resolve: async () => [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }], interfaces: () => [...local, { address: "::1", netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", family: "IPv6", cidr: "::1/128" }], log: () => {} });
 response = await both(`http://localhost:${port}/echo`, { method: "POST", body: "lh" }).catch((error) => error);
 ok(response?.status === 200, "localhost (::1 and 127.0.0.1) reaches an IPv4-only service: " + (response?.status ?? response));
+// A service on IPv6 only, the name answering IPv4 first: the second address is tried.
+const v6 = http.createServer((req, res) => { res.writeHead(200); res.end("v6"); });
+const v6ok = await new Promise((resolve) => { v6.once("error", () => resolve(false)); v6.listen(0, "::1", () => resolve(true)); });
+if (v6ok) {
+  const v6fetch = createStackFetch({ label: "sandbox", resolve: async () => [{ address: "127.0.0.1", family: 4 }, { address: "::1", family: 6 }], interfaces: () => [...local, { address: "::1", netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", family: "IPv6", cidr: "::1/128" }], log: () => {} });
+  const v6answer = await v6fetch(`http://${name}:${v6.address().port}/`).then((r) => r.text(), (error) => error);
+  ok(v6answer === "v6", "a service only on IPv6 is reached through the second checked address: " + v6answer);
+  v6.close();
+} else console.log("note: no IPv6 loopback here; the second-address check is skipped");
 // A stop while the name is still being looked up ends the call at once.
 const hang = createStackFetch({ label: "sandbox", resolve: () => new Promise(() => {}), interfaces: () => local, log: () => {} });
 const stopper = new AbortController();
 const started = Date.now();
 setTimeout(() => stopper.abort(), 100);
-const stopped = await hang(`http://${name}:${port}/`, { signal: stopper.signal }).then(() => "answered", (error) => error);
-ok(stopped !== "answered" && Date.now() - started < 1500, "a stop during the lookup ends the call: " + (Date.now() - started) + " ms");
+// Raced against a timer: a call the stop doesn't end would otherwise hang this smoke.
+const stopped = await Promise.race([
+  hang(`http://${name}:${port}/`, { signal: stopper.signal }).then(() => "answered", (error) => error),
+  new Promise((resolve) => setTimeout(() => resolve("still pending after 3 s"), 3000)),
+]);
+ok(stopped !== "answered" && stopped !== "still pending after 3 s" && Date.now() - started < 1500, "a stop during the lookup ends the call: " + (stopped === "still pending after 3 s" ? stopped : (Date.now() - started) + " ms"));
 // Plain http only.
 try { await stackFetch(`https://${name}:${port}/`); bad.push("https was accepted"); } catch (error) { ok(error instanceof StackAddressError, "https: " + error); }
 server.close();
