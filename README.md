@@ -339,6 +339,7 @@ Requirements:
 - Windows 10 or 11 (x64 or arm64), with Windows PowerShell 5.1 (built in) or PowerShell 7, in FullLanguage mode (an AppLocker or WDAC policy that constrains PowerShell stops the installer, and it says so).
 - [Docker Desktop](https://docs.docker.com/desktop/) with Compose v2 or newer, running, and set to Linux containers (the default). Your account must be able to use it (the `docker-users` group).
 - About 10 GB of free disk space. The first build takes 10 to 20 minutes.
+- [Git for Windows](https://git-scm.com/download/win) (`winget install --id Git.Git -e`, then open a new PowerShell window). As with the bash installer, the Console is fetched at `-ConsoleRef` as a shallow clone into `console-src` in the install folder and built from there; the installer prints the commit and keeps it in `.env` as `CONSOLE_COMMIT`.
 - Optional: [Ollama for Windows](https://ollama.com) on this machine. As on macOS, the gateway container reaches it at `http://host.docker.internal:11434/v1`, and nothing needs changing. Or use `-WithOllama` to run Ollama in the stack.
 - With Docker Desktop's Hyper-V backend (not WSL 2), the drive holding the install folder must be shared with Docker (Settings, Resources, File sharing).
 - A normal PowerShell window is enough; don't run it as Administrator.
@@ -363,7 +364,11 @@ What differs from the bash installer:
 - Options are PowerShell parameters (`-WithOllama`, not `--with-ollama`). A bash-style `--option`, or any unnamed argument, stops the installer with the PowerShell spelling; some other misspellings get PowerShell's own "parameter cannot be found" error instead.
 - After creating the admin, it signs in to the Console once with the new password (never shown). If the Console refuses the password, it stops with the reset command; if sign-in can't be checked (no answer, or another error), it warns and finishes the install.
 - Don't run `install-stack.sh --ref <a ref from before #180>` on a folder `install-stack.ps1` made: that older `compose.yml` doesn't know the volume and would start MongoDB on an empty `data/mongo`.
+- There is no `-Source` or `-ConsoleSource`. The first install needs git. After it, to build the Console from a checkout of your own, set `CONSOLE_BUILD_CONTEXT` in `.env` to its absolute path: later runs then don't clone the Console or need git, take the Console's files from GitHub at `-ConsoleRef`, and remove `CONSOLE_COMMIT` from `.env`. The install folder's path can't hold `#` or `$`, which Compose would misread in `.env`.
+- git runs with no user or system config, except the system config's TLS settings (`http.sslBackend`, `http.sslCAInfo`: `schannel` there uses the Windows certificate store, and so a company CA), and with your `GIT_SSL_*` and `GIT_HTTP_*` variables.
 - Before starting, it also checks that Docker Desktop runs Linux containers and that Windows hasn't reserved either port (`netsh interface ipv4 show excludedportrange protocol=tcp`).
+
+As with the bash installer, a changed `librechat.yaml` is kept as `librechat.yaml.bak.<time>` before a new version replaces it.
 
 **Check** (in PowerShell; they count and compare, and never show a value):
 
