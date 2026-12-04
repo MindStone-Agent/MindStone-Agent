@@ -10,9 +10,11 @@
 #   console.env     600: the Console's secrets, the gateway token and the admin credential.
 #   librechat.yaml  the Console's config (from mindstone-console/mindstone/).
 #
-# Both images are built locally, from the public git repos at MINDSTONE_REF and
-# CONSOLE_REF. To build from local checkouts instead, set MINDSTONE_BUILD_CONTEXT
-# and CONSOLE_BUILD_CONTEXT to their paths.
+# Both images are built locally: the gateway from its public git repo at
+# MINDSTONE_REF, and the Console from the shallow clone install-stack.sh makes at
+# CONSOLE_REF (console-src, set as CONSOLE_BUILD_CONTEXT in .env). To build from
+# local checkouts instead, set MINDSTONE_BUILD_CONTEXT and CONSOLE_BUILD_CONTEXT
+# to their paths.
 #
 # Don't edit this file: an update replaces it. Put your own changes in
 # compose.override.yml beside it; the installers use it and never overwrite it.
@@ -56,6 +58,11 @@ services:
       MINDSTONE_SANDBOX_TOKEN_FILE: /home/node/.mindstone-sandbox/token
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # The DNS search domain is pinned: the host's search domain is never added to the stack's
+    # service names (sandbox, ollama, decks). host.docker.internal comes from extra_hosts above
+    # and is unaffected.
+    # An address the gateway reaches must be a stack service name or a fully qualified name.
+    dns_search: ["."]
     networks: [app, sandbox]
     volumes:
       - gateway-runtime:/home/node/.mindstone-agent

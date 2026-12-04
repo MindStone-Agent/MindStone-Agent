@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
+import { createStackFetch } from "@mindstone-agent/core";
 
 /** The Pi built-ins the sandbox can carry: the default active set. */
 export const SANDBOX_TOOL_NAMES = ["read", "bash", "edit", "write"] as const;
@@ -117,7 +118,9 @@ export function createSandboxOperations(input: { url: string; token: string; com
   openRead: (path: string, signal?: AbortSignal) => Promise<AsyncIterable<Uint8Array>>;
 } {
   const base = sandboxBaseUrl(input.url);
-  const doFetch = input.fetchImpl ?? fetch;
+  // The sandbox is reached only on a network the gateway is attached to, at the address that check
+  // resolved (core security/stack-address.ts).
+  const doFetch = input.fetchImpl ?? createStackFetch({ label: "sandbox" });
   const headers = { authorization: `Bearer ${input.token}`, "content-type": "application/json" };
   const post = async (path: string, body: unknown, signal?: AbortSignal): Promise<Response> => {
     let response: Response;

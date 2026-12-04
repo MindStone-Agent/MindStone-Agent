@@ -44,6 +44,9 @@ mkdir -p \
 # credentials in .runtime/env.local, or set MSA_ALLOW_HOST_PROVIDER_ENV=1.
 if [[ "${MSA_ALLOW_HOST_PROVIDER_ENV:-0}" != "1" ]]; then
   unset ANTHROPIC_API_KEY || true
+  unset ANTHROPIC_OAUTH_TOKEN || true
+  unset ANTHROPIC_AUTH_TOKEN || true
+  unset HF_TOKEN || true
   unset OPENAI_API_KEY || true
   unset AZURE_OPENAI_API_KEY || true
   unset AZURE_OPENAI_BASE_URL || true

@@ -153,7 +153,33 @@ case "$*" in
 esac
 exit 0
 EOF
-chmod +x "${STUB}/curl" "${STUB}/docker"
+# The Console's repository (#174): a local one standing in for GitHub, with main and a tag at a
+# second commit. The git stub sends the Console's GitHub URL there and records every call.
+FAKE_CONSOLE="${TMP_DIR}/fake-console"
+git init -q -b main "${FAKE_CONSOLE}"
+mkdir -p "${FAKE_CONSOLE}/mindstone"
+printf 'FROM scratch\n' >"${FAKE_CONSOLE}/Dockerfile"
+printf 'version: 1.2.8\n# from the clone, at main\n' >"${FAKE_CONSOLE}/mindstone/librechat.yaml"
+cp "${FIXTURES}/env.example" "${FAKE_CONSOLE}/mindstone/.env.example"
+fgit() { git -C "${FAKE_CONSOLE}" -c user.name=smoke -c user.email=smoke@example.com "$@"; }
+fgit add -A && fgit commit -q -m one
+MAIN_SHA="$(fgit rev-parse HEAD)"
+printf 'second\n' >"${FAKE_CONSOLE}/second.txt"
+printf 'version: 1.2.8\n# from the clone, at the tag\n' >"${FAKE_CONSOLE}/mindstone/librechat.yaml"
+fgit add -A && fgit commit -q -m two && fgit tag v-smoke
+TAG_SHA="$(fgit rev-parse HEAD)"
+fgit reset -q --hard "${MAIN_SHA}"
+fgit config uploadpack.allowAnySHA1InWant true
+CLONE_YAML_MAIN="$(printf 'version: 1.2.8\n# from the clone, at main')"
+REAL_GIT="$(command -v git)"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'echo "git $*" >>"%s"\n' "${CALLS}"
+  printf 'args=()\n'
+  printf 'for a in "$@"; do [[ "${a}" == "https://github.com/MindStone-Agent/mindstone-console.git" ]] && a="file://%s"; args+=("${a}"); done\n' "${FAKE_CONSOLE}"
+  printf 'exec "%s" "${args[@]}"\n' "${REAL_GIT}"
+} >"${STUB}/git"
+chmod +x "${STUB}/curl" "${STUB}/docker" "${STUB}/git"
 
 # The calling shell's generic variables must not be adopted (#173 review, 5).
 run_installer() {
@@ -191,6 +217,11 @@ done
 check "no secret in the installer's output (${leaks} found)" '[[ "${leaks}" == 0 ]]'
 check "the install makes data/images for the Console's chat images" '[[ -d "${INSTALL}/data/images" ]]'
 check "the stack was built and started" 'grep -q "up -d --build --remove-orphans" "${CALLS}"'
+# #174: the Console is a shallow clone at its ref, in the install folder, and the build context.
+check "the Console is cloned at main, shallow, into console-src" 'grep -q "fetch -q --depth 1 --no-tags https://github.com/MindStone-Agent/mindstone-console.git main" "${CALLS}" && [[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]]'
+check ".env builds the Console from the clone and records its commit" '[[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(value .env CONSOLE_COMMIT)" == "${MAIN_SHA}" ]]'
+check "the Console's files come from the clone (not GitHub's raw files), and no half-made clone is left" '[[ "$(cat "${INSTALL}/librechat.yaml")" == "${CLONE_YAML_MAIN}" ]] && ! cmp -s "${INSTALL}/librechat.yaml" "${FIXTURES}/librechat.yaml" && [[ ! -e "${INSTALL}/console-src.new" ]]'
+check "the output says where the Console is built from, and its commit" '[[ "${first_out}" == *"a shallow clone in ${INSTALL}/console-src, built there"* && "${first_out}" == *"commit ${MAIN_SHA}"* ]]'
 check "the admin was created once, lowercased, with its local part as username" '[[ "$(creates)" == 1 ]] && grep -q "create-user -- owner@example.com Admin owner --email-verified=true" "${CALLS}"'
 
 sums_before="$(cat "${INSTALL}/gateway.env" "${INSTALL}/console.env" "${INSTALL}/admin-password" | sha)"
@@ -198,6 +229,39 @@ second_out="$(run_installer "${INSTALL}" 2>&1)"
 sums_after="$(cat "${INSTALL}/gateway.env" "${INSTALL}/console.env" "${INSTALL}/admin-password" | sha)"
 check "a re-run keeps every secret" '[[ "${sums_before}" == "${sums_after}" ]]'
 check "a re-run doesn't create the admin again" '[[ "$(creates)" == 1 ]] && [[ "${second_out}" == *"set up by an earlier run"* ]]'
+# A re-run clones again at the ref it is given: a tag, then a full commit.
+tag_out="$(run_installer "${INSTALL}" --console-ref v-smoke 2>&1)"
+check "a re-run at a tag clones the Console again at that tag, files and all" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${TAG_SHA}" && "$(value .env CONSOLE_COMMIT)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF)" == v-smoke && -f "${INSTALL}/console-src/second.txt" ]] && grep -q "at the tag" "${INSTALL}/librechat.yaml"'
+sha_out="$(run_installer "${INSTALL}" --console-ref "${MAIN_SHA}" 2>&1)"
+check "a full commit works as the ref" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src/second.txt" ]]'
+for bad_ref in "-upload-pack" "main..v-smoke" "main/" "a//b" "x.lock" "pull/9/head" "refs/pull/9/head"; do
+  bad_out="$(run_installer "${INSTALL}" --console-ref "${bad_ref}" 2>&1 || true)"
+  check "the ref ${bad_ref} is refused before anything is fetched" '[[ "${bad_out}" == *"Not a git ref"* ]] && ! grep "^git .*fetch" "${CALLS}" | grep -qF -- "${bad_ref}"'
+done
+missing_out="$(run_installer "${INSTALL}" --console-ref no-such-branch 2>&1 || true)"
+check "a ref the repository doesn't have fails clearly and keeps the last clone" '[[ "${missing_out}" == *"could not be fetched"*"no-such-branch"* && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src.new" ]]'
+check "a refused or failed ref is not kept in .env: the last good one is" '[[ "$(value .env CONSOLE_REF)" == "${MAIN_SHA}" ]]'
+# --ref with ".." would point the raw downloads at another repository: refused, and not kept.
+dotdot_out="$(run_installer "${INSTALL}" --ref ../../attacker/evil/main 2>&1 || true)"
+check "a --ref with .. is refused and not kept" '[[ "${dotdot_out}" == *"Not a git ref: ../../attacker/evil/main"* && "$(value .env MINDSTONE_REF)" != *..* ]]'
+# The calling shell's git settings don't reach the clone: GIT_DIR, a URL rewrite, a hook.
+VICTIM="${TMP_DIR}/victim"; git init -q "${VICTIM}"; victim_before="$(ls -A "${VICTIM}/.git" | sort | tr "\n" " ")"
+env_out="$(GIT_DIR="${VICTIM}/.git" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file:///nonexistent/.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/" run_installer "${INSTALL}" --console-ref v-smoke 2>&1 || true)"
+check "GIT_DIR and a URL rewrite in the calling shell don't change the clone" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${TAG_SHA}" && "$(ls -A "${VICTIM}/.git" | sort | tr "\n" " ")" == "${victim_before}" ]]'
+# An old clone that can't be removed fails the run; it is never kept under the new commit's name.
+chmod 555 "${INSTALL}/console-src"
+stuck_out="$(run_installer "${INSTALL}" --console-ref main 2>&1 || true)"
+chmod 755 "${INSTALL}/console-src"
+check "an old clone that can't be replaced fails the run, and the commit isn't claimed" '[[ "${stuck_out}" == *"could not be replaced"* && "$(value .env CONSOLE_COMMIT)" == "${TAG_SHA}" ]]'
+# git that is only the macOS stub: a clear message, and --console-source needs no git.
+STUB_NOGIT="${TMP_DIR}/bin-nogit"; mkdir -p "${STUB_NOGIT}"
+printf '#!/usr/bin/env bash\necho "xcode-select: note: No developer tools were found" >&2\nexit 1\n' >"${STUB_NOGIT}/git"; chmod +x "${STUB_NOGIT}/git"
+nogit_out="$(PATH="${STUB_NOGIT}:${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=smoketest bash ./install-stack.sh --dir "${INSTALL}" --console-ref main </dev/null 2>&1 || true)"
+check "without a working git, the install says git is required (and how to get it on macOS)" '[[ "${nogit_out}" == *"git is required"*"xcode-select --install"* ]]'
+# An install folder whose path Compose would misread (" #", "$") is refused when the Console is cloned there.
+hash_out="$(run_installer "${TMP_DIR}/ms #2" --admin-email owner@example.com 2>&1 || true)"
+check "an install folder with a # in its path is refused" '[[ "${hash_out}" == *"may hold only letters, digits, spaces"* && ! -e "${TMP_DIR}/ms #2/.env" ]]'
+run_installer "${INSTALL}" --console-ref main >/dev/null 2>&1
 
 # An earlier install without the marker (before #173's review) is still adopted.
 rm "${INSTALL}/.mindstone-stack"
@@ -224,6 +288,7 @@ ROOT_PHYS="$(cd -P "${ROOT}" && pwd -P)"
 phys_msa="$(cd -P "${SRC_MSA}" && pwd -P)" phys_console="$(cd -P "${SRC_CONSOLE}" && pwd -P)"
 src_out="$(run_installer "${INSTALL}" --source "${SRC_MSA}" --console-source "${SRC_CONSOLE}" 2>&1)"
 check "--source and --console-source go into .env as build contexts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
+check "a --console-source install records no clone commit" '! grep -q "^CONSOLE_COMMIT=" "${INSTALL}/.env"'
 check "the stack's files come from the checkouts" 'cmp -s "${INSTALL}/librechat.yaml" "${SRC_CONSOLE}/mindstone/librechat.yaml"'
 check "the checkouts are named, and Update says git pull" '[[ "${src_out}" == *"MindStone Console:  ${phys_console}"* && "${src_out}" == *"git pull in your checkout"* ]]'
 check "a --source install uninstalls from the checkout, and doesn't warn about GitHub" '[[ "${src_out}" == *"./install-stack.sh --dir"*"--uninstall"* && "${src_out}" != *"curl -fsSL"*"--uninstall"* && "${src_out}" != *"installs from GitHub"* ]]'
@@ -231,19 +296,21 @@ run_installer "${INSTALL}" >/dev/null 2>&1
 check "a re-run keeps the checkouts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
 gh_out="$(run_installer "${INSTALL}" --from-github 2>&1)"
 check "from a checkout without --source, the log names the GitHub repository and warns it isn't this checkout" '[[ "${gh_out}" == *"MindStone-Agent:    github.com/MindStone-Agent/MindStone-Agent at main"* && "${gh_out}" == *"installs from GitHub"*"--source ${ROOT_PHYS}"* ]]'
-check "--from-github goes back to GitHub" '! grep -qE "^(MINDSTONE|CONSOLE)_BUILD_CONTEXT=" "${INSTALL}/.env" && cmp -s "${INSTALL}/librechat.yaml" "${FIXTURES}/librechat.yaml" && [[ "${gh_out}" == *"curl -fsSL"*"install-stack.sh | bash"* ]]'
+check "--from-github goes back to GitHub (the Console as a clone at its ref)" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(cat "${INSTALL}/librechat.yaml")" == "${CLONE_YAML_MAIN}" ]] && [[ "${gh_out}" == *"curl -fsSL"*"install-stack.sh | bash"* ]]'
 check "a checkout without compose.yml is refused" '! run_installer "${INSTALL}" --source "${SRC_CONSOLE}" >/dev/null 2>&1'
 mkdir -p "${TMP_DIR}/src/with space"
 cp -R "${SRC_CONSOLE}/." "${TMP_DIR}/src/with space/"
 check "a checkout path with a space is refused" '! run_installer "${INSTALL}" --console-source "${TMP_DIR}/src/with space" >/dev/null 2>&1'
 check "--from-github with --source is refused" '! run_installer "${INSTALL}" --from-github --source "${SRC_MSA}" >/dev/null 2>&1'
-check "a refused run leaves .env on GitHub" '! grep -qE "^(MINDSTONE|CONSOLE)_BUILD_CONTEXT=" "${INSTALL}/.env"'
+check "a refused run leaves .env on GitHub (the Console as its clone)" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" ]]'
+# Set by hand, as an admin would: the line the installer wrote (the clone, #174) is changed.
+grep -v "^CONSOLE_BUILD_CONTEXT=" "${INSTALL}/.env" >"${INSTALL}/.env.tmp" && mv "${INSTALL}/.env.tmp" "${INSTALL}/.env" && chmod 600 "${INSTALL}/.env"
 printf 'CONSOLE_BUILD_CONTEXT=https://github.com/example/console.git#v1\n' >>"${INSTALL}/.env"
 url_out="$(run_installer "${INSTALL}" 2>&1)"
 check "a hand-set URL context is named in the log" '[[ "${url_out}" == *"MindStone Console:  built from https://github.com/example/console.git#v1"* ]]'
 check "a git URL set in .env by hand is kept, and files still come from GitHub" '[[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "https://github.com/example/console.git#v1" ]] && cmp -s "${INSTALL}/librechat.yaml" "${FIXTURES}/librechat.yaml" && [[ "${url_out}" == *"curl -fsSL"*"install-stack.sh | bash"* ]]'
 run_installer "${INSTALL}" --from-github >/dev/null 2>&1
-check "--from-github clears it too" '! grep -qE "^(MINDSTONE|CONSOLE)_BUILD_CONTEXT=" "${INSTALL}/.env"'
+check "--from-github clears it too (back to the Console's clone)" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" ]]'
 printf 'MINDSTONE_BUILD_CONTEXT=%s/gone\n' "${TMP_DIR}" >>"${INSTALL}/.env"
 envbad_out="$(run_installer "${INSTALL}" 2>&1 || true)"
 check "a saved checkout that is gone names the .env setting, not a flag" '[[ "${envbad_out}" == *"MINDSTONE_BUILD_CONTEXT in ${INSTALL}/.env"*"--from-github clears it"* ]]'
@@ -255,6 +322,7 @@ check "uninstall stops the stack and keeps volumes" 'tail -n 1 "${CALLS}" | grep
 check "uninstall never prints down -v or rm -rf of the folder" '[[ "${uninstall_out}" != *"down -v"* && "${uninstall_out}" != *"rm -rf \"${INSTALL}\""* ]]'
 check "uninstall names only this project's volumes" '[[ "${uninstall_out}" == *"docker volume rm smoketest_gateway-runtime smoketest_pi-agent smoketest_pi-sessions smoketest_console-data"* ]]'
 check "uninstall keeps the files" '[[ -f "${INSTALL}/console.env" && -d "${INSTALL}/data/mongo" ]]'
+check "the printed delete names the Console clone (#174)" '[[ "${uninstall_out}" == *"rm -rf data console-src console-src.new console-src.new.err && rm -f "* && -d "${INSTALL}/console-src" ]]'
 # The printed delete removes the installer's files and leaves a file of the user's.
 touch "${INSTALL}/compose.override.yml" "${INSTALL}/compose.yml.bak.20260101000000"
 delete_line="$(grep -E '^  cd ".*" && rm -rf data' <<<"${uninstall_out}")"
@@ -366,6 +434,11 @@ check "Compose 5.3.1 passes the version check" '[[ "${out}" != *"Docker Compose 
 out="$(STUB_COMPOSE_VERSION=1.29.2 PATH="${STUB}:${PATH}" bash ./install-stack.sh --dir "${TMP_DIR}/c1" --admin-email owner@example.com 2>&1 || true)"
 check "Compose 1.29.2 is refused, and nothing is made" '[[ "${out}" == *"Docker Compose v2 or newer is required"*"found: 1.29.2"* && ! -e "${TMP_DIR}/c1" ]]'
 
+# The gateway's DNS search domain is pinned: read from the file itself, so this runs without Docker.
+gateway_block="$(awk '/^  gateway:$/{on=1; next} on && /^  [a-z]/{exit} on' "${ROOT}/deploy/docker/compose.yml")"
+check "the gateway's DNS search domain is pinned (dns_search: [\".\"])" 'grep -qE "^    dns_search: \[\"\.\"\][[:space:]]*$" <<<"${gateway_block}"'
+check "the gateway block was found (the check above reads it)" 'grep -q "MINDSTONE_SANDBOX_URL: http://sandbox:8080" <<<"${gateway_block}"'
+
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   echo "== compose file =="
   CFG_DIR="${TMP_DIR}/cfg"
@@ -376,6 +449,9 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   check "only loopback ports are published" '[[ "$(grep -c "host_ip: 127.0.0.1" <<<"${cfg}")" == 2 && "$(grep -c "published:" <<<"${cfg}")" == 2 ]]'
   check "the Console's chat images are in a folder the stack's user owns (data/images)" 'grep -q "target: /app/client/public/images" <<<"${cfg}" && grep -q "${CFG_DIR}/data/images" <<<"${cfg}"'
   check "the gateway declares docker as its supervisor" 'grep -q "MINDSTONE_AGENT_SUPERVISOR: docker" <<<"${cfg}"'
+  dns="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).filter(([,v])=>v.dns_search).map(([k,v])=>k+":"+JSON.stringify(v.dns_search)).join(" "))})')"
+  check "only the gateway pins its DNS search domain, to \".\" (${dns})" '[[ "${dns}" == "gateway:[\".\"]" ]]'
   nets="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
     node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).map(([k,v])=>k+":"+Object.keys(v.networks||{}).sort().join(",")).sort().join(" "))})')"
   check "MongoDB and the search index share a network with the Console only, and the sandbox one with the gateway only (${nets})" '[[ "${nets}" == "console:app,db gateway:app,sandbox meilisearch:db mongodb:db ollama:app sandbox:sandbox" ]]'
