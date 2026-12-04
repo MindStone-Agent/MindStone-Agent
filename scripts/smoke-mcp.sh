@@ -111,6 +111,13 @@ require("http").createServer((req, res) => {
     if (message.method === "tools/list" && req.url === "/many") { json({ tools: many() }); return; }
     if (message.method === "tools/list" && !flag("refuse-list")) {
       const all = tools();
+      // With the flag set, a listing takes a while, and how many are in progress at once is written down.
+      if (flag("slow-list") && (!message.params || !message.params.cursor)) {
+        global.listings = (global.listings || 0) + 1;
+        require("fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ listingsAtOnce: global.listings }) + "\n");
+        setTimeout(() => json({ tools: all.slice(0, 2), nextCursor: "page-2" }), 300); return;
+      }
+      if (flag("slow-list")) global.listings -= 1;
       if (!message.params || !message.params.cursor) { json({ tools: all.slice(0, 2), nextCursor: "page-2" }); return; }
       // CR line endings on this page: all three line endings are SSE.
       res.writeHead(200, { "content-type": "text/event-stream" }); res.end("event: message\rdata: " + JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { tools: all.slice(2) } }) + "\r\r"); return;
@@ -243,6 +250,15 @@ expect "$(allow a.b)" 200 "allowing a.b"
 is tool.agentName 'mcp_stub_a_b' "a dot is sanitized"
 expect "$(allow a_b)" 409 "allowing a second tool with the same agent name"
 grep -q 'already taken' "${BODY}" || { echo "FAIL the refusal should say the name is taken: $(cat "${BODY}")" >&2; exit 1; }
+
+# Listings run one at a time: three asked for at once reach the server one after another.
+touch "${STUB_FLAGS}/slow-list"
+list_pids=()
+for n in 1 2 3; do curl -s --max-time 60 -o "${BODY}.list${n}" -w '%{http_code}\n' -X POST "${ADMIN[@]}" -d '{}' "${BASE}/admin/mcp/servers/stub/discover" >"${BODY}.code${n}" & list_pids+=("$!"); done
+wait "${list_pids[@]}"
+rm "${STUB_FLAGS}/slow-list"
+for n in 1 2 3; do [[ "$(cat "${BODY}.code${n}")" == "200" ]] || { echo "FAIL one of three listings asked for at once: $(cat "${BODY}.code${n}") $(head -c 300 "${BODY}.list${n}")" >&2; exit 1; }; done
+[[ "$(grep -c '"listingsAtOnce":1}' "${STUB_LOG}")" == "3" ]] && ! grep -q '"listingsAtOnce":[2-9]' "${STUB_LOG}" || { echo "FAIL three listings asked for at once were not run one at a time: $(grep listingsAtOnce "${STUB_LOG}" | tr '\n' ' ')" >&2; exit 1; }
 
 # The server changes what it says about echo: shown as changed, and the pinned text stays.
 touch "${STUB_FLAGS}/echo-changed"
@@ -559,6 +575,11 @@ for (const text of ["[" + "\\p{L}".repeat(40000) + "](", "http://xn--" + "T".rep
   const took = Number(process.hrtime.bigint() - before) / 1e6;
   if (took > 1500) fail("checking one long string took " + Math.round(took) + " ms (" + text.slice(0, 12) + "...)");
 }
+// A list of names holds each name once, and 1,000 at most.
+const typed = mcpToolPreview({ name: "n", description: "d", inputSchema: { type: "object", properties: { q: { type: [...Array.from({ length: 500 }, () => "number"), "string", "number"], required: ["a", "a", "b"], dependentRequired: { a: ["b", "b"] } } } } }).inputSchema.properties.q;
+if (JSON.stringify(typed) !== JSON.stringify({ type: ["number", "string"], required: ["a", "b"], dependentRequired: { a: ["b"] } })) fail("a list of names keeps its repeats: " + JSON.stringify(typed).slice(0, 200));
+for (const key of ["required", "type"]) if (!/more than 1000 names in one/.test(refuseWhy({ type: "object", properties: { q: { [key]: Array.from({ length: 1001 }, (_, i) => "n" + i) } } }))) fail("1,001 names in one " + key + " are not refused");
+if (refuseWhy({ type: "object", properties: { q: { required: Array.from({ length: 1000 }, (_, i) => "n" + i) } } }) !== "pinned") fail("1,000 names in one required are refused");
 // One enum lists 1,000 values at most.
 if (refuseWhy({ type: "object", properties: { q: { enum: Array.from({ length: 1000 }, (_, i) => i) } } }) !== "pinned") fail("an enum of 1,000 values is refused");
 if (!/more than 1000 values in one enum/.test(refuseWhy({ type: "object", properties: { q: { enum: Array.from({ length: 1001 }, (_, i) => i) } } }))) fail("an enum of 1,001 values is not refused");
@@ -571,7 +592,9 @@ const wide = { type: "object", properties: Object.fromEntries(Array.from({ lengt
 const wideAt = process.hrtime.bigint();
 if (!/^schema_too_large/.test(refuseWhy(wide))) fail("a schema of 600,000 fields is not refused as too large");
 const wideMs = Number(process.hrtime.bigint() - wideAt) / 1e6;
-if (wideMs > 400) fail("refusing a schema of 600,000 fields took " + Math.round(wideMs) + " ms: it was read before it was measured");
+// Measured against writing the same schema out once, in this same run, so a busy machine moves both.
+const writeAt = process.hrtime.bigint(); JSON.stringify(wide); const writeMs = Number(process.hrtime.bigint() - writeAt) / 1e6;
+if (wideMs > 2.5 * writeMs + 50) fail("refusing a schema of 600,000 fields took " + Math.round(wideMs) + " ms, against " + Math.round(writeMs) + " ms to write it out once: it was read before it was measured");
 const listed = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 20000, fetchImpl: async (u, i) => {
   const request = JSON.parse(i.body);
   const result = request.method === "initialize" ? { protocolVersion: request.params.protocolVersion, capabilities: {}, serverInfo: { name: "s", version: "1" } }
@@ -581,6 +604,20 @@ const listed = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutM
 if (!Array.isArray(listed) || listed.length !== 2) fail("the listing with an oversized schema failed: " + (listed?.message ?? JSON.stringify(listed)));
 const fatListed = listed.find((t) => t.name === "fat");
 if (fatListed.schemaTooLarge !== true || JSON.stringify(fatListed.inputSchema).length > 100 || listed.find((t) => t.name === "small").schemaTooLarge) fail("the listing kept an oversized schema, or marked a small one: " + JSON.stringify(listed).slice(0, 200));
+// One listing keeps 4 MiB of schema text over all its tools; the tools past that are listed without theirs.
+// A schema nested past what can be written out is left out too, and the listing goes on.
+// (Written into the answer as text: the stub could not write such a value out either.)
+const tooDeep = "[".repeat(30000) + "1" + "]".repeat(30000);
+const listingTools = [...Array.from({ length: 24 }, (_, i) => ({ name: "bulk" + i, description: "d", inputSchema: fat(250 * 1024) })), { name: "deep", description: "d", inputSchema: { type: "object", default: "TOO-DEEP-GOES-HERE" } }, { name: "last", description: "d", inputSchema: { type: "object" } }];
+const listedMany = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 20000, fetchImpl: async (u, i) => {
+  const request = JSON.parse(i.body);
+  const result = request.method === "initialize" ? { protocolVersion: request.params.protocolVersion, capabilities: {}, serverInfo: { name: "s", version: "1" } } : request.method === "tools/list" ? { tools: listingTools } : {};
+  return new Response(request.id === undefined ? "" : JSON.stringify({ jsonrpc: "2.0", id: request.id, result }).replace("\"TOO-DEEP-GOES-HERE\"", tooDeep), { status: request.id === undefined ? 202 : 200, headers: { "content-type": "application/json" } });
+} }).then((t) => t, (e) => e);
+if (!Array.isArray(listedMany) || listedMany.length !== 26) fail("a listing with more schema text than it may keep, and a schema too deep to write out, failed: " + (listedMany?.message ?? listedMany?.length));
+const keptWhole = listedMany.filter((t) => t.name.startsWith("bulk") && !t.schemaTooLarge).length;
+if (keptWhole !== 16 || listedMany.filter((t) => t.name.startsWith("bulk") && t.schemaTooLarge).length !== 8) fail("a listing kept " + keptWhole + " schemas of 250 KiB, not the 16 that fit in 4 MiB");
+if (listedMany.find((t) => t.name === "deep").schemaTooLarge !== true || listedMany.find((t) => t.name === "last").schemaTooLarge) fail("a schema too deep to write out is not left out, or a small one after it is");
 let fatRefused; try { mcpToolPreview(fatListed); } catch (error) { fatRefused = error; }
 if (fatRefused?.reason !== "schema_too_large") fail("a tool whose schema the listing left out can be pinned");
 // A list of alternatives holds 100 at most; uniqueItems is left out.

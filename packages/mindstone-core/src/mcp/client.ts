@@ -55,6 +55,22 @@ export type McpTool = {
  * for seconds.
  */
 const MAX_RAW_SCHEMA_BYTES = 256 * 1024;
+/**
+ * The most schema text one listing keeps, over all its tools. Kept schemas are
+ * held as objects, which take many times their text (an empty object about
+ * twenty times), so 200 tools at the per-tool limit would be gigabytes. Tools
+ * past this budget are listed without their schema, as unusable.
+ */
+const MAX_LISTING_SCHEMA_BYTES = 4 * 1024 * 1024;
+
+/** A schema's size as JSON; a schema that can't be written as JSON (nested past what the writer can follow) counts as too large. */
+function schemaBytes(schema: unknown): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(schema) ?? "", "utf-8");
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
 
 export type McpCallResult = {
   /** The result's text parts, joined. Non-text parts are named, not included. */
@@ -370,6 +386,7 @@ async function withSession<T>(target: McpTarget, options: McpOptions, run: (call
 export async function mcpListTools(target: McpTarget, options: McpOptions = {}): Promise<McpTool[]> {
   return withSession(target, options, async (call) => {
     const tools: McpTool[] = [];
+    let keptBytes = 0;
     let cursor: string | undefined;
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
       const result = await call("tools/list", cursor ? { cursor } : undefined) as { tools?: unknown; nextCursor?: unknown } | undefined;
@@ -377,7 +394,9 @@ export async function mcpListTools(target: McpTarget, options: McpOptions = {}):
         const record = typeof entry === "object" && entry !== null ? entry as Record<string, unknown> : {};
         if (typeof record.name !== "string" || !record.name) continue;
         const schema = typeof record.inputSchema === "object" && record.inputSchema !== null ? record.inputSchema : { type: "object" };
-        const tooLarge = (JSON.stringify(schema)?.length ?? 0) > MAX_RAW_SCHEMA_BYTES;
+        const size = schemaBytes(schema);
+        const tooLarge = size > MAX_RAW_SCHEMA_BYTES || keptBytes + size > MAX_LISTING_SCHEMA_BYTES;
+        if (!tooLarge) keptBytes += size;
         tools.push({
           name: record.name,
           ...(typeof record.description === "string" ? { description: record.description.slice(0, 16 * 1024) } : {}),

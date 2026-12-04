@@ -33,7 +33,7 @@ export const MCP_MAX_SCHEMA_BYTES = 16 * 1024;
  * megabytes, and this keeps one tool's share of that small.
  */
 export const MCP_MAX_RAW_SCHEMA_BYTES = 256 * 1024;
-/** The most values one `enum` may list: the checker can't be built for a much longer one. */
+/** The most values one `enum`, `required`, `type` or `dependentRequired` list may hold: the checker can't be built for a much longer one. */
 const MCP_MAX_SCHEMA_ENUM_VALUES = 1000;
 /** The longest string kept anywhere inside a pinned schema (a nested description, a title, an enum value). */
 export const MCP_MAX_SCHEMA_STRING_CHARS = 300;
@@ -289,7 +289,7 @@ export function mcpPinnedDescription(description: string | undefined): string {
 export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
   try {
     // Measured before it is read: everything below costs the size of what it is given.
-    if ((JSON.stringify(inputSchema)?.length ?? 0) > MCP_MAX_RAW_SCHEMA_BYTES) throw new McpRegistryError(`that tool's input schema is larger than ${MCP_MAX_RAW_SCHEMA_BYTES / 1024} KiB as the server sends it`, "schema_too_large");
+    if (Buffer.byteLength(JSON.stringify(inputSchema) ?? "", "utf-8") > MCP_MAX_RAW_SCHEMA_BYTES) throw new McpRegistryError(`that tool's input schema is larger than ${MCP_MAX_RAW_SCHEMA_BYTES / 1024} KiB as the server sends it`, "schema_too_large");
     return pinnedSchema(inputSchema);
   } catch (error) {
     if (error instanceof McpRegistryError) throw error;
@@ -361,7 +361,12 @@ function pinnedSchema(inputSchema: unknown): Record<string, unknown> {
         out.push([key, data(item, deeper(depth))]);
       } else if (MCP_SCHEMA_KEYWORDS_NAMES.has(key)) {
         const names = (value: unknown): value is string[] => Array.isArray(value) && value.every((each) => typeof each === "string");
-        const cleanNames = (value: string[]): string[] => value.map((each) => seenText(each, MCP_MAX_SCHEMA_STRING_CHARS));
+        // Each name once: a list that repeats one costs the checker once per repeat.
+        const cleanNames = (value: string[]): string[] => {
+          const once = [...new Set(value.map((each) => seenText(each, MCP_MAX_SCHEMA_STRING_CHARS)))];
+          if (once.length > MCP_MAX_SCHEMA_ENUM_VALUES) refuse(`that tool's input schema lists more than ${MCP_MAX_SCHEMA_ENUM_VALUES} names in one ${key}`);
+          return once;
+        };
         if (key === "type" && typeof item === "string") out.push([key, seenText(item, MCP_MAX_SCHEMA_STRING_CHARS)]);
         else if (key !== "dependentRequired" && names(item)) out.push([key, cleanNames(item)]);
         else if (key === "dependentRequired" && typeof item === "object" && item !== null && !Array.isArray(item) && Object.values(item).every(names)) {

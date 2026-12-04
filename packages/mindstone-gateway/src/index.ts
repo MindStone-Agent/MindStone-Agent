@@ -1419,6 +1419,9 @@ function labelMessage(label: unknown, message: string): string {
 
 const runManager = new GatewayRunManager();
 
+/** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
+let mcpListingQueue: Promise<void> = Promise.resolve();
+
 function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
   const results = typeof runId === "string" && runId.trim()
     ? [runManager.abort(runId.trim())]
@@ -3455,7 +3458,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         bearer = read.value;
       }
-      return mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      // One listing at a time: an answer is held whole while it is read, and a server decides how
+      // large it is and how long it takes to arrive, so several at once could use up the gateway's memory.
+      const list = (): Promise<McpTool[]> => mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      const turn = mcpListingQueue.then(list, list);
+      mcpListingQueue = turn.then(() => undefined, () => undefined);
+      return turn;
     };
     try {
       if (action === "save") {
