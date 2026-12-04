@@ -353,6 +353,23 @@ expect "$(curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/fi
 sleep 2
 expect "$(curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/files/${SHORT}")" 404 "a short-lived file, after it expired"
 [[ ! -e "${DATA}/files/${SHORT}" ]] || fail "an expired file is removed on read"
+# A file that fails to store still counts against the turn's 3: failing can't buy more tries.
+node --input-type=module <<'NODE' || fail "failed stores count"
+import { mcpExtensionFactory } from "./packages/mindstone-gateway/dist/mcp-extension.js";
+const tools = new Map();
+let attempts = 0;
+const file = { name: "x.pptx", bytes: Buffer.from("x") };
+mcpExtensionFactory({
+  paths: { dataDir: process.env.DATA },
+  allowPrivateHosts: true,
+  readSecret: () => undefined,
+  callTool: async () => ({ text: "", isError: false, files: [file, file, file, file] }),
+  storeFile: () => { attempts += 1; return { ok: false, reason: "disk full" }; },
+})({ registerTool: (t) => tools.set(t.name, t) });
+const out = (await tools.get("mcp_files_four").execute("c", {})).content[0].text;
+if (attempts !== 3 || !/1 more file was returned and not kept: this turn has already handled 3 files/.test(out)) { console.error(`attempts ${attempts}: ${out}`); process.exit(1); }
+console.log("ok: a failed store counts against the turn's 3");
+NODE
 echo "ok: the download is the stored bytes as an attachment (allow-list type, nosniff, sandbox CSP, no-store), audited; it needs the admin credential; unknown, malformed and expired ids are 404"
 
 echo "Files out smoke test passed."
