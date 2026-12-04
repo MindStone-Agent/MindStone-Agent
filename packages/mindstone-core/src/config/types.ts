@@ -97,6 +97,15 @@ export type MindStoneRoutingConfig = {
   mode?: MindStoneRoutingMode;
   defaultAgentId?: string;
   defaultModel?: string;
+  /**
+   * The agents a regular (non-admin) Console user may address by name
+   * (`mindstone/<agentId>`). Unset: every configured agent. A list: those
+   * agents, and always the agent with the id `default`; a request for any
+   * other agent is answered by `default`. A value that is not a list of
+   * names limits them to `default`. The owner is not limited, and neither is
+   * an App Engine run, whose agent is the one in its URL (#137).
+   */
+  nonOwnerAgents?: string[];
   mock?: {
     responsePrefix?: string;
     /**
@@ -167,6 +176,21 @@ export type MindStoneRoutingConfig = {
      */
     trustProjectResources?: boolean;
   };
+};
+
+/**
+ * Sandboxed shell (#218): when enabled, the owner's gateway turns run Pi's built-in tools (the names
+ * in routing.pi.gatewayBuiltinTools, or all four when that is unset) in the sandbox container, never
+ * on the gateway. Other gateway turns get no built-in tools while it is on. The terminal chat is not
+ * affected. Changing any of it from the Console needs the advanced-settings permission. Where the
+ * sandbox is and its token come from the gateway's environment (MINDSTONE_SANDBOX_URL,
+ * MINDSTONE_SANDBOX_TOKEN_FILE; the Docker stack sets both), never from this config.
+ */
+export type MindStoneSandboxConfig = {
+  /** Off unless true. */
+  enabled?: boolean;
+  /** A command's timeout when the model gives none, in seconds. Defaults to 300 (the sandbox caps it at 1800). */
+  commandTimeoutSeconds?: number;
 };
 
 export type MindStoneRunnerStreamConfig = {
@@ -274,6 +298,7 @@ export type MindStoneKnowledgebasesConfigSection = {
 
 export type MindStoneConfig = {
   workspace?: { root?: string };
+  sandbox?: MindStoneSandboxConfig;
   onboarding?: MindStoneOnboardingConfig;
   personas?: MindStonePersonasConfigSection;
   workflows?: MindStoneWorkflowsConfigSection;

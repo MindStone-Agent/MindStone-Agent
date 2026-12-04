@@ -302,7 +302,7 @@ cd ~/.mindstone-stack && docker compose exec gateway curl -s -o /dev/null -w '%{
 **Check:**
 - that prints `200` (only if you use Ollama on this machine);
 - before setup, `docker compose exec gateway ./scripts/mindstone doctor` ends with `Result: ok`. Its two warnings are expected until setup finishes: `routing.mode` shows `placeholder`, and `memory.sqlite` has no index yet;
-- once setup is finished, the banner is gone, `routing.mode` shows `pi-session`, and a chat message gets a real answer.
+- once setup is finished, the banner is gone, `routing.mode` shows `pi-session`, and a chat message gets a real answer; the doctor still ends with `Result: ok`, and its `piSession.isolation` line passes with a note: the agent dir is `/home/node/.pi/agent`, but in the container that is the stack's own `pi-agent` volume (#242).
 
 The `mindstone` CLI runs inside the gateway container as `docker compose exec gateway ./scripts/mindstone <command>`, for example `status`, `doctor` or `config`. Interactive commands (`onboard`, `auth login`) need `docker compose exec -it`.
 
@@ -911,6 +911,7 @@ Pi's built-in tools (`read`, `bash`, `edit`, `write`) are off unless named, and 
 
 - `routing.pi.builtinTools`: the terminal chat only (`mindstone chat`, the TUI).
 - `routing.pi.gatewayBuiltinTools`: every turn the gateway runs (the Console, WebChat, the OpenAI-compatible API, every channel). A channel message can reach these turns, and the tools run unsandboxed as the gateway user, so `mindstone doctor` warns when they are on while a channel is on.
+- `sandbox.enabled`: `true` runs the owner's gateway built-ins in the Docker stack's sandbox container (no network, no secrets, read-only root) instead of the gateway; other gateway turns then get none. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md).
 - `routing.pi.trustProjectResources`: `true` loads Pi resources from the workspace's own `.pi` folder (settings, packages, extensions, skills, prompts, `SYSTEM.md`) in the terminal chat. Off by default, and gateway turns never load them. Context files (`AGENTS.md`, `CLAUDE.md`) are a separate switch, `routing.pi.noContextFiles`: they load unless it is set, so with `write` enabled a turn can still change what later turns are told.
 
 ## Pi adapter

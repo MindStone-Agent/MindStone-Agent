@@ -51,10 +51,12 @@ config() {
   DEFAULT_MODEL="$1" AGENT_MODEL="${2:-}" ROUTING_MODE="${3:-pi-session}" node -e '
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
-c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true } } };
+c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true }, responses: { enabled: true } } };
 c.routing = { mode: process.env.ROUTING_MODE, defaultAgentId: "default", pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 if (process.env.DEFAULT_MODEL !== "none") c.routing.defaultModel = process.env.DEFAULT_MODEL;
 c.memory = { ...(c.memory ?? {}), autoRecall: false };
+// The last message alone is always kept, so a third turn in a window that is too small drops the first two (4b).
+c.contextManagement = { mode: "sliding_window", minRecentMessages: 1 };
 // Without an agent model, the agent keeps the init-runtime alias
 // "mindstone/default", as on a fresh install.
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: process.env.AGENT_MODEL || "mindstone/default" },
@@ -95,12 +97,82 @@ expect "$(chat admin beta/stub-model c4)" BETA-ANSWERED "the owner's requested m
 config "beta/stub-model"
 expect "$(chat admin nope/no-such-model c5)" BETA-ANSWERED "an unknown model should fall back to the configured default"
 grep -q 'Pi has no model "nope/no-such-model"' "${TEMP_RUNTIME}/gateway.log" || { echo "the fallback to the default model should be logged" >&2; exit 1; }
+# 4b. A non-owner can't set the prompt budget either; the owner can (#137). A window of 4 tokens, or
+# ten million tokens held back, makes any turn overflow its window, which the transcript records.
+pruned() { cat "${DATA}"/transcripts/*.jsonl 2>/dev/null | grep -c 'Context window pruned' || true; }
+budget() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' \
+    -H "x-mindstone-user-role: $1" -H "x-mindstone-user-id: smoke-$1" -H "x-mindstone-conversation-id: $2" \
+    -d "{\"model\":\"mindstone/default\",\"metadata\":$3,\"messages\":[{\"role\":\"user\",\"content\":\"which model answers, and why that one and not the other?\"}]}" "${BASE}/v1/chat/completions")"
+  [[ "${code}" == 200 ]] || { echo "a budget turn ($1, $3) was answered ${code}, not 200" >&2; exit 1; }
+}
+# An App Engine run: scoped to a tenant it is not the owner's; unscoped it is.
+run() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' \
+    -d "{$1\"input\":\"which model answers, and why that one and not the other?\",\"metadata\":$2}" "${BASE}/agents/default/runs")"
+  [[ "${code}" == 200 ]] || { echo "an App Engine run ($1 $2) was answered ${code}, not 200" >&2; exit 1; }
+}
+for field in contextWindowTokens:4 reservedTokens:10000000; do
+  for who in user admin; do for _ in 1 2; do budget "${who}" "b-${who}-${field%%:*}" "{}"; done; done
+  before="$(pruned)"
+  [[ "${before}" == "${base:=${before}}" ]] || { echo "an ordinary turn overflowed its window" >&2; exit 1; }
+  budget user "b-user-${field%%:*}" "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" == "${before}" ]] || { echo "a non-owner's ${field%%:*} was honoured: its turn overflowed the window it named" >&2; exit 1; }
+  budget admin "b-admin-${field%%:*}" "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" -gt "${before}" ]] || { echo "the owner's ${field%%:*} was not honoured" >&2; exit 1; }
+  base="$(pruned)"
+  for scope in '"tenantId":"smoke-tenant",' ''; do for _ in 1 2; do run "${scope}" "{}"; done; done
+  before="$(pruned)"
+  [[ "${before}" == "${base}" ]] || { echo "an ordinary App Engine run overflowed its window" >&2; exit 1; }
+  run '"tenantId":"smoke-tenant",' "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" == "${before}" ]] || { echo "a tenant run's ${field%%:*} was honoured" >&2; exit 1; }
+  run '' "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" -gt "${before}" ]] || { echo "the owner's ${field%%:*} was not honoured on an App Engine run" >&2; exit 1; }
+  base="$(pruned)"
+done
 # 5. The CLI picks the same model as the Console for the same agent (#134 review).
 cli() { env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" ./scripts/mindstone chat --once "which model answers?" "$@" 2>&1; }
 config "beta/stub-model"
 expect "$(cli)" BETA-ANSWERED "the CLI should use the model chosen in setup for the default agent"
 expect "$(cli --agent research)" ALPHA-ANSWERED "the CLI should use the research agent's own model"
 expect "$(chat admin mindstone/research c6)" ALPHA-ANSWERED "the Console should use the research agent's own model"
+# 5b. Which agents a regular (non-admin) Console user may name (#137). Unset: every agent, as above for the owner. A list: those
+# and "default"; any other agent is answered by "default". The owner is not limited, nor is an App Engine run.
+allow() { ALLOW="$1" node -e '
+const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
+const c = JSON.parse(fs.readFileSync(p, "utf8"));
+if (process.env.ALLOW === "unset") delete c.routing.nonOwnerAgents; else c.routing.nonOwnerAgents = JSON.parse(process.env.ALLOW);
+fs.writeFileSync(p, JSON.stringify(c, null, 2));
+'; }
+models() { curl -s -H "Authorization: Bearer model-selection-smoke-token" ${1:+-H "x-mindstone-user-role: $1"} "${BASE}/v1/models"; }
+doctor() { env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" ./scripts/mindstone doctor 2>&1 || true; }
+expect "$(chat user mindstone/research d1)" ALPHA-ANSWERED "with no list, a non-owner should reach the research agent"
+expect "$(doctor)" "Regular users can address every agent" "the doctor should state the default"
+allow '[]'
+expect "$(chat user mindstone/research d2)" BETA-ANSWERED "with an empty list, a non-owner naming the research agent should get the default agent"
+expect "$(chat admin mindstone/research d3)" ALPHA-ANSWERED "the owner is not limited by the list"
+[[ "$(models user)" != *'"mindstone/research"'* && "$(models user)" == *'"mindstone/default"'* ]] || { echo "a non-owner's model list should hold the default agent and not the research agent: $(models user)" >&2; exit 1; }
+[[ "$(models admin)" == *'"mindstone/research"'* && "$(models)" == *'"mindstone/research"'* ]] || { echo "the owner's model list should hold every agent" >&2; exit 1; }
+# The same on the other doors: a streamed chat, the Responses API; and by role: blank or unknown is a regular user, admin in any case is the owner.
+as_user() { curl -s -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H "x-mindstone-conversation-id: $1" -d "$2" "${BASE}$3"; }
+expect "$(as_user d2s '{"model":"mindstone/research","stream":true,"messages":[{"role":"user","content":"which model answers?"}]}' /v1/chat/completions)" BETA-ANSWERED "a streamed non-owner chat naming the research agent should get the default agent"
+expect "$(as_user d2r '{"model":"mindstone/research","input":"which model answers?"}' /v1/responses)" BETA-ANSWERED "a non-owner on the Responses API naming the research agent should get the default agent"
+[[ "$(curl -s -H "Authorization: Bearer model-selection-smoke-token" -H 'x-mindstone-user-role;' "${BASE}/v1/models")" != *'"mindstone/research"'* ]] || { echo "a blank role should get the non-owner model list" >&2; exit 1; }
+[[ "$(models member)" != *'"mindstone/research"'* && "$(models ADMIN)" == *'"mindstone/research"'* ]] || { echo "an unknown role is a non-owner, and admin in any case is the owner" >&2; exit 1; }
+expect "$(doctor)" "Regular users can address only the agents an admin listed" "the doctor should state the limit"
+allow '["research","nobody"]'
+expect "$(chat user mindstone/research d4)" ALPHA-ANSWERED "a listed agent should answer a non-owner"
+expect "$(chat user mindstone/default d5)" BETA-ANSWERED "the default agent is always allowed"
+expect "$(doctor)" "not configured as agents: nobody" "the doctor should name a listed id that is not an agent"
+allow '"research"'
+expect "$(chat user mindstone/research d6)" BETA-ANSWERED "a value that is not a list limits a non-owner to the default agent"
+expect "$(doctor)" "routing.nonOwnerAgents is not a list of agent ids" "the doctor should say the value is not a list"
+allow '[1,"research"]'
+expect "$(chat user mindstone/research d7)" BETA-ANSWERED "a list with an entry that is not a name limits a non-owner to the default agent"
+expect "$(doctor)" "routing.nonOwnerAgents is not a list of agent ids" "the doctor should say a list with an entry that is not a name is not a list of ids"
+allow unset
 # 6. Routing mode "pi" (the Pi provider) follows the same rules.
 config "beta/stub-model" "" pi
 expect "$(chat admin mindstone/default c7)" BETA-ANSWERED "pi mode: a Console chat should use the model chosen in setup"

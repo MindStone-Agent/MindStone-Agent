@@ -74,6 +74,25 @@ try { current = fs.readFileSync(tokenFile, "utf8").trim(); } catch { current = u
 if (current !== token) writeAtomic(tokenFile, `${token}\n`, 0o600);
 fs.chmodSync(tokenFile, 0o600);
 
+// The sandbox's token (#218), generated once into the volume the sandbox mounts read-only. Both
+// containers run as uid 1000, so the file stays 600. Used only when sandbox.enabled is true.
+const sandboxTokenFile = (process.env.MINDSTONE_SANDBOX_TOKEN_FILE || "").trim();
+if (sandboxTokenFile) {
+  try {
+    let existing;
+    try { existing = fs.readFileSync(sandboxTokenFile, "utf8").trim(); } catch { existing = undefined; }
+    if (!existing || existing.length < 32) {
+      fs.mkdirSync(path.dirname(sandboxTokenFile), { recursive: true, mode: 0o700 });
+      writeAtomic(sandboxTokenFile, `${crypto.randomBytes(32).toString("hex")}\n`, 0o600);
+      console.log("[docker-gateway-entrypoint] generated the sandbox token.");
+    }
+    fs.chmodSync(sandboxTokenFile, 0o600);
+  } catch (error) {
+    // Not fatal: the gateway runs without the sandbox, and a turn with sandbox.enabled is refused.
+    console.error(`[docker-gateway-entrypoint] could not prepare the sandbox token at ${sandboxTokenFile} (${error.message}); sandbox turns will be refused until it can be written.`);
+  }
+}
+
 const before = JSON.stringify(config);
 const gateway = object(config.gateway);
 const http = object(gateway.http);

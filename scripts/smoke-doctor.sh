@@ -75,4 +75,83 @@ grep -q "Pi-session resume cap: true (321 entries, dropErrorTurns=true)" <<<"$pi
 grep -q "Pi-session compaction floor: 25000" <<<"$pi_status_output"
 grep -q "Pi-session safeguard fallback: true" <<<"$pi_status_output"
 
+# #242: in the Docker stack the agent dir is $HOME/.pi/agent because the image sets it there, on the
+# stack's own volume. Inside a container, and only for the dir PI_CODING_AGENT_DIR names, that passes.
+node --input-type=module <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+import { getMindStoneDoctorReport, getPiSessionSafetyStatus } from "./packages/mindstone-core/dist/index.js";
+const fail = (m) => { console.error("FAIL: " + m); process.exit(1); };
+const path = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const base = JSON.parse(readFileSync(path, "utf8"));
+const home = "/home/node";
+const imageDir = `${home}/.pi/agent`;
+const run = (label, { agentDir, configured, inContainer }, want, note) => {
+  const config = structuredClone(base);
+  config.routing.pi = { ...config.routing.pi };
+  if (agentDir === undefined) delete config.routing.pi.agentDir; else config.routing.pi.agentDir = agentDir;
+  writeFileSync(path, JSON.stringify(config));
+  const env = { ...process.env, HOME: home };
+  if (configured === undefined) delete env.PI_CODING_AGENT_DIR; else env.PI_CODING_AGENT_DIR = configured;
+  const check = getMindStoneDoctorReport({ env, inContainer }).checks.find((c) => c.id === "piSession.isolation");
+  if (check?.severity !== want) fail(`${label}: piSession.isolation is ${check?.severity}, expected ${want} (${check?.detail})`);
+  if (note && !String(check.detail).includes("in a container: this is the image's own agent directory")) fail(`${label}: the pass should say why: ${check.detail}`);
+  console.log(`ok: isolation: ${label}: ${want}`);
+};
+run("Docker stack: the image's dir, in a container", { agentDir: undefined, configured: imageDir, inContainer: true }, "pass", true);
+run("the image's dir with a trailing slash", { agentDir: undefined, configured: `${imageDir}/`, inContainer: true }, "pass", true);
+run("same dir, not in a container", { agentDir: undefined, configured: imageDir, inContainer: false }, "fail");
+run("in a container, config names the global dir but the image configures another", { agentDir: imageDir, configured: "/data/pi-agent", inContainer: true }, "fail");
+run("in a container, nothing configured, the global dir from config", { agentDir: imageDir, configured: undefined, inContainer: true }, "fail");
+run("an isolated dir", { agentDir: "/data/pi-agent", configured: imageDir, inContainer: false }, "pass");
+run("the global dir with a trailing slash, not in a container", { agentDir: `${imageDir}/`, configured: undefined, inContainer: false }, "fail");
+// The status the CLI and TUI show carries the same answer.
+const s = getPiSessionSafetyStatus({ config: { routing: { mode: "pi-session" } }, piAgentDir: imageDir, piSessionDir: "/x", homeDir: home, configuredAgentDir: imageDir, inContainer: true });
+// The Console's System Status page reads usesGlobalPiAgentDir: the container's own dir is isolated there too.
+if (s.usesGlobalPiAgentDir || !s.globalDirIsContainersOwn) fail("status: the container's own dir should read as isolated: " + JSON.stringify(s));
+const host = getPiSessionSafetyStatus({ config: { routing: { mode: "pi-session" } }, piAgentDir: imageDir, piSessionDir: "/x", homeDir: home, configuredAgentDir: imageDir, inContainer: false });
+if (!host.usesGlobalPiAgentDir || host.globalDirIsContainersOwn) fail("status: the global dir outside a container should read as not isolated: " + JSON.stringify(host));
+writeFileSync(path, JSON.stringify(base));
+NODE
+
+# The agent directory at $HOME/.pi/agent fails the isolation check on a host, and passes in the
+# container image, where the image itself sets PI_CODING_AGENT_DIR to it (#242).
+MINDSTONE_AGENT_ROOT="$(pwd)" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { getMindStoneDoctorReport } from "./packages/mindstone-core/src/index.ts";
+const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR!;
+const configPath = `${runtime}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+delete config.routing.pi.agentDir;
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+const home = `${runtime}/home`;
+const globalDir = `${home}/.pi/agent`;
+mkdirSync(globalDir, { recursive: true });
+const marker = `${runtime}/dockerenv`;
+writeFileSync(marker, "");
+const isolation = (env: Record<string, string>, containerMarkerPath: string) => {
+  const report = getMindStoneDoctorReport({ env: { ...process.env, HOME: home, ...env }, containerMarkerPath });
+  const found = report.checks.filter((entry) => JSON.stringify(entry).includes('"piSession.isolation"'));
+  assert.equal(found.length, 1, "one piSession.isolation check");
+  return found[0];
+};
+const onHost = isolation({ PI_CODING_AGENT_DIR: globalDir }, `${runtime}/no-such-marker`);
+assert.equal(onHost.severity, "fail", "on a host, $HOME/.pi/agent fails the isolation check");
+const inImage = isolation({ PI_CODING_AGENT_DIR: globalDir }, marker);
+assert.equal(inImage.severity, "pass", `in the image, its own agent directory passes: ${JSON.stringify(inImage)}`);
+assert.match(JSON.stringify(inImage), /in a container: this is the image's own agent directory/, "the pass says why");
+// In a container, but the directory was pointed at $HOME/.pi/agent by the config, not by the image: still a failure.
+config.routing.pi.agentDir = globalDir;
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+const byConfig = isolation({ PI_CODING_AGENT_DIR: `${runtime}/pi-agent` }, marker);
+assert.equal(byConfig.severity, "fail", "a config that points at $HOME/.pi/agent in a container still fails");
+// Anywhere else passes as before, with no note.
+config.routing.pi.agentDir = `${runtime}/pi-agent`;
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+const elsewhere = isolation({ PI_CODING_AGENT_DIR: `${runtime}/pi-agent` }, marker);
+assert.equal(elsewhere.severity, "pass");
+assert.doesNotMatch(JSON.stringify(elsewhere), /in a container/);
+console.log("doctor isolation checks passed");
+TS
+
 echo "doctor smoke passed"
