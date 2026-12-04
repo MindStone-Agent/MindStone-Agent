@@ -288,8 +288,11 @@ async function initialize(session: Session): Promise<void> {
   // The first request of an exchange may go out on a connection kept from an earlier one that the
   // server has since closed. Nothing has been asked yet, so it is safe to say hello once more.
   const result = await request(session, "initialize", hello).catch((error: unknown) => {
-    if (error instanceof McpClientError && error.code === "network" && !session.signal.aborted) return request(session, "initialize", hello);
-    throw error;
+    if (!(error instanceof McpClientError) || error.code !== "network" || session.signal.aborted) throw error;
+    // If the second try only runs out the clock, the first failure is the one worth reporting.
+    return request(session, "initialize", hello).catch((again: unknown) => {
+      throw again instanceof McpClientError && again.code === "timeout" ? error : again;
+    });
   }) as { protocolVersion?: unknown } | undefined;
   const version = typeof result?.protocolVersion === "string" ? result.protocolVersion : "";
   if (!SUPPORTED_PROTOCOL_VERSIONS.has(version)) {

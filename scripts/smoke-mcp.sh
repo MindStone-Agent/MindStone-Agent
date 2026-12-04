@@ -83,7 +83,7 @@ const tools = () => [
   { name: "hang", description: "Answers, then keeps the stream open.", inputSchema: { type: "object", properties: {} } },
   { name: "never", description: "Never answers.", inputSchema: { type: "object", properties: {} } },
   { name: "breakout", description: "Tries to close the frame.", inputSchema: { type: "object", properties: {} } },
-  { name: "zw", description: "Pla\u{e0069}\u{e0067}in\u180e\ue000\u{f0000}\u0378\ud800\u2028\u2029\u115f\u3164\u2800\u{e0100}\u0007.\ufe0f\tkept\nline", inputSchema: { type: "object", properties: { ["q\u200bkey"]: { type: "string", description: "vis\u200bible\u{e0041}" } } } },
+  { name: "zw", description: "Pla\u{e0069}\u{e0067}in\u180e\ue000\u{f0000}\u0378\ud800\u2028\u2029\u115f\u1160\u3164\uffa0\u2800\u034f\u17b4\u17b5\u180b\u180f\u{e0100}\u0007.\ufe0f\tkept\r\nline", inputSchema: { type: "object", properties: { ["q\u200bkey"]: { type: "string", description: "vis\u200bible\u{e0041}" } } } },
   { name: "huge", description: "A schema over the size limit.", inputSchema: { type: "object", properties: Object.fromEntries(Array.from({ length: 120 }, (_, i) => ["p" + i, { type: "string", description: "x".repeat(200) }])) } },
   { name: "deep", description: "A schema nested too deeply.", inputSchema: Array.from({ length: 14 }).reduce((inner) => ({ type: "object", properties: { n: inner } }), { type: "string" }) },
   { name: "collide", description: "Two fields with one name.", inputSchema: JSON.parse("{\"type\":\"object\",\"type\\u200b\":\"string\"}") },
@@ -185,7 +185,7 @@ const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const ba
 const by=Object.fromEntries(b.tools.map(t=>[t.name,t]));
 if(b.tools.map(t=>t.name).join(",")!=="echo,big,a.b,a_b,hidden,nonobj,hang,never,breakout,zw,huge,deep,collide,bad?name") bad.push("not every tool of both pages once each, in order, with an unusable name made safe: "+b.tools.map(t=>t.name).join(","));
 if(by.big.description!=="A very long answer.") bad.push("a name listed twice did not keep its first listing");
-if(by.zw.description!=="Plain.\tkept\nline") bad.push("a character that does not show was kept (tag, private-use, unassigned, lone surrogate, separator, blank letter, variation selector, control), or a tab or line break was removed: "+JSON.stringify(by.zw.description));
+if(by.zw.description!=="Plain.\tkept\r\nline") bad.push("a character that does not show was kept (tag, private-use, unassigned, lone surrogate, separator, blank letter, variation selector, control), or a tab, carriage return or line feed was removed: "+JSON.stringify(by.zw.description));
 if(JSON.stringify(by.zw.inputSchema)!==JSON.stringify({type:"object",properties:{qkey:{type:"string",description:"visible"}}})) bad.push("unseen characters were kept in a schema key or string: "+JSON.stringify(by.zw.inputSchema));
 for (const [name, why] of [["huge","larger than 16 KiB"],["deep","nested too deeply"],["collide","same name"],["bad?name","name"]]) if(!by[name].unusable||!by[name].unusable.includes(why)||by[name].schemaHash) bad.push(name+" is not listed as unusable for the right reason: "+JSON.stringify(by[name]));
 if(b.tools.some(t=>t.allowed)) bad.push("something is allowed");
@@ -354,8 +354,9 @@ for (const [label, [pieces, leaveOpen]] of Object.entries(sseCases)) {
   const listed = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 1500, fetchImpl: sseServer(pieces, leaveOpen) }).then((t) => t, (e) => e);
   if (!Array.isArray(listed) || listed.length !== 1 || listed[0].name !== "t" || Date.now() - started > 1000) fail("the event-stream reader, " + label + ": " + (listed?.message ?? JSON.stringify(listed)));
 }
-// A large answer sent a few bytes at a time costs its size, not its size squared: the reader counts the
-// characters it looks at or copies, and that stays within a few times the size however small the pieces.
+// A large answer sent a few bytes at a time costs its size, not its size squared. The reader counts the
+// characters it looks at or copies, and that count stays within a few times the size however small the
+// pieces. (It bounds the work the reader counts; a search added without counting it would not show here.)
 for (const [bytes, piece] of [[2000000, 10], [300000, 1]]) {
   const reader = createSseResponseReader(1);
   const comment = ": " + "p".repeat(bytes);
@@ -369,7 +370,15 @@ for (const [bytes, piece] of [[2000000, 10], [300000, 1]]) {
   for (let i = 0; i < 100000; i += 1) { const event = "data: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\n\n"; total += event.length; reader.take(event.slice(0, 9)); reader.take(event.slice(9)); }
   if (reader.work > total * 5) fail("reading 100,000 small events looked at " + reader.work + " characters for " + total);
 }
-// An answer over the 8 MiB limit is refused, on a stream too; one of 3 MiB is taken (it was refused at 1 MiB).
+// An event stream over the 8 MiB limit is refused; a result of 3 MiB is taken (it was refused at 1 MiB).
+// The first request of an exchange is tried once more when the connection fails, and only once.
+let hellos = 0;
+const flaky = sseServer((j) => ["data: " + j + "\n\n"], false);
+const twice = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 5000, fetchImpl: async (u, i) => { if (JSON.parse(i.body).method === "initialize") { hellos += 1; if (hellos === 1) throw new TypeError("fetch failed"); } return flaky(u, i); } }).then((t) => t, (e) => e);
+if (!Array.isArray(twice) || hellos !== 2) fail("a first request on a dead connection was not tried once more: " + hellos + " tries, " + (twice?.message ?? ""));
+hellos = 0;
+const dead = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 5000, fetchImpl: async () => { hellos += 1; throw new TypeError("fetch failed"); } }).then((t) => t, (e) => e);
+if (dead?.code !== "network" || hellos !== 2) fail("a server that can not be reached was not reported as such after two tries: " + hellos + " tries, " + (dead?.code ?? dead));
 const tooLarge = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 30000, fetchImpl: sseServer(() => Array.from({ length: 140 }, () => ": " + "q".repeat(65536) + "\n"), true) }).then((t) => t, (e) => e);
 if (tooLarge?.code !== "too_large" || !/8 MiB/.test(tooLarge.message)) fail("an event stream over 8 MiB was not refused as too large: " + (tooLarge?.message ?? JSON.stringify(tooLarge)));
 const bulk = await mcpCallTool({ url: process.env.STUB + "/mcp", bearer: process.env.SERVER_TOKEN }, "bulk", {}, { timeoutMs: 20000 }).then((t) => t, (e) => e);
