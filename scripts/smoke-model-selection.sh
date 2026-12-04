@@ -101,9 +101,18 @@ grep -q 'Pi has no model "nope/no-such-model"' "${TEMP_RUNTIME}/gateway.log" || 
 # ten million tokens held back, makes any turn overflow its window, which the transcript records.
 pruned() { cat "${DATA}"/transcripts/*.jsonl 2>/dev/null | grep -c 'Context window pruned' || true; }
 budget() {
-  curl -s -o /dev/null -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' \
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' \
     -H "x-mindstone-user-role: $1" -H "x-mindstone-user-id: smoke-$1" -H "x-mindstone-conversation-id: $2" \
-    -d "{\"model\":\"mindstone/default\",\"metadata\":$3,\"messages\":[{\"role\":\"user\",\"content\":\"which model answers, and why that one and not the other?\"}]}" "${BASE}/v1/chat/completions"
+    -d "{\"model\":\"mindstone/default\",\"metadata\":$3,\"messages\":[{\"role\":\"user\",\"content\":\"which model answers, and why that one and not the other?\"}]}" "${BASE}/v1/chat/completions")"
+  [[ "${code}" == 200 ]] || { echo "a budget turn ($1, $3) was answered ${code}, not 200" >&2; exit 1; }
+}
+# An App Engine run: scoped to a tenant it is not the owner's; unscoped it is.
+run() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' \
+    -d "{$1\"input\":\"which model answers, and why that one and not the other?\",\"metadata\":$2}" "${BASE}/agents/default/runs")"
+  [[ "${code}" == 200 ]] || { echo "an App Engine run ($1 $2) was answered ${code}, not 200" >&2; exit 1; }
 }
 for field in contextWindowTokens:4 reservedTokens:10000000; do
   for who in user admin; do for _ in 1 2; do budget "${who}" "b-${who}-${field%%:*}" "{}"; done; done
@@ -113,6 +122,14 @@ for field in contextWindowTokens:4 reservedTokens:10000000; do
   [[ "$(pruned)" == "${before}" ]] || { echo "a non-owner's ${field%%:*} was honoured: its turn overflowed the window it named" >&2; exit 1; }
   budget admin "b-admin-${field%%:*}" "{\"${field%%:*}\":${field##*:}}"
   [[ "$(pruned)" -gt "${before}" ]] || { echo "the owner's ${field%%:*} was not honoured" >&2; exit 1; }
+  base="$(pruned)"
+  for scope in '"tenantId":"smoke-tenant",' ''; do for _ in 1 2; do run "${scope}" "{}"; done; done
+  before="$(pruned)"
+  [[ "${before}" == "${base}" ]] || { echo "an ordinary App Engine run overflowed its window" >&2; exit 1; }
+  run '"tenantId":"smoke-tenant",' "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" == "${before}" ]] || { echo "a tenant run's ${field%%:*} was honoured" >&2; exit 1; }
+  run '' "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" -gt "${before}" ]] || { echo "the owner's ${field%%:*} was not honoured on an App Engine run" >&2; exit 1; }
   base="$(pruned)"
 done
 # 5. The CLI picks the same model as the Console for the same agent (#134 review).
