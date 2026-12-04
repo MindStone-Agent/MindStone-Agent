@@ -31,7 +31,8 @@ import { PiMindStoneProvider, piProviderCredential, piProviderCredentialType, se
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
+import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -364,6 +365,16 @@ function loadGatewayConfig(): ReturnType<typeof loadMindStoneConfig> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   return loadMindStoneConfig(configPath);
+}
+
+/**
+ * A request body's `metadata`, without the keys the gateway uses to pass its
+ * own decisions down to a run (they start `__mindstone`): a caller can't set
+ * those. Undefined when the body carries no metadata object.
+ */
+export function requestBodyMetadata(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !key.startsWith("__mindstone")));
 }
 
 /** Write one OpenAI-style streamed chat completion: a content chunk, a stop chunk, then [DONE]. */
@@ -1252,7 +1263,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const audience: RouteAudience = forwarded.userRole
     ? (forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner")
     : roleHeaderSent ? "non_owner" : "owner";
-  const requestMetadata = typeof input.metadata === "object" && input.metadata !== null ? input.metadata as Record<string, unknown> : {};
+  const requestMetadata = requestBodyMetadata(input.metadata) ?? {};
   const metadata0 = audience === "owner"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
@@ -5504,7 +5515,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const config = memoryScope === "none" && isAutoRecallEnabled(loadedConfig.config)
       ? { ...loadedConfig.config, memory: { ...loadedConfig.config?.memory, autoRecall: false } }
       : loadedConfig.config;
-    const metadata = typeof input.metadata === "object" && input.metadata !== null ? (input.metadata as Record<string, unknown>) : undefined;
+    const metadata = requestBodyMetadata(input.metadata);
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -5564,7 +5575,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, { ok: false, error: "text is required" });
       return;
     }
-    const metadata = typeof input.metadata === "object" && input.metadata !== null ? input.metadata as Record<string, unknown> : undefined;
+    const metadata = requestBodyMetadata(input.metadata);
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5670,7 +5681,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text: typeof input.text === "string" ? input.text : undefined,
       content: input.content,
       source,
-      metadata: { ...(typeof input.metadata === "object" && input.metadata !== null ? input.metadata as Record<string, unknown> : {}), threadId: stringParam(input.threadId) },
+      metadata: { ...(requestBodyMetadata(input.metadata) ?? {}), threadId: stringParam(input.threadId) },
     });
     sendJson(res, 201, { ok: true, entry });
     return;
@@ -5970,6 +5981,59 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       ? pendingIdentityFormation(loadedConfig.config, loadedConfig.path, agentId, sessionKey)
       : undefined;
     const identityFormation = pending && claimIdentityFormation(agentId, sessionKey) ? pending : undefined;
+    // A Console conversation is sent whole every turn (#210). The gateway keeps the path it last
+    // answered, replies included; when this request's history is that path's exact start and stops
+    // short of its end, the later turns were taken back (a regenerated reply, an edited message), and
+    // the session is told which user messages to leave behind. Anything else leaves the session alone.
+    const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
+    const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
+    const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
+    // Set by the session when this turn's message is in it at the end of a turn that looked like a
+    // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
+    // not match and the turn was asked on top of it.
+    let turnInSession = false;
+    const rewind: PiSessionRewindRequest | undefined = takenBack
+      ? {
+          onTurnInSession: () => {
+            turnInSession = true;
+          },
+          keptUserHashes: takenBack.kept,
+          userHashes: takenBack.dropped,
+          onRewound: (droppedUserTurns) => {
+            console.info(`[mindstone] [chat] conversation taken back ${droppedUserTurns} turn(s) before this one (a regenerated reply or an edited message)`);
+            try {
+              appendTranscriptEntry({
+                sessionKey,
+                agentId,
+                role: "event",
+                text: `The conversation was taken back ${droppedUserTurns} turn${droppedUserTurns === 1 ? "" : "s"}: a reply was regenerated or an earlier message was edited. The agent continues from before ${droppedUserTurns === 1 ? "it" : "them"}.`,
+                source,
+                metadata: { ...commonMetadata, event: "conversation_rewound", droppedUserTurns },
+              });
+            } catch {
+              // The note is for whoever reads the transcript; the turn goes on without it.
+            }
+          },
+        }
+      : undefined;
+    // What the client holds after this turn is recorded, to compare the next request with (#210): its
+    // history, this turn, and the reply. A turn that was not answered is recorded with no reply, so
+    // that a client that then drops it, sends it again or regenerates it is seen to take it back.
+    // The exception is a request that looked like a regenerate or edit: it is recorded only when the
+    // session says the turn is in it. When the session was put back to where it was, or the request
+    // was stopped or refused before it reached the session, the record stays as it was too, and the
+    // two go on agreeing. The session decides, not the reply's text: a reply that is only a proposal
+    // block has no text left and still stands.
+    const recordConversationPath = (replyText: string): void => {
+      if (!conversationPaths || !pathHistory || !pathNewTurn) return;
+      if (takenBack && !turnInSession) return;
+      try {
+        writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
+      } catch (error) {
+        console.warn(`[mindstone] [chat] the conversation's path could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
     // With `stream: true` the reply goes out as the model writes it (#209): OpenAI-style chunks,
     // through a filter that holds back what could still be a proposal block, so what is shown
     // is the start of what is stored. The stored reply is then every part the model wrote
@@ -6004,7 +6068,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         audience,
         config: loadedConfig.config,
         configPath: loadedConfig.path,
-        metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}) },
+        metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}), ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}) },
         identityFormation,
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
         onRunStarted: (id) => {
@@ -6038,6 +6102,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     res.off("close", onClientClose);
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && routed.status === 200 && endedOnFailure) {
       // The route finished, but its last model call broke off: what was shown is not the whole answer,
