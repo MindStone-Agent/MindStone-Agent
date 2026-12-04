@@ -310,8 +310,11 @@ expect_in "TILDE-MARK" "$(tool_result)" "~ in write and in bash"
 echo "ok: ~ is the sandbox's home in the file tools and in bash"
 
 # A process that leaves the command's process group (setsid) is killed when the command ends.
-[[ "$(turn setsid 'TOOL:bash:{"command":"setsid sleep 7777 > /dev/null 2>&1 < /dev/null & echo SETSID-STARTED"}')" == 200 ]] || fail "the setsid turn"
+# The command waits until the process has its own session (or the command's group kill would beat
+# setsid to it and the leg would prove nothing), and shows it running there as a control.
+[[ "$(turn setsid 'TOOL:bash:{"command":"setsid sleep 7777 > /dev/null 2>&1 < /dev/null & sleep 0.5; ps -eo pid,sid,cmd | awk \"\\$3 == \\\"sleep\\\" && \\$4 == 7777 && \\$1 == \\$2 { print \\\"OWN-SESSION\\\" }\"; echo SETSID-STARTED"}')" == 200 ]] || fail "the setsid turn"
 expect_in "SETSID-STARTED" "$(tool_result)" "setsid"
+expect_in "OWN-SESSION" "$(tool_result)" "control: the setsid process was running in a session of its own when the command ended"
 sleep 1
 ! sandbox_exec "ps -eo cmd" | grep -q "^sleep 7777" || fail "a setsid process outlived its command"
 echo "ok: a process in a session of its own ends with its command"
