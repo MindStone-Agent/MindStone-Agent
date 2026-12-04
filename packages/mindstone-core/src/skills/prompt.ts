@@ -15,6 +15,10 @@ export type MindStoneSkillsPromptResult = {
   installed: number;
   /** Installed skills whose full text is in the prompt. */
   inPrompt: string[];
+  /** Characters of the budget those skills take. */
+  used: number;
+  /** The budget they were measured against. */
+  budget: number;
   /** Installed skills over the budget: only their id, label and description are in the prompt. */
   listedOnly: string[];
   /** The active persona's skill list, when it has one (#125): only these are in the prompt. */
@@ -119,6 +123,8 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
     tokens: estimatePromptTokens(promptText),
     installed: installed.length,
     inPrompt,
+    used,
+    budget,
     listedOnly,
     ...(only ? { only } : {}),
     ...(missing?.length ? { missing } : {}),
