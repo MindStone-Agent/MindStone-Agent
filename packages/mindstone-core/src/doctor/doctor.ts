@@ -56,6 +56,8 @@ export type MindStoneDoctorOptions = {
   env?: NodeJS.ProcessEnv;
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
   embeddingProbe?: MindStoneDoctorEmbeddingProbe;
+  /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
+  containerMarkerPath?: string;
 };
 
 function check(
@@ -344,12 +346,22 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
 
   const piSessionSafety = getPiSessionSafetyStatus({ config, piAgentDir: paths.piAgentDir, piSessionDir: paths.piSessionDir, homeDir: env.HOME });
   if (routingMode === "pi-session") {
+    // $HOME/.pi/agent is where a Pi install of the person's own keeps its keys and sessions, so the
+    // route must not use it. In the container image it is the stack's own directory (the image sets
+    // PI_CODING_AGENT_DIR to it and nothing else lives there), so there the check passes, and says why (#242).
+    const imageAgentDir =
+      piSessionSafety.usesGlobalPiAgentDir &&
+      existsSync(options.containerMarkerPath ?? "/.dockerenv") &&
+      Boolean(env.PI_CODING_AGENT_DIR) &&
+      env.PI_CODING_AGENT_DIR === piSessionSafety.isolatedAgentDir;
     check(
       checks,
-      piSessionSafety.usesGlobalPiAgentDir ? "fail" : "pass",
+      piSessionSafety.usesGlobalPiAgentDir && !imageAgentDir ? "fail" : "pass",
       "piSession.isolation",
       "Pi-session route does not use global Pi agent dir",
-      piSessionSafety.isolatedAgentDir,
+      imageAgentDir
+        ? `${piSessionSafety.isolatedAgentDir} (in a container: this is the image's own agent directory, set by PI_CODING_AGENT_DIR, not a Pi install shared with a host)`
+        : piSessionSafety.isolatedAgentDir,
     );
     check(
       checks,
