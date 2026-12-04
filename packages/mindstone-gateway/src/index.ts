@@ -1400,16 +1400,34 @@ function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
 /**
  * Whether the client says every request of its holds the whole conversation
  * (`x-mindstone-history: full`, which the Console's config sets). Such a
- * client's request with no history is the conversation's first message, sent
- * or edited. No header, or any other value, says nothing.
+ * client trims a long conversation to its context budget, so its request with
+ * no history may be a newest message sent alone: it is the first message (sent,
+ * edited, or its reply regenerated) only with the no-parent id as well
+ * (isFirstMessage, #252). No header, or any other value, says nothing.
  */
 function sendsWholeConversation(history: string | undefined): boolean {
   return history === "full";
 }
 
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string } {
+/** The Console's parent for a conversation's first message (LibreChat's Constants.NO_PARENT). */
+const CONSOLE_FIRST_MESSAGE_PARENT = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * Whether a request with no history is the conversation's first message, sent or edited (#248), so
+ * that every recorded turn is taken back. The client must say its requests hold the whole
+ * conversation, and that the new message has no parent (`x-mindstone-parent-message-id`, the
+ * parent the Console's client gave the user message, {{LIBRECHAT_BODY_USERPARENTMESSAGEID}}). "No history" alone is not enough (#252): the
+ * Console trims a long conversation to its context budget, and a large newest message can leave it
+ * sending that message alone; its parent is the previous reply, so nothing is taken back. No
+ * parent header, or any other value, says nothing.
+ */
+function isFirstMessage(forwarded: { history?: string; parentMessageId?: string }): boolean {
+  return sendsWholeConversation(forwarded.history) && forwarded.parentMessageId === CONSOLE_FIRST_MESSAGE_PARENT;
+}
+
+function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string; parentMessageId?: string } {
   const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history") };
+  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history"), parentMessageId: h("x-mindstone-parent-message-id") };
 }
 
 /**
@@ -6507,7 +6525,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { firstMessage: sendsWholeConversation(forwarded.history) }) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.

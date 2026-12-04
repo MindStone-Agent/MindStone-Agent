@@ -100,13 +100,16 @@ export type TurnsTakenBack = { kept: string[]; dropped: string[] };
  * - the request's history is the exact start of the stored path, replies
  *   included, ends on a reply (or is empty), and the path goes on from there
  *   with a user message;
- * - and, for an empty history, one of:
- *   - the new message is the conversation's first message again (the first
- *     reply regenerated);
- *   - the caller says its requests always hold the whole conversation
- *     (`firstMessage`: the Console's config sends `x-mindstone-history:
- *     full`), so a request with no history is the first message, and with a
- *     path already stored it is the first message edited (#248).
+ * - and, for an empty history:
+ *   - from a caller that says its requests always hold the whole
+ *     conversation (`wholeConversation`: the Console's config sends
+ *     `x-mindstone-history: full`), only when it also says the new message has
+ *     no parent (`firstMessage`): the first message sent again, edited (#248)
+ *     or its reply regenerated. Such a caller trims a long conversation to its
+ *     context budget, so a request with no history can be a large newest
+ *     message sent alone, whatever its text, even the first message's (#252);
+ *   - from any other caller, only when the new message is the conversation's
+ *     first message again (the first reply regenerated).
  *   Any other request with no history says nothing about the session: a
  *   caller may send only its newest message, or a summary in place of the
  *   history. The length of the stored path does not settle it either: a
@@ -123,7 +126,7 @@ export function turnsTakenBack(
   stored: readonly ConversationPathEntry[] | undefined,
   history: readonly ConversationPathEntry[] | undefined,
   newTurn: readonly ConversationPathEntry[] | undefined,
-  options: { firstMessage?: boolean } = {},
+  options: { wholeConversation?: boolean; firstMessage?: boolean } = {},
 ): TurnsTakenBack | undefined {
   if (!stored || !history || !newTurn || newTurn.length !== 1 || newTurn[0]!.role !== "user") return undefined;
   if (history.length >= stored.length) return undefined;
@@ -134,6 +137,9 @@ export function turnsTakenBack(
   const next = stored[history.length]!;
   if (next.role !== "user") return undefined;
   const users = (entries: readonly ConversationPathEntry[]) => entries.filter((entry) => entry.role === "user").map((entry) => entry.hash);
-  if (history.length === 0 && next.hash !== newTurn[0]!.hash && options.firstMessage !== true) return undefined;
+  if (history.length === 0 && options.firstMessage !== true) {
+    if (options.wholeConversation === true) return undefined;
+    if (next.hash !== newTurn[0]!.hash) return undefined;
+  }
   return { kept: users(history), dropped: users(stored.slice(history.length)) };
 }
