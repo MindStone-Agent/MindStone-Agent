@@ -1400,8 +1400,10 @@ function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
 /**
  * Whether the client says every request of its holds the whole conversation
  * (`x-mindstone-history: full`, which the Console's config sets). Such a
- * client's request with no history is the conversation's first message, sent
- * or edited. No header, or any other value, says nothing.
+ * client trims a long conversation to its context budget, so its request with
+ * no history may be a newest message sent alone: it is the first message (sent,
+ * edited, or its reply regenerated) only with the no-parent id as well
+ * (isFirstMessage, #252). No header, or any other value, says nothing.
  */
 function sendsWholeConversation(history: string | undefined): boolean {
   return history === "full";
