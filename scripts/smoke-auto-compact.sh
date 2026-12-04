@@ -96,7 +96,10 @@ if (!fs.readFileSync(latest, "utf-8").includes("MindStone-Agent Auto-Compact Han
 
 const status = await request("/status", undefined, 200);
 if (!status.handoff?.exists) process.exit(1);
-if (status.handoff.path !== latest) process.exit(1);
+// GET /status carries no host path: the handoff is matched by its digest.
+if ("path" in status.handoff) process.exit(1);
+const { createHash } = await import("node:crypto");
+if (status.handoff.sha256 !== createHash("sha256").update(fs.readFileSync(latest, "utf-8")).digest("hex")) process.exit(1);
 if (!status.handoff.sha256 || status.handoff.bytes <= 0) process.exit(1);
 
 const replay = await request(

@@ -158,21 +158,39 @@ export async function setPiProviderCredential(agentDir: string, provider: string
   else await storage.delete(provider);
 }
 
-export type PiApiKeyChange = "stored" | "removed" | "not_api_key" | "not_found" | "unreadable";
+export type PiApiKeyChange = "stored" | "removed" | "not_api_key" | "host_made" | "not_found" | "unreadable";
 
 /** How long a key change waits for Pi's lock on auth.json before it gives up: under the Console proxy's own limit. */
 export const PI_AUTH_LOCK_WAIT_MS = 8_000;
 
 /**
+ * The mark on an auth.json API-key entry that changePiProviderApiKey wrote.
+ * Pi reads an entry's `type`, `key` and `env` and ignores any other field, and
+ * it keeps other providers' entries as they are when it writes one. An entry
+ * written on the host (`mindstone auth login`, Pi's own login, an editor) has
+ * no mark.
+ */
+export const PI_ADMIN_API_KEY_MARK = "mindstone-admin-api";
+
+/** Whether an auth.json entry is an API key that changePiProviderApiKey stored. */
+export function isAdminApiKeyEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  const record = entry as { type?: unknown; managedBy?: unknown };
+  return record.type === "api_key" && record.managedBy === PI_ADMIN_API_KEY_MARK;
+}
+
+/**
  * Sets (or, with undefined, removes) a provider's API key in the isolated Pi
- * auth.json, but only where the provider has an API key or nothing: a sign-in
- * made on the host (OAuth) is never replaced or removed. The read, the check
- * and the write happen under Pi's own lock on the file, the one a token
- * refresh holds, so neither can write over the other. The wait for that
- * lock is bounded (`lockWaitMs`): past it this throws, and nothing is
- * changed. `key` is stored as given: the caller escapes it (Pi resolves
+ * auth.json, but only where the provider has nothing or an API key this
+ * function stored (PI_ADMIN_API_KEY_MARK): a sign-in made on the host (OAuth)
+ * and an API key put there on the host are never replaced or removed. The
+ * read, the check and the write happen under Pi's own lock on the file, the
+ * one a token refresh holds, so neither can write over the other. The wait
+ * for that lock is bounded (`lockWaitMs`): past it this throws, and nothing
+ * is changed. `key` is stored as given: the caller escapes it (Pi resolves
  * auth.json keys as templates). auth.json that is a symlink, or isn't a JSON
- * object, is left alone.
+ * object, is left alone. A change that is refused leaves the file as it was,
+ * its mode included, and a removal with no auth.json creates none.
  */
 export async function changePiProviderApiKey(agentDir: string, provider: string, key: string | undefined, projectRoot?: string, lockWaitMs = PI_AUTH_LOCK_WAIT_MS): Promise<PiApiKeyChange> {
   const modules = await loadPiProviderModules(resolve(projectRoot ?? projectRootFromEnv()));
@@ -185,9 +203,9 @@ export async function changePiProviderApiKey(agentDir: string, provider: string,
     }
   };
   if (unsafe()) return "unreadable";
-  // Pi applies 0600 only when it creates the file, so one that others can read or write is narrowed
-  // first. A stricter mode is left as it is.
-  if (existsSync(path) && (statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
+  // Pi's lock creates auth.json (and its folder) when there is none. A removal
+  // has nothing to remove then, so it is answered before the lock.
+  if (key === undefined && !existsSync(path)) return "not_found";
   return new modules.FileAuthStorageBackend(path).withLockAsync<PiApiKeyChange>(async (content) => {
     if (unsafe()) return { result: "unreadable" };
     let data: Record<string, unknown>;
@@ -200,12 +218,16 @@ export async function changePiProviderApiKey(agentDir: string, provider: string,
     }
     const current = Object.hasOwn(data, provider) ? (data[provider] as { type?: unknown } | undefined) : undefined;
     if (current !== undefined && (current === null || typeof current !== "object" || current.type !== "api_key")) return { result: "not_api_key" };
+    if (current !== undefined && !isAdminApiKeyEntry(current)) return { result: "host_made" };
+    if (key === undefined && current === undefined) return { result: "not_found" };
+    // Pi applies 0600 only when it creates the file, so one that others can read or write is narrowed
+    // before the write. A stricter mode is left as it is, and so is the file of a refused change.
+    if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
     if (key === undefined) {
-      if (current === undefined) return { result: "not_found" };
       const { [provider]: _removed, ...rest } = data;
       return { result: "removed", next: JSON.stringify(rest, null, 2) };
     }
-    return { result: "stored", next: JSON.stringify({ ...data, [provider]: { type: "api_key", key } }, null, 2) };
+    return { result: "stored", next: JSON.stringify({ ...data, [provider]: { type: "api_key", key, managedBy: PI_ADMIN_API_KEY_MARK } }, null, 2) };
   }, { signal: AbortSignal.timeout(lockWaitMs) });
 }
 

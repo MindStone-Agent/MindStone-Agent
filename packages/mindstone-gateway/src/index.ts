@@ -27,7 +27,8 @@ import {
   mergeConfigPatch,
   type AdminPermissions,
 } from "./admin-api.js";
-import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
+import { publicSystemStatus } from "./public-status.js";
+import { PiMindStoneProvider, changePiProviderApiKey, isAdminApiKeyEntry, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
@@ -3101,12 +3102,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, {
       ok: true,
       ...(auth.error ? { authError: "the isolated auth.json can't be read; fix it on the gateway host" } : {}),
-      providers: Object.entries(HOSTED_KEY_PROVIDERS).map(([providerId, info]) => ({
-        providerId,
-        name: info.name,
-        env: info.env,
-        auth: auth.error ? null : hostedAuthSummary(Object.hasOwn(auth.data, providerId) ? auth.data[providerId] : undefined, info.env),
-      })),
+      providers: Object.entries(HOSTED_KEY_PROVIDERS).map(([providerId, info]) => {
+        const entry = !auth.error && Object.hasOwn(auth.data, providerId) ? auth.data[providerId] : undefined;
+        return {
+          providerId,
+          name: info.name,
+          env: info.env,
+          auth: auth.error ? null : hostedAuthSummary(entry, info.env),
+          // An entry this API did not store (a sign-in, or a key put there on
+          // the host) is the host's: POST and DELETE answer 409 for it.
+          ...(entry !== undefined && !isAdminApiKeyEntry(entry) ? { onHost: true } : {}),
+        };
+      }),
     });
     return;
   }
@@ -3743,7 +3750,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   if ((req.method === "POST" || req.method === "DELETE") && authMatch) {
     // A hosted provider's API key in Pi's isolated auth.json (#98), from a
     // stored secret, never from the request; the same guards as a local
-    // provider's key (#80).
+    // provider's key (#80). Only where the provider has nothing or a key this
+    // route stored: an entry made on the host is the host's.
     const providerId = authMatch[1]!;
     const info = Object.hasOwn(HOSTED_KEY_PROVIDERS, providerId) ? HOSTED_KEY_PROVIDERS[providerId] : undefined;
     if (!info) {
@@ -3769,6 +3777,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           refuse(409, { error: "the isolated auth.json can't be read; fix it on the gateway host" }, { reason: "auth_unreadable", provider: providerId });
         } else if (change === "not_api_key") {
           refuse(409, { error: `${info.name} is signed in on the gateway host (not with an API key); change it there` }, { reason: "not_api_key", provider: providerId });
+        } else if (change === "host_made") {
+          refuse(409, { error: `${info.name}'s API key was set up on the gateway host; change it there` }, { reason: "host_made", provider: providerId });
         } else if (change === "not_found") {
           refuse(404, { error: `${info.name} has no stored API key` }, { reason: "not_found", provider: providerId });
         } else {
@@ -5707,7 +5717,8 @@ function hostedAuthSummary(entry: unknown, env: string): string | null {
   if (credential?.type === "oauth") return "signed in (OAuth)";
   if (credential?.type === "api_key") {
     const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
-    return reference ? `env: ${reference[1]}` : "stored key";
+    if (reference) return `env: ${reference[1]}`;
+    return isAdminApiKeyEntry(entry) ? "stored key" : "set up on the host";
   }
   if (process.env[env]) return `env: ${env}`;
   return null;
@@ -5891,11 +5902,11 @@ function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost");
   if (req.method === "GET" && url.pathname === "/health") {
+    // Answered without a credential: what a liveness probe needs, and nothing about the host.
     sendJson(res, 200, {
       ok: true,
       service: "mindstone-agent-gateway",
       version: "0.0.0",
-      paths: runtimePathsFromEnv(),
     });
     return;
   }
@@ -5936,10 +5947,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     sendJson(res, status.ok ? 200 : 503, {
       service: "mindstone-agent-gateway",
       version: "0.0.0",
-      ...status,
-      // An agent's description is in GET /admin/status only. This route answers
-      // every holder of the service credential, an app making scoped runs included.
-      agents: status.agents.map(({ description: _description, ...agent }) => agent),
+      // This route answers every holder of the service credential, an app making
+      // scoped runs included: no host path, and no agent's description. Both are
+      // in GET /admin/status and in `mindstone status` on the host.
+      ...publicSystemStatus(status),
     });
     return;
   }

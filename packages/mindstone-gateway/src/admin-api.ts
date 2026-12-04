@@ -535,6 +535,18 @@ function valueAt(root: unknown, path: string): unknown {
 }
 
 /**
+ * Setup's first agent: with no agent configured, the Console's persona step
+ * creates the one that routing names as the default ("default" when it names
+ * none). Only that id, and only while the config has no agents.
+ */
+function isSetupFirstAgent(agentId: string, previousConfig: unknown): boolean {
+  const agents = valueAt(previousConfig, "agents");
+  if (agents && typeof agents === "object" && !Array.isArray(agents) && Object.keys(agents).length > 0) return false;
+  const configured = valueAt(previousConfig, "routing.defaultAgentId");
+  return agentId === (typeof configured === "string" && configured ? configured : "default");
+}
+
+/**
  * Whether changing `path` (a dotted path from the config root) from its value
  * in `previousConfig` to its value in `nextConfig` needs the advanced-settings
  * permission. Default deny: only a SAFE_SETTINGS path whose change passes its
@@ -547,6 +559,12 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   const channel = /^channels\.([^.]+)(\.|$)/.exec(path);
   if (channel && valueAt(previousConfig, `channels.${channel[1]}`) === undefined
     && valueAt(nextConfig, `channels.${channel[1]}.enabled`) !== false) return true;
+  // Creating an agent needs the permission, whichever of its settings the
+  // patch sends: a new entry is listed in /v1/models and can be addressed.
+  // Changing a safe setting of an agent that exists stays free.
+  const agent = /^agents\.([^.]+)(\.|$)/.exec(path);
+  if (agent && valueAt(previousConfig, `agents.${agent[1]}`) === undefined
+    && !isSetupFirstAgent(agent[1]!, previousConfig)) return true;
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;
   return !rule.value(valueAt(nextConfig, path), valueAt(previousConfig, path));

@@ -129,6 +129,39 @@ assert.equal(resolveConnectorSecretPath(" secrets/tg.token\n", paths), "/data/se
 assert.equal(resolveConnectorSecretPath("/abs/x.token", paths), "/abs/x.token");
 console.log("secret path rule ok");'
 
+# 0b. Two rules checked directly. GET /status drops a host path a later status field might add:
+#     an absolute path under a key that names a location, or one under a runtime directory under
+#     any key; URL routes stay. And setup's first agent: with no agent configured, creating the
+#     one routing names as the default is free; any other new agent needs the permission.
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx -e '
+import assert from "node:assert/strict";
+import { dropHostPaths } from "'"${PROJECT_ROOT}"'/packages/mindstone-gateway/src/public-status.ts";
+import { isAdvancedChange } from "'"${PROJECT_ROOT}"'/packages/mindstone-gateway/src/admin-api.ts";
+const input = {
+  futureDir: "/elsewhere/x", cachePath: "/elsewhere/y", file: "/elsewhere/z", dir: "C:\\elsewhere",
+  note: "/srv/rt/mindstone/a.md", list: ["/srv/rt/b", "kept"], nested: { deep: { dataDir: "/srv/rt", count: 2 } },
+  profile: "/not-a-location", name: "/a name with a slash", relPath: "agents/default", sibling: "/srv/rt-other/x",
+  webchat: { path: "/webchat" }, gateway: { routes: { health: "/health" } },
+};
+// Control: every value the copy must lose is in the input.
+for (const lost of ["/elsewhere/x", "/elsewhere/y", "/elsewhere/z", "C:\\\\elsewhere", "/srv/rt/mindstone/a.md", "/srv/rt/b", "\"/srv/rt\""]) assert.ok(JSON.stringify(input).includes(lost), lost);
+assert.deepEqual(dropHostPaths(input, ["/srv/rt"]), {
+  list: ["kept"], nested: { deep: { count: 2 } },
+  profile: "/not-a-location", name: "/a name with a slash", relPath: "agents/default", sibling: "/srv/rt-other/x",
+  webchat: { path: "/webchat" }, gateway: { routes: { health: "/health" } },
+});
+const first = { agents: { default: { id: "default", profileId: "analyst" } } };
+assert.equal(isAdvancedChange("agents.default.profileId", first, {}), false, "the first agent, default, is free");
+assert.equal(isAdvancedChange("agents.default.profileId", first, { agents: {} }), false, "the first agent with an empty agents section");
+assert.equal(isAdvancedChange("agents.other.profileId", { agents: { other: { profileId: "analyst" } } }, {}), true, "a first agent that routing does not name");
+const named = { routing: { defaultAgentId: "main" } };
+assert.equal(isAdvancedChange("agents.main.profileId", { ...named, agents: { main: { profileId: "analyst" } } }, named), false, "the first agent routing names");
+assert.equal(isAdvancedChange("agents.default.profileId", { ...named, ...first }, named), true, "default when routing names another agent");
+const one = { agents: { default: { id: "default" } } };
+assert.equal(isAdvancedChange("agents.second.defaultModel", { agents: { ...one.agents, second: { defaultModel: "m" } } }, one), true, "a second agent");
+assert.equal(isAdvancedChange("agents.default.defaultModel", { agents: { default: { id: "default", defaultModel: "m" } } }, one), false, "a safe setting of an agent that exists");
+console.log("status path rule and first-agent rule ok");'
+
 # 1. Auth "none": the admin API does not exist, admin credential and role or not.
 configure none mock
 start_gateway
@@ -204,6 +237,57 @@ if (typeof conf.etag !== "string") fail("GET /admin/config should return an etag
 const plainHash = `"${require("crypto").createHash("sha256").update(require("fs").readFileSync(process.env.CONFIG_PATH)).digest("hex").slice(0, 32)}"`;
 if (conf.etag === plainHash) fail("the etag is a plain hash of the config file");
 console.log("admin read assertions passed");
+NODE
+# 2b. GET /health (no credential) and GET /status (the service credential) carry no host path.
+#     GET /admin/status keeps them. The runtime directory is matched by its base name (TMPDIR ends
+#     in "/", so the full path has two spellings), the project root by its full path.
+RUNTIME_NAME="$(basename "${TEMP_RUNTIME}")"
+HEALTH="$(curl -s "${BASE}/health")"
+test "$(code "${BASE}/health")" = "200" || { echo "GET /health without a credential should be 200" >&2; exit 1; }
+test "$(code "${BASE}/status")" = "401" || { echo "GET /status without a credential must be 401" >&2; exit 1; }
+PUBLIC_STATUS="$(curl -s "${AUTH[@]}" "${BASE}/status")"
+STATUS="${STATUS}" HEALTH="${HEALTH}" PUBLIC_STATUS="${PUBLIC_STATUS}" RUNTIME_NAME="${RUNTIME_NAME}" PROJECT_ROOT="${PROJECT_ROOT}" node <<'NODE'
+const fail = (m) => { console.error(m); process.exit(1); };
+const { RUNTIME_NAME, PROJECT_ROOT } = process.env;
+const admin = JSON.parse(process.env.STATUS);
+// Controls: the full status really holds both values, and the path fields the public copy leaves out.
+for (const value of [RUNTIME_NAME, PROJECT_ROOT]) if (!process.env.STATUS.includes(value)) fail(`control: GET /admin/status should hold ${value}`);
+const full = admin.system;
+if (full?.paths?.root !== PROJECT_ROOT || !full.paths.dataDir.includes(RUNTIME_NAME)) fail(`control: /admin/status should carry paths: ${JSON.stringify(full?.paths)}`);
+for (const [label, value] of [["config.path", full.config?.path], ["agents[0].identityPath", full.agents?.[0]?.identityPath], ["agents[0].userPath", full.agents?.[0]?.userPath],
+  ["transcripts.dir", full.transcripts?.dir], ["handoff.path", full.handoff?.path], ["memory.sqlite.databasePath", full.memory?.sqlite?.databasePath],
+  ["piSessionSafety.isolatedAgentDir", full.piSessionSafety?.isolatedAgentDir], ["piSessionSafety.isolatedSessionDir", full.piSessionSafety?.isolatedSessionDir],
+  ["personas.dir", full.personas?.dir], ["skills.dir", full.skills?.dir], ["knowledgebases.dir", full.knowledgebases?.dir]]) {
+  if (typeof value !== "string" || !value.includes(RUNTIME_NAME)) fail(`control: /admin/status ${label} should be a path in the runtime: ${JSON.stringify(value)}`);
+}
+// /health: what a liveness probe needs, and nothing else.
+const health = JSON.parse(process.env.HEALTH);
+if (JSON.stringify(Object.keys(health).sort()) !== '["ok","service","version"]' || health.ok !== true || health.service !== "mindstone-agent-gateway") fail(`GET /health should be ok, service and version only: ${process.env.HEALTH}`);
+// /status: no host path anywhere, by value and by key.
+const status = JSON.parse(process.env.PUBLIC_STATUS);
+for (const [label, text] of [["/health", process.env.HEALTH], ["/status", process.env.PUBLIC_STATUS]]) {
+  for (const value of [RUNTIME_NAME, PROJECT_ROOT]) if (text.includes(value)) fail(`GET ${label} holds the host path ${value}`);
+}
+const pathKey = /^(?:path|dir|file)$|(?:Path|Dir|File)$/;
+const walk = (value, key, where) => {
+  if (typeof value === "string") {
+    const route = where === "webchat.path" || where.startsWith("gateway.routes.");
+    if (!route && pathKey.test(key) && (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value))) fail(`GET /status ${where} is a host path: ${value}`);
+  } else if (Array.isArray(value)) value.forEach((item, i) => walk(item, key, `${where}[${i}]`));
+  else if (value && typeof value === "object") for (const [k, v] of Object.entries(value)) walk(v, k, where ? `${where}.${k}` : k);
+};
+walk(status, "", "");
+for (const gone of ["paths"]) if (gone in status) fail(`GET /status should have no ${gone}`);
+// What stays: ids, names, existence flags, counts, modes, and the URL routes.
+const agent = status.agents?.find((a) => a.agentId === "default");
+const fullAgent = full.agents.find((a) => a.agentId === "default");
+if (!agent || agent.name !== fullAgent.name || typeof agent.name !== "string" || agent.identityExists !== true || agent.userExists !== true) fail(`GET /status should keep an agent's id, name and existence flags: ${JSON.stringify(agent)}`);
+if (status.ok !== true || status.service !== "mindstone-agent-gateway" || status.config?.exists !== true || status.config.agentCount !== 1) fail(`GET /status should keep ok, service and the config flags: ${JSON.stringify(status.config)}`);
+if (status.transcripts?.sessionCount !== full.transcripts.sessionCount || status.handoff?.exists !== full.handoff.exists || status.memory?.sqlite?.chunks !== full.memory.sqlite.chunks) fail("GET /status should keep counts and flags");
+if (status.skills?.builtinCount !== full.skills.builtinCount || status.personas?.count !== full.personas.count || status.knowledgebases?.count !== full.knowledgebases.count) fail("GET /status should keep the persona, skill and knowledgebase counts");
+if (status.routing?.mode !== "placeholder" || status.contextManagement?.mode !== full.contextManagement.mode || status.piSessionSafety?.routingMode !== "placeholder" || status.gateway?.auth?.mode !== "token") fail("GET /status should keep modes");
+if (status.webchat?.path !== "/webchat" || status.gateway?.routes?.health !== "/health") fail(`GET /status should keep URL routes: ${JSON.stringify(status.webchat)}`);
+console.log("health and status path assertions passed");
 NODE
 stop_gateway
 
@@ -317,6 +401,23 @@ a list as a description|["one line"]
 an object as a description|({ text: "one line" })
 ROWS
 [[ "$(agent_description)" == '200 "Answers questions about the handbook."' ]] || { echo "refused descriptions should leave the stored one: $(agent_description)" >&2; exit 1; }
+# Creating an agent needs the permission, whichever safe setting the patch sends. A safe setting
+# of an agent that exists stays free (the context window and the description above, and this one).
+expect "$(patch agents '{"default":{"defaultModel":"mindstone/mock"}}')" 200 "an existing agent's default model without the permission"
+has agents.default.defaultModel '"mindstone/mock"' || { echo "control: an existing agent's safe setting was not written" >&2; exit 1; }
+AGENTS_SUM="$(cksum < "${REAL_CONFIG}")"
+while IFS='|' read -r label field body; do
+  expect "$(patch agents "${body}")" 403 "${label} without the permission"
+  grep -q "\"agents.newagent98.${field}\"" "${BODY}" || { echo "${label}: the refusal should name agents.newagent98.${field}: $(cat "${BODY}")" >&2; exit 1; }
+  [[ "$(cksum < "${REAL_CONFIG}")" == "${AGENTS_SUM}" ]] || { echo "${label}: a refused patch changed the config" >&2; exit 1; }
+done <<'ROWS'
+a new agent with a default model|defaultModel|{"newagent98":{"defaultModel":"mindstone/mock"}}
+a new agent with a description|description|{"newagent98":{"description":"A new agent."}}
+a new agent with an id|id|{"newagent98":{"id":"newagent98"}}
+a new agent with a profile|profileId|{"newagent98":{"profileId":"analyst"}}
+ROWS
+grep -q 'newagent98' "${REAL_CONFIG}" && { echo "a refused agent reached the config" >&2; exit 1; }
+[[ "$(curl -s "${ADMIN[@]}" "${BASE}/admin/status")" != *newagent98* ]] || { echo "a refused agent is in status" >&2; exit 1; }
 # Cleared by an empty string (kept as "", published as nothing) or by null (the key is removed).
 expect "$(patch agents '{"default":{"description":""}}')" 200 "clearing a description with an empty string"
 [[ "$(description_key)" == '""' && "$(agent_description)" == "200 absent" ]] || { echo "an empty description should not be published: $(description_key) / $(agent_description)" >&2; exit 1; }
@@ -427,6 +528,12 @@ expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"  enable 
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable  advanced settings"}')" 200 "granting advanced settings with a double space"
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings"
 expect "$(patch routing '{"pi":{"builtinTools":["read"]}}')" 200 "an advanced patch with the permission"
+# With the permission an agent can be created (and is then in status), and removed again.
+expect "$(patch agents '{"newagent98":{"defaultModel":"mindstone/mock"}}')" 200 "a new agent with the permission"
+has agents.newagent98.defaultModel '"mindstone/mock"' || { echo "a new agent was not written with the permission" >&2; exit 1; }
+[[ "$(curl -s "${ADMIN[@]}" "${BASE}/admin/status")" == *'"agentId": "newagent98"'* ]] || { echo "control: a created agent should be in status" >&2; exit 1; }
+expect "$(patch agents '{"newagent98":null}')" 200 "removing the new agent"
+grep -q 'newagent98' "${REAL_CONFIG}" && { echo "the new agent was not removed" >&2; exit 1; }
 # autoRecall: off is free (#78: the earlier check patched false onto false,
 # which changed nothing). Absent means on (#106): turning it on from false
 # needs the permission, whether by true or by removing the key; a change that
@@ -1292,6 +1399,13 @@ node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 403 "setting a provider key without the permission"
 [[ "$(auth_field anthropic)" == none ]] || { echo "a refused key reached auth.json" >&2; exit 1; }
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings for provider keys"
+# A refused request creates nothing: with no auth.json, a removal has nothing to remove, and
+# Pi's lock (which creates the file and its folder) is never taken.
+[[ -e "${AUTHJSON}" ]] && mv "${AUTHJSON}" "${AUTHJSON}.aside98"
+expect "$(del /admin/auth/openai)" 404 "removing a key with no auth.json"
+[[ ! -e "${AUTHJSON}" && ! -L "${AUTHJSON}" ]] || { echo "a refused removal created auth.json: $(cat "${AUTHJSON}")" >&2; exit 1; }
+[[ ! -e "${AUTHJSON}.lock" ]] || { echo "a refused removal left a lock" >&2; exit 1; }
+if [[ -e "${AUTHJSON}.aside98" ]]; then mv "${AUTHJSON}.aside98" "${AUTHJSON}"; fi
 # What's refused: an unknown provider, a key in the body, a bad or missing secret, gateway credentials, connector tokens.
 expect "$(post /admin/auth/nope '{"secret":"anth.key"}')" 404 "an unknown provider"
 expect "$(post /admin/auth/anthropic '{"apiKey":"sk-PLAIN-98"}')" 400 "a key in the body"
@@ -1339,11 +1453,44 @@ grep -q 'sk-PLAIN-98\|GW-TOKEN-SENTINEL-98\|CONNECTOR-TOKEN-98\|admin-smoke' "${
 expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 200 "setting Anthropic's key from a stored secret"
 grep -q 'SENTINEL-98' "${BODY}" && { echo "the key was echoed" >&2; exit 1; }
 [[ "$(mode_of "${AUTHJSON}")" == 600 ]] || { echo "auth.json is not 0600" >&2; exit 1; }
-[[ "$(auth_field anthropic)" == '{"type":"api_key","key":"sk-ant-SENTINEL-98"}' ]] || { echo "unexpected auth.json entry: $(auth_field anthropic)" >&2; exit 1; }
+[[ "$(auth_field anthropic)" == '{"type":"api_key","key":"sk-ant-SENTINEL-98","managedBy":"mindstone-admin-api"}' ]] || { echo "unexpected auth.json entry: $(auth_field anthropic)" >&2; exit 1; }
 expect "$(get /admin/auth)" 200 "listing after setting a key"
 grep -q 'SENTINEL-98' "${BODY}" && { echo "the list showed a key" >&2; exit 1; }
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(b.providers.find(p=>p.providerId==="anthropic").auth==="stored key"?0:1)' "${BODY}" || { echo "anthropic should show a stored key: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"userId":"smoke-admin","action":"provider_key_stored","provider":"anthropic","keySource":"secret:anth.key"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the key was not audited" >&2; exit 1; }
+# A key this API stored can be replaced by it; the entry keeps its mark.
+expect "$(post /admin/auth/anthropic '{"secret":"anth.key"}')" 200 "replacing a key this API stored"
+# An API key put in auth.json on the host (a literal one, and a reference to a variable) is the
+# host's: listed as set up on the host, never replaced or removed here, and the file is left
+# exactly as it was, its mode included.
+node -e 'const f=process.argv[1]; const fs=require("fs"); const a=JSON.parse(fs.readFileSync(f,"utf8")); a.together={type:"api_key",key:"HOST-KEY-SENTINEL-98"}; a.fireworks={type:"api_key",key:"$FIREWORKS_API_KEY"}; fs.writeFileSync(f, JSON.stringify(a,null,2))' "${AUTHJSON}"
+chmod 640 "${AUTHJSON}"
+HOST_SUM="$(cksum < "${AUTHJSON}")"
+[[ "$(auth_field together)" == '{"type":"api_key","key":"HOST-KEY-SENTINEL-98"}' ]] || { echo "control: the host-made entry is not in auth.json: $(auth_field together)" >&2; exit 1; }
+expect "$(get /admin/auth)" 200 "listing with keys set up on the host"
+grep -q 'HOST-KEY-SENTINEL-98' "${BODY}" && { echo "the list showed a host-made key" >&2; exit 1; }
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const by=(id)=>b.providers.find((p)=>p.providerId===id);
+const bad=[];
+if (by("together").auth!=="set up on the host"||by("together").onHost!==true) bad.push("together: "+JSON.stringify(by("together")));
+if (by("fireworks").auth!=="env: FIREWORKS_API_KEY"||by("fireworks").onHost!==true) bad.push("fireworks: "+JSON.stringify(by("fireworks")));
+if (by("anthropic").auth!=="stored key"||"onHost" in by("anthropic")) bad.push("anthropic: "+JSON.stringify(by("anthropic")));
+if (by("cerebras").auth!==null||"onHost" in by("cerebras")) bad.push("cerebras: "+JSON.stringify(by("cerebras")));
+if (bad.length) { console.error("unexpected hosted provider rows: "+bad.join("; ")); process.exit(1); }' "${BODY}" || exit 1
+for provider in together fireworks; do
+  expect "$(post "/admin/auth/${provider}" '{"secret":"anth.key"}')" 409 "replacing ${provider}'s host-made key"
+  grep -q 'set up on the gateway host' "${BODY}" || { echo "the refusal does not say the key is the host's: $(cat "${BODY}")" >&2; exit 1; }
+  grep -q 'HOST-KEY-SENTINEL-98' "${BODY}" && { echo "a refusal echoed a host-made key" >&2; exit 1; }
+  expect "$(del "/admin/auth/${provider}")" 409 "removing ${provider}'s host-made key"
+  grep -q 'set up on the gateway host' "${BODY}" || { echo "the refusal does not say the key is the host's: $(cat "${BODY}")" >&2; exit 1; }
+done
+[[ "$(cksum < "${AUTHJSON}")" == "${HOST_SUM}" ]] || { echo "a refused change rewrote auth.json" >&2; exit 1; }
+[[ "$(mode_of "${AUTHJSON}")" == 640 ]] || { echo "a refused change altered auth.json's mode: $(mode_of "${AUTHJSON}")" >&2; exit 1; }
+grep -q '"reason":"host_made","provider":"together"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the refusal was not audited" >&2; exit 1; }
+# Taken out on the host, the provider can be set here again.
+node -e 'const f=process.argv[1]; const fs=require("fs"); const a=JSON.parse(fs.readFileSync(f,"utf8")); delete a.together; delete a.fireworks; fs.writeFileSync(f, JSON.stringify(a,null,2))' "${AUTHJSON}"
+expect "$(post /admin/auth/together '{"secret":"anth.key"}')" 200 "setting a key once the host-made one is gone"
+[[ "$(mode_of "${AUTHJSON}")" == 600 ]] || { echo "a write should narrow a looser auth.json" >&2; exit 1; }
+expect "$(del /admin/auth/together)" 200 "removing a key this API stored"
 # Keys that look like templates stay literal through Pi's own resolver, and no command runs.
 PWNED98="${TEMP_RUNTIME}/pwned98"
 expect "$(post /admin/secrets/tmpl98.key '{"value":"${ADMIN_SMOKE_TOKEN}x$HOME"}')" 200 "storing a template-looking key"
