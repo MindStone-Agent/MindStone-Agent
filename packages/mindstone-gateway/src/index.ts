@@ -5685,8 +5685,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
+    // Set by the session when a regenerate or edit was not answered and it went back to where it was.
+    let sessionPutBack = false;
     const rewind: PiSessionRewindRequest | undefined = takenBack
       ? {
+          onPutBack: () => {
+            sessionPutBack = true;
+          },
           keptUserHashes: takenBack.kept,
           userHashes: takenBack.dropped,
           onRewound: (droppedUserTurns) => {
@@ -5709,12 +5714,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // What the client holds after this turn is recorded, to compare the next request with (#210): its
     // history, this turn, and the reply. A turn that was not answered is recorded with no reply, so
     // that a client that then drops it, sends it again or regenerates it is seen to take it back.
-    // The exception is an unanswered turn that had itself taken turns back (a regenerate, an edit, a
-    // replacement for a failed turn): the session is put back to where it was, so the record stays
-    // as it was too, and the two go on agreeing.
+    // The exception is a regenerate or edit that was not answered: when the session says it went
+    // back to where it was, the record stays as it was too, and the two go on agreeing. The session
+    // decides, not the reply: a reply that is only a proposal block has no text left and still stands.
     const recordConversationPath = (replyText: string): void => {
       if (!conversationPaths || !pathHistory || !pathNewTurn) return;
-      if (takenBack && !replyText.trim()) return;
+      if (sessionPutBack) return;
       try {
         writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {

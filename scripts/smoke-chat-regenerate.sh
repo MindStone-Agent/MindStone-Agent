@@ -405,6 +405,15 @@ t = await turn("the edit, sent again", "conv-edit-fails", [...held.slice(0, 4), 
 expect("an edit sent again after it failed", t.saw, [...held.slice(0, 4), U("three, edited")]);
 t = await turn("its reply, regenerated", "conv-edit-fails", [...held.slice(0, 4), U("three, edited")]);
 expect("a regenerate after an edit that failed once", t.saw, [...held.slice(0, 4), U("three, edited")]);
+// An edit answered with nothing but a proposal block: the client is sent a reply with no text, and
+// the edit stands, in the session and in the record, so regenerating it asks it once.
+held = await three("conv-proposal-only");
+ctl({ reply: "```mindstone-memory-proposal\n{\"path\":\"regen-smoke.md\",\"content\":\"x\"}\n```" });
+t = await turn("an edit answered with a proposal block", "conv-proposal-only", [...held.slice(0, 4), U("three, edited")]);
+if (t.reply.trim()) fail("control: the proposal block was sent to the client: " + JSON.stringify(t.reply));
+ctl({});
+t = await turn("its reply, regenerated", "conv-proposal-only", [...held.slice(0, 4), U("three, edited")]);
+expect("a regenerate after an edit answered with only a proposal block", t.saw, [...held.slice(0, 4), U("three, edited")]);
 // A turn fails, the client drops it and sends another, which fails too, and then a third: the model
 // is sent neither of the two it never answered.
 held = await three("conv-fails-twice");
@@ -490,8 +499,8 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # regenerate, edit, first reply, a regenerate tried again, a failed turn dropped, a failed turn sent again
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones.
-[[ "${EVENTS}" == "14" ]] || fail "expected 14 rewinds in the transcripts (the stopped streamed regenerate stands), found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "14" ]] || fail "expected 14 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "${EVENTS}" == "16" ]] || fail "expected 16 rewinds in the transcripts (the stopped streamed regenerate stands), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "16" ]] || fail "expected 16 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "3" ]] || fail "expected 3 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
