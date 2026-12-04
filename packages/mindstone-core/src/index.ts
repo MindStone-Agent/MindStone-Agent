@@ -22,6 +22,7 @@ export * from "./runner/index.js";
 export * from "./chat/index.js";
 export * from "./security/policy.js";
 export * from "./security/gateway-auth.js";
+export * from "./security/stack-address.js";
 export * from "./status/index.js";
 export * from "./doctor/index.js";
 export * from "./lifecycle/index.js";

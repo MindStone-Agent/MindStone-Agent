@@ -593,10 +593,13 @@ HOST_FILE_WAS="$(cat "${TEMP_RUNTIME}/mindstone/secrets/gateway-token" 2>/dev/nu
 printf 'HOST-FILE-TOKEN-80\n' > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
 expect "$(post /admin/secrets/copiedfile80.key '{"value":"HOST-FILE-TOKEN-80"}')" 200 "storing a copy of the gateway token file's content"
 expect "$(post /admin/providers/openai-compatible '{"secret":"copiedfile80.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding what the gateway's token file holds"
+# The same for a variable whose value is what that file holds.
+printf '%s\n' "${SOME_PROVIDER_API_KEY}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
+expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"],"baseUrl":"'"${LOCAL}"'"}')" 422 "a variable holding what the gateway's token file holds"
 if [[ -n "${HOST_FILE_WAS}" ]]; then printf '%s\n' "${HOST_FILE_WAS}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; else rm -f "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; fi
 # A body that is not JSON is refused without quoting any of it back.
 expect "$(post /admin/providers/openai-compatible 'BODY-ECHO-SENTINEL-80 not json')" 400 "a body that is not JSON"
-grep -q '"error":"invalid JSON body"' "${BODY}" || grep -q '"error": "invalid JSON body"' "${BODY}" || { echo "a bad body was not answered as invalid JSON: $(cat "${BODY}")" >&2; exit 1; }
+grep -q '"error": "invalid JSON body"' "${BODY}" || { echo "a bad body was not answered as invalid JSON: $(cat "${BODY}")" >&2; exit 1; }
 if grep -q 'BODY-ECHO-SENTINEL-80\|BODY-ECHO' "${BODY}"; then echo "a bad body was quoted back: $(cat "${BODY}")" >&2; exit 1; fi
 expect "$(post /admin/providers/openai-compatible '{"secret":"gateway-token","baseUrl":"'"${LOCAL}"'"}')" 422 "the gateway token file as a provider key"
 mkdir -p "${SECRETS_DIR:-${TEMP_RUNTIME}/mindstone/secrets}"; printf 'CONNECTOR-TOKEN-X\n' > "${TEMP_RUNTIME}/mindstone/secrets/example"
@@ -1239,6 +1242,8 @@ expect "$(post /admin/auth/anthropic '{"secret":"oat98.key"}')" 422 "an Anthropi
 grep -q 'sign-in' "${BODY}" || { echo "the refusal does not say it is a sign-in token: $(cat "${BODY}")" >&2; exit 1; }
 if grep -q 'NOT-AN-API-KEY-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
 [[ "$(auth_field anthropic)" == none ]] || { echo "a refused sign-in token reached auth.json" >&2; exit 1; }
+expect "$(post /admin/auth/openrouter '{"secret":"oat98.key"}')" 422 "an Anthropic sign-in token as another provider's key"
+[[ "$(auth_field openrouter)" == none ]] || { echo "a refused sign-in token reached auth.json" >&2; exit 1; }
 # auth.json that is a symlink is refused and left as it is.
 [[ -e "${AUTHJSON}" ]] && mv "${AUTHJSON}" "${AUTHJSON}.aside"
 ln -s "${TEMP_RUNTIME}/elsewhere-auth.json" "${AUTHJSON}"

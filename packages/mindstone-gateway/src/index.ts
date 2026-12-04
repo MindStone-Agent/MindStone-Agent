@@ -199,6 +199,8 @@ import {
   type ProposedAction,
   ConnectorDeliveryQueue,
   getMindStoneDoctorReport,
+  stackAddressDoctorHosts,
+  stackAddressDoctorResult,
   probeMemoryEmbeddingProvider,
   resolveMemoryEmbeddingProviderConfig,
   buildIdentityFormationPrompt,
@@ -2827,6 +2829,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // the Console proxy's 15 s timeout. Titles and details are masked.
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const timedOut = `timed out after ${DOCTOR_PROBE_MS / 1000} s`;
+    // The stack addresses are checked here, without waiting on the doctor's child process.
+    const stackAddressChecks = Promise.all(stackAddressDoctorHosts().map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)] as const));
     const [providerDiscovery, embeddingProbe] = await Promise.all([
       withTimeout(
         (async () => {
@@ -2845,7 +2849,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         ? withTimeout(probeMemoryEmbeddingProvider(gateConfig.config), DOCTOR_PROBE_MS, { providerId: String(gateConfig.config.memory.embeddingProvider), model: "", baseUrl: "", error: timedOut })
         : Promise.resolve(undefined),
     ]);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe });
+    const stackAddressResults = Object.fromEntries(await stackAddressChecks);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, stackAddressResults });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -3816,7 +3821,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       // A sign-in token is not an API key: Pi would use it as a subscription's bearer token.
-      if (providerId === "anthropic" && value.includes("sk-ant-oat")) {
+      // (The runtime looks for this in any provider's key that speaks Anthropic's API, so it is refused for all.)
+      if (value.includes("sk-ant-oat")) {
         refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; sign in on the gateway host with mindstone auth login, or store an API key" }, { reason: "oauth_token", provider: providerId });
         return;
       }
@@ -4389,7 +4395,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
-      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && isGatewayCredentialValue(envValue, loaded.config, configPath))) {
+      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && holdsGatewayCredential(envValue.trim(), loaded.config, configPath))) {
         refuseHostCredential();
         return;
       }
@@ -5044,11 +5050,6 @@ function gatewayCredentialEnvNames(config: MindStoneConfig | undefined): string[
 }
 
 /**
- * Whether a value is one of the gateway's own credentials: the service token
- * or password as the gateway resolves them, or the admin credential (by its
- * digest). Catches a credential copied into a secret or another variable.
- */
-/**
  * Whether a value is one of the gateway's own credentials: the credential in
  * use, or what any configured credential file holds (a file another setting
  * takes precedence over is still the gateway's).
@@ -5065,6 +5066,11 @@ function holdsGatewayCredential(value: string, config: MindStoneConfig | undefin
   });
 }
 
+/**
+ * Whether a value is the service token or password as the gateway resolves
+ * them, or the admin credential (by its digest). Catches a credential copied
+ * into a secret or another variable.
+ */
 function isGatewayCredentialValue(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
   const candidate = value.trim();
   if (!candidate) return false;
@@ -5162,7 +5168,7 @@ function readProviderSecret(
     // Missing: handled below.
   }
   if (!value) return { status: 400, error: `no stored secret named ${name}; store it with POST /admin/secrets/${name} first`, reason: "no_secret" };
-  if (isGatewayCredentialValue(value, config, configPath)) {
+  if (holdsGatewayCredential(value, config, configPath)) {
     return { status: 422, error: "that is a gateway credential and can't be used as a provider key", reason: "host_only" };
   }
   return { value, path: secretPath };
