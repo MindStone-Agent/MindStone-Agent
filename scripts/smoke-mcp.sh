@@ -482,8 +482,10 @@ for (const [label, inputSchema, want] of hostile) {
 if (JSON.stringify(mcpToolPreview({ name: "t", description: "d", inputSchema: { type: "object", properties: { q: { type: { a: 1 }, required: 5 }, r: { type: ["string", 3] } } } }).inputSchema) !== JSON.stringify({ type: "object", properties: { q: {}, r: {} } })) fail("a type or a required list that is not a list of names is kept");
 // What ordinary tools use is kept word for word, with each reference replaced by what it points at
 // and the lists of definitions left out; and what is pinned pins to itself.
-const Tag = { type: "string", maxLength: 20 };
-const queryField = { type: "string", description: "What to look for.", minLength: 1, maxLength: 200, format: "uri", default: "x", examples: ["a", "b"] };
+const TagAsSent = { type: "string", maxLength: 20, title: "Tag" };
+const Tag = { type: "string", title: "Tag" };
+const queryAsSent = { type: "string", description: "What to look for.", minLength: 1, maxLength: 200, format: "uri", default: "x", examples: ["a", "b"] };
+const queryField = { type: "string", description: "What to look for.", default: "x", examples: ["a", "b"] };
 const plain = {
   query: queryField,
   pattern: { type: ["string", "null"], description: "A field named pattern." },
@@ -493,12 +495,12 @@ const plain = {
   pair: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }], items: false },
   triple: { type: "array", items: [{ type: "string" }, true, { type: "number" }], contains: { type: "string" }, minContains: 1, maxContains: 2 },
   open: { type: "object", additionalProperties: true, not: false },
-  cond: { if: { type: "string" }, then: { minLength: 1 }, else: true },
+  cond: { if: { type: "string" }, then: { minItems: 1 }, else: true },
   bag: { type: "object", additionalProperties: { type: "string" }, minProperties: 0, maxProperties: 9, dependentRequired: { pattern: ["flags"] }, dependentSchemas: { pattern: { required: ["flags"] } } },
   flag: { type: "boolean", nullable: true, deprecated: false, readOnly: false, writeOnly: false },
 };
 const head = { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", title: "Search", description: "Search the docs.", additionalProperties: false, required: ["query"] };
-const ordinary = { ...head, properties: { ...plain,
+const ordinary = { ...head, properties: { ...plain, query: queryAsSent,
     tags: { type: "array", items: { $ref: "#/$defs/Tag" }, minItems: 0, maxItems: 5, uniqueItems: true },
     either: { anyOf: [{ type: "string" }, { $ref: "#/definitions/old name~1one" }], oneOf: [{ type: "string" }, { type: "number" }], allOf: [{}], not: { type: "null" } },
     again: { $ref: "#/properties/query" },
@@ -506,7 +508,7 @@ const ordinary = { ...head, properties: { ...plain,
     nested: { $ref: "#/$defs/Pair" },
     second: { $ref: "#/properties/pair/prefixItems/1" },
   },
-  $defs: { Tag, Pair: { type: "object", properties: { left: { $ref: "#/$defs/Tag" }, right: { $ref: "#/$defs/Tag" } } } }, definitions: { "old name/one": { type: "number" } } };
+  $defs: { Tag: TagAsSent, Pair: { type: "object", properties: { left: { $ref: "#/$defs/Tag" }, right: { $ref: "#/$defs/Tag" } } } }, definitions: { "old name/one": { type: "number" } } };
 const ordinaryPinnedAs = { ...head, properties: { ...plain,
     tags: { type: "array", items: Tag, minItems: 0, maxItems: 5 },
     either: { anyOf: [{ type: "string" }, { type: "number" }], oneOf: [{ type: "string" }, { type: "number" }], allOf: [{}], not: { type: "null" } },
@@ -542,6 +544,45 @@ for (const [label, args, refused] of [
 // and kept as they are where one schema stands alone.
 const booleans = mcpToolPreview({ name: "b", description: "d", inputSchema: { type: "object", properties: { any: true, none: false, pick: { anyOf: [true, false], oneOf: [false], allOf: [true], prefixItems: [false, true], items: false, additionalProperties: true, not: false } }, additionalProperties: false } }).inputSchema;
 if (JSON.stringify(booleans) !== JSON.stringify({ type: "object", properties: { any: {}, none: { not: {} }, pick: { anyOf: [{}, { not: {} }], oneOf: [{ not: {} }], allOf: [{}], prefixItems: [{ not: {} }, {}], items: false, additionalProperties: true, not: false } }, additionalProperties: false })) fail("booleans are not written as objects where the checker works them out again: " + JSON.stringify(booleans));
+// What reads the whole of a string argument is left out: format, minLength, maxLength (and pattern).
+const strings = mcpToolPreview({ name: "s", description: "d", inputSchema: { type: "object", properties: { pattern: { type: "string", format: "regex", minLength: 2, maxLength: 9, description: "kept" }, any: { anyOf: [{ format: "idn-email" }, { type: "string", minLength: 1 }] } } } }).inputSchema;
+if (JSON.stringify(strings) !== JSON.stringify({ type: "object", properties: { pattern: { type: "string", description: "kept" }, any: { anyOf: [{}, { type: "string" }] } } })) fail("a keyword that reads a whole string argument is kept: " + JSON.stringify(strings));
+// The check itself, on the worst the limits allow for strings: one string of 250 KiB, shaped to be
+// slow as an expression, as an address and by its length, against 100 alternatives that each ask for all three.
+const { validateToolArguments } = await import(process.cwd() + "/vendor/pi/packages/ai/dist/utils/validation.js");
+const stringsHard = mcpToolPreview({ name: "s", description: "d", inputSchema: { type: "object", properties: { q: { anyOf: Array.from({ length: 100 }, () => ({ type: "string", format: "regex", minLength: 300000 })), allOf: Array.from({ length: 100 }, () => ({ format: "url", maxLength: 3 })) } } } }).inputSchema;
+for (const text of ["[" + "\\p{L}".repeat(40000) + "](", "http://xn--" + "T".repeat(250000), "a" + "́".repeat(120000)]) {
+  const args = { q: text };
+  if (mcpArgumentsRefusal(args) !== undefined) fail("control: the long string is not inside the limits");
+  const before = process.hrtime.bigint();
+  try { validateToolArguments({ name: "s", parameters: JSON.parse(JSON.stringify(stringsHard)) }, { type: "toolCall", id: "1", name: "s", arguments: args }); } catch {}
+  const took = Number(process.hrtime.bigint() - before) / 1e6;
+  if (took > 1500) fail("checking one long string took " + Math.round(took) + " ms (" + text.slice(0, 12) + "...)");
+}
+// One enum lists 1,000 values at most.
+if (refuseWhy({ type: "object", properties: { q: { enum: Array.from({ length: 1000 }, (_, i) => i) } } }) !== "pinned") fail("an enum of 1,000 values is refused");
+if (!/more than 1000 values in one enum/.test(refuseWhy({ type: "object", properties: { q: { enum: Array.from({ length: 1001 }, (_, i) => i) } } }))) fail("an enum of 1,001 values is not refused");
+// A schema is measured as the server sends it before it is read: over 256 KiB it is refused at once,
+// whatever it would come to; and the listing does not keep such a schema at all.
+const fat = (bytes) => ({ type: "object", properties: { q: { type: "string" } }, $defs: { unused: { description: "x".repeat(bytes) } } });
+if (refuseWhy(fat(200 * 1024)) !== "pinned") fail("a schema of 200 KiB with nothing in what is pinned is refused: " + refuseWhy(fat(200 * 1024)).slice(0, 100));
+if (!/^schema_too_large: .*larger than 256 KiB as the server sends it/.test(refuseWhy(fat(300 * 1024)))) fail("a schema of 300 KiB as sent is not refused for that: " + refuseWhy(fat(300 * 1024)).slice(0, 100));
+const wide = { type: "object", properties: Object.fromEntries(Array.from({ length: 600000 }, (_, i) => ["p" + i, {}])) };
+const wideAt = process.hrtime.bigint();
+if (!/^schema_too_large/.test(refuseWhy(wide))) fail("a schema of 600,000 fields is not refused as too large");
+const wideMs = Number(process.hrtime.bigint() - wideAt) / 1e6;
+if (wideMs > 400) fail("refusing a schema of 600,000 fields took " + Math.round(wideMs) + " ms: it was read before it was measured");
+const listed = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 20000, fetchImpl: async (u, i) => {
+  const request = JSON.parse(i.body);
+  const result = request.method === "initialize" ? { protocolVersion: request.params.protocolVersion, capabilities: {}, serverInfo: { name: "s", version: "1" } }
+    : request.method === "tools/list" ? { tools: [{ name: "small", description: "d", inputSchema: { type: "object" } }, { name: "fat", description: "d", inputSchema: fat(300 * 1024) }] } : {};
+  return new Response(request.id === undefined ? "" : JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), { status: request.id === undefined ? 202 : 200, headers: { "content-type": "application/json" } });
+} }).then((t) => t, (e) => e);
+if (!Array.isArray(listed) || listed.length !== 2) fail("the listing with an oversized schema failed: " + (listed?.message ?? JSON.stringify(listed)));
+const fatListed = listed.find((t) => t.name === "fat");
+if (fatListed.schemaTooLarge !== true || JSON.stringify(fatListed.inputSchema).length > 100 || listed.find((t) => t.name === "small").schemaTooLarge) fail("the listing kept an oversized schema, or marked a small one: " + JSON.stringify(listed).slice(0, 200));
+let fatRefused; try { mcpToolPreview(fatListed); } catch (error) { fatRefused = error; }
+if (fatRefused?.reason !== "schema_too_large") fail("a tool whose schema the listing left out can be pinned");
 // A list of alternatives holds 100 at most; uniqueItems is left out.
 for (const key of ["anyOf", "oneOf", "allOf", "prefixItems"]) {
   if (refuseWhy({ type: "object", properties: { q: { [key]: Array.from({ length: 100 }, () => ({ type: "null" })) } } }) !== "pinned") fail("100 alternatives in one " + key + " are refused");
@@ -552,10 +593,10 @@ if ("uniqueItems" in mcpToolPreview({ name: "u", description: "d", inputSchema: 
 // to the code that reads it, the answer is that the tool is unusable.
 const many = (uses, definition) => ({ type: "object", $defs: { big: definition }, properties: Object.fromEntries(Array.from({ length: uses }, (_, i) => ["p" + i, { $ref: "#/$defs/big" }])) });
 const blownAt = process.hrtime.bigint();
-const blown = refuseWhy(many(9900, { enum: Array.from({ length: 4000 }, (_, i) => "value " + i) }));
+const blown = refuseWhy(many(300, { enum: Array.from({ length: 1000 }, (_, i) => "value " + i + " " + "x".repeat(90)) }));
 const blownMs = Number(process.hrtime.bigint() - blownAt) / 1e6;
-if (!/^schema_too_large: .*too large once its references are written out/.test(blown)) fail("a definition with a long list, used 9,900 times, is not refused as too large: " + blown.slice(0, 120));
-if (blownMs > 2000) fail("refusing it took " + Math.round(blownMs) + " ms: the write-out was not stopped early");
+if (!/^schema_too_large: .*too large once its references are written out/.test(blown)) fail("a definition of 100 KB, used 300 times, is not refused as too large once written out: " + blown.slice(0, 120));
+if (blownMs > 500) fail("refusing it took " + Math.round(blownMs) + " ms: the write-out was not stopped early");
 if (!/^schema_too_large/.test(refuseWhy(many(80, { type: "string", description: "x".repeat(250), enum: ["a", "b", "c"] })))) fail("a small schema that is over 16 KiB once written out is not refused as too large");
 if (refuseWhy(many(30, { type: "string", description: "x".repeat(250), enum: ["a", "b", "c"] })) !== "pinned") fail("a schema that is under 16 KiB once written out is refused: " + refuseWhy(many(30, { type: "string", description: "x".repeat(250), enum: ["a", "b", "c"] })));
 if (refuseWhy({ type: "object", properties: { q: { type: "string" } }, $defs: Object.fromEntries(Array.from({ length: 400 }, (_, i) => ["unused" + i, { type: "string", description: "x".repeat(80) }])) }) !== "pinned") fail("definitions nobody refers to count against the size limit");

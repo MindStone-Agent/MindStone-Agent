@@ -44,7 +44,17 @@ export type McpTool = {
   name: string;
   description?: string;
   inputSchema: unknown;
+  /** The server's schema for this tool was over the size limit and was not kept: the tool can't be used. */
+  schemaTooLarge?: boolean;
 };
+
+/**
+ * The most a tool's input schema may be as the server sends it (the registry's
+ * MCP_MAX_RAW_SCHEMA_BYTES). A larger one is not kept: a listing can run to ten
+ * answers of 8 MiB, and holding and reading all of that would stop the gateway
+ * for seconds.
+ */
+const MAX_RAW_SCHEMA_BYTES = 256 * 1024;
 
 export type McpCallResult = {
   /** The result's text parts, joined. Non-text parts are named, not included. */
@@ -366,10 +376,12 @@ export async function mcpListTools(target: McpTarget, options: McpOptions = {}):
       for (const entry of Array.isArray(result?.tools) ? result.tools : []) {
         const record = typeof entry === "object" && entry !== null ? entry as Record<string, unknown> : {};
         if (typeof record.name !== "string" || !record.name) continue;
+        const schema = typeof record.inputSchema === "object" && record.inputSchema !== null ? record.inputSchema : { type: "object" };
+        const tooLarge = (JSON.stringify(schema)?.length ?? 0) > MAX_RAW_SCHEMA_BYTES;
         tools.push({
           name: record.name,
-          ...(typeof record.description === "string" ? { description: record.description } : {}),
-          inputSchema: typeof record.inputSchema === "object" && record.inputSchema !== null ? record.inputSchema : { type: "object" },
+          ...(typeof record.description === "string" ? { description: record.description.slice(0, 16 * 1024) } : {}),
+          ...(tooLarge ? { inputSchema: { type: "object" }, schemaTooLarge: true } : { inputSchema: schema }),
         });
         if (tools.length >= MAX_TOOLS) return tools;
       }

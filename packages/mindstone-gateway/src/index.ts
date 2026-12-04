@@ -3514,6 +3514,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const seen = new Set<string>();
         const tools: Array<Record<string, unknown>> = [];
         for (const tool of live) {
+          // Reading one tool's schema is bounded; a listing has many. Other requests get a turn between tools.
+          await new Promise<void>((resolve) => setImmediate(resolve));
           // A name listed twice: the first is the one that could be allowed.
           if (seen.has(tool.name)) continue;
           seen.add(tool.name);

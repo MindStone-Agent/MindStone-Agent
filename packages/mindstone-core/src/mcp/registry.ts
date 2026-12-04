@@ -27,6 +27,14 @@ export const MCP_MAX_TOOLS_PER_SERVER = 30;
 export const MCP_TOOL_NAME = /^[\x21-\x7e]{1,128}$/;
 export const MCP_MAX_DESCRIPTION_CHARS = 1024;
 export const MCP_MAX_SCHEMA_BYTES = 16 * 1024;
+/**
+ * The most a tool's input schema may be as the server sends it, before it is
+ * read at all. Reading costs the size of what is read; a listing may carry
+ * megabytes, and this keeps one tool's share of that small.
+ */
+export const MCP_MAX_RAW_SCHEMA_BYTES = 256 * 1024;
+/** The most values one `enum` may list: the checker can't be built for a much longer one. */
+const MCP_MAX_SCHEMA_ENUM_VALUES = 1000;
 /** The longest string kept anywhere inside a pinned schema (a nested description, a title, an enum value). */
 export const MCP_MAX_SCHEMA_STRING_CHARS = 300;
 const MCP_MAX_SCHEMA_DEPTH = 12;
@@ -184,11 +192,17 @@ const MCP_SCHEMA_KEYWORDS_NAMED = new Set(["properties", "$defs", "definitions",
 const MCP_SCHEMA_KEYWORDS_DATA = new Set(["enum", "const", "default", "examples"]);
 /** Lists of names: `required` and each entry of `dependentRequired` are lists of strings, `type` a string or a list of them. */
 const MCP_SCHEMA_KEYWORDS_NAMES = new Set(["required", "dependentRequired", "type"]);
-/** A string, number, boolean or null. */
+/**
+ * A string, number, boolean or null. `format`, `minLength` and `maxLength` are
+ * not here: each reads the whole of a string argument (some formats more than
+ * once over, and `format: "regex"` builds an expression from it), at every
+ * place in the schema that carries one, so their cost goes with the length of
+ * a string, which the limit on the number of values doesn't bound.
+ */
 const MCP_SCHEMA_KEYWORDS_PLAIN = new Set([
-  "description", "title", "format", "$schema", "nullable", "deprecated", "readOnly", "writeOnly",
+  "description", "title", "$schema", "nullable", "deprecated", "readOnly", "writeOnly",
   "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-  "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "minContains", "maxContains",
+  "minItems", "maxItems", "minProperties", "maxProperties", "minContains", "maxContains",
 ]);
 /** Schemas a pinned schema may hold once its references are written out; far above what 16 KiB can hold without references. */
 const MCP_MAX_SCHEMA_NODES = 20000;
@@ -274,6 +288,8 @@ export function mcpPinnedDescription(description: string | undefined): string {
  */
 export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
   try {
+    // Measured before it is read: everything below costs the size of what it is given.
+    if ((JSON.stringify(inputSchema)?.length ?? 0) > MCP_MAX_RAW_SCHEMA_BYTES) throw new McpRegistryError(`that tool's input schema is larger than ${MCP_MAX_RAW_SCHEMA_BYTES / 1024} KiB as the server sends it`, "schema_too_large");
     return pinnedSchema(inputSchema);
   } catch (error) {
     if (error instanceof McpRegistryError) throw error;
@@ -341,6 +357,7 @@ function pinnedSchema(inputSchema: unknown): Record<string, unknown> {
       } else if (MCP_SCHEMA_KEYWORDS_NAMED.has(key)) {
         if (typeof item === "object" && item !== null && !Array.isArray(item)) out.push([key, named(item, deeper(depth))]);
       } else if (MCP_SCHEMA_KEYWORDS_DATA.has(key)) {
+        if (key === "enum" && Array.isArray(item) && item.length > MCP_MAX_SCHEMA_ENUM_VALUES) refuse(`that tool's input schema lists more than ${MCP_MAX_SCHEMA_ENUM_VALUES} values in one enum`);
         out.push([key, data(item, deeper(depth))]);
       } else if (MCP_SCHEMA_KEYWORDS_NAMES.has(key)) {
         const names = (value: unknown): value is string[] => Array.isArray(value) && value.every((each) => typeof each === "string");
@@ -449,8 +466,10 @@ function pinnedSchema(inputSchema: unknown): Record<string, unknown> {
  * What would be pinned for a tool as the server describes it now: the text an
  * admin is shown before allowing it, and the hash that names exactly that text.
  */
-export function mcpToolPreview(tool: { name: string; description?: string; inputSchema: unknown }): { description: string; inputSchema: Record<string, unknown>; schemaHash: string } {
+export function mcpToolPreview(tool: { name: string; description?: string; inputSchema: unknown; schemaTooLarge?: boolean }): { description: string; inputSchema: Record<string, unknown>; schemaHash: string } {
   if (!MCP_TOOL_NAME.test(tool.name)) throw new McpRegistryError("that tool's name can't be used (1 to 128 visible ASCII characters)", "tool_name");
+  // The listing left the schema out because of its size (mcpListTools).
+  if (tool.schemaTooLarge === true) throw new McpRegistryError(`that tool's input schema is larger than ${MCP_MAX_RAW_SCHEMA_BYTES / 1024} KiB as the server sends it`, "schema_too_large");
   const description = mcpPinnedDescription(tool.description);
   const inputSchema = mcpPinnedSchema(tool.inputSchema);
   return { description, inputSchema, schemaHash: mcpSchemaHash(description, inputSchema) };
