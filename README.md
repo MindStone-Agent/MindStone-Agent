@@ -302,7 +302,7 @@ cd ~/.mindstone-stack && docker compose exec gateway curl -s -o /dev/null -w '%{
 **Check:**
 - that prints `200` (only if you use Ollama on this machine);
 - before setup, `docker compose exec gateway ./scripts/mindstone doctor` ends with `Result: ok`. Its two warnings are expected until setup finishes: `routing.mode` shows `placeholder`, and `memory.sqlite` has no index yet;
-- once setup is finished, the banner is gone, `routing.mode` shows `pi-session`, and a chat message gets a real answer.
+- once setup is finished, the banner is gone, `routing.mode` shows `pi-session`, and a chat message gets a real answer; the doctor still ends with `Result: ok`, and its `piSession.isolation` line passes with a note: the agent dir is `/home/node/.pi/agent`, but in the container that is the stack's own `pi-agent` volume (#242).
 
 The `mindstone` CLI runs inside the gateway container as `docker compose exec gateway ./scripts/mindstone <command>`, for example `status`, `doctor` or `config`. Interactive commands (`onboard`, `auth login`) need `docker compose exec -it`.
 

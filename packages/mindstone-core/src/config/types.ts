@@ -97,6 +97,15 @@ export type MindStoneRoutingConfig = {
   mode?: MindStoneRoutingMode;
   defaultAgentId?: string;
   defaultModel?: string;
+  /**
+   * The agents a regular (non-admin) Console user may address by name
+   * (`mindstone/<agentId>`). Unset: every configured agent. A list: those
+   * agents, and always the agent with the id `default`; a request for any
+   * other agent is answered by `default`. A value that is not a list of
+   * names limits them to `default`. The owner is not limited, and neither is
+   * an App Engine run, whose agent is the one in its URL (#137).
+   */
+  nonOwnerAgents?: string[];
   mock?: {
     responsePrefix?: string;
     /**
