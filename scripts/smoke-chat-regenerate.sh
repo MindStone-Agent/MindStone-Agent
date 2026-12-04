@@ -460,6 +460,11 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
   if (!sent.includes("Fact 1: remember the number 11.") || !sent.includes("Fact 3: remember the number 33.")) fail("the summary call did not carry the conversation: " + sent.slice(0, 400));
   if (sent.includes("Fact 4: remember the number 44.")) fail("the summary call carried a turn the client left out: " + sent.slice(0, 400));
   if (sent.lastIndexOf("write me a checkpoint") < sent.lastIndexOf("Fact 3")) fail("the client's instruction is not the last thing the summary call carried");
+  // The same streamed (the Console's summarizer may stream): an SSE answer with the summary, and still nothing stored.
+  const streamed = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-sum275", "x-mindstone-history": FULL, "x-mindstone-parent-message-id": "msg-3-reply" }, body: JSON.stringify({ model: "mindstone/summary", stream: true, messages: [...held.slice(0, -2), checkpoint] }), signal: AbortSignal.timeout(120000) });
+  const sse = await streamed.text();
+  const pieces = sse.split("\n").filter((line) => line.startsWith("data: ") && line !== "data: [DONE]").map((line) => JSON.parse(line.slice(6)).choices?.[0]?.delta?.content ?? "").join("");
+  if (streamed.status !== 200 || !pieces || !sse.includes("data: [DONE]")) fail("a streamed summary request: status " + streamed.status + ", " + sse.slice(0, 300));
   const next = U("Fact 5: remember the number 55.");
   t = await turn("the turn after a summary", "conv-sum275", [...held, next], { history: FULL, parent: "msg-4-reply" });
   expect("after a summary request, the next turn sees every turn, the newest included", t.saw, [...held, next]);
