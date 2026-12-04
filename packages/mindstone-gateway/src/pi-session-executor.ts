@@ -273,6 +273,8 @@ type PiSessionEventCapture = {
   events: PiSessionEventSummary[];
   eventCounts: Record<string, number>;
   assistantTexts: string[];
+  /** Each finished assistant message's text, trimmed, in order (empty ones left out). */
+  completedAssistantTexts: string[];
   lastAssistantText?: string;
   /**
    * The text of the latest assistant message seen, empty when that message
@@ -790,6 +792,19 @@ function messageSummary(message: PiAgentMessage | undefined): Partial<PiSessionE
 export const PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY = "__mindstoneFinalTextOnly";
 
 /**
+ * Request metadata key: true when the caller shows the reply while it is
+ * written (a streamed chat completion, #209). The turn's reply is then every
+ * assistant message's text, in order, with an empty line between: what the
+ * caller watched appear, not only the last message.
+ */
+export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
+
+/** Every finished assistant message's text, joined by an empty line; undefined when there is none. */
+export function piSessionAllText(capture: Pick<PiSessionEventCapture, "completedAssistantTexts">): string | undefined {
+  return capture.completedAssistantTexts.length ? capture.completedAssistantTexts.join("\n\n") : undefined;
+}
+
+/**
  * A turn's reply. With `finalOnly` (a connector that answers every trigger,
  * #191 follow-up): the final assistant message's text only, so text written
  * between tool calls is never the reply and a turn whose final message has
@@ -850,7 +865,7 @@ function piSessionEventCallbackFromMetadata(metadata: Record<string, unknown> | 
 }
 
 export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEventCapture; record: (event: PiAgentEvent) => PiSessionEventSummary } {
-  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [] };
+  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], completedAssistantTexts: [] };
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
     if (message?.role !== "assistant") return;
     const text = textFromContent(message.content).trim();
@@ -868,6 +883,10 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
       capture.events.push(summary);
       if (capture.events.length > limit) capture.events.splice(0, capture.events.length - limit);
       rememberAssistantText(event.message);
+      if (type === "message_end" && event.message?.role === "assistant") {
+        const finished = textFromContent(event.message.content).trim();
+        if (finished) capture.completedAssistantTexts.push(finished);
+      }
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
       }
@@ -1205,7 +1224,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         throwIfAborted(request.signal);
         await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc" });
         throwIfAborted(request.signal);
-        const text = piSessionFinalText(capture, session.messages ?? session.state?.messages, {
+        const allText = request.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true ? piSessionAllText(capture) : undefined;
+        const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
         return {

@@ -31,7 +31,7 @@ import { PiMindStoneProvider, piProviderCredential, piProviderCredentialType, se
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
+import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
@@ -200,6 +200,7 @@ import {
   getBuiltInMindStoneProfile,
   type MindStoneIdentityFormationPrompt,
   applyActionProposalDiscipline,
+  ReplyStreamFilter,
   configuredConnectorIds,
   connectorAccessPolicyFromChannelConfig,
   resolveConnectorSendPolicy,
@@ -349,6 +350,56 @@ export function openAiStreamFrames(input: { id: string; model: string; content: 
   return [chunk({ role: "assistant", content: input.content }, null), chunk({}, "stop"), "data: [DONE]\n\n"];
 }
 
+/** A turn's reply as it is written: text, or the end of one of the model's messages (a tool call or another message follows). */
+export type ReplyStreamEvent = { type: "text"; text: string } | { type: "break" };
+
+/**
+ * An OpenAI-style streamed chat completion written as the reply arrives
+ * (#209). Nothing is sent until there is something to send, so a turn that
+ * fails before its first text can still answer with a plain error status.
+ */
+export function openAiLiveStream(res: ServerResponse, input: { id: string; model: string }): {
+  readonly started: boolean;
+  /** Text to show now; empty text sends nothing. */
+  write(text: string): void;
+  /** The stop chunk and [DONE]. */
+  end(): void;
+} {
+  const created = Math.floor(Date.now() / 1000);
+  const chunk = (delta: Record<string, unknown>, finish: string | null): string =>
+    `data: ${JSON.stringify({ id: input.id, object: "chat.completion.chunk", created, model: input.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  let started = false;
+  let ended = false;
+  const start = (): void => {
+    if (started) return;
+    started = true;
+    // x-accel-buffering: a reverse proxy in front must pass each chunk on as it comes.
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive", "x-accel-buffering": "no" });
+    res.write(chunk({ role: "assistant", content: "" }, null));
+  };
+  return {
+    get started() {
+      return started;
+    },
+    write(text) {
+      if (!text || ended || res.writableEnded || res.destroyed) return;
+      start();
+      res.write(chunk({ content: text }, null));
+    },
+    end() {
+      if (ended || res.writableEnded || res.destroyed) return;
+      start();
+      ended = true;
+      res.write(chunk({}, "stop"));
+      res.write("data: [DONE]\n\n");
+      res.end();
+    },
+  };
+}
+
+/** What a streamed reply ends with when the turn fails after some of it was shown: the text stays, and this says it is not the whole answer. */
+const STREAM_STOPPED_NOTE = "[The reply stopped here: the turn failed before it was finished.]";
+
 function sendOpenAiStream(res: ServerResponse, input: { id: string; model: string; content: string }): void {
   res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" });
   for (const frame of openAiStreamFrames(input)) res.write(frame);
@@ -419,15 +470,33 @@ async function runGatewayRunner(input: {
   runner: AgentRunner;
   runInput: Parameters<AgentRunner["run"]>[0];
   streamOptions: RunnerStreamOptions;
+  /** Given: the reply's text is passed on as the model writes it (#209). */
+  onReplyStream?: (event: ReplyStreamEvent) => void;
 }): Promise<{ route: AgentRunResult; streamEvents: AgentRunStreamEvent[] }> {
-  if (!input.streamOptions.persistTranscriptEvents) {
+  if (!input.streamOptions.persistTranscriptEvents && !input.onReplyStream) {
     return { route: await input.runner.run(input.runInput), streamEvents: [] };
   }
   const streamEvents: AgentRunStreamEvent[] = [];
   let route: AgentRunResult | undefined;
+  // One of the model's messages has text so far: a second text block in it starts on a new line, as its stored text does.
+  let textInMessage = false;
   for await (const event of input.runner.stream(input.runInput)) {
-    streamEvents.push(event);
+    if (input.streamOptions.persistTranscriptEvents) streamEvents.push(event);
     if (event.type === "run_completed") route = event.result;
+    if (!input.onReplyStream) continue;
+    if (event.type === "text_delta") {
+      if (!event.text) continue;
+      textInMessage = true;
+      input.onReplyStream({ type: "text", text: event.text });
+    } else if (event.type === "substrate_event") {
+      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown };
+      if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
+        textInMessage = false;
+        input.onReplyStream({ type: "break" });
+      } else if (substrate.type === "message_update" && substrate.assistantStreamEventType === "text_start" && textInMessage) {
+        input.onReplyStream({ type: "text", text: "\n" });
+      }
+    }
   }
   if (!route) throw new Error("AgentRunner stream completed without run_completed event");
   return { route, streamEvents };
@@ -1398,6 +1467,8 @@ async function runConfiguredRouteUncounted(input: {
   connectorContext?: string;
   /** Called with the run's id once it is registered, so a caller can abort exactly this run. */
   onRunStarted?: (runId: string) => void;
+  /** Given: the reply's text is passed on as the model writes it (#209), before the turn is stored. */
+  onReplyStream?: (event: ReplyStreamEvent) => void;
   config: MindStoneConfig | undefined;
   configPath?: string;
   metadata?: Record<string, unknown>;
@@ -1509,6 +1580,7 @@ async function runConfiguredRouteUncounted(input: {
     const { route, streamEvents } = await runGatewayRunner({
       runner,
       streamOptions,
+      onReplyStream: input.onReplyStream,
       runInput: {
         agentId: input.agentId,
         sessionKey: input.sessionKey,
@@ -5451,25 +5523,56 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       ? pendingIdentityFormation(loadedConfig.config, loadedConfig.path, agentId, sessionKey)
       : undefined;
     const identityFormation = pending && claimIdentityFormation(agentId, sessionKey) ? pending : undefined;
+    // With `stream: true` the reply goes out as the model writes it (#209): OpenAI-style chunks,
+    // through a filter that holds back what could still be a proposal block, so what is shown
+    // is the start of what is stored. The stored reply is then every part the model wrote
+    // (text before a tool call included), not only its last message.
+    const live = input.stream === true ? openAiLiveStream(res, { id: `chatcmpl-${randomUUID()}`, model }) : undefined;
+    const shown = new ReplyStreamFilter();
+    const failStream = (): void => {
+      // Some of the reply is already on the client's screen: it stays, and a line says it isn't the whole answer.
+      live!.write(`${shown.shown ? "\n\n" : ""}${STREAM_STOPPED_NOTE}`);
+      live!.end();
+    };
     let routed: Awaited<ReturnType<typeof runConfiguredRoute>>;
     try {
-      routed = await runConfiguredRoute({ sessionKey, agentId, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model }, identityFormation });
+      routed = await runConfiguredRoute({
+        sessionKey,
+        agentId,
+        audience,
+        config: loadedConfig.config,
+        configPath: loadedConfig.path,
+        metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}) },
+        identityFormation,
+        ...(live
+          ? {
+              onReplyStream: (event: ReplyStreamEvent) => {
+                if (event.type === "break") shown.segmentBreak();
+                else live.write(shown.push(event.text));
+              },
+            }
+          : {}),
+      });
     } catch (error) {
       if (identityFormation) releaseIdentityFormation(agentId);
+      if (live?.started) {
+        console.error(`[mindstone] [chat] the turn failed after part of the reply was streamed: ${error instanceof Error ? error.message : String(error)}`);
+        failStream();
+        return;
+      }
       throw error;
     }
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
-    if (routed.routed && routed.status === 200 && input.stream === true) {
-      // OpenAI-compatible server-sent events. LibreChat (and the openai/langchain clients generally)
-      // send `stream: true` unconditionally and cannot parse a plain chat.completion body, so a
-      // streaming client gets the routed answer as one content chunk, a stop chunk, and [DONE].
-      // Token-level deltas from the runner's stream are a follow-up; the wire format is final.
+    if (live && routed.routed && routed.status === 200) {
       const routedBody = routed.body as { entry?: TranscriptEntry; runId?: string };
-      sendOpenAiStream(res, {
-        id: `chatcmpl-${routedBody.runId ?? Date.now().toString(36)}`,
-        model,
-        content: routedBody.entry?.text ?? "",
-      });
+      // What is left of the stored reply: held-back text, and any note the gateway added.
+      live.write(shown.finish(routedBody.entry?.text ?? ""));
+      if (shown.diverged) console.warn(`[mindstone] [chat] the streamed reply and the stored reply differ (run ${routedBody.runId ?? "unknown"}): ${shown.shown.length} characters shown, ${(routedBody.entry?.text ?? "").length} stored`);
+      live.end();
+      return;
+    }
+    if (live?.started) {
+      failStream();
       return;
     }
     if (routed.routed && routed.status === 200) {
