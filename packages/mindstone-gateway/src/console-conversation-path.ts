@@ -1,0 +1,118 @@
+/**
+ * The path of a Console conversation as the gateway last answered it (#210).
+ *
+ * A client that keeps the conversation itself (the Console) sends it whole on
+ * every turn. When the user regenerates a reply or edits an earlier message,
+ * the next request holds fewer turns than the agent's session does, and the
+ * session has to go back to where the request's conversation ends.
+ *
+ * Knowing that turns were taken back needs more than the user's messages: a
+ * client that trims a long conversation, or sends only its newest message,
+ * also sends fewer. So the gateway keeps, for each conversation, exactly what
+ * it last answered: every user message and every reply, in order, as hashes.
+ * Turns were taken back only when a request's history is that path's exact
+ * start, replies included, and stops short of its end. A trimmed window can't
+ * be that: it starts somewhere else.
+ *
+ * Kept in `<dataDir>/console/paths/<hash of the session key>.json` (0600).
+ * Only hashes are stored: the text is in the transcript.
+ */
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type ConversationPathEntry = { role: "user" | "assistant"; hash: string };
+
+/** The most entries kept for one conversation; a longer one keeps its newest part and is then never matched from its start. */
+const MAX_PATH_ENTRIES = 4000;
+
+/** What stands for a message: a sha256 of its trimmed text. */
+export function conversationTextHash(text: string): string {
+  return createHash("sha256").update(text.trim()).digest("hex");
+}
+
+export function conversationPathFile(dataDir: string, sessionKey: string): string {
+  return `${dataDir}/console/paths/${createHash("sha256").update(sessionKey).digest("hex").slice(0, 40)}.json`;
+}
+
+function isEntry(value: unknown): value is ConversationPathEntry {
+  const entry = value as ConversationPathEntry | null;
+  return typeof entry === "object" && entry !== null && (entry.role === "user" || entry.role === "assistant") && typeof entry.hash === "string" && /^[0-9a-f]{64}$/.test(entry.hash);
+}
+
+/** The stored path; undefined when there is none or it can't be read (then nothing is ever taken back). */
+export function readConversationPath(dataDir: string, sessionKey: string): ConversationPathEntry[] | undefined {
+  const file = conversationPathFile(dataDir, sessionKey);
+  if (!existsSync(file)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf-8")) as { sessionKey?: unknown; complete?: unknown; path?: unknown };
+    if (parsed.sessionKey !== sessionKey || parsed.complete !== true || !Array.isArray(parsed.path) || !parsed.path.every(isEntry)) return undefined;
+    return parsed.path;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Records the path the gateway just answered. A path cut to its newest part is marked, and is not matched again. */
+export function writeConversationPath(dataDir: string, sessionKey: string, path: readonly ConversationPathEntry[]): void {
+  const file = conversationPathFile(dataDir, sessionKey);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.tmp`;
+  const complete = path.length <= MAX_PATH_ENTRIES;
+  try {
+    writeFileSync(temp, `${JSON.stringify({ sessionKey, complete, path: complete ? path : path.slice(-MAX_PATH_ENTRIES) })}\n`, { mode: 0o600 });
+    chmodSync(temp, 0o600);
+    renameSync(temp, file);
+  } catch (error) {
+    try { unlinkSync(temp); } catch { /* nothing to remove */ }
+    throw error;
+  }
+}
+
+/**
+ * A request's messages as path entries. System and developer messages are not
+ * part of the path. Undefined when a message has another role (a tool
+ * message, say): such a history is never compared.
+ */
+export function conversationEntries(
+  records: ReadonlyArray<Record<string, unknown>>,
+  textOf: (content: unknown) => string | undefined,
+): ConversationPathEntry[] | undefined {
+  const entries: ConversationPathEntry[] = [];
+  for (const record of records) {
+    const role = record.role;
+    if (role === "system" || role === "developer") continue;
+    if (role !== "user" && role !== "assistant" && role !== undefined) return undefined;
+    entries.push({ role: role === "assistant" ? "assistant" : "user", hash: conversationTextHash(textOf(record.content) ?? "") });
+  }
+  return entries;
+}
+
+/**
+ * The user messages that were taken back, oldest first, or undefined when
+ * none were. They were only when:
+ * - the new turn is one user message;
+ * - the request's history is the exact start of the stored path, replies
+ *   included, ends on a reply (or is empty), and the path goes on from there
+ *   with a user message;
+ * - and, for an empty history, the new message is the conversation's first
+ *   message again (the first reply regenerated). Any other request with no
+ *   history says nothing about the session: a caller may send only its newest
+ *   message, or a summary in place of the history.
+ */
+export function turnsTakenBack(
+  stored: readonly ConversationPathEntry[] | undefined,
+  history: readonly ConversationPathEntry[] | undefined,
+  newTurn: readonly ConversationPathEntry[] | undefined,
+): string[] | undefined {
+  if (!stored || !history || !newTurn || newTurn.length !== 1 || newTurn[0]!.role !== "user") return undefined;
+  if (history.length >= stored.length) return undefined;
+  for (let index = 0; index < history.length; index += 1) {
+    if (history[index]!.role !== stored[index]!.role || history[index]!.hash !== stored[index]!.hash) return undefined;
+  }
+  if (history.length > 0 && history[history.length - 1]!.role !== "assistant") return undefined;
+  const next = stored[history.length]!;
+  if (next.role !== "user") return undefined;
+  if (history.length === 0 && next.hash !== newTurn[0]!.hash) return undefined;
+  return stored.slice(history.length).filter((entry) => entry.role === "user").map((entry) => entry.hash);
+}

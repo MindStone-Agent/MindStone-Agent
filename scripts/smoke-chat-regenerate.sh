@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Regenerate and edit smoke (#210): a Console conversation is sent whole every turn. When it holds
-# fewer turns than the session does, the user took turns back, and the next reply is written from
-# where the conversation ends, not on top of the turns that were taken back.
+# Regenerate and edit smoke (#210): a Console conversation is sent whole every turn. When the request's
+# history is the exact start of what the gateway last answered, replies included, and stops short of
+# its end, the later turns were taken back, and the next reply is written from where the request's
+# conversation ends, not on top of the turns that were taken back.
 #   - regenerate (the same question again, the old reply gone): the model sees the question once
-#     and none of the old reply
+#     and none of the old reply; the next turn follows the new reply
 #   - edit an earlier message: the model sees the conversation up to the edit, then the new text
-#   - regenerate the first message of a conversation
-#   - an ordinary next turn, a repeated question asked on purpose, and a client that holds a
-#     different history (it trims a long conversation itself) leave the session as it is
-#   - a call with no conversation id is never rewound
+#   - regenerate the first reply of a conversation
+#   - a rewind is written to the transcript and the log
+#   - nothing is taken back, and no turn leaves the model's context, for: an ordinary next turn; a
+#     question repeated on purpose; a client that trims its window to the last reply and the new
+#     message; a summary in place of the history; a caller that sends only its newest message; a
+#     conversation of repeated messages with a trimmed window; a reply the client holds in other
+#     words; two user messages in a row; a different history; an edited first message; a call with
+#     no conversation id, even one whose body names the gateway's own rewind key
 # A stub OpenAI-compatible provider on base+52 records what the model is sent; the gateway is on base+51.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,31 +40,76 @@ STUB_LOG="${TEMP_RUNTIME}/stub.log"
 mkdir -p "${TEMP_RUNTIME}/stub-pi-agent" "${TEMP_RUNTIME}/work"
 fail() { echo "FAIL: $*" >&2; tail -n 20 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
 
-# The rule on its own.
-node --input-type=module <<'JS' || fail "the rewind rule"
-import { piSessionRewindPoint, piSessionUserTextHash as h, rewindPiSessionToClientHistory } from "./packages/mindstone-gateway/dist/pi-session-executor.js";
-const user = (id, parentId, text) => ({ id, parentId, type: "message", message: { role: "user", content: [{ type: "text", text }] } });
-const reply = (id, parentId, text) => ({ id, parentId, type: "message", message: { role: "assistant", content: [{ type: "text", text }] } });
-const branch = [user("u1", null, "one"), reply("a1", "u1", "r1"), { id: "x", parentId: "a1", type: "custom" }, user("u2", "x", " two "), reply("a2", "u2", "r2"), user("u3", "a2", "three"), reply("a3", "u3", "r3")];
+# The rules on their own.
+node --input-type=module <<'JS' || fail "the rewind rules"
+import { conversationEntries, conversationTextHash as h, readConversationPath, turnsTakenBack, writeConversationPath } from "./packages/mindstone-gateway/dist/console-conversation-path.js";
+import { piSessionRewindPoint, piSessionUserTextHash, rewindPiSession } from "./packages/mindstone-gateway/dist/pi-session-executor.js";
+import { requestBodyMetadata } from "./packages/mindstone-gateway/dist/index.js";
+import fs from "node:fs";
+import os from "node:os";
 const bad = [];
 const is = (label, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) bad.push(label + ": " + JSON.stringify(got)); };
-is("the whole conversation", piSessionRewindPoint(branch, [h("one"), h("two"), h("three")]), { rewind: false });
-is("regenerate the last reply", piSessionRewindPoint(branch, [h("one"), h("two")]), { rewind: true, leafId: "a2", droppedUserTurns: 1 });
-is("edit the second message", piSessionRewindPoint(branch, [h("one")]), { rewind: true, leafId: "x", droppedUserTurns: 2 });
-is("regenerate the first message", piSessionRewindPoint(branch, []), { rewind: true, leafId: null, droppedUserTurns: 3 });
-is("a different history", piSessionRewindPoint(branch, [h("one"), h("other")]), { rewind: false });
-is("a client that trimmed the start", piSessionRewindPoint(branch, [h("two")]), { rewind: false });
-is("more than the session holds", piSessionRewindPoint(branch, [h("one"), h("two"), h("three"), h("four")]), { rewind: false });
-is("an empty session", piSessionRewindPoint([], []), { rewind: false });
-// Applied to a session: the leaf moves to the entry before the first turn taken back, or to the start.
+const U = (text) => ({ role: "user", hash: h(text) });
+const A = (text) => ({ role: "assistant", hash: h(text) });
+// What the gateway last answered: three turns.
+const stored = [U("one"), A("r1"), U("two"), A("r2"), U("three"), A("r3")];
+is("the whole conversation, next turn", turnsTakenBack(stored, stored, [U("four")]), undefined);
+is("regenerate the last reply", turnsTakenBack(stored, stored.slice(0, 4), [U("three")]), [h("three")]);
+is("edit the last message", turnsTakenBack(stored, stored.slice(0, 4), [U("three, edited")]), [h("three")]);
+is("edit the second message", turnsTakenBack(stored, stored.slice(0, 2), [U("two, edited")]), [h("two"), h("three")]);
+is("regenerate the first reply", turnsTakenBack(stored, [], [U("one")]), [h("one"), h("two"), h("three")]);
+is("no history and another message (only the newest sent, a summary, an edited first message)", turnsTakenBack(stored, [], [U("four")]), undefined);
+is("a window trimmed to the last reply", turnsTakenBack(stored, [A("r3")], [U("four")]), undefined);
+is("a window trimmed to the last two turns", turnsTakenBack(stored, stored.slice(2), [U("four")]), undefined);
+is("the same user messages with a reply in other words", turnsTakenBack(stored, [U("one"), A("r1 reworded"), U("two"), A("r2")], [U("three")]), undefined);
+is("a history that stops on a user message", turnsTakenBack(stored, stored.slice(0, 3), [U("three")]), undefined);
+// A path that holds two user messages in a row (they were sent as one turn): a history that stops between them takes nothing back.
+is("a history that stops on a user message, before another", turnsTakenBack([U("a"), U("b"), A("r")], [U("a")], [U("b")]), undefined);
+is("two user messages as one turn", turnsTakenBack(stored, stored.slice(0, 4), [U("three"), U("four")]), undefined);
+is("more than was answered", turnsTakenBack(stored, [...stored, U("x"), A("y")], [U("z")]), undefined);
+is("nothing stored", turnsTakenBack(undefined, [], [U("one")]), undefined);
+is("a history that could not be read", turnsTakenBack(stored, undefined, [U("three")]), undefined);
+// Repeated messages: a trimmed window can't pass for the start, because the replies differ.
+const same = [U("continue"), A("r10"), U("continue"), A("r11"), U("continue"), A("r12"), U("continue"), A("r13")];
+is("repeated messages, trimmed window", turnsTakenBack(same, same.slice(4), [U("continue")]), undefined);
+// A request's messages as entries: system text is not part of the path; another role stops the comparison.
+const text = (content) => typeof content === "string" ? content : undefined;
+is("entries", conversationEntries([{ role: "system", content: "s" }, { role: "user", content: " one " }, { role: "assistant", content: "r1" }, { content: "two" }], text), [U("one"), A("r1"), U("two")]);
+is("a tool message", conversationEntries([{ role: "user", content: "one" }, { role: "tool", content: "x" }], text), undefined);
+// The stored path: written 0600, read back, and unreadable for another session key or a damaged file.
+const dir = fs.mkdtempSync(os.tmpdir() + "/path-");
+writeConversationPath(dir, "agent:console:console:u:c1", stored);
+is("read back", readConversationPath(dir, "agent:console:console:u:c1"), stored);
+is("another conversation", readConversationPath(dir, "agent:console:console:u:c2"), undefined);
+const file = fs.readdirSync(dir + "/console/paths").map((name) => dir + "/console/paths/" + name)[0];
+is("mode", (fs.statSync(file).mode & 0o777).toString(8), "600");
+if (fs.readFileSync(file, "utf8").includes("three")) bad.push("the stored path holds text, not only hashes");
+fs.writeFileSync(file, "{ not json");
+is("a damaged file", readConversationPath(dir, "agent:console:console:u:c1"), undefined);
+fs.rmSync(dir, { recursive: true });
+// The session side: it moves only when its last user messages are exactly the ones named.
+const user = (id, parentId, content) => ({ id, parentId, type: "message", message: { role: "user", content: [{ type: "text", text: content }] } });
+const reply = (id, parentId, content) => ({ id, parentId, type: "message", message: { role: "assistant", content: [{ type: "text", text: content }] } });
+const branch = [user("u1", null, "one"), reply("a1", "u1", "r1"), { id: "x", parentId: "a1", type: "custom" }, user("u2", "x", " two "), reply("a2", "u2", "r2"), user("u3", "a2", "three"), reply("a3", "u3", "r3")];
+const ph = piSessionUserTextHash;
+is("session: last turn", piSessionRewindPoint(branch, [ph("three")]), { rewind: true, leafId: "a2", droppedUserTurns: 1 });
+is("session: last two turns", piSessionRewindPoint(branch, [ph("two"), ph("three")]), { rewind: true, leafId: "x", droppedUserTurns: 2 });
+is("session: every turn", piSessionRewindPoint(branch, [ph("one"), ph("two"), ph("three")]), { rewind: true, leafId: null, droppedUserTurns: 3 });
+is("session: not its last turns", piSessionRewindPoint(branch, [ph("two")]), { rewind: false });
+is("session: turns it does not hold", piSessionRewindPoint(branch, [ph("other"), ph("three")]), { rewind: false });
+is("session: more turns than it holds", piSessionRewindPoint(branch, [ph("zero"), ph("one"), ph("two"), ph("three")]), { rewind: false });
+is("session: nothing named", piSessionRewindPoint(branch, []), { rewind: false });
 const manager = (entries) => { const calls = []; return { calls, getBranch: () => entries, branch: (id) => calls.push("branch " + id), resetLeaf: () => calls.push("reset") }; };
-let m = manager(branch);
-is("applied: regenerate the last reply", [rewindPiSessionToClientHistory(m, [h("one"), h("two")]), m.calls], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"]]);
+let m = manager(branch); let told = [];
+is("applied: last turn", [rewindPiSession(m, { userHashes: [ph("three")], onRewound: (n) => told.push(n) }), m.calls, told], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"], [1]]);
 m = manager(branch);
-is("applied: regenerate the first message", [rewindPiSessionToClientHistory(m, []), m.calls], [{ rewound: true, droppedUserTurns: 3 }, ["reset"]]);
+is("applied: every turn", [rewindPiSession(m, { userHashes: [ph("one"), ph("two"), ph("three")] }), m.calls], [{ rewound: true, droppedUserTurns: 3 }, ["reset"]]);
 m = manager(branch);
-is("applied: nothing taken back", [rewindPiSessionToClientHistory(m, [h("one"), h("two"), h("three")]), m.calls], [{ rewound: false, droppedUserTurns: 0 }, []]);
-for (const notHashes of [undefined, "x", ["one"], [h("one"), 2]]) { m = manager(branch); is("applied: not a list of hashes", [rewindPiSessionToClientHistory(m, notHashes), m.calls], [{ rewound: false, droppedUserTurns: 0 }, []]); }
+is("applied: a callback that throws", [rewindPiSession(m, { userHashes: [ph("three")], onRewound: () => { throw new Error("x"); } }), m.calls], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"]]);
+for (const notARequest of [undefined, "x", [ph("three")], { userHashes: "x" }, { userHashes: ["three"] }, { userHashes: [ph("three"), 2] }]) { m = manager(branch); is("applied: not a rewind request", [rewindPiSession(m, notARequest), m.calls], [{ rewound: false, droppedUserTurns: 0 }, []]); }
+// A request body can't carry the gateway's own keys.
+is("body metadata", requestBodyMetadata({ model: "m", __mindstoneRewind: { userHashes: [] }, __mindstoneFinalTextOnly: true, agentId: "a" }), { model: "m", agentId: "a" });
+is("no body metadata", requestBodyMetadata("x"), undefined);
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("rule checks passed");
 JS
@@ -107,50 +157,135 @@ if (!result.wrote) { console.error("could not register the stub provider: " + re
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 
-# say CONVERSATION MESSAGES_JSON: one turn as the Console sends it (the whole conversation), prints the status.
-say() {
-  local headers=(-H 'Content-Type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin')
-  [[ -n "$1" ]] && headers+=(-H "x-mindstone-conversation-id: $1")
-  curl -s --max-time 60 -o "${TEMP_RUNTIME}/reply.json" -w '%{http_code}' "${headers[@]}" -d '{"model":"mindstone/default","messages":'"$2"'}' "${URL}/v1/chat/completions"
+# The conversations, driven as the Console drives them: each request carries what the client holds.
+URL="${URL}" STUB_LOG="${STUB_LOG}" node --input-type=module <<'JS' || fail "a conversation (see above)"
+import fs from "node:fs";
+const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
+const U = (content) => ({ role: "user", content });
+const A = (content) => ({ role: "assistant", content });
+// One turn: sends the messages, returns the reply and what the model was sent (user and assistant messages).
+async function turn(label, conversation, messages, options = {}) {
+  const headers = { "content-type": "application/json", "x-mindstone-user-id": options.user ?? "smoke-admin", "x-mindstone-user-role": options.role ?? "admin" };
+  if (conversation) headers["x-mindstone-conversation-id"] = conversation;
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: AbortSignal.timeout(60000) });
+  const body = await response.json();
+  if (response.status !== 200) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
+  const saw = JSON.parse(fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").at(-1));
+  return { reply: body.choices[0].message.content, saw };
 }
-ok() { [[ "$(say "$1" "$2")" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "$3 was not answered"; }; }
-# saw EXPECTED_JSON LABEL: the last request the model was sent is exactly these user and assistant messages.
-saw() { node -e 'const rows = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n"); const got = rows.at(-1); const want = JSON.stringify(JSON.parse(process.argv[2])); if (got !== want) { console.error("the model was sent\n  " + got + "\nnot\n  " + want); process.exit(1); }' "${STUB_LOG}" "$1" || fail "$2"; }
+const expect = (label, saw, want) => { const w = want.map((m) => m.role + ":" + m.content); if (JSON.stringify(saw) !== JSON.stringify(w)) fail(label + ": the model was sent\n  " + JSON.stringify(saw) + "\nnot\n  " + JSON.stringify(w)); };
 
-# A conversation of two turns.
-ok conv-a '[{"role":"user","content":"What is the capital of France?"}]' "turn 1"
-saw '["user:What is the capital of France?"]' "turn 1"
-ok conv-a '[{"role":"user","content":"What is the capital of France?"},{"role":"assistant","content":"reply 1 to: What is the capital of France?"},{"role":"user","content":"And of Spain?"}]' "turn 2"
-saw '["user:What is the capital of France?","assistant:reply 1 to: What is the capital of France?","user:And of Spain?"]' "turn 2: an ordinary next turn adds to the session"
+// --- Conversation A: two turns, then the things a user does to them.
+const u1 = U("What is the capital of France?"), u2 = U("And of Spain?");
+let t = await turn("turn 1", "conv-a", [u1]);
+expect("turn 1", t.saw, [u1]);
+const a1 = A(t.reply);
+t = await turn("turn 2", "conv-a", [u1, a1, u2]);
+expect("an ordinary next turn adds to the session", t.saw, [u1, a1, u2]);
+const a2old = A(t.reply);
+// Regenerate turn 2: the conversation without the old reply, ending in the same question.
+t = await turn("regenerate", "conv-a", [u1, a1, u2]);
+expect("regenerate: the question once, none of the old reply", t.saw, [u1, a1, u2]);
+const a2 = A(t.reply);
+if (a2.content === a2old.content) fail("control: the regenerated reply is the old reply; the stub should number its replies");
+// The next turn follows the regenerated reply.
+const u3 = U("Thanks.");
+t = await turn("after a regenerate", "conv-a", [u1, a1, u2, a2, u3]);
+expect("after a regenerate the conversation continues from the new reply", t.saw, [u1, a1, u2, a2, u3]);
+const a3 = A(t.reply);
+// Edit the second message: everything from it on is taken back.
+const u2e = U("And of Portugal?");
+t = await turn("edit", "conv-a", [u1, a1, u2e]);
+expect("edit: the conversation up to the edit, then the new text", t.saw, [u1, a1, u2e]);
+const a2e = A(t.reply);
+// The older reply is shown again in the client, and the user continues from it. The session is on
+// the edited branch; the request does not match what was last answered, so nothing is taken back
+// and the turn is added where the session is. (Known limit: the model does not see the older branch.)
+t = await turn("continue from the older branch", "conv-a", [u1, a1, u2, a2, u3, a3, U("One more.")]);
+expect("continuing from an older branch takes nothing back", t.saw, [u1, a1, u2e, a2e, U("One more.")]);
+const aMore = A(t.reply);
+// What the client held is now what was last answered, so regenerating that reply works again.
+t = await turn("regenerate on the older branch", "conv-a", [u1, a1, u2, a2, u3, a3, U("One more.")]);
+expect("a regenerate after that leaves only the turn it replaces", t.saw, [u1, a1, u2e, a2e, U("One more.")]);
 
-# Regenerate turn 2: the Console sends the conversation without the old reply, ending in the same question.
-ok conv-a '[{"role":"user","content":"What is the capital of France?"},{"role":"assistant","content":"reply 1 to: What is the capital of France?"},{"role":"user","content":"And of Spain?"}]' "regenerating turn 2"
-saw '["user:What is the capital of France?","assistant:reply 1 to: What is the capital of France?","user:And of Spain?"]' "regenerate: the model should see the question once and none of the old reply"
+// --- Conversation F: regenerate the first reply.
+const f1 = U("Name a colour.");
+t = await turn("first", "conv-f", [f1]);
+t = await turn("regenerate the first reply", "conv-f", [f1]);
+expect("regenerate of the first reply: the message alone", t.saw, [f1]);
+// An edited first message is not told apart from a caller that sends only its newest message: added, not taken back.
+const f1a = A(t.reply);
+t = await turn("edited first message", "conv-f", [U("Name a shape.")]);
+expect("an edited first message is added (known limit)", t.saw, [f1, f1a, U("Name a shape.")]);
 
-# The regenerated reply is the conversation now: the next turn follows it, not the reply that was replaced.
-ok conv-a '[{"role":"user","content":"What is the capital of France?"},{"role":"assistant","content":"reply 1 to: What is the capital of France?"},{"role":"user","content":"And of Spain?"},{"role":"assistant","content":"reply 3 to: And of Spain?"},{"role":"user","content":"Thanks."}]' "the turn after a regenerate"
-saw '["user:What is the capital of France?","assistant:reply 1 to: What is the capital of France?","user:And of Spain?","assistant:reply 3 to: And of Spain?","user:Thanks."]' "after a regenerate the conversation continues from the new reply"
+// --- What must never take a turn out of the model's context. Each starts from three answered turns.
+async function three(conversation, texts = ["one", "two", "three"], options = {}) {
+  const held = [];
+  for (const text of texts) { held.push(U(text)); const r = await turn(conversation + " setup", conversation, [...held], options); held.push(A(r.reply)); }
+  return held;
+}
+let held = await three("conv-trim");
+t = await turn("trimmed window", "conv-trim", [held[5], U("four")]);
+expect("a window trimmed to the last reply and the new message", t.saw, [...held, U("four")]);
 
-# Edit the second message: the conversation up to the first reply, then the new text.
-ok conv-a '[{"role":"user","content":"What is the capital of France?"},{"role":"assistant","content":"reply 1 to: What is the capital of France?"},{"role":"user","content":"And of Portugal?"}]' "an edited second message"
-saw '["user:What is the capital of France?","assistant:reply 1 to: What is the capital of France?","user:And of Portugal?"]' "edit: the model should see the conversation up to the edit, then the new text"
+held = await three("conv-summary");
+t = await turn("summary", "conv-summary", [{ role: "system", content: "Summary of the conversation so far." }, U("four")]);
+expect("a summary in place of the history", t.saw, [...held, U("four")]);
 
-# Regenerate the first message of the conversation.
-ok conv-a '[{"role":"user","content":"What is the capital of France?"}]' "regenerating the first message"
-saw '["user:What is the capital of France?"]' "regenerate of the first message: the model should see it alone"
+// A caller that sends only its newest message, with the header.
+let only = [];
+for (const text of ["first", "second", "third"]) { t = await turn("only the newest", "conv-newest", [U(text)]); only.push(U(text)); expect("a caller that sends only its newest message (" + text + ")", t.saw, [...only]); only.push(A(t.reply)); }
 
-# A repeated question asked on purpose is a new turn.
-ok conv-b '[{"role":"user","content":"ping"}]' "conversation b, turn 1"
-ok conv-b '[{"role":"user","content":"ping"},{"role":"assistant","content":"reply 7 to: ping"},{"role":"user","content":"ping"}]' "conversation b, the same question again"
-saw '["user:ping","assistant:reply 7 to: ping","user:ping"]' "a question repeated on purpose is a new turn"
+held = await three("conv-repeat", ["continue", "continue", "continue", "continue"]);
+t = await turn("repeated messages, trimmed", "conv-repeat", [...held.slice(4), U("continue")]);
+expect("repeated messages with a trimmed window", t.saw, [...held, U("continue")]);
 
-# A client that holds a different history (it dropped the start of a long conversation) changes nothing.
-ok conv-b '[{"role":"user","content":"something else entirely"},{"role":"assistant","content":"x"},{"role":"user","content":"next"}]' "a client with a different history"
-saw '["user:ping","assistant:reply 7 to: ping","user:ping","assistant:reply 8 to: ping","user:next"]' "a different history must not rewind the session"
+held = await three("conv-reworded");
+t = await turn("reworded reply", "conv-reworded", [held[0], A(held[1].content + " (as the client shows it)"), held[2], held[3], U("three")]);
+expect("a reply the client holds in other words", t.saw, [...held, U("three")]);
 
-# No conversation id: a caller that sends only its newest message keeps its session.
-ok '' '[{"role":"user","content":"first"}]' "a call with no conversation id"
-ok '' '[{"role":"user","content":"second"}]' "a second call with no conversation id"
-saw '["user:first","assistant:reply 10 to: first","user:second"]' "a caller with no conversation id must not be rewound"
+held = await three("conv-two");
+t = await turn("two user messages", "conv-two", [held[0], held[1], held[2], held[3], held[4], U("four")]);
+if (t.saw.filter((m) => m.startsWith("assistant:")).length < 2 || !t.saw.includes("user:one") || !t.saw.includes("user:two")) fail("two user messages in a row took turns out of the context: " + JSON.stringify(t.saw));
 
-echo "PASS: a regenerated reply and an edited message continue from where the conversation ends (the model sees the question once, none of the replaced reply); the first message can be regenerated; an ordinary turn, a repeated question, a different history and a call with no conversation id leave the session as it is"
+held = await three("conv-other");
+t = await turn("different history", "conv-other", [U("something else entirely"), A("x"), U("next")]);
+expect("a different history", t.saw, [...held, U("next")]);
+
+held = await three("conv-again", ["ping"]);
+t = await turn("repeated on purpose", "conv-again", [...held, U("ping")]);
+expect("a question repeated on purpose is a new turn", t.saw, [...held, U("ping")]);
+
+// A regular user's conversation is taken back the same way, in their own session.
+held = await three("conv-user", ["alpha", "beta"], { user: "smoke-user", role: "user" });
+t = await turn("a regular user regenerates", "conv-user", held.slice(0, 3), { user: "smoke-user", role: "user" });
+expect("a regular user's regenerate", t.saw, held.slice(0, 3));
+
+// No conversation id: never taken back, whatever the body says. These calls share the owner's one session.
+// The same message sent twice is two turns, not a regenerate.
+const none = [];
+t = await turn("no conversation id, a message", "", [U("again")], { user: "smoke-plain" });
+none.push(U("again"), A(t.reply));
+t = await turn("no conversation id, the same message", "", [U("again")], { user: "smoke-plain" });
+expect("a repeated message with no conversation id is a new turn", t.saw, [...none, U("again")]);
+none.push(U("again"), A(t.reply));
+for (const text of ["first", "second"]) { t = await turn("no conversation id", "", [U(text)], { user: "smoke-plain" }); none.push(U(text)); none.push(A(t.reply)); }
+const sha = async (text) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))).map((b) => b.toString(16).padStart(2, "0")).join("");
+t = await turn("a body that names the gateway key", "", [U("third")], { user: "smoke-plain", metadata: { __mindstoneRewind: { userHashes: [await sha("first"), await sha("second")] } } });
+expect("a caller can't ask for a rewind through the request body", t.saw, [...none, U("third")]);
+console.log("conversation checks passed");
+JS
+
+# A rewind is written down: one transcript event for each, and a log line.
+REWINDS="$(grep -rl '"event":"conversation_rewound"\|"event": "conversation_rewound"' "${TEMP_RUNTIME}/mindstone" 2>/dev/null | wc -l | tr -d ' ')"
+[[ "${REWINDS}" -ge 1 ]] || fail "no transcript records that a conversation was taken back"
+EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conversation_rewound' {} + 2>/dev/null | grep -c '"role": \?"event"' || true)"
+[[ "${EVENTS}" == "5" ]] || fail "expected 5 rewinds in the transcripts (regenerate, edit, regenerate on the older branch, first reply, a regular user's), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
+grep -q 'conversation taken back 1 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log does not say a conversation was taken back"
+[[ "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' | wc -l | tr -d ' ')" -ge 10 ]] || fail "the conversations' paths were not recorded"
+[[ "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' -perm 600 | wc -l | tr -d ' ')" == "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' | wc -l | tr -d ' ')" ]] || fail "a recorded path is not 0600"
+grep -rq 'capital of France' "${TEMP_RUNTIME}/mindstone/console/paths" && fail "a recorded path holds the conversation's text"
+
+echo "PASS: a regenerated reply and an edited message continue from where the conversation ends (the model sees the question once, none of the replaced reply), also for the first reply and for a regular user; each is written to the transcript and the log; an ordinary turn, a repeated question, a trimmed window, a summary, only the newest message, repeated messages, a reworded reply, two user messages, a different history, an edited first message and a call with no conversation id take nothing out of the model's context"
