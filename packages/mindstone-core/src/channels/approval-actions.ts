@@ -293,8 +293,19 @@ export function approveProposedAction(
       queuingBy: { pid: process.pid, host: hostname() },
     });
     const queue = new ConnectorDeliveryQueue(target.connectorId);
+    let refused = false;
     try {
-      queue.enqueueForApproval(target.message, action.id, { now: now() });
+      // Re-read under the queue lock, as a repair does: still this approval, still "queuing". An
+      // approval undone or decided again while this one waited for the lock queues nothing (#91).
+      refused = Boolean(
+        queue.enqueueForApproval(target.message, action.id, {
+          now: now(),
+          stillApproved: () => {
+            const current = store.get(decided.id);
+            return current?.status === "approved" && current.queueState === "queuing" && current.decidedAt === decided.decidedAt;
+          },
+        }).refused,
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       let undone = false;
@@ -319,6 +330,14 @@ export function approveProposedAction(
         undone
           ? "the connector's delivery queue is busy or unreadable; the action is pending again, approve it once the queue is free"
           : "the connector's delivery queue is busy or unreadable, and the approval could not be undone (it changed meanwhile); check the action",
+      );
+    }
+    if (refused) {
+      throw new ApprovalActionError(
+        `${action.id} changed while it was being queued (undone or decided again); nothing was queued. Check it with mindstone approvals show ${action.id}`,
+        "changed",
+        409,
+        `${action.id} changed while it was being queued (undone or decided again); nothing was queued`,
       );
     }
     store.markQueued(decided.id, decided.decidedAt);
