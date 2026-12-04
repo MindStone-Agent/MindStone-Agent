@@ -3448,6 +3448,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       return false;
     };
+    // Called when this request has finished with what it listed: its handler has returned or thrown.
+    let listingHandled: () => void = () => undefined;
     // The server's tools as it lists them now, asked with its stored secret.
     const listLive = async (server: McpServerEntry): Promise<McpTool[] | undefined> => {
       const address = parseEnterpriseUrl(server.url, "url", { allowPrivateHosts });
@@ -3488,9 +3490,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         if (res.destroyed) throw new McpRegistryError("the request was given up before its turn came", "abandoned", 408);
         return mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
       };
+      // Its place is kept until the response has closed AND this handler is done with the tools: a
+      // request given up while its listing runs closes at once, and still builds its answer from them.
+      const handled = new Promise<void>((resolve) => {
+        listingHandled = resolve;
+      });
+      const held = (): Promise<unknown> => Promise.all([answered, handled]);
       const turn = mcpListingQueue.then(list, list);
       mcpListingQueue = turn
-        .then(() => answered, () => answered)
+        .then(held, held)
         .then(() => {
           mcpListingsHeld -= 1;
         });
@@ -3623,6 +3631,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       });
     } catch (error) {
       if (!fail(error)) throw error;
+    } finally {
+      listingHandled();
     }
     return;
   }

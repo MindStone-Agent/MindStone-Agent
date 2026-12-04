@@ -109,6 +109,8 @@ require("http").createServer((req, res) => {
     // With the flag set, the first request of a session answers 404 once: the session is gone.
     if (flag("drop-session-once") && !dropped) { dropped = true; res.writeHead(404); res.end(); return; }
     if (message.method === "tools/list" && req.url === "/many") { json({ tools: many() }); return; }
+    // With the flag set, the listing is 200 tools with schemas near the recorded limit: an answer of several megabytes.
+    if (message.method === "tools/list" && flag("wide-list")) { json({ tools: Array.from({ length: 200 }, (_, i) => ({ name: "w" + i, description: "Wide.", inputSchema: { type: "object", properties: Object.fromEntries(Array.from({ length: 1400 }, (_, k) => ["k" + k, {}])) } })) }); return; }
     if (message.method === "tools/list" && !flag("refuse-list")) {
       const all = tools();
       // With the flag set, a listing takes a while, and how many are in progress at once is written down.
@@ -282,6 +284,17 @@ wait "${list_pids[@]}" || true
 expect "$(post /admin/mcp/servers/stub/discover '{}')" 200 "a listing after three that were given up"
 [[ "$(( $(grep -c 'listingsAtOnce' "${STUB_LOG}") - BEFORE_LISTINGS ))" == "2" ]] || { echo "FAIL the server was asked $(( $(grep -c 'listingsAtOnce' "${STUB_LOG}") - BEFORE_LISTINGS )) times: the first listing, the last one, and none of the three given up while they waited" >&2; exit 1; }
 rm "${STUB_FLAGS}/slow-list"
+# The queue is held until the answer has been taken, not only until the server has been heard: an admin
+# who asks for a long listing and does not read it holds the next listing back until they go (3 s here).
+touch "${STUB_FLAGS}/wide-list"
+( exec 3<>"/dev/tcp/127.0.0.1/${GATEWAY_PORT}"; printf 'POST /admin/mcp/servers/stub/discover HTTP/1.1\r\nHost: smoke\r\nAuthorization: Bearer %s\r\nx-mindstone-admin-token: %s\r\nx-mindstone-user-role: admin\r\nx-mindstone-user-id: smoke-admin\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}' "${MCP_SMOKE_TOKEN}" "${MCP_SMOKE_ADMIN_TOKEN}" >&3; sleep 3 ) &
+unread_pid=$!
+sleep 0.5
+HELD_FROM="$(date +%s)"
+expect "$(post /admin/mcp/servers/stub/discover '{}')" 200 "a listing behind one whose answer is not being read"
+(( $(date +%s) - HELD_FROM >= 2 )) || { echo "FAIL a listing did not wait for the one before it to be answered: it took $(( $(date +%s) - HELD_FROM )) s behind an answer nobody was reading for 3 s" >&2; exit 1; }
+wait "${unread_pid}" || true
+rm "${STUB_FLAGS}/wide-list"
 
 # The server changes what it says about echo: shown as changed, and the pinned text stays.
 touch "${STUB_FLAGS}/echo-changed"
