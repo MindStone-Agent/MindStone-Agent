@@ -1917,6 +1917,8 @@ async function runConfiguredRouteUncounted(input: {
     const proposalDiscipline = applyActionProposalDiscipline({
       replyText: route.result.text,
       content: route.result.content,
+      // A streamed turn's reply is every part the model wrote, a broken-off call's text and its retry's included.
+      repeatedBlocksOnce: input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true,
       sessionKey: input.sessionKey,
       agentId: input.agentId,
       origin: source?.substrate ?? "gateway",

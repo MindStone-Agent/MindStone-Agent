@@ -929,7 +929,18 @@ export type ExtractedActionProposals = {
   skill?: SkillInstallPayload;
 };
 
-export function extractActionProposals(replyText: string): ExtractedActionProposals {
+export function extractActionProposals(
+  replyText: string,
+  options: {
+    /**
+     * The reply is every part a streamed turn wrote (#209): a model call that
+     * broke off after writing a block leaves the block in the reply, and its
+     * retry writes it again. The same block twice, word for word, is then one
+     * proposal. Any other reply is read as before: each block counts.
+     */
+    repeatedBlocksOnce?: boolean;
+  } = {},
+): ExtractedActionProposals {
   const mutations: ConnectorMutationPayload[] = [];
   let memory: MemoryWritePayload | undefined;
   let persona: PersonaProposalPayload | undefined;
@@ -940,15 +951,13 @@ export function extractActionProposals(replyText: string): ExtractedActionPropos
   let skillProposalError: string | undefined;
   let skill: SkillInstallPayload | undefined;
   const split = splitProposalBlocks(replyText);
-  // The same block twice in one reply is one proposal: a model call that broke off after writing a
-  // block leaves it in the reply, and its retry writes it again (#209).
-  const seenBlocks = new Set<string>();
+  const seenBlocks = options.repeatedBlocksOnce ? new Set<string>() : undefined;
   for (const { kind: fenceKind, body } of split.blocks) {
     // An empty block is noise, not a proposal: dropped without a word, as before.
     if (!body.trim()) continue;
     const blockKey = `${fenceKind}\n${body.trim()}`;
-    if (seenBlocks.has(blockKey)) continue;
-    seenBlocks.add(blockKey);
+    if (seenBlocks?.has(blockKey)) continue;
+    seenBlocks?.add(blockKey);
     // Counted once each, whatever happens while reading it (#125 review).
     if (fenceKind === "persona") personaBlocks += 1;
     if (fenceKind === "skill") skillBlocks += 1;
@@ -1082,8 +1091,10 @@ export function applyActionProposalDiscipline(params: {
    * propose again rather than leave a card that can only be rejected.
    */
   componentCatalog?: () => PersonaComponentCatalog | undefined;
+  /** The reply is every part a streamed turn wrote: see `extractActionProposals`. */
+  repeatedBlocksOnce?: boolean;
 }): { text: string; content: unknown; events: TranscriptEntry[]; proposals: ProposedAction[] } {
-  const extracted = extractActionProposals(params.replyText);
+  const extracted = extractActionProposals(params.replyText, { repeatedBlocksOnce: params.repeatedBlocksOnce === true });
   // Sanitize content always: proposals may exist in content even when text
   // is already clean (diverging shapes), and a ~~~ or bare-fence block has
   // no "```mindstone-" to probe for (#105 review).
