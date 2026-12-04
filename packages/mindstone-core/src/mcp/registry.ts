@@ -168,10 +168,28 @@ function seenText(text: string, max: number): string {
 
 /** Field names no pinned schema may hold, at any depth. */
 const MCP_REFUSED_SCHEMA_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-/** Schema keywords that carry a regular expression: left out of a pinned schema. */
-const MCP_DROPPED_SCHEMA_KEYWORDS = new Set(["pattern", "patternProperties"]);
-/** Schema keywords whose value lists schemas by field name. */
-const MCP_SCHEMA_NAME_LISTS = new Set(["properties", "$defs", "definitions", "dependentSchemas"]);
+/**
+ * The schema keywords a pinned schema keeps, by what their value is. Any
+ * other key at a schema position is left out. A list of what to keep, not of
+ * what to remove: the checker the agent runtime uses gives a meaning to more
+ * keys than any list of bad ones would hold.
+ */
+/** One schema (an object or a boolean), or for `items` a list of them. */
+const MCP_SCHEMA_KEYWORDS_ONE = new Set(["items", "additionalProperties", "not", "if", "then", "else", "contains"]);
+/** A list of schemas. */
+const MCP_SCHEMA_KEYWORDS_LIST = new Set(["prefixItems", "anyOf", "oneOf", "allOf"]);
+/** Schemas by field name: the keys are names, never keywords, and each value must be a schema. */
+const MCP_SCHEMA_KEYWORDS_NAMED = new Set(["properties", "$defs", "definitions", "dependentSchemas"]);
+/** Plain data, kept as it is (cleaned): never read as a schema. */
+const MCP_SCHEMA_KEYWORDS_DATA = new Set(["enum", "const", "default", "examples", "required", "dependentRequired", "type"]);
+/** A string, number, boolean or null. */
+const MCP_SCHEMA_KEYWORDS_PLAIN = new Set([
+  "description", "title", "format", "$schema", "nullable", "deprecated", "readOnly", "writeOnly",
+  "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+  "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "minProperties", "maxProperties", "minContains", "maxContains",
+]);
+/** The only places a `$ref` may point: the whole schema, or one named definition. */
+const MCP_SCHEMA_REF = /^#(?:\/(?:\$defs|definitions)\/[A-Za-z0-9_.-]+)?$/;
 
 /** A server's description of a tool as it is pinned: unseen characters out, cut to the limit. The rest is the server's own words. */
 export function mcpPinnedDescription(description: string | undefined): string {
@@ -187,11 +205,20 @@ export function mcpPinnedDescription(description: string | undefined): string {
  * cleaned are refused: one would silently replace the other.
  *
  * The agent runtime checks every call's arguments against this schema inside
- * the gateway process, before the call goes out, so two more things are done:
- * - `pattern` and `patternProperties` are left out. A regular expression from
- *   a server can take minutes on one short argument, and nothing else in the
- *   gateway runs meanwhile. The server still checks its own arguments. (A
- *   field that is itself named "pattern" is kept: only the keyword goes.)
+ * the gateway process, before the call goes out, so the schema is rebuilt
+ * from what is known, not passed on with the bad parts taken out:
+ * - Only known keywords are kept, each read as what it is: a schema, a list
+ *   of schemas, schemas by field name, or plain data. Everything else is
+ *   left out. That leaves out `pattern` and `patternProperties` (a regular
+ *   expression from a server can take minutes on one short argument, and
+ *   nothing else in the gateway runs meanwhile), and keys the checker reads
+ *   as its own. The server still checks its own arguments.
+ * - Under `properties`, `$defs`, `definitions` and `dependentSchemas` the keys
+ *   are field names (a field may be named "pattern"), and each must be
+ *   described by a schema: an object or a boolean.
+ * - A `$ref` may point at the whole schema (`#`) or at one named definition
+ *   (`#/$defs/<name>`, `#/definitions/<name>`), nowhere else: a pointer
+ *   elsewhere would have a list of names, or a piece of data, read as a schema.
  * - A field named `__proto__`, `constructor` or `prototype`, anywhere, is
  *   refused: code that walks a schema by field name can reach the objects
  *   every other object is built on.
@@ -200,26 +227,65 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
   if (typeof inputSchema !== "object" || inputSchema === null || Array.isArray(inputSchema) || (inputSchema as { type?: unknown }).type !== "object") {
     throw new McpRegistryError('that tool\'s input schema is not an object schema ("type": "object")', "schema_invalid");
   }
-  // `names`: the object is a list of named schemas (`properties` and the like), so its keys are
-  // field names, not schema keywords.
-  const clean = (value: unknown, depth: number, names: boolean): unknown => {
-    if (depth > MCP_MAX_SCHEMA_DEPTH) throw new McpRegistryError("that tool's input schema is nested too deeply", "schema_invalid");
+  const refuse = (message: string): never => {
+    throw new McpRegistryError(message, "schema_invalid");
+  };
+  const isSchema = (value: unknown): boolean => typeof value === "boolean" || (typeof value === "object" && value !== null && !Array.isArray(value));
+  const deeper = (depth: number): number => {
+    if (depth >= MCP_MAX_SCHEMA_DEPTH) refuse("that tool's input schema is nested too deeply");
+    return depth + 1;
+  };
+  // The keys of one object, cleaned: none refused, no two the same.
+  const keysOf = (value: object): Array<[string, unknown]> => {
+    const seen = new Set<string>();
+    return Object.entries(value as Record<string, unknown>).map(([key, item]) => {
+      const cleanKey = seenText(key, MCP_MAX_SCHEMA_STRING_CHARS);
+      if (MCP_REFUSED_SCHEMA_KEYS.has(cleanKey)) refuse(`that tool's input schema has a field named ${cleanKey}, which can't be used`);
+      if (seen.has(cleanKey)) refuse("that tool's input schema has two fields with the same name once cleaned and cut to 300 characters");
+      seen.add(cleanKey);
+      return [cleanKey, item];
+    });
+  };
+  // Plain data: kept whole, its strings and keys cleaned. Never read as a schema.
+  const data = (value: unknown, depth: number): unknown => {
     if (typeof value === "string") return seenText(value, MCP_MAX_SCHEMA_STRING_CHARS);
-    if (Array.isArray(value)) return value.map((item) => clean(item, depth + 1, false));
-    if (typeof value === "object" && value !== null) {
-      const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-        const cleanKey = seenText(key, MCP_MAX_SCHEMA_STRING_CHARS);
-        if (MCP_REFUSED_SCHEMA_KEYS.has(cleanKey)) throw new McpRegistryError(`that tool's input schema has a field named ${cleanKey}, which can't be used`, "schema_invalid");
-        if (!names && MCP_DROPPED_SCHEMA_KEYWORDS.has(cleanKey)) continue;
-        if (Object.hasOwn(out, cleanKey)) throw new McpRegistryError("that tool's input schema has two fields with the same name once cleaned and cut to 300 characters", "schema_invalid");
-        out[cleanKey] = clean(item, depth + 1, !names && MCP_SCHEMA_NAME_LISTS.has(cleanKey));
-      }
-      return { ...out };
-    }
+    if (Array.isArray(value)) return value.map((item) => data(item, deeper(depth)));
+    if (typeof value === "object" && value !== null) return Object.fromEntries(keysOf(value).map(([key, item]) => [key, data(item, deeper(depth))]));
     return value;
   };
-  const cleaned = clean(inputSchema, 0, false) as Record<string, unknown>;
+  // Schemas by field name: every key is a name, and every value must be a schema.
+  const named = (value: object, depth: number): Record<string, unknown> =>
+    Object.fromEntries(keysOf(value).map(([key, item]) => {
+      if (!isSchema(item)) refuse(`that tool's input schema has a field, ${key.slice(0, 60)}, that is not described by a schema`);
+      return [key, schema(item, deeper(depth))];
+    }));
+  // One schema: only the keywords listed above, each read as what it is.
+  const schema = (value: unknown, depth: number): unknown => {
+    if (typeof value === "boolean") return value;
+    const out: Array<[string, unknown]> = [];
+    for (const [key, item] of keysOf(value as object)) {
+      if (key === "$ref") {
+        const ref = typeof item === "string" ? seenText(item, MCP_MAX_SCHEMA_STRING_CHARS) : "";
+        if (!MCP_SCHEMA_REF.test(ref)) refuse("that tool's input schema has a $ref that points outside its own named definitions");
+        out.push([key, ref]);
+      } else if (MCP_SCHEMA_KEYWORDS_ONE.has(key)) {
+        if (isSchema(item)) out.push([key, schema(item, deeper(depth))]);
+        else if (key === "items" && Array.isArray(item) && item.every(isSchema)) out.push([key, item.map((each) => schema(each, deeper(depth)))]);
+      } else if (MCP_SCHEMA_KEYWORDS_LIST.has(key)) {
+        if (Array.isArray(item) && item.every(isSchema)) out.push([key, item.map((each) => schema(each, deeper(depth)))]);
+      } else if (MCP_SCHEMA_KEYWORDS_NAMED.has(key)) {
+        if (typeof item === "object" && item !== null && !Array.isArray(item)) out.push([key, named(item, deeper(depth))]);
+      } else if (MCP_SCHEMA_KEYWORDS_DATA.has(key)) {
+        out.push([key, data(item, deeper(depth))]);
+      } else if (MCP_SCHEMA_KEYWORDS_PLAIN.has(key)) {
+        if (typeof item === "string") out.push([key, seenText(item, MCP_MAX_SCHEMA_STRING_CHARS)]);
+        else if (typeof item === "number" || typeof item === "boolean" || item === null) out.push([key, item]);
+      }
+      // Any other key is not part of what is pinned.
+    }
+    return Object.fromEntries(out);
+  };
+  const cleaned = schema(inputSchema, 0) as Record<string, unknown>;
   if (cleaned.type !== "object") throw new McpRegistryError('that tool\'s input schema is not an object schema ("type": "object")', "schema_invalid");
   if (Buffer.byteLength(JSON.stringify(cleaned), "utf-8") > MCP_MAX_SCHEMA_BYTES) throw new McpRegistryError("that tool's input schema is larger than 16 KiB", "schema_too_large");
   return cleaned;
@@ -305,6 +371,6 @@ export function frameMcpResult(serverId: string, toolName: string, text: string,
     `----- ${marker} begin`,
     body,
     `----- ${marker} end`,
-    ...(cut ? [`(cut to the first ${MCP_MAX_RESULT_CHARS} characters of ${text.length})`] : []),
+    ...(cut ? [`(the result had ${text.length} characters; only its first ${MCP_MAX_RESULT_CHARS} were read)`] : []),
   ].join("\n");
 }
