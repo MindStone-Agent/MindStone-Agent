@@ -11,8 +11,10 @@
 #   - the session moves only when every user message it holds is one the gateway recorded for the
 #     conversation, in order: a caller that never sends its history and says the same thing twice, a
 #     summary with a repeated answer, and a window that slides over identical turns lose nothing
-#   - a regenerate whose model call fails puts the old reply back: the next turn, and a second try
-#     at the regenerate, see the conversation as the client still holds it
+#   - a regenerate whose model call fails, answers with nothing, or whose client goes away puts the
+#     old reply back: the next turn, and a second try, see the conversation as the client holds it
+#   - an ordinary turn that fails or is stopped is recorded as asked and not answered: a client that
+#     then drops it, sends it again or regenerates it takes it back, and the model sees it once
 #   - nothing is taken back, and no turn leaves the model's context, for: an ordinary next turn; a
 #     question repeated on purpose; a client that trims its window to the last reply and the new
 #     message; a summary in place of the history; a caller that sends only its newest message; a
@@ -164,7 +166,8 @@ p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
 # The stub provider: records the user and assistant messages it is sent, and answers "reply N to: <last user text>".
-# A control file changes that: {"reply": "..."} is answered word for word, {"status": 500} fails the call.
+# A control file changes that: {"reply": "..."} is answered word for word, {"status": 500} fails the call,
+# {"waitMs": 3000} answers only after that long (and not at all if the caller has gone by then).
 STUB_CTL="${TEMP_RUNTIME}/stub.ctl"
 echo '{}' >"${STUB_CTL}"
 STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node -e '
@@ -183,10 +186,15 @@ require("http").createServer((req, res) => {
     let ctl = {}; try { ctl = JSON.parse(fs.readFileSync(process.env.STUB_CTL, "utf8")); } catch {}
     if (ctl.status) { res.writeHead(ctl.status, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "the stub was told to fail", type: "server_error" } })); return; }
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.write(chunk({ role: "assistant", content: typeof ctl.reply === "string" ? ctl.reply : "reply " + n + " to: " + last.slice(5) }, null));
-    res.write(chunk({}, "stop"));
-    res.end("data: [DONE]\n\n");
+    const said = typeof ctl.reply === "string" ? ctl.reply : "reply " + n + " to: " + last.slice(5);
+    const answer = () => {
+      if (res.destroyed) return;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk({ role: "assistant", content: said }, null));
+      res.write(chunk({}, "stop"));
+      res.end("data: [DONE]\n\n");
+    };
+    if (ctl.waitMs) setTimeout(answer, ctl.waitMs); else answer();
   });
 }).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
 stub_pid=$!
@@ -209,13 +217,28 @@ const A = (content) => ({ role: "assistant", content });
 async function turn(label, conversation, messages, options = {}) {
   const headers = { "content-type": "application/json", "x-mindstone-user-id": options.user ?? "smoke-admin", "x-mindstone-user-role": options.role ?? "admin" };
   if (conversation) headers["x-mindstone-conversation-id"] = conversation;
-  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: AbortSignal.timeout(120000) });
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
   const body = await response.json().catch(() => ({}));
   if (response.status !== 200 && !options.mayFail) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
   const saw = JSON.parse(fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").at(-1));
   return { status: response.status, reply: body.choices?.[0]?.message?.content ?? "", saw };
 }
 const ctl = (orders) => fs.writeFileSync(process.env.STUB_CTL, JSON.stringify(orders));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const calls = () => fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").filter(Boolean).length;
+// A turn whose client goes away once the model call has started.
+async function leftWaiting(label, conversation, messages) {
+  const before = calls();
+  ctl({ waitMs: 4000 });
+  const gone = new AbortController();
+  const pending = turn(label, conversation, messages, { signal: gone.signal }).then(() => "answered", () => "gone");
+  for (let i = 0; calls() === before; i += 1) { if (i > 200) fail(label + ": the model was never called"); await sleep(50); }
+  gone.abort();
+  if (await pending !== "gone") fail("control: " + label + " was answered before the client went away");
+  ctl({});
+  // The gateway has stopped the run when the conversation answers again; the next turn waits for that.
+  await sleep(300);
+}
 const expect = (label, saw, want) => { const w = want.map((m) => m.role + ":" + m.content); if (JSON.stringify(saw) !== JSON.stringify(w)) fail(label + ": the model was sent\n  " + JSON.stringify(saw) + "\nnot\n  " + JSON.stringify(w)); };
 
 // --- Conversation A: two turns, then the things a user does to them.
@@ -337,14 +360,51 @@ await turn("a regenerate that fails", "conv-fail-again", held.slice(0, 5), { may
 ctl({});
 t = await turn("the regenerate, tried again", "conv-fail-again", held.slice(0, 5));
 expect("a regenerate tried again after it failed", t.saw, held.slice(0, 5));
-// An ordinary turn that fails is not recorded as answered: the next request is compared with what the
-// client held before it, and takes nothing back.
+// A regenerate that is answered with nothing but whitespace is not an answer either.
+held = await three("conv-blank");
+ctl({ reply: " \n " });
+await turn("a regenerate answered with whitespace", "conv-blank", held.slice(0, 5), { mayFail: true });
+ctl({});
+t = await turn("the turn after a blank regenerate", "conv-blank", [...held, U("four")]);
+expect("after a regenerate answered with whitespace the old reply is still in the conversation", t.saw, [...held, U("four")]);
+// A regenerate whose client goes away while the model is working is stopped, and put back the same way.
+held = await three("conv-left");
+await leftWaiting("a regenerate the client leaves", "conv-left", held.slice(0, 5));
+t = await turn("the turn after a regenerate the client left", "conv-left", [...held, U("four")]);
+expect("after a regenerate the client left the old reply is still in the conversation", t.saw, [...held, U("four")]);
+
+// An ordinary turn that fails is recorded as asked and not answered. A client that drops it and says
+// something else takes it back: the model is not sent a question the client no longer shows.
 held = await three("conv-fail-turn");
 ctl({ status: 500 });
 await turn("a turn that fails", "conv-fail-turn", [...held, U("four")], { mayFail: true });
 ctl({});
 t = await turn("the turn after a failed turn", "conv-fail-turn", [...held, U("five")]);
-for (const message of held) if (!t.saw.includes(message.role + ":" + message.content)) fail("after a failed turn the model was not sent " + JSON.stringify(message) + ": " + JSON.stringify(t.saw));
+expect("after a failed turn that the client dropped", t.saw, [...held, U("five")]);
+// A client that sends the failed message again: the model sees it once. Then that reply is regenerated.
+held = await three("conv-fail-retry", ["one", "two"]);
+ctl({ status: 500 });
+await turn("a turn that fails", "conv-fail-retry", [...held, U("three")], { mayFail: true });
+ctl({});
+t = await turn("the failed turn, sent again", "conv-fail-retry", [...held, U("three")]);
+expect("a failed turn sent again is asked once", t.saw, [...held, U("three")]);
+t = await turn("its reply, regenerated", "conv-fail-retry", [...held, U("three")]);
+expect("a regenerate after a failed turn was sent again", t.saw, [...held, U("three")]);
+// A client that keeps the failed message on screen and goes on: nothing is taken back.
+held = await three("conv-fail-kept", ["one"]);
+ctl({ status: 500 });
+await turn("a turn that fails", "conv-fail-kept", [...held, U("two")], { mayFail: true });
+ctl({});
+t = await turn("going on with the failed message kept", "conv-fail-kept", [...held, U("two"), A(""), U("three")]);
+if (!t.saw.includes("user:two") || t.saw.at(-1) !== "user:three" || !held.every((m) => t.saw.includes(m.role + ":" + m.content))) fail("a failed message the client kept was taken out of the conversation: " + JSON.stringify(t.saw));
+// An ordinary turn the client leaves (Stop): the same. The next message, with the stopped one dropped,
+// takes it back; and regenerating after that works.
+held = await three("conv-stop", ["one", "two"]);
+await leftWaiting("a turn the client leaves", "conv-stop", [...held, U("three")]);
+t = await turn("the message after a stop", "conv-stop", [...held, U("four")]);
+expect("after a stopped turn that the client dropped", t.saw, [...held, U("four")]);
+t = await turn("its reply, regenerated", "conv-stop", [...held, U("four")]);
+expect("a regenerate after a stopped turn", t.saw, [...held, U("four")]);
 
 // A regular user's conversation is taken back the same way, in their own session.
 held = await three("conv-user", ["alpha", "beta"], { user: "smoke-user", role: "user" });
@@ -370,12 +430,15 @@ JS
 REWINDS="$(grep -rl '"event":"conversation_rewound"\|"event": "conversation_rewound"' "${TEMP_RUNTIME}/mindstone" 2>/dev/null | wc -l | tr -d ' ')"
 [[ "${REWINDS}" -ge 1 ]] || fail "no transcript records that a conversation was taken back"
 EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conversation_rewound' {} + 2>/dev/null | grep -c '"role": \?"event"' || true)"
-[[ "${EVENTS}" == "5" ]] || fail "expected 5 rewinds in the transcripts (regenerate, edit, first reply, a regenerate tried again, a regular user's), found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+# regenerate, edit, first reply, a regenerate tried again, a failed turn dropped, a failed turn sent again
+# and its regenerate, a stopped turn dropped and its regenerate, a regular user's.
+[[ "${EVENTS}" == "10" ]] || fail "expected 10 rewinds in the transcripts, found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "10" ]] || fail "expected 10 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "2" ]] || fail "expected 2 stops in the gateway log"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
 grep -q 'conversation taken back 1 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log does not say a conversation was taken back"
 [[ "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' | wc -l | tr -d ' ')" -ge 10 ]] || fail "the conversations' paths were not recorded"
 [[ "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' -perm 600 | wc -l | tr -d ' ')" == "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' | wc -l | tr -d ' ')" ]] || fail "a recorded path is not 0600"
 grep -rq 'capital of France' "${TEMP_RUNTIME}/mindstone/console/paths" && fail "a recorded path holds the conversation's text"
 
-echo "PASS: a regenerated reply and an edited message continue from where the conversation ends (the model sees the question once, none of the replaced reply), also for the first reply and for a regular user; each is written to the transcript and the log; an ordinary turn, a repeated question, a trimmed window, a summary, only the newest message, repeated messages, a reworded reply, two user messages, a different history, an edited first message, a caller that repeats itself without its history, windows over identical turns and a call with no conversation id take nothing out of the model's context; a regenerate whose model call fails puts the old reply back"
+echo "PASS: a regenerated reply and an edited message continue from where the conversation ends (the model sees the question once, none of the replaced reply), also for the first reply and for a regular user; each is written to the transcript and the log; an ordinary turn, a repeated question, a trimmed window, a summary, only the newest message, repeated messages, a reworded reply, two user messages, a different history, an edited first message, a caller that repeats itself without its history, windows over identical turns and a call with no conversation id take nothing out of the model's context; a regenerate that fails, answers with nothing or loses its client puts the old reply back; a failed or stopped turn that the client drops, sends again or regenerates is taken back and asked once"

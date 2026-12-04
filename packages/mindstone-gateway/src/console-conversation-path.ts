@@ -11,8 +11,10 @@
  * also sends fewer. So the gateway keeps, for each conversation, exactly what
  * it last answered: every user message and every reply, in order, as hashes.
  * Turns were taken back only when a request's history is that path's exact
- * start, replies included, and stops short of its end. A trimmed window can't
- * be that: it starts somewhere else.
+ * start, replies included, and stops short of its end. A trimmed window isn't
+ * that, since it starts somewhere else, unless every turn reads the same; and
+ * then the session, which must hold exactly the path's user messages, decides.
+ * A turn that was asked and not answered is recorded with an empty reply.
  *
  * Kept in `<dataDir>/console/paths/<hash of the session key>.json` (0600).
  * Only hashes are stored: the text is in the transcript.
