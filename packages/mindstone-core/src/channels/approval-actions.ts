@@ -58,8 +58,23 @@ export function approvalQueueTarget(action: ProposedAction): { connectorId: stri
   return undefined;
 }
 
-/** Whether the approve that set "queuing" is still running: the same process id alive on this host. */
-export function approverStillRunning(by: { pid: number; host: string }): boolean {
+/**
+ * How long an approve's claim on an action is believed. An approve takes
+ * seconds (it waits at most a few for the queue's lock), so a claim older
+ * than this was left by a process that is gone, whatever the checks below
+ * say: a host that was renamed since, or a process id that was reused, would
+ * otherwise look like an approve that never ends (#91).
+ */
+export const APPROVE_CLAIM_MAX_MS = 10 * 60_000;
+
+/**
+ * Whether the approve that set "queuing" is still running: the same process
+ * id alive on this host, and the claim (made when the action was decided,
+ * `claimedAt`) not older than APPROVE_CLAIM_MAX_MS.
+ */
+export function approverStillRunning(by: { pid: number; host: string }, claimedAt?: string, nowMs: number = Date.now()): boolean {
+  const at = claimedAt ? Date.parse(claimedAt) : Number.NaN;
+  if (Number.isFinite(at) && Math.abs(nowMs - at) > APPROVE_CLAIM_MAX_MS) return false;
   if (by.host !== hostname()) return true;
   if (by.pid === process.pid) return false;
   try {
@@ -164,9 +179,9 @@ export function checkApprovable(store: ApprovalStore, id: string): ApprovalCheck
   // its persona card waits or is gone (#125 review); one whose persona was
   // rejected is rejected by the approve itself.
   if (!repair && action.parentApprovalId) componentParentOrRefuse(store, action);
-  if (repair && action.queuingBy && approverStillRunning(action.queuingBy)) {
+  if (repair && action.queuingBy && approverStillRunning(action.queuingBy, action.decidedAt)) {
     throw new ApprovalActionError(
-      `an approve of ${action.id} is still running (process ${action.queuingBy.pid}); let it finish, or stop it and approve again`,
+      `an approve of ${action.id} looks to be still running (process ${action.queuingBy.pid} on ${action.queuingBy.host}); let it finish, or stop it and approve again. If it is gone, approving again works ${Math.round(APPROVE_CLAIM_MAX_MS / 60_000)} minutes after it started`,
       "approve_running",
       409,
     );

@@ -55,6 +55,15 @@ const RETRY_MAX_MS = 5 * 60_000;
  */
 const SEND_TIMEOUT_MS = 60_000;
 /**
+ * A send that still hasn't settled after this is given up on (#91): the entry
+ * is dead-lettered, with an error that says it may or may not have gone out,
+ * and nothing is held for it any more. Dead, not retried: a second send could
+ * double a message the first one delivered.
+ */
+const SEND_HARD_CAP_MS = 15 * 60_000;
+/** Waits between tries to record a send that succeeded after its timeout (#91): about a minute and a half in all. */
+const LATE_RECORD_RETRY_MS = [1_000, 2_000, 5_000, 15_000, 30_000, 30_000];
+/**
  * Delivered entries kept for status and history; older ones are pruned. An
  * entry that sends an approved action is never pruned: it is the record that
  * the approval was queued (#77 review).
@@ -65,7 +74,9 @@ const DELIVERED_KEEP = 500;
  * Sends that timed out but haven't settled, by queue file and entry id. Such
  * an entry isn't retried until its send settles, so a slow send is never
  * repeated in this process (#77 round 3); if it succeeds late, the entry is
- * recorded as delivered.
+ * recorded as delivered. The marker goes when the send's outcome is on disk:
+ * a late success that can't be recorded keeps it, so this process never sends
+ * that entry again (#91).
  */
 const sendsInFlight = new Map<string, Promise<void>>();
 
@@ -76,6 +87,19 @@ export function connectorDataDir(connectorId: string, paths?: MindStoneRuntimePa
   const resolved = paths ?? runtimePathsFromEnv();
   return join(resolved.dataDir, "connectors", connectorId);
 }
+
+export type ConnectorDrainOptions = {
+  now?: string;
+  nowMs?: number;
+  /** After this a send counts as failed and the drain moves on; the send itself may still finish. */
+  sendTimeoutMs?: number;
+  /** After this a send that still hasn't finished is dead-lettered (#91). */
+  sendHardCapMs?: number;
+  /** Waits between tries to record a late success (#91). */
+  lateRecordRetryMs?: number[];
+  /** Told what a drain had to give up on; the default writes it to the log. */
+  onNotice?: (message: string) => void;
+};
 
 export class ConnectorDeliveryQueue {
   readonly connectorId: string;
@@ -248,7 +272,7 @@ export class ConnectorDeliveryQueue {
    */
   async drain(
     deliver: (entry: ConnectorQueueEntry) => Promise<void>,
-    options: { now?: string; nowMs?: number; sendTimeoutMs?: number } = {},
+    options: ConnectorDrainOptions = {},
   ): Promise<ConnectorQueueStatus> {
     const running = drainsInFlight.get(this.#path);
     if (running) {
@@ -271,11 +295,40 @@ export class ConnectorDeliveryQueue {
     return state.promise;
   }
 
+  /**
+   * Records a send that succeeded after its timeout. The queue file can be
+   * busy or unwritable just then, so it is tried again for a while; if it
+   * still can't be written this throws, and the caller keeps the entry marked
+   * as in flight so that it is not sent a second time by this process.
+   */
+  async #recordLateSuccess(id: string, options: ConnectorDrainOptions): Promise<void> {
+    const waits = options.lateRecordRetryMs ?? LATE_RECORD_RETRY_MS;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        this.#mutate((file) => {
+          const entry = file.entries.find((candidate) => candidate.id === id);
+          if (entry && entry.status !== "delivered") {
+            entry.status = "delivered";
+            entry.deliveredAt = options.now;
+            entry.lastError = undefined;
+            entry.nextAttemptAt = undefined;
+          }
+        });
+        return;
+      } catch (error) {
+        if (attempt >= waits.length) throw error;
+        await new Promise<void>((resolve) => setTimeout(resolve, waits[attempt]));
+      }
+    }
+  }
+
   async #drainOnce(
     deliver: (entry: ConnectorQueueEntry) => Promise<void>,
-    options: { now?: string; nowMs?: number; sendTimeoutMs?: number },
+    options: ConnectorDrainOptions,
   ): Promise<void> {
     const timeoutMs = options.sendTimeoutMs ?? SEND_TIMEOUT_MS;
+    const hardCapMs = options.sendHardCapMs ?? SEND_HARD_CAP_MS;
+    const notice = options.onNotice ?? ((message: string) => console.warn(`[mindstone] [queue] ${this.connectorId}: ${message}`));
     // The clock for backoff; tests pass nowMs to step past it.
     const clock = () => options.nowMs ?? Date.now();
     for (const { id } of this.pending()) {
@@ -311,21 +364,44 @@ export class ConnectorDeliveryQueue {
       }
       if (timedOut) {
         const key = `${this.#path}\0${id}`;
-        const settle = sending.then(
-          () =>
-            this.#mutate((file) => {
-              const entry = file.entries.find((candidate) => candidate.id === id);
-              if (entry && entry.status !== "delivered") {
-                entry.status = "delivered";
-                entry.deliveredAt = options.now;
-                entry.lastError = undefined;
-                entry.nextAttemptAt = undefined;
-              }
+        const settle = (async (): Promise<void> => {
+          let cap: ReturnType<typeof setTimeout> | undefined;
+          const outcome = await Promise.race([
+            sending.then(() => "sent" as const, () => "failed" as const),
+            new Promise<"never">((resolve) => {
+              cap = setTimeout(() => resolve("never"), hardCapMs);
+              cap.unref?.();
             }),
-          () => undefined,
-        );
+          ]);
+          clearTimeout(cap);
+          // A late failure: the timeout already counted it, and the entry is retried after its backoff.
+          if (outcome === "failed") return;
+          if (outcome === "sent") {
+            await this.#recordLateSuccess(id, options);
+            return;
+          }
+          // Never settled (#91): given up on, said, and no longer held. Should it succeed after all,
+          // that is still recorded.
+          this.#mutate((file) => {
+            const entry = file.entries.find((candidate) => candidate.id === id);
+            if (entry && entry.status === "pending") {
+              entry.status = "dead";
+              entry.lastError = `send did not finish within ${Math.round(hardCapMs / 1000)} s and was given up on; it may or may not have been delivered`;
+              entry.nextAttemptAt = undefined;
+            }
+          });
+          notice(`a send (entry ${id}) did not finish within ${Math.round(hardCapMs / 1000)} s and was dead-lettered; it may or may not have been delivered`);
+          void sending.then(() => this.#recordLateSuccess(id, options)).catch(() => undefined);
+        })();
         sendsInFlight.set(key, settle);
-        void settle.catch(() => undefined).finally(() => sendsInFlight.delete(key));
+        void settle.then(
+          () => sendsInFlight.delete(key),
+          (failure) => {
+            // The outcome is not on disk. The marker stays, so this process does not send the entry
+            // again; a restart will, since the file still says pending.
+            notice(`what became of the send of entry ${id} could not be recorded (${failure instanceof Error ? failure.message : String(failure)}); it will not be sent again until the gateway restarts`);
+          },
+        );
       }
       this.#mutate((file) => {
         const entry = file.entries.find((candidate) => candidate.id === id);
