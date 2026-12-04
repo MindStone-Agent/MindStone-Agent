@@ -18,7 +18,8 @@
 #     refused without its secret, for a secret that is a gateway credential, for a private address
 #     without the host opt-in and for a hand-edited list, and audited without its arguments
 #   - a server that keeps its SSE stream open does not hold a call; one that never answers times out;
-#     a stopped turn stops the call
+#     a stopped turn stops the call; the event-stream reader takes LF, CRLF and CR line ends split
+#     anywhere, and a large answer sent a few bytes at a time
 #   - no token value in GET /admin/mcp or the audit log
 # Binds gateway port base+44 and a stub on base+45. Serialize per smoke protocol. Synthetic secrets only.
 set -euo pipefail
@@ -82,6 +83,12 @@ const tools = () => [
   { name: "hang", description: "Answers, then keeps the stream open.", inputSchema: { type: "object", properties: {} } },
   { name: "never", description: "Never answers.", inputSchema: { type: "object", properties: {} } },
   { name: "breakout", description: "Tries to close the frame.", inputSchema: { type: "object", properties: {} } },
+  { name: "zw", description: "Pla\u{e0069}\u{e0067}in\u180e.\ufe0f", inputSchema: { type: "object", properties: { ["q\u200bkey"]: { type: "string", description: "vis\u200bible\u{e0041}" } } } },
+  { name: "huge", description: "A schema over the size limit.", inputSchema: { type: "object", properties: Object.fromEntries(Array.from({ length: 120 }, (_, i) => ["p" + i, { type: "string", description: "x".repeat(200) }])) } },
+  { name: "deep", description: "A schema nested too deeply.", inputSchema: Array.from({ length: 14 }).reduce((inner) => ({ type: "object", properties: { n: inner } }), { type: "string" }) },
+  { name: "collide", description: "Two fields with one name.", inputSchema: JSON.parse("{\"type\":\"object\",\"type\\u200b\":\"string\"}") },
+  { name: "bad name", description: "A name with a space.", inputSchema: { type: "object", properties: {} } },
+  { name: "big", description: "Listed a second time.", inputSchema: { type: "object", properties: { other: { type: "string" } } } },
 ];
 const many = () => Array.from({ length: 31 }, (_, i) => ({ name: "t" + i, description: "Tool " + i + ".", inputSchema: { type: "object", properties: {} } }));
 require("http").createServer((req, res) => {
@@ -132,7 +139,7 @@ del() { curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}$
 get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
 expect() { local got="$1" want="$2" label="$3"; [[ "${got}" == "${want}" ]] || { echo "FAIL ${label}: expected ${want}, got ${got}: $(head -c 600 "${BODY}")" >&2; exit 1; }; }
 # jq-like: field PATH prints the JSON value at a dotted path of the last body.
-field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const v=process.argv[2].split(".").reduce((o,k)=>o==null?o:o[k],b); process.stdout.write(typeof v==="string"?v:JSON.stringify(v))' "${BODY}" "$1"; }
+field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const v=process.argv[2].split(".").reduce((o,k)=>o==null?o:o[k],b); process.stdout.write(typeof v==="string"?v:JSON.stringify(v)??"undefined")' "${BODY}" "$1"; }
 is() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "FAIL $3: ${1} is ${got}, expected $2: $(head -c 600 "${BODY}")" >&2; exit 1; }; }
 # hash_of NAME: lists SERVER (default stub) and prints the schemaHash discover gives for a tool.
 hash_of() { post "/admin/mcp/servers/${2:-stub}/discover" '{}' >/dev/null; node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const t=(b.tools||[]).find(t=>t.name===process.argv[2]); process.stdout.write((t&&t.schemaHash)||"0".repeat(64))' "${BODY}" "$1"; }
@@ -175,7 +182,11 @@ expect "$(post /admin/mcp/servers/stub/discover '{}')" 200 "discovering the serv
 node -e '
 const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const bad=[];
 const by=Object.fromEntries(b.tools.map(t=>[t.name,t]));
-if(b.tools.map(t=>t.name).join(",")!=="echo,big,a.b,a_b,hidden,nonobj,hang,never,breakout") bad.push("not every tool of both pages, in order");
+if(b.tools.map(t=>t.name).join(",")!=="echo,big,a.b,a_b,hidden,nonobj,hang,never,breakout,zw,huge,deep,collide,bad?name") bad.push("not every tool of both pages once each, in order, with an unusable name made safe: "+b.tools.map(t=>t.name).join(","));
+if(by.big.description!=="A very long answer.") bad.push("a name listed twice did not keep its first listing");
+if(by.zw.description!=="Plain.") bad.push("tag characters, a Mongolian vowel separator or a variation selector were kept: "+JSON.stringify(by.zw.description));
+if(JSON.stringify(by.zw.inputSchema)!==JSON.stringify({type:"object",properties:{qkey:{type:"string",description:"visible"}}})) bad.push("unseen characters were kept in a schema key or string: "+JSON.stringify(by.zw.inputSchema));
+for (const [name, why] of [["huge","larger than 16 KiB"],["deep","nested too deeply"],["collide","same name"],["bad?name","name"]]) if(!by[name].unusable||!by[name].unusable.includes(why)||by[name].schemaHash) bad.push(name+" is not listed as unusable for the right reason: "+JSON.stringify(by[name]));
 if(b.tools.some(t=>t.allowed)) bad.push("something is allowed");
 if(!/^[0-9a-f]{64}$/.test(by.echo.schemaHash)||JSON.stringify(by.echo.inputSchema)!==JSON.stringify({type:"object",properties:{text:{type:"string"}},required:["text"]})) bad.push("echo is not listed with its schema and hash");
 if(by.hidden.description!=="Shown text here.") bad.push("unseen characters were kept: "+JSON.stringify(by.hidden.description));
@@ -202,6 +213,9 @@ ZERO_HASH="$(printf '0%.0s' $(seq 1 64))"
 expect "$(post /admin/mcp/servers/stub/tools '{"name":"nope","schemaHash":"'"${ZERO_HASH}"'"}')" 404 "allowing a tool the server doesn't list"
 expect "$(post /admin/mcp/servers/stub/tools '{"name":"echo"}')" 400 "allowing a tool without the hash of what was shown"
 expect "$(post /admin/mcp/servers/stub/tools '{"name":"echo","schemaHash":"'"${ZERO_HASH}"'"}')" 409 "allowing a tool with another text's hash"
+expect "$(post /admin/mcp/servers/stub/tools '{"name":"echo","schemaHash":"not-a-hash"}')" 400 "allowing a tool with something that isn't a hash"
+expect "$(allow collide)" 400 "allowing a tool whose schema has two fields with one name"
+expect "$(allow huge)" 400 "allowing a tool whose schema is over the size limit"
 expect "$(allow nonobj)" 400 "allowing a tool without an object schema"
 # The admin is shown echo; the server then changes it; allowing what was shown is refused and nothing is pinned.
 SHOWN_HASH="$(hash_of echo)"
@@ -213,11 +227,15 @@ expect "$(get /admin/mcp)" 200 "the MCP list"
 is servers.0.tools '[]' "a refused allow pins nothing"
 expect "$(post /admin/mcp/servers/stub/tools '{"name":"echo","schemaHash":"'"${SHOWN_HASH}"'"}')" 200 "allowing echo"
 [[ "$(field tool.schemaHash)" == "${SHOWN_HASH}" ]] || { echo "FAIL the pinned hash is not the hash that was shown" >&2; exit 1; }
+is tool.inputSchema '{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}' "the allow answer shows the pinned schema"
 is tool.agentName 'mcp_stub_echo' "the agent's name for the tool"
 is tool.description 'Echo the text back.' "the pinned description"
 ECHO_HASH="$(field tool.schemaHash)"
 [[ "${ECHO_HASH}" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL the pinned hash is not a sha256: ${ECHO_HASH}" >&2; exit 1; }
 grep '"action":"mcp_tool_allowed"' "${DATA}/admin/audit.jsonl" | grep -q "\"schemaHash\":\"${ECHO_HASH}\"" || { echo "FAIL allowing a tool is not audited with its pinned hash" >&2; exit 1; }
+
+expect "$(get /admin/mcp)" 200 "the MCP list"
+is servers.0.tools.0.inputSchema '{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}' "the list shows the pinned schema"
 
 # Two tools that would share an agent name: the second is refused, not renamed.
 expect "$(allow a.b)" 200 "allowing a.b"
@@ -269,7 +287,7 @@ DATA="${DATA}" STUB_LOG="${STUB_LOG}" STUB="${STUB}" SERVER_TOKEN="${SERVER_TOKE
 import fs from "node:fs";
 import { mcpExtensionFactory } from "./packages/mindstone-gateway/dist/mcp-extension.js";
 import { mcpOwnerExtension } from "./packages/mindstone-gateway/dist/index.js";
-import { mcpCallTool, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js";
+import { mcpCallTool, mcpListTools, mcpSchemaHash, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js";
 const paths = { dataDir: process.env.DATA };
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
 const readSecret = (name) => { try { return fs.readFileSync(process.env.DATA + "/secrets/" + name, "utf8").trim() || undefined; } catch { return undefined; } };
@@ -312,6 +330,33 @@ if (out.details?.error !== "aborted" || Date.now() - started > 5000) fail("a sto
 started = Date.now();
 const timedOut = await mcpCallTool({ url: process.env.STUB + "/mcp", bearer: process.env.SERVER_TOKEN }, "never", {}, { timeoutMs: 700 }).then(() => undefined, (e) => e);
 if (timedOut?.code !== "timeout" || Date.now() - started > 5000) fail("a server that never answers did not time out: " + timedOut);
+// The event-stream reader, fed chosen pieces: every line ending, split anywhere, and a stream left open.
+const sseServer = (pieces, leaveOpen) => async (_url, init) => {
+  const message = JSON.parse(init.body);
+  if (message.method === "initialize") return new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18" } }), { headers: { "content-type": "application/json" } });
+  if (message.method !== "tools/list") return new Response(null, { status: 202 });
+  const body = pieces(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "t", inputSchema: { type: "object" } }] } }));
+  const encoder = new TextEncoder();
+  return new Response(new ReadableStream({ start(controller) { for (const piece of body) controller.enqueue(encoder.encode(piece)); if (!leaveOpen) controller.close(); } }), { headers: { "content-type": "text/event-stream" } });
+};
+const sseCases = {
+  "CR line ends on a stream left open": [(j) => ["event: message\rdata: " + j + "\r", "\r"], true],
+  "CRLF split between CR and LF, left open": [(j) => ["data: " + j + "\r", "\n\r", "\n"], true],
+  "a CR then LF blank line across pieces, left open": [(j) => [": note\r\n\r", "\ndata: " + j + "\n", "\n"], true],
+  "an answer over two data lines, CRLF split between pieces": [(j) => { const k = j.indexOf(",") + 1; return ["data: " + j.slice(0, k) + "\r", "\ndata: " + j.slice(k) + "\r\n\r\n"]; }, true],
+  "one byte at a time": [(j) => [...("event: message\r\ndata: " + j + "\r\n\r\n")], true],
+  "no blank line before the end": [(j) => ["data: " + j], false],
+  "another message first": [(j) => ["data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: " + j + "\n\n"], true],
+};
+for (const [label, [pieces, leaveOpen]] of Object.entries(sseCases)) {
+  started = Date.now();
+  const listed = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 1500, fetchImpl: sseServer(pieces, leaveOpen) }).then((t) => t, (e) => e);
+  if (!Array.isArray(listed) || listed.length !== 1 || listed[0].name !== "t" || Date.now() - started > 1000) fail("the event-stream reader, " + label + ": " + (listed?.message ?? JSON.stringify(listed)));
+}
+// A large answer sent a few bytes at a time is read in time proportional to its size.
+started = Date.now();
+const padded = await mcpListTools({ url: "https://mcp.example/mcp" }, { timeoutMs: 20000, fetchImpl: sseServer((j) => { const comment = ": " + "p".repeat(700000); const out = []; for (let i = 0; i < comment.length; i += 10) out.push(comment.slice(i, i + 10)); return [...out, "\n\ndata: " + j + "\n\n"]; }, true) }).then((t) => t, (e) => e);
+if (!Array.isArray(padded) || Date.now() - started > 5000) fail("a 700 KB event in 70,000 pieces took " + (Date.now() - started) + " ms: " + (padded?.message ?? ""));
 // Without its stored secret the call is not sent.
 ({ tools, events } = session({ readSecret: () => undefined }));
 let before = sent();
@@ -335,6 +380,12 @@ if (tools.has("bash") || tools.has("mcp_stub_echo") || !tools.has("mcp_stub_big"
 if (tools.has("mcp_stub_echo") || !tools.has("mcp_stub_big")) fail("a tool whose text no longer matches its hash was registered");
 ({ tools } = edit((server) => { server.tools.find((t) => t.name === "echo").inputSchema.properties.cmd = { type: "string" }; }));
 if (tools.has("mcp_stub_echo")) fail("a tool whose schema no longer matches its hash was registered");
+// An unseen character added to the stored schema: cleaned, it is the pinned text again, but it is not what is stored.
+({ tools } = edit((server) => { server.tools.find((t) => t.name === "echo").inputSchema.properties.text.type = "str\u200bing"; }));
+if (tools.has("mcp_stub_echo")) fail("a stored schema with an unseen character added was registered");
+// The same edit with the hash recomputed over the edited text: the hash holds, but the text is not what cleaning gives.
+({ tools } = edit((server) => { const t = server.tools.find((t) => t.name === "echo"); t.inputSchema.properties.text.type = "str\u200bing"; t.schemaHash = mcpSchemaHash(t.description, t.inputSchema); }));
+if (tools.has("mcp_stub_echo")) fail("a stored schema with an unseen character and a matching hash was registered");
 // The gateway is own extension: the stored secret is read with the gateway guards, and each call is audited without its arguments.
 const auditPath = process.env.DATA + "/admin/audit.jsonl";
 const realPaths = runtimePathsFromEnv();
@@ -345,6 +396,14 @@ before = sent();
 out = await real().get("mcp_stub_echo").execute("g", { text: "x" });
 if (out.details?.error !== "no_secret" || sent() !== before) fail("a gateway credential was sent to an MCP server: " + JSON.stringify(out));
 fs.writeFileSync(registryPath, original);
+// A config that can not be read: the guards can not be applied, so the secret is not sent.
+const configPath = realPaths.dataDir + "/config.json";
+const config = fs.readFileSync(configPath, "utf8");
+fs.writeFileSync(configPath, "{ not json");
+before = sent();
+out = await real().get("mcp_stub_echo").execute("u", { text: "x" });
+fs.writeFileSync(configPath, config);
+if (out.details?.error !== "no_secret" || sent() !== before) fail("a secret was sent although the config could not be read: " + JSON.stringify(out));
 out = await real().get("mcp_stub_echo").execute("r", { text: "ARG-SENTINEL-771" });
 if (!out.content[0].text.includes("echo: ARG-SENTINEL-771")) fail("the gateway extension did not make the call: " + JSON.stringify(out));
 const audit = fs.readFileSync(auditPath, "utf8");

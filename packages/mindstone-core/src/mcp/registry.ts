@@ -147,14 +147,19 @@ export function mcpSchemaHash(description: string, inputSchema: unknown): string
 }
 
 /**
- * Characters a model or an admin can't see but that change how text reads:
- * control characters (tab, line feed and carriage return are kept), zero-width
- * and bidirectional-override characters, and the byte-order mark.
+ * Characters an admin can't see on the page but a model still reads: control
+ * characters (tab, line feed and carriage return are kept), format characters
+ * (zero-width, bidirectional overrides, Unicode tag characters, the byte-order
+ * mark), private-use and unassigned characters, lone surrogates, line and
+ * paragraph separators, variation selectors, and the blank letters (Hangul
+ * fillers, the Braille blank, the combining grapheme joiner, Khmer inherent
+ * vowels). What is left can still mislead: look-alike letters and plain
+ * visible text are not touched.
  */
-const MCP_UNSEEN_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+const MCP_UNSEEN_CHARS = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\u2028\u2029\ufe00-\ufe0f\u{e0100}-\u{e01ef}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0]/gu;
 
 function seenText(text: string, max: number): string {
-  return text.replace(MCP_UNSEEN_CHARS, "").slice(0, max);
+  return text.replace(MCP_UNSEEN_CHARS, (char) => (char === "\t" || char === "\n" || char === "\r" ? char : "")).slice(0, max);
 }
 
 /** A server's description of a tool as it is pinned: unseen characters out, cut to the limit. The rest is the server's own words. */
@@ -164,9 +169,11 @@ export function mcpPinnedDescription(description: string | undefined): string {
 
 /**
  * A server's input schema as it is pinned. The top level must be an object
- * schema (`"type": "object"`), as MCP requires. Every string inside it, keys
- * included, has unseen characters removed and is cut to 300 characters, so a
- * nested description can't carry more than a line or two to the model.
+ * schema (`"type": "object"`), as MCP requires, before and after cleaning.
+ * Every string inside it, keys included, has unseen characters removed and is
+ * cut to 300 characters, so a nested description can't carry more than a line
+ * or two to the model. Two keys of one object that become the same key once
+ * cleaned are refused: one would silently replace the other.
  */
 export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
   if (typeof inputSchema !== "object" || inputSchema === null || Array.isArray(inputSchema) || (inputSchema as { type?: unknown }).type !== "object") {
@@ -178,12 +185,17 @@ export function mcpPinnedSchema(inputSchema: unknown): Record<string, unknown> {
     if (Array.isArray(value)) return value.map((item) => clean(item, depth + 1));
     if (typeof value === "object" && value !== null) {
       const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-      for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[seenText(key, MCP_MAX_SCHEMA_STRING_CHARS)] = clean(item, depth + 1);
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        const cleanKey = seenText(key, MCP_MAX_SCHEMA_STRING_CHARS);
+        if (Object.hasOwn(out, cleanKey)) throw new McpRegistryError("that tool's input schema has two fields with the same name once unseen characters are removed", "schema_invalid");
+        out[cleanKey] = clean(item, depth + 1);
+      }
       return { ...out };
     }
     return value;
   };
   const cleaned = clean(inputSchema, 0) as Record<string, unknown>;
+  if (cleaned.type !== "object") throw new McpRegistryError('that tool\'s input schema is not an object schema ("type": "object")', "schema_invalid");
   if (Buffer.byteLength(JSON.stringify(cleaned), "utf-8") > MCP_MAX_SCHEMA_BYTES) throw new McpRegistryError("that tool's input schema is larger than 16 KiB", "schema_too_large");
   return cleaned;
 }

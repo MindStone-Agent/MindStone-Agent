@@ -116,15 +116,36 @@ export function responseFromSse(body: string, id: number): JsonRpcResponse | und
 /**
  * Reads a response body up to the cap. For an SSE body (`sseId` given) the
  * events are looked at as they arrive, and reading stops at the response with
- * that id: the rest of the stream is cancelled, not waited for.
+ * that id: the rest of the stream is cancelled, not waited for. Only the event
+ * still being received is kept, so a server that sends a large answer a few
+ * bytes at a time costs no more than its size.
  */
 async function readCapped(response: Response, sseId?: number): Promise<{ text: string; message?: JsonRpcResponse }> {
   const reader = response.body?.getReader();
   if (!reader) return { text: "" };
   const decoder = new TextDecoder("utf-8");
   let text = "";
-  let scanned = 0;
+  // SSE only: the event still being received, with line ends as LF.
+  let event = "";
+  // The last chunk ended in CR: a LF that starts the next one belongs to it.
+  let afterCr = false;
   let size = 0;
+  const takeEvents = (decoded: string): JsonRpcResponse | undefined => {
+    let chunk = afterCr && decoded.startsWith("\n") ? decoded.slice(1) : decoded;
+    if (decoded) afterCr = decoded.endsWith("\r");
+    chunk = chunk.replace(/\r\n?/g, "\n");
+    // A blank line may be completed by this chunk's first character.
+    let from = Math.max(0, event.length - 1);
+    event += chunk;
+    for (;;) {
+      const end = event.indexOf("\n\n", from);
+      if (end < 0) return undefined;
+      const message = responseInSseEvent(event.slice(0, end), sseId!);
+      if (message) return message;
+      event = event.slice(end + 2);
+      from = 0;
+    }
+  };
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -133,23 +154,21 @@ async function readCapped(response: Response, sseId?: number): Promise<{ text: s
       await reader.cancel().catch(() => undefined);
       throw new McpClientError("the server's answer is larger than 1 MiB", "too_large");
     }
-    text += decoder.decode(value, { stream: true });
-    if (sseId === undefined) continue;
-    // A CR at the very end may be the first half of a CRLF: leave it for the next chunk.
-    const settled = (text.endsWith("\r") ? text.slice(0, -1) : text).replace(/\r\n?/g, "\n");
-    for (;;) {
-      const end = settled.indexOf("\n\n", scanned);
-      if (end < 0) break;
-      const message = responseInSseEvent(settled.slice(scanned, end), sseId);
-      scanned = end + 2;
-      if (message) {
-        await reader.cancel().catch(() => undefined);
-        return { text, message };
-      }
+    const decoded = decoder.decode(value, { stream: true });
+    if (sseId === undefined) {
+      text += decoded;
+      continue;
+    }
+    const message = takeEvents(decoded);
+    if (message) {
+      await reader.cancel().catch(() => undefined);
+      return { text: "", message };
     }
   }
-  text += decoder.decode();
-  return { text, ...(sseId === undefined ? {} : { message: responseFromSse(text, sseId) }) };
+  const rest = decoder.decode();
+  if (sseId === undefined) return { text: text + rest };
+  // The stream ended: a last event needs no blank line after it.
+  return { text: "", message: takeEvents(rest) ?? responseInSseEvent(event, sseId) };
 }
 
 function headersFor(session: Session): Record<string, string> {
