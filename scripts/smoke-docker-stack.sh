@@ -162,7 +162,8 @@ check "install dir is 700 and carries the marker" '[[ "$(mode "${INSTALL}")" == 
 for f in .env gateway.env console.env admin-password; do
   check "${f} is 600" '[[ "$(mode "${INSTALL}/${f}")" == 600 ]]'
 done
-check "console.env has its 6 secrets" '[[ "$(grep -cE "^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN)=.+" "${INSTALL}/console.env")" == 6 ]]'
+check "console.env has its 7 secrets" '[[ "$(grep -cE "^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+" "${INSTALL}/console.env")" == 7 ]]'
+check "search.env is 600 and holds console.env's search key" '[[ "$(mode "${INSTALL}/search.env")" == 600 && -n "$(value search.env MEILI_MASTER_KEY)" && "$(value search.env MEILI_MASTER_KEY)" == "$(value console.env MEILI_MASTER_KEY)" ]]'
 check "one gateway token in both files" '[[ "$(value gateway.env MINDSTONE_AGENT_GATEWAY_TOKEN)" == "$(value console.env MINDSTONE_GATEWAY_TOKEN)" ]]'
 check "the gateway gets only the admin digest" '[[ "$(value gateway.env MINDSTONE_ADMIN_TOKEN_SHA256)" == "$(printf %s "$(value console.env MINDSTONE_ADMIN_TOKEN)" | sha)" ]] && ! grep -q "^MINDSTONE_ADMIN_TOKEN=" "${INSTALL}/gateway.env"'
 check "the Console reaches the gateway on the stack network" '[[ "$(value console.env MINDSTONE_GATEWAY_URL)" == "http://gateway:19789/v1" ]]'
@@ -170,7 +171,7 @@ check ".env names the project and ports" '[[ "$(value .env COMPOSE_PROJECT_NAME)
 check "the shell's COMPOSE_PROFILES and OLLAMA_BASE_URL aren't adopted" '! grep -q "^COMPOSE_PROFILES=" "${INSTALL}/.env" && [[ "$(value .env OLLAMA_BASE_URL)" == "http://host.docker.internal:11434/v1" ]]'
 check "compose runs without the shell's COMPOSE_* (stub saw the install's project dir)" 'grep -q -- "--project-directory ${INSTALL}" "${CALLS}"'
 leaks=0
-for key in CREDS_KEY CREDS_IV JWT_SECRET JWT_REFRESH_SECRET MINDSTONE_GATEWAY_TOKEN MINDSTONE_ADMIN_TOKEN; do
+for key in CREDS_KEY CREDS_IV JWT_SECRET JWT_REFRESH_SECRET MINDSTONE_GATEWAY_TOKEN MINDSTONE_ADMIN_TOKEN MEILI_MASTER_KEY; do
   secret="$(value console.env "${key}")"
   [[ "${first_out}" != *"${secret}"* ]] || leaks=$((leaks + 1))
 done
@@ -356,14 +357,14 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   echo "== compose file =="
   CFG_DIR="${TMP_DIR}/cfg"
   mkdir -p "${CFG_DIR}"
-  touch "${CFG_DIR}/gateway.env" "${CFG_DIR}/console.env"
+  touch "${CFG_DIR}/gateway.env" "${CFG_DIR}/console.env" "${CFG_DIR}/search.env"
   cfg="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config 2>&1)"
   check "compose file is valid" '[[ "${cfg}" == *"services:"* ]]'
   check "only loopback ports are published" '[[ "$(grep -c "host_ip: 127.0.0.1" <<<"${cfg}")" == 2 && "$(grep -c "published:" <<<"${cfg}")" == 2 ]]'
   check "the gateway declares docker as its supervisor" 'grep -q "MINDSTONE_AGENT_SUPERVISOR: docker" <<<"${cfg}"'
   nets="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
     node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).map(([k,v])=>k+":"+Object.keys(v.networks||{}).sort().join(",")).sort().join(" "))})')"
-  check "MongoDB shares a network with the Console only (${nets})" '[[ "${nets}" == "console:app,db gateway:app mongodb:db ollama:app" ]]'
+  check "MongoDB and the search index share a network with the Console only (${nets})" '[[ "${nets}" == "console:app,db gateway:app meilisearch:db mongodb:db ollama:app" ]]'
 fi
 
 echo "Docker stack smoke passed."
