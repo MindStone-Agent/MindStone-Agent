@@ -31,7 +31,11 @@ import { PiMindStoneProvider, piProviderCredential, piProviderCredentialType, se
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
+import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { mcpExtensionFactory } from "./mcp-extension.js";
+import { SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
+import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
@@ -88,6 +92,7 @@ export {
 } from "./pi-session-resume-cap.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
+export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
 export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegram.js";
@@ -218,7 +223,7 @@ import {
   trustConnectorContextForToolTurn,
   formatConnectorContextBlock,
   CONNECTOR_NO_ANSWER_REPLY,
-  writeConnectorRuntimeStatus,
+  writeConnectorRuntimeStatus as writeConnectorRuntimeStatusUnredacted,
   type ConnectorContext,
   type ConnectorInboundHandle,
   type ConnectorOutboundMessage,
@@ -263,8 +268,27 @@ import {
   vertexServiceAccountPath,
   enterpriseProviderOrigins,
   parseEnterpriseRegistration,
+  parseEnterpriseUrl,
   removeIsolatedProvider,
   literalConfigValue,
+  MCP_CALL_TIMEOUT_MS,
+  MCP_MAX_CALLS_PER_SESSION,
+  MCP_MAX_RESULT_CHARS,
+  MCP_MAX_SERVERS,
+  MCP_MAX_TOOLS_PER_SERVER,
+  MCP_SECRET_NAME,
+  McpClientError,
+  McpRegistryError,
+  mcpAgentToolName,
+  mcpListTools,
+  mcpToolPreview,
+  pinMcpTool,
+  readMcpRegistry,
+  writeMcpRegistry,
+  type McpPinnedTool,
+  type McpRegistry,
+  type McpServerEntry,
+  type McpTool,
   ollamaChatModelIds,
   probeOpenAiCompatibleModels,
   readIsolatedModelsConfig,
@@ -341,6 +365,16 @@ function loadGatewayConfig(): ReturnType<typeof loadMindStoneConfig> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   return loadMindStoneConfig(configPath);
+}
+
+/**
+ * A request body's `metadata`, without the keys the gateway uses to pass its
+ * own decisions down to a run (they start `__mindstone`): a caller can't set
+ * those. Undefined when the body carries no metadata object.
+ */
+export function requestBodyMetadata(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !key.startsWith("__mindstone")));
 }
 
 /** Write one OpenAI-style streamed chat completion: a content chunk, a stop chunk, then [DONE]. */
@@ -453,12 +487,18 @@ function numberFromMetadata(metadata: Record<string, unknown> | undefined, key: 
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-function resolveContextWindowTokens(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>): number {
-  return numberFromMetadata(metadata, "contextWindowTokens") ?? config?.agents?.[agentId]?.contextWindowTokens ?? 128_000;
+/**
+ * The prompt budget a request may set for itself (`contextWindowTokens`,
+ * `reservedTokens` in its metadata) is the owner's to set, like the model
+ * (#118, #137). Any other audience gets the agent's configured window.
+ */
+function resolveContextWindowTokens(config: MindStoneConfig | undefined, agentId: string, metadata: Record<string, unknown> | undefined, audience: RouteAudience): number {
+  const requested = audience === "owner" ? numberFromMetadata(metadata, "contextWindowTokens") : undefined;
+  return requested ?? config?.agents?.[agentId]?.contextWindowTokens ?? 128_000;
 }
 
-function resolveReservedPromptTokens(metadata?: Record<string, unknown>): number {
-  return numberFromMetadata(metadata, "reservedTokens") ?? 0;
+function resolveReservedPromptTokens(metadata: Record<string, unknown> | undefined, audience: RouteAudience): number {
+  return (audience === "owner" ? numberFromMetadata(metadata, "reservedTokens") : undefined) ?? 0;
 }
 
 const RUNNER_STREAM_EVENT_TYPES: AgentRunStreamEvent["type"][] = [
@@ -619,7 +659,7 @@ function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string,
   return {
     id: resolveAgentModelId({ config, agentId, requested }),
     provider: resolveRoutingMode(config),
-    contextWindowTokens: resolveContextWindowTokens(config, agentId, metadata),
+    contextWindowTokens: resolveContextWindowTokens(config, agentId, metadata, audience),
   };
 }
 
@@ -646,7 +686,10 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
-      builtinTools: config?.routing?.pi?.builtinTools,
+      // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+      builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+      // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+      trustProjectResources: false,
     });
   }
   if (mode === "pi") {
@@ -668,6 +711,30 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
  */
 type RouteAudience = "owner" | "non_owner" | "tenant";
 
+/** The MCP extension for an owner turn: the allowed tools, with each call audited (never its arguments or result). */
+export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExtensionFactory {
+  return mcpExtensionFactory({
+    paths,
+    allowPrivateHosts: process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1",
+    // The same guards as when the admin named the secret, applied again at each call:
+    // the config may have changed since, so it is read now.
+    readSecret: (name) => {
+      const configPath = resolveConfigPath(process.env, paths);
+      const loaded = loadMindStoneConfig(configPath);
+      if (loaded.error) return undefined;
+      const read = readProviderSecret(name, loaded.config, configPath, paths);
+      return "error" in read ? undefined : read.value;
+    },
+    onCall: (event) => {
+      try {
+        appendAdminAudit(paths.dataDir, { userId: "agent", action: "mcp_tool_called", ...event });
+      } catch {
+        // An audit line that can't be written never fails the turn.
+      }
+    },
+  }) as unknown as MindStonePiExtensionFactory;
+}
+
 /**
  * PiSessionAgentRunner options for one turn. A non-owner turn gets none of
  * the owner's Pi resources (#61): no installed or extra extensions (the
@@ -680,8 +747,30 @@ type RouteAudience = "owner" | "non_owner" | "tenant";
  * configured built-in tools and skills, and nothing else: discovered and
  * extra extensions stay off, because the MindStone adapter extension injects
  * USER.md and the owner's recall; prompt templates and context files stay
- * off too. The owner always has tools.
+ * off too. The owner always has tools. Built-in tools come from
+ * routing.pi.gatewayBuiltinTools, never the terminal's routing.pi.builtinTools
+ * (#49), and no gateway turn loads the workspace's own .pi resources
+ * (routing.pi.trustProjectResources is the terminal's).
  */
+/**
+ * The sandbox for an owner's gateway turn: the names in routing.pi.gatewayBuiltinTools (all four Pi
+ * defaults when unset). Where it is and its token come from the environment only
+ * (MINDSTONE_SANDBOX_URL, default http://sandbox:8080; MINDSTONE_SANDBOX_TOKEN_FILE), never from the
+ * config: a config setting could send any file the gateway can read to any address as the token.
+ * A missing token file refuses the turn later.
+ */
+export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv = process.env): PiSessionSandboxOptions {
+  const configured = config?.routing?.pi?.gatewayBuiltinTools;
+  const tools = configured === undefined ? [...SANDBOX_TOOL_NAMES] : sandboxToolNames(configured);
+  const timeout = config?.sandbox?.commandTimeoutSeconds;
+  return {
+    url: env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080",
+    tokenFile: env.MINDSTONE_SANDBOX_TOKEN_FILE || "",
+    tools,
+    commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
+  };
+}
+
 export function piSessionRunnerOptions(
   config: MindStoneConfig | undefined,
   audience: RouteAudience,
@@ -706,9 +795,18 @@ export function piSessionRunnerOptions(
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
-    builtinTools: config?.routing?.pi?.builtinTools,
+    // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+    builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+    // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+    trustProjectResources: false,
   };
-  if (audience === "owner") return options;
+  // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
+  const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
+  if (sandbox) options.builtinTools = [];
+  if (audience === "owner" && sandbox) options.sandbox = sandbox;
+  // The owner's turns get the MCP tools an admin has allowed; no other turn does.
+  // routing.pi.noExtensions switches them off with every other extension's tools.
+  if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths)] };
   return {
     ...options,
     // Not the owner's turn: the tools statement points to an administrator.
@@ -811,13 +909,14 @@ function maybeRecordPromptWindowEvent(input: {
   metadata?: Record<string, unknown>;
   entries?: TranscriptEntry[];
   model?: MindStoneModelInfo;
+  audience: RouteAudience;
 }): ReturnType<typeof buildPromptWindow> {
   const entries = input.entries ?? readTranscriptEntries(input.sessionKey);
   const source = [...entries].reverse().find((entry) => entry.source)?.source;
   const result = buildPromptWindow({
     entries,
-    contextWindowTokens: input.model?.contextWindowTokens ?? resolveContextWindowTokens(input.config, input.agentId, input.metadata),
-    reservedTokens: resolveReservedPromptTokens(input.metadata),
+    contextWindowTokens: input.model?.contextWindowTokens ?? resolveContextWindowTokens(input.config, input.agentId, input.metadata, input.audience),
+    reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience),
     policy: input.config?.contextManagement,
   });
 
@@ -848,8 +947,9 @@ function maybeRecordPromptWindowEvent(input: {
 /** Personas as models: one entry per configured agent, `mindstone/<agentId>`, so an OpenAI-compatible
  *  client's model picker is the persona selector. An agent's `defaultModel` and `routing.defaultModel`
  *  are listed too when they differ, for clients that were configured against them. */
-function openAiModels(config: MindStoneConfig | undefined): unknown {
-  const agents = config?.agents ?? {};
+function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudience = "owner"): unknown {
+  // A regular user's list holds the agents they may address (#137).
+  const agents = Object.fromEntries(Object.entries(config?.agents ?? {}).filter(([agentId]) => mayAddressAgent(config, agentId, audience)));
   const ids: string[] = [];
   const push = (id: string | undefined): void => { if (id && !ids.includes(id)) ids.push(id); };
   for (const [agentId, agent] of Object.entries(agents)) { push(`mindstone/${agentId}`); push(agent.defaultModel); }
@@ -943,11 +1043,26 @@ async function conversationTitle(config: MindStoneConfig | undefined, agentId: s
 }
 
 /** `mindstone/<agentId>` names a configured agent; anything else falls back to the metadata or the default. */
-export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown): string {
+export function agentIdFromModel(config: MindStoneConfig | undefined, model: string, metadataAgentId: unknown, audience: RouteAudience = "owner"): string {
   if (typeof metadataAgentId === "string" && metadataAgentId) return metadataAgentId;
   const m = /^mindstone\/([A-Za-z0-9_.-]+)$/.exec(model);
-  if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1])) return m[1];
+  if (m && config?.agents && Object.prototype.hasOwnProperty.call(config.agents, m[1]) && mayAddressAgent(config, m[1], audience)) return m[1];
   return "default";
+}
+
+/**
+ * Whether a turn of this audience may address this agent by name (#137). The
+ * owner may address any. A Console user who is not an admin may address every
+ * agent until an admin sets `routing.nonOwnerAgents`; then only the agents it
+ * lists, and the agent with the id `default`. A value that is not a list of
+ * names limits them to `default`. An App Engine run is not asked here: its
+ * agent is the one in its URL, chosen by the app that holds the service token.
+ */
+function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, audience: RouteAudience): boolean {
+  if (audience === "owner" || agentId === "default") return true;
+  const allowed: unknown = config?.routing?.nonOwnerAgents;
+  if (allowed === undefined) return true;
+  return Array.isArray(allowed) && allowed.every((id) => typeof id === "string") && allowed.includes(agentId);
 }
 
 /**
@@ -1161,6 +1276,13 @@ async function awaitRecallIndex(ms = 5_000): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
+/** Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown role is not the owner. */
+function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
+  const forwarded = forwardedUser(req);
+  if (forwarded.userRole) return forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner";
+  return req.headers["x-mindstone-user-role"] !== undefined ? "non_owner" : "owner";
+}
+
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
  *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
 function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string } {
@@ -1195,16 +1317,14 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     } {
   const forwarded = forwardedUser(req);
   const roleHeaderSent = req.headers["x-mindstone-user-role"] !== undefined;
-  const audience: RouteAudience = forwarded.userRole
-    ? (forwarded.userRole.toLowerCase() === "admin" ? "owner" : "non_owner")
-    : roleHeaderSent ? "non_owner" : "owner";
-  const requestMetadata = typeof input.metadata === "object" && input.metadata !== null ? input.metadata as Record<string, unknown> : {};
+  const audience: RouteAudience = requestAudience(req);
+  const requestMetadata = requestBodyMetadata(input.metadata) ?? {};
   const metadata0 = audience === "owner"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = { ...metadata0, ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}), ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}) };
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
-  const agentId = agentIdFromModel(config, model, metadata.agentId);
+  const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
   const senderId = audience === "owner"
     ? forwarded.userId ?? (typeof input.user === "string" ? input.user : model)
@@ -1398,6 +1518,9 @@ function labelMessage(label: unknown, message: string): string {
 }
 
 const runManager = new GatewayRunManager();
+
+/** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
+let mcpListingQueue: Promise<void> = Promise.resolve();
 
 function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
   const results = typeof runId === "string" && runId.trim()
@@ -1713,7 +1836,7 @@ async function runConfiguredRouteUncounted(input: {
         ),
         personaContext: personaResult.context,
         contextManagement: input.config?.contextManagement,
-        reservedTokens: resolveReservedPromptTokens(input.metadata),
+        reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience),
         handoffReplay,
         connectorContext: input.connectorContext ? { promptText: input.connectorContext } : undefined,
         identityFormation: input.audience === "owner" ? input.identityFormation : undefined,
@@ -2154,7 +2277,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (routed.routed) {
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner" });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -2434,6 +2557,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
     return;
   }
+  if (req.method === "GET" && url.pathname === "/admin/mcp") {
+    // The MCP servers an admin has added and the tools allowed on each. A
+    // server's token is never here: only the stored secret's name.
+    try {
+      sendJson(res, 200, { ok: true, ...mcpAdminView(readMcpRegistry(paths)) });
+    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+      sendJson(res, error.status, { ok: false, error: error.message });
+    }
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/admin/models") {
     // What the onboarding flow offers: the presets a provider can be
     // registered from, the providers already in the isolated models.json
@@ -3371,6 +3506,192 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     } catch (error) {
       if (!(error instanceof ApprovalActionError)) throw error;
       refuse(error.status, { error: error.publicMessage, code: error.code }, { reason: error.code, approvalId: approvalMatch[1], decision });
+    }
+    return;
+  }
+
+  // MCP servers and their allowed tools. Every write needs the advanced-settings
+  // permission and is audited; nothing is allowed until an admin allows it.
+  const mcpMatch = /^\/admin\/mcp\/servers\/([a-z0-9][a-z0-9-]{0,31})(?:\/(discover|tools|tools\/remove))?$/.exec(url.pathname);
+  if (mcpMatch && (req.method === "POST" || (req.method === "DELETE" && !mcpMatch[2]))) {
+    const serverId = mcpMatch[1]!;
+    const action = req.method === "DELETE" ? "remove" : mcpMatch[2] ?? "save";
+    const body = req.method === "DELETE" ? {} : await readAdminBody(req, res);
+    if (!body) return;
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "changing MCP servers needs the advanced-settings permission" }, { reason: "advanced", mcpServer: serverId });
+      return;
+    }
+    const allowPrivateHosts = process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1";
+    const fail = (error: unknown): boolean => {
+      if (error instanceof McpRegistryError) {
+        refuse(error.status, { error: error.message }, { reason: error.reason, mcpServer: serverId });
+        return true;
+      }
+      if (error instanceof McpClientError) {
+        // The client's words name the method, an HTTP status or a JSON-RPC code; no text the server sent is in them.
+        // 424, not a 5xx: the gateway is working, the server it was pointed at isn't. A proxy in front of the
+        // gateway can pass a 4xx's words on to the admin, who is the one who can act on them.
+        refuse(424, { error: `the MCP server did not answer: ${error.message}` }, { reason: `mcp_${error.code}`, mcpServer: serverId });
+        return true;
+      }
+      return false;
+    };
+    // The server's tools as it lists them now, asked with its stored secret.
+    const listLive = async (server: McpServerEntry): Promise<McpTool[] | undefined> => {
+      const address = parseEnterpriseUrl(server.url, "url", { allowPrivateHosts });
+      if ("error" in address) {
+        refuse(400, { error: address.error }, { reason: "address", mcpServer: serverId });
+        return undefined;
+      }
+      let bearer: string | undefined;
+      if (server.secret) {
+        const read = readProviderSecret(server.secret, loaded.config, configPath, paths);
+        if ("error" in read) {
+          refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: server.secret });
+          return undefined;
+        }
+        bearer = read.value;
+      }
+      // One listing at a time: an answer is held whole while it is read, and a server decides how
+      // large it is and how long it takes to arrive, so several at once could use up the gateway's memory.
+      const list = (): Promise<McpTool[]> => mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      const turn = mcpListingQueue.then(list, list);
+      mcpListingQueue = turn.then(() => undefined, () => undefined);
+      return turn;
+    };
+    try {
+      if (action === "save") {
+        const unknown = Object.keys(body).filter((key) => key !== "url" && key !== "secret");
+        if (unknown.length) throw new McpRegistryError(`unknown field: ${unknown[0]} (a token is given as "secret", the name of a stored secret, never as a value)`, "invalid");
+        const address = parseEnterpriseUrl(body.url, "url", { allowPrivateHosts });
+        if ("error" in address) throw new McpRegistryError(address.error, "address");
+        if (body.secret !== undefined && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret", "invalid");
+        if (typeof body.secret === "string") {
+          const read = readProviderSecret(body.secret, loaded.config, configPath, paths);
+          if ("error" in read) {
+            refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: body.secret });
+            return;
+          }
+        }
+        await withAdminWriteLock(() => {
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+          const registry = readMcpRegistry(paths);
+          const existing = registry.servers.find((server) => server.id === serverId);
+          if (!existing && registry.servers.length >= MCP_MAX_SERVERS) throw new McpRegistryError(`at most ${MCP_MAX_SERVERS} MCP servers`, "too_many_servers", 409);
+          // A new address is a different server: what was allowed at the old one doesn't follow it.
+          const sameAddress = existing?.url === address.toString();
+          const entry: McpServerEntry = {
+            id: serverId,
+            url: address.toString(),
+            ...(typeof body.secret === "string" ? { secret: body.secret } : {}),
+            addedAt: existing?.addedAt ?? new Date().toISOString(),
+            addedBy: existing?.addedBy ?? userId,
+            tools: sameAddress ? existing!.tools : [],
+          };
+          writeMcpRegistry(paths, { servers: [...registry.servers.filter((server) => server.id !== serverId), entry] });
+          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), toolsKept: entry.tools.length });
+          sendJson(res, 200, { ok: true, server: mcpAdminView({ servers: [entry] }).servers[0] });
+        });
+        return;
+      }
+      if (action === "remove") {
+        await withAdminWriteLock(() => {
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+          const registry = readMcpRegistry(paths);
+          const existing = registry.servers.find((server) => server.id === serverId);
+          if (!existing) throw new McpRegistryError(`no MCP server named ${serverId}`, "not_found", 404);
+          writeMcpRegistry(paths, { servers: registry.servers.filter((server) => server.id !== serverId) });
+          appendAdminAudit(paths.dataDir, { userId, action: "mcp_server_removed", mcpServer: serverId, tools: existing.tools.map((tool) => tool.name) });
+          sendJson(res, 200, { ok: true });
+        });
+        return;
+      }
+      const server = readMcpRegistry(paths).servers.find((candidate) => candidate.id === serverId);
+      if (!server) throw new McpRegistryError(`no MCP server named ${serverId}`, "not_found", 404);
+      if (action === "discover") {
+        if (Object.keys(body).length) throw new McpRegistryError("listing a server's tools takes no fields", "invalid");
+        const live = await listLive(server);
+        if (!live) return;
+        appendAdminAudit(paths.dataDir, { userId, action: "mcp_server_discovered", mcpServer: serverId, tools: live.length });
+        const seen = new Set<string>();
+        const tools: Array<Record<string, unknown>> = [];
+        for (const tool of live) {
+          // Reading one tool's schema is bounded; a listing has many. Other requests get a turn between tools.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          // A name listed twice: the first is the one that could be allowed.
+          if (seen.has(tool.name)) continue;
+          seen.add(tool.name);
+          const pinned = server.tools.find((candidate) => candidate.name === tool.name);
+          try {
+            // Exactly what allowing it now would pin, and the hash that names that text.
+            const preview = mcpToolPreview(tool);
+            tools.push({
+              name: tool.name,
+              agentName: mcpAgentToolName(serverId, tool.name),
+              description: preview.description,
+              inputSchema: preview.inputSchema,
+              schemaHash: preview.schemaHash,
+              allowed: Boolean(pinned),
+              // Allowed earlier, and the server now describes it differently: the agent still reads the earlier text.
+              ...(pinned ? { changed: pinned.schemaHash !== preview.schemaHash } : {}),
+            });
+          } catch (error) {
+            if (!(error instanceof McpRegistryError)) throw error;
+            // A tool that can't be allowed is still listed, by a name made safe to show, with the reason.
+            tools.push({ name: tool.name.replace(/[^\x21-\x7e]/g, "?").slice(0, 128), allowed: Boolean(pinned), unusable: error.message });
+          }
+        }
+        sendJson(res, 200, { ok: true, tools });
+        return;
+      }
+      const name = body.name;
+      if (action === "tools") {
+        // Allow one tool, as the admin was shown it: the hash from the listing names the text, and a
+        // server that describes the tool differently by now is refused.
+        const schemaHash = body.schemaHash;
+        if (typeof name !== "string" || typeof schemaHash !== "string" || !/^[0-9a-f]{64}$/.test(schemaHash) || Object.keys(body).some((key) => key !== "name" && key !== "schemaHash")) {
+          throw new McpRegistryError('send { "name": "<the tool\'s name>", "schemaHash": "<its schemaHash from the listing>" }', "invalid");
+        }
+        const live = await listLive(server);
+        if (!live) return;
+        const tool = live.find((candidate) => candidate.name === name);
+        if (!tool) throw new McpRegistryError(`${serverId} lists no tool named ${name.slice(0, 80)}`, "no_such_tool", 404);
+        await withAdminWriteLock(() => {
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+          const registry = readMcpRegistry(paths);
+          const current = registry.servers.find((candidate) => candidate.id === serverId);
+          // The server may have been changed or removed while it was being asked.
+          if (!current || current.url !== server.url) throw new McpRegistryError(`${serverId} changed while its tools were listed; try again`, "changed", 409);
+          const others = current.tools.filter((candidate) => candidate.name !== name);
+          if (others.length >= MCP_MAX_TOOLS_PER_SERVER) throw new McpRegistryError(`at most ${MCP_MAX_TOOLS_PER_SERVER} tools a server`, "too_many_tools", 409);
+          const pinned = pinMcpTool({ registry, serverId, tool, expectedHash: schemaHash, allowedBy: userId, now: new Date().toISOString() });
+          const next = { ...current, tools: [...others, pinned] };
+          writeMcpRegistry(paths, { servers: registry.servers.map((candidate) => (candidate.id === serverId ? next : candidate)) });
+          appendAdminAudit(paths.dataDir, { userId, action: "mcp_tool_allowed", mcpServer: serverId, tool: name, agentName: pinned.agentName, schemaHash: pinned.schemaHash });
+          sendJson(res, 200, { ok: true, tool: mcpAdminTool(pinned) });
+        });
+        return;
+      }
+      if (typeof name !== "string" || Object.keys(body).some((key) => key !== "name")) throw new McpRegistryError('send { "name": "<the tool\'s name>" }', "invalid");
+      await withAdminWriteLock(() => {
+        if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+        const registry = readMcpRegistry(paths);
+        const current = registry.servers.find((candidate) => candidate.id === serverId);
+        const pinned = current?.tools.find((candidate) => candidate.name === name);
+        if (!current || !pinned) throw new McpRegistryError(`${serverId} has no allowed tool named ${name.slice(0, 80)}`, "not_found", 404);
+        const next = { ...current, tools: current.tools.filter((candidate) => candidate.name !== name) };
+        writeMcpRegistry(paths, { servers: registry.servers.map((candidate) => (candidate.id === serverId ? next : candidate)) });
+        appendAdminAudit(paths.dataDir, { userId, action: "mcp_tool_removed", mcpServer: serverId, tool: name, agentName: pinned.agentName, schemaHash: pinned.schemaHash });
+        sendJson(res, 200, { ok: true });
+      });
+    } catch (error) {
+      if (!fail(error)) throw error;
     }
     return;
   }
@@ -4401,6 +4722,28 @@ function writePrivateFile(path: string, content: string): void {
   }
 }
 
+/** How long listing an MCP server's tools may take: inside the Console proxy's 15 s timeout. */
+const MCP_ADMIN_LIST_MS = 12_000;
+
+function mcpAdminTool(tool: McpPinnedTool): Record<string, unknown> {
+  return { name: tool.name, agentName: tool.agentName, description: tool.description, inputSchema: tool.inputSchema, schemaHash: tool.schemaHash, allowedAt: tool.allowedAt, allowedBy: tool.allowedBy };
+}
+
+/** The registry as the Console shows it: no token, only the stored secret's name. */
+function mcpAdminView(registry: McpRegistry): { servers: Array<Record<string, unknown>>; limits: Record<string, number> } {
+  return {
+    servers: [...registry.servers].sort((a, b) => a.id.localeCompare(b.id)).map((server) => ({
+      id: server.id,
+      url: server.url,
+      ...(server.secret ? { secret: server.secret } : {}),
+      addedAt: server.addedAt,
+      addedBy: server.addedBy,
+      tools: server.tools.map(mcpAdminTool),
+    })),
+    limits: { servers: MCP_MAX_SERVERS, toolsPerServer: MCP_MAX_TOOLS_PER_SERVER, callsPerTurn: MCP_MAX_CALLS_PER_SESSION, resultChars: MCP_MAX_RESULT_CHARS, callSeconds: MCP_CALL_TIMEOUT_MS / 1000 },
+  };
+}
+
 /** How long the Console's provider Test waits: inside the Console proxy's 15 s timeout. */
 const PROVIDER_TEST_MS = 12_000;
 
@@ -5227,7 +5570,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const config = memoryScope === "none" && isAutoRecallEnabled(loadedConfig.config)
       ? { ...loadedConfig.config, memory: { ...loadedConfig.config?.memory, autoRecall: false } }
       : loadedConfig.config;
-    const metadata = typeof input.metadata === "object" && input.metadata !== null ? (input.metadata as Record<string, unknown>) : undefined;
+    const metadata = requestBodyMetadata(input.metadata);
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -5287,7 +5630,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, { ok: false, error: "text is required" });
       return;
     }
-    const metadata = typeof input.metadata === "object" && input.metadata !== null ? input.metadata as Record<string, unknown> : undefined;
+    const metadata = requestBodyMetadata(input.metadata);
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5301,7 +5644,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) });
       return;
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner" });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5393,7 +5736,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text: typeof input.text === "string" ? input.text : undefined,
       content: input.content,
       source,
-      metadata: { ...(typeof input.metadata === "object" && input.metadata !== null ? input.metadata as Record<string, unknown> : {}), threadId: stringParam(input.threadId) },
+      metadata: { ...(requestBodyMetadata(input.metadata) ?? {}), threadId: stringParam(input.threadId) },
     });
     sendJson(res, 201, { ok: true, entry });
     return;
@@ -5409,7 +5752,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModels(loadedConfig.config));
+    sendJson(res, 200, openAiModels(loadedConfig.config, requestAudience(req)));
     return;
   }
 
@@ -5505,7 +5848,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5693,6 +6036,59 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       ? pendingIdentityFormation(loadedConfig.config, loadedConfig.path, agentId, sessionKey)
       : undefined;
     const identityFormation = pending && claimIdentityFormation(agentId, sessionKey) ? pending : undefined;
+    // A Console conversation is sent whole every turn (#210). The gateway keeps the path it last
+    // answered, replies included; when this request's history is that path's exact start and stops
+    // short of its end, the later turns were taken back (a regenerated reply, an edited message), and
+    // the session is told which user messages to leave behind. Anything else leaves the session alone.
+    const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
+    const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
+    const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
+    // Set by the session when this turn's message is in it at the end of a turn that looked like a
+    // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
+    // not match and the turn was asked on top of it.
+    let turnInSession = false;
+    const rewind: PiSessionRewindRequest | undefined = takenBack
+      ? {
+          onTurnInSession: () => {
+            turnInSession = true;
+          },
+          keptUserHashes: takenBack.kept,
+          userHashes: takenBack.dropped,
+          onRewound: (droppedUserTurns) => {
+            console.info(`[mindstone] [chat] conversation taken back ${droppedUserTurns} turn(s) before this one (a regenerated reply or an edited message)`);
+            try {
+              appendTranscriptEntry({
+                sessionKey,
+                agentId,
+                role: "event",
+                text: `The conversation was taken back ${droppedUserTurns} turn${droppedUserTurns === 1 ? "" : "s"}: a reply was regenerated or an earlier message was edited. The agent continues from before ${droppedUserTurns === 1 ? "it" : "them"}.`,
+                source,
+                metadata: { ...commonMetadata, event: "conversation_rewound", droppedUserTurns },
+              });
+            } catch {
+              // The note is for whoever reads the transcript; the turn goes on without it.
+            }
+          },
+        }
+      : undefined;
+    // What the client holds after this turn is recorded, to compare the next request with (#210): its
+    // history, this turn, and the reply. A turn that was not answered is recorded with no reply, so
+    // that a client that then drops it, sends it again or regenerates it is seen to take it back.
+    // The exception is a request that looked like a regenerate or edit: it is recorded only when the
+    // session says the turn is in it. When the session was put back to where it was, or the request
+    // was stopped or refused before it reached the session, the record stays as it was too, and the
+    // two go on agreeing. The session decides, not the reply's text: a reply that is only a proposal
+    // block has no text left and still stands.
+    const recordConversationPath = (replyText: string): void => {
+      if (!conversationPaths || !pathHistory || !pathNewTurn) return;
+      if (takenBack && !turnInSession) return;
+      try {
+        writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
+      } catch (error) {
+        console.warn(`[mindstone] [chat] the conversation's path could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
     // With `stream: true` the reply goes out as the model writes it (#209): OpenAI-style chunks,
     // through a filter that holds back what could still be a proposal block, so what is shown
     // is the start of what is stored. The stored reply is then every part the model wrote
@@ -5727,7 +6123,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         audience,
         config: loadedConfig.config,
         configPath: loadedConfig.path,
-        metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}) },
+        metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}), ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}) },
         identityFormation,
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
         onRunStarted: (id) => {
@@ -5764,6 +6160,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     res.off("close", onClientClose);
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && routed.status === 200 && endedOnFailure) {
       // The route finished, but its last model call broke off: what was shown is not the whole answer,
@@ -5812,7 +6209,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5874,6 +6271,53 @@ const runningConnectors = new Map<string, RunningConnector>();
  * minute, so a queue that stays unreadable doesn't flood the log.
  */
 const lastQueueReport = new Map<string, { message: string; at: number }>();
+/** Each running connector's resolved secrets (its credential, and any further one it resolves itself), so no error text it produces is stored or logged with them (#95). */
+const connectorCredentials = new Map<string, Set<string>>();
+
+/**
+ * The ways a secret can be written in an error: as is, URL-encoded, as a URL
+ * parser rewrites it in a path, and each of its parts of 8 or more
+ * characters when it holds white space (a path or header is cut at it). A
+ * form shorter than 4 characters is not replaced: it would match ordinary words.
+ */
+function credentialForms(credential: string): string[] {
+  const forms = new Set([credential]);
+  for (const write of [encodeURIComponent, encodeURI, (text: string) => new URL(`http://x/${text}`).pathname.slice(1)]) {
+    try {
+      forms.add(write(credential));
+    } catch {
+      // Not something that can be written that way.
+    }
+  }
+  for (const part of credential.split(/\s+/)) if (part.length >= 8) forms.add(part);
+  return [...forms].filter((form) => form.length >= 4).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Text about a connector with its secrets (in the forms above) replaced
+ * by *** and other inline secrets masked, for anything the gateway stores or
+ * logs about it: runtime status, the log, queue entries (#95).
+ */
+function redactConnectorText(connectorId: string, text: string): string {
+  let out = text;
+  // Longest first over all of them: one secret can hold another.
+  const forms = [...(connectorCredentials.get(connectorId) ?? [])].flatMap(credentialForms).sort((a, b) => b.length - a.length);
+  for (const form of forms) out = out.split(form).join("***");
+  return maskInlineSecrets(out);
+}
+
+/** writeConnectorRuntimeStatus, with lastError redacted (#95). */
+function writeConnectorRuntimeStatus(status: Parameters<typeof writeConnectorRuntimeStatusUnredacted>[0]): ReturnType<typeof writeConnectorRuntimeStatusUnredacted> {
+  return writeConnectorRuntimeStatusUnredacted(status.lastError ? { ...status, lastError: redactConnectorText(status.connectorId, status.lastError) } : status);
+}
+
+/** A connector's send, whose error is stored on the queue entry: never with the credential in it (#95). */
+function sendConnectorOutbound(connectorId: string, connector: { sendOutbound(ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void> }, ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void> {
+  return connector.sendOutbound(ctx, message).catch((error: unknown) => {
+    throw new Error(redactConnectorText(connectorId, error instanceof Error ? error.message : String(error)));
+  });
+}
+
 function reportConnectorQueueError(
   connectorId: string,
   message: string,
@@ -5888,6 +6332,7 @@ function reportConnectorQueueError(
     if (last && last.message === message && now - last.at < 60_000) return;
     lastQueueReport.set(connectorId, { message, at: now });
   }
+  message = redactConnectorText(connectorId, message);
   process.stderr.write(`[mindstone-gateway] connector ${connectorId}: ${message}\n`);
   // Good news is logged only: it must not replace an error in the status.
   if (options.info) return;
@@ -6108,7 +6553,7 @@ async function handleConnectorInbound(params: {
     : await route;
 
   const noAnswer = (reason: string): string => {
-    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${reason}); posting the no-answer reply\n`);
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${redactConnectorText(connectorId, reason)}); posting the no-answer reply\n`);
     return CONNECTOR_NO_ANSWER_REPLY;
   };
   const recordFailure = (lastError: string) =>
@@ -6211,7 +6656,7 @@ async function handleConnectorInbound(params: {
   }
 
   const drain = (queue: ConnectorDeliveryQueue) =>
-    connector ? queue.drain((entry) => connector.sendOutbound(ctx, entry.message), { now: new Date().toISOString() }) : Promise.resolve();
+    connector ? queue.drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() }) : Promise.resolve();
   const queue = enqueueConnectorReply(connectorId, outbound, running, drain);
   if (!queue) return;
   await drain(queue);
@@ -6248,7 +6693,9 @@ export async function startConfiguredConnectors(): Promise<void> {
         }
         credential = resolved.value;
       }
-      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential };
+      const secrets = new Set<string>(credential ? [credential] : []);
+      connectorCredentials.set(connectorId, secrets);
+      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential, registerSecret: (value) => { if (value) secrets.add(value); } };
       const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
       running.handle = await connector.startInbound(ctx, (message) =>
         handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
@@ -6276,7 +6723,7 @@ export async function startConfiguredConnectors(): Promise<void> {
         }
         if (pending === 0) return;
         void queue
-          .drain((entry) => connector.sendOutbound(ctx, entry.message), { now: new Date().toISOString() })
+          .drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() })
           .catch((error) => reportConnectorQueueError(connectorId, `delivery drain failed: ${error instanceof Error ? error.message : String(error)}`, running));
       }, drainMs);
       running.drainTimer.unref?.();
@@ -6289,10 +6736,13 @@ export async function startConfiguredConnectors(): Promise<void> {
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      // Said in the log too: a connector that does not start was only visible in its status file.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: failed to start: ${redactConnectorText(connectorId, text)}\n`);
       writeConnectorRuntimeStatus({
         connectorId,
         state: "error",
-        lastError: error instanceof Error ? error.message : String(error),
+        lastError: text,
         updatedAt: new Date().toISOString(),
       });
     }

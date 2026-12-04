@@ -220,6 +220,24 @@ QUEUE_FILE="${RUNTIME_DATA}/connectors/telegram/queue.json"
 grep -q '"attempts": 2' "${QUEUE_FILE}"
 grep -q '"status": "delivered"' "${QUEUE_FILE}"
 
+# A delivery failure whose text quotes the request path quotes the bot token. The gateway keeps a
+# send failure on the queue entry only (not in the status, not in the log), so that is what is checked (#95).
+curl -s -X POST "${STUB_URL}/_test/fail" -H "Content-Type: application/json" -d '{"count":1000,"quotePath":true}' >/dev/null
+push_update '{"message":{"message_id":105,"from":{"id":777},"chat":{"id":777,"type":"private"},"text":"fail and quote me"}}'
+wait_for_status "${QUEUE_FILE}" '"lastError": "[^"]*delivery failure at'
+grep -q 'delivery failure at /bot\*\*\*/sendMessage' "${QUEUE_FILE}" || { echo "the queue entry's error should keep its shape with the token masked: $(grep lastError "${QUEUE_FILE}")" >&2; exit 1; }
+if grep -q 'stub-token' "${QUEUE_FILE}"; then echo "a send failure left the bot token in the queue: $(grep -m1 'stub-token' "${QUEUE_FILE}" | cut -c1-300)" >&2; exit 1; fi
+# The retry goes out through the drain timer, a second door for the same error.
+retried=0
+for _ in $(seq 1 60); do
+  if node -e 'const q=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(q.entries.some(e=>e.status==="pending"&&e.attempts>=2&&/delivery failure at \/bot\*\*\*\//.test(e.lastError??""))?0:1)' "${QUEUE_FILE}"; then retried=1; break; fi
+  sleep 0.25
+done
+test "${retried}" = 1 || { echo "the retried send (drain timer) should store a masked error: $(grep lastError "${QUEUE_FILE}")" >&2; exit 1; }
+if grep -q 'stub-token' "${QUEUE_FILE}"; then echo "a retried send left the bot token in the queue" >&2; exit 1; fi
+curl -s -X POST "${STUB_URL}/_test/fail" -H "Content-Type: application/json" -d '{"count":0}' >/dev/null
+wait_for_sent 4
+
 # Transcript entries carry connector source metadata.
 grep -rq 'connector:telegram' "${RUNTIME_DATA}/transcripts/"
 
@@ -253,5 +271,56 @@ if grep -q 'stub-token' <<<"${STATUS_JSON}"; then
   echo "status output must never contain the bot token" >&2
   exit 1
 fi
+
+# --- 4. A malformed API base URL: the fetch error quotes the URL, which holds
+#        the token; the stored error and the log must not (#95).
+node <<'NODE'
+const { readFileSync, writeFileSync } = require("node:fs");
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+config.channels.telegram.apiBaseUrl = "api.telegram-smoke.invalid";
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+NODE
+rm -f "${RUNTIME_DATA}/connectors/telegram/status.json"
+TELEGRAM_SMOKE_TOKEN="123456:SENTINEL-TG-TOKEN-95" ./scripts/start-gateway.sh >/tmp/mindstone-agent-telegram-gateway3.log 2>&1 &
+gateway_pid=$!
+wait_for_status "${RUNTIME_DATA}/connectors/telegram/status.json" '"state": "error"'
+grep -q '"lastError"' "${RUNTIME_DATA}/connectors/telegram/status.json" || { echo "the malformed URL should leave an error" >&2; exit 1; }
+if grep -q 'SENTINEL-TG-TOKEN-95' "${RUNTIME_DATA}/connectors/telegram/status.json"; then
+  echo "the connector's stored error contains the bot token: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2
+  exit 1
+fi
+grep -q 'bot\*\*\*' "${RUNTIME_DATA}/connectors/telegram/status.json" || { echo "the error should keep its shape with the token masked: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2; exit 1; }
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+unset gateway_pid
+# The start failure is logged, so "not in the log" below is about a line that exists.
+grep -q 'connector telegram: failed to start: .*bot\*\*\*' /tmp/mindstone-agent-telegram-gateway3.log || { echo "the start failure should be logged with the token masked: $(cat /tmp/mindstone-agent-telegram-gateway3.log)" >&2; exit 1; }
+if grep -q 'SENTINEL-TG-TOKEN-95' /tmp/mindstone-agent-telegram-gateway3.log; then
+  echo "the gateway log contains the bot token" >&2
+  exit 1
+fi
+
+# --- 5. A token the URL parser rewrites (a space becomes %20): a server that quotes the path it was
+#        asked for quotes the token in that form, and the token in that form may not be kept (#95).
+node <<'NODE'
+const { readFileSync, writeFileSync } = require("node:fs");
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+config.channels.telegram.apiBaseUrl = `http://127.0.0.1:${process.env.STUB_TELEGRAM_PORT}`;
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+NODE
+rm -f "${RUNTIME_DATA}/connectors/telegram/status.json"
+TELEGRAM_SMOKE_TOKEN="123456:SENTINEL-SPACED-95 SECOND-PART-95" ./scripts/start-gateway.sh >/tmp/mindstone-agent-telegram-gateway4.log 2>&1 &
+gateway_pid=$!
+wait_for_status "${RUNTIME_DATA}/connectors/telegram/status.json" '"state": "error"'
+grep -q 'getMe failed: HTTP 401 — Unauthorized: /bot\*\*\*/getMe' "${RUNTIME_DATA}/connectors/telegram/status.json" || { echo "the refusal should be stored with the rewritten token masked: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2; exit 1; }
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+unset gateway_pid
+grep -q 'connector telegram: failed to start: .*bot\*\*\*/getMe' /tmp/mindstone-agent-telegram-gateway4.log || { echo "the refusal should be logged with the rewritten token masked" >&2; exit 1; }
+for kept in "${RUNTIME_DATA}/connectors/telegram/status.json" /tmp/mindstone-agent-telegram-gateway4.log; do
+  if grep -q 'SENTINEL-SPACED-95\|SECOND-PART-95' "${kept}"; then echo "a token with a space in it was kept in ${kept}: $(grep -m1 'PART-95\|SPACED-95' "${kept}" | cut -c1-300)" >&2; exit 1; fi
+done
 
 echo "Telegram connector smoke test passed."

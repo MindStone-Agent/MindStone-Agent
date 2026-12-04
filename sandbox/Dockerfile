@@ -1,0 +1,30 @@
+# MindStone sandbox (#218): where the agent's shell and file tools run when routing turns through
+# the gateway with sandbox.enabled. No secrets, no MindStone code but the exec server, no network
+# but the gateway's (deploy/docker/compose.yml puts it on an internal network only).
+# Pinned by digest: node 24.21.0 on Debian bookworm, slim.
+FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+
+# Common tools a coding agent expects. curl is here so a command that tries the network fails on the
+# network, not on a missing program.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends bash ca-certificates coreutils curl file findutils git jq less procps python3 python3-venv ripgrep unzip xz-utils zip \
+  && rm -rf /var/lib/apt/lists/*
+
+# uid/gid 1000 (the image's `node` user, renamed): the gateway image's node user owns the shared
+# token volume with the same ids, so the token file can stay 600.
+RUN usermod -l sandbox -d /workspace node && groupmod -n sandbox node \
+  && mkdir -p /workspace /run/mindstone-sandbox /opt/mindstone-sandbox \
+  && chown 1000:1000 /workspace /run/mindstone-sandbox
+
+COPY sandbox/server.mjs /opt/mindstone-sandbox/server.mjs
+
+ENV SANDBOX_PORT=8080 \
+    SANDBOX_TOKEN_FILE=/run/mindstone-sandbox/token \
+    SANDBOX_WORKSPACE=/workspace
+
+USER 1000:1000
+WORKDIR /workspace
+EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=6 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+CMD ["node", "/opt/mindstone-sandbox/server.mjs"]
