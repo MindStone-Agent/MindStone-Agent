@@ -470,7 +470,7 @@ RUNTIME_NAME="$(basename "${TEMP_RUNTIME}")"
 # No reply to a non-owner names a path on the host: not the identity files', not anything under the runtime dir.
 grep -q '"identityPath"' "${TEMP_RUNTIME}/retried-admin.json" && grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the owner's reply does not carry the identity file's path, so the checks below prove nothing: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify(b.mindstone&&b.mindstone.identityContext))' "${TEMP_RUNTIME}/retried-admin.json")"
 for reply in retried-user retried-tenant; do
-  if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/${reply}.json" || grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/${reply}.json"; then fail "${reply}: a non-owner reply names a path on the host: $(grep -o '.\{40\}Path".\{80\}' "${TEMP_RUNTIME}/${reply}.json" | head -1)"; fi
+  if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/${reply}.json" || grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/${reply}.json"; then fail "${reply}: a non-owner reply names a path on the host: $(grep -o '"identityContext":{[^}]*}' "${TEMP_RUNTIME}/${reply}.json" | head -c 300)"; fi
   grep -q '"identityContext"' "${TEMP_RUNTIME}/${reply}.json" || fail "${reply}: the reply lost its identity context altogether"
 done
 rm -f "${STUB_FLAGS}/failed-once"
