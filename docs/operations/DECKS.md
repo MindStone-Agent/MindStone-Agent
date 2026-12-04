@@ -58,8 +58,8 @@ variable `MINDSTONE_DECKS_MCP_URL`, which `compose.decks.yml` sets to `http://de
 - The server still has to be added by an admin, and its tool allowed with its hash, like any
   other. Nothing is allowed for you.
 - Redirects are not followed, as for every MCP server.
-- The file pins the gateway's DNS search domain (`dns_search: ["."]`), so the stack's service
-  names resolve only on the stack's own networks. One effect: a model or MCP address the gateway
+- The file pins the gateway's DNS search domain (`dns_search: ["."]`), so the host's search
+  domain is never added to the stack's service names. One effect: a model or MCP address the gateway
   reaches by a bare short name that only your host's search domain completes no longer resolves;
   use the fully qualified name.
 
