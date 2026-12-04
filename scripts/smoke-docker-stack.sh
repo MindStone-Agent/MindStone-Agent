@@ -198,6 +198,42 @@ check "--without-ollama goes back" '! grep -q "^COMPOSE_PROFILES=" "${INSTALL}/.
 check "--without-ollama stops the in-stack Ollama" 'grep -q "rm --stop --force ollama" "${CALLS}"'
 warn_out="$(run_installer "${INSTALL}" --ollama-url http://localhost:11434 2>&1)"
 check "a loopback Ollama address and a missing /v1 are warned about" '[[ "${warn_out}" == *"is the container itself"* && "${warn_out}" == *"should end in /v1"* ]]'
+
+# --source / --console-source: build a fork or private copy from local checkouts.
+SRC_MSA="${TMP_DIR}/src/msa" SRC_CONSOLE="${TMP_DIR}/src/console"
+mkdir -p "${SRC_MSA}/deploy/docker" "${SRC_CONSOLE}/mindstone"
+: >"${SRC_MSA}/Dockerfile"; : >"${SRC_CONSOLE}/Dockerfile"
+cp "${ROOT}/deploy/docker/compose.yml" "${SRC_MSA}/deploy/docker/compose.yml"
+printf 'version: 1.2.8\n# from the local checkout\n' >"${SRC_CONSOLE}/mindstone/librechat.yaml"
+cp "${FIXTURES}/env.example" "${SRC_CONSOLE}/mindstone/.env.example"
+ROOT_PHYS="$(cd -P "${ROOT}" && pwd -P)"
+phys_msa="$(cd -P "${SRC_MSA}" && pwd -P)" phys_console="$(cd -P "${SRC_CONSOLE}" && pwd -P)"
+src_out="$(run_installer "${INSTALL}" --source "${SRC_MSA}" --console-source "${SRC_CONSOLE}" 2>&1)"
+check "--source and --console-source go into .env as build contexts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
+check "the stack's files come from the checkouts" 'cmp -s "${INSTALL}/librechat.yaml" "${SRC_CONSOLE}/mindstone/librechat.yaml"'
+check "the checkouts are named, and Update says git pull" '[[ "${src_out}" == *"MindStone Console:  ${phys_console}"* && "${src_out}" == *"git pull in your checkout"* ]]'
+check "a --source install uninstalls from the checkout, and doesn't warn about GitHub" '[[ "${src_out}" == *"./install-stack.sh --dir"*"--uninstall"* && "${src_out}" != *"curl -fsSL"*"--uninstall"* && "${src_out}" != *"installs from GitHub"* ]]'
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "a re-run keeps the checkouts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
+gh_out="$(run_installer "${INSTALL}" --from-github 2>&1)"
+check "from a checkout without --source, the log names the GitHub repository and warns it isn't this checkout" '[[ "${gh_out}" == *"MindStone-Agent:    github.com/MindStone-Agent/MindStone-Agent at main"* && "${gh_out}" == *"installs from GitHub"*"--source ${ROOT_PHYS}"* ]]'
+check "--from-github goes back to GitHub" '! grep -qE "^(MINDSTONE|CONSOLE)_BUILD_CONTEXT=" "${INSTALL}/.env" && cmp -s "${INSTALL}/librechat.yaml" "${FIXTURES}/librechat.yaml" && [[ "${gh_out}" == *"curl -fsSL"*"install-stack.sh | bash"* ]]'
+check "a checkout without compose.yml is refused" '! run_installer "${INSTALL}" --source "${SRC_CONSOLE}" >/dev/null 2>&1'
+mkdir -p "${TMP_DIR}/src/with space"
+cp -R "${SRC_CONSOLE}/." "${TMP_DIR}/src/with space/"
+check "a checkout path with a space is refused" '! run_installer "${INSTALL}" --console-source "${TMP_DIR}/src/with space" >/dev/null 2>&1'
+check "--from-github with --source is refused" '! run_installer "${INSTALL}" --from-github --source "${SRC_MSA}" >/dev/null 2>&1'
+check "a refused run leaves .env on GitHub" '! grep -qE "^(MINDSTONE|CONSOLE)_BUILD_CONTEXT=" "${INSTALL}/.env"'
+printf 'CONSOLE_BUILD_CONTEXT=https://github.com/example/console.git#v1\n' >>"${INSTALL}/.env"
+url_out="$(run_installer "${INSTALL}" 2>&1)"
+check "a hand-set URL context is named in the log" '[[ "${url_out}" == *"MindStone Console:  built from https://github.com/example/console.git#v1"* ]]'
+check "a git URL set in .env by hand is kept, and files still come from GitHub" '[[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "https://github.com/example/console.git#v1" ]] && cmp -s "${INSTALL}/librechat.yaml" "${FIXTURES}/librechat.yaml" && [[ "${url_out}" == *"curl -fsSL"*"install-stack.sh | bash"* ]]'
+run_installer "${INSTALL}" --from-github >/dev/null 2>&1
+check "--from-github clears it too" '! grep -qE "^(MINDSTONE|CONSOLE)_BUILD_CONTEXT=" "${INSTALL}/.env"'
+printf 'MINDSTONE_BUILD_CONTEXT=%s/gone\n' "${TMP_DIR}" >>"${INSTALL}/.env"
+envbad_out="$(run_installer "${INSTALL}" 2>&1 || true)"
+check "a saved checkout that is gone names the .env setting, not a flag" '[[ "${envbad_out}" == *"MINDSTONE_BUILD_CONTEXT in ${INSTALL}/.env"*"--from-github clears it"* ]]'
+run_installer "${INSTALL}" --from-github >/dev/null 2>&1
 run_installer "${INSTALL}" --without-ollama >/dev/null 2>&1
 
 uninstall_out="$(PATH="${STUB}:${PATH}" bash ./install-stack.sh --dir "${INSTALL}" --uninstall 2>&1)"

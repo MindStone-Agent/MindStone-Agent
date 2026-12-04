@@ -11,8 +11,17 @@
 # part-way runs nothing.
 set -euo pipefail
 
-RAW_MSA="https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent"
-RAW_CONSOLE="https://raw.githubusercontent.com/MindStone-Agent/mindstone-console"
+MSA_REPO="MindStone-Agent/MindStone-Agent"
+CONSOLE_REPO="MindStone-Agent/mindstone-console"
+RAW_MSA="https://raw.githubusercontent.com/${MSA_REPO}"
+RAW_CONSOLE="https://raw.githubusercontent.com/${CONSOLE_REPO}"
+# The MindStone-Agent checkout this script sits in, when it is run from one
+# (empty for curl | bash).
+SCRIPT_CHECKOUT=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SCRIPT_CHECKOUT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)" || SCRIPT_CHECKOUT=""
+  [[ -n "${SCRIPT_CHECKOUT}" && -f "${SCRIPT_CHECKOUT}/deploy/docker/compose.yml" ]] || SCRIPT_CHECKOUT=""
+fi
 INSTALL_URL="${RAW_MSA}/main/install-stack.sh"
 DEFAULT_DIR_NAME=".mindstone-stack"
 # The file that marks a folder as this installer's, so --dir never takes over another folder.
@@ -36,6 +45,11 @@ Options:
                         empty, or an earlier stack install
   --ref REF             MindStone-Agent git ref to install. Default: main
   --console-ref REF     MindStone Console git ref to install. Default: main
+  --source PATH         Build MindStone-Agent from this local checkout instead of
+                        GitHub: a fork, or a private copy. --ref is then not used,
+                        and the checkout is built as it is, local changes included
+  --console-source PATH Build the MindStone Console from this local checkout
+  --from-github         Build both from GitHub again (undoes the two above)
   --admin-email EMAIL   Create the Console admin without prompts: the password is
                         generated into <dir>/admin-password (mode 600), never printed
   --admin-name NAME     The admin's display name, 3 to 80 characters. Default: Admin
@@ -129,10 +143,16 @@ sha256_hex() {
 
 download() {
   # download URL DEST: fetched to a temporary file first, so a failed download
-  # never leaves a half-written file in place.
+  # never leaves a half-written file in place. A URL starting with / is a file
+  # in a local checkout (--source, --console-source), copied the same way.
   local url="$1" dest="$2" tmp backup
   tmp="$(mktemp "${dest}.download.XXXXXX")"
-  if ! curl -fsSL --retry 3 "${url}" -o "${tmp}"; then
+  if [[ "${url}" == /* ]]; then
+    if ! cp "${url}" "${tmp}"; then
+      rm -f "${tmp}"
+      fail "Could not copy ${url}."
+    fi
+  elif ! curl -fsSL --retry 3 "${url}" -o "${tmp}"; then
     rm -f "${tmp}"
     fail "Could not download ${url}. Check the ref and your network."
   fi
@@ -196,6 +216,36 @@ resolve_dir() {
     fi
   done
   printf '%s\n' "${cur:-/}"
+}
+
+# A local checkout to build from (--source, --console-source): its physical
+# path, after checking it holds the files the installer and the build need.
+# The path goes into .env, where compose reads it, so it is limited to
+# characters that need no quoting there.
+# FLAG names where the path came from: the flag, or the .env setting a
+# previous run (or a hand edit) left.
+check_source() {
+  local flag="$1" given="$2" dir file
+  shift 2
+  dir="$(cd -P "${given}" 2>/dev/null && pwd -P)" || fail "${flag} ${given}: not a folder that can be read."
+  [[ "${dir}" =~ ^/[A-Za-z0-9._/@+-]*$ ]] || fail "${flag} ${dir}: the path may hold only letters, digits and . _ / @ + -. Clone the checkout to a path without spaces."
+  for file in Dockerfile "$@"; do
+    [[ -f "${dir}/${file}" ]] || fail "${flag} ${dir}: no ${file} there. Give the top folder of the checkout."
+  done
+  printf '%s' "${dir}"
+}
+
+# How a local checkout is shown: its path, commit and whether it has local changes.
+describe_source() {
+  local commit
+  commit="$(git -C "$1" rev-parse --short HEAD 2>/dev/null || true)"
+  if [[ -z "${commit}" ]]; then
+    printf '%s (local folder, not a git checkout)' "$1"
+  elif [[ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]]; then
+    printf '%s (local checkout at %s, with uncommitted changes)' "$1" "${commit}"
+  else
+    printf '%s (local checkout at %s)' "$1" "${commit}"
+  fi
 }
 
 # Whether a folder is a stack from before the marker file existed: it has the
@@ -314,6 +364,7 @@ port_is_ours() {
 
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
+  local arg_source="" arg_console_source="" from_github=0
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -321,6 +372,9 @@ main() {
       --dir) [[ $# -ge 2 ]] || fail "--dir needs a path"; INSTALL_DIR="$2"; shift 2 ;;
       --ref) [[ $# -ge 2 ]] || fail "--ref needs a git ref"; arg_ref="$2"; shift 2 ;;
       --console-ref) [[ $# -ge 2 ]] || fail "--console-ref needs a git ref"; arg_console_ref="$2"; shift 2 ;;
+      --source) [[ $# -ge 2 && -n "$2" ]] || fail "--source needs the path of a MindStone-Agent checkout"; arg_source="$2"; shift 2 ;;
+      --console-source) [[ $# -ge 2 && -n "$2" ]] || fail "--console-source needs the path of a MindStone Console checkout"; arg_console_source="$2"; shift 2 ;;
+      --from-github) from_github=1; shift ;;
       --admin-email) [[ $# -ge 2 ]] || fail "--admin-email needs an address"; admin_email="$2"; shift 2 ;;
       --admin-name) [[ $# -ge 2 ]] || fail "--admin-name needs a name"; admin_name="$2"; shift 2 ;;
       --with-ollama) ollama_mode="stack"; shift ;;
@@ -401,6 +455,31 @@ MSG
   MINDSTONE_REF="$(setting MINDSTONE_REF "${arg_ref}" MINDSTONE_REF main)"
   CONSOLE_REF="$(setting CONSOLE_REF "${arg_console_ref}" CONSOLE_REF main)"
   CONSOLE_PORT="$(setting CONSOLE_PORT "" CONSOLE_PORT 3080)"
+  # Local checkouts to build from: a flag, else the one an earlier run kept in
+  # .env. No shell variable is read for these. A build context set in .env by
+  # hand that isn't an absolute path (a git URL, say) is left as it is, and the
+  # stack's files then come from GitHub as usual.
+  MINDSTONE_SOURCE=""
+  CONSOLE_SOURCE=""
+  if [[ "${from_github}" == "1" ]]; then
+    [[ -z "${arg_source}${arg_console_source}" ]] || fail "--from-github can't be combined with --source or --console-source."
+  else
+    MINDSTONE_SOURCE="$(setting MINDSTONE_BUILD_CONTEXT "${arg_source}" "" "")"
+    CONSOLE_SOURCE="$(setting CONSOLE_BUILD_CONTEXT "${arg_console_source}" "" "")"
+    [[ -n "${arg_source}" || "${MINDSTONE_SOURCE}" == /* ]] || MINDSTONE_SOURCE=""
+    [[ -n "${arg_console_source}" || "${CONSOLE_SOURCE}" == /* ]] || CONSOLE_SOURCE=""
+  fi
+  local msa_flag="--source" console_flag="--console-source"
+  [[ -n "${arg_source}" ]] || msa_flag="MINDSTONE_BUILD_CONTEXT in ${ENV_FILE} (from an earlier run; --from-github clears it):"
+  [[ -n "${arg_console_source}" ]] || console_flag="CONSOLE_BUILD_CONTEXT in ${ENV_FILE} (from an earlier run; --from-github clears it):"
+  [[ -z "${MINDSTONE_SOURCE}" ]] || MINDSTONE_SOURCE="$(check_source "${msa_flag}" "${MINDSTONE_SOURCE}" deploy/docker/compose.yml)"
+  [[ -z "${CONSOLE_SOURCE}" ]] || CONSOLE_SOURCE="$(check_source "${console_flag}" "${CONSOLE_SOURCE}" mindstone/librechat.yaml mindstone/.env.example)"
+  # A build context set by hand that isn't a checkout path (a git URL), kept as it is.
+  local msa_other_context="" console_other_context=""
+  if [[ "${from_github}" != "1" ]]; then
+    [[ -n "${MINDSTONE_SOURCE}" ]] || msa_other_context="$(env_get "${ENV_FILE}" MINDSTONE_BUILD_CONTEXT)"
+    [[ -n "${CONSOLE_SOURCE}" ]] || console_other_context="$(env_get "${ENV_FILE}" CONSOLE_BUILD_CONTEXT)"
+  fi
   MINDSTONE_GATEWAY_PORT="$(setting MINDSTONE_GATEWAY_PORT "" MINDSTONE_GATEWAY_PORT 19789)"
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
   local profiles ollama_url
@@ -482,8 +561,24 @@ MSG
   # -------------------------------------------------------------------------
   # The install folder and its settings
   log "Install dir:        ${INSTALL_DIR}"
-  log "MindStone-Agent:    ${MINDSTONE_REF}"
-  log "MindStone Console:  ${CONSOLE_REF}"
+  if [[ -n "${MINDSTONE_SOURCE}" ]]; then
+    log "MindStone-Agent:    $(describe_source "${MINDSTONE_SOURCE}")"
+  elif [[ -n "${msa_other_context}" ]]; then
+    log "MindStone-Agent:    built from ${msa_other_context} (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/${MSA_REPO} at ${MINDSTONE_REF}"
+  else
+    log "MindStone-Agent:    github.com/${MSA_REPO} at ${MINDSTONE_REF}"
+  fi
+  if [[ -n "${CONSOLE_SOURCE}" ]]; then
+    log "MindStone Console:  $(describe_source "${CONSOLE_SOURCE}")"
+  elif [[ -n "${console_other_context}" ]]; then
+    log "MindStone Console:  built from ${console_other_context} (CONSOLE_BUILD_CONTEXT in .env); files from github.com/${CONSOLE_REPO} at ${CONSOLE_REF}"
+  else
+    log "MindStone Console:  github.com/${CONSOLE_REPO} at ${CONSOLE_REF}"
+  fi
+  # Run from a checkout (a fork, say) without --source: say it isn't what gets built.
+  if [[ -z "${MINDSTONE_SOURCE}" && -z "${msa_other_context}" && -n "${SCRIPT_CHECKOUT}" ]]; then
+    warn "This installs from GitHub (github.com/${MSA_REPO}), not from this checkout (${SCRIPT_CHECKOUT}). To install this checkout: --source ${SCRIPT_CHECKOUT}"
+  fi
   log "Console port:       127.0.0.1:${CONSOLE_PORT}   gateway port: 127.0.0.1:${MINDSTONE_GATEWAY_PORT}"
   log "Compose project:    ${COMPOSE_PROJECT_NAME}"
 
@@ -508,6 +603,16 @@ MSG
   env_set "${ENV_FILE}" CONSOLE_PORT <<<"${CONSOLE_PORT}"
   env_set "${ENV_FILE}" MINDSTONE_GATEWAY_PORT <<<"${MINDSTONE_GATEWAY_PORT}"
   env_set "${ENV_FILE}" OLLAMA_BASE_URL <<<"${ollama_url}"
+  if [[ -n "${MINDSTONE_SOURCE}" ]]; then
+    env_set "${ENV_FILE}" MINDSTONE_BUILD_CONTEXT <<<"${MINDSTONE_SOURCE}"
+  elif [[ "${from_github}" == "1" ]]; then
+    env_unset "${ENV_FILE}" MINDSTONE_BUILD_CONTEXT
+  fi
+  if [[ -n "${CONSOLE_SOURCE}" ]]; then
+    env_set "${ENV_FILE}" CONSOLE_BUILD_CONTEXT <<<"${CONSOLE_SOURCE}"
+  elif [[ "${from_github}" == "1" ]]; then
+    env_unset "${ENV_FILE}" CONSOLE_BUILD_CONTEXT
+  fi
   env_set "${ENV_FILE}" UID <<<"$(id -u)"
   env_set "${ENV_FILE}" GID <<<"$(id -g)"
   if [[ -n "${profiles}" ]]; then
@@ -517,11 +622,14 @@ MSG
   fi
 
   # -------------------------------------------------------------------------
-  # Files, pinned to the refs
-  log "Downloading the stack's files..."
-  download "${RAW_MSA}/${MINDSTONE_REF}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
-  download "${RAW_CONSOLE}/${CONSOLE_REF}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
-  download "${RAW_CONSOLE}/${CONSOLE_REF}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
+  # Files, pinned to the refs, or from the local checkouts
+  local msa_files="${RAW_MSA}/${MINDSTONE_REF}" console_files="${RAW_CONSOLE}/${CONSOLE_REF}"
+  [[ -z "${MINDSTONE_SOURCE}" ]] || msa_files="${MINDSTONE_SOURCE}"
+  [[ -z "${CONSOLE_SOURCE}" ]] || console_files="${CONSOLE_SOURCE}"
+  log "Getting the stack's files..."
+  download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
+  download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
+  download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
   mkdir -p "${INSTALL_DIR}/data/mongo" "${INSTALL_DIR}/data/uploads" "${INSTALL_DIR}/data/logs"
   if [[ -f "${INSTALL_DIR}/compose.override.yml" ]]; then
     log "Using your compose.override.yml."
@@ -727,11 +835,30 @@ COMPOSE_* or OLLAMA_BASE_URL exported in your shell overrides it, so unset those
   Stop:       cd "${INSTALL_DIR}" && docker compose stop
   Start:      cd "${INSTALL_DIR}" && docker compose up -d
   Customise:  put your changes in ${INSTALL_DIR}/compose.override.yml (never overwritten)
+MSG
+  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
+    cat <<MSG
+  Update:     git pull in your checkout(s), then run install-stack.sh again${dir_flag}
+              (it builds from the same checkouts; secrets and data are kept;
+              --from-github goes back to GitHub)
+MSG
+  else
+    cat <<MSG
   Update:     curl -fsSL ${INSTALL_URL} | bash${dir_flag:+ -s --${dir_flag}}
               (the same refs and ports as now; secrets and data are kept)
+MSG
+  fi
+  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
+    cat <<MSG
+  Uninstall:  ./install-stack.sh${dir_flag} --uninstall   (from your checkout)
+              (stops the stack; data is kept, and it says how to delete it)
+MSG
+  else
+    cat <<MSG
   Uninstall:  curl -fsSL ${INSTALL_URL} | bash -s --${dir_flag} --uninstall
               (stops the stack; data is kept, and it says how to delete it)
 MSG
+  fi
 }
 
 main "$@"
