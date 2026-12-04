@@ -1181,16 +1181,17 @@ export function isSummaryRequest(config: MindStoneConfig | undefined, model: unk
 }
 
 /**
- * What a summary request's messages say, as plain text: system, user and
- * assistant messages in order. When the whole is over the cap, the oldest
+ * What a summary request's messages say, as plain text: user and assistant
+ * messages in order, and system messages only for the owner (a chat turn
+ * ignores a non-owner's system messages too). When the whole is over the cap, the oldest
  * entries go first (a note says how many), so the last entry, the client's
  * instruction, is always kept.
  */
-export function summarySourceText(messages: unknown[]): string {
+export function summarySourceText(messages: unknown[], options: { includeSystem?: boolean } = {}): string {
   const entries: string[] = [];
   for (const message of messages) {
     const record = typeof message === "object" && message !== null ? message as Record<string, unknown> : {};
-    if (record.role !== "user" && record.role !== "assistant" && record.role !== "system") continue;
+    if (record.role !== "user" && record.role !== "assistant" && !(record.role === "system" && options.includeSystem === true)) continue;
     const text = transcriptTextFromOpenAiContent(record.content)?.trim();
     if (text) entries.push(`${record.role}: ${text}`);
   }
@@ -1206,7 +1207,7 @@ export function summarySourceText(messages: unknown[]): string {
   return dropped > 0 ? `(the ${dropped} oldest entr${dropped === 1 ? "y was" : "ies were"} left out for length)\n\n${body}` : body;
 }
 
-async function conversationSummary(config: MindStoneConfig | undefined, agentId: string, source: string, maxTokens: number): Promise<{ text: string; usage?: unknown }> {
+async function conversationSummary(config: MindStoneConfig | undefined, agentId: string, source: string, maxTokens: number, signal?: AbortSignal): Promise<{ text: string; usage?: unknown }> {
   const mode = resolveRoutingMode(config);
   if (mode === "mock") {
     // Smoke tests: a fixed shape, so a test can tell it from a routed reply.
@@ -1220,6 +1221,7 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
     user: source,
     maxTokens,
     timeoutMs: SUMMARY_TIMEOUT_MS,
+    signal,
   });
   return { text: answer.text.trim(), usage: answer.usage };
 }
@@ -6509,16 +6511,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // A conversation summary (#275): answered here, before anything is stored or run, and never
     // read against the conversation's path (it would read as an edit and take a turn back).
     if (isSummaryRequest(loadedConfig.config, input.model)) {
-      const summarySource = summarySourceText(messages);
+      const summarySource = summarySourceText(messages, { includeSystem: audience === "owner" });
       if (!summarySource) {
         sendJson(res, 400, openAiError("a summary request needs a message with text", "invalid_request_error", "invalid_messages"));
         return;
       }
       const askedTokens = typeof input.max_tokens === "number" && Number.isFinite(input.max_tokens) && input.max_tokens > 0 ? Math.floor(input.max_tokens) : undefined;
       let summary: Awaited<ReturnType<typeof conversationSummary>>;
+      // A client that goes away (the user stopped) ends the model call, so it doesn't hold the model.
+      const gone = new AbortController();
+      res.on("close", () => { if (!res.writableEnded) gone.abort(); });
       try {
-        summary = await conversationSummary(loadedConfig.config, agentId, summarySource, Math.min(askedTokens ?? SUMMARY_DEFAULT_MAX_TOKENS, SUMMARY_MAX_TOKENS_CAP));
+        summary = await conversationSummary(loadedConfig.config, agentId, summarySource, Math.min(askedTokens ?? SUMMARY_DEFAULT_MAX_TOKENS, SUMMARY_MAX_TOKENS_CAP), gone.signal);
       } catch (error) {
+        if (gone.signal.aborted) return;
         console.warn(`[mindstone] no conversation summary: ${error instanceof Error ? error.message : String(error)}`);
         sendJson(res, 502, openAiError("no summary could be written", "summary_error", "summary_error"));
         return;
