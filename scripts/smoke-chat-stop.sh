@@ -193,6 +193,7 @@ const fullText = await full.text();
 if (!fullText.includes("quick reply to: quick five") || !fullText.trimEnd().endsWith("data: [DONE]")) fail("a streamed turn read to its end: " + JSON.stringify(fullText.slice(-200)));
 const cuts = stubLog().filter((l) => l.at === "cut").map((l) => l.asked).sort();
 if (JSON.stringify(cuts) !== JSON.stringify(["slow eight", "slow four", "slow one", "slow two"])) fail("model calls cut short: " + JSON.stringify(cuts));
+if (stubLog().some((l) => l.asked === "slow seven")) fail("a request that was stopped while it waited still reached the model");
 console.log("stop checks passed");
 JS
 
