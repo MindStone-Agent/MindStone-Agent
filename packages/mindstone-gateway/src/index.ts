@@ -270,7 +270,6 @@ import {
   vertexServiceAccountPath,
   enterpriseProviderOrigins,
   parseEnterpriseRegistration,
-  parseEnterpriseUrl,
   parseMcpServerUrl,
   removeIsolatedProvider,
   literalConfigValue,

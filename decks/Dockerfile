@@ -1,6 +1,6 @@
 # MindStone deck service: an MCP server with one tool that builds a .pptx (decks/server.py).
-# No secrets, no MindStone code, no network but the gateway's: deploy/docker/compose.yml puts it on
-# an internal network of its own (profile `decks`, off unless asked for).
+# No secrets, no MindStone code, no network but the gateway's: deploy/docker/compose.decks.yml, an
+# override file that is off unless added, puts it on an internal network of its own.
 # Pinned by digest: python 3.13 on Debian bookworm, slim, as the tag stood on 2026-12-04.
 FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 

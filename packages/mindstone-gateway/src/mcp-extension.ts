@@ -17,7 +17,6 @@ import {
   mcpArgumentsRefusal,
   mcpCallTool,
   mcpPinnedToolIsIntact,
-  parseEnterpriseUrl,
   parseMcpServerUrl,
   readMcpRegistry,
   type McpPinnedTool,

@@ -15,6 +15,7 @@ and gives the person a download link for.
 from __future__ import annotations
 
 import base64
+import gc
 import hmac
 import json
 import os
@@ -38,6 +39,7 @@ TOOL = {
         "Build a PowerPoint deck (.pptx) from a title and a list of slides, on the deployment's slide master when it has one. "
         "The file is returned to the person as a download; you get its name and size. "
         f"Limits: {deck.MAX_SLIDES} slides, {deck.MAX_BULLETS} lines a slide, tables of {deck.MAX_TABLE_COLUMNS} columns by {deck.MAX_TABLE_ROWS} rows. "
+        "One call carries at most 500 values in all (every slide, field, list, line and cell counts as one) and 256 KiB, so a long deck needs short slides. "
         "Each slide has a layout: title (title and subtitle), section (a divider), bullets (title and lines), "
         "two_column (title, left lines, right lines) or table (title, columns, rows). Keep lines short; put detail in notes."
     ),
@@ -91,7 +93,13 @@ def call_build_deck(arguments: object) -> dict:
         data, built = deck.build(arguments, _brand)
     except deck.DeckError as error:
         return {"isError": True, "content": [{"type": "text", "text": f"The deck was not built: {error}."}]}
+    except Exception as error:  # A fault in the builder or python-pptx: an answer, never a dropped connection.
+        # The type only: the message can carry the deck's text, which is the person's own.
+        print(f"build_deck failed: {type(error).__name__}", file=sys.stderr, flush=True)
+        return {"isError": True, "content": [{"type": "text", "text": "The deck was not built: the deck service failed. An admin should check its log."}]}
     finally:
+        # A built deck leaves cycles of XML objects behind; without this, memory grows deck by deck.
+        gc.collect()
         _building.release()
     name = deck.file_name(arguments.get("file_name") if isinstance(arguments, dict) else None, built["title"])
     return {
@@ -131,6 +139,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = SERVER_NAME
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    #: Seconds a connection may sit idle mid-request: a caller that stops sending can't hold a thread.
+    timeout = 30
 
     def log_message(self, *_args) -> None:  # No request log: a deck's text is the person's own.
         return
@@ -155,12 +165,16 @@ class Handler(BaseHTTPRequestHandler):
         given = self.headers.get("authorization", "")
         return hmac.compare_digest(given.encode("utf-8"), ("Bearer " + _token).encode("utf-8"))
 
+    def _has_body(self) -> bool:
+        """The request announces a body. It is never read, so the connection is closed after the answer."""
+        return self.headers.get("transfer-encoding") is not None or self.headers.get("content-length", "0").strip() not in ("", "0")
+
     def do_GET(self) -> None:
         if self.path == "/health":
-            self._send(200, {"ok": True})
+            self._send(200, {"ok": True}, close=self._has_body())
         else:
             # No event stream is offered: the protocol's answer to GET on the endpoint is 405.
-            self._send(405 if self.path == "/mcp" else 404)
+            self._send(405 if self.path == "/mcp" else 404, close=self._has_body())
 
     def do_DELETE(self) -> None:
         self._send(405 if self.path == "/mcp" else 404, close=True)
@@ -182,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             message = json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):  # RecursionError: "[[[[..." nested past Python's limit.
             self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "the body is not JSON"}})
             return
         status, body = answer(message)
@@ -191,7 +205,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     global _brand, _token
-    _brand = deck.load_brand(os.environ.get("DECKS_BRAND_DIR"))
+    try:
+        _brand = deck.load_brand(os.environ.get("DECKS_BRAND_DIR"))
+    except (deck.DeckError, ValueError, OSError) as error:
+        raise SystemExit(f"{SERVER_NAME}: the brand pack can't be used: {error}") from None
     token_file = os.environ.get("DECKS_TOKEN_FILE")
     if token_file:
         with open(token_file, "r", encoding="utf-8") as handle:

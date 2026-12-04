@@ -1,9 +1,9 @@
 import { parseEnterpriseUrl, type EnterpriseHostPolicy } from "../provider/enterprise.js";
 
 /**
- * The one MCP address the stack itself provides: the deck service of the
- * Docker stack's `decks` profile, on an internal network with only the
- * gateway. It is plain http to a private name, which the rule for addresses an
+ * The one MCP address the stack itself provides: the deck service that the
+ * Docker stack's optional override file (deploy/docker/compose.decks.yml)
+ * adds, on an internal network with only the gateway. It is plain http to a private name, which the rule for addresses an
  * admin enters refuses, so it is named here and nowhere else:
  * - it comes from the gateway's environment (`MINDSTONE_DECKS_MCP_URL`, set by
  *   the stack's compose file), never from the config file or the admin API;
@@ -18,7 +18,8 @@ export const MCP_STACK_URL_ENV = "MINDSTONE_DECKS_MCP_URL";
 /** The stack's MCP address as a URL, or undefined when it is unset or not usable as one. */
 export function mcpStackUrl(env: NodeJS.ProcessEnv = process.env): URL | undefined {
   const value = env[MCP_STACK_URL_ENV];
-  if (typeof value !== "string" || !value || value.length > 500) return undefined;
+  // "?" or "#" anywhere: the URL parser drops an empty query or fragment, which would hide them.
+  if (typeof value !== "string" || !value || value.length > 500 || /[?#]/.test(value)) return undefined;
   let url: URL;
   try {
     url = new URL(value);

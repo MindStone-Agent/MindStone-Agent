@@ -25,9 +25,11 @@ import io
 import json
 import os
 import re
+import zipfile
 from dataclasses import dataclass
 
 from pptx import Presentation
+from pptx.oxml.ns import qn
 from pptx.util import Emu, Inches, Pt
 
 MAX_SLIDES = 40
@@ -39,10 +41,17 @@ MAX_TABLE_COLUMNS = 8
 MAX_TABLE_ROWS = 20
 MAX_CELL_CHARS = 200
 MAX_FILE_NAME_CHARS = 80
-#: The finished file may not be larger than this (the gateway keeps files up to 16 MiB).
-MAX_DECK_BYTES = 12 * 1024 * 1024
+#: The finished file may not be larger than this: the most the gateway keeps from an MCP answer
+#: (16 MiB). As base64 it is 21.3 MiB, inside the gateway's 24 MiB cap on a tools/call answer.
+MAX_DECK_BYTES = 16 * 1024 * 1024
 
 KINDS = ("title", "bullets", "section", "two_column", "table")
+
+#: Names Windows keeps for devices: a file named CON.pptx can't be saved or opened there.
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))}
+
+#: The extension in presentation.xml that holds PowerPoint's sections (p14:sectionLst).
+SECTIONS_EXT = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
 
 #: python-pptx's own blank presentation: the layouts every kind falls back to.
 PLAIN_LAYOUTS = {"title": "Title Slide", "bullets": "Title and Content", "section": "Section Header", "two_column": "Two Content", "table": "Title Only"}
@@ -78,6 +87,11 @@ def load_brand(folder: str | None) -> Brand:
         template = os.path.join(folder, template)
         if not os.path.isfile(template):
             raise DeckError("brand.json: the template file is not in the brand folder")
+        # Opened once here, so a file that isn't a presentation stops the start instead of every deck.
+        try:
+            Presentation(template)
+        except Exception as error:
+            raise DeckError(f"brand.json: the template can't be opened as a .pptx ({type(error).__name__})") from None
     layouts = raw.get("layouts")
     if layouts is not None and (not isinstance(layouts, dict) or any(key not in KINDS or not isinstance(value, str) for key, value in layouts.items())):
         raise DeckError("brand.json: layouts must map " + ", ".join(KINDS) + " to layout names")
@@ -94,8 +108,9 @@ def _text(value: object, what: str, limit: int, required: bool = False) -> str:
         return ""
     if not isinstance(value, str):
         raise DeckError(f"{what} must be text")
-    # Control characters have no place on a slide and break the XML writer.
-    cleaned = "".join(ch for ch in value if ch in "\n\t" or ord(ch) >= 32).strip()
+    # Control characters, lone surrogates (JSON can carry one; UTF-8 can't) and U+FFFE/U+FFFF are not
+    # allowed in XML: they would break the file's writer.
+    cleaned = "".join(ch for ch in value if ch in "\n\t" or (ord(ch) >= 32 and not 0xD800 <= ord(ch) <= 0xDFFF and ch not in "\ufffe\uffff")).strip()
     if len(cleaned) > limit:
         raise DeckError(f"{what} is longer than {limit} characters")
     if required and not cleaned:
@@ -163,6 +178,8 @@ def file_name(wanted: object, title: str) -> str:
     base = re.sub(r"\.pptx$", "", base.strip(), flags=re.IGNORECASE)
     base = re.sub(r"[^A-Za-z0-9 ._-]+", " ", base)
     base = re.sub(r"\s+", " ", base).strip(" .")[:MAX_FILE_NAME_CHARS].strip(" .")
+    if base.split(".")[0].strip().upper() in WINDOWS_RESERVED:
+        base = "deck " + base
     return (base or "deck") + ".pptx"
 
 
@@ -209,6 +226,32 @@ def _box(slide, prs, left: float, top: float, width: float, height: float):
     return slide.shapes.add_textbox(Emu(int(prs.slide_width * left)), Emu(int(prs.slide_height * top)), Emu(int(prs.slide_width * width)), Emu(int(prs.slide_height * height)))
 
 
+def _drop_template_slides(prs) -> None:
+    """Removes the template's own slides, and what in presentation.xml names them.
+
+    A custom show (p:custShowLst) also refers to a slide by its relationship, and python-pptx keeps a
+    relationship that is referred to twice: the slide would stay in the file, and the deck's first
+    slide would be written over the same part name. PowerPoint's sections (p14:sectionLst) name slides
+    by id. Both name only the template's slides, so both go.
+    """
+    pres = prs.part._element
+    for show_list in pres.findall(qn("p:custShowLst")):
+        pres.remove(show_list)
+    ext_list = pres.find(qn("p:extLst"))
+    if ext_list is not None:
+        for ext in ext_list.findall(qn("p:ext")):
+            if ext.get("uri") == SECTIONS_EXT:
+                ext_list.remove(ext)
+    ids = prs.slides._sldIdLst
+    dropped = []
+    for entry in list(ids):
+        dropped.append(entry.rId)
+        prs.part.drop_rel(entry.rId)
+        ids.remove(entry)
+    if any(rid in prs.part.rels for rid in dropped):
+        raise DeckError("the brand's template refers to its own slides in a way this service can't remove; save it without its slides, or set keep_template_slides")
+
+
 def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]:
     """The deck as .pptx bytes, and what was built (title, slide count)."""
     deck = check(description)
@@ -218,10 +261,7 @@ def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]
         prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     elif not brand.keep_template_slides:
         # A template usually carries sample slides: the deck is only what was asked for.
-        ids = prs.slides._sldIdLst
-        for entry in list(ids):
-            prs.part.drop_rel(entry.rId)
-            ids.remove(entry)
+        _drop_template_slides(prs)
     for entry in deck["slides"]:
         kind = entry["layout"]
         slide = prs.slides.add_slide(_layout(prs, brand, kind))
@@ -260,5 +300,9 @@ def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]
     prs.save(out)
     data = out.getvalue()
     if len(data) > MAX_DECK_BYTES:
-        raise DeckError(f"the finished deck is {len(data) // (1024 * 1024)} MB, over the {MAX_DECK_BYTES // (1024 * 1024)} MB limit; use fewer slides")
+        raise DeckError(f"the finished deck is {len(data) / (1024 * 1024):.1f} MiB, over the {MAX_DECK_BYTES // (1024 * 1024)} MiB limit; use fewer slides")
+    # Two parts under one name make a file PowerPoint repairs or refuses: never hand one out.
+    names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+    if len(names) != len(set(names)):
+        raise DeckError("the deck came out with two parts under one name; the brand's template may need saving again in PowerPoint")
     return data, {"title": deck["title"], "slides": len(deck["slides"])}

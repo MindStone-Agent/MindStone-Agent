@@ -15,8 +15,8 @@ It is off unless you add it. Nothing about the stack changes until you do.
   connection.
 - **Locked down like the sandbox:** uid 1000, read-only root, no capabilities, no new privileges,
   limits on memory, CPU and processes. It has no secrets and no Docker socket.
-- **No files kept.** A deck is built in memory and returned in the tool's answer. The gateway
-  keeps it and gives the person a download link ([FILES.md](FILES.md)).
+- **No files kept.** A deck is built in memory and returned in the tool's answer, at most 16 MiB.
+  The gateway keeps it and gives the person a download link ([FILES.md](FILES.md)).
 - **No request log.** The server does not log what a deck says.
 
 ## Turning it on
@@ -58,7 +58,10 @@ variable `MINDSTONE_DECKS_MCP_URL`, which `compose.decks.yml` sets to `http://de
 - Redirects are not followed, as for every MCP server.
 
 The service can require a bearer token (`DECKS_TOKEN_FILE`, a file holding it), but the override
-file does not set one: on a network with only the gateway on it, the network is the boundary.
+file does not set one. With none, anything that runs in the gateway's container can call the deck
+service without a token, as the gateway does; nothing else on the stack can reach it. If anything
+untrusted runs in the gateway's container, set a token: put it in a file the service can read,
+point `DECKS_TOKEN_FILE` at it, and store the same value as the server's secret on the MCP page.
 
 ## A brand pack
 
@@ -66,6 +69,7 @@ Without a brand pack the decks are plain: python-pptx's blank presentation at 16
 your own slide master, put a folder named `brand` beside `compose.override.yml`, holding:
 
 - your master as a `.pptx` (a `.potx` has to be saved as `.pptx` first);
+- files the service can read: it runs as uid 1000, so make them readable by that user or by all;
 - `brand.json`:
 
 ```json
@@ -84,15 +88,18 @@ your own slide master, put a folder named `brand` beside `compose.override.yml`,
 
 - `template`: the file's name. It must be in the `brand` folder.
 - `layouts`: for each kind of slide, the name of the layout in your master to use. A kind you
-  leave out uses the layout of that standard name if the master has one. A name the master does
-  not have is an error when a deck asks for that kind.
+  leave out uses the layout of that standard name if the master has one, and otherwise the
+  master's first layout that has a title. A name the master does not have is an error when a deck
+  asks for that kind.
 - `font`: applied to the text the service writes. Leave it out to keep the master's fonts.
 - `keep_template_slides`: `true` keeps the slides the master file already holds, ahead of the
-  deck's. Left out, they are dropped.
+  deck's. Left out, they are dropped, with the master's custom shows and sections, which name
+  only those slides.
 
 The folder is mounted read-only. The service reads it when it starts: restart the `decks` service
 after changing it. A brand pack that is wrong (a template that is not there, a layout kind that
-does not exist) stops the service from starting, and its log says why.
+does not exist, a template that can't be opened as a presentation) stops the service from
+starting, and its log says why.
 
 ## What a deck can hold
 
@@ -105,19 +112,30 @@ does not exist) stops the service from starting, and its log says why.
 | Speaker notes on a slide | 4,000 characters |
 | A table | 8 columns by 20 rows, 200 characters a cell |
 | The request | 512 KiB |
-| The finished file | 12 MB |
+| The finished file | 16 MiB |
 
 Kinds of slide: `title` (title and subtitle), `section` (a divider), `bullets` (title and lines),
 `two_column` (title and two lists), `table` (title, column headings, rows). There are no pictures
 or charts yet.
 
 A deck past a limit is not built; the agent is told which limit and can try again. One deck is
-built at a time.
+built at a time. Text a slide can't hold (control characters, and the code points XML forbids) is
+dropped.
 
 The gateway's own limits apply on top ([MCP.md](MCP.md), [FILES.md](FILES.md)): a tool call has
-30 seconds, its arguments at most 500 values, and a file kept from an answer at most 16 MiB.
+30 seconds, and its arguments at most 500 values and 256 KiB. Every slide, field, list, line and
+cell counts as a value, so a single call can't fill every limit in the table: a long deck needs
+short slides. The tool's description tells the agent so. A file kept from an answer is at most
+16 MiB.
+
+If the service itself fails while building, the agent is told the deck was not built and to have an
+admin check the service's log, which names the kind of failure and nothing of what the deck said.
 
 ## Checking it
 
-`npm run smoke:decks` runs the builder, the server and the gateway's address rule on this machine
-(it needs `python3`, and installs python-pptx into `decks/.venv`). It does not build the image.
+`npm run smoke:decks` runs the builder, the server, the gateway's address rule and an owner turn's
+call through it on this machine (it needs `python3`, and installs python-pptx into `decks/.venv`).
+It does not build the image.
+
+Changing the tool's description or schema in `decks/server.py` changes the hash an admin allowed:
+after such an update, list the server's tools again on the MCP page and allow `build_deck` anew.
