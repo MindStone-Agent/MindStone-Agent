@@ -138,8 +138,8 @@ config "beta/stub-model"
 expect "$(cli)" BETA-ANSWERED "the CLI should use the model chosen in setup for the default agent"
 expect "$(cli --agent research)" ALPHA-ANSWERED "the CLI should use the research agent's own model"
 expect "$(chat admin mindstone/research c6)" ALPHA-ANSWERED "the Console should use the research agent's own model"
-# 5b. Which agents a non-owner may name (#137). Unset: every agent, as above for the owner. A list: those
-# and "default"; any other agent is answered by "default". The owner is not limited.
+# 5b. Which agents a regular (non-admin) Console user may name (#137). Unset: every agent, as above for the owner. A list: those
+# and "default"; any other agent is answered by "default". The owner is not limited, nor is an App Engine run.
 allow() { ALLOW="$1" node -e '
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));

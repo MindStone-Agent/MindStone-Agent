@@ -313,7 +313,7 @@ These endpoints provide compatibility for clients expecting OpenAI-style HTTP AP
 
 Enabled when either `/v1/chat/completions` or `/v1/responses` is enabled.
 
-Returns an OpenAI-style model list derived from configured agents/default model, or `mindstone/default` when no agents are configured. With `routing.nonOwnerAgents` set, a request that carries a non-admin `x-mindstone-user-role` lists only the agents that role may name, and their model ids. `mindstone/title` (conversation titles, below) is not listed, so no model picker offers it.
+Returns an OpenAI-style model list derived from configured agents/default model, or `mindstone/default` when no agents are configured. With `routing.nonOwnerAgents` set, a request that carries a non-admin `x-mindstone-user-role` lists only the agents that role may name, their model ids, and `routing.defaultModel`. `mindstone/title` (conversation titles, below) is not listed, so no model picker offers it.
 
 ### `POST /v1/chat/completions`
 
