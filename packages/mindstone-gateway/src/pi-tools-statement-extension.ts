@@ -10,7 +10,9 @@
  *
  * So, just before the agent starts, the prompt gets one section that names
  * exactly the tools of this turn, read from the session itself, and the two
- * sentences of Pi's prompt that say otherwise are taken out. A turn with no
+ * sentences of Pi's prompt that say otherwise are taken out (where the prompt
+ * is Pi's own: one that an install or another extension wrote from scratch is
+ * left as it is, with the section added). A turn with no
  * tools also gets a plain preamble in place of the coding-agent one and is
  * not told the working directory. Where no extension replaced the prompt
  * first, that preamble also drops Pi's tool, rule and documentation sections,
@@ -93,12 +95,14 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
 /**
  * The prompt without the working-directory section Pi wrote: that exact
  * section and nothing else, so text that only looks like one (in an identity
- * file, a recalled note) is left alone.
+ * file, a recalled note) is left alone. Pi writes it after the install's own
+ * text and context, so if the same lines are quoted there too, the last copy
+ * is Pi's.
  */
 function withoutCwd(prompt: string, cwd: string | undefined): string {
   if (cwd === undefined) return prompt;
   const section = `<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
-  const at = prompt.indexOf(`\n\n${section}`);
+  const at = prompt.lastIndexOf(`\n\n${section}`);
   return at < 0 ? prompt : `${prompt.slice(0, at)}${prompt.slice(at + section.length + 2)}`;
 }
 

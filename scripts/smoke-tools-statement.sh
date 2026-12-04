@@ -72,7 +72,10 @@ const run = (active, extra = {}, statementOptions = {}) => {
 let out = run(() => []);
 if (!out.result.systemPrompt.startsWith(NO_TOOLS_PREAMBLE) || !out.result.systemPrompt.includes("You have no tools")) bad.push("a turn with no tools does not get the plain preamble and the statement");
 if (/<cwd>\n\/srv|\/srv\/internal\/path/.test(out.result.systemPrompt)) bad.push("a turn with no tools is told the working directory");
-if (!out.result.systemPrompt.includes("NOT-THE-CWD-SECTION rules that must stay.\nMORE-RULES stay too.\n</addendum>")) bad.push("taking the working directory out took context with it: " + out.result.systemPrompt);
+if (!out.result.systemPrompt.includes("NOT-THE-CWD-SECTION rules that must stay.\nMORE-RULES stay too.\n</addendum>\n\n<available_tools>\n")) bad.push("taking the working directory out took context with it, or left a gap: " + out.result.systemPrompt);
+// The same lines quoted in the context: the copy taken out is the one Pi wrote, after it.
+out = run(() => [], { customPrompt: "OWN PROMPT.\n\n<cwd>\n/srv/internal/path\n</cwd>\nQUOTED-COPY-STAYS" });
+if (!out.result.systemPrompt.includes("<cwd>\n/srv/internal/path\n</cwd>\nQUOTED-COPY-STAYS") || (out.result.systemPrompt.match(/\/srv\/internal\/path/g) || []).length !== 1) bad.push("a quoted copy of the section was removed in place of the one Pi wrote: " + out.result.systemPrompt);
 // Names that can't be shown count as no tools, everywhere.
 out = run(() => ["bad name", "x".repeat(65)]);
 if (!out.result.systemPrompt.startsWith(NO_TOOLS_PREAMBLE) || !out.result.systemPrompt.includes("You have no tools") || out.result.systemPrompt.includes("exactly these")) bad.push("tools with unusable names are not treated as none throughout");
