@@ -176,6 +176,12 @@ c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"]
 c["gateway"]["http"].setdefault("responses", {})["enabled"] = True
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "gatewayBuiltinTools": ["read"], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
+# An identity for the default agent, so a reply reports its identity context (and, to the owner, where its files are).
+agent = root / "mindstone" / "agents" / "default"
+agent.mkdir(parents=True, exist_ok=True)
+(agent / "IDENTITY.md").write_text("# Stream Smoke Agent\n\nAnswers as the stub says.\n")
+(agent / "USER.md").write_text("# The owner\n\nOWNER-PROFILE-SENTINEL\n")
+c.setdefault("agents", {}).setdefault("default", {}).update({"identityPath": "agents/default/IDENTITY.md", "userPath": "agents/default/USER.md"})
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
@@ -458,16 +464,27 @@ rm -f "${STUB_FLAGS}/failed-once"
 [[ "$(curl -s -o "${TEMP_RUNTIME}/retried-tenant.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"input":"Try twice.","tenantId":"acme","userId":"u2"}' "${URL}/agents/default/runs")" == "200" ]] || fail "a retried tenant run was not answered: $(head -c 300 "${TEMP_RUNTIME}/retried-tenant.json")"
 grep -q 'One plain answer, no tools.' "${TEMP_RUNTIME}/retried-tenant.json" || fail "a tenant run did not get the retry's answer"
 if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-tenant.json"; then fail "a tenant run was sent the provider diagnostics"; fi
+# (The runtime dir is looked for by its last segment: the path a reply carries is the resolved one,
+# which need not be spelled like ${TEMP_RUNTIME}.)
+RUNTIME_NAME="$(basename "${TEMP_RUNTIME}")"
+# No reply to a non-owner names a path on the host: not the identity files', not anything under the runtime dir.
+grep -q '"identityPath"' "${TEMP_RUNTIME}/retried-admin.json" && grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the owner's reply does not carry the identity file's path, so the checks below prove nothing: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify(b.mindstone&&b.mindstone.identityContext))' "${TEMP_RUNTIME}/retried-admin.json")"
+for reply in retried-user retried-tenant; do
+  if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/${reply}.json" || grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/${reply}.json"; then fail "${reply}: a non-owner reply names a path on the host: $(grep -o '"identityContext":{[^}]*}' "${TEMP_RUNTIME}/${reply}.json" | head -c 300)"; fi
+  grep -q '"identityContext"' "${TEMP_RUNTIME}/${reply}.json" || fail "${reply}: the reply lost its identity context altogether"
+done
 rm -f "${STUB_FLAGS}/failed-once"
 curl -s -o "${TEMP_RUNTIME}/retried-ownerrun.json" -X POST -H 'content-type: application/json' -d '{"input":"Try twice."}' "${URL}/agents/default/runs"
 grep -q '"providerDiagnostics"' "${TEMP_RUNTIME}/retried-ownerrun.json" || fail "an owner run lost its provider diagnostics"
 rm -f "${STUB_FLAGS}/failed-once"
 [[ "$(curl -s -o "${TEMP_RUNTIME}/retried-responses-user.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H 'x-mindstone-conversation-id: conv-retried-responses' -d '{"model":"mindstone/default","input":"Try twice."}' "${URL}/v1/responses")" == "200" ]] || fail "a retried /v1/responses turn was not answered for a regular user"
 if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-responses-user.json"; then fail "a regular user was sent the provider diagnostics on /v1/responses"; fi
+if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/retried-responses-user.json" || grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/retried-responses-user.json"; then fail "/v1/responses: a regular user's reply names a path on the host"; fi
 for scoped in '{"input":"Try twice.","appId":"app1"}' '{"input":"Try twice.","userId":"u9"}'; do
   rm -f "${STUB_FLAGS}/failed-once"
   [[ "$(curl -s -o "${TEMP_RUNTIME}/retried-scoped.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d "${scoped}" "${URL}/agents/default/runs")" == "200" ]] || fail "a retried scoped run was not answered: ${scoped}"
   if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-scoped.json"; then fail "a scoped run was sent the provider diagnostics: ${scoped}"; fi
+  if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/retried-scoped.json" || grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/retried-scoped.json"; then fail "a scoped run's reply names a path on the host: ${scoped}"; fi
 done
 # The credential in the provider's error is masked in every answer and in the reply entries of the gateway's transcripts.
 # (Pi's own session files on the host keep what the provider said, as given; they are not served.)
