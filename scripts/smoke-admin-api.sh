@@ -588,6 +588,19 @@ expect "$(post /admin/providers/openai-compatible '{"env":"COPIED_ADMIN_API_KEY"
 expect "$(post /admin/providers/openai-compatible '{"env":"SMOKE_UNSET_PASSWORD_API_KEY","baseUrl":"'"${LOCAL}"'"}')" 422 "a gateway credential variable named like an API key"
 expect "$(post /admin/secrets/copied.key '{"value":"'"${ADMIN_SMOKE_TOKEN}"'"}')" 200 "storing a copy of the service token"
 expect "$(post /admin/providers/openai-compatible '{"secret":"copied.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding the service token"
+# So is a copy of what the gateway's token file holds, though the token in use comes from the environment.
+HOST_FILE_WAS="$(cat "${TEMP_RUNTIME}/mindstone/secrets/gateway-token" 2>/dev/null || true)"
+printf 'HOST-FILE-TOKEN-80\n' > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
+expect "$(post /admin/secrets/copiedfile80.key '{"value":"HOST-FILE-TOKEN-80"}')" 200 "storing a copy of the gateway token file's content"
+expect "$(post /admin/providers/openai-compatible '{"secret":"copiedfile80.key","baseUrl":"'"${LOCAL}"'"}')" 422 "a secret holding what the gateway's token file holds"
+# The same for a variable whose value is what that file holds.
+printf '%s\n' "${SOME_PROVIDER_API_KEY}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"
+expect "$(post /admin/providers/openai-compatible '{"env":"SOME_PROVIDER_API_KEY","models":["m0"],"baseUrl":"'"${LOCAL}"'"}')" 422 "a variable holding what the gateway's token file holds"
+if [[ -n "${HOST_FILE_WAS}" ]]; then printf '%s\n' "${HOST_FILE_WAS}" > "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; else rm -f "${TEMP_RUNTIME}/mindstone/secrets/gateway-token"; fi
+# A body that is not JSON is refused without quoting any of it back.
+expect "$(post /admin/providers/openai-compatible 'BODY-ECHO-SENTINEL-80 not json')" 400 "a body that is not JSON"
+grep -q '"error": "invalid JSON body"' "${BODY}" || { echo "a bad body was not answered as invalid JSON: $(cat "${BODY}")" >&2; exit 1; }
+if grep -q 'BODY-ECHO-SENTINEL-80\|BODY-ECHO' "${BODY}"; then echo "a bad body was quoted back: $(cat "${BODY}")" >&2; exit 1; fi
 expect "$(post /admin/providers/openai-compatible '{"secret":"gateway-token","baseUrl":"'"${LOCAL}"'"}')" 422 "the gateway token file as a provider key"
 mkdir -p "${SECRETS_DIR:-${TEMP_RUNTIME}/mindstone/secrets}"; printf 'CONNECTOR-TOKEN-X\n' > "${TEMP_RUNTIME}/mindstone/secrets/example"
 expect "$(post /admin/providers/openai-compatible '{"secret":"example","baseUrl":"'"${LOCAL}"'"}')" 422 "a connector's token as a provider key"
@@ -1223,6 +1236,14 @@ chmod 600 "${TEMP_RUNTIME}/mindstone/secrets/example"
 expect "$(post /admin/secrets/copiedconn98.key '{"value":"CONNECTOR-TOKEN-98"}')" 200 "storing a copy of a connector token"
 expect "$(post /admin/auth/anthropic '{"secret":"copiedconn98.key"}')" 422 "a secret holding a connector's token"
 if grep -q 'CONNECTOR-TOKEN-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
+# An Anthropic sign-in (OAuth) token is not an API key; another provider's key that merely looks like one is its own business.
+expect "$(post /admin/secrets/oat98.key '{"value":"sk-ant-oat01-NOT-AN-API-KEY-98"}')" 200 "storing an Anthropic sign-in token"
+expect "$(post /admin/auth/anthropic '{"secret":"oat98.key"}')" 422 "an Anthropic sign-in token as an API key"
+grep -q 'sign-in' "${BODY}" || { echo "the refusal does not say it is a sign-in token: $(cat "${BODY}")" >&2; exit 1; }
+if grep -q 'NOT-AN-API-KEY-98' "${BODY}"; then echo "a refusal echoed a value" >&2; exit 1; fi
+[[ "$(auth_field anthropic)" == none ]] || { echo "a refused sign-in token reached auth.json" >&2; exit 1; }
+expect "$(post /admin/auth/openrouter '{"secret":"oat98.key"}')" 422 "an Anthropic sign-in token as another provider's key"
+[[ "$(auth_field openrouter)" == none ]] || { echo "a refused sign-in token reached auth.json" >&2; exit 1; }
 # auth.json that is a symlink is refused and left as it is.
 [[ -e "${AUTHJSON}" ]] && mv "${AUTHJSON}" "${AUTHJSON}.aside"
 ln -s "${TEMP_RUNTIME}/elsewhere-auth.json" "${AUTHJSON}"
@@ -1315,10 +1336,14 @@ wait "${holder_pid}"
 rm -f "${AUTHJSON}.held"
 [[ "$(auth_field deepseek)" == none ]] || { echo "a set that gave up on the lock still wrote the key" >&2; exit 1; }
 # The audit names providers and secrets, never a value.
-AUDIT_VALUES="SENTINEL-98\\|CONNECTOR-TOKEN-98\\|TRAVERSAL-VALUE-98\\|sk-PLAIN-98\\|${ADMIN_SMOKE_TOKEN}\\|touch ${PWNED98}"
+AUDIT_VALUES="NOT-AN-API-KEY-98\\|SENTINEL-98\\|CONNECTOR-TOKEN-98\\|TRAVERSAL-VALUE-98\\|sk-PLAIN-98\\|${ADMIN_SMOKE_TOKEN}\\|touch ${PWNED98}"
 if grep -q "${AUDIT_VALUES}" "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl"; then echo "the audit holds a value: $(grep -o ".\\{60\\}\\(${AUDIT_VALUES}\\).\\{20\\}" "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" | head -2)" >&2; exit 1; fi
 grep -q '"action":"provider_key_stored"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "control: the audit has no provider key entries" >&2; exit 1; }
 printf '{"advancedSettings":false}\n' > "${PERMS}"
+# The dev scripts' environment drops host provider credentials, the sign-in and Hugging Face tokens included.
+( export HF_TOKEN=host-x ANTHROPIC_OAUTH_TOKEN=host-x ANTHROPIC_AUTH_TOKEN=host-x ANTHROPIC_API_KEY=host-x; unset MSA_ALLOW_HOST_PROVIDER_ENV
+  source "${PROJECT_ROOT}/scripts/env.sh" >/dev/null 2>&1
+  [[ -z "${HF_TOKEN:-}${ANTHROPIC_OAUTH_TOKEN:-}${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]] ) || { echo "scripts/env.sh left a host provider credential in the environment" >&2; exit 1; }
 echo "hosted provider key assertions passed"
 
 # 10. The config file outside the data dir (MINDSTONE_AGENT_CONFIG): connector

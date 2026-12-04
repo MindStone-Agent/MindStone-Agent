@@ -88,6 +88,11 @@ expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"https://sm
 expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"https://smoke-res.openai.azure.com","models":["gpt-4o"],"secret":"copied.key"}')" 422 "a secret holding the admin credential"
 expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"bearerTokenSecret":"gateway-token"}')" 422 "the gateway token as a Bedrock key"
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"https://llm.example.com/v1","secret":"az.key","models":["m"],"headers":{"X-Sub":{"secret":"connector-token"}}}')" 422 "a connector's token as a header"
+# A copy of what the gateway's token file holds is refused by value, though the token in use comes from the environment.
+printf 'HOST-FILE-TOKEN-6610\n' > "${SECRETS}/gateway-token"
+secret copiedfile.key "HOST-FILE-TOKEN-6610"
+expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"https://smoke-res.openai.azure.com","models":["gpt-4o"],"secret":"copiedfile.key"}')" 422 "a secret holding what the gateway's token file holds"
+printf '%s\n' "${ENT_SMOKE_TOKEN}" > "${SECRETS}/gateway-token"
 ln -s "${SECRETS}/gateway-token" "${SECRETS}/link.key"
 expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"https://smoke-res.openai.azure.com","models":["gpt-4o"],"secret":"link.key"}')" 422 "a link to the gateway token"
 # Bedrock and Vertex shapes.
