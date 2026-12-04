@@ -365,8 +365,10 @@ What differs from the bash installer:
 - After creating the admin, it signs in to the Console once with the new password (never shown). If the Console refuses the password, it stops with the reset command; if sign-in can't be checked (no answer, or another error), it warns and finishes the install.
 - Don't run `install-stack.sh --ref <a ref from before #180>` on a folder `install-stack.ps1` made: that older `compose.yml` doesn't know the volume and would start MongoDB on an empty `data/mongo`.
 - There is no `-Source` or `-ConsoleSource`. The first install needs git. After it, to build the Console from a checkout of your own, set `CONSOLE_BUILD_CONTEXT` in `.env` to its absolute path: later runs then don't clone the Console or need git, take the Console's files from GitHub at `-ConsoleRef`, and remove `CONSOLE_COMMIT` from `.env`. The install folder's path can't hold `#` or `$`, which Compose would misread in `.env`.
-- git runs with no user or system config, except the system config's TLS settings (`http.sslBackend`, `http.sslCAInfo`; Git for Windows keeps `schannel` there, which uses the Windows certificate store), and with your `GIT_SSL_*` and `GIT_HTTP_*` variables. A changed `librechat.yaml` is kept as `librechat.yaml.bak.<time>` before a new version replaces it, as with the bash installer.
+- git runs with no user or system config, except the system config's TLS settings (`http.sslBackend`, `http.sslCAInfo`: `schannel` there uses the Windows certificate store, and so a company CA), and with your `GIT_SSL_*` and `GIT_HTTP_*` variables.
 - Before starting, it also checks that Docker Desktop runs Linux containers and that Windows hasn't reserved either port (`netsh interface ipv4 show excludedportrange protocol=tcp`).
+
+As with the bash installer, a changed `librechat.yaml` is kept as `librechat.yaml.bak.<time>` before a new version replaces it.
 
 **Check** (in PowerShell; they count and compare, and never show a value):
 

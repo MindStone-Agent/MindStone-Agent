@@ -527,8 +527,8 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
                 Exit-Install "The Console at $GitRef is not a MindStone Console checkout (no $need)."
             }
         }
-        if ([IO.Directory]::Exists($dir)) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
-        if ([IO.Directory]::Exists($dir)) {
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $dir) {
             Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
             Exit-Install "$dir could not be replaced (a folder you can't delete?). Remove it and run this again."
         }
@@ -1020,7 +1020,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         $consoleCloneDir = [IO.Path]::Combine($S.InstallDir, $ConsoleCloneName)
         $consoleOtherContext = Get-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT'
         if ($consoleOtherContext) {
-            $normal = { param([string]$Path) try { [IO.Path]::GetFullPath($Path.Replace('/', [IO.Path]::DirectorySeparatorChar)) } catch { $Path } }
+            # Relative to the install folder, as Compose reads it (its project directory).
+            $normal = { param([string]$Path) try { [IO.Path]::GetFullPath([IO.Path]::Combine($S.InstallDir, $Path.Replace('/', [IO.Path]::DirectorySeparatorChar))) } catch { $Path } }
             if (Test-SamePath (& $normal $consoleOtherContext) (& $normal $consoleCloneDir)) { $consoleOtherContext = '' }
         }
         $consoleClone = -not $consoleOtherContext

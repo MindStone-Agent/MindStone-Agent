@@ -163,6 +163,17 @@ out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
 check "a link at console-src is refused, and what it points at is kept" '[[ "${out}" == *"is a symbolic link or junction"* && -f "${VICTIM2}/keep.txt" ]]'
 rm "${INSTALL}/console-src" && mv "${INSTALL}/console-src.real" "${INSTALL}/console-src"
 
+# A file where the clone goes is replaced; a relative build context naming the clone is the clone.
+mv "${INSTALL}/console-src" "${INSTALL}/console-src.keep" && printf 'stale\n' >"${INSTALL}/console-src"
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'main'" || true)"
+check "a file at console-src is replaced by the clone" '[[ -d "${INSTALL}/console-src" && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]]'
+rm -rf "${INSTALL}/console-src.keep"
+grep -v "^CONSOLE_BUILD_CONTEXT=" "${INSTALL}/.env" >"${INSTALL}/.env.tmp" && mv "${INSTALL}/.env.tmp" "${INSTALL}/.env"
+printf 'CONSOLE_BUILD_CONTEXT=console-src\n' >>"${INSTALL}/.env"
+fetches_before="$(grep -c "^git .*fetch" "${CALLS}" || true)"
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
+check "a relative build context naming the clone (as Compose reads it, from the install folder) is cloned again" '[[ "$(grep -c "^git .*fetch" "${CALLS}" || true)" -gt "${fetches_before}" && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${TAG_SHA}" ]]'
+
 # A file left where the next clone goes doesn't stop it.
 printf 'stale\n' >"${INSTALL}/console-src.new"
 out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
