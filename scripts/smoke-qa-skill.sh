@@ -109,7 +109,9 @@ let prompt = buildMindStoneSkillsPrompt(skillsDir);
 assert.deepEqual(prompt.inPrompt, ["integration-builder", "qa"]);
 assert.deepEqual(prompt.listedOnly, []);
 assert.ok(prompt.promptText.includes("Independence is the active ingredient"), "QA instructions are not in the prompt");
-assert.ok(prompt.promptText.includes("A QA receipt as text"), "QA outputs are not in the prompt");
+// Asked to create a skill, the agent is told the block is not shown to the owner, so it doesn't point at it.
+assert.ok(prompt.promptText.includes("The block itself is never shown to the owner"), "the skill-proposal instruction does not say the block is hidden");
+assert.ok(buildMindStoneSkillsPrompt(`${skillsDir}-none`).promptText.includes("The block itself is never shown to the owner"), "with no skills installed the proposal instruction lost that sentence");
 const qaBlock = renderMindStoneSkillForPrompt(loaded.skill.artifact, loaded.skill.skillMarkdown ?? "").length;
 const ib = loadMindStoneSkill(skillsDir, "integration-builder");
 assert.ok(ib.ok);

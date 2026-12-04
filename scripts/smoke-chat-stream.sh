@@ -274,7 +274,10 @@ fs.writeFileSync(name, JSON.stringify({ status: response.status, type: response.
 }
 check() { node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const bad = []; new Function("r", "bad", process.argv[2])(r, bad); if (bad.length) { console.error(bad.join("; ") + "\n" + JSON.stringify({ ...r, chunks: r.chunks.length }).slice(0, 1500)); process.exit(1); }' "${OUT}/$1.json" "$2"; }
 
-EXPECTED="$(node -e 'process.stdout.write("Let me read the note first.\n\nThe note says hello.\n\n\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```")')"
+# The turn puts a memory write up for approval, so the gateway ends the reply with its own line: where
+# to approve it, as a link the Console opens. It is there whatever the model wrote.
+APPROVALS_NOTE='(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)'
+EXPECTED="$(node -e 'process.stdout.write("Let me read the note first.\n\nThe note says hello.\n\n\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```\n\n" + process.argv[1])' "${APPROVALS_NOTE}")"
 
 # A turn with text, a tool call, and an answer that carries a proposal block.
 stream tool conv-stream-1 "What does the note say?"
@@ -341,6 +344,8 @@ curl -s --max-time 60 -o "${OUT}/json" -H 'Content-Type: application/json' -H 'x
   -d '{"model":"mindstone/default","messages":[{"role":"user","content":"plain json"}]}' "${URL}/v1/chat/completions"
 grep -q '"object": \?"chat.completion"' "${OUT}/json" || { cat "${OUT}/json"; fail "a request without stream was not answered as JSON"; }
 grep -q 'One plain answer, no tools.' "${OUT}/json" || { cat "${OUT}/json"; fail "the JSON answer has no reply"; }
+# A reply that put nothing up for approval does not get the approvals line.
+if grep -q 'mindstone/approvals' "${OUT}/json"; then fail "a reply with no proposal was given the approvals line"; fi
 rm "${STUB_FLAGS}/plain"
 
 # A call of a tool the turn does not have, under a name no tool could have: the line carries the name
@@ -360,12 +365,18 @@ proposals() { { grep -rho '"approval_proposed"' "${TEMP_RUNTIME}/mindstone" 2>/d
 touch "${STUB_FLAGS}/twice"
 BEFORE="$(proposals)"
 stream twice conv-stream-twice "Book the review."
-check twice 'if (r.text !== "Booked it.\n\n\n\nAnd once more.") bad.push("the reply with two blocks was shown as " + JSON.stringify(r.text));' || fail "a streamed reply with the same block twice"
+NOTE="${APPROVALS_NOTE}" check twice 'if (r.text !== "Booked it.\n\n\n\nAnd once more.\n\n" + process.env.NOTE) bad.push("the reply with two blocks was shown as " + JSON.stringify(r.text));' || fail "a streamed reply with the same block twice"
 STREAMED="$(( $(proposals) - BEFORE ))"
 curl -s --max-time 60 -o "${OUT}/twice-json" -H 'Content-Type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-plain-twice' \
   -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Book the review."}]}' "${URL}/v1/chat/completions"
 PLAIN="$(( $(proposals) - BEFORE - STREAMED ))"
 rm "${STUB_FLAGS}/twice"
+# Without stream too, and once however many proposals the turn made.
+NOTE="${APPROVALS_NOTE}" node -e '
+const body = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const text = body.choices[0].message.content;
+if (text !== "Booked it.\n\n\n\nAnd once more.\n\n" + process.env.NOTE) { console.error("the reply without stream is " + JSON.stringify(text)); process.exit(1); }
+' "${OUT}/twice-json" || fail "a reply without stream that put something up for approval does not end with the approvals line, once"
 [[ "${STREAMED}" -ge 1 && "${PLAIN}" == "$(( STREAMED * 2 ))" ]] || fail "the same block twice: ${STREAMED} proposal record(s) for the streamed turn, ${PLAIN} for the one without stream (twice as many expected)"
 
 # The model call breaks after the tool call, part way through the answer: what was shown stays, and a line says it stopped.

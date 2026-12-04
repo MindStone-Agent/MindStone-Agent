@@ -500,12 +500,13 @@ t = await turn("the edit, sent again", "conv-edit-fails", [...held.slice(0, 4), 
 expect("an edit sent again after it failed", t.saw, [...held.slice(0, 4), U("three, edited")]);
 t = await turn("its reply, regenerated", "conv-edit-fails", [...held.slice(0, 4), U("three, edited")]);
 expect("a regenerate after an edit that failed once", t.saw, [...held.slice(0, 4), U("three, edited")]);
-// An edit answered with nothing but a proposal block: the client is sent a reply with no text, and
-// the edit stands, in the session and in the record, so regenerating it asks it once.
+// An edit answered with nothing but a proposal block: the client is sent none of the block, only the
+// gateway's own line saying where to approve it, and the edit stands, in the session and in the
+// record, so regenerating it asks it once.
 held = await three("conv-proposal-only");
 ctl({ reply: "```mindstone-memory-proposal\n{\"path\":\"regen-smoke.md\",\"content\":\"x\"}\n```" });
 t = await turn("an edit answered with a proposal block", "conv-proposal-only", [...held.slice(0, 4), U("three, edited")]);
-if (t.reply.trim()) fail("control: the proposal block was sent to the client: " + JSON.stringify(t.reply));
+if (t.reply.trim() !== "(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)") fail("control: a reply that is only a proposal block should be the approvals line alone, with none of the block: " + JSON.stringify(t.reply));
 ctl({});
 t = await turn("its reply, regenerated", "conv-proposal-only", [...held.slice(0, 4), U("three, edited")]);
 expect("a regenerate after an edit answered with only a proposal block", t.saw, [...held.slice(0, 4), U("three, edited")]);

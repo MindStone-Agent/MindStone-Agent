@@ -466,6 +466,9 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
   };
 }
 
+/** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens. */
+const APPROVALS_NOTE = "(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)";
+
 /** The `code` of a failed route whose model never answered (PiSessionModelCallFailedError). */
 const MODEL_CALL_FAILED_CODE = "model_call_failed";
 
@@ -2250,6 +2253,8 @@ async function runConfiguredRouteUncounted(input: {
       allowPersona: input.audience === "owner" && !input.scope,
       allowSkill: input.audience === "owner",
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
+      // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.
+      approvalsNote: source?.substrate === "openai" ? APPROVALS_NOTE : undefined,
     });
 
     // Which of the answering persona's components were in play (#125). A
