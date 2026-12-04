@@ -77,7 +77,9 @@ services:
   # The sandboxed shell (#218): where the agent's bash, read, write and edit run when sandbox.enabled
   # is true. No secrets, no Docker socket, no network but the gateway's (`sandbox` is internal: no
   # route out), a read-only root, no capabilities, no new privileges, limits on memory, CPU and
-  # processes. Only its workspace volume and /tmp are writable.
+  # processes. Only /workspace and /tmp are writable, both in memory with a fixed size, counted
+  # against the sandbox's own memory limit: a command can't fill the disk the stack writes to.
+  # Files there last until the sandbox container restarts.
   sandbox:
     build:
       context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
@@ -95,9 +97,9 @@ services:
     cpus: ${MINDSTONE_SANDBOX_CPUS:-2}
     tmpfs:
       - /tmp:size=512m,mode=1777
+      - /workspace:size=${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=1000,gid=1000,mode=0755
     networks: [sandbox]
     volumes:
-      - sandbox-work:/workspace
       - sandbox-token:/run/mindstone-sandbox:ro
 
   console:
@@ -195,7 +197,6 @@ networks:
     internal: true
 
 volumes:
-  sandbox-work:
   sandbox-token:
   gateway-runtime:
   pi-agent:

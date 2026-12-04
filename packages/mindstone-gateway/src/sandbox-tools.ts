@@ -20,9 +20,9 @@ export type SandboxToolName = (typeof SANDBOX_TOOL_NAMES)[number];
 export const SANDBOX_WORKSPACE_ROOT = "/workspace";
 
 export type PiSessionSandboxOptions = {
-  /** The exec server's base URL, e.g. http://sandbox:8080. */
+  /** The exec server's base URL, e.g. http://sandbox:8080 (from the environment, never the config). */
   url: string;
-  /** File holding the shared token (read on every turn, so it can be rotated). */
+  /** File holding the shared token, read on every turn (from the environment, never the config). */
   tokenFile: string;
   /** The tools that run in the sandbox. Unknown names are dropped. */
   tools: string[];
@@ -33,7 +33,7 @@ export type PiSessionSandboxOptions = {
 type BashOperations = {
   exec: (command: string, cwd: string, options: { onData: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; env?: unknown }) => Promise<{ exitCode: number | null }>;
 };
-type ReadOperations = { readFile: (path: string) => Promise<Buffer>; access: (path: string) => Promise<void> };
+type ReadOperations = { readFile: (path: string) => Promise<Buffer>; access: (path: string) => Promise<void>; detectImageMimeType?: (path: string) => Promise<string | null | undefined> };
 type WriteOperations = { writeFile: (path: string, content: string) => Promise<void>; mkdir: (dir: string) => Promise<void> };
 type EditOperations = { readFile: (path: string) => Promise<Buffer>; writeFile: (path: string, content: string) => Promise<void>; access: (path: string) => Promise<void> };
 
@@ -86,6 +86,17 @@ function sandboxBaseUrl(url: string): string {
 
 class SandboxHttpError extends Error {}
 
+/** A file operation that gets no answer in this time fails (a frozen sandbox can't hold a turn). */
+const FILE_OP_TIMEOUT_MS = 60_000;
+/** The exec server sends a heartbeat every 15 s; this long with nothing means it stopped. */
+const EXEC_SILENCE_MS = 60_000;
+/** A command's output the gateway accepts: the sandbox sends at most about 41 KB. */
+const MAX_EXEC_OUTPUT_BYTES = 256 * 1024;
+/** One NDJSON line without a newline. */
+const MAX_EXEC_LINE_BYTES = 512 * 1024;
+/** A file read (the sandbox's own cap is 32 MB). */
+const MAX_READ_BYTES = 32 * 1024 * 1024;
+
 /** The exec server's operations for Pi's tools. Errors throw; there is no local fallback. */
 export function createSandboxOperations(input: { url: string; token: string; commandTimeoutSeconds?: number; fetchImpl?: typeof fetch }): {
   bash: BashOperations;
@@ -98,8 +109,10 @@ export function createSandboxOperations(input: { url: string; token: string; com
   const headers = { authorization: `Bearer ${input.token}`, "content-type": "application/json" };
   const post = async (path: string, body: unknown, signal?: AbortSignal): Promise<Response> => {
     let response: Response;
+    // File operations get a deadline of their own; exec is watched for silence instead.
+    const deadline = path === "/v1/exec" ? signal : AbortSignal.any([AbortSignal.timeout(FILE_OP_TIMEOUT_MS), ...(signal ? [signal] : [])]);
     try {
-      response = await doFetch(`${base}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+      response = await doFetch(`${base}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal: deadline, redirect: "error" });
     } catch (error) {
       if (signal?.aborted) throw new Error("aborted");
       throw new SandboxHttpError(`sandbox: the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})`);
@@ -119,7 +132,15 @@ export function createSandboxOperations(input: { url: string; token: string; com
   const read = async (path: string): Promise<Buffer> => {
     const response = await post("/v1/read", { path });
     if (!response.ok) return failure(response, `can't read ${path}`);
-    return Buffer.from(await response.arrayBuffer());
+    if (Number(response.headers.get("content-length") ?? 0) > MAX_READ_BYTES) throw new Error(`can't read ${path}: larger than ${MAX_READ_BYTES} bytes`);
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const part of response.body as unknown as AsyncIterable<Uint8Array>) {
+      size += part.length;
+      if (size > MAX_READ_BYTES) throw new Error(`can't read ${path}: larger than ${MAX_READ_BYTES} bytes`);
+      chunks.push(Buffer.from(part));
+    }
+    return Buffer.concat(chunks);
   };
   const accessFor = (write: boolean) => async (path: string): Promise<void> => {
     const response = await post("/v1/access", { path, write });
@@ -138,27 +159,51 @@ export function createSandboxOperations(input: { url: string; token: string; com
     exec: async (command, cwd, { onData, signal, timeout }) => {
       if (signal?.aborted) throw new Error("aborted");
       const timeoutSeconds = timeout ?? input.commandTimeoutSeconds;
-      const response = await post("/v1/exec", { command, cwd, timeoutSeconds }, signal);
-      if (!response.ok || !response.body) return failure(response, "sandbox: the command was not run");
+      // Silence watchdog: the sandbox sends a heartbeat every 15 s, so a minute of nothing means
+      // it stopped (frozen or gone); the request is dropped, which kills the command if it can.
+      const silence = new AbortController();
+      let silent: ReturnType<typeof setTimeout> | undefined;
+      const quiet = () => { if (silent) clearTimeout(silent); silent = setTimeout(() => silence.abort(), EXEC_SILENCE_MS); };
+      quiet();
+      const execSignal = AbortSignal.any([silence.signal, ...(signal ? [signal] : [])]);
+      let response: Response;
+      try {
+        response = await post("/v1/exec", { command, cwd, timeoutSeconds }, execSignal);
+      } catch (error) {
+        clearTimeout(silent);
+        if (silence.signal.aborted && !signal?.aborted) throw new SandboxHttpError("sandbox: the sandbox stopped responding");
+        throw error;
+      }
+      if (!response.ok || !response.body) { clearTimeout(silent); return failure(response, "sandbox: the command was not run"); }
       let buffer = "";
+      let received = 0;
       let result: { exit?: number; timeout?: number; error?: string } | undefined;
       const decoder = new TextDecoder();
       try {
         for await (const part of response.body as unknown as AsyncIterable<Uint8Array>) {
+          quiet();
+          received += part.length;
+          if (received > MAX_EXEC_OUTPUT_BYTES * 2) throw new SandboxHttpError("sandbox: the sandbox sent more output than it may");
           buffer += decoder.decode(part, { stream: true });
+          if (buffer.length > MAX_EXEC_LINE_BYTES) throw new SandboxHttpError("sandbox: the sandbox sent a malformed answer");
           let at: number;
           while ((at = buffer.indexOf("\n")) >= 0) {
             const line = buffer.slice(0, at);
             buffer = buffer.slice(at + 1);
             if (!line) continue;
-            const message = JSON.parse(line) as { o?: string; exit?: number; timeout?: number; error?: string };
+            const message = JSON.parse(line) as { o?: string; k?: number; exit?: number; timeout?: number; error?: string };
             if (typeof message.o === "string") onData(Buffer.from(message.o, "base64"));
+            else if (message.k !== undefined) continue; // a heartbeat while the command is quiet
             else result = message;
           }
         }
       } catch (error) {
         if (signal?.aborted) throw new Error("aborted");
+        if (error instanceof SandboxHttpError) throw error;
+        if (silence.signal.aborted) throw new SandboxHttpError("sandbox: the sandbox stopped responding during the command");
         throw new SandboxHttpError(`sandbox: the connection to the sandbox broke during the command (${error instanceof Error ? error.message : String(error)})`);
+      } finally {
+        clearTimeout(silent);
       }
       if (signal?.aborted) throw new Error("aborted");
       if (!result) throw new SandboxHttpError("sandbox: the command ended without an exit status");
@@ -169,7 +214,16 @@ export function createSandboxOperations(input: { url: string; token: string; com
   };
   return {
     bash,
-    read: { readFile: read, access: accessFor(false) },
+    read: {
+      readFile: read,
+      access: accessFor(false),
+      detectImageMimeType: async (path: string) => {
+        const response = await post("/v1/mime", { path });
+        if (!response.ok) return null;
+        const parsed = (await response.json().catch(() => ({}))) as { mime?: unknown };
+        return typeof parsed.mime === "string" && /^image\/(png|jpeg|gif|webp)$/.test(parsed.mime) ? parsed.mime : null;
+      },
+    },
     write: { writeFile, mkdir },
     edit: { readFile: read, writeFile, access: accessFor(true) },
   };
@@ -207,9 +261,20 @@ export function createSandboxToolDefinitions(input: {
       // Pi's tools resolve paths and run commands in `ctx.cwd || cwd`, and ctx.cwd is the gateway's
       // working directory. The sandbox's tools see the conversation's sandbox folder instead.
       execute: (toolCallId: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) =>
-        execute.call(definition, toolCallId, params, signal, onUpdate, withSandboxCwd(ctx, cwd)),
+        execute.call(definition, toolCallId, withSandboxHome(params), signal, onUpdate, withSandboxCwd(ctx, cwd)),
     };
   });
+}
+
+/**
+ * `~` in a file tool's path means the sandbox's home (/workspace, as for bash), not the gateway's:
+ * Pi expands it with the gateway's own home directory.
+ */
+function withSandboxHome(params: unknown): unknown {
+  if (!params || typeof params !== "object") return params;
+  const path = (params as { path?: unknown }).path;
+  if (typeof path !== "string" || !(path === "~" || path.startsWith("~/"))) return params;
+  return { ...(params as object), path: SANDBOX_WORKSPACE_ROOT + path.slice(1) };
 }
 
 /** The tool context with cwd replaced, everything else read from the original (getters, private fields). */

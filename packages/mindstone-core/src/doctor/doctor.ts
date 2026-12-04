@@ -382,10 +382,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     if (sandboxOn) {
       const configured = config?.routing?.pi?.gatewayBuiltinTools;
       const sandboxTools = configured === undefined ? [...PI_ENABLEABLE_BUILTIN_TOOL_NAMES] : enabledPiBuiltinTools(configured);
-      const url = config?.sandbox?.url ?? env.MINDSTONE_SANDBOX_URL ?? "http://sandbox:8080";
-      const tokenFile = config?.sandbox?.tokenFile ?? env.MINDSTONE_SANDBOX_TOKEN_FILE ?? "";
+      const url = env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080";
+      const tokenFile = env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
       let tokenProblem: string | undefined;
-      if (!tokenFile) tokenProblem = "no token file: set sandbox.tokenFile (the Docker stack sets MINDSTONE_SANDBOX_TOKEN_FILE)";
+      if (!tokenFile) tokenProblem = "no token file: MINDSTONE_SANDBOX_TOKEN_FILE is not set in the gateway's environment (the Docker stack sets it)";
       else {
         try {
           if (readFileSync(tokenFile, "utf8").trim().length < 32) tokenProblem = `the token in ${tokenFile} is too short`;

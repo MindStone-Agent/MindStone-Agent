@@ -710,16 +710,18 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExte
  */
 /**
  * The sandbox for an owner's gateway turn: the names in routing.pi.gatewayBuiltinTools (all four Pi
- * defaults when unset), sandbox.url / MINDSTONE_SANDBOX_URL / http://sandbox:8080, and the token file
- * from sandbox.tokenFile or MINDSTONE_SANDBOX_TOKEN_FILE. A missing token file refuses the turn later.
+ * defaults when unset). Where it is and its token come from the environment only
+ * (MINDSTONE_SANDBOX_URL, default http://sandbox:8080; MINDSTONE_SANDBOX_TOKEN_FILE), never from the
+ * config: a config setting could send any file the gateway can read to any address as the token.
+ * A missing token file refuses the turn later.
  */
 export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv = process.env): PiSessionSandboxOptions {
   const configured = config?.routing?.pi?.gatewayBuiltinTools;
   const tools = configured === undefined ? [...SANDBOX_TOOL_NAMES] : sandboxToolNames(configured);
   const timeout = config?.sandbox?.commandTimeoutSeconds;
   return {
-    url: config?.sandbox?.url ?? env.MINDSTONE_SANDBOX_URL ?? "http://sandbox:8080",
-    tokenFile: config?.sandbox?.tokenFile ?? env.MINDSTONE_SANDBOX_TOKEN_FILE ?? "",
+    url: env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080",
+    tokenFile: env.MINDSTONE_SANDBOX_TOKEN_FILE || "",
     tools,
     commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
   };

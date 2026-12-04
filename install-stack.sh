@@ -291,7 +291,7 @@ print_delete_commands() {
   files="$(printf '%s ' "${CREATED_FILES[@]}")"
   cat <<MSG
 To delete the stack's data as well, which can't be undone:
-  docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-work ${project}_sandbox-token
+  docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
   cd "${INSTALL_DIR}" && rm -rf data && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)

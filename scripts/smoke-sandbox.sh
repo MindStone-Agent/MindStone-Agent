@@ -28,7 +28,7 @@ STUB_PID=""
 GATEWAY_PID=""
 
 if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose); elif command -v docker-compose >/dev/null; then COMPOSE=(docker-compose); else echo "FAIL: Docker Compose is needed" >&2; exit 1; fi
-dc() { (cd "${COMPOSE_DIR}" && MINDSTONE_BUILD_CONTEXT="${PROJECT_ROOT}" CONSOLE_BUILD_CONTEXT="${PROJECT_ROOT}" RELAY_PORT="${RELAY_PORT}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml -f smoke.yml "$@"); }
+dc() { (cd "${COMPOSE_DIR}" && MINDSTONE_SANDBOX_WORKSPACE_SIZE=64m MINDSTONE_BUILD_CONTEXT="${PROJECT_ROOT}" CONSOLE_BUILD_CONTEXT="${PROJECT_ROOT}" RELAY_PORT="${RELAY_PORT}" "${COMPOSE[@]}" -p "${PROJECT}" -f compose.yml -f smoke.yml "$@"); }
 
 cleanup() {
   [[ -n "${GATEWAY_PID}" ]] && kill "${GATEWAY_PID}" 2>/dev/null || true
@@ -83,7 +83,11 @@ else {
   if (s.environment && Object.keys(s.environment).some((k) => /TOKEN|KEY|SECRET|PASSWORD/i.test(k) && k !== "SANDBOX_TOKEN_FILE")) bad.push("sandbox gets a secret in its environment");
   if (s.env_file?.length) bad.push("sandbox reads an env file");
   const vols = (s.volumes ?? []).map((v) => `${v.source}:${v.target}:${v.read_only === true}`);
-  if (JSON.stringify(vols.sort()) !== JSON.stringify(["sandbox-token:/run/mindstone-sandbox:true", "sandbox-work:/workspace:false"].sort())) bad.push("sandbox mounts something else: " + JSON.stringify(vols));
+  if (JSON.stringify(vols) !== JSON.stringify(["sandbox-token:/run/mindstone-sandbox:true"])) bad.push("sandbox mounts something else: " + JSON.stringify(vols));
+  // Writable only in memory, with a fixed size: a command can't fill the disk the stack writes to.
+  const tmpfs = s.tmpfs ?? [];
+  if (!tmpfs.some((t) => /^\/workspace:size=\d+[kmg]?,/.test(t))) bad.push("/workspace is not a sized in-memory folder: " + JSON.stringify(tmpfs));
+  if (!tmpfs.some((t) => /^\/tmp:size=/.test(t))) bad.push("/tmp is not a sized in-memory folder");
   if (s.build?.dockerfile !== "sandbox/Dockerfile") bad.push("sandbox is not built from sandbox/Dockerfile");
 }
 if (c.networks?.sandbox?.internal !== true) bad.push("the sandbox network is not internal");
@@ -172,7 +176,7 @@ AUTH_FILE="${TEMP_RUNTIME}/pi-agent/auth.json"
 WORK="${TEMP_RUNTIME}/gateway-work"
 mkdir -p "${WORK}"
 
-# $1 = sandbox JSON (merged), $2 = routing.pi JSON (merged)
+# $1 = sandbox JSON, $2 = routing.pi JSON (merged)
 set_config() {
   SANDBOX_JSON="$1" PI_JSON="${2:-}" WORK="${WORK}" node <<'NODE'
 const fs = require("fs");
@@ -188,13 +192,20 @@ fs.mkdirSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/agents/defaul
 fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");
 NODE
 }
-SANDBOX_ON="{\"enabled\":true,\"url\":\"http://127.0.0.1:${RELAY_PORT}\",\"tokenFile\":\"${TOKEN_FILE}\"}"
+# Where the sandbox is and its token come from the gateway's environment only. A config naming
+# another URL and token file is ignored (it could send any gateway file to any address).
+SANDBOX_ON='{"enabled":true,"url":"http://127.0.0.1:9","tokenFile":"/etc/hosts"}'
 set_config "${SANDBOX_ON}"
 
-./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
-GATEWAY_PID=$!
-for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && break; sleep 0.5; done
-curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "the gateway did not start"
+# start_gateway TOKEN_FILE [URL]
+start_gateway() {
+  [[ -n "${GATEWAY_PID}" ]] && { kill "${GATEWAY_PID}" 2>/dev/null || true; wait "${GATEWAY_PID}" 2>/dev/null || true; }
+  MINDSTONE_SANDBOX_TOKEN_FILE="$1" MINDSTONE_SANDBOX_URL="${2:-http://127.0.0.1:${RELAY_PORT}}" ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+  GATEWAY_PID=$!
+  for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+  curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "the gateway did not start"
+}
+start_gateway "${TOKEN_FILE}"
 
 # turn CONVERSATION TEXT [max seconds]: an owner's chat-completions turn; prints the HTTP status.
 turn() {
@@ -219,7 +230,9 @@ tool_result() {
 last_tools() { node -e 'const l = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n"); console.log(JSON.stringify(JSON.parse(l.at(-1)).tools.sort()))' "${STUB_LOG}"; }
 expect_in() { [[ "$2" == *"$1"* ]] || fail "$3: expected to find '$1' in: ${2:0:600}"; }
 expect_out() { [[ "$2" != *"$1"* ]] || fail "$3: must not contain '$1': ${2:0:600}"; }
-sandbox_exec() { docker exec "${SANDBOX_ID}" sh -c "$1"; }
+# As root, so the server's cleanup of stray uid-1000 processes can't kill the check itself. Root
+# here has no capabilities either: it can't read a 600 file of uid 1000's (use -u 1000 for those).
+sandbox_exec() { docker exec -u 0 "${SANDBOX_ID}" sh -c "$1"; }
 
 # --- The proof --------------------------------------------------------------------
 [[ "$(turn hostname 'TOOL:bash:{"command":"hostname"}')" == 200 ]] || fail "the hostname turn"
@@ -243,12 +256,12 @@ expect_out "PI_" "${R}" "the command environment"
 expect_in "uid=1000" "${R}" "the command user"
 echo "ok: the command's environment holds nothing of the gateway's, and it runs as uid 1000"
 
-[[ "$(turn net 'TOOL:bash:{"command":"curl -sS -m 6 https://example.com; echo EXIT=$?; curl -sS -m 6 http://1.1.1.1; echo EXIT=$?; curl -sS -m 6 http://host.docker.internal:11434; echo EXIT=$?"}' 90)" == 200 ]] || fail "the network turn"
+[[ "$(turn net 'TOOL:bash:{"command":"curl -sS -m 6 https://example.com; echo EXIT=$?; curl -sS -m 6 http://1.1.1.1; echo EXIT=$?; curl -sS -m 6 http://host.docker.internal:11434; echo EXIT=$?; getent hosts example.com; echo EXIT=$?"}' 90)" == 200 ]] || fail "the network turn"
 R="$(tool_result)"
 expect_out "Example Domain" "${R}" "curl to the internet"
-expect_out "EXIT=0" "${R}" "curl to the internet"
-expect_in "EXIT=" "${R}" "curl to the internet (the command ran)"
-echo "ok: curl to the internet, to a raw IP and to the host fails"
+expect_out "EXIT=0" "${R}" "curl to the internet, or a DNS lookup"
+[[ "$(grep -o 'EXIT=' <<<"${R}" | wc -l | tr -d ' ')" == 4 ]] || fail "the network commands did not all run: ${R:0:600}"
+echo "ok: curl to the internet, to a raw IP and to the host fails, and so does an outside DNS lookup"
 
 [[ "$(turn files 'TOOL:write:{"path":"notes/a.txt","content":"SANDBOX-WRITE-MARK\n"}')" == 200 ]] || fail "the write turn"
 FOUND="$(sandbox_exec 'grep -rl SANDBOX-WRITE-MARK /workspace --include=a.txt 2>/dev/null || true')"
@@ -259,6 +272,60 @@ expect_in "SANDBOX-WRITE-MARK" "$(tool_result)" "read"
 [[ "$(turn files 'TOOL:edit:{"path":"notes/a.txt","edits":[{"oldText":"WRITE-MARK","newText":"EDITED-MARK"}]}')" == 200 ]] || fail "the edit turn"
 [[ "$(sandbox_exec "cat '${FOUND}'")" == "SANDBOX-EDITED-MARK" ]] || fail "edit should change the file in the sandbox: $(sandbox_exec "cat '${FOUND}'")"
 echo "ok: write, read and edit work on the sandbox's files, in the conversation's own folder, and leave nothing on the gateway"
+
+# Output: past the head's 800 lines nothing is lost when nothing is dropped; past ~40 KB the tail and a
+# note naming the full log come back, and the log holds everything.
+[[ "$(turn out1 'TOOL:bash:{"command":"seq 1 1000"}')" == 200 ]] || fail "the 1000-line turn"
+R="$(tool_result)"
+expect_in $'\n1000' "${R}" "1000 lines (the last line)"
+expect_in $'\n801\n' "${R}" "1000 lines (past the head)"
+expect_out "omitted" "${R}" "1000 lines (nothing was dropped)"
+[[ "$(turn out2 'TOOL:bash:{"command":"seq 1 100000"}')" == 200 ]] || fail "the 100000-line turn"
+R="$(tool_result)"
+expect_in $'\n100000' "${R}" "100000 lines (the last line)"
+expect_in "omitted here; the full output is in /workspace/.mindstone/output/" "${R}" "100000 lines (the note)"
+LOG="$(grep -o '/workspace/.mindstone/output/[^]]*\.log' <<<"${R}" | head -1)"
+[[ "$(docker exec -u 1000 "${SANDBOX_ID}" sh -c "wc -l < '${LOG}'" | tr -d ' ')" == 100000 ]] || fail "the full output log should hold all 100000 lines: ${LOG}"
+echo "ok: long output keeps its tail; past ~40 KB the head, a note and the tail come back, and the log has it all"
+# A background job holding stdout open doesn't hold the call: it ends with the command.
+START="$(date +%s)"
+[[ "$(turn bg 'TOOL:bash:{"command":"sleep 300 & echo BACKGROUND-STARTED"}' 60)" == 200 ]] || fail "the background-job turn"
+expect_in "BACKGROUND-STARTED" "$(tool_result)" "a background job"
+(( $(date +%s) - START < 20 )) || fail "a background job holding stdout held the call for $(( $(date +%s) - START ))s"
+! sandbox_exec "ps -eo cmd" | grep -q "^sleep 300" || fail "the background job outlived its command"
+echo "ok: a background job doesn't hold the call, and ends with its command"
+# A quiet command gets a heartbeat (the gateway's fetch gives up after 300 s of silence).
+HB="$(curl -s -m 40 -X POST -H "authorization: Bearer ${SANDBOX_TOKEN}" "http://127.0.0.1:${RELAY_PORT}/v1/exec" -d '{"command":"sleep 17; echo QUIET-DONE","cwd":"/workspace/hb"}')"
+grep -q '"k":1' <<<"${HB}" || fail "a quiet command got no heartbeat: ${HB}"
+grep -q '"exit":0' <<<"${HB}" || fail "the quiet command did not finish: ${HB}"
+echo "ok: a quiet command gets a heartbeat"
+# Images read as images; ~ is the sandbox's home in the file tools, as in bash.
+docker exec -u 1000 "${SANDBOX_ID}" sh -c "mkdir -p /workspace/img && echo iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg== | base64 -d > /workspace/img/dot.png"
+[[ "$(turn img 'TOOL:read:{"path":"/workspace/img/dot.png"}')" == 200 ]] || fail "the image turn"
+tail -1 "${STUB_LOG}" | grep -q 'image/png' || fail "an image should reach the model as an image: $(tail -1 "${STUB_LOG}" | head -c 600)"
+echo "ok: an image reads as an image"
+[[ "$(turn tilde 'TOOL:write:{"path":"~/tilde-check.txt","content":"TILDE-MARK"}')" == 200 ]] || fail "the ~ write turn"
+[[ "$(turn tilde 'TOOL:bash:{"command":"cat ~/tilde-check.txt"}')" == 200 ]] || fail "the ~ bash turn"
+expect_in "TILDE-MARK" "$(tool_result)" "~ in write and in bash"
+echo "ok: ~ is the sandbox's home in the file tools and in bash"
+
+# A process that leaves the command's process group (setsid) is killed when the command ends.
+[[ "$(turn setsid 'TOOL:bash:{"command":"setsid sleep 7777 > /dev/null 2>&1 < /dev/null & echo SETSID-STARTED"}')" == 200 ]] || fail "the setsid turn"
+expect_in "SETSID-STARTED" "$(tool_result)" "setsid"
+sleep 1
+! sandbox_exec "ps -eo cmd" | grep -q "^sleep 7777" || fail "a setsid process outlived its command"
+echo "ok: a process in a session of its own ends with its command"
+# Invalid UTF-8 (each byte decodes to three) doesn't push Pi past its spill limit onto the gateway's disk.
+SPILL_DIR="$(node -e 'console.log(require("os").tmpdir())')"
+spills() { find "${SPILL_DIR}" -maxdepth 1 -name 'pi-bash-*' 2>/dev/null | wc -l | tr -d ' '; }
+SPILLS_BEFORE="$(spills)"
+[[ "$(turn bytes 'TOOL:bash:{"command":"head -c 120000 /dev/zero | tr \"\\000\" \"\\377\""}')" == 200 ]] || fail "the invalid-bytes turn"
+[[ "$(spills)" == "${SPILLS_BEFORE}" ]] || fail "sandbox output spilled to a temp file on the gateway (${SPILL_DIR})"
+echo "ok: invalid bytes don't spill sandbox output onto the gateway's disk"
+# The workspace has a fixed size: filling it fails in the sandbox and touches no disk outside.
+[[ "$(turn fill 'TOOL:bash:{"command":"dd if=/dev/zero of=/workspace/fill bs=1M count=200 2>&1; rm -f /workspace/fill"}' 120)" == 200 ]] || fail "the disk-fill turn"
+expect_in "No space left" "$(tool_result)" "filling the workspace"
+echo "ok: the workspace has a fixed size (filling it fails with no space left)"
 
 # Stop: the turn's client goes away while `sleep 600` runs; the command's process group must die.
 SLEEP_TAG="$((RANDOM + 600000))"
@@ -280,14 +347,14 @@ LOCAL_MARK="${TEMP_RUNTIME}/LOCAL-MARK"
 # A wrong token: the sandbox refuses, nothing runs anywhere.
 WRONG_TOKEN="${TEMP_RUNTIME}/wrong-token"
 node -e 'console.log(require("crypto").randomBytes(32).toString("hex"))' >"${WRONG_TOKEN}"
-set_config "{\"enabled\":true,\"url\":\"http://127.0.0.1:${RELAY_PORT}\",\"tokenFile\":\"${WRONG_TOKEN}\"}"
+start_gateway "${WRONG_TOKEN}"
 [[ "$(turn wrongtoken "TOOL:bash:{\"command\":\"touch ${LOCAL_MARK}; touch /workspace/WRONG-TOKEN-RAN\"}")" == 200 ]] || fail "the wrong-token turn"
 expect_in "unauthorized" "$(tool_result)" "a wrong token"
 [[ ! -e "${LOCAL_MARK}" ]] || fail "a wrong token ran the command on the gateway"
 sandbox_exec 'test ! -e /workspace/WRONG-TOKEN-RAN' || fail "a wrong token ran the command in the sandbox"
 echo "ok: a wrong token runs nothing"
 # A missing token file: the turn is refused before the model is asked.
-set_config "{\"enabled\":true,\"url\":\"http://127.0.0.1:${RELAY_PORT}\",\"tokenFile\":\"${TEMP_RUNTIME}/no-such-token\"}"
+start_gateway "${TEMP_RUNTIME}/no-such-token"
 BEFORE="$(wc -l <"${STUB_LOG}")"
 STATUS="$(turn notoken "TOOL:bash:{\"command\":\"touch ${LOCAL_MARK}\"}")"
 [[ "$(wc -l <"${STUB_LOG}")" == "${BEFORE}" ]] || fail "a missing token file should refuse the turn before the model is asked (status ${STATUS})"
@@ -296,7 +363,7 @@ STATUS="$(turn notoken "TOOL:bash:{\"command\":\"touch ${LOCAL_MARK}\"}")"
 grep -rqs "sandbox: the token file ${TEMP_RUNTIME}/no-such-token can't be read" "${TEMP_RUNTIME}/mindstone" || fail "the transcript should record that the token file can't be read"
 echo "ok: a missing token file refuses the turn (status ${STATUS})"
 # An unreachable sandbox: the tool fails; nothing runs on the gateway.
-set_config "${SANDBOX_ON}"
+start_gateway "${TOKEN_FILE}"
 dc stop relay >/dev/null 2>&1
 [[ "$(turn down "TOOL:bash:{\"command\":\"touch ${LOCAL_MARK}\"}")" == 200 ]] || fail "the unreachable-sandbox turn"
 expect_in "can't be reached" "$(tool_result)" "an unreachable sandbox"

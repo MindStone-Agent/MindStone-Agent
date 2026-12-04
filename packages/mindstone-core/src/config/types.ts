@@ -173,15 +173,13 @@ export type MindStoneRoutingConfig = {
  * Sandboxed shell (#218): when enabled, the owner's gateway turns run Pi's built-in tools (the names
  * in routing.pi.gatewayBuiltinTools, or all four when that is unset) in the sandbox container, never
  * on the gateway. Other gateway turns get no built-in tools while it is on. The terminal chat is not
- * affected. Changing any of it from the Console needs the advanced-settings permission.
+ * affected. Changing any of it from the Console needs the advanced-settings permission. Where the
+ * sandbox is and its token come from the gateway's environment (MINDSTONE_SANDBOX_URL,
+ * MINDSTONE_SANDBOX_TOKEN_FILE; the Docker stack sets both), never from this config.
  */
 export type MindStoneSandboxConfig = {
   /** Off unless true. */
   enabled?: boolean;
-  /** The exec server's base URL. Defaults to MINDSTONE_SANDBOX_URL, then http://sandbox:8080. */
-  url?: string;
-  /** The shared token's file. Defaults to MINDSTONE_SANDBOX_TOKEN_FILE (set by the Docker stack). */
-  tokenFile?: string;
   /** A command's timeout when the model gives none, in seconds. Defaults to 300 (the sandbox caps it at 1800). */
   commandTimeoutSeconds?: number;
 };

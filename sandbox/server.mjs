@@ -15,8 +15,9 @@
 import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
-import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 
@@ -35,6 +36,9 @@ const HEAD_BYTES = 20 * 1024;
 const HEAD_LINES = 800;
 const TAIL_BYTES = 20 * 1024;
 const TAIL_LINES = 800;
+const HEARTBEAT_MS = 15_000;
+const KEEP_OUTPUT_LOGS = 50;
+const EXIT_GRACE_MS = 200;
 // A clean environment: nothing from the server's own (the token file path, the port) reaches a command.
 const COMMAND_ENV = {
   PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -149,12 +153,54 @@ class Capped {
     const lines = tail.toString("utf8").split("\n");
     let text = lines.slice(-TAIL_LINES).join("\n");
     const omitted = this.total - this.headBytes - Buffer.byteLength(text);
-    this.send(Buffer.from(`\n[sandbox: ${omitted} bytes of output omitted here; the full output is in ${logPath}]\n`));
+    // Past the head's line limit with nothing dropped, the rest simply follows.
+    if (omitted > 0) this.send(Buffer.from(`\n[sandbox: ${omitted} bytes of output omitted here; the full output is in ${logPath}]\n`));
     this.send(Buffer.from(text));
   }
 }
 
+/** An image type from a file's first bytes, or null. */
+function imageMimeType(b) {
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b.subarray(0, 6).toString("latin1") === "GIF87a" || b.subarray(0, 6).toString("latin1") === "GIF89a") return "image/gif";
+  if (b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  return null;
+}
+
 const running = new Set();
+
+/**
+ * Kills every process outside a running command's process group, other than PID 1 (init) and this
+ * server: what a command left behind in a session of its own (setsid) after its group was killed.
+ */
+async function reapStrays() {
+  const live = new Set([...running].map((child) => child.pid).filter(Boolean));
+  let entries;
+  try { entries = await readdir("/proc"); } catch { return; }
+  for (const entry of entries) {
+    const pid = Number(entry);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+    let stat;
+    try { stat = await readFile(`/proc/${pid}/stat`, "utf8"); } catch { continue; }
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ppid = Number(fields[1]);
+    const pgrp = Number(fields[2]);
+    if (live.has(pgrp)) continue;
+    // The server's own children that aren't commands (none today) and init's other children stay.
+    if (pid === process.ppid) continue;
+    void ppid;
+    try { process.kill(pid, "SIGKILL"); } catch { /* gone, or not ours */ }
+  }
+}
+
+/** Keeps the newest output logs. */
+async function pruneOutputLogs(dir) {
+  try {
+    const names = (await readdir(dir)).filter((name) => name.endsWith(".log")).sort();
+    for (const name of names.slice(0, Math.max(0, names.length - KEEP_OUTPUT_LOGS))) await unlink(join(dir, name)).catch(() => undefined);
+  } catch { /* no logs yet */ }
+}
 
 async function exec(req, res, body) {
   if (typeof body.command !== "string" || body.command.length === 0) return json(res, 400, { error: "command must be a non-empty string" });
@@ -172,18 +218,47 @@ async function exec(req, res, body) {
   }
 
   res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
-  const line = (value) => { if (!res.destroyed) res.write(`${JSON.stringify(value)}\n`); };
+  // Headers now, and a heartbeat while the command is quiet: the gateway's fetch gives up on a
+  // response that sends nothing for 300 seconds (undici's headers and body timeouts).
+  res.flushHeaders();
+  const line = (value) => { if (!res.destroyed && !res.writableEnded) res.write(`${JSON.stringify(value)}\n`); };
+  const heartbeat = setInterval(() => line({ k: 1 }), HEARTBEAT_MS);
   const logDir = join(WORKSPACE, ".mindstone", "output");
   await mkdir(logDir, { recursive: true }).catch(() => undefined);
   const logPath = join(logDir, `${Date.now()}-${process.hrtime.bigint().toString(36)}.log`);
-  let log;
   const capped = new Capped((data) => line({ o: data.toString("base64") }));
+  // What is sent is valid UTF-8, capped on those bytes: Pi decides whether to spill output to a
+  // temp file on the gateway by its decoded size, and an invalid byte decodes to three.
+  const decoder = new StringDecoder("utf8");
+  // The whole output, raw, for the log: held until the head is full, then written from the start.
+  let log;
+  const pending = [];
+  const onData = (raw) => {
+    const text = decoder.write(raw);
+    if (text) capped.push(Buffer.from(text, "utf8"));
+    const chunk = raw;
+    if (!log && capped.headDone) {
+      log = createWriteStream(logPath, { mode: 0o600 });
+      log.on("error", () => undefined);
+      for (const held of pending.splice(0)) log.write(held);
+    }
+    if (log) log.write(chunk);
+    else pending.push(chunk);
+  };
 
-  const child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  let child;
+  try {
+    child = spawn("/bin/bash", ["-c", body.command], { cwd, env: COMMAND_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  } catch (error) {
+    clearInterval(heartbeat);
+    line({ error: `could not start the command: ${error.message}` });
+    return res.end();
+  }
   running.add(child);
   let timedOut = false;
   let killed = false;
-  const killGroup = (signal) => { try { process.kill(-child.pid, signal); } catch { /* already gone */ } };
+  let done = false;
+  const killGroup = (signal) => { if (child.pid) { try { process.kill(-child.pid, signal); } catch { /* already gone */ } } };
   const stop = () => {
     if (killed) return;
     killed = true;
@@ -193,42 +268,32 @@ async function exec(req, res, body) {
   const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutS * 1000);
   // The gateway closed the request: the turn was stopped or the tool was aborted.
   res.on("close", () => { if (!res.writableFinished) stop(); });
-  const onData = (chunk) => {
-    if (capped.headDone || capped.total + chunk.length > HEAD_BYTES) {
-      if (!log) { log = createWriteStream(logPath, { mode: 0o600 }); log.on("error", () => undefined); }
-    }
-    capped.push(chunk);
-  };
-  // Everything goes to the log once it is open, from the start, so the file is the whole output.
-  const all = [];
-  let allBytes = 0;
-  const record = (chunk) => {
-    if (log) {
-      if (all.length) { for (const c of all.splice(0)) log.write(c); allBytes = 0; }
-      log.write(chunk);
-    } else if (allBytes < HEAD_BYTES * 2) {
-      all.push(chunk);
-      allBytes += chunk.length;
-    }
-  };
-  child.stdout.on("data", (chunk) => { onData(chunk); record(chunk); });
-  child.stderr.on("data", (chunk) => { onData(chunk); record(chunk); });
-  child.on("error", (error) => {
+  child.stdout.on("data", onData);
+  child.stderr.on("data", onData);
+  // Ends the call once, whichever comes first: the streams closing, the shell exiting with a
+  // background job still holding them (after a short grace, as Pi's own bash waits), or a failed start.
+  const finish = (result) => {
+    if (done) return;
+    done = true;
     clearTimeout(timer);
+    clearInterval(heartbeat);
     running.delete(child);
-    line({ error: `could not start the command: ${error.message}` });
-    res.end();
-  });
-  child.on("close", (code, signal) => {
-    clearTimeout(timer);
-    running.delete(child);
-    // Descendants that outlive the shell (a background job) die with the command.
+    // Background jobs end with the command: its whole process group is killed.
     killGroup("SIGKILL");
+    child.stdout.destroy();
+    child.stderr.destroy();
+    const rest = decoder.end();
+    if (rest) capped.push(Buffer.from(rest, "utf8"));
     if (log) { capped.finish(logPath); log.end(); }
-    if (timedOut) line({ timeout: timeoutS });
-    else line({ exit: code ?? (signal ? 128 + (osConstants.signals?.[signal] ?? 0) : 1) });
+    reapStrays();
+    void pruneOutputLogs(logDir);
+    line(result);
     res.end();
-  });
+  };
+  const exitResult = (code, signal) => (timedOut ? { timeout: timeoutS } : { exit: code ?? (signal ? 128 + (osConstants.signals?.[signal] ?? 0) : 1) });
+  child.on("error", (error) => finish({ error: `could not start the command: ${error.message}` }));
+  child.on("exit", (code, signal) => { setTimeout(() => finish(exitResult(code, signal)), EXIT_GRACE_MS).unref(); });
+  child.on("close", (code, signal) => finish(exitResult(code, signal)));
 }
 
 async function handle(req, res) {
@@ -249,6 +314,19 @@ async function handle(req, res) {
         const data = await readFile(path);
         res.writeHead(200, { "content-type": "application/octet-stream" });
         return res.end(data);
+      } catch (error) {
+        const { status, message } = fsError(error);
+        return json(res, status, { error: message });
+      }
+    }
+    case "/v1/mime": {
+      // Pi's read tool shows an image as an image when this names its type (png, jpeg, gif, webp).
+      const path = absolutePath(body.path);
+      try {
+        const handle = await open(path, "r");
+        const head = Buffer.alloc(16);
+        try { await handle.read(head, 0, 16, 0); } finally { await handle.close(); }
+        return json(res, 200, { mime: imageMimeType(head) });
       } catch (error) {
         const { status, message } = fsError(error);
         return json(res, status, { error: message });
