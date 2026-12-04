@@ -1,7 +1,7 @@
 import { createMindStoneToolsStatementExtension } from "./pi-tools-statement-extension.js";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -824,6 +824,157 @@ function messageSummary(message: PiAgentMessage | undefined): Partial<PiSessionE
 export const PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY = "__mindstoneFinalTextOnly";
 
 /**
+ * Request metadata key: a caller's finding that the conversation's last turns
+ * were taken back (a regenerated reply, an edited message: #210). It names
+ * every user message the conversation held, as `piSessionUserTextHash`
+ * values, oldest first: the ones that stay and the ones taken back. The
+ * session moves only if those are exactly the user messages it holds.
+ * `onRewound` is called once the turn that follows has been answered.
+ * `onTurnInSession` is called when this turn's message is in the session when
+ * the turn ends: the rewind stood, or the session did not match and the turn
+ * was asked on top of it, or the session could not be put back. It is not
+ * called when the session was put back to where it was, nor when the request
+ * never got as far as the session. The caller keeps its record of the
+ * conversation in step with the session by this call alone.
+ */
+export const PI_SESSION_REWIND_METADATA_KEY = "__mindstoneRewind";
+
+export type PiSessionRewindRequest = {
+  keptUserHashes: string[];
+  userHashes: string[];
+  onRewound?: (droppedUserTurns: number) => void;
+  onTurnInSession?: () => void;
+};
+
+/** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
+export function piSessionUserTextHash(text: string): string {
+  return createHash("sha256").update(text.trim()).digest("hex");
+}
+
+type PiSessionBranchEntry = { id?: unknown; parentId?: unknown; type?: unknown; message?: { role?: unknown; content?: unknown } };
+
+/**
+ * Where a session should continue from when its last user turns were taken
+ * back. `rewind: false` unless the session's user messages are exactly the
+ * kept ones followed by the taken-back ones: every one of them, in order.
+ * The caller only knows what its client last sent; a session that holds
+ * anything else (turns the client never sent again, a turn from another
+ * surface) is not the conversation the caller means, and stays as it is.
+ */
+export function piSessionRewindPoint(
+  branch: readonly PiSessionBranchEntry[],
+  keptUserHashes: readonly string[],
+  userHashes: readonly string[],
+): { rewind: false } | { rewind: true; leafId: string | null; droppedUserTurns: number } {
+  const users = branch.filter((entry) => entry.type === "message" && entry.message?.role === "user");
+  if (userHashes.length === 0 || users.length !== keptUserHashes.length + userHashes.length) return { rewind: false };
+  const expected = [...keptUserHashes, ...userHashes];
+  for (let index = 0; index < users.length; index += 1) {
+    if (piSessionUserTextHash(textFromContent(users[index]!.message?.content)) !== expected[index]) return { rewind: false };
+  }
+  const parent = users[keptUserHashes.length]!.parentId;
+  if (parent !== null && parent !== undefined && typeof parent !== "string") return { rewind: false };
+  return { rewind: true, leafId: typeof parent === "string" ? parent : null, droppedUserTurns: userHashes.length };
+}
+
+type PiSessionRewindManager = { getBranch?(): PiSessionBranchEntry[]; branch?(id: string): void; resetLeaf?(): void; getLeafId?(): string | null; appendCustomEntry?(customType: string, data?: unknown): string };
+
+export type PiSessionRewind = {
+  rewound: boolean;
+  droppedUserTurns: number;
+  /** The turn that followed was answered: the caller is told, and the rewind stands. */
+  settle(): void;
+  /**
+   * The turn that followed was not answered: the session goes back to where
+   * it was, so the turns that were taken back are in the conversation again.
+   */
+  undo(): void;
+  /** The turn's message was handed to the session. Matters when nothing was rewound: the message is then on top of what the session held (unless an extension took the text, which the caller is not told apart from). */
+  asked(): void;
+};
+
+/**
+ * Applies a rewind request to an open session manager, before anything reads
+ * its branch. `reopen` opens the session file again: the undo is done on the
+ * session as it is on disk, since the manager in use may by then hold only
+ * part of it (the resume cap drops failed model calls and old entries from
+ * what is loaded, and with them the place to go back to).
+ */
+export function rewindPiSession(sessionManager: unknown, request: unknown, reopen?: () => unknown): PiSessionRewind {
+  const none: PiSessionRewind = { rewound: false, droppedUserTurns: 0, settle: () => undefined, undo: () => undefined, asked: () => undefined };
+  const wanted = request as PiSessionRewindRequest | undefined;
+  if (typeof wanted !== "object" || wanted === null || !Array.isArray(wanted.userHashes) || !Array.isArray(wanted.keptUserHashes)) return none;
+  const hashes = (list: unknown[]) => list.every((item) => typeof item === "string" && /^[0-9a-f]{64}$/.test(item));
+  if (!hashes(wanted.userHashes) || !hashes(wanted.keptUserHashes)) return none;
+  const manager = sessionManager as PiSessionRewindManager;
+  if (typeof manager.getBranch !== "function" || typeof manager.branch !== "function" || typeof manager.resetLeaf !== "function") return none;
+  const point = piSessionRewindPoint(manager.getBranch(), wanted.keptUserHashes, wanted.userHashes);
+  let told = false;
+  const turnInSession = (): void => {
+    if (told) return;
+    told = true;
+    try {
+      wanted.onTurnInSession?.();
+    } catch {
+      // Being told is a courtesy.
+    }
+  };
+  // The session holds something else: it stays as it is, and the turn is asked on top of it.
+  if (!point.rewind) return { ...none, asked: turnInSession };
+  const previousLeafId = typeof manager.getLeafId === "function" ? manager.getLeafId() : null;
+  if (point.leafId === null) manager.resetLeaf();
+  else manager.branch(point.leafId);
+  let done = false;
+  return {
+    rewound: true,
+    droppedUserTurns: point.droppedUserTurns,
+    asked: () => undefined,
+    settle() {
+      if (done) return;
+      done = true;
+      turnInSession();
+      if (typeof wanted.onRewound !== "function") return;
+      try {
+        wanted.onRewound(point.droppedUserTurns);
+      } catch {
+        // Being told is a courtesy: the turn stands.
+      }
+    },
+    undo() {
+      if (done) return;
+      done = true;
+      // The session file's last entry is where it continues from when it is opened again: an entry
+      // added at the old place puts the conversation back there.
+      if (typeof previousLeafId !== "string") {
+        turnInSession();
+        return;
+      }
+      const putBack = (target: PiSessionRewindManager | undefined): boolean => {
+        if (!target || typeof target.branch !== "function" || typeof target.appendCustomEntry !== "function") return false;
+        try {
+          target.branch(previousLeafId);
+          target.appendCustomEntry("mindstone_rewind_undone", { droppedUserTurns: point.droppedUserTurns });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      let fresh: PiSessionRewindManager | undefined;
+      try {
+        fresh = reopen?.() as PiSessionRewindManager | undefined;
+      } catch {
+        fresh = undefined;
+      }
+      if (putBack(fresh) || putBack(manager)) return;
+      // The session stays on the new branch, without the turns that were taken back. Said, because
+      // the client still shows them; and the caller is told the turn is in the session.
+      turnInSession();
+      console.warn("[mindstone] [chat] a regenerate or edit was not answered and the session could not be put back to where it was");
+    },
+  };
+}
+
+/**
  * Request metadata key: true when the caller shows the reply while it is
  * written (a streamed chat completion, #209). The turn's reply is then every
  * assistant message's text, in order, with an empty line between: what the
@@ -1234,6 +1385,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       mkdirSync(dirname(sessionFile), { recursive: true });
       repairPiSessionFileTailIfNeeded(sessionFile);
       const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
+      // Turns the client took back (a regenerated reply, an edited message) are left behind first,
+      // on the session as it is on disk, before the resume cap shortens what is loaded.
+      const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
@@ -1274,6 +1428,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       }
 
       const { capture, record } = createPiSessionEventCapture();
+      // Set when the turn's message is handed to the session. Pi then adds it to the session file, unless an
+      // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
+      let modelAsked = false;
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
@@ -1286,6 +1443,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
       try {
         throwIfAborted(request.signal);
+        modelAsked = true;
         // The text is what a person wrote in a chat client or a channel, never a command for the
         // runtime: a leading "/" must not run an extension's command, nor be replaced by a prompt
         // template or a skill of that name (#51).
@@ -1295,6 +1453,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
+        // Turns were taken back for this one. It stands only if it was answered: a reply with no text
+        // (the model call failed) leaves the client holding the old reply, so the session goes back to it.
+        if (text.trim()) rewind.settle();
         return {
           role: "assistant",
           text,
@@ -1306,6 +1467,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
             piSession: {
               prompt: promptParts.diagnostics,
               resumeCap,
+              ...(rewind.rewound ? { rewind: { droppedUserTurns: rewind.droppedUserTurns } } : {}),
               eventCounts: capture.eventCounts,
               events: capture.events,
               assistantTexts: capture.assistantTexts,
@@ -1316,6 +1478,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         request.signal?.removeEventListener("abort", abortSession);
         unsubscribe?.();
         session.dispose();
+        // Not answered (no text, an error, a stop): what was taken back for this turn is put back, once
+        // the session has written all it will.
+        rewind.undo();
+        if (modelAsked) rewind.asked();
       }
     }, { signal: request.signal });
   }
