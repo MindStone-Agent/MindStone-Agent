@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
@@ -42,6 +42,9 @@ type PiProviderModules = {
   ModelRuntime: { create(options: { authPath: string; modelsPath: string | null; allowModelNetwork?: boolean }): Promise<PiModelRuntime> };
   ModelRegistry: new (runtime: PiModelRuntime) => PiRegistry;
   AuthStorage: { create(path: string): PiAuthStorage };
+  FileAuthStorageBackend: new (path: string) => {
+    withLockAsync<T>(fn: (current: string | undefined) => Promise<{ result: T; next?: string }>): Promise<T>;
+  };
 };
 
 export type PiMindStoneProviderOptions = {
@@ -60,12 +63,12 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
 }
 
 async function loadPiProviderModules(projectRoot: string): Promise<PiProviderModules> {
-  const [{ ModelRuntime }, { ModelRegistry }, { AuthStorage }] = await Promise.all([
+  const [{ ModelRuntime }, { ModelRegistry }, { AuthStorage, FileAuthStorageBackend }] = await Promise.all([
     importFromProject<{ ModelRuntime: PiProviderModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
     importFromProject<{ ModelRegistry: PiProviderModules["ModelRegistry"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-registry.js"),
-    importFromProject<{ AuthStorage: PiProviderModules["AuthStorage"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/auth-storage.js"),
+    importFromProject<{ AuthStorage: PiProviderModules["AuthStorage"]; FileAuthStorageBackend: PiProviderModules["FileAuthStorageBackend"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/auth-storage.js"),
   ]);
-  return { ModelRuntime, ModelRegistry, AuthStorage };
+  return { ModelRuntime, ModelRegistry, AuthStorage, FileAuthStorageBackend };
 }
 
 function toModelInfo(model: PiModel): MindStoneModelInfo {
@@ -143,6 +146,51 @@ export async function setPiProviderCredential(agentDir: string, provider: string
   const storage = modules.AuthStorage.create(path);
   if (credential) await storage.modify(provider, async () => credential);
   else await storage.delete(provider);
+}
+
+export type PiApiKeyChange = "stored" | "removed" | "not_api_key" | "not_found" | "unreadable";
+
+/**
+ * Sets (or, with undefined, removes) a provider's API key in the isolated Pi
+ * auth.json, but only where the provider has an API key or nothing: a sign-in
+ * made on the host (OAuth) is never replaced or removed. The read, the check
+ * and the write happen under Pi's own lock on the file, the one a token
+ * refresh holds, so neither can write over the other. `key` is stored as
+ * given: the caller escapes it (Pi resolves auth.json keys as templates).
+ * auth.json that is a symlink, or isn't a JSON object, is left alone.
+ */
+export async function changePiProviderApiKey(agentDir: string, provider: string, key: string | undefined, projectRoot?: string): Promise<PiApiKeyChange> {
+  const modules = await loadPiProviderModules(resolve(projectRoot ?? projectRootFromEnv()));
+  const path = join(resolve(agentDir), "auth.json");
+  const unsafe = (): boolean => {
+    try {
+      return !lstatSync(path).isFile();
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  };
+  if (unsafe()) return "unreadable";
+  // Pi applies 0600 only when it creates the file, so an existing one is narrowed first.
+  if (existsSync(path)) chmodSync(path, 0o600);
+  return new modules.FileAuthStorageBackend(path).withLockAsync<PiApiKeyChange>(async (content) => {
+    if (unsafe()) return { result: "unreadable" };
+    let data: Record<string, unknown>;
+    try {
+      const parsed = content === undefined || !content.trim() ? {} : (JSON.parse(content.replace(/^\uFEFF/, "")) as unknown);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { result: "unreadable" };
+      data = parsed as Record<string, unknown>;
+    } catch {
+      return { result: "unreadable" };
+    }
+    const current = Object.hasOwn(data, provider) ? (data[provider] as { type?: unknown } | undefined) : undefined;
+    if (current !== undefined && (current === null || typeof current !== "object" || current.type !== "api_key")) return { result: "not_api_key" };
+    if (key === undefined) {
+      if (current === undefined) return { result: "not_found" };
+      const { [provider]: _removed, ...rest } = data;
+      return { result: "removed", next: JSON.stringify(rest, null, 2) };
+    }
+    return { result: "stored", next: JSON.stringify({ ...data, [provider]: { type: "api_key", key } }, null, 2) };
+  });
 }
 
 /**
