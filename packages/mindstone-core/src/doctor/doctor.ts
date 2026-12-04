@@ -372,6 +372,50 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "Optional fallback-only compaction safeguard is configured",
       String(piSessionSafety.compaction.safeguardFallback),
     );
+    // Pi built-in tools per surface (#49). Gateway turns can carry outside text (a channel message,
+    // a fetched page), and the built-ins run unsandboxed as the gateway user.
+    const gatewayTools = piSessionSafety.builtinTools.gateway;
+    const localTools = piSessionSafety.builtinTools.local;
+    const externalChannels = configuredConnectorIds(config).filter((id) => id !== "loopback");
+    if (gatewayTools.length === 0) {
+      check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway turns have no Pi built-in tools", "routing.pi.gatewayBuiltinTools is empty");
+    } else if (externalChannels.length > 0) {
+      check(
+        checks,
+        "warn",
+        "piSession.gatewayBuiltinTools",
+        "Pi built-in tools are on for gateway turns while a channel is on",
+        `${gatewayTools.join(", ")} with ${externalChannels.join(", ")}: a channel message can use them, and they run unsandboxed as the gateway user`,
+      );
+    } else {
+      check(
+        checks,
+        "info",
+        "piSession.gatewayBuiltinTools",
+        "Pi built-in tools are on for gateway turns",
+        `${gatewayTools.join(", ")}: they run unsandboxed as the gateway user`,
+      );
+    }
+    if (localTools.length > 0 && gatewayTools.length === 0) {
+      check(
+        checks,
+        "info",
+        "piSession.localBuiltinTools",
+        "routing.pi.builtinTools applies to the terminal chat only",
+        `${localTools.join(", ")} for mindstone chat and the TUI; gateway turns (the Console, channels) use routing.pi.gatewayBuiltinTools, which is empty`,
+      );
+    }
+    check(
+      checks,
+      piSessionSafety.projectResourcesTrusted ? "warn" : "pass",
+      "piSession.projectResources",
+      piSessionSafety.projectResourcesTrusted
+        ? "Pi resources load from the workspace's own .pi folder"
+        : "Pi resources in the workspace's .pi folder are not loaded",
+      piSessionSafety.projectResourcesTrusted
+        ? "routing.pi.trustProjectResources is true: a file written into the workspace's .pi folder changes what loads on the next turn"
+        : undefined,
+    );
   } else {
     check(checks, "info", "piSession.safety", "Pi-session safety checks are inactive", `routing.mode=${routingMode}`);
   }

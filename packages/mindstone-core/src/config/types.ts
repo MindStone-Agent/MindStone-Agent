@@ -135,16 +135,34 @@ export type MindStoneRoutingConfig = {
     /** Disable Pi context-file loading for this route. */
     noContextFiles?: boolean;
     /**
-     * Pi built-in tools to enable: any of read, bash, edit, write (Pi's default set). Defaults to none.
+     * Pi built-in tools for the local terminal only: `mindstone chat` and the TUI, run by the owner
+     * on this machine. Any of read, bash, edit, write (Pi's default set). Defaults to none.
      * grep, find and ls stay off: Pi does not activate them by default, and they are always excluded here.
-     * Built-in tools run unsandboxed as the gateway user and do not pass through MindStone
+     * Built-in tools run unsandboxed as the local user and do not pass through MindStone
      * approvals, so each one is an explicit opt-in. MindStone's own extension tools are unaffected.
-     * This one setting applies to every surface: local chat, the TUI, the gateway and every channel.
-     * Enabling write or edit is effectively enabling code execution: the model can rewrite this
-     * config (re-enabling bash on the next turn) or drop a Pi extension that loads on the next turn.
+     * This setting never reaches a turn the gateway runs (HTTP, WebSocket, the Console, channels):
+     * that is `gatewayBuiltinTools` (#49).
      * Unknown names and non-array values enable nothing.
      */
     builtinTools?: string[];
+    /**
+     * Pi built-in tools for turns the gateway runs: its HTTP and WebSocket surfaces (the Console,
+     * WebChat, the OpenAI-compatible API) and every channel, for the owner's turns and for senders
+     * listed in a channel's toolSenders. Same names as `builtinTools`. Defaults to none (#49).
+     * A gateway turn can carry text from outside (a channel message, a web page, a document), so a
+     * prompt-injected message can use whatever is enabled here. Enabling write or edit is effectively
+     * enabling code execution as the gateway user: the model can rewrite this config (re-enabling
+     * bash on the next turn) or drop a Pi extension into the agent dir that loads on the next turn.
+     * Changing it from the Console needs the advanced-settings permission.
+     */
+    gatewayBuiltinTools?: string[];
+    /**
+     * Load Pi resources from the workspace's own `.pi` folder (project settings, extensions, skills,
+     * prompts, themes, SYSTEM.md) and ancestor `.agents/skills`. Defaults to false (#49): a file the
+     * agent writes into the workspace must not change what loads on the next turn. MindStone's
+     * isolated agent dir and the configured additional*Paths are not affected.
+     */
+    trustProjectResources?: boolean;
   };
 };
 
