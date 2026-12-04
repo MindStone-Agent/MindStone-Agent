@@ -5607,7 +5607,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
     const rewind: PiSessionRewindRequest | undefined = takenBack
       ? {
-          userHashes: takenBack,
+          keptUserHashes: takenBack.kept,
+          userHashes: takenBack.dropped,
           onRewound: (droppedUserTurns) => {
             console.info(`[mindstone] [chat] conversation taken back ${droppedUserTurns} turn(s) before this one (a regenerated reply or an edited message)`);
             try {
@@ -5633,9 +5634,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       throw error;
     }
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
-    if (conversationPaths && pathHistory && pathNewTurn && routed.routed && routed.status === 200) {
+    const answeredText = routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "";
+    // Only an answered turn is recorded: after one that failed (no reply text), the client still holds
+    // what it held, and the path it is compared with next time must be that.
+    if (conversationPaths && pathHistory && pathNewTurn && answeredText.trim()) {
       // What the client now holds: its history, this turn, and the reply it is about to be sent.
-      const replyText = (routed.body as { entry?: TranscriptEntry }).entry?.text ?? "";
+      const replyText = answeredText;
       try {
         writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {

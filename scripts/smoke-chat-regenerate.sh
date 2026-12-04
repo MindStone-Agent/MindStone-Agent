@@ -8,6 +8,11 @@
 #   - edit an earlier message: the model sees the conversation up to the edit, then the new text
 #   - regenerate the first reply of a conversation
 #   - a rewind is written to the transcript and the log
+#   - the session moves only when every user message it holds is one the gateway recorded for the
+#     conversation, in order: a caller that never sends its history and says the same thing twice, a
+#     summary with a repeated answer, and a window that slides over identical turns lose nothing
+#   - a regenerate whose model call fails puts the old reply back: the next turn, and a second try
+#     at the regenerate, see the conversation as the client still holds it
 #   - nothing is taken back, and no turn leaves the model's context, for: an ordinary next turn; a
 #     question repeated on purpose; a client that trims its window to the last reply and the new
 #     message; a summary in place of the history; a caller that sends only its newest message; a
@@ -54,10 +59,10 @@ const A = (text) => ({ role: "assistant", hash: h(text) });
 // What the gateway last answered: three turns.
 const stored = [U("one"), A("r1"), U("two"), A("r2"), U("three"), A("r3")];
 is("the whole conversation, next turn", turnsTakenBack(stored, stored, [U("four")]), undefined);
-is("regenerate the last reply", turnsTakenBack(stored, stored.slice(0, 4), [U("three")]), [h("three")]);
-is("edit the last message", turnsTakenBack(stored, stored.slice(0, 4), [U("three, edited")]), [h("three")]);
-is("edit the second message", turnsTakenBack(stored, stored.slice(0, 2), [U("two, edited")]), [h("two"), h("three")]);
-is("regenerate the first reply", turnsTakenBack(stored, [], [U("one")]), [h("one"), h("two"), h("three")]);
+is("regenerate the last reply", turnsTakenBack(stored, stored.slice(0, 4), [U("three")]), { kept: [h("one"), h("two")], dropped: [h("three")] });
+is("edit the last message", turnsTakenBack(stored, stored.slice(0, 4), [U("three, edited")]), { kept: [h("one"), h("two")], dropped: [h("three")] });
+is("edit the second message", turnsTakenBack(stored, stored.slice(0, 2), [U("two, edited")]), { kept: [h("one")], dropped: [h("two"), h("three")] });
+is("regenerate the first reply", turnsTakenBack(stored, [], [U("one")]), { kept: [], dropped: [h("one"), h("two"), h("three")] });
 is("no history and another message (only the newest sent, a summary, an edited first message)", turnsTakenBack(stored, [], [U("four")]), undefined);
 is("a window trimmed to the last reply", turnsTakenBack(stored, [A("r3")], [U("four")]), undefined);
 is("a window trimmed to the last two turns", turnsTakenBack(stored, stored.slice(2), [U("four")]), undefined);
@@ -86,27 +91,59 @@ is("mode", (fs.statSync(file).mode & 0o777).toString(8), "600");
 if (fs.readFileSync(file, "utf8").includes("three")) bad.push("the stored path holds text, not only hashes");
 fs.writeFileSync(file, "{ not json");
 is("a damaged file", readConversationPath(dir, "agent:console:console:u:c1"), undefined);
+// A path of 4000 entries is kept whole; a longer one keeps its newest 4000 and is never compared again.
+const long = Array.from({ length: 4001 }, (_, index) => (index % 2 ? A("r" + index) : U("u" + index)));
+writeConversationPath(dir, "agent:console:console:u:long", long.slice(0, 4000));
+is("4000 entries", readConversationPath(dir, "agent:console:console:u:long")?.length, 4000);
+writeConversationPath(dir, "agent:console:console:u:long", long);
+is("4001 entries", readConversationPath(dir, "agent:console:console:u:long"), undefined);
+is("4001 entries, what is kept", JSON.parse(fs.readFileSync(dir + "/console/paths/" + fs.readdirSync(dir + "/console/paths").find((name) => !file.endsWith(name)), "utf8")).path.length, 4000);
 fs.rmSync(dir, { recursive: true });
-// The session side: it moves only when its last user messages are exactly the ones named.
+// The session side: it moves only when its user messages are exactly the kept ones, then the taken-back ones.
 const user = (id, parentId, content) => ({ id, parentId, type: "message", message: { role: "user", content: [{ type: "text", text: content }] } });
 const reply = (id, parentId, content) => ({ id, parentId, type: "message", message: { role: "assistant", content: [{ type: "text", text: content }] } });
 const branch = [user("u1", null, "one"), reply("a1", "u1", "r1"), { id: "x", parentId: "a1", type: "custom" }, user("u2", "x", " two "), reply("a2", "u2", "r2"), user("u3", "a2", "three"), reply("a3", "u3", "r3")];
 const ph = piSessionUserTextHash;
-is("session: last turn", piSessionRewindPoint(branch, [ph("three")]), { rewind: true, leafId: "a2", droppedUserTurns: 1 });
-is("session: last two turns", piSessionRewindPoint(branch, [ph("two"), ph("three")]), { rewind: true, leafId: "x", droppedUserTurns: 2 });
-is("session: every turn", piSessionRewindPoint(branch, [ph("one"), ph("two"), ph("three")]), { rewind: true, leafId: null, droppedUserTurns: 3 });
-is("session: not its last turns", piSessionRewindPoint(branch, [ph("two")]), { rewind: false });
-is("session: turns it does not hold", piSessionRewindPoint(branch, [ph("other"), ph("three")]), { rewind: false });
-is("session: more turns than it holds", piSessionRewindPoint(branch, [ph("zero"), ph("one"), ph("two"), ph("three")]), { rewind: false });
-is("session: nothing named", piSessionRewindPoint(branch, []), { rewind: false });
-const manager = (entries) => { const calls = []; return { calls, getBranch: () => entries, branch: (id) => calls.push("branch " + id), resetLeaf: () => calls.push("reset") }; };
+is("session: last turn", piSessionRewindPoint(branch, [ph("one"), ph("two")], [ph("three")]), { rewind: true, leafId: "a2", droppedUserTurns: 1 });
+is("session: last two turns", piSessionRewindPoint(branch, [ph("one")], [ph("two"), ph("three")]), { rewind: true, leafId: "x", droppedUserTurns: 2 });
+is("session: every turn", piSessionRewindPoint(branch, [], [ph("one"), ph("two"), ph("three")]), { rewind: true, leafId: null, droppedUserTurns: 3 });
+is("session: it holds turns before the ones named", piSessionRewindPoint(branch, [], [ph("three")]), { rewind: false });
+is("session: it holds turns before the ones named (two)", piSessionRewindPoint(branch, [ph("two")], [ph("three")]), { rewind: false });
+is("session: a kept turn it does not hold, first", piSessionRewindPoint(branch, [ph("other"), ph("two")], [ph("three")]), { rewind: false });
+is("session: a kept turn it does not hold, second", piSessionRewindPoint(branch, [ph("one"), ph("other")], [ph("three")]), { rewind: false });
+is("session: a taken-back turn it does not hold", piSessionRewindPoint(branch, [ph("one"), ph("two")], [ph("other")]), { rewind: false });
+is("session: a taken-back turn it does not hold, last of two", piSessionRewindPoint(branch, [ph("one")], [ph("two"), ph("other")]), { rewind: false });
+is("session: more turns than it holds", piSessionRewindPoint(branch, [ph("zero"), ph("one"), ph("two")], [ph("three")]), { rewind: false });
+is("session: more turns than it holds, after", piSessionRewindPoint(branch, [ph("one"), ph("two")], [ph("three"), ph("four")]), { rewind: false });
+is("session: nothing taken back", piSessionRewindPoint(branch, [ph("one"), ph("two"), ph("three")], []), { rewind: false });
+// Repeated messages: a session that holds more of them than the caller recorded stays.
+const again = [user("c1", null, "continue"), reply("d1", "c1", "ok"), user("c2", "d1", "continue"), reply("d2", "c2", "ok"), user("c3", "d2", "continue"), reply("d3", "c3", "ok")];
+is("session: repeated messages, fewer recorded", piSessionRewindPoint(again, [ph("continue")], [ph("continue")]), { rewind: false });
+is("session: repeated messages, none kept", piSessionRewindPoint(again, [], [ph("continue")]), { rewind: false });
+const manager = (entries, leaf = "a3") => { const calls = []; return { calls, getBranch: () => entries, getLeafId: () => leaf, branch: (id) => calls.push("branch " + id), resetLeaf: () => calls.push("reset"), appendCustomEntry: (type) => calls.push("entry " + type) }; };
+const shown = (r) => ({ rewound: r.rewound, droppedUserTurns: r.droppedUserTurns });
+const kept2 = [ph("one"), ph("two")];
 let m = manager(branch); let told = [];
-is("applied: last turn", [rewindPiSession(m, { userHashes: [ph("three")], onRewound: (n) => told.push(n) }), m.calls, told], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"], [1]]);
+let applied = rewindPiSession(m, { keptUserHashes: kept2, userHashes: [ph("three")], onRewound: (n) => told.push(n) });
+is("applied: last turn", [shown(applied), m.calls, told], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"], []]);
+// Answered: the caller is told once, and nothing is put back afterwards.
+applied.settle(); applied.settle(); applied.undo();
+is("applied: answered", [m.calls, told], [["branch a2"], [1]]);
+// Not answered: the session goes back to where it was, with an entry there so that it reopens there; nobody is told.
+m = manager(branch); told = [];
+applied = rewindPiSession(m, { keptUserHashes: kept2, userHashes: [ph("three")], onRewound: (n) => told.push(n) });
+applied.undo(); applied.undo(); applied.settle();
+is("applied: not answered", [m.calls, told], [["branch a2", "branch a3", "entry mindstone_rewind_undone"], []]);
 m = manager(branch);
-is("applied: every turn", [rewindPiSession(m, { userHashes: [ph("one"), ph("two"), ph("three")] }), m.calls], [{ rewound: true, droppedUserTurns: 3 }, ["reset"]]);
+applied = rewindPiSession(m, { keptUserHashes: [], userHashes: [ph("one"), ph("two"), ph("three")] });
+is("applied: every turn", [shown(applied), m.calls], [{ rewound: true, droppedUserTurns: 3 }, ["reset"]]);
+applied.undo();
+is("applied: every turn, not answered", m.calls, ["reset", "branch a3", "entry mindstone_rewind_undone"]);
 m = manager(branch);
-is("applied: a callback that throws", [rewindPiSession(m, { userHashes: [ph("three")], onRewound: () => { throw new Error("x"); } }), m.calls], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"]]);
-for (const notARequest of [undefined, "x", [ph("three")], { userHashes: "x" }, { userHashes: ["three"] }, { userHashes: [ph("three"), 2] }]) { m = manager(branch); is("applied: not a rewind request", [rewindPiSession(m, notARequest), m.calls], [{ rewound: false, droppedUserTurns: 0 }, []]); }
+applied = rewindPiSession(m, { keptUserHashes: kept2, userHashes: [ph("three")], onRewound: () => { throw new Error("x"); } });
+applied.settle();
+is("applied: a callback that throws", [shown(applied), m.calls], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"]]);
+for (const notARequest of [undefined, "x", [ph("three")], { userHashes: "x", keptUserHashes: kept2 }, { userHashes: [ph("three")] }, { userHashes: [ph("three")], keptUserHashes: "x" }, { userHashes: ["three"], keptUserHashes: kept2 }, { userHashes: [ph("three")], keptUserHashes: ["one", "two"] }, { userHashes: [ph("three"), 2], keptUserHashes: kept2 }]) { m = manager(branch); is("applied: not a rewind request", [shown(rewindPiSession(m, notARequest)), m.calls], [{ rewound: false, droppedUserTurns: 0 }, []]); }
 // A request body can't carry the gateway's own keys.
 is("body metadata", requestBodyMetadata({ model: "m", __mindstoneRewind: { userHashes: [] }, __mindstoneFinalTextOnly: true, agentId: "a" }), { model: "m", agentId: "a" });
 is("no body metadata", requestBodyMetadata("x"), undefined);
@@ -127,7 +164,10 @@ p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
 # The stub provider: records the user and assistant messages it is sent, and answers "reply N to: <last user text>".
-STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" node -e '
+# A control file changes that: {"reply": "..."} is answered word for word, {"status": 500} fails the call.
+STUB_CTL="${TEMP_RUNTIME}/stub.ctl"
+echo '{}' >"${STUB_CTL}"
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node -e '
 const fs = require("fs");
 let n = 0;
 require("http").createServer((req, res) => {
@@ -140,9 +180,11 @@ require("http").createServer((req, res) => {
     n += 1;
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(seen) + "\n");
     const last = seen.filter((s) => s.startsWith("user:")).at(-1) || "user:";
+    let ctl = {}; try { ctl = JSON.parse(fs.readFileSync(process.env.STUB_CTL, "utf8")); } catch {}
+    if (ctl.status) { res.writeHead(ctl.status, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "the stub was told to fail", type: "server_error" } })); return; }
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.write(chunk({ role: "assistant", content: "reply " + n + " to: " + last.slice(5) }, null));
+    res.write(chunk({ role: "assistant", content: typeof ctl.reply === "string" ? ctl.reply : "reply " + n + " to: " + last.slice(5) }, null));
     res.write(chunk({}, "stop"));
     res.end("data: [DONE]\n\n");
   });
@@ -158,7 +200,7 @@ gateway_pid=$!
 for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 
 # The conversations, driven as the Console drives them: each request carries what the client holds.
-URL="${URL}" STUB_LOG="${STUB_LOG}" node --input-type=module <<'JS' || fail "a conversation (see above)"
+URL="${URL}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node --input-type=module <<'JS' || fail "a conversation (see above)"
 import fs from "node:fs";
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
 const U = (content) => ({ role: "user", content });
@@ -167,12 +209,13 @@ const A = (content) => ({ role: "assistant", content });
 async function turn(label, conversation, messages, options = {}) {
   const headers = { "content-type": "application/json", "x-mindstone-user-id": options.user ?? "smoke-admin", "x-mindstone-user-role": options.role ?? "admin" };
   if (conversation) headers["x-mindstone-conversation-id"] = conversation;
-  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: AbortSignal.timeout(60000) });
-  const body = await response.json();
-  if (response.status !== 200) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: AbortSignal.timeout(120000) });
+  const body = await response.json().catch(() => ({}));
+  if (response.status !== 200 && !options.mayFail) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
   const saw = JSON.parse(fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").at(-1));
-  return { reply: body.choices[0].message.content, saw };
+  return { status: response.status, reply: body.choices?.[0]?.message?.content ?? "", saw };
 }
+const ctl = (orders) => fs.writeFileSync(process.env.STUB_CTL, JSON.stringify(orders));
 const expect = (label, saw, want) => { const w = want.map((m) => m.role + ":" + m.content); if (JSON.stringify(saw) !== JSON.stringify(w)) fail(label + ": the model was sent\n  " + JSON.stringify(saw) + "\nnot\n  " + JSON.stringify(w)); };
 
 // --- Conversation A: two turns, then the things a user does to them.
@@ -204,9 +247,11 @@ const a2e = A(t.reply);
 t = await turn("continue from the older branch", "conv-a", [u1, a1, u2, a2, u3, a3, U("One more.")]);
 expect("continuing from an older branch takes nothing back", t.saw, [u1, a1, u2e, a2e, U("One more.")]);
 const aMore = A(t.reply);
-// What the client held is now what was last answered, so regenerating that reply works again.
+// A regenerate of that reply: what the client holds is what was last answered, but it is not what the
+// session holds (the session is on the edited branch), so the session stays and the turn is added.
+// (Known limit, the same one: a session the client has left behind is never moved.)
 t = await turn("regenerate on the older branch", "conv-a", [u1, a1, u2, a2, u3, a3, U("One more.")]);
-expect("a regenerate after that leaves only the turn it replaces", t.saw, [u1, a1, u2e, a2e, U("One more.")]);
+expect("a regenerate on a branch the session is not on takes nothing back", t.saw, [u1, a1, u2e, a2e, U("One more."), aMore, U("One more.")]);
 
 // --- Conversation F: regenerate the first reply.
 const f1 = U("Name a colour.");
@@ -256,6 +301,51 @@ held = await three("conv-again", ["ping"]);
 t = await turn("repeated on purpose", "conv-again", [...held, U("ping")]);
 expect("a question repeated on purpose is a new turn", t.saw, [...held, U("ping")]);
 
+// A caller that never sends its history and says the same thing twice: the second is a new turn.
+only = [];
+for (const text of ["write part one", "continue", "continue", "continue"]) { t = await turn("only the newest, repeated", "conv-p1", [U(text)]); only.push(U(text)); expect("only the newest message, said again (" + only.length + ")", t.saw, [...only]); only.push(A(t.reply)); }
+// A summary in place of the history, and the same answer twice.
+only = [];
+for (const text of ["start", "yes", "yes"]) { t = await turn("summary, repeated", "conv-p2", [{ role: "system", content: "Summary of the conversation so far." }, U(text)]); only.push(U(text)); expect("a summary and the same answer again (" + only.length + ")", t.saw, [...only]); only.push(A(t.reply)); }
+// Windows that slide over turns that read the same, replies included.
+held = await three("conv-p3b", ["one", "two"]);
+ctl({ reply: "Done." });
+t = await turn("window of the last reply", "conv-p3b", [held[3], U("continue")]);
+t = await turn("window of the last reply, slid", "conv-p3b", [A("Done."), U("continue")]);
+expect("a window of the last reply over identical turns", t.saw, [...held, U("continue"), A("Done."), U("continue")]);
+ctl({});
+held = await three("conv-p3c", ["one"]);
+ctl({ reply: "Done." });
+t = await turn("whole", "conv-p3c", [...held, U("continue")]);
+t = await turn("window of the last exchange", "conv-p3c", [U("continue"), A("Done."), U("continue")]);
+t = await turn("window of the last exchange, slid", "conv-p3c", [U("continue"), A("Done."), U("continue")]);
+expect("a window of the last exchange over identical turns", t.saw, [...held, U("continue"), A("Done."), U("continue"), A("Done."), U("continue")]);
+ctl({});
+
+// A regenerate whose model call fails: the client still shows the old reply, and so does the session.
+held = await three("conv-fail");
+ctl({ status: 500 });
+t = await turn("a regenerate that fails", "conv-fail", held.slice(0, 5), { mayFail: true });
+if (t.reply.trim()) fail("control: the failing stub produced a reply: " + JSON.stringify(t.reply));
+ctl({});
+t = await turn("the turn after a failed regenerate", "conv-fail", [...held, U("four")]);
+expect("after a failed regenerate the old reply is still in the conversation", t.saw, [...held, U("four")]);
+// And a second try at the same regenerate works.
+held = await three("conv-fail-again");
+ctl({ status: 500 });
+await turn("a regenerate that fails", "conv-fail-again", held.slice(0, 5), { mayFail: true });
+ctl({});
+t = await turn("the regenerate, tried again", "conv-fail-again", held.slice(0, 5));
+expect("a regenerate tried again after it failed", t.saw, held.slice(0, 5));
+// An ordinary turn that fails is not recorded as answered: the next request is compared with what the
+// client held before it, and takes nothing back.
+held = await three("conv-fail-turn");
+ctl({ status: 500 });
+await turn("a turn that fails", "conv-fail-turn", [...held, U("four")], { mayFail: true });
+ctl({});
+t = await turn("the turn after a failed turn", "conv-fail-turn", [...held, U("five")]);
+for (const message of held) if (!t.saw.includes(message.role + ":" + message.content)) fail("after a failed turn the model was not sent " + JSON.stringify(message) + ": " + JSON.stringify(t.saw));
+
 // A regular user's conversation is taken back the same way, in their own session.
 held = await three("conv-user", ["alpha", "beta"], { user: "smoke-user", role: "user" });
 t = await turn("a regular user regenerates", "conv-user", held.slice(0, 3), { user: "smoke-user", role: "user" });
@@ -271,7 +361,7 @@ expect("a repeated message with no conversation id is a new turn", t.saw, [...no
 none.push(U("again"), A(t.reply));
 for (const text of ["first", "second"]) { t = await turn("no conversation id", "", [U(text)], { user: "smoke-plain" }); none.push(U(text)); none.push(A(t.reply)); }
 const sha = async (text) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))).map((b) => b.toString(16).padStart(2, "0")).join("");
-t = await turn("a body that names the gateway key", "", [U("third")], { user: "smoke-plain", metadata: { __mindstoneRewind: { userHashes: [await sha("first"), await sha("second")] } } });
+t = await turn("a body that names the gateway key", "", [U("third")], { user: "smoke-plain", metadata: { __mindstoneRewind: { keptUserHashes: [await sha("again"), await sha("again")], userHashes: [await sha("first"), await sha("second")] } } });
 expect("a caller can't ask for a rewind through the request body", t.saw, [...none, U("third")]);
 console.log("conversation checks passed");
 JS
@@ -280,7 +370,7 @@ JS
 REWINDS="$(grep -rl '"event":"conversation_rewound"\|"event": "conversation_rewound"' "${TEMP_RUNTIME}/mindstone" 2>/dev/null | wc -l | tr -d ' ')"
 [[ "${REWINDS}" -ge 1 ]] || fail "no transcript records that a conversation was taken back"
 EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conversation_rewound' {} + 2>/dev/null | grep -c '"role": \?"event"' || true)"
-[[ "${EVENTS}" == "5" ]] || fail "expected 5 rewinds in the transcripts (regenerate, edit, regenerate on the older branch, first reply, a regular user's), found ${EVENTS}"
+[[ "${EVENTS}" == "5" ]] || fail "expected 5 rewinds in the transcripts (regenerate, edit, first reply, a regenerate tried again, a regular user's), found ${EVENTS}"
 [[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
 grep -q 'conversation taken back 1 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log does not say a conversation was taken back"
@@ -288,4 +378,4 @@ grep -q 'conversation taken back 1 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fai
 [[ "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' -perm 600 | wc -l | tr -d ' ')" == "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' | wc -l | tr -d ' ')" ]] || fail "a recorded path is not 0600"
 grep -rq 'capital of France' "${TEMP_RUNTIME}/mindstone/console/paths" && fail "a recorded path holds the conversation's text"
 
-echo "PASS: a regenerated reply and an edited message continue from where the conversation ends (the model sees the question once, none of the replaced reply), also for the first reply and for a regular user; each is written to the transcript and the log; an ordinary turn, a repeated question, a trimmed window, a summary, only the newest message, repeated messages, a reworded reply, two user messages, a different history, an edited first message and a call with no conversation id take nothing out of the model's context"
+echo "PASS: a regenerated reply and an edited message continue from where the conversation ends (the model sees the question once, none of the replaced reply), also for the first reply and for a regular user; each is written to the transcript and the log; an ordinary turn, a repeated question, a trimmed window, a summary, only the newest message, repeated messages, a reworded reply, two user messages, a different history, an edited first message, a caller that repeats itself without its history, windows over identical turns and a call with no conversation id take nothing out of the model's context; a regenerate whose model call fails puts the old reply back"

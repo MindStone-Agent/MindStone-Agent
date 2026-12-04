@@ -88,9 +88,12 @@ export function conversationEntries(
   return entries;
 }
 
+/** The user messages of a conversation that stay and the ones that were taken back, as hashes, oldest first. */
+export type TurnsTakenBack = { kept: string[]; dropped: string[] };
+
 /**
- * The user messages that were taken back, oldest first, or undefined when
- * none were. They were only when:
+ * The user messages that stay and the ones that were taken back, or undefined
+ * when none were. They were only when:
  * - the new turn is one user message;
  * - the request's history is the exact start of the stored path, replies
  *   included, ends on a reply (or is empty), and the path goes on from there
@@ -99,12 +102,19 @@ export function conversationEntries(
  *   message again (the first reply regenerated). Any other request with no
  *   history says nothing about the session: a caller may send only its newest
  *   message, or a summary in place of the history.
+ *
+ * This is the first of two checks. `stored` is only what the last request
+ * held, so a caller that never sends its history can still match it by saying
+ * the same thing twice. The session is the second check: it moves only if
+ * every user message it holds is in `kept` and `dropped`, in that order
+ * (piSessionRewindPoint). A session that holds turns this path never saw
+ * stays where it is.
  */
 export function turnsTakenBack(
   stored: readonly ConversationPathEntry[] | undefined,
   history: readonly ConversationPathEntry[] | undefined,
   newTurn: readonly ConversationPathEntry[] | undefined,
-): string[] | undefined {
+): TurnsTakenBack | undefined {
   if (!stored || !history || !newTurn || newTurn.length !== 1 || newTurn[0]!.role !== "user") return undefined;
   if (history.length >= stored.length) return undefined;
   for (let index = 0; index < history.length; index += 1) {
@@ -114,5 +124,6 @@ export function turnsTakenBack(
   const next = stored[history.length]!;
   if (next.role !== "user") return undefined;
   if (history.length === 0 && next.hash !== newTurn[0]!.hash) return undefined;
-  return stored.slice(history.length).filter((entry) => entry.role === "user").map((entry) => entry.hash);
+  const users = (entries: readonly ConversationPathEntry[]) => entries.filter((entry) => entry.role === "user").map((entry) => entry.hash);
+  return { kept: users(history), dropped: users(stored.slice(history.length)) };
 }
