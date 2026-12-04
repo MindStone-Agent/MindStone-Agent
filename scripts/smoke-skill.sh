@@ -148,4 +148,99 @@ assert.ok(!badInstall.ok);
 console.log("skill artifact assertions passed");
 TS
 
+# --- 10. Pending cap for chat proposals, and approving with no skills directory (#117) ---
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import {
+  applyActionProposalDiscipline,
+  ApprovalActionError,
+  ApprovalStore,
+  approveProposedAction,
+  checkApprovable,
+  MAX_PENDING_PERSONAS,
+  MAX_PENDING_SKILLS,
+  rejectProposedAction,
+} from "./packages/mindstone-core/src/index.ts";
+
+const dir = mkdtempSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR!, "skill-cap-"));
+const skillsDir = join(dir, "skills");
+const memoryDir = join(dir, "memory");
+const fence = (id: string) => "Here.\n```mindstone-skill-proposal\n" + JSON.stringify({ id, label: `Label ${id}`, description: `About ${id}` }) + "\n```";
+const propose = (store: ApprovalStore, id: string, extra: Record<string, unknown> = {}) =>
+  applyActionProposalDiscipline({ replyText: fence(id), origin: "unit", allowSkill: true, store, ...extra });
+const pendingSkills = (store: ApprovalStore) => store.pending().filter((a) => a.kind === "skill_install").map((a) => a.skill!.id);
+const CAP_NOTE = "(The skill proposal wasn't saved: too many skill proposals are already waiting on the Approvals page. Approve or reject those first.)";
+
+assert.equal(MAX_PENDING_SKILLS, MAX_PENDING_PERSONAS, "the skill cap is the persona cap's number");
+const store = new ApprovalStore({ path: join(dir, "cap.json") });
+// Up to the cap, each proposal is recorded.
+for (let i = 0; i < MAX_PENDING_SKILLS; i += 1) {
+  const kept = propose(store, `cap-skill-${i}`);
+  assert.equal(kept.proposals.length, 1, `proposal ${i + 1} of ${MAX_PENDING_SKILLS} should be recorded`);
+  assert.ok(!kept.text.includes("wasn't saved"), `proposal ${i + 1} should carry no refusal: ${kept.text}`);
+}
+// The next one is dropped: said in the reply, recorded in the transcript, nothing added.
+const over = propose(store, "cap-skill-over", { sessionKey: "unit:skill-cap" });
+assert.equal(over.proposals.length, 0, "a proposal past the cap should not be recorded");
+assert.equal(over.text, `Here.\n\n${CAP_NOTE}`, "a capped skill proposal should be said in the reply");
+assert.ok(
+  over.events.some((e) => e.metadata?.event === "skill_proposal_dropped" && e.metadata?.reason === "too_many_pending_skills"),
+  `a capped skill proposal should be recorded: ${JSON.stringify(over.events.map((e) => e.metadata))}`,
+);
+assert.deepEqual(pendingSkills(store), ["cap-skill-0", "cap-skill-1", "cap-skill-2"].slice(0, MAX_PENDING_SKILLS));
+// Two blocks at the cap: one note, the cap's, and nothing about the second block.
+const twoOver = applyActionProposalDiscipline({ replyText: `${fence("cap-two-a")}\n${fence("cap-two-b")}`, origin: "unit", allowSkill: true, store });
+assert.equal(twoOver.proposals.length, 0);
+assert.ok(twoOver.text.includes(CAP_NOTE) && !twoOver.text.includes("Only one skill proposal"), `two capped blocks: ${twoOver.text}`);
+// The cap is per agent.
+assert.equal(propose(store, "cap-other-agent", { agentId: "other-agent" }).proposals.length, 1, "the cap is per agent");
+// A turn that may not propose a skill says nothing about the cap.
+const notAllowed = applyActionProposalDiscipline({ replyText: fence("cap-not-allowed"), origin: "unit", store });
+assert.equal(notAllowed.text, "Here.", "a reply that may not propose a skill gets no cap note");
+// After one is rejected, a new one is accepted; then the cap holds again.
+const first = store.pending().find((a) => a.skill?.id === "cap-skill-0")!;
+rejectProposedAction(store, first.id, { decidedBy: "unit" });
+assert.equal(propose(store, "cap-after-reject").proposals.length, 1, "a rejected proposal should free a place");
+assert.equal(propose(store, "cap-over-again").proposals.length, 0, "the cap should hold again once full");
+// After one is approved, a new one is accepted.
+const second = store.pending().find((a) => a.skill?.id === "cap-skill-1")!;
+const approved = approveProposedAction(store, checkApprovable(store, second.id), { decidedBy: "unit", memoryDir, skillsDir });
+assert.equal(approved.outcome, "approved");
+assert.ok(existsSync(join(skillsDir, "cap-skill-1", "skill.json")), "control: the approved skill is installed");
+assert.equal(propose(store, "cap-after-approve").proposals.length, 1, "an approved proposal should free a place");
+// A persona's skill cards have their own cap and take no place here.
+const linked = new ApprovalStore({ path: join(dir, "linked.json") });
+const parent = linked.propose({ kind: "persona_create", connectorId: "unit", createdAt: new Date().toISOString(), summary: "persona", persona: { id: "cap-persona", name: "Cap persona", voice: "v" } });
+for (let i = 0; i < MAX_PENDING_SKILLS; i += 1) {
+  linked.propose({ kind: "skill_install", connectorId: "unit", createdAt: new Date().toISOString(), summary: "component", skill: { id: `linked-${i}`, label: "L", description: "D", whenToUse: [], outputs: [], safetyNotes: [] }, parentApprovalId: parent.id });
+}
+assert.equal(propose(linked, "plain-beside-linked").proposals.length, 1, "a persona's skill cards should not count toward the plain skill cap");
+
+// Approving a skill_install with no skills directory says so; the action stays pending and nothing is written.
+const bare = new ApprovalStore({ path: join(dir, "bare.json") });
+const card = propose(bare, "no-dir-skill").proposals[0]!;
+let refusal: unknown;
+try {
+  approveProposedAction(bare, checkApprovable(bare, card.id), { decidedBy: "unit", memoryDir });
+} catch (error) {
+  refusal = error;
+}
+assert.ok(refusal instanceof ApprovalActionError, `approving with no skills directory should be refused: ${String(refusal)}`);
+assert.equal(refusal.message, "approving a skill needs the skills directory (the skillsDir option; the gateway and the CLI take it from skills.dir in the config)");
+assert.equal(refusal.publicMessage, refusal.message);
+assert.equal(refusal.code, "no_skills_dir");
+assert.equal(refusal.status, 422);
+assert.ok(!refusal.message.includes("no matching payload") && !/(^|[\s(])\//.test(refusal.message) && !refusal.message.includes(dir), "the refusal names no payload and no host path");
+assert.equal(bare.get(card.id)?.status, "pending", "the refused action should stay pending");
+assert.equal(bare.get(card.id)?.decidedBy, undefined, "the refused action should carry no decision");
+assert.ok(!existsSync(join(skillsDir, "no-dir-skill")) && !existsSync(join(process.env.MINDSTONE_AGENT_RUNTIME_DIR!, "mindstone", "skills", "no-dir-skill")), "nothing should be written for the refused approval");
+assert.deepEqual(readdirSync(skillsDir).sort(), ["cap-skill-1"], "only the control's skill is installed");
+// Control: the same card approves once the directory is given.
+assert.equal(approveProposedAction(bare, checkApprovable(bare, card.id), { decidedBy: "unit", memoryDir, skillsDir }).outcome, "approved");
+assert.ok(existsSync(join(skillsDir, "no-dir-skill", "skill.json")));
+console.log("skill proposal cap and skills directory assertions passed");
+TS
+
 echo "Skill Builder smoke test passed."

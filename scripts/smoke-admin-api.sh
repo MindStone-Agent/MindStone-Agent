@@ -1082,7 +1082,8 @@ for (const bad of [{ ...ok, id: "Bad Id" }, { ...ok, instructions: "x".repeat(16
   const { mkdtempSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
-  const store = new core.ApprovalStore({ path: join(mkdtempSync(join(tmpdir(), "skill-shapes-")), "actions.json") });
+  // A store for each shape: only 3 plain skill proposals wait at once (#117).
+  const shapesDir = mkdtempSync(join(tmpdir(), "skill-shapes-"));
   const j = (id) => JSON.stringify({ id, label: id, description: id, instructions: "Run:\n```sh\nls\n```\ndone" });
   const shapes = {
     "a closing fence on the JSON line": ["Sure.\n```mindstone-skill-proposal\n" + j("inline-close") + "```\nAfter.", ["inline-close"], "Sure.\n\nAfter."],
@@ -1092,6 +1093,7 @@ for (const bad of [{ ...ok, id: "Bad Id" }, { ...ok, instructions: "x".repeat(16
     "a closing fence on the JSON line, then a code block": ["```mindstone-skill-proposal\n" + j("then-code") + "```\nAnd code:\n```js\nx()\n```", ["then-code"], "And code:\n```js\nx()\n```"],
   };
   for (const [name, [replyText, ids, text]] of Object.entries(shapes)) {
+    const store = new core.ApprovalStore({ path: join(shapesDir, `actions-${Object.keys(shapes).indexOf(name)}.json`) });
     const out = core.applyActionProposalDiscipline({ replyText, origin: "chat", allowSkill: true, store });
     const got = out.proposals.map((p) => p.skill.id);
     const leaked = ids.length > 0 && out.text.includes("mindstone-skill-proposal");

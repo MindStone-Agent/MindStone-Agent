@@ -2070,8 +2070,9 @@ async function runConfiguredRouteUncounted(input: {
           maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
         },
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
-        // Proposing a skill stays the owner's (allowSkill below).
-        skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // Proposing a skill stays the owner's unscoped turns', like a persona
+        // (#117): how to propose one is in the prompt only then (allowSkill below).
+        skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, propose: input.audience === "owner" && !input.scope },
         signal: run.abortController.signal,
         metadata: input.metadata,
         runContext: {
@@ -2269,7 +2270,7 @@ async function runConfiguredRouteUncounted(input: {
       runId: run.id,
       // Only the owner's turns may propose a persona (#105).
       allowPersona: input.audience === "owner" && !input.scope,
-      allowSkill: input.audience === "owner",
+      allowSkill: input.audience === "owner" && !input.scope,
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
       // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.
       approvalsNote: source?.substrate === "openai" ? APPROVALS_NOTE : undefined,
