@@ -177,6 +177,7 @@ for key in CREDS_KEY CREDS_IV JWT_SECRET JWT_REFRESH_SECRET MINDSTONE_GATEWAY_TO
 done
 [[ "${first_out}" != *"$(head -n 1 "${INSTALL}/admin-password")"* ]] || leaks=$((leaks + 1))
 check "no secret in the installer's output (${leaks} found)" '[[ "${leaks}" == 0 ]]'
+check "the install makes data/images for the Console's chat images" '[[ -d "${INSTALL}/data/images" ]]'
 check "the stack was built and started" 'grep -q "up -d --build --remove-orphans" "${CALLS}"'
 check "the admin was created once, lowercased, with its local part as username" '[[ "$(creates)" == 1 ]] && grep -q "create-user -- owner@example.com Admin owner --email-verified=true" "${CALLS}"'
 
@@ -361,6 +362,7 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   cfg="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config 2>&1)"
   check "compose file is valid" '[[ "${cfg}" == *"services:"* ]]'
   check "only loopback ports are published" '[[ "$(grep -c "host_ip: 127.0.0.1" <<<"${cfg}")" == 2 && "$(grep -c "published:" <<<"${cfg}")" == 2 ]]'
+  check "the Console's chat images are in a folder the stack's user owns (data/images)" 'grep -q "target: /app/client/public/images" <<<"${cfg}" && grep -q "${CFG_DIR}/data/images" <<<"${cfg}"'
   check "the gateway declares docker as its supervisor" 'grep -q "MINDSTONE_AGENT_SUPERVISOR: docker" <<<"${cfg}"'
   nets="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
     node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).map(([k,v])=>k+":"+Object.keys(v.networks||{}).sort().join(",")).sort().join(" "))})')"
