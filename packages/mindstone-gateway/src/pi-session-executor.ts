@@ -921,6 +921,36 @@ export function rewindPiSession(sessionManager: unknown, request: unknown, reope
 }
 
 /**
+ * Request metadata key: a function the caller gives for a turn it may stop
+ * (a streamed chat completion whose client can go away). Called once the
+ * turn has been stopped, it returns the text of the cut model call that the
+ * caller had already shown, or undefined. That text is then kept in the
+ * session as the model's message: the runtime leaves a stopped message out of
+ * what the model is sent next, and the client still shows it.
+ */
+export const PI_SESSION_STOPPED_REPLY_METADATA_KEY = "__mindstoneStoppedReply";
+
+type PiSessionMessageEntryLike = { type?: unknown; message?: Record<string, unknown> };
+
+/**
+ * Adds `text` to an open session as an assistant message that ended normally,
+ * after whatever the stopped turn left. The message is shaped like the last
+ * assistant message in the session (provider, model), with no usage of its own.
+ * False when the session has nothing to shape it on, or can't take it.
+ */
+export function keepStoppedPiSessionReply(sessionManager: unknown, text: string): boolean {
+  const manager = sessionManager as { getBranch?(): PiSessionMessageEntryLike[]; appendMessage?(message: unknown): string };
+  if (!text.trim() || typeof manager.getBranch !== "function" || typeof manager.appendMessage !== "function") return false;
+  const like = [...manager.getBranch()].reverse().find((entry) => entry.type === "message" && entry.message?.role === "assistant")?.message;
+  if (!like) return false;
+  const none = (value: unknown): unknown =>
+    typeof value === "number" ? 0 : Array.isArray(value) ? value.map(none) : typeof value === "object" && value !== null ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, none(item)])) : value;
+  const { errorMessage: _error, diagnostics: _diagnostics, deferred: _deferred, rawStopReason: _raw, responseId: _response, ...kept } = like;
+  manager.appendMessage({ ...kept, content: [{ type: "text", text }], usage: none(like.usage), stopReason: "stop", timestamp: Date.now() });
+  return true;
+}
+
+/**
  * Request metadata key: true when the caller shows the reply while it is
  * written (a streamed chat completion, #209). The turn's reply is then every
  * assistant message's text, in order, with an empty line between: what the
@@ -1399,9 +1429,31 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         request.signal?.removeEventListener("abort", abortSession);
         unsubscribe?.();
         session.dispose();
-        // Not answered (no text, an error, a stop): what was taken back for this turn is put back, once
-        // the session has written all it will.
-        rewind.undo();
+        // A stopped turn whose caller had shown some of the reply: that text stays, as the model's
+        // message, and the turn stands as answered with it.
+        const stoppedReplyOf = request.metadata?.[PI_SESSION_STOPPED_REPLY_METADATA_KEY];
+        let stoppedReply: string | undefined;
+        if (request.signal?.aborted && typeof stoppedReplyOf === "function") {
+          try {
+            const shown: unknown = stoppedReplyOf();
+            if (typeof shown === "string" && shown.trim()) stoppedReply = shown;
+          } catch {
+            stoppedReply = undefined;
+          }
+        }
+        let kept = false;
+        if (stoppedReply) {
+          try {
+            kept = keepStoppedPiSessionReply(modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd), stoppedReply);
+          } catch {
+            kept = false;
+          }
+          if (!kept) console.warn("[mindstone] [chat] a stopped reply could not be kept in the session; the model will not be sent it");
+        }
+        // Not answered (no text, an error, a stop with nothing kept): what was taken back for this turn
+        // is put back, once the session has written all it will.
+        if (kept) rewind.settle();
+        else rewind.undo();
       }
     }, { signal: request.signal });
   }

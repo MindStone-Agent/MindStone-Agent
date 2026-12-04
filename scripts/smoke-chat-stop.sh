@@ -7,7 +7,9 @@
 #   - a turn in another conversation, running at the same time, is not touched; nor is another
 #     request on the same conversation, whichever of the two is the one that is stopped
 #   - a turn whose client stays is answered whole, and is not counted as stopped
-#   - the stopped turn's question is still in the conversation the model is sent next
+#   - the stopped turn's question is still in the conversation the model is sent next, and so is
+#     the part of a streamed reply that had been shown; a request without stream had shown nothing
+#   - the shown part is in the gateway transcript as the turn's reply, marked as stopped
 # A stub OpenAI-compatible provider on base+54 writes slowly; the gateway is on base+53. Synthetic text only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -143,8 +145,15 @@ if (reply !== "quick reply to: next") fail("the message after a stop was answere
 let lines = stubLog();
 if (lines.some((l) => l.at === "done" && l.asked === "slow one")) fail("the stopped turn's model call ran to its end");
 const next = lines.find((l) => l.at === "start" && l.asked === "next");
-// The stopped question is still in the conversation the model is sent, once.
-if (next.seen.filter((m) => m === "user:slow one").length !== 1 || next.seen.at(-1) !== "user:next") fail("after a stop the model was sent " + JSON.stringify(next.seen));
+// The stopped question is still in the conversation the model is sent, once, and after it the part
+// of the reply that had been shown: at least the three pieces the client read, and nothing the model did not write.
+const allWords = Array.from({ length: 80 }, (_, i) => "word" + (i + 1)).join(" ");
+const keptReply = (next.seen[1] ?? "").replace(/^assistant:/, "");
+if (next.seen.length !== 3 || next.seen[0] !== "user:slow one" || next.seen[2] !== "user:next" || !next.seen[1].startsWith("assistant:word1 word2 word3") || !allWords.startsWith(keptReply) || keptReply.split(" ").length > 60) fail("after a stop the model was sent " + JSON.stringify(next.seen));
+// The client goes on, holding the part it was shown: an ordinary turn, with the part still there.
+reply = await answer("going on after a stop", "conv-stream", [s1, { role: "assistant", content: keptReply }, U("next"), { role: "assistant", content: "quick reply to: next" }, U("and then")]);
+const then = stubLog().find((l) => l.at === "start" && l.asked === "and then");
+if (JSON.stringify(then.seen) !== JSON.stringify(["user:slow one", "assistant:" + keptReply, "user:next", "assistant:quick reply to: next", "user:and then"])) fail("going on after a stop the model was sent " + JSON.stringify(then.seen));
 
 // --- The same without stream: the client gives up on the request.
 const giveUp = new AbortController();
@@ -157,6 +166,9 @@ const cut2 = await logged("a turn without stream that was given up", (l) => l.at
 if (!(cut2.line.words < 60)) fail("the model call of a given-up request was not cut short: " + cut2.line.words + " words");
 reply = await answer("the message after a given-up request", "conv-plain", [U("slow two"), U("next two")]);
 if (reply !== "quick reply to: next two") fail("the message after a given-up request was answered with " + JSON.stringify(reply));
+// A request without stream had shown nothing: nothing is kept as its reply.
+const nextTwo = stubLog().find((l) => l.at === "start" && l.asked === "next two");
+if (nextTwo.seen.some((m) => m.startsWith("assistant:"))) fail("a request without stream that was given up left a reply in the session: " + JSON.stringify(nextTwo.seen));
 
 // --- Another conversation's turn, running at the same time, is not touched; and a turn whose client stays is whole.
 const other = answer("another conversation", "conv-other", [U("slow three")]);
@@ -201,4 +213,11 @@ JS
 STOPS="$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log" || true)"
 [[ "${STOPS}" == "5" ]] || fail "expected 5 stops in the gateway log, found ${STOPS}"
 
-echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question still in it, a turn in another conversation and another request on the same conversation are untouched, and a turn read to its end is not a stop"
+# The part of a streamed reply that was shown is in the transcript as that turn's reply, marked as
+# stopped: one for each streamed turn that was stopped after text (slow one, slow four, slow eight).
+KEPT="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h '"stopped": \?true' {} + 2>/dev/null | grep -c '"role": \?"assistant"' || true)"
+[[ "${KEPT}" == "3" ]] || fail "expected 3 stopped replies in the transcripts, found ${KEPT}"
+grep -q 'could not be kept in the session' "${TEMP_RUNTIME}/gateway.log" && fail "a stopped reply could not be kept in the session"
+grep -q 'conversation taken back' "${TEMP_RUNTIME}/gateway.log" && fail "going on after a stop took turns back"
+
+echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question and the shown part of the reply still in it, a turn in another conversation and another request on the same conversation are untouched, and a turn read to its end is not a stop"

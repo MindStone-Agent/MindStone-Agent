@@ -31,7 +31,7 @@ import { PiMindStoneProvider, piProviderCredential, piProviderCredentialType, se
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
@@ -5747,6 +5747,21 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (runId) runManager.abort(runId);
     };
     res.on("close", onClientClose);
+    // A streamed turn that is stopped keeps what was shown (the client still shows it). How much of
+    // the shown text belongs to messages the model had finished: those are in the session already,
+    // and only what came after them, from the model call that was cut, is added to it.
+    let shownAtLastMessage = 0;
+    const stoppedShown = (): string => (clientGone && live ? shown.shown.trim() : "");
+    const keepStoppedReply = (): void => {
+      const text = stoppedShown();
+      if (!text) return;
+      recordConversationPath(text);
+      try {
+        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true } });
+      } catch {
+        // The transcript line is for whoever reads it later; the stop goes on without it.
+      }
+    };
     let routed: Awaited<ReturnType<typeof runConfiguredRoute>>;
     try {
       routed = await runConfiguredRoute({
@@ -5755,7 +5770,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         audience,
         config: loadedConfig.config,
         configPath: loadedConfig.path,
-        metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}), ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}) },
+        metadata: {
+          ...metadata,
+          model,
+          ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true, [PI_SESSION_STOPPED_REPLY_METADATA_KEY]: () => (clientGone ? shown.shown.slice(shownAtLastMessage).trim() : undefined) } : {}),
+          ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}),
+        },
         identityFormation,
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
         onRunStarted: (id) => {
@@ -5767,6 +5787,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                 if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
                   endedOnFailure = event.failed;
+                  if (!event.failed && !clientGone) shownAtLastMessage = shown.shown.length;
                 } else {
                   endedOnFailure = false;
                   live.write(shown.push(event.text));
@@ -5779,7 +5800,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       res.off("close", onClientClose);
       if (identityFormation) releaseIdentityFormation(agentId);
       // Nobody is there to be told: the stop is already in the log.
-      if (clientGone) return;
+      if (clientGone) {
+        keepStoppedReply();
+        return;
+      }
       if (live?.started) {
         console.error(`[mindstone] [chat] the turn failed after part of the reply was streamed: ${error instanceof Error ? error.message : String(error)}`);
         failStream();
@@ -5789,6 +5813,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     res.off("close", onClientClose);
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    if (stoppedShown()) {
+      keepStoppedReply();
+      return;
+    }
     recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && routed.status === 200 && endedOnFailure) {
