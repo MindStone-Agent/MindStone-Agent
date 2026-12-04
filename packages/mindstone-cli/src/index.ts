@@ -509,6 +509,7 @@ function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["con
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
       builtinTools: config?.routing?.pi?.builtinTools,
+      trustProjectResources: config?.routing?.pi?.trustProjectResources,
     });
   }
   if (mode === "pi") {
@@ -543,6 +544,7 @@ function resolveChatRunner(config: ReturnType<typeof loadMindStoneConfig>["confi
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
     builtinTools: config?.routing?.pi?.builtinTools,
+    trustProjectResources: config?.routing?.pi?.trustProjectResources,
   });
 }
 

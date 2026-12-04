@@ -33,6 +33,8 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { mcpExtensionFactory } from "./mcp-extension.js";
+import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
@@ -264,8 +266,27 @@ import {
   vertexServiceAccountPath,
   enterpriseProviderOrigins,
   parseEnterpriseRegistration,
+  parseEnterpriseUrl,
   removeIsolatedProvider,
   literalConfigValue,
+  MCP_CALL_TIMEOUT_MS,
+  MCP_MAX_CALLS_PER_SESSION,
+  MCP_MAX_RESULT_CHARS,
+  MCP_MAX_SERVERS,
+  MCP_MAX_TOOLS_PER_SERVER,
+  MCP_SECRET_NAME,
+  McpClientError,
+  McpRegistryError,
+  mcpAgentToolName,
+  mcpListTools,
+  mcpToolPreview,
+  pinMcpTool,
+  readMcpRegistry,
+  writeMcpRegistry,
+  type McpPinnedTool,
+  type McpRegistry,
+  type McpServerEntry,
+  type McpTool,
   ollamaChatModelIds,
   probeOpenAiCompatibleModels,
   readIsolatedModelsConfig,
@@ -630,7 +651,10 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
-      builtinTools: config?.routing?.pi?.builtinTools,
+      // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+      builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+      // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+      trustProjectResources: false,
     });
   }
   if (mode === "pi") {
@@ -652,6 +676,30 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
  */
 type RouteAudience = "owner" | "non_owner" | "tenant";
 
+/** The MCP extension for an owner turn: the allowed tools, with each call audited (never its arguments or result). */
+export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExtensionFactory {
+  return mcpExtensionFactory({
+    paths,
+    allowPrivateHosts: process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1",
+    // The same guards as when the admin named the secret, applied again at each call:
+    // the config may have changed since, so it is read now.
+    readSecret: (name) => {
+      const configPath = resolveConfigPath(process.env, paths);
+      const loaded = loadMindStoneConfig(configPath);
+      if (loaded.error) return undefined;
+      const read = readProviderSecret(name, loaded.config, configPath, paths);
+      return "error" in read ? undefined : read.value;
+    },
+    onCall: (event) => {
+      try {
+        appendAdminAudit(paths.dataDir, { userId: "agent", action: "mcp_tool_called", ...event });
+      } catch {
+        // An audit line that can't be written never fails the turn.
+      }
+    },
+  }) as unknown as MindStonePiExtensionFactory;
+}
+
 /**
  * PiSessionAgentRunner options for one turn. A non-owner turn gets none of
  * the owner's Pi resources (#61): no installed or extra extensions (the
@@ -664,7 +712,10 @@ type RouteAudience = "owner" | "non_owner" | "tenant";
  * configured built-in tools and skills, and nothing else: discovered and
  * extra extensions stay off, because the MindStone adapter extension injects
  * USER.md and the owner's recall; prompt templates and context files stay
- * off too. The owner always has tools.
+ * off too. The owner always has tools. Built-in tools come from
+ * routing.pi.gatewayBuiltinTools, never the terminal's routing.pi.builtinTools
+ * (#49), and no gateway turn loads the workspace's own .pi resources
+ * (routing.pi.trustProjectResources is the terminal's).
  */
 export function piSessionRunnerOptions(
   config: MindStoneConfig | undefined,
@@ -690,9 +741,14 @@ export function piSessionRunnerOptions(
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
-    builtinTools: config?.routing?.pi?.builtinTools,
+    // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+    builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+    // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+    trustProjectResources: false,
   };
-  if (audience === "owner") return options;
+  // The owner's turns get the MCP tools an admin has allowed; no other turn does.
+  // routing.pi.noExtensions switches them off with every other extension's tools.
+  if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths)] };
   return {
     ...options,
     // Not the owner's turn: the tools statement points to an administrator.
@@ -1382,6 +1438,9 @@ function labelMessage(label: unknown, message: string): string {
 }
 
 const runManager = new GatewayRunManager();
+
+/** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
+let mcpListingQueue: Promise<void> = Promise.resolve();
 
 function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
   const results = typeof runId === "string" && runId.trim()
@@ -2418,6 +2477,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
     return;
   }
+  if (req.method === "GET" && url.pathname === "/admin/mcp") {
+    // The MCP servers an admin has added and the tools allowed on each. A
+    // server's token is never here: only the stored secret's name.
+    try {
+      sendJson(res, 200, { ok: true, ...mcpAdminView(readMcpRegistry(paths)) });
+    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+      sendJson(res, error.status, { ok: false, error: error.message });
+    }
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/admin/models") {
     // What the onboarding flow offers: the presets a provider can be
     // registered from, the providers already in the isolated models.json
@@ -3355,6 +3426,192 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     } catch (error) {
       if (!(error instanceof ApprovalActionError)) throw error;
       refuse(error.status, { error: error.publicMessage, code: error.code }, { reason: error.code, approvalId: approvalMatch[1], decision });
+    }
+    return;
+  }
+
+  // MCP servers and their allowed tools. Every write needs the advanced-settings
+  // permission and is audited; nothing is allowed until an admin allows it.
+  const mcpMatch = /^\/admin\/mcp\/servers\/([a-z0-9][a-z0-9-]{0,31})(?:\/(discover|tools|tools\/remove))?$/.exec(url.pathname);
+  if (mcpMatch && (req.method === "POST" || (req.method === "DELETE" && !mcpMatch[2]))) {
+    const serverId = mcpMatch[1]!;
+    const action = req.method === "DELETE" ? "remove" : mcpMatch[2] ?? "save";
+    const body = req.method === "DELETE" ? {} : await readAdminBody(req, res);
+    if (!body) return;
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "changing MCP servers needs the advanced-settings permission" }, { reason: "advanced", mcpServer: serverId });
+      return;
+    }
+    const allowPrivateHosts = process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1";
+    const fail = (error: unknown): boolean => {
+      if (error instanceof McpRegistryError) {
+        refuse(error.status, { error: error.message }, { reason: error.reason, mcpServer: serverId });
+        return true;
+      }
+      if (error instanceof McpClientError) {
+        // The client's words name the method, an HTTP status or a JSON-RPC code; no text the server sent is in them.
+        // 424, not a 5xx: the gateway is working, the server it was pointed at isn't. A proxy in front of the
+        // gateway can pass a 4xx's words on to the admin, who is the one who can act on them.
+        refuse(424, { error: `the MCP server did not answer: ${error.message}` }, { reason: `mcp_${error.code}`, mcpServer: serverId });
+        return true;
+      }
+      return false;
+    };
+    // The server's tools as it lists them now, asked with its stored secret.
+    const listLive = async (server: McpServerEntry): Promise<McpTool[] | undefined> => {
+      const address = parseEnterpriseUrl(server.url, "url", { allowPrivateHosts });
+      if ("error" in address) {
+        refuse(400, { error: address.error }, { reason: "address", mcpServer: serverId });
+        return undefined;
+      }
+      let bearer: string | undefined;
+      if (server.secret) {
+        const read = readProviderSecret(server.secret, loaded.config, configPath, paths);
+        if ("error" in read) {
+          refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: server.secret });
+          return undefined;
+        }
+        bearer = read.value;
+      }
+      // One listing at a time: an answer is held whole while it is read, and a server decides how
+      // large it is and how long it takes to arrive, so several at once could use up the gateway's memory.
+      const list = (): Promise<McpTool[]> => mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      const turn = mcpListingQueue.then(list, list);
+      mcpListingQueue = turn.then(() => undefined, () => undefined);
+      return turn;
+    };
+    try {
+      if (action === "save") {
+        const unknown = Object.keys(body).filter((key) => key !== "url" && key !== "secret");
+        if (unknown.length) throw new McpRegistryError(`unknown field: ${unknown[0]} (a token is given as "secret", the name of a stored secret, never as a value)`, "invalid");
+        const address = parseEnterpriseUrl(body.url, "url", { allowPrivateHosts });
+        if ("error" in address) throw new McpRegistryError(address.error, "address");
+        if (body.secret !== undefined && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret", "invalid");
+        if (typeof body.secret === "string") {
+          const read = readProviderSecret(body.secret, loaded.config, configPath, paths);
+          if ("error" in read) {
+            refuse(read.status, { error: read.error }, { reason: read.reason, mcpServer: serverId, secret: body.secret });
+            return;
+          }
+        }
+        await withAdminWriteLock(() => {
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+          const registry = readMcpRegistry(paths);
+          const existing = registry.servers.find((server) => server.id === serverId);
+          if (!existing && registry.servers.length >= MCP_MAX_SERVERS) throw new McpRegistryError(`at most ${MCP_MAX_SERVERS} MCP servers`, "too_many_servers", 409);
+          // A new address is a different server: what was allowed at the old one doesn't follow it.
+          const sameAddress = existing?.url === address.toString();
+          const entry: McpServerEntry = {
+            id: serverId,
+            url: address.toString(),
+            ...(typeof body.secret === "string" ? { secret: body.secret } : {}),
+            addedAt: existing?.addedAt ?? new Date().toISOString(),
+            addedBy: existing?.addedBy ?? userId,
+            tools: sameAddress ? existing!.tools : [],
+          };
+          writeMcpRegistry(paths, { servers: [...registry.servers.filter((server) => server.id !== serverId), entry] });
+          appendAdminAudit(paths.dataDir, { userId, action: existing ? "mcp_server_changed" : "mcp_server_added", mcpServer: serverId, host: address.host, ...(entry.secret ? { secret: entry.secret } : {}), toolsKept: entry.tools.length });
+          sendJson(res, 200, { ok: true, server: mcpAdminView({ servers: [entry] }).servers[0] });
+        });
+        return;
+      }
+      if (action === "remove") {
+        await withAdminWriteLock(() => {
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+          const registry = readMcpRegistry(paths);
+          const existing = registry.servers.find((server) => server.id === serverId);
+          if (!existing) throw new McpRegistryError(`no MCP server named ${serverId}`, "not_found", 404);
+          writeMcpRegistry(paths, { servers: registry.servers.filter((server) => server.id !== serverId) });
+          appendAdminAudit(paths.dataDir, { userId, action: "mcp_server_removed", mcpServer: serverId, tools: existing.tools.map((tool) => tool.name) });
+          sendJson(res, 200, { ok: true });
+        });
+        return;
+      }
+      const server = readMcpRegistry(paths).servers.find((candidate) => candidate.id === serverId);
+      if (!server) throw new McpRegistryError(`no MCP server named ${serverId}`, "not_found", 404);
+      if (action === "discover") {
+        if (Object.keys(body).length) throw new McpRegistryError("listing a server's tools takes no fields", "invalid");
+        const live = await listLive(server);
+        if (!live) return;
+        appendAdminAudit(paths.dataDir, { userId, action: "mcp_server_discovered", mcpServer: serverId, tools: live.length });
+        const seen = new Set<string>();
+        const tools: Array<Record<string, unknown>> = [];
+        for (const tool of live) {
+          // Reading one tool's schema is bounded; a listing has many. Other requests get a turn between tools.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          // A name listed twice: the first is the one that could be allowed.
+          if (seen.has(tool.name)) continue;
+          seen.add(tool.name);
+          const pinned = server.tools.find((candidate) => candidate.name === tool.name);
+          try {
+            // Exactly what allowing it now would pin, and the hash that names that text.
+            const preview = mcpToolPreview(tool);
+            tools.push({
+              name: tool.name,
+              agentName: mcpAgentToolName(serverId, tool.name),
+              description: preview.description,
+              inputSchema: preview.inputSchema,
+              schemaHash: preview.schemaHash,
+              allowed: Boolean(pinned),
+              // Allowed earlier, and the server now describes it differently: the agent still reads the earlier text.
+              ...(pinned ? { changed: pinned.schemaHash !== preview.schemaHash } : {}),
+            });
+          } catch (error) {
+            if (!(error instanceof McpRegistryError)) throw error;
+            // A tool that can't be allowed is still listed, by a name made safe to show, with the reason.
+            tools.push({ name: tool.name.replace(/[^\x21-\x7e]/g, "?").slice(0, 128), allowed: Boolean(pinned), unusable: error.message });
+          }
+        }
+        sendJson(res, 200, { ok: true, tools });
+        return;
+      }
+      const name = body.name;
+      if (action === "tools") {
+        // Allow one tool, as the admin was shown it: the hash from the listing names the text, and a
+        // server that describes the tool differently by now is refused.
+        const schemaHash = body.schemaHash;
+        if (typeof name !== "string" || typeof schemaHash !== "string" || !/^[0-9a-f]{64}$/.test(schemaHash) || Object.keys(body).some((key) => key !== "name" && key !== "schemaHash")) {
+          throw new McpRegistryError('send { "name": "<the tool\'s name>", "schemaHash": "<its schemaHash from the listing>" }', "invalid");
+        }
+        const live = await listLive(server);
+        if (!live) return;
+        const tool = live.find((candidate) => candidate.name === name);
+        if (!tool) throw new McpRegistryError(`${serverId} lists no tool named ${name.slice(0, 80)}`, "no_such_tool", 404);
+        await withAdminWriteLock(() => {
+          if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+          const registry = readMcpRegistry(paths);
+          const current = registry.servers.find((candidate) => candidate.id === serverId);
+          // The server may have been changed or removed while it was being asked.
+          if (!current || current.url !== server.url) throw new McpRegistryError(`${serverId} changed while its tools were listed; try again`, "changed", 409);
+          const others = current.tools.filter((candidate) => candidate.name !== name);
+          if (others.length >= MCP_MAX_TOOLS_PER_SERVER) throw new McpRegistryError(`at most ${MCP_MAX_TOOLS_PER_SERVER} tools a server`, "too_many_tools", 409);
+          const pinned = pinMcpTool({ registry, serverId, tool, expectedHash: schemaHash, allowedBy: userId, now: new Date().toISOString() });
+          const next = { ...current, tools: [...others, pinned] };
+          writeMcpRegistry(paths, { servers: registry.servers.map((candidate) => (candidate.id === serverId ? next : candidate)) });
+          appendAdminAudit(paths.dataDir, { userId, action: "mcp_tool_allowed", mcpServer: serverId, tool: name, agentName: pinned.agentName, schemaHash: pinned.schemaHash });
+          sendJson(res, 200, { ok: true, tool: mcpAdminTool(pinned) });
+        });
+        return;
+      }
+      if (typeof name !== "string" || Object.keys(body).some((key) => key !== "name")) throw new McpRegistryError('send { "name": "<the tool\'s name>" }', "invalid");
+      await withAdminWriteLock(() => {
+        if (!readAdminPermissions(paths.dataDir).advancedSettings) throw new McpRegistryError("changing MCP servers needs the advanced-settings permission", "advanced", 403);
+        const registry = readMcpRegistry(paths);
+        const current = registry.servers.find((candidate) => candidate.id === serverId);
+        const pinned = current?.tools.find((candidate) => candidate.name === name);
+        if (!current || !pinned) throw new McpRegistryError(`${serverId} has no allowed tool named ${name.slice(0, 80)}`, "not_found", 404);
+        const next = { ...current, tools: current.tools.filter((candidate) => candidate.name !== name) };
+        writeMcpRegistry(paths, { servers: registry.servers.map((candidate) => (candidate.id === serverId ? next : candidate)) });
+        appendAdminAudit(paths.dataDir, { userId, action: "mcp_tool_removed", mcpServer: serverId, tool: name, agentName: pinned.agentName, schemaHash: pinned.schemaHash });
+        sendJson(res, 200, { ok: true });
+      });
+    } catch (error) {
+      if (!fail(error)) throw error;
     }
     return;
   }
@@ -4383,6 +4640,28 @@ function writePrivateFile(path: string, content: string): void {
     rmSync(temp, { force: true });
     throw error;
   }
+}
+
+/** How long listing an MCP server's tools may take: inside the Console proxy's 15 s timeout. */
+const MCP_ADMIN_LIST_MS = 12_000;
+
+function mcpAdminTool(tool: McpPinnedTool): Record<string, unknown> {
+  return { name: tool.name, agentName: tool.agentName, description: tool.description, inputSchema: tool.inputSchema, schemaHash: tool.schemaHash, allowedAt: tool.allowedAt, allowedBy: tool.allowedBy };
+}
+
+/** The registry as the Console shows it: no token, only the stored secret's name. */
+function mcpAdminView(registry: McpRegistry): { servers: Array<Record<string, unknown>>; limits: Record<string, number> } {
+  return {
+    servers: [...registry.servers].sort((a, b) => a.id.localeCompare(b.id)).map((server) => ({
+      id: server.id,
+      url: server.url,
+      ...(server.secret ? { secret: server.secret } : {}),
+      addedAt: server.addedAt,
+      addedBy: server.addedBy,
+      tools: server.tools.map(mcpAdminTool),
+    })),
+    limits: { servers: MCP_MAX_SERVERS, toolsPerServer: MCP_MAX_TOOLS_PER_SERVER, callsPerTurn: MCP_MAX_CALLS_PER_SESSION, resultChars: MCP_MAX_RESULT_CHARS, callSeconds: MCP_CALL_TIMEOUT_MS / 1000 },
+  };
 }
 
 /** How long the Console's provider Test waits: inside the Console proxy's 15 s timeout. */

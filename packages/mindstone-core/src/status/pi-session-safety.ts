@@ -1,5 +1,18 @@
 import type { MindStoneConfig } from "../config/index.js";
 
+/** The Pi built-ins a routing setting can enable: Pi's default active set (vendor/pi coding-agent sdk.ts defaultActiveToolNames). */
+export const PI_ENABLEABLE_BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write"] as const;
+
+/**
+ * The built-ins a routing setting actually enables: known, enableable names only. Anything else
+ * (a non-array, a typo, a near-miss) enables nothing. The gateway's session executor, status and
+ * doctor all read the setting through this one function.
+ */
+export function enabledPiBuiltinTools(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((name): name is string => (PI_ENABLEABLE_BUILTIN_TOOL_NAMES as readonly string[]).includes(name as string));
+}
+
 export type PiSessionSafetyStatus = {
   routingMode: string;
   active: boolean;
@@ -15,6 +28,13 @@ export type PiSessionSafetyStatus = {
     reserveTokensFloor: number;
     safeguardFallback: boolean;
   };
+  /**
+   * Pi built-in tools enabled per surface (#49): `local` is routing.pi.builtinTools (the terminal
+   * chat and TUI), `gateway` is routing.pi.gatewayBuiltinTools (every turn the gateway runs).
+   */
+  builtinTools: { local: string[]; gateway: string[] };
+  /** routing.pi.trustProjectResources: Pi resources load from the workspace's own .pi folder. */
+  projectResourcesTrusted: boolean;
 };
 
 const DEFAULT_PI_SESSION_RESUME_CAP_MAX_ENTRIES = 800;
@@ -51,5 +71,10 @@ export function getPiSessionSafetyStatus(input: {
       reserveTokensFloor: nonNegativeInt(configuredCompaction?.reserveTokensFloor) ?? DEFAULT_PI_COMPACTION_RESERVE_TOKENS_FLOOR,
       safeguardFallback: configuredCompaction?.safeguardFallback === true,
     },
+    builtinTools: {
+      local: enabledPiBuiltinTools(input.config?.routing?.pi?.builtinTools),
+      gateway: enabledPiBuiltinTools(input.config?.routing?.pi?.gatewayBuiltinTools),
+    },
+    projectResourcesTrusted: input.config?.routing?.pi?.trustProjectResources === true,
   };
 }
