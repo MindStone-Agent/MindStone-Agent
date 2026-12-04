@@ -72,6 +72,7 @@ function resolveAppToken(ctx: ConnectorContext): string {
   if (!resolved.present) {
     throw new Error(`Slack app-level token unresolved (appTokenEnv/appTokenFile): ${!resolved.present ? resolved.error : ""}`);
   }
+  ctx.registerSecret?.(resolved.value);
   return resolved.value;
 }
 
