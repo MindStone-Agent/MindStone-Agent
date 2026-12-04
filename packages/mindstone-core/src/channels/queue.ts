@@ -418,7 +418,9 @@ export class ConnectorDeliveryQueue {
           () => sendsInFlight.delete(key),
           (failure) => {
             // The outcome is not on disk. The marker stays, so this process does not send the entry
-            // again; a restart will, since the file still says pending.
+            // again; a restart will, since the file still says pending. (After a hard cap whose
+            // write failed, a send that succeeds later is still recorded by its own listener; the
+            // marker then stays for an entry that is delivered, which is never drained again.)
             notice(`what became of the send of entry ${id} could not be recorded (${failure instanceof Error ? failure.message : String(failure)}); it will not be sent again until the gateway restarts`);
           },
         );

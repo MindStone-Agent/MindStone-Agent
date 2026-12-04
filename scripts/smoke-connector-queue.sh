@@ -395,14 +395,14 @@ new ConnectorDeliveryQueue("unit-approval-race").enqueueForApproval({ text: "onc
   assert.deepEqual(notices, [], `a dead-lettering was announced for an entry the cap did not give up on: ${notices}`);
 }
 // 3n4. The queue file can't be written when the hard cap comes, and the send then succeeds: that is
-//      still recorded as delivered, so a restart does not send it again. A notice that throws harms nothing.
+//      still recorded as delivered, so a restart does not send it again.
 if (process.getuid?.() !== 0) {
   const { chmodSync } = await import("node:fs");
   const queue = new ConnectorDeliveryQueue("unit-cap-unwritable");
   queue.enqueue({ text: "cap, unwritable" });
   let sends = 0;
   const late = async () => { sends += 1; await new Promise((r) => setTimeout(r, 450)); };
-  await queue.drain(late, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, lateRecordRetryMs: [100, 100, 100, 100, 100, 100], onNotice: () => { throw new Error("a notice that throws"); } });
+  await queue.drain(late, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, lateRecordRetryMs: [100, 100, 100, 100, 100, 100], onNotice: () => {} });
   chmodSync(queue.path, 0o000);
   await new Promise((r) => setTimeout(r, 300));
   chmodSync(queue.path, 0o600);
@@ -428,6 +428,41 @@ if (process.getuid?.() !== 0) {
   await new Promise((r) => setTimeout(r, 400));
   assert.equal(queue.status().dead, 1, `a hung send was not dead-lettered once the file could be written again: ${JSON.stringify(queue.status())} ${notices}`);
   assert.equal(notices.filter((m) => /was dead-lettered/.test(m)).length, 1, `the dead-lettering was not said once: ${notices}`);
+}
+// 3n6. Every try to dead-letter at the hard cap fails, and the send then succeeds: that is still
+//      recorded (the success is listened for before the write), so a restart does not send it again.
+if (process.getuid?.() !== 0) {
+  const { chmodSync } = await import("node:fs");
+  const queue = new ConnectorDeliveryQueue("unit-cap-exhausted");
+  queue.enqueue({ text: "cap, never writable, then sent" });
+  const notices: string[] = [];
+  let sends = 0;
+  const late = async () => { sends += 1; await new Promise((r) => setTimeout(r, 600)); };
+  await queue.drain(late, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, lateRecordRetryMs: [50, 50], onNotice: (m) => notices.push(m) });
+  chmodSync(queue.path, 0o000);
+  await new Promise((r) => setTimeout(r, 400));
+  chmodSync(queue.path, 0o600);
+  assert.equal(notices.filter((m) => /could not be recorded/.test(m)).length, 1, `giving up on every try was not said: ${notices}`);
+  assert.equal(queue.status().pending, 1, "control: the entry should still read as pending");
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(queue.status().delivered, 1, `a success after every dead-letter write failed was not recorded: ${JSON.stringify(queue.status())}`);
+  await queue.drain(late, { sendTimeoutMs: 1_000, nowMs: 9_000_000 });
+  assert.equal(sends, 1, "a delivered message would be sent again after a restart");
+}
+// 3n7. A notice that throws harms nothing: the entry is dead-lettered, it is said once, nothing is left unhandled.
+{
+  const queue = new ConnectorDeliveryQueue("unit-notice-throws");
+  queue.enqueue({ text: "x" });
+  let unhandled: unknown;
+  const onUnhandled = (error: unknown) => { unhandled = error; };
+  process.on("unhandledRejection", onUnhandled);
+  let said = 0;
+  await queue.drain(async () => { await new Promise(() => {}); }, { sendTimeoutMs: 30, sendHardCapMs: 100, nowMs: 1_000, onNotice: () => { said += 1; throw new Error("a notice that throws"); } });
+  await new Promise((r) => setTimeout(r, 300));
+  process.off("unhandledRejection", onUnhandled);
+  assert.equal(queue.status().dead, 1, "control: the hung send should be dead-lettered");
+  assert.equal(said, 1, `a notice that threw was treated as a failed record (said ${said} times)`);
+  assert.equal(unhandled, undefined, `a notice that threw left a rejection unhandled: ${unhandled}`);
 }
 // 3o. A send that fails after its timeout is not recorded as delivered, and is retried after its backoff
 //     (the in-flight marker is cleared when the send settles) (#91, mutants N07 and N08).
