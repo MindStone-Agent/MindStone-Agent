@@ -111,8 +111,17 @@ out="$(run_ps1 "${INSTALL}" "-Ref '../../attacker/evil/main'" || true)"
 check "a -Ref with .. is refused and not kept" '[[ "${out}" == *"Not a git ref: ../../attacker/evil/main"* && "$(value .env MINDSTONE_REF)" != *..* ]]'
 
 VICTIM="${TMP_DIR}/victim"; git init -q "${VICTIM}"; before="$(ls -A "${VICTIM}/.git" | sort | tr '\n' ' ')"
-out="$(GIT_DIR="${VICTIM}/.git" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file:///nonexistent/.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/" run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
+# The rewrite matches the URL git is really given (the stub's file:// address for the fake repo):
+# if it reached git, the fetch would go to a folder that doesn't exist and the clone would fail.
+out="$(GIT_DIR="${VICTIM}/.git" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file:///nonexistent/.insteadOf" GIT_CONFIG_VALUE_0="file://${FAKE}" run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
 check "the session's GIT_DIR and a URL rewrite don't change the clone" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${TAG_SHA}" && "$(ls -A "${VICTIM}/.git" | sort | tr "\n" " ")" == "${before}" ]]'
+
+# The same rewrite in the user's own git config (~/.gitconfig) doesn't reach the clone either.
+FAKE_HOME="${TMP_DIR}/home"; mkdir -p "${FAKE_HOME}"
+printf '[url "file:///nonexistent/"]\n\tinsteadOf = file://%s\n' "${FAKE}" >"${FAKE_HOME}/.gitconfig"
+[[ "$(HOME="${FAKE_HOME}" git config --global --get-regexp '^url\.' )" == *nonexistent* ]] || { echo "FAIL: the smoke's ~/.gitconfig isn't read by git" >&2; exit 1; }
+out="$(HOME="${FAKE_HOME}" XDG_CONFIG_HOME="${FAKE_HOME}/.config" run_ps1 "${INSTALL}" "-ConsoleRef 'main'" || true)"
+check "a URL rewrite in the user's ~/.gitconfig doesn't change the clone" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]]'
 
 # A build context set by hand in .env (a git URL, say) is kept: no clone, the files from GitHub.
 grep -v "^CONSOLE_BUILD_CONTEXT=" "${INSTALL}/.env" >"${INSTALL}/.env.tmp" && mv "${INSTALL}/.env.tmp" "${INSTALL}/.env"
