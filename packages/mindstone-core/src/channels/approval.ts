@@ -628,6 +628,9 @@ export function parsePersonaComponents(value: unknown): ParsedPersonaComponents 
 /** Pending persona proposals kept at once (#105 review). */
 export const MAX_PENDING_PERSONAS = 3;
 
+/** Pending plain skill proposals kept at once, per agent (#117): a persona's skill cards have their own cap. */
+export const MAX_PENDING_SKILLS = 3;
+
 /** The proposal kinds, in one place: every fence pattern below is built from it. */
 const PROPOSAL_KINDS = "memory|calendar|persona|skill";
 const PROPOSAL_INFO = new RegExp(`^mindstone-(${PROPOSAL_KINDS})-proposal$`);
@@ -1172,7 +1175,12 @@ export function applyActionProposalDiscipline(params: {
   // A separate skill proposal with the id of a skill the persona brings is
   // dropped: approving one would replace what was reviewed on the other (#125 review).
   const skillClash = Boolean(persona && extracted.skill && components?.skills.some((item) => item.id === extracted.skill!.id));
-  const skill = params.allowSkill && !skillClash ? extracted.skill : undefined;
+  // At most a few plain skill proposals wait at once too (#117): how to
+  // propose one is on every owner turn, like a persona. A persona's skill
+  // cards (parentApprovalId) are counted by the component cap, not here.
+  const pendingSkills = pending.filter((action) => action.kind === "skill_install" && mine(action) && !action.parentApprovalId).length;
+  const skillCapped = Boolean(params.allowSkill && extracted.skill && !skillClash) && pendingSkills >= MAX_PENDING_SKILLS;
+  const skill = params.allowSkill && !skillClash && !skillCapped ? extracted.skill : undefined;
   // A dropped proposal is said, not swallowed: the owner reads why in the reply.
   const refused = params.allowPersona
     ? extracted.personaProposalError ?? (unknownComponent ? `${unknownComponent}; list only the ids your instructions give for this install, or leave the list out` : undefined)
@@ -1188,8 +1196,9 @@ export function applyActionProposalDiscipline(params: {
     skillClash && params.allowSkill
       ? `(The separate skill proposal wasn't saved: the persona brings a skill with the same id, on its own card.${(extracted.skillBlocksDropped ?? 0) > 0 ? ` The other skill block(s) in this reply weren't saved either: one skill proposal per reply is read.` : ""})`
       : "",
+    skillCapped ? `(The skill proposal wasn't saved: too many skill proposals are already waiting on the Approvals page. Approve or reject those first.)` : "",
     params.allowSkill && extracted.skillProposalError ? `(The skill proposal wasn't saved, and nothing was put up for approval: ${extracted.skillProposalError}.)` : "",
-    params.allowSkill && !skillClash && (extracted.skillBlocksDropped ?? 0) > 0 ? `(Only one skill proposal per reply is put up for approval; ${extracted.skillBlocksDropped} other skill block(s) were dropped.)` : "",
+    params.allowSkill && !skillClash && !skillCapped && (extracted.skillBlocksDropped ?? 0) > 0 ? `(Only one skill proposal per reply is put up for approval; ${extracted.skillBlocksDropped} other skill block(s) were dropped.)` : "",
   ].filter(Boolean).join("\n\n");
   // Every drop is in the transcript too, not only in the reply (#125 review).
   const drops: Array<{ reason: string; text: string }> = [
@@ -1197,8 +1206,9 @@ export function applyActionProposalDiscipline(params: {
     ...(!capped && refused ? [{ reason: "invalid_proposal", text: `persona proposal dropped: ${refused}` }] : []),
     ...(extraBlocks > 0 ? [{ reason: "extra_persona_blocks", text: `${extraBlocks} other persona block(s) dropped: one per reply` }] : []),
     ...(skillClash && params.allowSkill ? [{ reason: "skill_id_clash", text: "skill proposal dropped: the persona brings a skill with the same id" }] : []),
+    ...(skillCapped ? [{ reason: "too_many_pending_skills", text: "skill proposal dropped: too many skill proposals already pending" }] : []),
     ...(params.allowSkill && extracted.skillProposalError ? [{ reason: "invalid_skill_proposal", text: `skill proposal dropped: ${extracted.skillProposalError}` }] : []),
-    ...(params.allowSkill && (extracted.skillBlocksDropped ?? 0) > 0 ? [{ reason: "extra_skill_blocks", text: `${extracted.skillBlocksDropped} other skill block(s) dropped: one per reply` }] : []),
+    ...(params.allowSkill && !skillCapped && (extracted.skillBlocksDropped ?? 0) > 0 ? [{ reason: "extra_skill_blocks", text: `${extracted.skillBlocksDropped} other skill block(s) dropped: one per reply` }] : []),
   ];
   const cappedEvents = params.sessionKey
     ? drops.map((drop) => appendTranscriptEntry({

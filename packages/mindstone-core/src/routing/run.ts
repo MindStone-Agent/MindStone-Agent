@@ -106,6 +106,8 @@ export type MindStoneRouteInput = {
     skillsDir?: string;
     /** The active persona's skills (#125); absent: every installed skill. */
     only?: string[];
+    /** False leaves out how to propose a skill (#117); absent: it is in. */
+    propose?: boolean;
   };
   signal?: AbortSignal;
   metadata?: Record<string, unknown>;
@@ -196,7 +198,7 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     : buildMemoryIndexPromptFromDocuments(input.memoryIndex.documents, {
         maxPromptTokens: input.memoryIndex.maxPromptTokens ?? defaultMemoryIndexBudgetTokens(contextWindowTokens),
       });
-  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only }) : undefined;
+  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, propose: input.skills.propose }) : undefined;
   const promptWindow = buildPromptWindow({
     entries: input.entries,
     contextWindowTokens,

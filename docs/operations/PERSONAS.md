@@ -102,7 +102,11 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   agent whose persona isn't rejected; a plain skill proposal doesn't count).
   Only one persona proposal per reply is put up for approval; the reply says
   how many other persona blocks were dropped. A separate skill proposal with
-  the id of a skill the persona brings isn't saved. A skill's label is one
+  the id of a skill the persona brings isn't saved. Plain skill proposals
+  have a cap of their own (#117): at most 3 wait at once per agent, a
+  persona's skill cards aside; one more isn't saved, and the reply says so.
+  On the gateway, like a persona, a skill is proposed only on the owner's
+  turns with no App Engine scope. A skill's label is one
   line. A persona's new components may not hold characters that can't be
   seen. A plain skill proposal may not hold escape sequences, C1 or other
   control characters (line breaks and tabs aside, and not those in its label

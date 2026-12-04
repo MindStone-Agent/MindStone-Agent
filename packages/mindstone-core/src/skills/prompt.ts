@@ -60,7 +60,7 @@ export function renderMindStoneSkillForPrompt(artifact: MindStoneSkillArtifact, 
  * skills go in, and a listed skill that isn't installed is skipped and named
  * in `missing`. Absent `only` means every installed skill, as before.
  */
-export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?: number; only?: string[] } = {}): MindStoneSkillsPromptResult {
+export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?: number; only?: string[]; propose?: boolean } = {}): MindStoneSkillsPromptResult {
   const budget = options.budget ?? SKILLS_PROMPT_BUDGET;
   // Nothing here may fail an owner's turn: an unreadable skills directory
   // means no skills this turn, and a skill that doesn't load is left out.
@@ -108,7 +108,9 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
   } else {
     lines.push(only ? "The active persona has no installed skills." : "No skills are installed yet.");
   }
-  lines.push(
+  // How to propose a skill, unless the turn can't propose one (#117): then
+  // the section holds the installed skills only.
+  if (options.propose !== false) lines.push(
     "When the owner asks you to create a skill, draft it and propose it for install by ending your reply with one fenced block, with the closing ``` on its own line:",
     "```mindstone-skill-proposal",
     '{"id":"lowercase-with-hyphens","label":"Short name","description":"What it does","goal":"What it is for","whenToUse":["..."],"outputs":["..."],"safetyNotes":["..."],"instructions":"The skill\'s instructions, in markdown"}',
@@ -116,8 +118,8 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
     "Before the block, tell the owner in a sentence or two what the skill does and that it is waiting for their approval on the Console's Approvals page.",
     "The block itself is never shown to the owner: it is taken out of your reply and becomes the proposal. So don't mention the block, don't say it is below, and don't say you can't tell whether it arrived; where to approve it is added to your reply for you.",
     "Only propose a skill when the owner asks for one. It is held for the owner's approval and does nothing until then.",
-    "</mindstone-skills>",
   );
+  lines.push("</mindstone-skills>");
   const promptText = lines.join("\n");
   return {
     promptText,

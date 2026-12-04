@@ -37,6 +37,7 @@ p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "con
 c = json.loads(p.read_text())
 c["onboarding"] = {"preferences": {"projectContext": "Owner project MOSS-ONBOARDING-CONTEXT."}, "identity": {"mode": "seed", "candidateName": "Wren"}}
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "AE_TOKEN"}
+c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
 c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock", "mock": {"responsePrefix": "ae", "captureFile": os.environ["CAPTURE"]}}
 c["memory"] = {**c.get("memory", {}), "autoRecall": True, "vectorStore": "memory", "recall": {"maxResults": 5, "maxPromptTokens": 800, "minScore": 0.01},
   "localDocuments": [{"id": "tenant-doc", "kind": "doc", "title": "Tenant heron note", "text": "The heron budget for tenant t1 is TENANT-DOC-SENTINEL.", "metadata": {"scope": {"tenantId": "t1", "agentId": "default"}}}]}
@@ -49,6 +50,9 @@ run() { : > "${CAPTURE}"; curl -s -X POST -H "Authorization: Bearer ${AE_TOKEN}"
 run '{"text":"What is the heron budget?","tenantId":"t1"}' "${TEMP_RUNTIME}/tenant.jsonl"
 run '{"text":"What is the heron budget?","appId":"app-9","userId":"u2"}' "${TEMP_RUNTIME}/appuser.jsonl"
 run '{"text":"What is the heron budget?"}' "${TEMP_RUNTIME}/owner.jsonl"
+# An owner's turn with no scope (chat completions), the control for #117.
+chat() { : > "${CAPTURE}"; curl -s -X POST -H "Authorization: Bearer ${AE_TOKEN}" -H 'content-type: application/json' -d "{\"model\":\"mindstone/default\",\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}]}" "http://127.0.0.1:${GATEWAY_PORT}/v1/chat/completions" >"${TEMP_RUNTIME}/chat.json"; cp "${CAPTURE}" "$2"; }
+chat 'What is the heron budget?' "${TEMP_RUNTIME}/chat.jsonl"
 TR="${TEMP_RUNTIME}" node <<'NODE'
 const { readFileSync } = require("node:fs");
 const fail = (m) => { console.error(m); process.exit(1); };
@@ -60,8 +64,15 @@ const prompt = (name) => {
 const owner = prompt("owner.jsonl");
 // (No handoff here: any scoped route, App Engine included, skips handoff replay since #62.)
 const INDEX_HEADER = "Index of the agent's durable memories";
-for (const s of ["TEAL-OWNER-PROFILE", INDEX_HEADER, "PLUM-INVARIANT-PRIVATE", "SAGE-INVARIANT-PUBLIC", "<mindstone-skills>", "INDIGO-SKILL-BODY", "INDIGO-SKILL-SAFETY", "mindstone-skill-proposal"]) {
+for (const s of ["TEAL-OWNER-PROFILE", INDEX_HEADER, "PLUM-INVARIANT-PRIVATE", "SAGE-INVARIANT-PUBLIC", "<mindstone-skills>", "INDIGO-SKILL-BODY", "INDIGO-SKILL-SAFETY"]) {
   if (!owner.includes(s)) fail(`control: the unscoped (owner) run is missing ${s}`);
+}
+// How to propose a skill is for the owner's turns with no scope, like a persona's (#117):
+// an App Engine run for the agent alone keeps the installed skills, without it.
+if (owner.includes("mindstone-skill-proposal")) fail("an App Engine run for the agent alone was told how to propose a skill");
+const chat = prompt("chat.jsonl");
+for (const s of ["<mindstone-skills>", "INDIGO-SKILL-BODY", "mindstone-skill-proposal"]) {
+  if (!chat.includes(s)) fail(`control: the owner's turn with no scope is missing ${s}`);
 }
 for (const name of ["tenant.jsonl", "appuser.jsonl"]) {
   const p = prompt(name);
@@ -86,19 +97,25 @@ code() { curl -s -o "${TEMP_RUNTIME}/code.json" -w '%{http_code}' -X POST -H "Au
 [[ "$(code '{"text":"hi","tenantId":"t1:user:u1"}')" == "400" ]] || { echo "a tenantId containing a colon must be refused" >&2; exit 1; }
 [[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${AE_TOKEN}" -H 'content-type: application/json' -d '{"text":"hi","tenantId":"t1"}' "http://127.0.0.1:${GATEWAY_PORT}/agents/a%3Ab/runs")" == "400" ]] || { echo "a scoped run on an agent id containing a colon must be refused" >&2; exit 1; }
 
-# A skill proposal in a reply to anyone but the owner is stripped, never proposed
-# (#104). The mock model echoes the prompt, so the block comes back in the reply.
+# A skill proposal in a reply to anyone but the owner, or to any App Engine run
+# (#117), is stripped, never proposed (#104). The mock model echoes the prompt,
+# so the block comes back in the reply.
 SKILL_BLOCK='```mindstone-skill-proposal\n{\"id\":\"ID\",\"label\":\"L\",\"description\":\"D\"}\n```'
 skill_run() { run "{\"text\":\"${SKILL_BLOCK//ID/$1}\"$2}" "${TEMP_RUNTIME}/skill.jsonl"; }
 skill_run tenant-skill ',"tenantId":"t1"'
 skill_run app-skill ',"appId":"app-9","userId":"u2"'
-skill_run owner-skill ''
+skill_run agent-run-skill ''
+chat "${SKILL_BLOCK//ID/owner-skill}" "${TEMP_RUNTIME}/skill.jsonl"
 DATA="${DATA}" node <<'NODE'
-const { readFileSync } = require("node:fs");
+const { existsSync, readFileSync } = require("node:fs");
 const fail = (m) => { console.error(m); process.exit(1); };
-const skills = JSON.parse(readFileSync(`${process.env.DATA}/approvals/actions.json`, "utf8")).actions.filter((a) => a.kind === "skill_install").map((a) => a.skill.id);
-if (!skills.includes("owner-skill")) fail("control: the owner's reply should propose its skill: " + JSON.stringify(skills));
+// No file means no proposal at all: the control below then fails with its own words.
+const actionsFile = `${process.env.DATA}/approvals/actions.json`;
+const skills = existsSync(actionsFile) ? JSON.parse(readFileSync(actionsFile, "utf8")).actions.filter((a) => a.kind === "skill_install").map((a) => a.skill.id) : [];
+if (!skills.includes("owner-skill")) fail("control: the reply to an owner's turn with no scope should propose its skill: " + JSON.stringify(skills));
 for (const id of ["tenant-skill", "app-skill"]) if (skills.includes(id)) fail(`a scoped run proposed a skill (${id})`);
+// An App Engine run for the agent alone is the owner's audience, with a scope: no proposal (#117).
+if (skills.includes("agent-run-skill")) fail("an App Engine run for the agent alone proposed a skill");
 console.log("gateway skill-proposal audience assertions passed");
 NODE
 
