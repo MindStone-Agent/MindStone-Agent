@@ -5937,6 +5937,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       service: "mindstone-agent-gateway",
       version: "0.0.0",
       ...status,
+      // An agent's description is in GET /admin/status only. This route answers
+      // every holder of the service credential, an app making scoped runs included.
+      agents: status.agents.map(({ description: _description, ...agent }) => agent),
     });
     return;
   }

@@ -261,6 +261,88 @@ expect "$(curl -s -o "${BODY}" -w '%{http_code}' -X PATCH "${AUTH[@]}" "${ADMIN_
 # Safe settings: free without the permission.
 expect "$(patch personas '{"active":"analyst"}')" 200 "choosing a persona"
 expect "$(patch agents '{"default":{"contextWindowTokens":96000}}')" 200 "an agent's context window"
+# An agent's description: display text a client can show under the agent's
+# name. Free without the permission, one line of 1 to 160 characters, no
+# control, zero-width or bidi characters. In GET /admin/status only, from the
+# config field only.
+STATUS_BODY="${TEMP_RUNTIME}/status.json"
+# "<http code> <absent | the description as JSON>" for the default agent, from a status route.
+agent_description() {
+  local got
+  got="$(curl -s -o "${STATUS_BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}${1:-/admin/status}")"
+  node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const a=(s.system?.agents ?? s.agents ?? []).find((x)=>x.agentId==="default"); console.log(process.argv[2]+" "+(!a?"no-default-agent":Object.prototype.hasOwnProperty.call(a,"description")?JSON.stringify(a.description):"absent"))' "${STATUS_BODY}" "${got}"
+}
+description_key() { node -e 'const a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).agents.default; console.log(Object.prototype.hasOwnProperty.call(a,"description")?JSON.stringify(a.description):"absent")' "${REAL_CONFIG}"; }
+description_body() { node -e 'console.log(JSON.stringify({default:{description:eval(process.argv[1])}}))' "$1"; }
+[[ "$(agent_description)" == "200 absent" ]] || { echo "an agent without a description must have no description key in status: $(agent_description)" >&2; exit 1; }
+expect "$(patch agents '{"default":{"description":"  Answers questions about the handbook.  "}}')" 200 "an agent's description without the permission"
+grep -q '"agents.default.description"' "${BODY}" || { echo "the description is missing from the changed paths: $(cat "${BODY}")" >&2; exit 1; }
+[[ "$(agent_description)" == '200 "Answers questions about the handbook."' ]] || { echo "status should carry the trimmed description: $(agent_description)" >&2; exit 1; }
+# The service credential's status route leaves it out: its holders include apps making scoped runs.
+[[ "$(agent_description /status)" == *" absent" ]] || { echo "GET /status must not carry an agent's description: $(agent_description /status)" >&2; exit 1; }
+# 160 characters is the most, counted after trimming and by character, not by UTF-16 unit.
+expect "$(patch agents "$(description_body '" " + "d".repeat(159) + String.fromCodePoint(0x1F600) + " "')")" 200 "a description of 160 characters"
+[[ "$(agent_description)" == "200 \"$(node -e 'process.stdout.write("d".repeat(159) + String.fromCodePoint(0x1F600))')\"" ]] || { echo "a 160-character description should be published: $(agent_description)" >&2; exit 1; }
+expect "$(patch agents '{"default":{"description":"Answers questions about the handbook."}}')" 200 "changing an agent's description"
+# Refused like any other value that fails its check (403), and nothing is written.
+DESCRIPTION_SUM="$(cksum < "${REAL_CONFIG}")"
+while IFS='|' read -r label value; do
+  expect "$(patch agents "$(description_body "${value}")")" 403 "${label} without the permission"
+  grep -q '"agents.default.description' "${BODY}" || { echo "${label}: the refusal should name the description: $(cat "${BODY}")" >&2; exit 1; }
+  [[ "$(cksum < "${REAL_CONFIG}")" == "${DESCRIPTION_SUM}" ]] || { echo "${label}: a refused description changed the config" >&2; exit 1; }
+done <<'ROWS'
+a description of 161 characters|"d".repeat(161)
+a description with a newline|"line one\nline two"
+a description that is only a newline|"\n"
+a description with a tab|"one\ttwo"
+a description with a control character|"ring" + String.fromCharCode(7)
+a description with a C1 control character|"next" + String.fromCharCode(0x85) + "line"
+a description with a bidi override|"safe" + String.fromCharCode(0x202E) + "txt.exe"
+a description with a bidi isolate|"safe" + String.fromCharCode(0x2066) + "txt"
+a description with a zero-width space|"zero" + String.fromCharCode(0x200B) + "width"
+a description with a byte order mark|String.fromCharCode(0xFEFF) + "bom"
+a description with a line separator|"line" + String.fromCharCode(0x2028) + "two"
+a description with an Arabic letter mark|"abc" + String.fromCharCode(0x061C) + "def"
+a description with a deprecated format character|"abc" + String.fromCharCode(0x206A) + "def"
+a description with a soft hyphen|"soft" + String.fromCharCode(0xAD) + "hyphen"
+a description with a combining grapheme joiner|"join" + String.fromCharCode(0x034F) + "er"
+a description with tag characters|"Helpful" + String.fromCodePoint(0xE0069, 0xE0067)
+a description with an unpaired surrogate|"half" + String.fromCharCode(0xD83D)
+a description with a blank filler letter|"fill" + String.fromCharCode(0x3164)
+a description with a flood of combining marks|"Z" + String.fromCharCode(0x301).repeat(5)
+a description that ends with a newline|"Ends with a newline\n"
+a number as a description|42
+a boolean as a description|true
+a list as a description|["one line"]
+an object as a description|({ text: "one line" })
+ROWS
+[[ "$(agent_description)" == '200 "Answers questions about the handbook."' ]] || { echo "refused descriptions should leave the stored one: $(agent_description)" >&2; exit 1; }
+# Cleared by an empty string (kept as "", published as nothing) or by null (the key is removed).
+expect "$(patch agents '{"default":{"description":""}}')" 200 "clearing a description with an empty string"
+[[ "$(description_key)" == '""' && "$(agent_description)" == "200 absent" ]] || { echo "an empty description should not be published: $(description_key) / $(agent_description)" >&2; exit 1; }
+expect "$(patch agents '{"default":{"description":"Answers questions about the handbook."}}')" 200 "setting a description again"
+expect "$(patch agents '{"default":{"description":null}}')" 200 "clearing a description with null"
+[[ "$(description_key)" == "absent" && "$(agent_description)" == "200 absent" ]] || { echo "a removed description should be gone: $(description_key) / $(agent_description)" >&2; exit 1; }
+# A value written into the config by hand that doesn't pass the check is left
+# out of status, which still answers; a good one written by hand is published.
+hand_edit() { DESCRIPTION_VALUE="$1" python3 - "${REAL_CONFIG}" <<'PY'
+import json, os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+c = json.loads(p.read_text())
+c["agents"]["default"]["description"] = eval(os.environ["DESCRIPTION_VALUE"])
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+}
+hand_edit '"Written on the host."'
+[[ "$(agent_description)" == '200 "Written on the host."' ]] || { echo "a valid hand-written description should be published: $(agent_description)" >&2; exit 1; }
+for bad in '{"text": "one line"}' '"d" * 161' '"line one\nline two"' '"safe" + chr(0x202E) + "txt"' '"bell" + chr(7)' '["one line"]' '42'; do
+  hand_edit "${bad}"
+  [[ "$(description_key)" != "absent" ]] || { echo "the hand edit ${bad} was not written" >&2; exit 1; }
+  [[ "$(agent_description)" == "200 absent" ]] || { echo "a hand-edited bad description (${bad}) must be left out of a 200 status: $(agent_description)" >&2; exit 1; }
+done
+# Removing a bad value is free too.
+expect "$(patch agents '{"default":{"description":null}}')" 200 "removing a hand-edited description"
+[[ "$(description_key)" == "absent" ]] || { echo "the hand-edited description was not removed" >&2; exit 1; }
 expect "$(patch channels '{"telegram":{"allowedChats":["chat-1"],"respondWithoutMention":false}}')" 200 "keeping a chat allowlist and turning off answering without a mention"
 # The URL GET returned (credentials masked), sent back unchanged, keeps the stored URL.
 MASKED_URL="$(curl -s "${AUTH[@]}" "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}/admin/config" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).config.channels.telegram.apiBaseUrl))')"
