@@ -1126,6 +1126,13 @@ export function applyActionProposalDiscipline(params: {
   componentCatalog?: () => PersonaComponentCatalog | undefined;
   /** The reply is every part a streamed turn wrote: see `extractActionProposals`. */
   repeatedBlocksOnce?: boolean;
+  /**
+   * A line the reply ends with when this turn put something up for approval:
+   * where to decide it. Said by the caller's surface, not left to the model,
+   * so it is there whatever the model wrote, and only when a proposal was
+   * recorded. A surface that can't open the link leaves it out.
+   */
+  approvalsNote?: string;
 }): { text: string; content: unknown; events: TranscriptEntry[]; proposals: ProposedAction[] } {
   const extracted = extractActionProposals(params.replyText, { repeatedBlocksOnce: params.repeatedBlocksOnce === true });
   // Sanitize content always: proposals may exist in content even when text
@@ -1304,7 +1311,8 @@ export function applyActionProposalDiscipline(params: {
         }),
       )
     : [];
-  return { text: withNotes(extracted.text, cappedNote), content, events: [...cappedEvents, ...events], proposals };
+  const said = withNotes(extracted.text, cappedNote);
+  return { text: proposals.length > 0 && params.approvalsNote ? withNotes(said, params.approvalsNote) : said, content, events: [...cappedEvents, ...events], proposals };
 }
 
 /**

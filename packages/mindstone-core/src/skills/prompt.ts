@@ -113,7 +113,8 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
     "```mindstone-skill-proposal",
     '{"id":"lowercase-with-hyphens","label":"Short name","description":"What it does","goal":"What it is for","whenToUse":["..."],"outputs":["..."],"safetyNotes":["..."],"instructions":"The skill\'s instructions, in markdown"}',
     "```",
-    "Before the block, tell the owner in a sentence or two what the skill does and that it is waiting for their approval on the Console's Approvals page. Give them the way there as this Markdown link, written exactly so and not inside code: [Approvals](/mindstone/approvals)",
+    "Before the block, tell the owner in a sentence or two what the skill does and that it is waiting for their approval on the Console's Approvals page.",
+    "The block itself is never shown to the owner: it is taken out of your reply and becomes the proposal. So don't mention the block, don't say it is below, and don't say you can't tell whether it arrived; where to approve it is added to your reply for you.",
     "Only propose a skill when the owner asks for one. It is held for the owner's approval and does nothing until then.",
     "</mindstone-skills>",
   );

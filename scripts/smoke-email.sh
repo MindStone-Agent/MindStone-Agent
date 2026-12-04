@@ -346,6 +346,11 @@ wait_for_pending 2
 MEM_ID="$(${MS} approvals list --json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).find(x=>x.kind==="memory_write").id))')"
 DRAFT2_ID="$(${MS} approvals list --json | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).find(x=>x.kind==="connector_send").id))')"
 DRAFT2_OUT="$(${MS} approvals show "${DRAFT2_ID}")"
+# A connector's reply does not get the Console's approvals line: the link means nothing in an email.
+if grep -q 'mindstone/approvals' <<<"${DRAFT2_OUT}"; then
+  echo "a connector reply was given the Console's approvals line" >&2
+  exit 1
+fi
 if grep -q 'mindstone-memory-proposal' <<<"${DRAFT2_OUT}"; then
   echo "proposal block must be stripped from the draft" >&2
   exit 1
