@@ -1106,6 +1106,47 @@ export function getSqliteMemoryIndexStats(paths: MindStoneRuntimePaths = runtime
   }
 }
 
+export type SqliteMemoryViewerCounts = {
+  /** The normalised `path` of every indexed source that is not a chat transcript. */
+  indexedPaths: Set<string>;
+  /** Chunks made from chat transcripts. */
+  transcriptChunks: number;
+  /** Chunks that carry an app, tenant or user scope. */
+  scopedChunks: number;
+};
+
+/**
+ * What a memory viewer may say about the recall index without showing any of
+ * its text: which files have a source, and how many transcript and scoped
+ * chunks it holds. Opened read-only, and nothing is created. Undefined when
+ * there is no index or it can't be read.
+ */
+export function readSqliteMemoryViewerCounts(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): SqliteMemoryViewerCounts | undefined {
+  const databasePath = sqliteMemoryDatabasePath(paths);
+  if (!existsSync(databasePath)) return undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(databasePath, { readOnly: true });
+    const sources = db.prepare("SELECT path FROM memory_sources WHERE path IS NOT NULL AND id NOT LIKE 'transcript:%'").all() as Array<{ path: string }>;
+    const transcripts = db.prepare("SELECT count(*) AS count FROM memory_chunks WHERE source_id LIKE 'transcript:%'").get() as { count: number };
+    const scoped = db.prepare("SELECT count(*) AS count FROM memory_chunks WHERE metadata_json IS NOT NULL AND json_extract(metadata_json, '$.scope') IS NOT NULL").get() as { count: number };
+    return {
+      // Normalised, so a doubled slash in a configured folder doesn't hide a match.
+      indexedPaths: new Set(sources.map((row) => join(row.path))),
+      transcriptChunks: Number(transcripts.count ?? 0),
+      scopedChunks: Number(scoped.count ?? 0),
+    };
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Never opened, or already closed.
+    }
+  }
+}
+
 function staleSourceIds(db: DatabaseSync): string[] {
   const rows = db.prepare("SELECT id, path FROM memory_sources WHERE path IS NOT NULL").all() as Array<{ id: string; path?: string }>;
   return rows.filter((row) => row.path && !existsSync(row.path)).map((row) => row.id);

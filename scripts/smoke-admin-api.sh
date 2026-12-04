@@ -134,12 +134,18 @@ configure none mock
 start_gateway
 test "$(code "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}/admin/status")" = "404" || { echo "admin API reachable with auth none" >&2; exit 1; }
 test "$(code "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}/admin/config")" = "404" || { echo "admin config reachable with auth none" >&2; exit 1; }
+for route in /admin/memory/entries /admin/memory/entries/MEMORY.md; do
+  test "$(code "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}${route}")" = "404" || { echo "${route} reachable with auth none" >&2; exit 1; }
+done
 stop_gateway
 
 # 1b. Token auth but no admin credential configured: still absent.
 configure token mock none
 start_gateway
 test "$(code "${AUTH[@]}" -H 'x-mindstone-user-role: admin' "${BASE}/admin/status")" = "404" || { echo "admin API reachable with no admin credential configured" >&2; exit 1; }
+for route in /admin/memory/entries /admin/memory/entries/MEMORY.md; do
+  test "$(code "${AUTH[@]}" -H "x-mindstone-admin-token: ${ADMIN_SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' "${BASE}${route}")" = "404" || { echo "${route} reachable with no admin credential configured" >&2; exit 1; }
+done
 stop_gateway
 
 # 1c. The admin credential is the service credential: treated as not configured.
@@ -1345,6 +1351,219 @@ printf '{"advancedSettings":false}\n' > "${PERMS}"
   source "${PROJECT_ROOT}/scripts/env.sh" >/dev/null 2>&1
   [[ -z "${HF_TOKEN:-}${ANTHROPIC_OAUTH_TOKEN:-}${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]] ) || { echo "scripts/env.sh left a host provider credential in the environment" >&2; exit 1; }
 echo "hosted provider key assertions passed"
+
+# 9c. The memory viewer: the owner's memory files, listed and read by a
+#    relative id. Read-only, no host path, no link followed, capped, with the
+#    recall index's secret masking, audited without text. Chat transcripts and
+#    scoped chunks in the recall index are counted, never shown.
+MEMDIR="${TEMP_RUNTIME}/mindstone/memory"
+MV_OUTSIDE="${TEMP_RUNTIME}/mv-outside"
+MV_DB="${TEMP_RUNTIME}/mindstone/vectors/memory.sqlite"
+AUDIT="${TEMP_RUNTIME}/mindstone/admin/audit.jsonl"
+get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
+# Every body of these routes goes through this: no host path, nothing from outside the memory folder,
+# nothing from the recall index, no unmasked secret.
+MV_NEVER='MV-OUTSIDE-SENTINEL\|MV-HARD-SENTINEL\|MV-TRANSCRIPT-SENTINEL\|MV-TENANT-SENTINEL\|MVSECRET'
+mv_get() { local got; got="$(get "$1")"; no_host_path "memory viewer $1"; if grep -q "${MV_NEVER}" "${BODY}"; then echo "memory viewer $1 showed what it must not: $(grep -o "${MV_NEVER}" "${BODY}" | sort -u | tr '\n' ' ')" >&2; exit 1; fi; printf '%s' "${got}"; }
+body_json() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const ok=(c,m)=>{if(!c){console.error(m+": "+JSON.stringify(b).slice(0,600));process.exit(1)}}; new Function("b","ok","require",process.argv[2])(b,ok,require)' "${BODY}" "$1" || exit 1; }
+# Control for the host path check: the folder these routes read does have that segment in its real path.
+(cd "${MEMDIR}" && pwd -P) | grep -q "${RUNTIME_BASE}" || { echo "control: the runtime folder's name is not in the memory folder's path" >&2; exit 1; }
+mkdir -p "${MV_OUTSIDE}"
+MEMDIR="${MEMDIR}" node -e '
+const fs = require("fs"), path = require("path");
+const w = (rel, text) => { const p = path.join(process.env.MEMDIR, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
+// Synthetic secrets in the shapes the recall redactor knows, put together here so none is written out whole.
+const secrets = ["sk" + "-MVSECRETaaaabbbbccccdddd", "gh" + "p_MVSECRETaaaabbbbccccdddd1234", "AK" + "IAMVSECRET12345678", "-----BEGIN " + "PRIVATE KEY-----\nMVSECRETPEMBODY\n-----END " + "PRIVATE KEY-----"];
+w("mv-notes.md", "# Viewer notes\n\nMV-INSIDE-SENTINEL kept by the owner.\napi key " + secrets[0] + "\ngithub " + secrets[1] + "\naws " + secrets[2] + "\n" + secrets[3] + "\nMV-AFTER-SENTINEL\n");
+w("mv-titled.md", "---\nname: titled\ndescription: Deploy key sk" + "-MVSECRETtitle0000111122223333 for staging\n---\n\nBody of titled.\n");
+w("mv-sub/deep.md", "---\nname: deep-name\n---\n\nNo heading here, MV-DEEP-SENTINEL.\n");
+w("mv-plain.md", "Just text, no heading.\n");'
+# The recall index, built by the real indexer over the files so far; then one owner chat chunk and one
+# tenant-scoped chunk, in the form the indexer stores transcripts.
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx -e '
+import { backfillSqliteMemoryIndex } from "'"${PROJECT_ROOT}"'/packages/mindstone-core/src/index.ts";
+const result = backfillSqliteMemoryIndex({ includeTranscripts: false });
+if (!(result.fileDocuments > 0)) { console.error("the backfill indexed nothing: " + JSON.stringify(result)); process.exit(1); }'
+MV_COUNTS="$(MV_DB="${MV_DB}" node --no-warnings -e '
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.env.MV_DB);
+const now = new Date().toISOString();
+const source = db.prepare("INSERT INTO memory_sources (id, kind, content_hash, updated_at) VALUES (?, ?, ?, ?)");
+const chunk = db.prepare("INSERT INTO memory_chunks (chunk_id, source_id, kind, ordinal, text, token_estimate, metadata_json, updated_at) VALUES (?, ?, ?, 0, ?, 5, ?, ?)");
+source.run("transcript:mv.jsonl:1", "transcript", "mv1", now);
+source.run("transcript:mv.jsonl:2", "transcript", "mv2", now);
+chunk.run("mv-chunk-1", "transcript:mv.jsonl:1", "transcript", "MV-TRANSCRIPT-SENTINEL said in the owner chat", null, now);
+chunk.run("mv-chunk-2", "transcript:mv.jsonl:2", "transcript", "MV-TENANT-SENTINEL said by a tenant", JSON.stringify({ scope: { tenantId: "mv-tenant" } }), now);
+const rows = db.prepare("SELECT source_id, text, metadata_json FROM memory_chunks").all();
+const scoped = rows.filter((row) => { try { return JSON.parse(row.metadata_json ?? "{}").scope != null; } catch { return false; } }).length;
+// Control: both sentinels are in the index.
+if (!rows.some((row) => row.text.includes("MV-TRANSCRIPT-SENTINEL")) || !rows.some((row) => row.text.includes("MV-TENANT-SENTINEL"))) process.exit(1);
+console.log(rows.filter((row) => row.source_id.startsWith("transcript:")).length + " " + scoped);
+db.close();')" || { echo "seeding the recall index failed" >&2; exit 1; }
+# More files, made after the index was built; links, a hard link and a FIFO that must never be read.
+MEMDIR="${MEMDIR}" MV_OUTSIDE="${MV_OUTSIDE}" node -e '
+const fs = require("fs"), path = require("path");
+const dir = process.env.MEMDIR, outside = process.env.MV_OUTSIDE;
+const at = (rel, seconds) => { const t = Date.now() / 1000 + seconds; fs.utimesSync(path.join(dir, rel), t, t); };
+const w = (rel, text, seconds) => { const p = path.join(dir, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); at(rel, seconds); };
+w("mv-new.md", "# Newest\n", 3600);
+at("mv-notes.md", -100); at("mv-titled.md", -200); at("mv-plain.md", -300); at("mv-sub/deep.md", -400);
+// The 256 KiB cut falls inside a two-byte character.
+w("mv-big.md", "x" + "é".repeat(150000), -500);
+// A secret that starts 10 bytes before the cut.
+w("mv-cut.md", "a".repeat(256 * 1024 - 11) + " sk" + "-MVSECRETcut000011112222333344 " + "b".repeat(20000), -600);
+w("mv-huge.md", "# Huge\nMV-HUGE-SENTINEL\n" + "h".repeat(5 * 1024 * 1024), -700);
+w("mv-empty.md", "", -800);
+w("mv-dir.md/inner.md", "# Inner\n", -900);
+for (let i = 1; i <= 205; i += 1) w("mv-bulk/b" + String(i).padStart(3, "0") + ".md", "# Bulk " + i + "\n", -1000000 - i);
+fs.writeFileSync(path.join(outside, "secret.md"), "# Outside\nMV-OUTSIDE-SENTINEL\n");
+fs.writeFileSync(path.join(outside, "hard.md"), "# Hard\nMV-HARD-SENTINEL\n");
+fs.symlinkSync(path.join(outside, "secret.md"), path.join(dir, "mv-link-out.md"));
+fs.symlinkSync(outside, path.join(dir, "mv-linkdir"));
+fs.symlinkSync("mv-notes.md", path.join(dir, "mv-link-in.md"));
+fs.linkSync(path.join(outside, "hard.md"), path.join(dir, "mv-hard.md"));'
+mkfifo "${MEMDIR}/mv-fifo.md"
+# Controls: what must not come back is really there to be read.
+grep -q 'MV-OUTSIDE-SENTINEL' "${MEMDIR}/mv-link-out.md" && grep -q 'MV-OUTSIDE-SENTINEL' "${MEMDIR}/mv-linkdir/secret.md" && grep -q 'MV-HARD-SENTINEL' "${MEMDIR}/mv-hard.md" || { echo "control: the outside files are not reachable through the links" >&2; exit 1; }
+[[ "$(grep -c 'MVSECRET' "${MEMDIR}/mv-notes.md")" == 4 ]] && grep -q 'MVSECRET' "${MEMDIR}/mv-titled.md" && grep -q 'MVSECRETcut' "${MEMDIR}/mv-cut.md" || { echo "control: the seeded secrets are not in the memory files" >&2; exit 1; }
+
+# The list: newest first, 200 at most, ids relative to the memory folder, sizes, titles (masked), what recall indexed.
+expect "$(mv_get /admin/memory/entries)" 200 "listing memory entries"
+MV_COUNTS="${MV_COUNTS}" body_json '
+const by = Object.fromEntries(b.entries.map((e) => [e.id, e]));
+ok(b.ok === true && b.entries.length === 200 && b.limit === 200 && b.offset === 0 && b.truncated === true && b.nextOffset === 200 && b.total >= 215, "the first page should hold 200 entries and say there are more");
+ok(b.entries[0].id === "mv-new.md" && b.entries[0].title === "Newest" && b.entries[0].size === 9, "the newest file should be first, with its heading and size");
+ok(b.entries.every((e, i) => i === 0 || Date.parse(b.entries[i - 1].modifiedAt) >= Date.parse(e.modifiedAt)), "entries should be newest first");
+const mine = b.entries.map((e) => e.id).filter((id) => /^mv-(notes|titled|plain|sub\/deep|big|cut|huge|empty|dir\.md\/inner)/.test(id));
+ok(JSON.stringify(mine) === JSON.stringify(["mv-notes.md", "mv-titled.md", "mv-plain.md", "mv-sub/deep.md", "mv-big.md", "mv-cut.md", "mv-huge.md", "mv-empty.md", "mv-dir.md/inner.md"]), "the seeded files should be listed in order of their times, got " + JSON.stringify(mine));
+ok(by["mv-notes.md"].title === "Viewer notes" && by["mv-notes.md"].indexed === true && by["mv-new.md"].indexed === false, "a file recall indexed should say so, and one made later should not");
+ok(by["mv-titled.md"].title === "Deploy key [redacted secret] for staging", "a secret in a title should be masked, got " + by["mv-titled.md"].title);
+ok(by["mv-sub/deep.md"].title === "deep-name" && !("title" in by["mv-plain.md"]) && by["mv-empty.md"].size === 0, "titles: the frontmatter name, none without a heading");
+ok(by["mv-huge.md"].tooLarge === true && by["mv-huge.md"].title === "Huge" && by["mv-huge.md"].size === 5 * 1024 * 1024 + 24 && !("tooLarge" in by["mv-big.md"]) && by["mv-big.md"].size === 300001, "a file over 5 MiB should be listed as too large");
+ok(!b.entries.some((e) => /mv-(link|hard|fifo)/.test(e.id)), "links, a hard link and a FIFO must not be listed");
+const allowed = new Set(["id", "title", "size", "modifiedAt", "indexed", "tooLarge"]);
+ok(b.entries.every((e) => Object.keys(e).every((k) => allowed.has(k)) && !e.id.startsWith("/") && !e.id.includes("..")), "an entry has only its listed fields and a relative id");
+const [transcripts, scoped] = process.env.MV_COUNTS.split(" ").map(Number);
+ok(transcripts >= 2 && scoped >= 1 && b.notShown.transcriptChunks === transcripts && b.notShown.scopedChunks === scoped, "transcript and scoped chunks should be counted (" + process.env.MV_COUNTS + "), got " + JSON.stringify(b.notShown));
+ok(b.notShown.links === 3 && b.notShown.other === 2, "three links, and a hard link and a FIFO, should be counted as not shown, got " + JSON.stringify(b.notShown));'
+cp "${BODY}" "${TEMP_RUNTIME}/mv-page1.json"
+expect "$(mv_get '/admin/memory/entries?offset=200')" 200 "the second page of memory entries"
+PAGE1="${TEMP_RUNTIME}/mv-page1.json" body_json '
+const first = JSON.parse(require("fs").readFileSync(process.env.PAGE1, "utf8"));
+const ids = new Set([...first.entries, ...b.entries].map((e) => e.id));
+ok(b.offset === 200 && b.truncated === false && !("nextOffset" in b) && b.entries.length === b.total - 200 && ids.size === b.total, "the second page should hold the rest, with no entry twice");
+ok([...ids].filter((id) => id.startsWith("mv-bulk/")).length === 205, "all 205 bulk files should be on the two pages");'
+# q: a substring of the id or the title, any case; not a search of the text.
+expect "$(mv_get '/admin/memory/entries?q=mv-')" 200 "filtering memory entries by id"
+body_json 'ok(b.total === 215 && b.entries.length === 200 && b.truncated === true, "q=mv- should match the 215 seeded files")'
+expect "$(mv_get '/admin/memory/entries?q=viewer%20NOTES')" 200 "filtering memory entries by title"
+body_json 'ok(b.total === 1 && b.entries[0].id === "mv-notes.md" && b.truncated === false, "q should match a title whatever its case")'
+expect "$(mv_get '/admin/memory/entries?q=SUB%2Fdeep')" 200 "filtering memory entries by a nested id"
+body_json 'ok(b.total === 1 && b.entries[0].id === "mv-sub/deep.md", "q should match a nested id")'
+expect "$(mv_get '/admin/memory/entries?q=MV-INSIDE-SENTINEL')" 200 "filtering memory entries by their text"
+body_json 'ok(b.total === 0 && b.entries.length === 0, "q must not search the text")'
+for bad in 'offset=-1' 'offset=1.5' 'offset=abc' 'offset=' 'offset=1e2' 'offset=1234567' "q=$(printf 'q%.0s' $(seq 1 201))"; do
+  expect "$(mv_get "/admin/memory/entries?${bad}")" 400 "listing memory entries with ${bad:0:20}"
+done
+
+# Reading one: its text, masked like the recall index masks it, and said so.
+expect "$(mv_get /admin/memory/entries/mv-notes.md)" 200 "reading a memory entry"
+body_json '
+ok(b.entry.id === "mv-notes.md" && b.entry.title === "Viewer notes" && b.entry.indexed === true && typeof b.entry.modifiedAt === "string" && b.truncated === false && b.maxBytes === 262144, "the entry should come with its details");
+ok(b.content.startsWith("# Viewer notes\n\nMV-INSIDE-SENTINEL kept by the owner.\n") && b.content.includes("MV-AFTER-SENTINEL"), "control: the text of a real entry should come back");
+ok(b.redacted === true && b.content.split("[redacted secret]").length === 5 && b.entry.size > Buffer.byteLength(b.content), "the four secrets should be masked, and the size is the file size");'
+expect "$(mv_get /admin/memory/entries/mv-plain.md)" 200 "reading an entry with no secret"
+body_json 'ok(b.redacted === false && b.content === "Just text, no heading.\n" && b.entry.size === 23 && !("title" in b.entry), "an entry with no secret is returned as it is, not marked masked")'
+expect "$(mv_get /admin/memory/entries/mv-sub/deep.md)" 200 "reading a nested entry"
+body_json 'ok(b.entry.id === "mv-sub/deep.md" && b.content.includes("MV-DEEP-SENTINEL"), "a nested entry should be read")'
+expect "$(mv_get /admin/memory/entries/mv-sub%2Fdeep.md)" 200 "reading a nested entry with an encoded slash"
+body_json 'ok(b.entry.id === "mv-sub/deep.md" && b.content.includes("MV-DEEP-SENTINEL"), "a nested entry should be read by its encoded id")'
+expect "$(mv_get /admin/memory/entries/mv-dir.md/inner.md)" 200 "reading an entry in a folder named like a file"
+expect "$(mv_get /admin/memory/entries/mv-empty.md)" 200 "reading an empty entry"
+body_json 'ok(b.content === "" && b.entry.size === 0 && b.truncated === false && b.redacted === false, "an empty entry is empty text")'
+# The cap: 256 KiB at most, cut between characters; a secret across the cut is masked whole.
+expect "$(mv_get /admin/memory/entries/mv-big.md)" 200 "reading an entry over the cap"
+body_json 'ok(b.truncated === true && b.entry.size === 300001 && Buffer.byteLength(b.content) === 262143 && !b.content.includes("�") && b.content.endsWith("é"), "the text should be cut to the cap on a character boundary, got " + Buffer.byteLength(b.content) + " bytes")'
+expect "$(mv_get /admin/memory/entries/mv-cut.md)" 200 "reading an entry with a secret across the cap"
+body_json 'ok(b.truncated === true && b.redacted === true && Buffer.byteLength(b.content) <= 262144 && b.content.endsWith("a [redacted ") && !b.content.includes("sk-MV"), "a secret across the cut must not come back in part: ..." + b.content.slice(-30))'
+expect "$(mv_get /admin/memory/entries/mv-huge.md)" 200 "reading an entry over the read limit"
+body_json 'ok(b.tooLarge === true && b.entry.tooLarge === true && b.maxBytes === 5 * 1024 * 1024 && !("content" in b) && !("title" in b.entry) && b.entry.size === 5 * 1024 * 1024 + 24, "an entry over 5 MiB is not read")'
+grep -q 'MV-HUGE-SENTINEL' "${BODY}" && { echo "an entry over the read limit was read" >&2; exit 1; }
+
+# Refusals. An id that is not one the list gives is 400; a link (out of the folder or inside it), a hard link,
+# a folder, a FIFO and a name that isn't there are 404. Nothing of the id comes back.
+MV_OUT_ID="$(node -e 'console.log(encodeURIComponent(process.argv[1]))' "${MV_OUTSIDE}/secret.md")"
+for bad in '..%2F..%2Fmv-outside%2Fsecret.md' '..%2Fmv-outside%2Fsecret.md' 'mv-sub%2F..%2F..%2Fmv-outside%2Fsecret.md' "${MV_OUT_ID}" '%2Fetc%2Fmvecho.md' \
+  'mv-sub%5Cdeep.md' '..%5Cmv-outside%5Csecret.md' 'mv-notes.md%00' 'mv-notes%00.md' '%00' 'mv-sub%2F%2Fdeep.md' 'mv-sub%2Fdeep.md%2F' '%2Fmv-notes.md' \
+  '.mvecho.md' 'mv-sub%2F.mvecho.md' 'node_modules%2Fmvecho.md' 'mv-notes.txt' 'mv-sub' 'mv-notes.md%0A' '%ZZ' '' "$(printf 'm%.0s' $(seq 1 520)).md"; do
+  expect "$(mv_get "/admin/memory/entries/${bad}")" 400 "reading the memory entry id ${bad:0:40}"
+  grep -qi 'mvecho\|mv-notes\|mv-outside\|deep' "${BODY}" && { echo "a refused id was sent back: $(cat "${BODY}")" >&2; exit 1; }
+done
+# Dot segments the URL parser folds away never reach the route: whatever answers, it is not a file.
+for bad in '%2e%2e/%2e%2e/config.json' '%2e%2e/mv-outside/secret.md' '../mv-outside/secret.md'; do
+  got="$(curl -s --path-as-is -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/memory/entries/${bad}")"
+  [[ "${got}" == 400 || "${got}" == 404 ]] || { echo "reading ${bad}: expected 400 or 404, got ${got}" >&2; exit 1; }
+  no_host_path "reading ${bad}"; grep -q "${MV_NEVER}\|SENTINEL" "${BODY}" && { echo "reading ${bad} returned a file: $(head -c 300 "${BODY}")" >&2; exit 1; }
+done
+for gone in mv-link-out.md mv-linkdir/secret.md mv-link-in.md mv-hard.md mv-dir.md mv-fifo.md mv-nope.md mv-sub/nope.md mv-nope/deep.md; do
+  expect "$(mv_get "/admin/memory/entries/${gone}")" 404 "reading ${gone}"
+  grep -q 'MV-INSIDE-SENTINEL\|mv-' "${BODY}" && { echo "reading ${gone} returned text or its id: $(cat "${BODY}")" >&2; exit 1; }
+done
+# Read-only: no other method on these routes does anything.
+for method in POST PATCH DELETE PUT; do
+  got="$(curl -s -o "${BODY}" -w '%{http_code}' -X "${method}" "${ADMIN[@]}" -d '{"content":"x"}' "${BASE}/admin/memory/entries/mv-plain.md")"
+  [[ "${got}" == 404 ]] || { echo "${method} on a memory entry: expected 404, got ${got}" >&2; exit 1; }
+done
+[[ "$(cat "${MEMDIR}/mv-plain.md")" == "Just text, no heading." ]] || { echo "a write method changed a memory file" >&2; exit 1; }
+
+# Who can reach them: exactly like the rest of the admin API. A chat turn or a scoped run holds only the
+# service token, which is not enough, whatever role or tenant it claims.
+for route in /admin/memory/entries /admin/memory/entries/mv-notes.md; do
+  for other in /admin/status "${route}"; do
+    test "$(code "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} without the service token must be 401" >&2; exit 1; }
+    test "$(code "${AUTH[@]}" -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} with the service token alone must be 401" >&2; exit 1; }
+    test "$(code "${AUTH[@]}" -H 'x-mindstone-admin-token: wrong-admin-token' -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} with a wrong admin token must be 401" >&2; exit 1; }
+    test "$(code "${AUTH[@]}" "${ADMIN_TOK[@]}" "${BASE}${other}")" = "403" || { echo "${other} without a role must be 403" >&2; exit 1; }
+    test "$(code "${AUTH[@]}" "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: user' "${BASE}${other}")" = "403" || { echo "${other} as role user must be 403" >&2; exit 1; }
+  done
+  got="$(curl -s -o "${BODY}" -w '%{http_code}' "${AUTH[@]}" -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: mv-tenant-user' -H 'x-mindstone-tenant-id: mv-tenant' "${BASE}${route}")"
+  [[ "${got}" == 401 ]] || { echo "${route} for a non-owner caller: expected 401, got ${got}" >&2; exit 1; }
+  grep -q 'MV-INSIDE-SENTINEL\|mv-notes' "${BODY}" && { echo "${route} gave a non-owner caller memory data" >&2; exit 1; }
+done
+# Control: that service token is a working credential for what a chat caller may use.
+got="$(code "${AUTH[@]}" "${BASE}/status")"
+[[ "${got}" == 200 || "${got}" == 503 ]] && test "$(code "${BASE}/status")" = "401" || { echo "control: the service token should be what opens /status (got ${got})" >&2; exit 1; }
+
+# The audit: who listed how many and who read which entry and how much, never text or a title.
+grep -q '"userId":"smoke-admin","action":"memory_entries_listed","entries":200,"total":215' "${AUDIT}" || { echo "listing memory entries was not audited as a count" >&2; exit 1; }
+grep -q '"userId":"smoke-admin","action":"memory_entry_read","entry":"mv-notes.md","size":[0-9]*,"returnedBytes":[0-9]*' "${AUDIT}" || { echo "reading a memory entry was not audited with its id and size" >&2; tail -3 "${AUDIT}" >&2; exit 1; }
+grep -q '"action":"memory_entry_read","entry":"mv-big.md","size":300001,"returnedBytes":262143' "${AUDIT}" && grep -q '"action":"memory_entry_read","entry":"mv-huge.md","size":5242904,"returnedBytes":0,"tooLarge":true}' "${AUDIT}" || { echo "capped and too-large reads were not audited with what was returned" >&2; exit 1; }
+grep -q 'MV-INSIDE-SENTINEL\|MV-AFTER-SENTINEL\|MV-DEEP-SENTINEL\|MVSECRET\|Viewer notes\|Just text\|redacted secret' "${AUDIT}" && { echo "memory text reached the audit log" >&2; exit 1; }
+grep -q '"entry":"mv-link-out.md"\|"entry":"mv-nope.md"' "${AUDIT}" && { echo "a refused read was audited as a read" >&2; exit 1; }
+if [[ "$(id -u)" != 0 ]]; then
+  # A read that can't be audited is not served.
+  chmod 400 "${AUDIT}"
+  expect "$(mv_get /admin/memory/entries/mv-notes.md)" 500 "reading a memory entry with the audit log not writable"
+  grep -q 'MV-INSIDE-SENTINEL' "${BODY}" && { echo "an unaudited read returned the text" >&2; exit 1; }
+  expect "$(mv_get /admin/memory/entries)" 500 "listing memory entries with the audit log not writable"
+  chmod 600 "${AUDIT}"
+  # A memory folder that can't be read: refused, in words, with no path.
+  chmod 000 "${MEMDIR}"
+  expect "$(mv_get /admin/memory/entries)" 503 "listing an unreadable memory folder"
+  grep -q "the memory folder can't be read" "${BODY}" || { chmod 700 "${MEMDIR}"; echo "an unreadable memory folder should be named as the problem: $(cat "${BODY}")" >&2; exit 1; }
+  expect "$(mv_get /admin/memory/entries/mv-notes.md)" 503 "reading from an unreadable memory folder"
+  chmod 700 "${MEMDIR}"
+fi
+# No memory folder: an empty list, and no entry to read.
+mv "${MEMDIR}" "${MEMDIR}.away"
+expect "$(mv_get /admin/memory/entries)" 200 "listing with no memory folder"
+body_json 'ok(b.ok === true && b.entries.length === 0 && b.total === 0 && b.truncated === false && b.notShown.links === 0, "no memory folder is an empty list")'
+expect "$(mv_get /admin/memory/entries/mv-notes.md)" 404 "reading with no memory folder"
+mv "${MEMDIR}.away" "${MEMDIR}"
+expect "$(mv_get /admin/memory/entries/mv-notes.md)" 200 "reading again once the folder is back"
+rm -rf "${MEMDIR}"/mv-* "${MV_OUTSIDE}" "${TEMP_RUNTIME}/mv-page1.json"
+MV_DB="${MV_DB}" node --no-warnings -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.env.MV_DB); db.exec("DELETE FROM memory_chunks WHERE chunk_id LIKE \x27mv-chunk-%\x27; DELETE FROM memory_sources WHERE id LIKE \x27transcript:mv.jsonl:%\x27"); db.close();'
+echo "memory viewer assertions passed"
 
 # 10. The config file outside the data dir (MINDSTONE_AGENT_CONFIG): connector
 #    token files resolve under the data dir, as the connectors read them, not
