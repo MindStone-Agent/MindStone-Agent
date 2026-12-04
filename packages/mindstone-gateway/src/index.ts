@@ -1289,9 +1289,19 @@ function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
  *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string } {
+/**
+ * Whether the client says every request of its holds the whole conversation
+ * (`x-mindstone-history: full`, which the Console's config sets). Such a
+ * client's request with no history is the conversation's first message, sent
+ * or edited. No header, or any other value, says nothing.
+ */
+function sendsWholeConversation(history: string | undefined): boolean {
+  return history === "full";
+}
+
+function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; history?: string } {
   const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id") };
+  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), history: h("x-mindstone-history") };
 }
 
 /**
@@ -1525,6 +1535,12 @@ const runManager = new GatewayRunManager();
 
 /** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
 let mcpListingQueue: Promise<void> = Promise.resolve();
+/** How many listing requests hold or wait for the queue. */
+let mcpListingsHeld = 0;
+/** The most listing requests that may hold or wait for the queue; one more is told to try again. */
+const MCP_MAX_LISTINGS_HELD = 8;
+/** A request keeps its place in the queue until its answer is sent, and never longer than this. */
+const MCP_LISTING_HOLD_MS = 60_000;
 
 function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
   const results = typeof runId === "string" && runId.trim()
@@ -3546,6 +3562,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       return false;
     };
+    // Called when this request has finished with what it listed: its handler has returned or thrown.
+    let listingHandled: () => void = () => undefined;
     // The server's tools as it lists them now, asked with its stored secret.
     const listLive = async (server: McpServerEntry): Promise<McpTool[] | undefined> => {
       const address = parseEnterpriseUrl(server.url, "url", { allowPrivateHosts });
@@ -3562,11 +3580,42 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         bearer = read.value;
       }
-      // One listing at a time: an answer is held whole while it is read, and a server decides how
-      // large it is and how long it takes to arrive, so several at once could use up the gateway's memory.
-      const list = (): Promise<McpTool[]> => mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      // One listing at a time, from the moment it is asked for until this request has been answered:
+      // an answer is held whole while it is read, and its tools while the reply is put together, and a
+      // server decides how large it is and how long it takes to arrive. Several at once could use up
+      // the gateway's memory. Only so many may wait; one more is told to try again.
+      if (mcpListingsHeld >= MCP_MAX_LISTINGS_HELD) {
+        refuse(429, { error: "too many tool listings are in progress; try again in a moment" }, { reason: "mcp_listings_busy", mcpServer: serverId });
+        return undefined;
+      }
+      mcpListingsHeld += 1;
+      const answered = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, MCP_LISTING_HOLD_MS);
+        timer.unref?.();
+        const done = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (res.destroyed || res.writableEnded) done();
+        else res.once("close", done);
+      });
+      const list = (): Promise<McpTool[]> => {
+        // Whoever asked has gone while it waited: the server is not asked on their behalf.
+        if (res.destroyed) throw new McpRegistryError("the request was given up before its turn came", "abandoned", 408);
+        return mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      };
+      // Its place is kept until the response has closed AND this handler is done with the tools: a
+      // request given up while its listing runs closes at once, and still builds its answer from them.
+      const handled = new Promise<void>((resolve) => {
+        listingHandled = resolve;
+      });
+      const held = (): Promise<unknown> => Promise.all([answered, handled]);
       const turn = mcpListingQueue.then(list, list);
-      mcpListingQueue = turn.then(() => undefined, () => undefined);
+      mcpListingQueue = turn
+        .then(held, held)
+        .then(() => {
+          mcpListingsHeld -= 1;
+        });
       return turn;
     };
     try {
@@ -3696,6 +3745,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       });
     } catch (error) {
       if (!fail(error)) throw error;
+    } finally {
+      listingHandled();
     }
     return;
   }
@@ -6047,7 +6098,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { firstMessage: sendsWholeConversation(forwarded.history) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.

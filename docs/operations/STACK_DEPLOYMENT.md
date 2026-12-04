@@ -106,7 +106,7 @@ Guided setup's provider step offers the enterprise endpoints as well as Ollama. 
 
 Memory needs an embedding model. With an Azure endpoint, an embedding deployment (such as `text-embedding-3-small`) can serve it, so no Ollama is needed. Without one, run Ollama in the stack with `--with-ollama` and let guided setup download the embedding model.
 
-If you use MCP servers ([MCP.md](MCP.md)), don't cap the gateway container's memory below about 4 GB for now: listing a server's tools holds its whole answer in memory. The stock compose file sets no limit.
+If you use MCP servers ([MCP.md](MCP.md)) and cap the gateway container's memory, leave it 2 GB or more: listing a server's tools holds the answer in memory while it is read. The stock compose file sets no limit.
 
 ## 7. Web search and other tools (MCP)
 
