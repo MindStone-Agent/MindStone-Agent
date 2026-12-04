@@ -1543,6 +1543,13 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
   return ["user", "assistant", "tool", "system", "event"].includes(String(value));
 }
 
+/**
+ * What an image in a message reads as until the gateway reads images (#228): a fixed note, so a turn
+ * that is only an image is still a turn, the model can say it can't see it, and the same message
+ * reads the same every time it is sent again (the Console resends earlier images with every turn).
+ */
+export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
+
 function transcriptTextFromOpenAiContent(content: unknown): string | undefined {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -1552,6 +1559,7 @@ function transcriptTextFromOpenAiContent(content: unknown): string | undefined {
         if (typeof part !== "object" || part === null) return undefined;
         const record = part as Record<string, unknown>;
         if ((record.type === "text" || record.type === "input_text" || record.type === "output_text") && typeof record.text === "string") return record.text;
+        if (record.type === "image_url" || record.type === "input_image") return IMAGE_NOT_READ_NOTE;
         return undefined;
       })
       .filter((part): part is string => Boolean(part));
@@ -1643,17 +1651,30 @@ function openResponsesInputToTranscriptInputs(input: unknown): OpenResponsesTran
   });
 }
 
+/**
+ * A chat-completions request can be large: the Console sends the whole conversation with every
+ * request, every earlier image in it again as base64, and a screenshot alone is often over 1 MiB.
+ * Other routes keep the 1 MiB default.
+ */
+export const CHAT_COMPLETIONS_BODY_MAX_BYTES = 32 * 1024 * 1024;
+
 async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<unknown> {
   const chunks: Buffer[] = [];
   let bytes = 0;
+  let tooLarge = false;
+  // Past the limit the rest is read and dropped, not kept: leaving the loop early would end the
+  // request stream and reset the connection, and the client would never read the refusal.
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytes += buffer.byteLength;
     if (bytes > maxBytes) {
-      throw new Error("request body too large");
+      tooLarge = true;
+      chunks.length = 0;
+      continue;
     }
     chunks.push(buffer);
   }
+  if (tooLarge) throw new Error("request body too large");
   const text = Buffer.concat(chunks).toString("utf-8");
   return text.trim().length > 0 ? JSON.parse(text) : {};
 }
@@ -6377,9 +6398,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     let body: unknown;
     try {
-      body = await readJsonBody(req);
+      body = await readJsonBody(req, CHAT_COMPLETIONS_BODY_MAX_BYTES);
     } catch (error) {
-      sendJson(res, 400, openAiError(error instanceof Error ? error.message : String(error), "invalid_request_error", "invalid_json"));
+      const message = error instanceof Error ? error.message : String(error);
+      // Too large: said in words a chat client can show (the Console shows the error's message).
+      if (message === "request body too large") {
+        sendJson(res, 400, openAiError(`The conversation is too large to send: the MindStone gateway takes at most ${CHAT_COMPLETIONS_BODY_MAX_BYTES / (1024 * 1024)} MiB per request, and images in the conversation count toward it. Start a new conversation, or send a smaller image.`, "invalid_request_error", "request_too_large"));
+        return;
+      }
+      sendJson(res, 400, openAiError(message, "invalid_request_error", "invalid_json"));
       return;
     }
 

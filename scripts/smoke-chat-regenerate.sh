@@ -445,6 +445,37 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
   expect("the first reply regenerated (the root parent): the first message alone", t.saw, [U("First, to regenerate.")]);
 }
 
+// Images (the Console sends them inline, every earlier one again with each turn, often over 1 MiB in
+// all). Until the gateway reads images, an image part reads as a fixed note: the turn is answered, the
+// model is told an image was there, and a regenerate of the image turn carries the same note.
+{
+  const NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
+  const png = "data:image/png;base64," + Buffer.alloc(1_200_000, 7).toString("base64");
+  const withImage = (text) => ({ role: "user", content: [...(text ? [{ type: "text", text }] : []), { type: "image_url", image_url: { url: png, detail: "auto" } }] });
+  const sawAs = (text) => U(text ? text + "\n" + NOTE : NOTE);
+  const first = withImage("What is in this screenshot?");
+  t = await turn("a turn with a screenshot over 1 MiB", "conv-img", [first], { history: FULL, parent: ROOT });
+  if (t.status !== 200) fail("a turn with a large image was not answered: " + t.status);
+  expect("a turn with an image: the model is told an image was there", t.saw, [sawAs("What is in this screenshot?")]);
+  const held = [first, A(t.reply)];
+  const second = U("And what colour is it?");
+  t = await turn("the turn after an image (the image sent again)", "conv-img", [...held, second], { history: FULL, parent: "msg-img-1" });
+  expect("the turn after an image: the session goes on, nothing taken back", t.saw, [sawAs("What is in this screenshot?"), A(held[1].content), second]);
+  held.push(second, A(t.reply));
+  const onlyImage = withImage("");
+  t = await turn("a turn that is only an image", "conv-img", [...held, onlyImage], { history: FULL, parent: "msg-img-2" });
+  if (t.status !== 200) fail("a turn that is only an image was not answered: " + t.status);
+  if (t.saw.at(-1) !== "user:" + NOTE) fail("a turn that is only an image does not read as the note: " + JSON.stringify(t.saw.at(-1)).slice(0, 300));
+  // A regenerate of the image turn: the history up to its reply's parent, the same image again.
+  t = await turn("a regenerate of the image-only turn", "conv-img", [...held, onlyImage], { history: FULL, parent: "msg-img-2" });
+  expect("a regenerate of an image turn: taken back and sent again with its image's note, once", t.saw, [sawAs("What is in this screenshot?"), A(held[1].content), held[2], A(held[3].content), sawAs("")]);
+  // Over the limit: a readable 400.
+  const huge = "data:image/png;base64," + "A".repeat(33 * 1024 * 1024);
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-img-huge" }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: huge } }] }] }) });
+  const answer = await response.json().catch(() => ({}));
+  if (response.status !== 400 || answer.error?.code !== "request_too_large" || !/at most 32 MiB/.test(answer.error?.message ?? "")) fail("a request over 32 MiB: " + response.status + " " + JSON.stringify(answer).slice(0, 300));
+}
+
 // --- What must never take a turn out of the model's context. Each starts from three answered turns.
 async function three(conversation, texts = ["one", "two", "three"], options = {}) {
   const held = [];
@@ -669,8 +700,8 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
-[[ "${EVENTS}" == "23" ]] || fail "expected 23 rewinds in the transcripts (#252's root-parent control is one; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "23" ]] || fail "expected 23 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "${EVENTS}" == "24" ]] || fail "expected 24 rewinds in the transcripts (#252's root-parent control and the image-turn regenerate are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "24" ]] || fail "expected 24 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
