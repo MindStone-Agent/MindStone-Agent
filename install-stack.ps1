@@ -57,6 +57,10 @@ function Install-MindStoneStack {
 
     $RawMsa = 'https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent'
     $RawConsole = 'https://raw.githubusercontent.com/MindStone-Agent/mindstone-console'
+    # The Console is built from a shallow clone at its ref (#174, #264), so Docker applies the
+    # Console's .dockerignore, which it doesn't to a git-URL build context. It lives in the install folder.
+    $ConsoleGitUrl = 'https://github.com/MindStone-Agent/mindstone-console.git'
+    $ConsoleCloneName = 'console-src'
     $InstallUrl = "$RawMsa/main/install-stack.ps1"
     $DefaultDirName = '.mindstone-stack'
     # The file that marks a folder as this installer's, so -Dir never takes over another folder.
@@ -119,6 +123,8 @@ Options:
                       empty, or an earlier stack install
   -Ref REF            MindStone-Agent git ref to install. Default: main
   -ConsoleRef REF     MindStone Console git ref to install. Default: main
+                      (a branch, tag or full commit; fetched as a shallow clone into
+                      console-src in the install folder and built there; needs git)
   -AdminEmail EMAIL   Create the Console admin without prompts: the password is
                       generated into <dir>\admin-password (this user only), never printed
   -AdminName NAME     The admin's display name, 3 to 80 characters. Default: Admin
@@ -188,7 +194,9 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             [string[]]$ArgumentList,
             [switch]$Capture,
             [string]$InputText,
-            [switch]$ComposeEnv
+            [switch]$ComposeEnv,
+            # For git: none of the session's GIT_* variables, no user or system config, no prompt.
+            [switch]$GitEnv
         )
         $info = New-Object System.Diagnostics.ProcessStartInfo
         $info.FileName = $FilePath
@@ -198,6 +206,15 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             foreach ($name in @($info.EnvironmentVariables.Keys)) {
                 if ($name -match $ComposeEnvPattern) { $info.EnvironmentVariables.Remove($name) }
             }
+        }
+        if ($GitEnv) {
+            foreach ($name in @($info.EnvironmentVariables.Keys)) {
+                if ($name -match '^GIT_') { $info.EnvironmentVariables.Remove($name) }
+            }
+            # A global config file that doesn't exist reads as empty.
+            $info.EnvironmentVariables['GIT_CONFIG_GLOBAL'] = [IO.Path]::Combine($S.InstallDir, '.no-git-config')
+            $info.EnvironmentVariables['GIT_CONFIG_NOSYSTEM'] = '1'
+            $info.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
         }
         if (-not $Capture) {
             $process = [System.Diagnostics.Process]::Start($info)
@@ -433,6 +450,60 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
     # What is at PATH, without following it: missing, file, dir, link (a symbolic
     # link or junction; Target is where it points, or empty when that can't be
     # read). Other reparse points, such as OneDrive folders, count as what they are.
+    # A ref the Console is cloned at: the characters git refs use, and nothing git would read as an
+    # option, a range or someone's pull request. A commit can be given in full (40 hex).
+    function Test-CloneRef([string]$GitRef) {
+        if ($GitRef -cnotmatch '\A[A-Za-z0-9._/-]+\z') { return $false }
+        if ($GitRef.StartsWith('-') -or $GitRef.EndsWith('/') -or $GitRef.Contains('..') -or $GitRef.Contains('//') -or $GitRef.EndsWith('.lock')) { return $false }
+        if ($GitRef.StartsWith('pull/') -or $GitRef.StartsWith('refs/pull/')) { return $false }
+        if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return $true }
+        return (Invoke-Git @('check-ref-format', '--allow-onelevel', $GitRef) -Capture).ExitCode -eq 0
+    }
+
+    # git with a clean environment (Invoke-Native -GitEnv), no hooks and no credential helper.
+    function Invoke-Git([string[]]$Arguments, [switch]$Capture) {
+        $hooks = [IO.Path]::Combine($S.InstallDir, '.no-git-hooks')
+        $all = @('-c', "core.hooksPath=$hooks", '-c', 'credential.helper=') + $Arguments
+        if ($Capture) { return Invoke-Native -FilePath 'git' -ArgumentList $all -GitEnv -Capture }
+        return Invoke-Native -FilePath 'git' -ArgumentList $all -GitEnv
+    }
+
+    # A shallow clone of the Console at the ref, into the install folder, replacing the one an
+    # earlier run made. Returns the commit it is at.
+    function Copy-ConsoleClone([string]$GitRef) {
+        $dir = [IO.Path]::Combine($S.InstallDir, $ConsoleCloneName)
+        $next = "$dir.new"
+        if (-not (Test-CloneRef $GitRef)) { Exit-Install "Not a git ref the Console can be cloned at: $GitRef" }
+        if ([IO.Directory]::Exists($next)) { Remove-Item -LiteralPath $next -Recurse -Force }
+        $init = Invoke-Git @('init', '-q', '--template=', $next) -Capture
+        if ($init.ExitCode -ne 0) { Exit-Install "git could not make ${next}: $($init.Errors.Trim())" }
+        $fetch = Invoke-Git @('-C', $next, 'fetch', '-q', '--depth', '1', '--no-tags', $ConsoleGitUrl, $GitRef) -Capture
+        if ($fetch.ExitCode -ne 0) {
+            Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
+            Exit-Install "The Console could not be fetched from $ConsoleGitUrl at ${GitRef}: $($fetch.Errors.Trim())"
+        }
+        $checkout = Invoke-Git @('-C', $next, '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', 'FETCH_HEAD') -Capture
+        if ($checkout.ExitCode -ne 0) {
+            Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
+            Exit-Install "The Console at $GitRef could not be checked out: $($checkout.Errors.Trim())"
+        }
+        $commit = (Invoke-Git @('-C', $next, 'rev-parse', 'HEAD') -Capture).Output.Trim()
+        foreach ($need in @('Dockerfile', 'mindstone/librechat.yaml', 'mindstone/.env.example')) {
+            if (-not [IO.File]::Exists([IO.Path]::Combine($next, $need))) {
+                Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
+                Exit-Install "The Console at $GitRef is not a MindStone Console checkout (no $need)."
+            }
+        }
+        if ([IO.Directory]::Exists($dir)) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        if ([IO.Directory]::Exists($dir)) {
+            Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
+            Exit-Install "$dir could not be replaced (a folder you can't delete?). Remove it and run this again."
+        }
+        Move-Item -LiteralPath $next -Destination $dir
+        if ((Invoke-Git @('-C', $dir, 'rev-parse', 'HEAD') -Capture).Output.Trim() -ne $commit) { Exit-Install "The Console's clone in $dir is not at $commit." }
+        return $commit
+    }
+
     function Get-PathKind([string]$Path) {
         try {
             $attributes = [IO.File]::GetAttributes($Path)
@@ -573,7 +644,7 @@ To delete the stack's data as well, which can't be undone:
   docker volume rm $volumes
   docker volume rm ${Project}_ollama-models    # only if you used -WithOllama
   Set-Location -LiteralPath $dirQ
-  Remove-Item -LiteralPath 'data' -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath 'data', '$ConsoleCloneName', '$ConsoleCloneName.new' -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $files -Force -ErrorAction SilentlyContinue
   Get-ChildItem -File -Force | Where-Object { `$_.Name -like 'compose.yml.bak.*' -or `$_.Name -like 'librechat.yaml.bak.*' -or `$_.Name -like 'console.env.example.bak.*' } | Remove-Item -Force
   Set-Location ..; [IO.Directory]::Delete($dirQ)
@@ -903,7 +974,22 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($consolePort -eq $gatewayPort) { Exit-Install 'CONSOLE_PORT and MINDSTONE_GATEWAY_PORT must differ.' }
         if ($S.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]*\z') { Exit-Install 'MINDSTONE_PROJECT must be lowercase letters, digits, - and _.' }
         foreach ($gitRef in @($agentGitRef, $consoleGitRef)) {
-            if ($gitRef -cnotmatch '\A[A-Za-z0-9._/-]+\z') { Exit-Install "Not a git ref: $gitRef" }
+            if ($gitRef -cnotmatch '\A[A-Za-z0-9._/-]+\z' -or $gitRef.StartsWith('-') -or $gitRef.StartsWith('/') -or $gitRef.EndsWith('/') -or $gitRef.Contains('..') -or $gitRef.Contains('//')) { Exit-Install "Not a git ref: $gitRef" }
+        }
+        # The Console: cloned at its ref (#264), unless .env holds a build context of your own (set by hand).
+        $consoleCloneDir = [IO.Path]::Combine($S.InstallDir, $ConsoleCloneName)
+        $consoleOtherContext = Get-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT'
+        if ($consoleOtherContext -and (Test-SamePath $consoleOtherContext $consoleCloneDir)) { $consoleOtherContext = '' }
+        $consoleClone = -not $consoleOtherContext
+        if ($consoleClone) {
+            $gitVersion = $null
+            try { $gitVersion = Invoke-Native -FilePath 'git' -ArgumentList @('--version') -Capture } catch { $gitVersion = $null }
+            if ($null -eq $gitVersion -or $gitVersion.ExitCode -ne 0) {
+                Exit-Install 'git is required: the Console is cloned at its ref and built locally. Install Git for Windows (winget install --id Git.Git -e), open a new PowerShell, and run this again.'
+            }
+            if (-not (Test-CloneRef $consoleGitRef)) { Exit-Install "Not a git ref the Console can be cloned at: $consoleGitRef" }
+            # Compose reads the build context from .env: these characters would be misread there.
+            if ($consoleCloneDir -match '[#$"''`\r\n]') { Exit-Install "${consoleCloneDir}: the install folder's path can't hold # `$ quotes or a backtick for the Console to be built there. Choose another -Dir." }
         }
         # The address the gateway container uses for Ollama.
         if ($gatewayOllamaUrl -cnotmatch '\Ahttps?://[^/\s]+(/\S*)?\z') { Exit-Install "Not an http(s) URL for Ollama: $gatewayOllamaUrl" }
@@ -973,7 +1059,11 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # The install folder and its settings
         Write-InstallLog "Install dir:        $($S.InstallDir)"
         Write-InstallLog "MindStone-Agent:    $agentGitRef"
-        Write-InstallLog "MindStone Console:  $consoleGitRef"
+        if ($consoleClone) {
+            Write-InstallLog "MindStone Console:  $consoleGitRef (a shallow clone in $consoleCloneDir, built there)"
+        } else {
+            Write-InstallLog "MindStone Console:  built from $consoleOtherContext (CONSOLE_BUILD_CONTEXT in .env); files from GitHub at $consoleGitRef"
+        }
         Write-InstallLog "Console port:       127.0.0.1:$consolePort   gateway port: 127.0.0.1:$gatewayPort"
         Write-InstallLog "Compose project:    $($S.Project)"
 
@@ -1001,7 +1091,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
         Write-EnvValue $S.EnvFile 'COMPOSE_PROJECT_NAME' $S.Project
         Write-EnvValue $S.EnvFile 'MINDSTONE_REF' $agentGitRef
-        Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
+        # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
+        if (-not $consoleClone) { Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef }
         Write-EnvValue $S.EnvFile 'CONSOLE_PORT' $consolePort
         Write-EnvValue $S.EnvFile 'MINDSTONE_GATEWAY_PORT' $gatewayPort
         Write-EnvValue $S.EnvFile 'OLLAMA_BASE_URL' $gatewayOllamaUrl
@@ -1036,11 +1127,27 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         $mongoInVolume = (Get-EnvValue $S.EnvFile 'MINDSTONE_MONGO_DATA') -eq $MongoVolume
 
         # ---------------------------------------------------------------------
-        # Files, pinned to the refs
+        # The Console's source, cloned at its ref (#264)
+        if ($consoleClone) {
+            Write-InstallLog "Cloning the Console at $consoleGitRef..."
+            $consoleCommit = Copy-ConsoleClone $consoleGitRef
+            Write-InstallLog "MindStone Console:  commit $consoleCommit"
+            Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
+            Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $consoleCloneDir
+            Write-EnvValue $S.EnvFile 'CONSOLE_COMMIT' $consoleCommit
+        }
+
+        # ---------------------------------------------------------------------
+        # Files, pinned to the refs (the Console's from its clone)
         Write-InstallLog "Downloading the stack's files..."
         Save-Download "$RawMsa/$agentGitRef/deploy/docker/compose.yml" ([IO.Path]::Combine($S.InstallDir, 'compose.yml'))
-        Save-Download "$RawConsole/$consoleGitRef/mindstone/librechat.yaml" ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml'))
-        Save-Download "$RawConsole/$consoleGitRef/mindstone/.env.example" ([IO.Path]::Combine($S.InstallDir, 'console.env.example'))
+        if ($consoleClone) {
+            Copy-Item -LiteralPath ([IO.Path]::Combine([IO.Path]::Combine($consoleCloneDir, 'mindstone'), 'librechat.yaml')) -Destination ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml')) -Force
+            Copy-Item -LiteralPath ([IO.Path]::Combine([IO.Path]::Combine($consoleCloneDir, 'mindstone'), '.env.example')) -Destination ([IO.Path]::Combine($S.InstallDir, 'console.env.example')) -Force
+        } else {
+            Save-Download "$RawConsole/$consoleGitRef/mindstone/librechat.yaml" ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml'))
+            Save-Download "$RawConsole/$consoleGitRef/mindstone/.env.example" ([IO.Path]::Combine($S.InstallDir, 'console.env.example'))
+        }
         if ($mongoInVolume -and -not ([IO.File]::ReadAllText([IO.Path]::Combine($S.InstallDir, 'compose.yml')).Contains('MINDSTONE_MONGO_DATA'))) {
             Exit-Install "The compose.yml of MindStone-Agent $agentGitRef predates install-stack.ps1 (it has no MINDSTONE_MONGO_DATA). Install a newer ref with -Ref."
         }
