@@ -43,6 +43,16 @@ Allowing a tool records its description and input schema, with a sha256 hash ove
 
 A tool's result is given to the agent between two marker lines, as content from an outside system, with the instruction not to follow instructions in it. The marker is random for each result, so text in a result can't end the frame early. That lowers the risk from a server that returns text written to steer the agent; it does not remove it. Allow tools only from servers you trust with what the agent can see and do.
 
+### Known limits
+
+- **Memory while tools are listed.** A server's listing is held whole while it is read. Listings run one at a time, but each request then keeps its result while it prepares the answer, so many admins listing a hostile server's tools at the same moment can use gigabytes: 32 at once exhausted a 2 GB heap in testing, and 256 at once survived the default heap of about 4 GB. Until this is tightened, don't cap the gateway container's memory below about 4 GB.
+- **A server that never answers** delays other admins' listings by up to 12 seconds for each listing ahead of them; a listing whose admin has left still runs.
+- **Tools past a listing's 4 MiB of schema text**, and a schema nested too deeply to be written out, are listed as unusable with the per-tool size message, which is the wrong reason for them.
+- **Names and descriptions** are not counted in the 4 MiB; a listing of very long ones can hold about 160 MB while it is read.
+- **Lists of names** (`required`, `type`, `dependentRequired`) hold each name once and 1,000 at most, like `enum`.
+- The time the argument check takes was measured, not proven: under one second for the worst cases independent reviews could build inside the limits.
+- The address check looks at the name, not at where it resolves (below).
+
 ## Addresses and tokens
 
 - The address follows the same rules as an enterprise model endpoint: https, a public host, and no credentials, query or fragment in the URL. A server that needs a key in the query string can't be added.
