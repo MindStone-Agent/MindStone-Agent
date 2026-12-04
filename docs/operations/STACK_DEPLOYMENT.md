@@ -122,7 +122,7 @@ Exa's keyless use has a free rate limit. With your own Exa key, Exa expects an `
 
 The server is reached from the gateway's host, so the host needs outbound HTTPS to it. Inside a network that blocks it, use an internal MCP server instead. Private addresses need `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` on the gateway; see MCP.md.
 
-Give an internal server, or an internal model endpoint, by its fully qualified name (`mcp.corp.example.com`, not `mcp`). The gateway's DNS search domain is pinned, so the host's search domain is never added to a name the gateway looks up, and a bare short name that only that search domain would complete doesn't resolve for the gateway. The stack's own names (`sandbox`, `ollama` with `--with-ollama`) and `host.docker.internal` work as before.
+Give an internal server, or an internal model endpoint, by its fully qualified name (`mcp.corp.example.com`, not `mcp`). The gateway's DNS search domain is pinned, so the host's search domain is never added to a name the gateway looks up: a bare short name that only that search domain would complete is no longer completed by the gateway's resolver. The stack's own names (`sandbox`, `ollama` with `--with-ollama`, `decks` with the deck service) and `host.docker.internal` work as before. The same goes for `--ollama-url`: an Ollama on another machine is given by its fully qualified name or its address. If your `compose.override.yml` sets `dns_search` for the gateway, Compose adds it to the pinned `["."]`, so leave it out.
 
 ## 8. Data and backups
 
