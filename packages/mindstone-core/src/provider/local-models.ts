@@ -267,7 +267,7 @@ function normalizeBaseUrl(baseUrl: string): string {
 /** How many models are asked about; the rest are kept unasked. */
 const OLLAMA_SHOW_MAX = 100;
 const OLLAMA_SHOW_BATCH = 8;
-const OLLAMA_SHOW_MAX_CHARS = 2 * 1024 * 1024;
+const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
 
 /**
  * Of an Ollama server's model ids, the ones that can chat. Ollama's
@@ -307,9 +307,23 @@ export async function ollamaChatModelIds(params: {
         signal: controller.signal,
       });
       if (!response.ok) return false;
-      // A model's description is small; a large answer is not read.
-      const text = await response.text();
-      if (text.length > OLLAMA_SHOW_MAX_CHARS) return false;
+      // A model's description is small. Reading stops at the cap, so a server that
+      // never stops sending can't fill the gateway's memory.
+      const reader = response.body?.getReader();
+      if (!reader) return false;
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > OLLAMA_SHOW_MAX_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return false;
+        }
+        chunks.push(value);
+      }
+      const text = Buffer.concat(chunks).toString("utf-8");
       const body = JSON.parse(text) as { capabilities?: unknown };
       const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.filter((value): value is string => typeof value === "string") : [];
       return capabilities.length > 0 && !capabilities.includes("completion");
@@ -319,12 +333,15 @@ export async function ollamaChatModelIds(params: {
   };
   const asked = params.ids.slice(0, OLLAMA_SHOW_MAX);
   const dropped = new Set<string>();
-  for (let start = 0; start < asked.length; start += OLLAMA_SHOW_BATCH) {
-    const batch = asked.slice(start, start + OLLAMA_SHOW_BATCH);
-    const verdicts = await Promise.all(batch.map(cannotChat));
-    batch.forEach((id, index) => { if (verdicts[index]) dropped.add(id); });
+  try {
+    for (let start = 0; start < asked.length; start += OLLAMA_SHOW_BATCH) {
+      const batch = asked.slice(start, start + OLLAMA_SHOW_BATCH);
+      const verdicts = await Promise.all(batch.map(cannotChat));
+      batch.forEach((id, index) => { if (verdicts[index]) dropped.add(id); });
+    }
+  } finally {
+    clearTimeout(timeout);
   }
-  clearTimeout(timeout);
   const ids = params.ids.filter((id) => !dropped.has(id));
   if (ids.length === 0) return { ids: params.ids, dropped: [] };
   return { ids, dropped: [...dropped] };

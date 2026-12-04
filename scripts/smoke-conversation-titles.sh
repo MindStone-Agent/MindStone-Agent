@@ -63,7 +63,7 @@ transcripts() {
 }
 
 post() { # post NAME BODY: the status code is printed, the body goes to ${OUT}/NAME
-  curl -s -o "${OUT}/$1" -w '%{http_code}' -H 'Content-Type: application/json' \
+  curl -s --max-time 40 -o "${OUT}/$1" -w '%{http_code}' -H 'Content-Type: application/json' \
     -H 'x-mindstone-user-id: smoke-user' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-titles' \
     -d "$2" "${URL}/v1/chat/completions"
 }
@@ -76,7 +76,10 @@ mkdir -p "${STUB_FLAGS}" "${TEMP_RUNTIME}/stub-pi-agent"
 STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_FLAGS="${STUB_FLAGS}" node -e '
 const fs = require("fs");
 const flag = (name) => fs.existsSync(process.env.STUB_FLAGS + "/" + name);
-const ANSWER = "<think>\nThe user wants a title.\n</think>\n\nHarbor Survey Planning";
+const answer = () => flag("long") ? "W".repeat(200)
+  : flag("close-only") ? "The user wants a title.\n</think>\n\nHarbor Survey Planning"
+  : flag("unclosed") ? "<think>\nThe user wants a title, and I never stop"
+  : "<think>\nThe user wants a title.\n</think>\n\nHarbor Survey Planning";
 require("http").createServer((req, res) => {
   let raw = "";
   req.on("data", (chunk) => { raw += chunk; });
@@ -85,6 +88,7 @@ require("http").createServer((req, res) => {
     if (flag("hang")) return;
     if (flag("error")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-WORDS-NOT-PASSED-ON sk-PROVIDER-KEY-9" } })); return; }
     let body = {}; try { body = JSON.parse(raw); } catch {}
+    const ANSWER = answer();
     if (body.stream) {
       res.writeHead(200, { "content-type": "text/event-stream" });
       const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
@@ -176,6 +180,18 @@ if (body.tools && body.tools.length) bad.push("tools were sent");
 const cap = body.max_completion_tokens ?? body.max_tokens;
 if (cap !== 256) bad.push("the output cap sent is " + cap + ", not 256");
 if (bad.length) { console.error(bad.join("; ")); process.exit(1); }' "${STUB_LOG}" || { tail -c 600 "${STUB_LOG}"; fail "the request the gateway sent the provider is not the bounded one"; }
+# A long answer is cut to 80 characters; reasoning with only a closing tag is taken out; reasoning that never closes is no title.
+touch "${STUB_FLAGS}/long"
+[[ "$(post title-long "${TITLE_BODY}")" == "200" ]] || { cat "${OUT}/title-long"; fail "a long title was not a 200"; }
+[[ "$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(String(b.choices[0].message.content.length))' "${OUT}/title-long")" == "80" ]] || { cat "${OUT}/title-long"; fail "a long title was not cut to 80 characters"; }
+rm "${STUB_FLAGS}/long"
+touch "${STUB_FLAGS}/close-only"
+[[ "$(post title-close "${TITLE_BODY}")" == "200" ]] || { cat "${OUT}/title-close"; fail "a title after a lone closing tag was not a 200"; }
+grep -q '"content": "Harbor Survey Planning"' "${OUT}/title-close" || { cat "${OUT}/title-close"; fail "reasoning before a lone closing tag was returned as the title"; }
+rm "${STUB_FLAGS}/close-only"
+touch "${STUB_FLAGS}/unclosed"
+[[ "$(post title-unclosed "${TITLE_BODY}")" == "502" ]] || { cat "${OUT}/title-unclosed"; fail "reasoning that never closes was returned as a title"; }
+rm "${STUB_FLAGS}/unclosed"
 # The provider fails: an error with none of its words, and nothing stored.
 touch "${STUB_FLAGS}/error"
 [[ "$(post title-provider-error "${TITLE_BODY}")" == "502" ]] || { cat "${OUT}/title-provider-error"; fail "a provider error was not a 502"; }

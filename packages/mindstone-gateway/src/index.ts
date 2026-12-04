@@ -787,14 +787,27 @@ export function titleSourceText(messages: unknown[]): string {
   return [...lines.join("\n")].slice(0, TITLE_INPUT_MAX_CHARS).join("");
 }
 
+/** Only this much of a model's answer is looked at for a title: a title is short, and the answer's size is the provider's to choose. */
+const TITLE_ANSWER_MAX_CHARS = 4000;
+/** The tag names models write inline reasoning under. */
+const TITLE_REASONING_TAG = "(?:think|thinking|reasoning|thought)";
+
 /**
  * A model's answer as a one-line title: reasoning a model wrote inline
- * (`<think>…</think>`) taken out, then the first line, no wrapping quotes, cut
- * to the cap by whole characters. Reasoning that never closes leaves nothing:
- * no title, rather than the tag as one.
+ * (`<think>…</think>`, and the same under thinking, reasoning or thought)
+ * taken out, then the first line, no wrapping quotes, cut to the cap by whole
+ * characters. A closing tag with no opening one (a server whose template
+ * writes the opening tag itself) ends the reasoning: the title is what
+ * follows the last one. Reasoning that never closes leaves nothing: no title,
+ * rather than the tag as one. A title that itself names such a tag is cut
+ * short or lost; the Console then keeps its default title.
  */
 export function cleanTitle(text: string): string {
-  const answer = text.replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, "").replace(/<think\b[^>]*>[\s\S]*$/i, "");
+  const answer = text
+    .slice(0, TITLE_ANSWER_MAX_CHARS)
+    .replace(new RegExp(`<${TITLE_REASONING_TAG}\\b[^>]*>[\\s\\S]*?<\\/${TITLE_REASONING_TAG}\\s*>`, "gi"), "")
+    .replace(new RegExp(`^[\\s\\S]*<\\/${TITLE_REASONING_TAG}\\s*>`, "i"), "")
+    .replace(new RegExp(`<${TITLE_REASONING_TAG}\\b[^>]*>[\\s\\S]*$`, "i"), "");
   const firstLine = answer.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
   return [...firstLine.replace(/^["'“”‘’`]+|["'“”‘’`.]+$/g, "").trim()].slice(0, TITLE_MAX_CHARS).join("");
 }
