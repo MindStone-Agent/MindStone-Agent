@@ -1414,7 +1414,7 @@ const CONSOLE_FIRST_MESSAGE_PARENT = "00000000-0000-0000-0000-000000000000";
  * Whether a request with no history is the conversation's first message, sent or edited (#248), so
  * that every recorded turn is taken back. The client must say its requests hold the whole
  * conversation, and that the new message has no parent (`x-mindstone-parent-message-id`, the
- * Console's {{LIBRECHAT_BODY_PARENTMESSAGEID}}). "No history" alone is not enough (#252): the
+ * parent the Console's client gave the user message, {{LIBRECHAT_BODY_USERPARENTMESSAGEID}}). "No history" alone is not enough (#252): the
  * Console trims a long conversation to its context budget, and a large newest message can leave it
  * sending that message alone; its parent is the previous reply, so nothing is taken back. No
  * parent header, or any other value, says nothing.
