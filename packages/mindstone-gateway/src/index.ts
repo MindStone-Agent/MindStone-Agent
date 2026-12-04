@@ -1759,6 +1759,13 @@ function withoutOwnerProfile(
   return { ...context, userMarkdown: undefined, userPath: undefined };
 }
 
+/** What a reply says about the identity context, without where its files are on the host. */
+function withoutHostPaths<T>(context: T): T {
+  if (!context || typeof context !== "object") return context;
+  const { identityPath: _identity, userPath: _user, ...rest } = context as Record<string, unknown>;
+  return rest as T;
+}
+
 /** Where the gateway records that an agent's identity formation has started (#102). */
 function identityFormationMarker(agentId: string): string {
   return join(runtimePathsFromEnv().dataDir, "identity-formation", `${encodeURIComponent(agentId)}.json`);
@@ -2294,7 +2301,8 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
-        identityContext: route.identityContext,
+        // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
+        identityContext: input.audience === "owner" ? route.identityContext : withoutHostPaths(route.identityContext),
         personaContext: route.personaContext,
         ...(personaComponents ? { personaComponents } : {}),
         workflow: workflowOutcome
