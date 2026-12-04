@@ -31,7 +31,7 @@ import { PiMindStoneProvider, piProviderCredential, piProviderCredentialType, se
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
+import { PI_SESSION_CLIENT_HISTORY_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, piSessionUserTextHash } from "./pi-session-executor.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
@@ -5586,7 +5586,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const identityFormation = pending && claimIdentityFormation(agentId, sessionKey) ? pending : undefined;
     let routed: Awaited<ReturnType<typeof runConfiguredRoute>>;
     try {
-      routed = await runConfiguredRoute({ sessionKey, agentId, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model }, identityFormation });
+      // A Console conversation is sent whole every turn. The user messages before this turn tell the
+      // session how far the conversation goes: when it holds later turns, they were taken back
+      // (a regenerated reply, an edited message), and the turn continues from before them (#210).
+      const clientHistory = forwarded.conversationId
+        ? records
+          .slice(0, newTurnStart)
+          .filter((record) => record.role === "user" || record.role === undefined)
+          .map((record) => piSessionUserTextHash(transcriptTextFromOpenAiContent(record.content) ?? ""))
+        : undefined;
+      routed = await runConfiguredRoute({ sessionKey, agentId, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model, ...(clientHistory ? { [PI_SESSION_CLIENT_HISTORY_METADATA_KEY]: clientHistory } : {}) }, identityFormation });
     } catch (error) {
       if (identityFormation) releaseIdentityFormation(agentId);
       throw error;

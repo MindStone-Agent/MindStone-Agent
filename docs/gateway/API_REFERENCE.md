@@ -352,6 +352,7 @@ Behavior:
 - In routed modes, returns a non-streaming `chat.completion` response and includes a `mindstone` metadata object.
 - Without a configured provider, returns `501 not_implemented` with `mindstone.persisted: true` and transcript entries.
 - With `stream: true`, the routed answer is sent as server-sent events: one content chunk, a stop chunk, then `[DONE]`.
+- **Turns taken back (#210).** In `pi-session` routing, a request that carries `x-mindstone-conversation-id` is taken to hold the whole conversation. If the session's user messages start with exactly the request's earlier user messages and then go on, the later turns were taken back (a regenerated reply, an edited message), and this turn continues from where the request's conversation ends. The turns taken back stay in the Pi session file as a branch and in the gateway transcript. The comparison is by text, so it is not made when it can't be exact: an earlier user message that wasn't plain text, or several user messages sent as one turn, leave the session as it is. A request with no conversation id is never treated this way.
 
 Example:
 
