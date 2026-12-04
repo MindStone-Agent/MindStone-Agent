@@ -1470,10 +1470,36 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
  */
 function entryForAudience(entry: TranscriptEntry | undefined, audience: RouteAudience): TranscriptEntry | undefined {
   if (!entry || audience === "owner" || !entry.metadata) return entry;
-  if (!("personaContext" in entry.metadata) && !("personaComponents" in entry.metadata)) return entry;
-  // Nor its skills and knowledge bases (#125).
-  const { personaContext: _hidden, personaComponents: _components, ...metadata } = entry.metadata;
+  if (!("personaContext" in entry.metadata) && !("personaComponents" in entry.metadata) && !("providerDiagnostics" in entry.metadata)) return entry;
+  // Nor its skills and knowledge bases (#125), nor the provider diagnostics (the #258 audience rule).
+  const { personaContext: _hidden, personaComponents: _components, providerDiagnostics: _diagnostics, ...metadata } = entry.metadata;
   return { ...entry, metadata };
+}
+
+/**
+ * A reply's entry for a scoped run (app, tenant or user): the owner-only
+ * provider diagnostics are left out (the #258 audience rule). They hold the
+ * session file's path and what a provider said when an earlier attempt failed.
+ */
+function entryWithoutProviderDiagnostics(entry: TranscriptEntry | undefined): TranscriptEntry | undefined {
+  if (!entry?.metadata || !("providerDiagnostics" in entry.metadata)) return entry;
+  const { providerDiagnostics: _diagnostics, ...metadata } = entry.metadata;
+  return { ...entry, metadata };
+}
+
+/**
+ * Provider diagnostics as they are stored and sent: every error text in them
+ * (what a provider said when a model call failed) with credentials masked, as
+ * a failed turn's own error is (#258).
+ */
+function maskDiagnosticErrors<T>(value: T): T {
+  const walk = (node: unknown, key?: string): unknown => {
+    if (typeof node === "string") return key !== undefined && /error/i.test(key) ? maskInlineSecrets(node) : node;
+    if (Array.isArray(node)) return node.map((item) => walk(item, key));
+    if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([name, item]) => [name, walk(item, name)]));
+    return node;
+  };
+  return walk(value) as T;
 }
 
 function isTranscriptRole(value: unknown): value is TranscriptRole {
@@ -2252,7 +2278,7 @@ async function runConfiguredRouteUncounted(input: {
             }
           : {}),
         ...(input.scope ? { scope: input.scope } : {}),
-        providerDiagnostics: providerDiagnosticsFromChatResult(route.result),
+        providerDiagnostics: maskDiagnosticErrors(providerDiagnosticsFromChatResult(route.result)),
       },
     });
     runManager.complete(run.id);
@@ -5788,7 +5814,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (routed.routed) {
       // A scoped caller is not told what a failure said (#147): that can be a provider's own words.
       const runAudience: RouteAudience = scope.appId || scope.tenantId || scope.userId ? "tenant" : "owner";
-      const routedBody = routed.status === 200 ? (routed.body as Record<string, unknown>) : failureBodyForAudience(routed.body, runAudience);
+      const answered = routed.body as Record<string, unknown> & { entry?: TranscriptEntry };
+      const routedBody = routed.status !== 200
+        ? failureBodyForAudience(routed.body, runAudience)
+        : runAudience === "owner" ? answered : { ...answered, entry: entryWithoutProviderDiagnostics(answered.entry) };
       sendJson(res, routed.status, { persisted: true, scope, memoryScope, sessionKey, userEntry, ...routedBody });
       return;
     }
