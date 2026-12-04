@@ -55,6 +55,8 @@ c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_T
 c.routing = { mode: process.env.ROUTING_MODE, defaultAgentId: "default", pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 if (process.env.DEFAULT_MODEL !== "none") c.routing.defaultModel = process.env.DEFAULT_MODEL;
 c.memory = { ...(c.memory ?? {}), autoRecall: false };
+// The last message alone is always kept, so a third turn in a window that is too small drops the first two (4b).
+c.contextManagement = { mode: "sliding_window", minRecentMessages: 1 };
 // Without an agent model, the agent keeps the init-runtime alias
 // "mindstone/default", as on a fresh install.
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: process.env.AGENT_MODEL || "mindstone/default" },
@@ -95,6 +97,24 @@ expect "$(chat admin beta/stub-model c4)" BETA-ANSWERED "the owner's requested m
 config "beta/stub-model"
 expect "$(chat admin nope/no-such-model c5)" BETA-ANSWERED "an unknown model should fall back to the configured default"
 grep -q 'Pi has no model "nope/no-such-model"' "${TEMP_RUNTIME}/gateway.log" || { echo "the fallback to the default model should be logged" >&2; exit 1; }
+# 4b. A non-owner can't set the prompt budget either; the owner can (#137). A window of 4 tokens, or
+# ten million tokens held back, makes any turn overflow its window, which the transcript records.
+pruned() { cat "${DATA}"/transcripts/*.jsonl 2>/dev/null | grep -c 'Context window pruned' || true; }
+budget() {
+  curl -s -o /dev/null -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' \
+    -H "x-mindstone-user-role: $1" -H "x-mindstone-user-id: smoke-$1" -H "x-mindstone-conversation-id: $2" \
+    -d "{\"model\":\"mindstone/default\",\"metadata\":$3,\"messages\":[{\"role\":\"user\",\"content\":\"which model answers, and why that one and not the other?\"}]}" "${BASE}/v1/chat/completions"
+}
+for field in contextWindowTokens:4 reservedTokens:10000000; do
+  for who in user admin; do for _ in 1 2; do budget "${who}" "b-${who}-${field%%:*}" "{}"; done; done
+  before="$(pruned)"
+  [[ "${before}" == "${base:=${before}}" ]] || { echo "an ordinary turn overflowed its window" >&2; exit 1; }
+  budget user "b-user-${field%%:*}" "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" == "${before}" ]] || { echo "a non-owner's ${field%%:*} was honoured: its turn overflowed the window it named" >&2; exit 1; }
+  budget admin "b-admin-${field%%:*}" "{\"${field%%:*}\":${field##*:}}"
+  [[ "$(pruned)" -gt "${before}" ]] || { echo "the owner's ${field%%:*} was not honoured" >&2; exit 1; }
+  base="$(pruned)"
+done
 # 5. The CLI picks the same model as the Console for the same agent (#134 review).
 cli() { env -i HOME="${HOME}" PATH="${PATH}" MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}" ./scripts/mindstone chat --once "which model answers?" "$@" 2>&1; }
 config "beta/stub-model"

@@ -449,12 +449,18 @@ function numberFromMetadata(metadata: Record<string, unknown> | undefined, key: 
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-function resolveContextWindowTokens(config: MindStoneConfig | undefined, agentId: string, metadata?: Record<string, unknown>): number {
-  return numberFromMetadata(metadata, "contextWindowTokens") ?? config?.agents?.[agentId]?.contextWindowTokens ?? 128_000;
+/**
+ * The prompt budget a request may set for itself (`contextWindowTokens`,
+ * `reservedTokens` in its metadata) is the owner's to set, like the model
+ * (#118, #137). Any other audience gets the agent's configured window.
+ */
+function resolveContextWindowTokens(config: MindStoneConfig | undefined, agentId: string, metadata: Record<string, unknown> | undefined, audience: RouteAudience): number {
+  const requested = audience === "owner" ? numberFromMetadata(metadata, "contextWindowTokens") : undefined;
+  return requested ?? config?.agents?.[agentId]?.contextWindowTokens ?? 128_000;
 }
 
-function resolveReservedPromptTokens(metadata?: Record<string, unknown>): number {
-  return numberFromMetadata(metadata, "reservedTokens") ?? 0;
+function resolveReservedPromptTokens(metadata: Record<string, unknown> | undefined, audience: RouteAudience): number {
+  return (audience === "owner" ? numberFromMetadata(metadata, "reservedTokens") : undefined) ?? 0;
 }
 
 const RUNNER_STREAM_EVENT_TYPES: AgentRunStreamEvent["type"][] = [
@@ -613,7 +619,7 @@ function resolveRouteModel(config: MindStoneConfig | undefined, agentId: string,
   return {
     id: resolveAgentModelId({ config, agentId, requested }),
     provider: resolveRoutingMode(config),
-    contextWindowTokens: resolveContextWindowTokens(config, agentId, metadata),
+    contextWindowTokens: resolveContextWindowTokens(config, agentId, metadata, audience),
   };
 }
 
@@ -831,13 +837,14 @@ function maybeRecordPromptWindowEvent(input: {
   metadata?: Record<string, unknown>;
   entries?: TranscriptEntry[];
   model?: MindStoneModelInfo;
+  audience: RouteAudience;
 }): ReturnType<typeof buildPromptWindow> {
   const entries = input.entries ?? readTranscriptEntries(input.sessionKey);
   const source = [...entries].reverse().find((entry) => entry.source)?.source;
   const result = buildPromptWindow({
     entries,
-    contextWindowTokens: input.model?.contextWindowTokens ?? resolveContextWindowTokens(input.config, input.agentId, input.metadata),
-    reservedTokens: resolveReservedPromptTokens(input.metadata),
+    contextWindowTokens: input.model?.contextWindowTokens ?? resolveContextWindowTokens(input.config, input.agentId, input.metadata, input.audience),
+    reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience),
     policy: input.config?.contextManagement,
   });
 
@@ -1736,7 +1743,7 @@ async function runConfiguredRouteUncounted(input: {
         ),
         personaContext: personaResult.context,
         contextManagement: input.config?.contextManagement,
-        reservedTokens: resolveReservedPromptTokens(input.metadata),
+        reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience),
         handoffReplay,
         connectorContext: input.connectorContext ? { promptText: input.connectorContext } : undefined,
         identityFormation: input.audience === "owner" ? input.identityFormation : undefined,
@@ -2177,7 +2184,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (routed.routed) {
       return { status: routed.status, body: rpcSuccess(id, { persisted: true, userEntry, ...routed.body as Record<string, unknown> }) };
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, audience: "owner" });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5544,7 +5551,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, routed.status, { persisted: true, userEntry, ...(routed.body as Record<string, unknown>) });
       return;
     }
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience: "owner" });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -5748,7 +5755,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -6052,7 +6059,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
-    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata });
+    const promptWindow = maybeRecordPromptWindowEvent({ sessionKey, agentId, config: loadedConfig.config, metadata, audience });
     const eventEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
