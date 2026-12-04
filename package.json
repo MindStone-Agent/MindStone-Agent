@@ -93,6 +93,7 @@
     "smoke:agent-runner-stream": "./scripts/smoke-agent-runner-stream.sh",
     "smoke:gateway-runner-stream": "./scripts/smoke-gateway-runner-stream.sh",
     "smoke:mcp": "./scripts/smoke-mcp.sh",
+    "smoke:decks": "./scripts/smoke-decks.sh",
     "smoke:stack-address": "./scripts/smoke-stack-address.sh",
     "smoke:conversation-titles": "./scripts/smoke-conversation-titles.sh",
     "smoke:chat-stream": "./scripts/smoke-chat-stream.sh",

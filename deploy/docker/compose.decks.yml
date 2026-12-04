@@ -1,0 +1,55 @@
+# The deck service, for a MindStone stack that should build PowerPoint decks. Off unless you add it:
+# copy this file into the stack's folder as compose.override.yml and run the install command
+# again. If you already have a compose.override.yml, do not replace it: add this file's decks
+# service, decks network and the gateway's three entries (MINDSTONE_DECKS_MCP_URL, the decks
+# network, dns_search) to yours. The installers use
+# compose.override.yml and never overwrite it. With Compose by hand, the file also works as it
+# is: docker compose -f compose.yml -f compose.decks.yml up -d --build. Guide: docs/operations/DECKS.md.
+#
+# What it adds:
+# - a `decks` service: an MCP server with one tool, build_deck, that returns a .pptx;
+# - a network of its own, internal, that only the gateway and the deck service are on: the deck
+#   service has no route to the internet, the host or the stack's other services;
+# - MINDSTONE_DECKS_MCP_URL on the gateway: the one plain-http MCP address the gateway accepts,
+#   and only when a server's address is this exact one;
+# - a pinned DNS search domain on the gateway: the host's search domain is never added to the
+#   stack's service names.
+# The tool is still nothing until an admin adds the server on the Console's MCP page with the
+# address http://decks:8080/mcp and allows build_deck.
+#
+# A brand pack (a slide master and brand.json, see decks/deck.py) goes in ./brand beside this
+# file; it is mounted read-only. Without one the decks are plain.
+services:
+  gateway:
+    environment:
+      MINDSTONE_DECKS_MCP_URL: http://decks:8080/mcp
+    networks: [decks]
+    # The gateway's DNS search domain is pinned: the host's search domain is never added to the
+    # stack's service names.
+    dns_search: ["."]
+
+  decks:
+    build:
+      context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
+      dockerfile: decks/Dockerfile
+    init: true
+    hostname: mindstone-decks
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 1
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    networks: [decks]
+    volumes:
+      - ./brand:/brand:ro
+
+networks:
+  # The gateway and the deck service only. Internal: the deck service has no route out.
+  decks:
+    internal: true
