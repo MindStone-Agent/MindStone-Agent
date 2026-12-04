@@ -9,7 +9,8 @@ set -euo pipefail
 #      process during a drain is kept; three processes enqueueing at once
 #      lose nothing; CLI approve decides first (a draft rejected while the
 #      confirm prompt is open is never queued) and undoes the approval when
-#      the queue is locked
+#      the queue is locked; the approvals file under three processes at once
+#      (one proposes, two decide the same actions) loses and doubles nothing
 #   4. through the gateway: a failed run posts nothing to the chat (DM or
 #      group) and stays recorded in the transcript; a whitespace-only reply
 #      posts nothing
@@ -136,7 +137,7 @@ for (let n = 0; n < 300; n += 1) q.enqueue({ text: process.argv[2] + "-" + n });
   const kept = new ConnectorDeliveryQueue("unit-stress").pending().length;
   assert.equal(kept, 900, `three processes enqueued 900 entries; ${kept} were kept`);
 }
-// 3f. The approvals file under three processes at once (#76): one proposes, two decide the same
+// 3m. The approvals file under three processes at once (#76): one proposes, two decide the same
 // actions (one approves, one rejects) and undo and redo what they won. No proposal is lost, each
 // action is decided by exactly one of them, and the file agrees with what each was told.
 {
@@ -148,8 +149,15 @@ for (let n = 0; n < 300; n += 1) q.enqueue({ text: process.argv[2] + "-" + n });
   const child = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/approvals-child.ts`;
   writeFileSync(child, `import { writeFileSync } from "node:fs";
 import { ApprovalStore } from "${process.env.PROJECT_ROOT}/packages/mindstone-core/src/index.ts";
-const [path, mode, out, ...ids] = process.argv.slice(2);
-const store = new ApprovalStore({ path });
+const [path, mode, out, startAt, ...given] = process.argv.slice(2);
+// The rejecter works from the other end, so the two deciders meet in the middle and each wins a share.
+const ids = mode === "rejected" ? given.reverse() : given;
+// All three start their writes at the same moment, however long each took to load.
+while (Date.now() < Number(startAt)) { /* wait */ }
+const real = new ApprovalStore({ path });
+// A short random pause before every write: a process that writes in a tight loop keeps the lock from the others, and nothing interleaves.
+const nap = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1 + Math.random() * 3);
+const store = { propose: (a: Parameters<ApprovalStore["propose"]>[0]) => (nap(), real.propose(a)), decide: (id: string, d: Parameters<ApprovalStore["decide"]>[1]) => (nap(), real.decide(id, d)), undoApproval: (id: string, at: string) => (nap(), real.undoApproval(id, at)), markQueued: (id: string, at: string) => (nap(), real.markQueued(id, at)) };
 const won: string[] = [];
 if (mode === "propose") {
   for (let n = 0; n < 200; n += 1) won.push(store.propose({ kind: "connector_send", connectorId: "unit-approvals", summary: "new-" + n, send: { text: "t" } }).id);
@@ -165,10 +173,11 @@ if (mode === "propose") {
 writeFileSync(out, JSON.stringify(won));
 `);
   const { spawn } = await import("node:child_process");
+  const startAt = String(Date.now() + 4000);
   const run = (mode: string) =>
     new Promise<string[]>((resolve, reject) => {
       const out = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/approvals-${mode}.json`;
-      const proc = spawn("npx", ["tsx", child, path, mode, out, ...ids], { stdio: "inherit", env: process.env });
+      const proc = spawn("npx", ["tsx", child, path, mode, out, startAt, ...ids], { stdio: "inherit", env: process.env });
       proc.on("exit", (code) => (code === 0 ? resolve(JSON.parse(readFileSync(out, "utf8"))) : reject(new Error(`approvals child ${mode} exited ${code}`))));
     });
   const [proposed, approved, rejected] = await Promise.all(["propose", "approved", "rejected"].map(run));
