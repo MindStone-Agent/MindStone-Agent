@@ -356,11 +356,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     // In the Docker stack $HOME/.pi/agent is the image's configured dir on the stack's own volume (#242).
     check(
       checks,
-      piSessionSafety.usesGlobalPiAgentDir && !piSessionSafety.globalDirIsContainersOwn ? "fail" : "pass",
+      piSessionSafety.usesGlobalPiAgentDir ? "fail" : "pass",
       "piSession.isolation",
       "Pi-session route does not use global Pi agent dir",
       piSessionSafety.globalDirIsContainersOwn
-        ? `${piSessionSafety.isolatedAgentDir}: $HOME/.pi/agent, but inside this container and the dir the image configures (PI_CODING_AGENT_DIR), on the stack's own volume; no other Pi install shares it`
+        ? `${piSessionSafety.isolatedAgentDir}: $HOME/.pi/agent, but inside this container and the dir it is configured with (PI_CODING_AGENT_DIR); in the Docker stack that is the stack's own pi-agent volume`
         : piSessionSafety.isolatedAgentDir,
     );
     check(

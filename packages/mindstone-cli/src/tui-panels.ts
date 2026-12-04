@@ -137,7 +137,7 @@ export function buildTuiPiPanel(params: {
     `- project root: \`${params.paths.root}\``,
     `- isolated Pi agent dir: \`${agentDir}\``,
     `- isolated Pi session dir: \`${params.paths.piSessionDir}\``,
-    `- uses global Pi agent dir: \`${safety.usesGlobalPiAgentDir}\`${safety.globalDirIsContainersOwn ? " (the container's own, as the image configures it)" : ""}`,
+    `- uses global Pi agent dir: \`${safety.usesGlobalPiAgentDir}\`${safety.globalDirIsContainersOwn ? " ($HOME/.pi/agent, but the container's own, as it is configured)" : ""}`,
     `- resume cap: \`${safety.resumeCap.enabled}\` (${safety.resumeCap.maxEntries} entries, dropErrorTurns=${safety.resumeCap.dropErrorTurns})`,
     `- compaction reserve floor: \`${safety.compaction.reserveTokensFloor}\``,
     `- compaction safeguard fallback: \`${safety.compaction.safeguardFallback}\``,

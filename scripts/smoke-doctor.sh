@@ -106,7 +106,10 @@ run("an isolated dir", { agentDir: "/data/pi-agent", configured: imageDir, inCon
 run("the global dir with a trailing slash, not in a container", { agentDir: `${imageDir}/`, configured: undefined, inContainer: false }, "fail");
 // The status the CLI and TUI show carries the same answer.
 const s = getPiSessionSafetyStatus({ config: { routing: { mode: "pi-session" } }, piAgentDir: imageDir, piSessionDir: "/x", homeDir: home, configuredAgentDir: imageDir, inContainer: true });
-if (!s.usesGlobalPiAgentDir || !s.globalDirIsContainersOwn) fail("status: " + JSON.stringify(s));
+// The Console's System Status page reads usesGlobalPiAgentDir: the container's own dir is isolated there too.
+if (s.usesGlobalPiAgentDir || !s.globalDirIsContainersOwn) fail("status: the container's own dir should read as isolated: " + JSON.stringify(s));
+const host = getPiSessionSafetyStatus({ config: { routing: { mode: "pi-session" } }, piAgentDir: imageDir, piSessionDir: "/x", homeDir: home, configuredAgentDir: imageDir, inContainer: false });
+if (!host.usesGlobalPiAgentDir || host.globalDirIsContainersOwn) fail("status: the global dir outside a container should read as not isolated: " + JSON.stringify(host));
 writeFileSync(path, JSON.stringify(base));
 NODE
 
