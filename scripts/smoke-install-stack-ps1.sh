@@ -50,6 +50,7 @@ REAL_GIT="$(command -v git)"
 {
   printf '#!/usr/bin/env bash\n'
   printf 'echo "git $*" >>"%s"\n' "${CALLS}"
+  printf 'echo "git-env ssl=${GIT_SSL_CAINFO:-unset} dir=${GIT_DIR:-unset}" >>"%s"\n' "${CALLS}"
   printf 'args=()\nfor a in "$@"; do [[ "${a}" == "https://github.com/MindStone-Agent/mindstone-console.git" ]] && a="file://%s"; args+=("${a}"); done\n' "${FAKE}"
   printf 'exec "%s" "${args[@]}"\n' "${REAL_GIT}"
 } >"${STUB}/git"
@@ -129,7 +130,43 @@ printf 'CONSOLE_BUILD_CONTEXT=https://github.com/example/console.git#v1\n' >>"${
 fetches_before="$(grep -c "^git .*fetch" "${CALLS}" || true)"
 out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'main'" || true)"
 check "a build context set by hand is kept: no clone, the files from GitHub" '[[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "https://github.com/example/console.git#v1" && "$(grep -c "^git .*fetch" "${CALLS}" || true)" == "${fetches_before}" && "${out}" == *"built from https://github.com/example/console.git#v1"* ]] && grep -q "from GitHub raw files" "${INSTALL}/librechat.yaml"'
+check "with a build context set by hand, the clone's commit is no longer in .env" '! grep -q "^CONSOLE_COMMIT=" "${INSTALL}/.env"'
 grep -v "^CONSOLE_BUILD_CONTEXT=" "${INSTALL}/.env" >"${INSTALL}/.env.tmp" && mv "${INSTALL}/.env.tmp" "${INSTALL}/.env"
+
+# The managed path written another way (a doubled separator) is still the installer's own: cloned again.
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
+printf 'CONSOLE_BUILD_CONTEXT=%s//console-src\n' "${INSTALL}" >>"${INSTALL}/.env"
+fetches_before="$(grep -c "^git .*fetch" "${CALLS}" || true)"
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'main'" || true)"
+check "the clone's own path written with a doubled separator is cloned again, not kept as set by hand" '[[ "$(grep -c "^git .*fetch" "${CALLS}" || true)" -gt "${fetches_before}" && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" ]]'
+
+# An edit to librechat.yaml is kept as a .bak when a re-run brings another version; an unchanged one makes none.
+printf '# my edit\n' >>"${INSTALL}/librechat.yaml"
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
+check "an edited librechat.yaml is kept as librechat.yaml.bak.<time> before the clone's replaces it" 'grep -lq "# my edit" "${INSTALL}"/librechat.yaml.bak.* 2>/dev/null && ! grep -q "# my edit" "${INSTALL}/librechat.yaml" && grep -q "at the tag" "${INSTALL}/librechat.yaml"'
+baks_before="$(ls "${INSTALL}"/librechat.yaml.bak.* | wc -l)"
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
+check "a re-run that changes nothing makes no backup" '[[ "$(ls "${INSTALL}"/librechat.yaml.bak.* | wc -l)" == "${baks_before}" ]]'
+
+# TLS: the system config's sslBackend and sslCAInfo reach the clone, and the session's GIT_SSL_CAINFO;
+# nothing else from that config (its URL rewrite would send the fetch nowhere).
+SYSCFG="${TMP_DIR}/system.gitconfig"
+printf '[http]\n\tsslBackend = schannel\n\tsslCAInfo = /etc/company-ca.pem\n[url "file:///nonexistent/"]\n\tinsteadOf = file://%s\n' "${FAKE}" >"${SYSCFG}"
+: >"${CALLS}"
+out="$(GIT_CONFIG_SYSTEM="${SYSCFG}" GIT_SSL_CAINFO=/etc/session-ca.pem run_ps1 "${INSTALL}" "-ConsoleRef 'main'" || true)"
+check "the system git config's TLS settings and GIT_SSL_CAINFO reach the clone, and nothing else from it" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]] && grep -q "^git .*-c http.sslBackend=schannel -c http.sslCAInfo=/etc/company-ca.pem.* fetch" "${CALLS}" && grep -q "^git-env ssl=/etc/session-ca.pem dir=unset" "${CALLS}"'
+
+# A link at console-src is refused, and what it points at is left alone.
+VICTIM2="${TMP_DIR}/victim2"; mkdir -p "${VICTIM2}"; printf 'keep\n' >"${VICTIM2}/keep.txt"
+mv "${INSTALL}/console-src" "${INSTALL}/console-src.real" && ln -s "${VICTIM2}" "${INSTALL}/console-src"
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
+check "a link at console-src is refused, and what it points at is kept" '[[ "${out}" == *"is a symbolic link or junction"* && -f "${VICTIM2}/keep.txt" ]]'
+rm "${INSTALL}/console-src" && mv "${INSTALL}/console-src.real" "${INSTALL}/console-src"
+
+# A file left where the next clone goes doesn't stop it.
+printf 'stale\n' >"${INSTALL}/console-src.new"
+out="$(run_ps1 "${INSTALL}" "-ConsoleRef 'v-smoke'" || true)"
+check "a file left at console-src.new doesn't stop the clone" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${TAG_SHA}" && ! -e "${INSTALL}/console-src.new" ]]'
 
 # git that doesn't work (the macOS stub, a missing install): a clear message.
 NOGIT="${TMP_DIR}/bin-nogit"; mkdir -p "${NOGIT}"; printf '#!/usr/bin/env bash\nexit 1\n' >"${NOGIT}/git"; chmod +x "${NOGIT}/git"
@@ -138,6 +175,11 @@ check "without a working git, the install says git is required and how to get it
 # An install folder whose path Compose would misread.
 out="$(run_ps1 "${TMP_DIR}/ms #2" "" || true)"
 check "an install folder with a # in its path is refused" '[[ "${out}" == *"can'"'"'t hold #"* && ! -e "${TMP_DIR}/ms #2/.env" ]]'
+out="$(run_ps1 "${TMP_DIR}/ms\$2" "" || true)"
+check "an install folder with a \$ in its path is refused" '[[ "${out}" == *"can'"'"'t hold #"* && ! -e "${TMP_DIR}/ms\$2/.env" ]]'
+QUOTED="${TMP_DIR}/o'brien \`x\""
+sq="'"; out="$(run_ps1 "${QUOTED//${sq}/${sq}${sq}}" "" || true)"
+check "an install folder with quotes and a backtick in its path installs, the clone there" '[[ "$(git -C "${QUOTED}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]] && grep -qxF "CONSOLE_BUILD_CONTEXT=${QUOTED}/console-src" "${QUOTED}/.env"'
 
 out="$(run_ps1 "${INSTALL}" "-Uninstall" || true)"
 check "the delete commands -Uninstall prints remove the clone" '[[ "${out}" == *"Remove-Item -LiteralPath '"'"'data'"'"', '"'"'console-src'"'"', '"'"'console-src.new'"'"'"* ]]'

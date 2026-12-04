@@ -83,7 +83,7 @@ function Install-MindStoneStack {
     $PathComparison = [StringComparison]::Ordinal
     if ($OnWindows) { $PathComparison = [StringComparison]::OrdinalIgnoreCase }
     # What the helpers share: the install folder, its .env, the project, docker's path.
-    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Sid = '' }
+    $S = @{ InstallDir = ''; EnvFile = ''; Project = ''; Docker = ''; Sid = ''; GitTls = $null }
 
     # -------------------------------------------------------------------------
     # Output
@@ -209,7 +209,7 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         }
         if ($GitEnv) {
             foreach ($name in @($info.EnvironmentVariables.Keys)) {
-                if ($name -match '^GIT_') { $info.EnvironmentVariables.Remove($name) }
+                if ($name -match '^GIT_' -and $name -notmatch '^GIT_(SSL|HTTP)_') { $info.EnvironmentVariables.Remove($name) }
             }
             # A global config file that doesn't exist reads as empty.
             $info.EnvironmentVariables['GIT_CONFIG_GLOBAL'] = [IO.Path]::Combine($S.InstallDir, '.no-git-config')
@@ -419,6 +419,12 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
                 Start-Sleep -Seconds 2
             }
         }
+        Save-Bytes $bytes $Dest
+    }
+
+    # BYTES to DEST: unchanged files are left alone; a changed one is kept as DEST.bak.<time> first.
+    function Save-Bytes([byte[]]$Bytes, [string]$Dest) {
+        $bytes = $Bytes
         if ([IO.File]::Exists($Dest)) {
             if ((Get-Sha256Hex ([IO.File]::ReadAllBytes($Dest))) -eq (Get-Sha256Hex $bytes)) { return }
             $backup = "$Dest.bak.$((Get-Date).ToString('yyyyMMddHHmmss'))"
@@ -461,9 +467,27 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
     }
 
     # git with a clean environment (Invoke-Native -GitEnv), no hooks and no credential helper.
+    # The TLS settings of the system git config (Git for Windows keeps http.sslBackend there: schannel
+    # uses the Windows certificate store, with a company CA), read once with the session's own git. The
+    # rest of that config is never read (GIT_CONFIG_NOSYSTEM).
+    function Get-GitTlsArgs {
+        if ($null -ne $S.GitTls) { return $S.GitTls }
+        $found = @()
+        foreach ($key in @('http.sslBackend', 'http.sslCAInfo')) {
+            $read = $null
+            try { $read = Invoke-Native -FilePath 'git' -ArgumentList @('config', '--system', '--get', $key) -Capture } catch { $read = $null }
+            if ($null -ne $read -and $read.ExitCode -eq 0) {
+                $value = $read.Output.Trim()
+                if ($value -and $value -notmatch '[\r\n]') { $found += @('-c', "$key=$value") }
+            }
+        }
+        $S.GitTls = $found
+        return $found
+    }
+
     function Invoke-Git([string[]]$Arguments, [switch]$Capture) {
         $hooks = [IO.Path]::Combine($S.InstallDir, '.no-git-hooks')
-        $all = @('-c', "core.hooksPath=$hooks", '-c', 'credential.helper=') + $Arguments
+        $all = @('-c', "core.hooksPath=$hooks", '-c', 'credential.helper=') + @(Get-GitTlsArgs) + $Arguments
         if ($Capture) { return Invoke-Native -FilePath 'git' -ArgumentList $all -GitEnv -Capture }
         return Invoke-Native -FilePath 'git' -ArgumentList $all -GitEnv
     }
@@ -474,7 +498,11 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         $dir = [IO.Path]::Combine($S.InstallDir, $ConsoleCloneName)
         $next = "$dir.new"
         if (-not (Test-CloneRef $GitRef)) { Exit-Install "Not a git ref the Console can be cloned at: $GitRef" }
-        if ([IO.Directory]::Exists($next)) { Remove-Item -LiteralPath $next -Recurse -Force }
+        # A link would be followed by Remove-Item in Windows PowerShell 5.1, deleting what it points at.
+        foreach ($path in @($dir, $next)) {
+            if ((Get-PathKind $path).Kind -eq 'link') { Exit-Install "$path is a symbolic link or junction. Remove the link (not what it points at) and run this again." }
+        }
+        if (Test-Path -LiteralPath $next) { Remove-Item -LiteralPath $next -Recurse -Force }
         $init = Invoke-Git @('init', '-q', '--template=', $next) -Capture
         if ($init.ExitCode -ne 0) { Exit-Install "git could not make ${next}: $($init.Errors.Trim())" }
         $fetch = Invoke-Git @('-C', $next, 'fetch', '-q', '--depth', '1', '--no-tags', $ConsoleGitUrl, $GitRef) -Capture
@@ -487,7 +515,12 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
             Exit-Install "The Console at $GitRef could not be checked out: $($checkout.Errors.Trim())"
         }
-        $commit = (Invoke-Git @('-C', $next, 'rev-parse', 'HEAD') -Capture).Output.Trim()
+        $revParse = Invoke-Git @('-C', $next, 'rev-parse', 'HEAD') -Capture
+        $commit = $revParse.Output.Trim()
+        if ($revParse.ExitCode -ne 0 -or $commit -cnotmatch '\A[0-9a-f]{40}\z') {
+            Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
+            Exit-Install "The Console at $GitRef was fetched, but git could not say which commit it is."
+        }
         foreach ($need in @('Dockerfile', 'mindstone/librechat.yaml', 'mindstone/.env.example')) {
             if (-not [IO.File]::Exists([IO.Path]::Combine($next, $need))) {
                 Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
@@ -499,7 +532,14 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             Remove-Item -LiteralPath $next -Recurse -Force -ErrorAction SilentlyContinue
             Exit-Install "$dir could not be replaced (a folder you can't delete?). Remove it and run this again."
         }
-        Move-Item -LiteralPath $next -Destination $dir
+        # Right after a clone, Windows Defender or the search indexer can still hold its files open, and
+        # renaming the folder fails until they let go: try again for about half a minute.
+        for ($attempt = 1; $true; $attempt++) {
+            try { Move-Item -LiteralPath $next -Destination $dir -ErrorAction Stop; break } catch {
+                if ($attempt -ge 15) { Exit-Install "The new clone $next could not be renamed to ${dir}: $($_.Exception.Message). Run this again in a minute." }
+                Start-Sleep -Seconds 2
+            }
+        }
         if ((Invoke-Git @('-C', $dir, 'rev-parse', 'HEAD') -Capture).Output.Trim() -ne $commit) { Exit-Install "The Console's clone in $dir is not at $commit." }
         return $commit
     }
@@ -979,7 +1019,10 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # The Console: cloned at its ref (#264), unless .env holds a build context of your own (set by hand).
         $consoleCloneDir = [IO.Path]::Combine($S.InstallDir, $ConsoleCloneName)
         $consoleOtherContext = Get-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT'
-        if ($consoleOtherContext -and (Test-SamePath $consoleOtherContext $consoleCloneDir)) { $consoleOtherContext = '' }
+        if ($consoleOtherContext) {
+            $normal = { param([string]$Path) try { [IO.Path]::GetFullPath($Path.Replace('/', [IO.Path]::DirectorySeparatorChar)) } catch { $Path } }
+            if (Test-SamePath (& $normal $consoleOtherContext) (& $normal $consoleCloneDir)) { $consoleOtherContext = '' }
+        }
         $consoleClone = -not $consoleOtherContext
         if ($consoleClone) {
             $gitVersion = $null
@@ -988,8 +1031,9 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
                 Exit-Install 'git is required: the Console is cloned at its ref and built locally. Install Git for Windows (winget install --id Git.Git -e), open a new PowerShell, and run this again.'
             }
             if (-not (Test-CloneRef $consoleGitRef)) { Exit-Install "Not a git ref the Console can be cloned at: $consoleGitRef" }
-            # Compose reads the build context from .env: these characters would be misread there.
-            if ($consoleCloneDir -match '[#$"''`\r\n]') { Exit-Install "${consoleCloneDir}: the install folder's path can't hold # `$ quotes or a backtick for the Console to be built there. Choose another -Dir." }
+            # Compose reads the build context from .env, unquoted: there $ starts a variable and a # after a
+            # space starts a comment. Quotes and backticks are read as they are.
+            if ($consoleCloneDir -match '[#$\r\n]') { Exit-Install "${consoleCloneDir}: the install folder's path can't hold # or `$ for the Console to be built there (Compose would misread it in .env). Choose another -Dir." }
         }
         # The address the gateway container uses for Ollama.
         if ($gatewayOllamaUrl -cnotmatch '\Ahttps?://[^/\s]+(/\S*)?\z') { Exit-Install "Not an http(s) URL for Ollama: $gatewayOllamaUrl" }
@@ -1135,6 +1179,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
             Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $consoleCloneDir
             Write-EnvValue $S.EnvFile 'CONSOLE_COMMIT' $consoleCommit
+        } else {
+            Clear-EnvValue $S.EnvFile 'CONSOLE_COMMIT'
         }
 
         # ---------------------------------------------------------------------
@@ -1142,8 +1188,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-InstallLog "Downloading the stack's files..."
         Save-Download "$RawMsa/$agentGitRef/deploy/docker/compose.yml" ([IO.Path]::Combine($S.InstallDir, 'compose.yml'))
         if ($consoleClone) {
-            Copy-Item -LiteralPath ([IO.Path]::Combine([IO.Path]::Combine($consoleCloneDir, 'mindstone'), 'librechat.yaml')) -Destination ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml')) -Force
-            Copy-Item -LiteralPath ([IO.Path]::Combine([IO.Path]::Combine($consoleCloneDir, 'mindstone'), '.env.example')) -Destination ([IO.Path]::Combine($S.InstallDir, 'console.env.example')) -Force
+            Save-Bytes ([IO.File]::ReadAllBytes([IO.Path]::Combine([IO.Path]::Combine($consoleCloneDir, 'mindstone'), 'librechat.yaml'))) ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml'))
+            Save-Bytes ([IO.File]::ReadAllBytes([IO.Path]::Combine([IO.Path]::Combine($consoleCloneDir, 'mindstone'), '.env.example'))) ([IO.Path]::Combine($S.InstallDir, 'console.env.example'))
         } else {
             Save-Download "$RawConsole/$consoleGitRef/mindstone/librechat.yaml" ([IO.Path]::Combine($S.InstallDir, 'librechat.yaml'))
             Save-Download "$RawConsole/$consoleGitRef/mindstone/.env.example" ([IO.Path]::Combine($S.InstallDir, 'console.env.example'))
