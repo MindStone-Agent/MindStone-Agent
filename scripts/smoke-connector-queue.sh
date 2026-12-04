@@ -501,7 +501,7 @@ if (!store.undoApproval(a.id, a.decidedAt)) process.exit(1);'
 rm -f "${QUEUE_LOCK}"
 wait "${recheck_pid}" 2>/dev/null || true
 [[ "$(queued SYNTHETIC-DRAFT-RECHECK)" == "0" ]] || { echo "a repair queued an approval that was undone while it waited: $(cat "${TEMP_RUNTIME}/recheck.log")" >&2; exit 1; }
-grep -q "changed while it was being queued" "${TEMP_RUNTIME}/recheck.log" || { echo "expected the repair to say the approval changed: $(cat "${TEMP_RUNTIME}/recheck.log")" >&2; exit 1; }
+grep -q "while it was being queued; nothing was queued" "${TEMP_RUNTIME}/recheck.log" || { echo "expected the repair to say the approval changed: $(cat "${TEMP_RUNTIME}/recheck.log")" >&2; exit 1; }
 # A pending action that somehow has a queued send (a lost update) can't be "rejected" as if nothing were sent.
 LOST_ID="$(propose SYNTHETIC-DRAFT-LOSTUPDATE)"
 queue_raw "${LOST_ID}" SYNTHETIC-DRAFT-LOSTUPDATE
@@ -536,6 +536,26 @@ grep -q "already rejected" <<<"${race_out}" || { echo "expected an 'already reje
 [[ "$(queued SYNTHETIC-DRAFT-RACE)" == "0" ]] || { echo "a draft the owner rejected was queued for sending" >&2; exit 1; }
 [[ "$(status_of "${RACE_ID}")" == "rejected" ]] || { echo "the rejection should stand" >&2; exit 1; }
 echo "CLI approve assertions passed"
+
+# The first approve re-checks the approval under the queue lock too (#91): an approval that changes
+# while it waits for the lock (here written straight into the store) means nothing is queued.
+RACE3_ID="$(propose SYNTHETIC-DRAFT-RACE3)"
+printf 'held-by-smoke' > "${QUEUE_LOCK}"
+( for _ in $(seq 1 16); do touch "${QUEUE_LOCK}" 2>/dev/null; sleep 0.5; done ) &
+toucher_pid=$!
+${MS} approvals approve "${RACE3_ID}" --yes >"${TEMP_RUNTIME}/race3.log" 2>&1 &
+race3_pid=$!
+for _ in $(seq 1 40); do [[ "$(status_of "${RACE3_ID}")" == approved ]] && break; sleep 0.1; done
+[[ "$(status_of "${RACE3_ID}")" == approved ]] || { echo "control: the approve never recorded its decision while the queue was locked" >&2; exit 1; }
+ACTIONS_FILE="${TEMP_RUNTIME}/mindstone/approvals/actions.json" ID="${RACE3_ID}" node -e '
+const fs = require("fs"); const f = JSON.parse(fs.readFileSync(process.env.ACTIONS_FILE, "utf8"));
+const a = f.actions.find((x) => x.id === process.env.ID); a.status = "rejected"; delete a.queueState; delete a.queuingBy;
+fs.writeFileSync(process.env.ACTIONS_FILE, JSON.stringify(f, null, 2));'
+kill "${toucher_pid}" 2>/dev/null || true; wait "${toucher_pid}" 2>/dev/null || true
+rm -f "${QUEUE_LOCK}"
+wait "${race3_pid}" 2>/dev/null || true
+[[ "$(queued SYNTHETIC-DRAFT-RACE3)" == "0" ]] || { echo "an approve queued a send that changed while it waited: $(cat "${TEMP_RUNTIME}/race3.log")" >&2; exit 1; }
+grep -q "while it was being queued; nothing was queued" "${TEMP_RUNTIME}/race3.log" || { echo "expected the approve to say the approval changed: $(cat "${TEMP_RUNTIME}/race3.log")" >&2; exit 1; }
 
 # --- 4. Gateway: failed and empty runs post nothing ---
 node <<'NODE'
@@ -637,5 +657,51 @@ kill -TERM "${gateway_pid}" 2>/dev/null; wait "${gateway_pid}" 2>/dev/null || tr
 chmod 600 "${SPOOL_DIR}/queue.json"
 [[ "$(grep -c "could not queue a reply (attempt 1)" "${TEMP_RUNTIME}/gateway.log")" -ge 3 ]] || { echo "each refused reply should be logged" >&2; tail -20 "${TEMP_RUNTIME}/gateway.log" >&2; exit 1; }
 [[ "$(grep -c "was LOST: the gateway stopped" "${TEMP_RUNTIME}/gateway.log")" -ge 2 ]] || { echo "replies waiting at shutdown should be logged as LOST" >&2; tail -20 "${TEMP_RUNTIME}/gateway.log" >&2; exit 1; }
+
+# A reply queued on a retry is the queue's from then on: a stop while it is being sent does not log
+# it as LOST (it is still queued and goes out on restart, so a manual re-send would double it) (#91).
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" PROJECT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { chmodSync } from "node:fs";
+import { ConnectorDeliveryQueue } from "./packages/mindstone-core/src/index.ts";
+import { enqueueConnectorReply, stopConfiguredConnectors } from "./packages/mindstone-gateway/src/index.ts";
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const logged: string[] = [];
+const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => { logged.push(String(chunk)); return (write as (...a: unknown[]) => boolean)(chunk, ...rest); }) as typeof process.stderr.write;
+const running = { connectorId: "lost-unit", handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
+const queue = new ConnectorDeliveryQueue("lost-unit");
+queue.enqueue({ text: "seed", chatId: "c" });
+// The first attempt is refused (the queue can't be read); the retry, 150 ms later, is accepted.
+chmodSync(queue.path, 0o000);
+let draining = false;
+const never = new Promise<void>(() => undefined);
+const first = enqueueConnectorReply("lost-unit", { text: "queued on the retry", chatId: "c" }, running as never, () => { draining = true; return never; }, [150]);
+assert.equal(first, undefined, "the refused first attempt should not return the queue");
+await sleep(50);
+chmodSync(queue.path, 0o600);
+for (let i = 0; i < 60 && !draining; i += 1) await sleep(25);
+assert.equal(draining, true, "control: the retry never queued the reply and started the send");
+assert.equal(queue.pending().filter((entry) => entry.message.text === "queued on the retry").length, 1, "control: the reply is not in the queue");
+await stopConfiguredConnectors();
+const lost = logged.filter((line) => line.includes("was LOST"));
+assert.deepEqual(lost, [], "a reply that is queued and being sent was logged as LOST at stop: " + lost.join(" | "));
+// A reply still waiting for its retry at stop is lost, and said so.
+chmodSync(queue.path, 0o000);
+enqueueConnectorReply("lost-unit", { text: "never queued", chatId: "c" }, running as never, () => never, [60_000]);
+await stopConfiguredConnectors();
+chmodSync(queue.path, 0o600);
+assert.equal(logged.filter((line) => line.includes("was LOST: the gateway stopped")).length, 1, "a reply still waiting to be queued at stop should be logged as LOST once");
+// A reply whose retry was refused too is still waiting, so a stop says it is lost.
+chmodSync(queue.path, 0o000);
+enqueueConnectorReply("lost-unit", { text: "refused twice", chatId: "c2" }, running as never, () => never, [50, 60_000]);
+for (let i = 0; i < 80 && !logged.some((line) => line.includes("could not queue a reply (attempt 2)")); i += 1) await sleep(25);
+assert.ok(logged.some((line) => line.includes("could not queue a reply (attempt 2)")), "control: the retry was never refused");
+await stopConfiguredConnectors();
+chmodSync(queue.path, 0o600);
+assert.equal(logged.filter((line) => line.includes("was LOST: the gateway stopped")).length, 2, "a reply whose retry was refused should be logged as LOST at stop");
+console.log("reply retry checks passed");
+process.exit(0);
+TS
 
 echo "Connector queue smoke test passed."

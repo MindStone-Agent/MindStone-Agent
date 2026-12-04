@@ -266,7 +266,9 @@ export function approveProposedAction(
   if (repair && queueTarget) {
     const { queued, refused } = new ConnectorDeliveryQueue(queueTarget.connectorId).enqueueForApproval(queueTarget.message, action.id, {
       now: now(),
-      // Re-read under the queue lock: still approved, still "queuing", same decision.
+      // Re-read under the queue lock: still approved, still "queuing", same decision. A backstop: with
+      // the approvals lock (#76) no command changes an approval while its approve waits here, so this
+      // refuses only a record edited by hand or one that can't be read.
       stillApproved: () => {
         const current = store.get(action.id);
         return current?.status === "approved" && current.queueState === "queuing" && current.decidedAt === action.decidedAt;
@@ -274,7 +276,7 @@ export function approveProposedAction(
     });
     if (refused) {
       throw new ApprovalActionError(
-        `${action.id} changed while it was being queued (undone or decided again); nothing was queued. Check it with mindstone approvals show ${action.id}`,
+        `${action.id} changed or could not be read while it was being queued; nothing was queued. If mindstone approvals show ${action.id} still says approved, approve it again to queue it`,
         "changed",
         409,
       );
@@ -293,8 +295,19 @@ export function approveProposedAction(
       queuingBy: { pid: process.pid, host: hostname() },
     });
     const queue = new ConnectorDeliveryQueue(target.connectorId);
+    let refused = false;
     try {
-      queue.enqueueForApproval(target.message, action.id, { now: now() });
+      // Re-read under the queue lock, as a repair does: still this approval, still "queuing". An
+      // approval undone or decided again while this one waited for the lock queues nothing (#91).
+      refused = Boolean(
+        queue.enqueueForApproval(target.message, action.id, {
+          now: now(),
+          stillApproved: () => {
+            const current = store.get(decided.id);
+            return current?.status === "approved" && current.queueState === "queuing" && current.decidedAt === decided.decidedAt;
+          },
+        }).refused,
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       let undone = false;
@@ -319,6 +332,14 @@ export function approveProposedAction(
         undone
           ? "the connector's delivery queue is busy or unreadable; the action is pending again, approve it once the queue is free"
           : "the connector's delivery queue is busy or unreadable, and the approval could not be undone (it changed meanwhile); check the action",
+      );
+    }
+    if (refused) {
+      throw new ApprovalActionError(
+        `${action.id} changed or could not be read while it was being queued; nothing was queued. If mindstone approvals show ${action.id} still says approved, approve it again to queue it`,
+        "changed",
+        409,
+        `${action.id} changed or could not be read while it was being queued; nothing was queued. If it still shows as approved, approve it again to queue it`,
       );
     }
     store.markQueued(decided.id, decided.decidedAt);
