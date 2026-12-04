@@ -344,9 +344,9 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   // Which agents a regular Console user may address by name (#137).
   const nonOwnerAgents: unknown = config?.routing?.nonOwnerAgents;
   if (nonOwnerAgents === undefined) {
-    check(checks, "info", "routing.nonOwnerAgents", "Regular users can address every agent", "narrow this with routing.nonOwnerAgents, a list of agent ids; the default agent is always allowed");
+    check(checks, "info", "routing.nonOwnerAgents", "Regular users can address every agent", "narrow this with routing.nonOwnerAgents, a list of agent ids; the agent with the id \"default\" is always allowed");
   } else if (!Array.isArray(nonOwnerAgents) || nonOwnerAgents.some((id) => typeof id !== "string")) {
-    check(checks, "fail", "routing.nonOwnerAgents", "routing.nonOwnerAgents is a list of agent ids", "it is not a list of names, so regular users are limited to the default agent");
+    check(checks, "fail", "routing.nonOwnerAgents", "routing.nonOwnerAgents is not a list of agent ids", "so regular users are limited to the agent with the id \"default\"");
   } else {
     const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
     const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");

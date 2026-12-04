@@ -51,7 +51,7 @@ config() {
   DEFAULT_MODEL="$1" AGENT_MODEL="${2:-}" ROUTING_MODE="${3:-pi-session}" node -e '
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
-c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true } } };
+c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true }, responses: { enabled: true } } };
 c.routing = { mode: process.env.ROUTING_MODE, defaultAgentId: "default", pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 if (process.env.DEFAULT_MODEL !== "none") c.routing.defaultModel = process.env.DEFAULT_MODEL;
 c.memory = { ...(c.memory ?? {}), autoRecall: false };
@@ -155,6 +155,12 @@ expect "$(chat user mindstone/research d2)" BETA-ANSWERED "with an empty list, a
 expect "$(chat admin mindstone/research d3)" ALPHA-ANSWERED "the owner is not limited by the list"
 [[ "$(models user)" != *'"mindstone/research"'* && "$(models user)" == *'"mindstone/default"'* ]] || { echo "a non-owner's model list should hold the default agent and not the research agent: $(models user)" >&2; exit 1; }
 [[ "$(models admin)" == *'"mindstone/research"'* && "$(models)" == *'"mindstone/research"'* ]] || { echo "the owner's model list should hold every agent" >&2; exit 1; }
+# The same on the other doors: a streamed chat, the Responses API; and by role: blank or unknown is a regular user, admin in any case is the owner.
+as_user() { curl -s -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H "x-mindstone-conversation-id: $1" -d "$2" "${BASE}$3"; }
+expect "$(as_user d2s '{"model":"mindstone/research","stream":true,"messages":[{"role":"user","content":"which model answers?"}]}' /v1/chat/completions)" BETA-ANSWERED "a streamed non-owner chat naming the research agent should get the default agent"
+expect "$(as_user d2r '{"model":"mindstone/research","input":"which model answers?"}' /v1/responses)" BETA-ANSWERED "a non-owner on the Responses API naming the research agent should get the default agent"
+[[ "$(curl -s -H "Authorization: Bearer model-selection-smoke-token" -H 'x-mindstone-user-role;' "${BASE}/v1/models")" != *'"mindstone/research"'* ]] || { echo "a blank role should get the non-owner model list" >&2; exit 1; }
+[[ "$(models member)" != *'"mindstone/research"'* && "$(models ADMIN)" == *'"mindstone/research"'* ]] || { echo "an unknown role is a non-owner, and admin in any case is the owner" >&2; exit 1; }
 expect "$(doctor)" "Regular users can address only the agents an admin listed" "the doctor should state the limit"
 allow '["research","nobody"]'
 expect "$(chat user mindstone/research d4)" ALPHA-ANSWERED "a listed agent should answer a non-owner"
@@ -162,6 +168,10 @@ expect "$(chat user mindstone/default d5)" BETA-ANSWERED "the default agent is a
 expect "$(doctor)" "not configured as agents: nobody" "the doctor should name a listed id that is not an agent"
 allow '"research"'
 expect "$(chat user mindstone/research d6)" BETA-ANSWERED "a value that is not a list limits a non-owner to the default agent"
+expect "$(doctor)" "routing.nonOwnerAgents is not a list of agent ids" "the doctor should say the value is not a list"
+allow '[1,"research"]'
+expect "$(chat user mindstone/research d7)" BETA-ANSWERED "a list with an entry that is not a name limits a non-owner to the default agent"
+expect "$(doctor)" "routing.nonOwnerAgents is not a list of agent ids" "the doctor should say a list with an entry that is not a name is not a list of ids"
 allow unset
 # 6. Routing mode "pi" (the Pi provider) follows the same rules.
 config "beta/stub-model" "" pi

@@ -980,15 +980,17 @@ export function agentIdFromModel(config: MindStoneConfig | undefined, model: str
 
 /**
  * Whether a turn of this audience may address this agent by name (#137). The
- * owner may address any. Anyone else may address every agent until an admin
- * sets `routing.nonOwnerAgents`; then only the agents it lists, and `default`.
- * A value that is not a list of names limits them to `default`.
+ * owner may address any. A Console user who is not an admin may address every
+ * agent until an admin sets `routing.nonOwnerAgents`; then only the agents it
+ * lists, and the agent with the id `default`. A value that is not a list of
+ * names limits them to `default`. An App Engine run is not asked here: its
+ * agent is the one in its URL, chosen by the app that holds the service token.
  */
 function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, audience: RouteAudience): boolean {
   if (audience === "owner" || agentId === "default") return true;
   const allowed: unknown = config?.routing?.nonOwnerAgents;
   if (allowed === undefined) return true;
-  return Array.isArray(allowed) && allowed.includes(agentId);
+  return Array.isArray(allowed) && allowed.every((id) => typeof id === "string") && allowed.includes(agentId);
 }
 
 /**
@@ -1202,8 +1204,6 @@ async function awaitRecallIndex(ms = 5_000): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-/** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
- *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
 /** Whose request this is, by the role the Console forwards: no role header is the owner's own client; an empty or unknown role is not the owner. */
 function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
   const forwarded = forwardedUser(req);
@@ -1211,6 +1211,8 @@ function requestAudience(req: IncomingMessage): "owner" | "non_owner" {
   return req.headers["x-mindstone-user-role"] !== undefined ? "non_owner" : "owner";
 }
 
+/** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
+ *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
 function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string } {
   const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
   return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id") };
