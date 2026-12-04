@@ -46,6 +46,17 @@ URL="http://127.0.0.1:${GATEWAY_PORT}"
 STUB_LOG="${TEMP_RUNTIME}/stub.log"
 mkdir -p "${TEMP_RUNTIME}/stub-pi-agent" "${TEMP_RUNTIME}/work"
 fail() { echo "FAIL: $*" >&2; tail -n 20 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
+# An extension that loads slowly while <runtime>/slow-load exists, and says when it was reached: by
+# then the session is open and the model has not been asked. It does nothing else.
+cat >"${TEMP_RUNTIME}/slow-load.ts" <<'TS'
+import { existsSync, writeFileSync } from "node:fs";
+export default async function () {
+  const flag = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/slow-load";
+  if (!existsSync(flag)) return;
+  writeFileSync(flag + ".reached", "");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+}
+TS
 
 # The rules on their own.
 node --input-type=module <<'JS' || fail "the rewind rules"
@@ -146,6 +157,23 @@ applied = rewindPiSession(m, { keptUserHashes: kept2, userHashes: [ph("three")],
 applied.settle();
 is("applied: a callback that throws", [shown(applied), m.calls], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"]]);
 for (const notARequest of [undefined, "x", [ph("three")], { userHashes: "x", keptUserHashes: kept2 }, { userHashes: [ph("three")] }, { userHashes: [ph("three")], keptUserHashes: "x" }, { userHashes: ["three"], keptUserHashes: kept2 }, { userHashes: [ph("three")], keptUserHashes: ["one", "two"] }, { userHashes: [ph("three"), 2], keptUserHashes: kept2 }]) { m = manager(branch); is("applied: not a rewind request", [shown(rewindPiSession(m, notARequest)), m.calls], [{ rewound: false, droppedUserTurns: 0 }, []]); }
+// The caller is told the turn is in the session when the rewind stands, when the session did not match
+// and the model was asked, and when the session could not be put back; not when it was put back.
+{
+  const tell = () => { const seen = []; return { seen, request: (extra = {}) => ({ keptUserHashes: kept2, userHashes: [ph("three")], onTurnInSession: () => seen.push("in"), ...extra }) }; };
+  let t = tell(); let r = rewindPiSession(manager(branch), t.request()); r.settle(); r.asked(); r.undo();
+  is("told: the rewind stood", t.seen, ["in"]);
+  t = tell(); r = rewindPiSession(manager(branch), t.request()); r.asked(); is("told: not before the turn ends", t.seen, []); r.undo(); r.asked();
+  is("told: put back", t.seen, []);
+  t = tell(); const broken = manager(branch); broken.appendCustomEntry = () => { throw new Error("disk"); };
+  r = rewindPiSession(broken, t.request(), () => { throw new Error("no file"); }); is("told: not before the put-back is tried", t.seen, []); r.undo();
+  is("told: could not be put back", t.seen, ["in"]);
+  t = tell(); r = rewindPiSession(manager(branch), t.request({ keptUserHashes: [ph("other"), ph("two")] }));
+  is("told: a session that did not match, before the model is asked", [shown(r), t.seen], [{ rewound: false, droppedUserTurns: 0 }, []]);
+  r.settle(); r.undo(); is("told: a session that did not match, turn ended without the model being asked", t.seen, []);
+  r.asked(); r.asked(); is("told: a session that did not match, once the model was asked", t.seen, ["in"]);
+  t = tell(); r = rewindPiSession(manager(branch), "not a request"); r.asked(); r.settle(); is("told: not a rewind request", t.seen, []);
+}
 // A request body can't carry the gateway's own keys.
 is("body metadata", requestBodyMetadata({ model: "m", __mindstoneRewind: { userHashes: [] }, __mindstoneFinalTextOnly: true, agentId: "a" }), { model: "m", agentId: "a" });
 is("no body metadata", requestBodyMetadata("x"), undefined);
@@ -160,7 +188,7 @@ p = root / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": [], "noExtensions": True, "additionalExtensionPaths": [str(root / "slow-load.ts")], "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
@@ -282,6 +310,34 @@ const aMore = A(t.reply);
 // (Known limit, the same one: a session the client has left behind is never moved.)
 t = await turn("regenerate on the older branch", "conv-a", [u1, a1, u2, a2, u3, a3, U("One more.")]);
 expect("a regenerate on a branch the session is not on takes nothing back", t.saw, [u1, a1, u2e, a2e, U("One more."), aMore, U("One more.")]);
+// It was asked on top of the session, so it is in the session, and it is recorded like any turn: the
+// record holds this reply.
+{
+  const { createHash } = await import("node:crypto");
+  const replyHash = createHash("sha256").update(t.reply.trim()).digest("hex");
+  const dir = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/console/paths";
+  if (!fs.readdirSync(dir).some((name) => fs.readFileSync(dir + "/" + name, "utf8").includes(replyHash))) fail("a turn asked on top of a session that did not match was not recorded");
+}
+// An edit of that turn whose client goes away once the session is open and before the model is asked
+// (the extension holds that moment open): nothing was taken back and nothing was asked, so the turn is
+// not in the session, and nothing is recorded.
+{
+  const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+  const recorded = () => fs.readdirSync(root + "/mindstone/console/paths").sort().map((name) => fs.readFileSync(root + "/mindstone/console/paths/" + name, "utf8")).join("\n");
+  const ended = () => fs.readdirSync(root + "/mindstone/transcripts").map((name) => (fs.readFileSync(root + "/mindstone/transcripts/" + name, "utf8").match(/"event": ?"routing_failed"/g) || []).length).reduce((a, b) => a + b, 0);
+  const before = recorded(), asked = calls(), endedBefore = ended();
+  fs.writeFileSync(root + "/slow-load", "");
+  const gone = new AbortController();
+  const pending = turn("an edit the client leaves before the model is asked", "conv-a", [u1, a1, u2, a2, u3, a3, U("Another.")], { signal: gone.signal }).then(() => "answered", () => "gone");
+  for (let i = 0; !fs.existsSync(root + "/slow-load.reached"); i += 1) { if (i > 200) fail("control: the session was never opened for the edit the client leaves"); await sleep(50); }
+  gone.abort();
+  if (await pending !== "gone") fail("control: the edit was answered before the client went away");
+  for (let i = 0; ended() === endedBefore; i += 1) { if (i > 200) fail("control: the run of the edit the client left never ended"); await sleep(50); }
+  await sleep(300);
+  fs.rmSync(root + "/slow-load"); fs.rmSync(root + "/slow-load.reached");
+  if (calls() !== asked) fail("control: the model was asked for an edit whose client left before that");
+  if (recorded() !== before) fail("an edit stopped before the model was asked, on a session that did not match, was recorded");
+}
 
 // --- Conversation F: regenerate the first reply.
 const f1 = U("Name a colour.");
@@ -498,10 +554,11 @@ REWINDS="$(grep -rl '"event":"conversation_rewound"\|"event": "conversation_rewo
 EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conversation_rewound' {} + 2>/dev/null | grep -c '"role": \?"event"' || true)"
 # regenerate, edit, first reply, a regenerate tried again, a failed turn dropped, a failed turn sent again
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
-# and its regenerate, the turn after two failed ones.
+# and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
+# its regenerate.
 [[ "${EVENTS}" == "16" ]] || fail "expected 16 rewinds in the transcripts (the stopped streamed regenerate stands), found ${EVENTS}"
 [[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "16" ]] || fail "expected 16 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
-[[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "3" ]] || fail "expected 3 stops in the gateway log"
+[[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "4" ]] || fail "expected 4 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
 grep -q 'conversation taken back 1 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log does not say a conversation was taken back"

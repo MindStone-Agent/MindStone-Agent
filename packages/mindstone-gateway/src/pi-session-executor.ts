@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ReplyStreamFilter, neutralizeProviderPayload } from "@mindstone-agent/core";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -28,8 +28,8 @@ export type PiSessionResourceLoaderOptions = {
 
 /** Every Pi built-in tool name (vendor/pi coding-agent src/core/tools/index.ts, allToolNames). */
 export const PI_BUILTIN_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"] as const;
-/** The built-ins `builtinTools` can re-enable: Pi's default active set (sdk.ts defaultActiveToolNames). */
-export const PI_ENABLEABLE_BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write"] as const;
+/** The built-ins `builtinTools` can re-enable: Pi's default active set, defined once in core. */
+export { PI_ENABLEABLE_BUILTIN_TOOL_NAMES };
 
 /**
  * Pi built-in tools to exclude from a session. Built-ins are off unless named in `builtinTools`,
@@ -43,8 +43,7 @@ export function piSessionExcludedBuiltinTools(builtinTools?: unknown): string[] 
 
 /** The built-ins actually enabled: known, enableable names only. Anything else (a non-array, a typo) enables nothing. */
 export function piSessionEnabledBuiltinTools(builtinTools?: unknown): string[] {
-  if (!Array.isArray(builtinTools)) return [];
-  return builtinTools.filter((name): name is string => (PI_ENABLEABLE_BUILTIN_TOOL_NAMES as readonly string[]).includes(name as string));
+  return enabledPiBuiltinTools(builtinTools);
 }
 
 type PiToolInfoLike = { name: string; sourceInfo?: { source?: string; path?: string } };
@@ -81,8 +80,18 @@ export type PiSessionExecutorOptions = PiSessionResourceLoaderOptions & {
   cwd?: string;
   defaultProvider?: string;
   defaultModel?: string;
-  /** Pi built-in tools to enable. Defaults to none; see piSessionExcludedBuiltinTools. */
+  /**
+   * Pi built-in tools to enable. Defaults to none; see piSessionExcludedBuiltinTools. The caller picks the
+   * setting for its surface (#49): routing.pi.builtinTools for the local terminal, routing.pi.gatewayBuiltinTools
+   * for turns the gateway runs.
+   */
   builtinTools?: unknown;
+  /**
+   * Load Pi project resources from the working directory's `.pi` folder (the terminal passes
+   * routing.pi.trustProjectResources; the gateway never sets it). Anything but true leaves them out (#49).
+   * Context files (AGENTS.md, CLAUDE.md) are not covered: noContextFiles controls those.
+   */
+  trustProjectResources?: unknown;
   /**
    * False when the turn is not the owner's (#61). The tools statement tells an owner with no tools where
    * tools are set up, and anyone else to ask an administrator. Unset means the owner: the CLI and the
@@ -202,7 +211,7 @@ type PiSessionModules = {
   DefaultResourceLoader: new (options: Record<string, unknown>) => PiResourceLoader;
   ModelRegistry: new (runtime: PiModelRuntime) => PiRegistry;
   SessionManager: { open(path: string, sessionDir?: string, cwdOverride?: string): unknown };
-  SettingsManager: { create(cwd?: string, agentDir?: string): unknown };
+  SettingsManager: { create(cwd?: string, agentDir?: string, options?: { projectTrusted?: boolean }): unknown };
 };
 
 type PiAgentMessage = {
@@ -805,8 +814,13 @@ export const PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY = "__mindstoneFinalTextOnly
  * every user message the conversation held, as `piSessionUserTextHash`
  * values, oldest first: the ones that stay and the ones taken back. The
  * session moves only if those are exactly the user messages it holds.
- * `onRewound` is called once the turn that follows has been answered;
- * `onPutBack` when it was not, and the session is back where it was.
+ * `onRewound` is called once the turn that follows has been answered.
+ * `onTurnInSession` is called when this turn's message is in the session when
+ * the turn ends: the rewind stood, or the session did not match and the turn
+ * was asked on top of it, or the session could not be put back. It is not
+ * called when the session was put back to where it was, nor when the request
+ * never got as far as the session. The caller keeps its record of the
+ * conversation in step with the session by this call alone.
  */
 export const PI_SESSION_REWIND_METADATA_KEY = "__mindstoneRewind";
 
@@ -814,8 +828,7 @@ export type PiSessionRewindRequest = {
   keptUserHashes: string[];
   userHashes: string[];
   onRewound?: (droppedUserTurns: number) => void;
-  /** Called when the turn was not answered and the session has been put back to where it was: nothing of this turn is left in it. */
-  onPutBack?: () => void;
+  onTurnInSession?: () => void;
 };
 
 /** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
@@ -861,6 +874,8 @@ export type PiSessionRewind = {
    * it was, so the turns that were taken back are in the conversation again.
    */
   undo(): void;
+  /** The turn's message was handed to the session. Matters when nothing was rewound: the message is then on top of what the session held (unless an extension took the text, which the caller is not told apart from). */
+  asked(): void;
 };
 
 /**
@@ -871,7 +886,7 @@ export type PiSessionRewind = {
  * what is loaded, and with them the place to go back to).
  */
 export function rewindPiSession(sessionManager: unknown, request: unknown, reopen?: () => unknown): PiSessionRewind {
-  const none: PiSessionRewind = { rewound: false, droppedUserTurns: 0, settle: () => undefined, undo: () => undefined };
+  const none: PiSessionRewind = { rewound: false, droppedUserTurns: 0, settle: () => undefined, undo: () => undefined, asked: () => undefined };
   const wanted = request as PiSessionRewindRequest | undefined;
   if (typeof wanted !== "object" || wanted === null || !Array.isArray(wanted.userHashes) || !Array.isArray(wanted.keptUserHashes)) return none;
   const hashes = (list: unknown[]) => list.every((item) => typeof item === "string" && /^[0-9a-f]{64}$/.test(item));
@@ -879,7 +894,18 @@ export function rewindPiSession(sessionManager: unknown, request: unknown, reope
   const manager = sessionManager as PiSessionRewindManager;
   if (typeof manager.getBranch !== "function" || typeof manager.branch !== "function" || typeof manager.resetLeaf !== "function") return none;
   const point = piSessionRewindPoint(manager.getBranch(), wanted.keptUserHashes, wanted.userHashes);
-  if (!point.rewind) return none;
+  let told = false;
+  const turnInSession = (): void => {
+    if (told) return;
+    told = true;
+    try {
+      wanted.onTurnInSession?.();
+    } catch {
+      // Being told is a courtesy.
+    }
+  };
+  // The session holds something else: it stays as it is, and the turn is asked on top of it.
+  if (!point.rewind) return { ...none, asked: turnInSession };
   const previousLeafId = typeof manager.getLeafId === "function" ? manager.getLeafId() : null;
   if (point.leafId === null) manager.resetLeaf();
   else manager.branch(point.leafId);
@@ -887,9 +913,11 @@ export function rewindPiSession(sessionManager: unknown, request: unknown, reope
   return {
     rewound: true,
     droppedUserTurns: point.droppedUserTurns,
+    asked: () => undefined,
     settle() {
       if (done) return;
       done = true;
+      turnInSession();
       if (typeof wanted.onRewound !== "function") return;
       try {
         wanted.onRewound(point.droppedUserTurns);
@@ -902,7 +930,10 @@ export function rewindPiSession(sessionManager: unknown, request: unknown, reope
       done = true;
       // The session file's last entry is where it continues from when it is opened again: an entry
       // added at the old place puts the conversation back there.
-      if (typeof previousLeafId !== "string") return;
+      if (typeof previousLeafId !== "string") {
+        turnInSession();
+        return;
+      }
       const putBack = (target: PiSessionRewindManager | undefined): boolean => {
         if (!target || typeof target.branch !== "function" || typeof target.appendCustomEntry !== "function") return false;
         try {
@@ -919,16 +950,10 @@ export function rewindPiSession(sessionManager: unknown, request: unknown, reope
       } catch {
         fresh = undefined;
       }
-      if (putBack(fresh) || putBack(manager)) {
-        try {
-          wanted.onPutBack?.();
-        } catch {
-          // Being told is a courtesy.
-        }
-        return;
-      }
+      if (putBack(fresh) || putBack(manager)) return;
       // The session stays on the new branch, without the turns that were taken back. Said, because
-      // the client still shows them.
+      // the client still shows them; and the caller is told the turn is in the session.
+      turnInSession();
       console.warn("[mindstone] [chat] a regenerate or edit was not answered and the session could not be put back to where it was");
     },
   };
@@ -1168,6 +1193,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   readonly #resourceOptions: PiSessionResourceLoaderOptions;
   readonly #excludeTools: string[];
   readonly #builtinTools: string[];
+  readonly #projectTrusted: boolean;
   #modules?: PiSessionModules;
   #registry?: PiRegistry;
   #runtime?: PiModelRuntime;
@@ -1185,6 +1211,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     this.#resumeCapOptions = options.resumeCap;
     this.#builtinTools = piSessionEnabledBuiltinTools(options.builtinTools);
     this.#excludeTools = piSessionExcludedBuiltinTools(options.builtinTools);
+    this.#projectTrusted = options.trustProjectResources === true;
     this.#resourceOptions = piSessionResourceOptions(options);
   }
 
@@ -1290,7 +1317,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       repairPiSessionFileTailIfNeeded(sessionFile);
       const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
-      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir);
+      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({
@@ -1374,7 +1401,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // on the session as it is on disk, before the resume cap shortens what is loaded.
       const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
-      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir);
+      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const promptParts = buildPiSessionPromptParts(request.messages);
@@ -1406,6 +1433,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       }
 
       const { capture, record } = createPiSessionEventCapture();
+      // Set when the turn's message is handed to the session. Pi then adds it to the session file, unless an
+      // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
+      let modelAsked = false;
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
@@ -1418,7 +1448,11 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
       try {
         throwIfAborted(request.signal);
-        await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc" });
+        modelAsked = true;
+        // The text is what a person wrote in a chat client or a channel, never a command for the
+        // runtime: a leading "/" must not run an extension's command, nor be replaced by a prompt
+        // template or a skill of that name (#51).
+        await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc", expandPromptTemplates: false });
         throwIfAborted(request.signal);
         const allText = request.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true ? piSessionAllText(capture) : undefined;
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
@@ -1475,6 +1509,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         // turn is put back, once the session has written all it will.
         if (stopped?.anyShown) rewind.settle();
         else rewind.undo();
+        if (modelAsked) rewind.asked();
       }
     }, { signal: request.signal });
   }

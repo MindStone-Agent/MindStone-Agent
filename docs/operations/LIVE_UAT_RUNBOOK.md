@@ -385,9 +385,10 @@ good: say the word and the sprint's commits push.
   }
   ```
 
-  Their turns get the configured `routing.pi.builtinTools` and the skills,
-  in `toolChannels` when it is set, otherwise in every channel. Outside
-  `toolChannels` the same sender gets `builtinTools: []` and no skills.
+  Their turns get the configured `routing.pi.gatewayBuiltinTools` (gateway
+  turns never get the terminal's `routing.pi.builtinTools`, #49) and the
+  skills, in `toolChannels` when it is set, otherwise in every channel.
+  Outside `toolChannels` the same sender gets no built-in tools and no skills.
   Their turns stay non-owner turns: `USER.md`, the memory index, owner recall
   and owner-only rules are not put in the prompt, and none of the Pi
   extensions load (the MindStone adapter extension carries `USER.md` and

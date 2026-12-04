@@ -451,6 +451,7 @@ function resolveTuiProvider(config: ReturnType<typeof loadMindStoneConfig>["conf
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
       builtinTools: config?.routing?.pi?.builtinTools,
+      trustProjectResources: config?.routing?.pi?.trustProjectResources,
     });
   }
   if (mode === "pi") {
@@ -485,6 +486,7 @@ function resolveTuiRunner(config: ReturnType<typeof loadMindStoneConfig>["config
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
     builtinTools: config?.routing?.pi?.builtinTools,
+    trustProjectResources: config?.routing?.pi?.trustProjectResources,
   });
 }
 

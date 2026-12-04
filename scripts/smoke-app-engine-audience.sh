@@ -151,7 +151,7 @@ await assert.rejects(run({ tenantId: "t1", agentId: "a:b" }), /agentId must be n
   assert.ok(store().includes("core-owner-skill"), "control: an in-process owner reply proposes its skill");
   assert.ok(!store().includes("core-tenant-skill"), "an in-process tenant reply proposed a skill");
 }
-const tenantPi = piSessionRunnerOptions({ routing: { mode: "pi-session", pi: { builtinTools: ["bash"] } } } as never, "tenant");
+const tenantPi = piSessionRunnerOptions({ routing: { mode: "pi-session", pi: { gatewayBuiltinTools: ["bash"] } } } as never, "tenant");
 assert.deepEqual(tenantPi.builtinTools, [], "tenant Pi turns get no built-in tools");
 assert.equal(tenantPi.noSkills, true);
 console.log("in-process and Pi tenant assertions passed");
