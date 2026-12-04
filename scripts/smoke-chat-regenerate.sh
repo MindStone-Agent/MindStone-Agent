@@ -374,7 +374,8 @@ t = await turn("first", "conv-g", [g1], FIRST);
 for (const [n, other] of ["Full", "partial", "true"].entries()) {
   t = await turn("first", "conv-g2-" + n, [U("Name a gas.")], { history: other });
   const g2a = A(t.reply);
-  t = await turn("no history, a header that is not the word", "conv-g2-" + n, [U("Name a tree.")], { history: other });
+  // With the first message's parent too: the history header must still be the word.
+  t = await turn("no history, a header that is not the word", "conv-g2-" + n, [U("Name a tree.")], { history: other, parent: ROOT });
   expect("a header that is not \"full\" (" + other + ") leaves the message added", t.saw, [U("Name a gas."), g2a, U("Name a tree.")]);
 }
 t = await turn("edited first message, whole conversations", "conv-g", [U("Name a river.")], FIRST);
