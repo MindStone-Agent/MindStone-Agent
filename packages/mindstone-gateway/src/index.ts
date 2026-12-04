@@ -640,7 +640,10 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
-      builtinTools: config?.routing?.pi?.builtinTools,
+      // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+      builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+      // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+      trustProjectResources: false,
     });
   }
   if (mode === "pi") {
@@ -698,7 +701,10 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExte
  * configured built-in tools and skills, and nothing else: discovered and
  * extra extensions stay off, because the MindStone adapter extension injects
  * USER.md and the owner's recall; prompt templates and context files stay
- * off too. The owner always has tools.
+ * off too. The owner always has tools. Built-in tools come from
+ * routing.pi.gatewayBuiltinTools, never the terminal's routing.pi.builtinTools
+ * (#49), and no gateway turn loads the workspace's own .pi resources
+ * (routing.pi.trustProjectResources is the terminal's).
  */
 export function piSessionRunnerOptions(
   config: MindStoneConfig | undefined,
@@ -724,7 +730,10 @@ export function piSessionRunnerOptions(
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
-    builtinTools: config?.routing?.pi?.builtinTools,
+    // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+    builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+    // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+    trustProjectResources: false,
   };
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
