@@ -6,6 +6,39 @@ explicit draft → install approval path. The existing **Integration Builder**
 (`mindstone skill integration-builder`) is the first built-in example and the
 template the artifact schema generalizes.
 
+## Built-in skills
+
+Two skills ship with MindStone. Neither is in the agent's prompt until an admin
+makes a draft from it and installs it: on the Console's Skills page (build one from
+a built-in skill), or `mindstone skill build --from-builtin <id>` then
+`mindstone skill install <id>`.
+
+| Id | What it is for | Size in the prompt |
+| --- | --- | --- |
+| `integration-builder` | Briefs and checklists for APIs, webhooks, channel adapters and tools. | about 2,900 characters |
+| `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. | about 9,300 characters |
+
+**What the QA skill does and does not do.** Asked to review work it did not
+write in the conversation, the agent reviews it: findings ranked by severity
+with evidence, a verdict for each claim checked, and what it did not check.
+Asked to check its own work, it says that this is a self-check and not an
+independent review, and writes the brief for a reviewer in a fresh
+conversation, another agent or a person. It does not start that reviewer
+itself. Its `SKILL.md` is kept to 8,000 characters so it loads in full beside
+other skills.
+
+## The prompt budget
+
+Installed skills share 24,000 characters of the owner's prompt. They load in
+order of id; one that no longer fits is listed by id, label and description
+only, and the agent is told its instructions are not loaded. Nothing is cut
+part-way. Two places say when that happens: the Console's Skills page marks the
+skill "Installed, but over the prompt budget", and `mindstone doctor` has a
+`skills.promptBudget` check that warns and names the skills left out (it
+passes with the count and the characters used otherwise). To make room, remove
+or shorten a skill, or give a persona its own skill list: a persona with one
+loads only those.
+
 ## Artifact layout
 
 ```text
@@ -53,8 +86,8 @@ template the artifact schema generalizes.
   (`installed` / `builtin` / `draft` / `missing`).
 - `mindstone skill load <id> [--json]` — resolution order: installed → draft →
   built-in (an installed artifact shadows a draft of the same id).
-- `mindstone doctor` includes a `skills.catalog` check; `mindstone status`
-  reports skill counts.
+- `mindstone doctor` includes a `skills.catalog` check and, once a skill is
+  installed, `skills.promptBudget`; `mindstone status` reports skill counts.
 
 Persona packages reference skills by id in `skills.json`
 ([PERSONAS.md](PERSONAS.md)). While a persona is active, only its listed
