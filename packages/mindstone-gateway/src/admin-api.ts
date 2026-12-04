@@ -329,9 +329,15 @@ export function onboardingSteps(config: MindStoneConfig | undefined): {
     ? { done: false, detail: "no model provider chosen (routing.mode is placeholder)" }
     : { done: true, detail: `routing.mode ${mode}${config?.routing?.defaultModel ? `, model ${config.routing.defaultModel}` : ""}` };
   const agentIds = Object.keys(config?.agents ?? {});
+  // The step is named for the persona chosen in setup (onboarding.profile), and
+  // the ids it lists are the config's agents. Calling those "personas" read as a
+  // contradiction next to the Personas page, which counts the persona library.
+  const profile = (config?.onboarding as { profile?: { label?: unknown } } | undefined)?.profile;
+  const profileLabel = typeof profile?.label === "string" && profile.label.trim() ? profile.label.trim() : undefined;
+  const agentsText = `agent${agentIds.length === 1 ? "" : "s"}: ${agentIds.join(", ")}`;
   const persona: OnboardingStep = agentIds.length
-    ? { done: true, detail: `${agentIds.length} persona${agentIds.length === 1 ? "" : "s"}: ${agentIds.join(", ")}` }
-    : { done: false, detail: "no persona configured (agents is empty)" };
+    ? { done: true, detail: profileLabel ? `${profileLabel} (${agentsText})` : `${agentIds.length} ${agentsText}` }
+    : { done: false, detail: "no agent configured (agents is empty)" };
   const missingMemory = [
     config?.memory?.vectorStore ? undefined : "no vector store",
     // The environment's MINDSTONE_EMBEDDING_PROVIDER counts, as the embedder reads it.
