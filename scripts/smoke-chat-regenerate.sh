@@ -76,7 +76,17 @@ is("regenerate the last reply", turnsTakenBack(stored, stored.slice(0, 4), [U("t
 is("edit the last message", turnsTakenBack(stored, stored.slice(0, 4), [U("three, edited")]), { kept: [h("one"), h("two")], dropped: [h("three")] });
 is("edit the second message", turnsTakenBack(stored, stored.slice(0, 2), [U("two, edited")]), { kept: [h("one")], dropped: [h("two"), h("three")] });
 is("regenerate the first reply", turnsTakenBack(stored, [], [U("one")]), { kept: [], dropped: [h("one"), h("two"), h("three")] });
-is("no history and another message (only the newest sent, a summary, an edited first message)", turnsTakenBack(stored, [], [U("four")]), undefined);
+// No history and another message says nothing (only the newest sent, a summary, an edited first message),
+// unless the caller says its requests hold the whole conversation: then it is the first message edited (#248).
+const one = [U("one"), A("r1")];
+is("no history, another message, a path of one turn", turnsTakenBack(one, [], [U("four")]), undefined);
+is("no history, another message, a path of three turns", turnsTakenBack(stored, [], [U("four")]), undefined);
+is("no history, another message, a path of one turn, said to be the first message", turnsTakenBack(one, [], [U("one, edited")], { firstMessage: true }), { kept: [], dropped: [h("one")] });
+is("no history, another message, a path of three turns, said to be the first message", turnsTakenBack(stored, [], [U("one, edited")], { firstMessage: true }), { kept: [], dropped: [h("one"), h("two"), h("three")] });
+is("said to be the first message, with a history: the saying changes nothing", turnsTakenBack(stored, stored.slice(0, 2), [U("two, edited")], { firstMessage: true }), { kept: [h("one")], dropped: [h("two"), h("three")] });
+is("said to be the first message, the whole conversation sent: nothing taken back", turnsTakenBack(stored, stored, [U("four")], { firstMessage: true }), undefined);
+is("said to be the first message, nothing stored", turnsTakenBack(undefined, [], [U("one")], { firstMessage: true }), undefined);
+is("said to be the first message, a history that is not the path's start", turnsTakenBack(stored, [U("other"), A("x")], [U("two, edited")], { firstMessage: true }), undefined);
 is("a window trimmed to the last reply", turnsTakenBack(stored, [A("r3")], [U("four")]), undefined);
 is("a window trimmed to the last two turns", turnsTakenBack(stored, stored.slice(2), [U("four")]), undefined);
 is("the same user messages with a reply in other words", turnsTakenBack(stored, [U("one"), A("r1 reworded"), U("two"), A("r2")], [U("three")]), undefined);
@@ -247,6 +257,7 @@ const A = (content) => ({ role: "assistant", content });
 async function turn(label, conversation, messages, options = {}) {
   const headers = { "content-type": "application/json", "x-mindstone-user-id": options.user ?? "smoke-admin", "x-mindstone-user-role": options.role ?? "admin" };
   if (conversation) headers["x-mindstone-conversation-id"] = conversation;
+  if (options.history) headers["x-mindstone-history"] = options.history;
   const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
   const body = await response.json().catch(() => ({}));
   if (response.status !== 200 && !options.mayFail) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
@@ -339,10 +350,38 @@ const f1 = U("Name a colour.");
 t = await turn("first", "conv-f", [f1]);
 t = await turn("regenerate the first reply", "conv-f", [f1]);
 expect("regenerate of the first reply: the message alone", t.saw, [f1]);
-// An edited first message is not told apart from a caller that sends only its newest message: added, not taken back.
+// An edited first message of a one-turn conversation, from a caller that does not say which message it is,
+// is not told apart from a caller that sends only its newest message: added, not taken back.
 const f1a = A(t.reply);
 t = await turn("edited first message", "conv-f", [U("Name a shape.")]);
-expect("an edited first message is added (known limit)", t.saw, [f1, f1a, U("Name a shape.")]);
+expect("an edited first message is added when the caller does not say it is the first (known limit)", t.saw, [f1, f1a, U("Name a shape.")]);
+// The Console says its requests always hold the whole conversation (x-mindstone-history: full), so its
+// request with no history is the first message edited (#248). Any other value says nothing.
+const FULL = "full";
+const g1 = U("Name a metal.");
+t = await turn("first", "conv-g", [g1], { history: FULL });
+// Any other value of the header says nothing: the message is added.
+for (const [n, other] of ["Full", "partial", "true"].entries()) {
+  t = await turn("first", "conv-g2-" + n, [U("Name a gas.")], { history: other });
+  const g2a = A(t.reply);
+  t = await turn("no history, a header that is not the word", "conv-g2-" + n, [U("Name a tree.")], { history: other });
+  expect("a header that is not \"full\" (" + other + ") leaves the message added", t.saw, [U("Name a gas."), g2a, U("Name a tree.")]);
+}
+t = await turn("edited first message, whole conversations", "conv-g", [U("Name a river.")], { history: FULL });
+expect("an edited first message of a one-turn conversation: the new message alone", t.saw, [U("Name a river.")]);
+// The path record followed it: regenerating that reply takes one turn back, not the old conversation.
+t = await turn("regenerate after an edited first message", "conv-g", [U("Name a river.")], { history: FULL });
+expect("a regenerate after an edited first message: the message alone", t.saw, [U("Name a river.")]);
+// The same in a longer conversation: every turn after the first goes with it.
+const hHeld = [];
+for (const text of ["Name a bird.", "And a fish."]) { hHeld.push(U(text)); t = await turn("conv-h setup", "conv-h", [...hHeld]); hHeld.push(A(t.reply)); }
+t = await turn("edited first message of two turns", "conv-h", [U("Name a mammal.")], { history: FULL });
+expect("an edited first message of a two-turn conversation: the new message alone", t.saw, [U("Name a mammal.")]);
+const h1a = A(t.reply);
+t = await turn("the turn after the edited first message", "conv-h", [U("Name a mammal."), h1a, U("And a reptile.")]);
+expect("after an edited first message the conversation goes on from it", t.saw, [U("Name a mammal."), h1a, U("And a reptile.")]);
+t = await turn("regenerate the turn after the edited first message", "conv-h", [U("Name a mammal."), h1a, U("And a reptile.")], { history: FULL });
+expect("the record followed the edited first message: a regenerate sees the turn once", t.saw, [U("Name a mammal."), h1a, U("And a reptile.")]);
 
 // --- What must never take a turn out of the model's context. Each starts from three answered turns.
 async function three(conversation, texts = ["one", "two", "three"], options = {}) {
@@ -536,8 +575,8 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
-[[ "${EVENTS}" == "15" ]] || fail "expected 15 rewinds in the transcripts, found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "15" ]] || fail "expected 15 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "${EVENTS}" == "19" ]] || fail "expected 19 rewinds in the transcripts, found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "19" ]] || fail "expected 19 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "3" ]] || fail "expected 3 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
