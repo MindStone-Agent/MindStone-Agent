@@ -33,6 +33,7 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
+import { SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
@@ -90,6 +91,7 @@ export {
 } from "./pi-session-resume-cap.js";
 export { PiSessionMindStoneProvider, buildPiSessionPromptParts, createPiSessionEventCapture, piSessionFileForKey, summarizePiSessionEvent } from "./pi-session-provider.js";
 export { PiSessionAgentRunner } from "./pi-session-runner.js";
+export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
 export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegram.js";
@@ -640,7 +642,10 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
-      builtinTools: config?.routing?.pi?.builtinTools,
+      // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+      builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+      // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+      trustProjectResources: false,
     });
   }
   if (mode === "pi") {
@@ -698,8 +703,30 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExte
  * configured built-in tools and skills, and nothing else: discovered and
  * extra extensions stay off, because the MindStone adapter extension injects
  * USER.md and the owner's recall; prompt templates and context files stay
- * off too. The owner always has tools.
+ * off too. The owner always has tools. Built-in tools come from
+ * routing.pi.gatewayBuiltinTools, never the terminal's routing.pi.builtinTools
+ * (#49), and no gateway turn loads the workspace's own .pi resources
+ * (routing.pi.trustProjectResources is the terminal's).
  */
+/**
+ * The sandbox for an owner's gateway turn: the names in routing.pi.gatewayBuiltinTools (all four Pi
+ * defaults when unset). Where it is and its token come from the environment only
+ * (MINDSTONE_SANDBOX_URL, default http://sandbox:8080; MINDSTONE_SANDBOX_TOKEN_FILE), never from the
+ * config: a config setting could send any file the gateway can read to any address as the token.
+ * A missing token file refuses the turn later.
+ */
+export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv = process.env): PiSessionSandboxOptions {
+  const configured = config?.routing?.pi?.gatewayBuiltinTools;
+  const tools = configured === undefined ? [...SANDBOX_TOOL_NAMES] : sandboxToolNames(configured);
+  const timeout = config?.sandbox?.commandTimeoutSeconds;
+  return {
+    url: env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080",
+    tokenFile: env.MINDSTONE_SANDBOX_TOKEN_FILE || "",
+    tools,
+    commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
+  };
+}
+
 export function piSessionRunnerOptions(
   config: MindStoneConfig | undefined,
   audience: RouteAudience,
@@ -724,8 +751,15 @@ export function piSessionRunnerOptions(
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
-    builtinTools: config?.routing?.pi?.builtinTools,
+    // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
+    builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
+    // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+    trustProjectResources: false,
   };
+  // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
+  const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
+  if (sandbox) options.builtinTools = [];
+  if (audience === "owner" && sandbox) options.sandbox = sandbox;
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
   if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths)] };

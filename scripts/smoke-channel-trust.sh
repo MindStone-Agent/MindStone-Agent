@@ -181,7 +181,7 @@ import { piSessionRunnerOptions } from "./packages/mindstone-gateway/src/index.t
 import { piSessionResourceOptions } from "./packages/mindstone-gateway/src/pi-session-executor.ts";
 
 const config = {
-  routing: { mode: "pi-session" as const, pi: { builtinTools: ["read", "bash"], additionalExtensionPaths: ["/x/adapter"], additionalSkillPaths: ["/x/skills"], additionalPromptTemplatePaths: ["/x/pt"] } },
+  routing: { mode: "pi-session" as const, pi: { gatewayBuiltinTools: ["read", "bash"], additionalExtensionPaths: ["/x/adapter"], additionalSkillPaths: ["/x/skills"], additionalPromptTemplatePaths: ["/x/pt"] } },
   contextManagement: { pruning: { enabled: true } },
 } as never;
 const owner = piSessionRunnerOptions(config, "owner");

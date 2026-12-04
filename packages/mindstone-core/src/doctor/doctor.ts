@@ -25,7 +25,7 @@ import {
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
-import { getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import type { MindStoneConfig } from "../config/types.js";
@@ -372,6 +372,100 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "Optional fallback-only compaction safeguard is configured",
       String(piSessionSafety.compaction.safeguardFallback),
     );
+    // Pi built-in tools per surface (#49). Gateway turns can carry outside text (a channel message,
+    // a fetched page), and the built-ins run unsandboxed as the gateway user.
+    const gatewayTools = piSessionSafety.builtinTools.gateway;
+    const localTools = piSessionSafety.builtinTools.local;
+    const externalChannels = configuredConnectorIds(config).filter((id) => id !== "loopback");
+    // Sandbox mode (#218): the owner's built-ins run in the sandbox container; other turns get none.
+    const sandboxOn = config?.sandbox?.enabled === true;
+    if (sandboxOn) {
+      const configured = config?.routing?.pi?.gatewayBuiltinTools;
+      const sandboxTools = configured === undefined ? [...PI_ENABLEABLE_BUILTIN_TOOL_NAMES] : enabledPiBuiltinTools(configured);
+      const url = env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080";
+      const tokenFile = env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+      let tokenProblem: string | undefined;
+      if (!tokenFile) tokenProblem = "no token file: MINDSTONE_SANDBOX_TOKEN_FILE is not set in the gateway's environment (the Docker stack sets it)";
+      else {
+        try {
+          if (readFileSync(tokenFile, "utf8").trim().length < 32) tokenProblem = `the token in ${tokenFile} is too short`;
+        } catch (error) {
+          tokenProblem = `${tokenFile} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`;
+        }
+      }
+      check(
+        checks,
+        tokenProblem ? "fail" : "pass",
+        "sandbox.token",
+        tokenProblem ? "Sandbox is on but its token can't be used: sandbox turns are refused" : "Sandbox token is readable",
+        tokenProblem ?? tokenFile,
+      );
+      check(
+        checks,
+        "info",
+        "sandbox.tools",
+        "Sandbox is on: the owner's gateway turns run these built-ins in the sandbox, other gateway turns get none",
+        `${sandboxTools.join(", ") || "none"} at ${url}`,
+      );
+    }
+    if (sandboxOn) {
+      check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway built-ins run in the sandbox only", "sandbox.enabled is true");
+    } else if (gatewayTools.length === 0) {
+      check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway turns have no Pi built-in tools", "routing.pi.gatewayBuiltinTools is empty");
+    } else if (externalChannels.length > 0) {
+      check(
+        checks,
+        "warn",
+        "piSession.gatewayBuiltinTools",
+        "Pi built-in tools are on for gateway turns while a channel is on",
+        `${gatewayTools.join(", ")} with ${externalChannels.join(", ")}: a channel message can use them, and they run unsandboxed as the gateway user`,
+      );
+    } else {
+      check(
+        checks,
+        "info",
+        "piSession.gatewayBuiltinTools",
+        "Pi built-in tools are on for gateway turns",
+        `${gatewayTools.join(", ")}: they run unsandboxed as the gateway user`,
+      );
+    }
+    if (localTools.length > 0 && gatewayTools.length === 0) {
+      // Before #49 this one setting also gave built-ins to the Console and to channels' toolSenders.
+      // A channel with toolSenders is the install that loses tools on update: a warning, with the fix.
+      const withToolSenders = externalChannels.filter((id) => connectorToolSenders(config, id).length > 0);
+      const keep = `set routing.pi.gatewayBuiltinTools to ${JSON.stringify(localTools)} to keep them on gateway turns (the Console, channels and their toolSenders)`;
+      check(
+        checks,
+        withToolSenders.length > 0 ? "warn" : "info",
+        "piSession.localBuiltinTools",
+        withToolSenders.length > 0
+          ? `toolSenders on ${withToolSenders.join(", ")} get no built-in tools: routing.pi.builtinTools is the terminal chat's only`
+          : "routing.pi.builtinTools applies to the terminal chat only",
+        `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools is empty. ${keep}`,
+      );
+    }
+    // Project resources: the terminal's opt-in only; gateway turns never load them (#49).
+    const workspaceRoot = config?.workspace?.root ?? paths.root;
+    const workspacePi = join(workspaceRoot, ".pi");
+    if (piSessionSafety.projectResourcesTrusted) {
+      check(
+        checks,
+        "info",
+        "piSession.projectResources",
+        "Pi resources in the workspace's .pi folder load for the terminal chat",
+        `routing.pi.trustProjectResources is true: a file written into ${workspacePi} changes what the terminal chat loads on its next turn; gateway turns never load them`,
+      );
+    } else if (existsSync(workspacePi)) {
+      check(
+        checks,
+        "info",
+        "piSession.projectResources",
+        "The workspace's .pi folder is not loaded",
+        `${workspacePi} exists; its Pi settings, extensions, skills and prompts are ignored unless routing.pi.trustProjectResources is true (terminal chat only)`,
+      );
+    } else {
+      check(checks, "pass", "piSession.projectResources", "Pi resources in the workspace's .pi folder are not loaded");
+    }
   } else {
     check(checks, "info", "piSession.safety", "Pi-session safety checks are inactive", `routing.mode=${routingMode}`);
   }

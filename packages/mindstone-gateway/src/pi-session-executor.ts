@@ -5,10 +5,11 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ReplyStreamFilter, neutralizeProviderPayload } from "@mindstone-agent/core";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
+import { assertSandboxTools, createSandboxToolDefinitions, sandboxToolNames, type PiSessionSandboxOptions, type PiToolDefinition, type PiToolFactories } from "./sandbox-tools.js";
 
 export type PiSessionResourceLoaderOptions = {
   additionalExtensionPaths?: string[];
@@ -28,8 +29,8 @@ export type PiSessionResourceLoaderOptions = {
 
 /** Every Pi built-in tool name (vendor/pi coding-agent src/core/tools/index.ts, allToolNames). */
 export const PI_BUILTIN_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"] as const;
-/** The built-ins `builtinTools` can re-enable: Pi's default active set (sdk.ts defaultActiveToolNames). */
-export const PI_ENABLEABLE_BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write"] as const;
+/** The built-ins `builtinTools` can re-enable: Pi's default active set, defined once in core. */
+export { PI_ENABLEABLE_BUILTIN_TOOL_NAMES };
 
 /**
  * Pi built-in tools to exclude from a session. Built-ins are off unless named in `builtinTools`,
@@ -43,8 +44,7 @@ export function piSessionExcludedBuiltinTools(builtinTools?: unknown): string[] 
 
 /** The built-ins actually enabled: known, enableable names only. Anything else (a non-array, a typo) enables nothing. */
 export function piSessionEnabledBuiltinTools(builtinTools?: unknown): string[] {
-  if (!Array.isArray(builtinTools)) return [];
-  return builtinTools.filter((name): name is string => (PI_ENABLEABLE_BUILTIN_TOOL_NAMES as readonly string[]).includes(name as string));
+  return enabledPiBuiltinTools(builtinTools);
 }
 
 type PiToolInfoLike = { name: string; sourceInfo?: { source?: string; path?: string } };
@@ -81,8 +81,24 @@ export type PiSessionExecutorOptions = PiSessionResourceLoaderOptions & {
   cwd?: string;
   defaultProvider?: string;
   defaultModel?: string;
-  /** Pi built-in tools to enable. Defaults to none; see piSessionExcludedBuiltinTools. */
+  /**
+   * Pi built-in tools to enable. Defaults to none; see piSessionExcludedBuiltinTools. The caller picks the
+   * setting for its surface (#49): routing.pi.builtinTools for the local terminal, routing.pi.gatewayBuiltinTools
+   * for turns the gateway runs.
+   */
   builtinTools?: unknown;
+  /**
+   * Load Pi project resources from the working directory's `.pi` folder (the terminal passes
+   * routing.pi.trustProjectResources; the gateway never sets it). Anything but true leaves them out (#49).
+   * Context files (AGENTS.md, CLAUDE.md) are not covered: noContextFiles controls those.
+   */
+  trustProjectResources?: unknown;
+  /**
+   * Sandbox mode (#218): the named built-ins run in the sandbox container instead of the gateway,
+   * as SDK tools Pi can't let an extension replace; every other built-in is excluded, and a session
+   * that doesn't hold exactly the sandbox's tools is refused. `builtinTools` is ignored when set.
+   */
+  sandbox?: PiSessionSandboxOptions;
   /**
    * False when the turn is not the owner's (#61). The tools statement tells an owner with no tools where
    * tools are set up, and anyone else to ask an administrator. Unset means the owner: the CLI and the
@@ -202,7 +218,8 @@ type PiSessionModules = {
   DefaultResourceLoader: new (options: Record<string, unknown>) => PiResourceLoader;
   ModelRegistry: new (runtime: PiModelRuntime) => PiRegistry;
   SessionManager: { open(path: string, sessionDir?: string, cwdOverride?: string): unknown };
-  SettingsManager: { create(cwd?: string, agentDir?: string): unknown };
+  SettingsManager: { create(cwd?: string, agentDir?: string, options?: { projectTrusted?: boolean }): unknown };
+  tools: PiToolFactories;
 };
 
 type PiAgentMessage = {
@@ -335,13 +352,14 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
 }
 
 async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModules> {
-  const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager] = await Promise.all([
+  const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager, tools] = await Promise.all([
     importFromProject<{ createAgentSession: PiSessionModules["createAgentSession"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/sdk.js"),
     importFromProject<{ ModelRuntime: PiSessionModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
     importFromProject<{ DefaultResourceLoader: PiSessionModules["DefaultResourceLoader"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/resource-loader.js"),
     importFromProject<{ ModelRegistry: PiSessionModules["ModelRegistry"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-registry.js"),
     importFromProject<{ SessionManager: PiSessionModules["SessionManager"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/session-manager.js"),
     importFromProject<{ SettingsManager: PiSessionModules["SettingsManager"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/settings-manager.js"),
+    importFromProject<PiToolFactories>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/tools/index.js"),
   ]);
   return {
     createAgentSession: sdk.createAgentSession,
@@ -350,6 +368,12 @@ async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModul
     ModelRegistry: registry.ModelRegistry,
     SessionManager: sessionManager.SessionManager,
     SettingsManager: settingsManager.SettingsManager,
+    tools: {
+      createBashToolDefinition: tools.createBashToolDefinition,
+      createReadToolDefinition: tools.createReadToolDefinition,
+      createWriteToolDefinition: tools.createWriteToolDefinition,
+      createEditToolDefinition: tools.createEditToolDefinition,
+    },
   };
 }
 
@@ -997,6 +1021,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   readonly #resourceOptions: PiSessionResourceLoaderOptions;
   readonly #excludeTools: string[];
   readonly #builtinTools: string[];
+  readonly #projectTrusted: boolean;
+  readonly #sandbox?: PiSessionSandboxOptions;
   #modules?: PiSessionModules;
   #registry?: PiRegistry;
   #runtime?: PiModelRuntime;
@@ -1012,8 +1038,16 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     this.#defaultModel = options.defaultModel;
     this.#compactionOptions = options.compaction;
     this.#resumeCapOptions = options.resumeCap;
-    this.#builtinTools = piSessionEnabledBuiltinTools(options.builtinTools);
-    this.#excludeTools = piSessionExcludedBuiltinTools(options.builtinTools);
+    if (options.sandbox) {
+      // Sandbox mode: only the sandbox's tools may carry built-in names; the gateway runs none itself.
+      this.#sandbox = { ...options.sandbox, tools: sandboxToolNames(options.sandbox.tools) };
+      this.#builtinTools = [...this.#sandbox.tools];
+      this.#excludeTools = PI_BUILTIN_TOOL_NAMES.filter((name) => !this.#sandbox!.tools.includes(name));
+    } else {
+      this.#builtinTools = piSessionEnabledBuiltinTools(options.builtinTools);
+      this.#excludeTools = piSessionExcludedBuiltinTools(options.builtinTools);
+    }
+    this.#projectTrusted = options.trustProjectResources === true;
     this.#resourceOptions = piSessionResourceOptions(options);
   }
 
@@ -1119,7 +1153,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       repairPiSessionFileTailIfNeeded(sessionFile);
       const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
-      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir);
+      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const resourceLoader = new modules.DefaultResourceLoader(buildPiSessionResourceLoaderOptions({
@@ -1138,11 +1172,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         sessionManager,
         settingsManager,
         resourceLoader,
-        excludeTools: this.#excludeTools,
+        // A compaction runs no tools: in sandbox mode it gets none, so no built-in is ever the gateway's.
+        excludeTools: this.#sandbox ? [...PI_BUILTIN_TOOL_NAMES] : this.#excludeTools,
         sessionStartEvent: { type: "session_start", reason: "startup" },
       });
       try {
-        assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#builtinTools);
+        assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#sandbox ? [] : this.#builtinTools);
       } catch (error) {
         session.dispose();
         throw error;
@@ -1200,7 +1235,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       repairPiSessionFileTailIfNeeded(sessionFile);
       const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
-      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir);
+      const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
       disablePiCacheWarmingUnlessSet({ settingsManager: settingsManager as PiSettingsManagerLike, agentDir: this.#agentDir });
       const promptParts = buildPiSessionPromptParts(request.messages);
@@ -1212,6 +1247,11 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         options: this.#resourceOptions,
       }));
       await resourceLoader.reload();
+      // Sandbox mode: this turn's tools, in the conversation's folder in the sandbox. A token or URL
+      // that is wrong refuses the turn here; nothing runs on the gateway instead.
+      const sandboxTools: PiToolDefinition[] | undefined = this.#sandbox
+        ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: request.sessionKey })
+        : undefined;
       const { session, modelFallbackMessage } = await modules.createAgentSession({
         cwd: this.#cwd,
         agentDir: this.#agentDir,
@@ -1221,11 +1261,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         settingsManager,
         resourceLoader,
         excludeTools: this.#excludeTools,
+        ...(sandboxTools ? { customTools: sandboxTools } : {}),
         sessionStartEvent: { type: "session_start", reason: "startup" },
       });
       guardPiSessionProviderPayloads(session);
       try {
-        assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#builtinTools);
+        if (sandboxTools) assertSandboxTools(session as Parameters<typeof assertSandboxTools>[0], sandboxTools, PI_BUILTIN_TOOL_NAMES);
+        else assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#builtinTools);
       } catch (error) {
         session.dispose();
         throw error;
@@ -1244,7 +1286,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
       try {
         throwIfAborted(request.signal);
-        await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc" });
+        // The text is what a person wrote in a chat client or a channel, never a command for the
+        // runtime: a leading "/" must not run an extension's command, nor be replaced by a prompt
+        // template or a skill of that name (#51).
+        await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc", expandPromptTemplates: false });
         throwIfAborted(request.signal);
         const allText = request.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true ? piSessionAllText(capture) : undefined;
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
