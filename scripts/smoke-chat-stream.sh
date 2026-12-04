@@ -100,10 +100,24 @@ shownTw += tw.push("Hello world. Done."); tw.segmentBreak(); shownTw += tw.finis
 if (tw.raw !== "Hello world. Done." || shownTw !== tw.raw || tw.diverged) { fails++; console.log("FAIL a retry cut off at whitespace:", JSON.stringify(tw.raw), JSON.stringify(shownTw)); }
 // The same proposal block twice in one reply (a broken-off call and its reworded retry) is one proposal.
 const twiceBlock = "```mindstone-calendar-proposal\n{\"operation\":\"create\",\"resource\":\"event\",\"data\":{\"title\":\"Review\"}}\n```";
-const proposed = extractActionProposals("Booked it.\n\n" + twiceBlock + "\n\nAnything el\n\nDone, it is on the calendar.\n\n" + twiceBlock);
-if (proposed.mutations.length !== 1) { fails++; console.log("FAIL a block repeated in one reply is proposed", proposed.mutations.length, "times"); }
-const twoBlocks = extractActionProposals(twiceBlock + "\n\n" + twiceBlock.replace("Review", "Planning"));
+const twiceText = "Booked it.\n\n" + twiceBlock + "\n\nAnything el\n\nDone, it is on the calendar.\n\n" + twiceBlock;
+const once = { repeatedBlocksOnce: true };
+const proposed = extractActionProposals(twiceText, once);
+if (proposed.mutations.length !== 1) { fails++; console.log("FAIL a block repeated in a streamed reply is proposed", proposed.mutations.length, "times"); }
+// Only a streamed turn's reply is read that way: anywhere else each block counts, as before.
+for (const options of [undefined, {}, { repeatedBlocksOnce: false }]) {
+  const each = extractActionProposals(twiceText, options);
+  if (each.mutations.length !== 2) { fails++; console.log("FAIL a block repeated in a reply that was not streamed is proposed", each.mutations.length, "times with", JSON.stringify(options)); }
+}
+const twoBlocks = extractActionProposals(twiceBlock + "\n\n" + twiceBlock.replace("Review", "Planning"), once);
 if (twoBlocks.mutations.length !== 2) { fails++; console.log("FAIL two different blocks are no longer two proposals:", twoBlocks.mutations.length); }
+// The same block closed on its own line and closed after a blank line is the same block.
+const spaced = extractActionProposals(twiceBlock + "\n\n" + twiceBlock.replace("}}\n```", "}}\n\n```"), once);
+if (spaced.mutations.length !== 1) { fails++; console.log("FAIL a block repeated with other spacing at its end is proposed", spaced.mutations.length, "times"); }
+// The same words under two kinds of block are two blocks: both are read.
+const sameBody = "{\"path\":\"k.md\",\"content\":\"k\"}";
+const kinds = extractActionProposals("```mindstone-memory-proposal\n" + sameBody + "\n```\n\n```mindstone-skill-proposal\n" + sameBody + "\n```", once);
+if (!kinds.memory || !(kinds.skill || kinds.skillProposalError)) { fails++; console.log("FAIL the same words under two kinds of block were read as one block:", JSON.stringify(kinds).slice(0, 300)); }
 // The stored reply is made by feeding whole messages through a filter: it must be the reply the live
 // text gave, whatever the chunks and whichever parts broke off, and what was shown must be its start.
 let replayFails = 0;
@@ -190,6 +204,11 @@ require("http").createServer((req, res) => {
       // Line breaks and spaces as deltas of their own, as some providers send them.
       for (const delta of ["Hello", ",", " world", ".", "\n\n", "Second", " ", "paragraph", ".", "\n\n", "1", ".", " first", "\n", "2", ".", " second"]) { res.write(chunk({ content: delta }, null)); await sleep(10); }
       res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return;
+    }
+    if (flag("twice")) {
+      // The same calendar block twice in one reply.
+      const block = "```mindstone-calendar-proposal\n{\"operation\":\"create\",\"resource\":\"event\",\"data\":{\"summary\":\"Review\"}}\n```";
+      await say("Booked it.\n\n" + block + "\n\nAnd once more.\n\n" + block, 9, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return;
     }
     if (flag("plain")) { await say("  One plain answer, no tools.  ", 4, 25); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     if (!afterTool) {
@@ -300,6 +319,20 @@ curl -s --max-time 60 -o "${OUT}/json" -H 'Content-Type: application/json' -H 'x
 grep -q '"object": \?"chat.completion"' "${OUT}/json" || { cat "${OUT}/json"; fail "a request without stream was not answered as JSON"; }
 grep -q 'One plain answer, no tools.' "${OUT}/json" || { cat "${OUT}/json"; fail "the JSON answer has no reply"; }
 rm "${STUB_FLAGS}/plain"
+
+# A block written twice in one reply: one proposal when the turn was streamed (its reply holds a broken-off
+# call's text and its retry's), two when it was not, as before.
+proposals() { { grep -rho '"approval_proposed"' "${TEMP_RUNTIME}/mindstone" 2>/dev/null || true; } | wc -l | tr -d ' '; }
+touch "${STUB_FLAGS}/twice"
+BEFORE="$(proposals)"
+stream twice conv-stream-twice "Book the review."
+check twice 'if (r.text !== "Booked it.\n\n\n\nAnd once more.") bad.push("the reply with two blocks was shown as " + JSON.stringify(r.text));' || fail "a streamed reply with the same block twice"
+STREAMED="$(( $(proposals) - BEFORE ))"
+curl -s --max-time 60 -o "${OUT}/twice-json" -H 'Content-Type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-plain-twice' \
+  -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Book the review."}]}' "${URL}/v1/chat/completions"
+PLAIN="$(( $(proposals) - BEFORE - STREAMED ))"
+rm "${STUB_FLAGS}/twice"
+[[ "${STREAMED}" -ge 1 && "${PLAIN}" == "$(( STREAMED * 2 ))" ]] || fail "the same block twice: ${STREAMED} proposal record(s) for the streamed turn, ${PLAIN} for the one without stream (twice as many expected)"
 
 # The model call breaks after the tool call, part way through the answer: what was shown stays, and a line says it stopped.
 touch "${STUB_FLAGS}/break-after-tool"
