@@ -5709,10 +5709,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // What the client holds after this turn is recorded, to compare the next request with (#210): its
     // history, this turn, and the reply. A turn that was not answered is recorded with no reply, so
     // that a client that then drops it, sends it again or regenerates it is seen to take it back.
-    // (After a regenerate that was not answered the session is back where it was, and the record
-    // differs from the one before only in its last reply, which no shorter history can reach.)
+    // The exception is an unanswered turn that had itself taken turns back (a regenerate, an edit, a
+    // replacement for a failed turn): the session is put back to where it was, so the record stays
+    // as it was too, and the two go on agreeing.
     const recordConversationPath = (replyText: string): void => {
       if (!conversationPaths || !pathHistory || !pathNewTurn) return;
+      if (takenBack && !replyText.trim()) return;
       try {
         writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {

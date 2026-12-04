@@ -856,8 +856,14 @@ export type PiSessionRewind = {
   undo(): void;
 };
 
-/** Applies a rewind request to an open session manager, before anything reads its branch. */
-export function rewindPiSession(sessionManager: unknown, request: unknown): PiSessionRewind {
+/**
+ * Applies a rewind request to an open session manager, before anything reads
+ * its branch. `reopen` opens the session file again: the undo is done on the
+ * session as it is on disk, since the manager in use may by then hold only
+ * part of it (the resume cap drops failed model calls and old entries from
+ * what is loaded, and with them the place to go back to).
+ */
+export function rewindPiSession(sessionManager: unknown, request: unknown, reopen?: () => unknown): PiSessionRewind {
   const none: PiSessionRewind = { rewound: false, droppedUserTurns: 0, settle: () => undefined, undo: () => undefined };
   const wanted = request as PiSessionRewindRequest | undefined;
   if (typeof wanted !== "object" || wanted === null || !Array.isArray(wanted.userHashes) || !Array.isArray(wanted.keptUserHashes)) return none;
@@ -889,13 +895,27 @@ export function rewindPiSession(sessionManager: unknown, request: unknown): PiSe
       done = true;
       // The session file's last entry is where it continues from when it is opened again: an entry
       // added at the old place puts the conversation back there.
-      if (typeof previousLeafId !== "string" || typeof manager.appendCustomEntry !== "function") return;
+      if (typeof previousLeafId !== "string") return;
+      const putBack = (target: PiSessionRewindManager | undefined): boolean => {
+        if (!target || typeof target.branch !== "function" || typeof target.appendCustomEntry !== "function") return false;
+        try {
+          target.branch(previousLeafId);
+          target.appendCustomEntry("mindstone_rewind_undone", { droppedUserTurns: point.droppedUserTurns });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      let fresh: PiSessionRewindManager | undefined;
       try {
-        manager.branch!(previousLeafId);
-        manager.appendCustomEntry("mindstone_rewind_undone", { droppedUserTurns: point.droppedUserTurns });
+        fresh = reopen?.() as PiSessionRewindManager | undefined;
       } catch {
-        // The session stays on the new branch; the next request's history decides again.
+        fresh = undefined;
       }
+      if (putBack(fresh) || putBack(manager)) return;
+      // The session stays on the new branch, without the turns that were taken back. Said, because
+      // the client still shows them.
+      console.warn("[mindstone] [chat] a regenerate or edit was not answered and the session could not be put back to where it was");
     },
   };
 }
@@ -1302,7 +1322,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const sessionManager = modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd);
       // Turns the client took back (a regenerated reply, an edited message) are left behind first,
       // on the session as it is on disk, before the resume cap shortens what is loaded.
-      const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY]);
+      const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir);
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
@@ -1378,9 +1398,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       } finally {
         request.signal?.removeEventListener("abort", abortSession);
         unsubscribe?.();
-        // Not answered (no text, an error, a stop): what was taken back for this turn is put back.
-        rewind.undo();
         session.dispose();
+        // Not answered (no text, an error, a stop): what was taken back for this turn is put back, once
+        // the session has written all it will.
+        rewind.undo();
       }
     }, { signal: request.signal });
   }

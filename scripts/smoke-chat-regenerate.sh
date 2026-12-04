@@ -167,7 +167,8 @@ PY
 
 # The stub provider: records the user and assistant messages it is sent, and answers "reply N to: <last user text>".
 # A control file changes that: {"reply": "..."} is answered word for word, {"status": 500} fails the call,
-# {"waitMs": 3000} answers only after that long (and not at all if the caller has gone by then).
+# {"waitMs": 3000} answers only after that long (and not at all if the caller has gone by then),
+# {"failOnce": "name"} fails the first call it sees under that name and answers the ones after.
 STUB_CTL="${TEMP_RUNTIME}/stub.ctl"
 echo '{}' >"${STUB_CTL}"
 STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node -e '
@@ -184,6 +185,7 @@ require("http").createServer((req, res) => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(seen) + "\n");
     const last = seen.filter((s) => s.startsWith("user:")).at(-1) || "user:";
     let ctl = {}; try { ctl = JSON.parse(fs.readFileSync(process.env.STUB_CTL, "utf8")); } catch {}
+    if (ctl.failOnce && !fs.existsSync(process.env.STUB_CTL + "." + ctl.failOnce)) { fs.writeFileSync(process.env.STUB_CTL + "." + ctl.failOnce, ""); ctl.status = 500; }
     if (ctl.status) { res.writeHead(ctl.status, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "the stub was told to fail", type: "server_error" } })); return; }
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     const said = typeof ctl.reply === "string" ? ctl.reply : "reply " + n + " to: " + last.slice(5);
@@ -373,6 +375,41 @@ await leftWaiting("a regenerate the client leaves", "conv-left", held.slice(0, 5
 t = await turn("the turn after a regenerate the client left", "conv-left", [...held, U("four")]);
 expect("after a regenerate the client left the old reply is still in the conversation", t.saw, [...held, U("four")]);
 
+// The same when the conversation holds a model call that failed and was tried again with success:
+// the session then loads without that failed call, and the place to go back to is found on disk.
+held = await three("conv-retried", ["one"]);
+ctl({ failOnce: "retried" });
+t = await turn("a turn whose first model call fails", "conv-retried", [...held, U("two")]);
+if (!t.reply.trim()) fail("control: a model call that fails once was not tried again");
+ctl({});
+held.push(U("two"), A(t.reply));
+t = await turn("an ordinary turn after it", "conv-retried", [...held, U("three")]);
+held.push(U("three"), A(t.reply));
+ctl({ status: 500 });
+await turn("a regenerate that fails, after an earlier failed call", "conv-retried", held.slice(0, 5), { mayFail: true });
+ctl({});
+t = await turn("the turn after it", "conv-retried", [...held, U("four")]);
+expect("after a failed regenerate in a conversation with an earlier failed call, the old reply is still there", t.saw, [...held, U("four")]);
+// An edit that is not answered leaves the record as it was, like the session: sent again, it takes
+// the old message back and is asked once, and regenerating still works after it.
+held = await three("conv-edit-fails");
+ctl({ status: 500 });
+await turn("an edit that fails", "conv-edit-fails", [...held.slice(0, 4), U("three, edited")], { mayFail: true });
+ctl({});
+t = await turn("the edit, sent again", "conv-edit-fails", [...held.slice(0, 4), U("three, edited")]);
+expect("an edit sent again after it failed", t.saw, [...held.slice(0, 4), U("three, edited")]);
+t = await turn("its reply, regenerated", "conv-edit-fails", [...held.slice(0, 4), U("three, edited")]);
+expect("a regenerate after an edit that failed once", t.saw, [...held.slice(0, 4), U("three, edited")]);
+// A turn fails, the client drops it and sends another, which fails too, and then a third: the model
+// is sent neither of the two it never answered.
+held = await three("conv-fails-twice");
+ctl({ status: 500 });
+await turn("a turn that fails", "conv-fails-twice", [...held, U("four")], { mayFail: true });
+await turn("another that fails", "conv-fails-twice", [...held, U("five")], { mayFail: true });
+ctl({});
+t = await turn("the turn after two failed ones", "conv-fails-twice", [...held, U("six")]);
+expect("after two failed turns the client dropped", t.saw, [...held, U("six")]);
+
 // An ordinary turn that fails is recorded as asked and not answered. A client that drops it and says
 // something else takes it back: the model is not sent a question the client no longer shows.
 held = await three("conv-fail-turn");
@@ -431,10 +468,12 @@ REWINDS="$(grep -rl '"event":"conversation_rewound"\|"event": "conversation_rewo
 [[ "${REWINDS}" -ge 1 ]] || fail "no transcript records that a conversation was taken back"
 EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conversation_rewound' {} + 2>/dev/null | grep -c '"role": \?"event"' || true)"
 # regenerate, edit, first reply, a regenerate tried again, a failed turn dropped, a failed turn sent again
-# and its regenerate, a stopped turn dropped and its regenerate, a regular user's.
-[[ "${EVENTS}" == "10" ]] || fail "expected 10 rewinds in the transcripts, found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "10" ]] || fail "expected 10 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+# and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
+# and its regenerate, the turn after two failed ones.
+[[ "${EVENTS}" == "13" ]] || fail "expected 13 rewinds in the transcripts, found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "13" ]] || fail "expected 13 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "2" ]] || fail "expected 2 stops in the gateway log"
+grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
 grep -q 'conversation taken back 1 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log does not say a conversation was taken back"
 [[ "$(find "${TEMP_RUNTIME}/mindstone/console/paths" -name '*.json' | wc -l | tr -d ' ')" -ge 10 ]] || fail "the conversations' paths were not recorded"
