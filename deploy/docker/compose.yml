@@ -51,13 +51,18 @@ services:
       # Ollama for chat models and memory embeddings: on the host by default.
       # With the optional ollama service below, set OLLAMA_BASE_URL=http://ollama:11434/v1 in .env.
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      # The sandbox (#218): used only when sandbox.enabled is true in the gateway's config.
+      MINDSTONE_SANDBOX_URL: http://sandbox:8080
+      MINDSTONE_SANDBOX_TOKEN_FILE: /home/node/.mindstone-sandbox/token
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    networks: [app]
+    networks: [app, sandbox]
     volumes:
       - gateway-runtime:/home/node/.mindstone-agent
       - pi-agent:/home/node/.pi/agent
       - pi-sessions:/home/node/.pi-sessions
+      # The sandbox's token, written by the entrypoint; the sandbox mounts it read-only.
+      - sandbox-token:/home/node/.mindstone-sandbox
     # Loopback only, for the CLI and checks on this machine. The Console reaches
     # the gateway over the stack's own network.
     ports:
@@ -68,6 +73,32 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 6
+
+  # The sandboxed shell (#218): where the agent's bash, read, write and edit run when sandbox.enabled
+  # is true. No secrets, no Docker socket, no network but the gateway's (`sandbox` is internal: no
+  # route out), a read-only root, no capabilities, no new privileges, limits on memory, CPU and
+  # processes. Only its workspace volume and /tmp are writable.
+  sandbox:
+    build:
+      context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
+      dockerfile: sandbox/Dockerfile
+    init: true
+    hostname: mindstone-sandbox
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: ${MINDSTONE_SANDBOX_PIDS:-512}
+    mem_limit: ${MINDSTONE_SANDBOX_MEMORY:-2g}
+    cpus: ${MINDSTONE_SANDBOX_CPUS:-2}
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    networks: [sandbox]
+    volumes:
+      - sandbox-work:/workspace
+      - sandbox-token:/run/mindstone-sandbox:ro
 
   console:
     build:
@@ -159,8 +190,13 @@ networks:
   # Internal: MongoDB and the search index have no route out, and only the Console is on it with them.
   db:
     internal: true
+  # The gateway and the sandbox only. Internal: the sandbox has no route to the internet or the host.
+  sandbox:
+    internal: true
 
 volumes:
+  sandbox-work:
+  sandbox-token:
   gateway-runtime:
   pi-agent:
   pi-sessions:

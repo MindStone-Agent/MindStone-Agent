@@ -1,0 +1,243 @@
+/**
+ * Sandboxed shell (#218): Pi's own built-in tools (bash, read, write, edit) with their executors
+ * pointed at the sandbox container's exec server (sandbox/server.mjs) instead of the gateway's disk.
+ *
+ * The tools are passed to Pi as SDK custom tools. Pi registers SDK tools after built-ins and after
+ * every extension's tools, so a sandbox tool replaces the built-in of the same name and can't be
+ * replaced by an extension. assertSandboxTools checks exactly that on each session, and a turn whose
+ * session doesn't hold these very tool objects is refused: sandbox mode never falls back to running
+ * on the gateway.
+ */
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { posix } from "node:path";
+
+/** The Pi built-ins the sandbox can carry: the default active set. */
+export const SANDBOX_TOOL_NAMES = ["read", "bash", "edit", "write"] as const;
+export type SandboxToolName = (typeof SANDBOX_TOOL_NAMES)[number];
+
+/** Where conversations' working folders live inside the sandbox. */
+export const SANDBOX_WORKSPACE_ROOT = "/workspace";
+
+export type PiSessionSandboxOptions = {
+  /** The exec server's base URL, e.g. http://sandbox:8080. */
+  url: string;
+  /** File holding the shared token (read on every turn, so it can be rotated). */
+  tokenFile: string;
+  /** The tools that run in the sandbox. Unknown names are dropped. */
+  tools: string[];
+  /** Default command timeout when the model gives none, in seconds. */
+  commandTimeoutSeconds?: number;
+};
+
+type BashOperations = {
+  exec: (command: string, cwd: string, options: { onData: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; env?: unknown }) => Promise<{ exitCode: number | null }>;
+};
+type ReadOperations = { readFile: (path: string) => Promise<Buffer>; access: (path: string) => Promise<void> };
+type WriteOperations = { writeFile: (path: string, content: string) => Promise<void>; mkdir: (dir: string) => Promise<void> };
+type EditOperations = { readFile: (path: string) => Promise<Buffer>; writeFile: (path: string, content: string) => Promise<void>; access: (path: string) => Promise<void> };
+
+/** Pi's tool-definition factories (vendor/pi coding-agent core/tools). */
+export type PiToolFactories = {
+  createBashToolDefinition: (cwd: string, options?: { operations?: BashOperations; exposeSessionEnvironment?: boolean }) => PiToolDefinition;
+  createReadToolDefinition: (cwd: string, options?: { operations?: ReadOperations }) => PiToolDefinition;
+  createWriteToolDefinition: (cwd: string, options?: { operations?: WriteOperations }) => PiToolDefinition;
+  createEditToolDefinition: (cwd: string, options?: { operations?: EditOperations }) => PiToolDefinition;
+};
+export type PiToolDefinition = { name: string; description?: string; promptGuidelines?: string[]; [key: string]: unknown };
+
+export function sandboxToolNames(tools: unknown): SandboxToolName[] {
+  if (!Array.isArray(tools)) return [];
+  return SANDBOX_TOOL_NAMES.filter((name) => tools.includes(name));
+}
+
+/**
+ * The conversation's working folder in the sandbox: a readable slug of the session key and a hash,
+ * so two keys never share a folder and no key can climb out of the workspace.
+ */
+export function sandboxWorkdirForSession(sessionKey: string): string {
+  const slug = sessionKey.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+/, "").slice(0, 48) || "session";
+  const hash = createHash("sha256").update(sessionKey).digest("hex").slice(0, 12);
+  return posix.join(SANDBOX_WORKSPACE_ROOT, `${slug}-${hash}`);
+}
+
+/** The token, read now. A missing, unreadable or short token refuses the turn. */
+export function readSandboxToken(tokenFile: string): string {
+  let token: string;
+  try {
+    token = readFileSync(tokenFile, "utf8").trim();
+  } catch (error) {
+    throw new Error(`sandbox: the token file ${tokenFile} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"}); sandbox tools are not available and nothing runs on the gateway instead`);
+  }
+  if (token.length < 32) throw new Error(`sandbox: the token in ${tokenFile} is too short; sandbox tools are not available`);
+  return token;
+}
+
+function sandboxBaseUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`sandbox: sandbox.url is not a URL: ${url}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("sandbox: sandbox.url must be http or https");
+  return parsed.toString().replace(/\/$/, "");
+}
+
+class SandboxHttpError extends Error {}
+
+/** The exec server's operations for Pi's tools. Errors throw; there is no local fallback. */
+export function createSandboxOperations(input: { url: string; token: string; commandTimeoutSeconds?: number; fetchImpl?: typeof fetch }): {
+  bash: BashOperations;
+  read: ReadOperations;
+  write: WriteOperations;
+  edit: EditOperations;
+} {
+  const base = sandboxBaseUrl(input.url);
+  const doFetch = input.fetchImpl ?? fetch;
+  const headers = { authorization: `Bearer ${input.token}`, "content-type": "application/json" };
+  const post = async (path: string, body: unknown, signal?: AbortSignal): Promise<Response> => {
+    let response: Response;
+    try {
+      response = await doFetch(`${base}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" });
+    } catch (error) {
+      if (signal?.aborted) throw new Error("aborted");
+      throw new SandboxHttpError(`sandbox: the sandbox can't be reached (${error instanceof Error ? error.message : String(error)})`);
+    }
+    return response;
+  };
+  const failure = async (response: Response, what: string): Promise<never> => {
+    let message = `HTTP ${response.status}`;
+    try {
+      const parsed = (await response.json()) as { error?: unknown };
+      if (typeof parsed.error === "string") message = parsed.error.slice(0, 500);
+    } catch { /* no body */ }
+    const error = new Error(`${what}: ${message}`) as NodeJS.ErrnoException;
+    if (response.status === 404) error.code = "ENOENT";
+    throw error;
+  };
+  const read = async (path: string): Promise<Buffer> => {
+    const response = await post("/v1/read", { path });
+    if (!response.ok) return failure(response, `can't read ${path}`);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const accessFor = (write: boolean) => async (path: string): Promise<void> => {
+    const response = await post("/v1/access", { path, write });
+    if (!response.ok) return failure(response, `can't access ${path}`);
+  };
+  const writeFile = async (path: string, content: string): Promise<void> => {
+    const response = await post("/v1/write", { path, content });
+    if (!response.ok) return failure(response, `can't write ${path}`);
+  };
+  const mkdir = async (path: string): Promise<void> => {
+    const response = await post("/v1/mkdir", { path });
+    if (!response.ok) return failure(response, `can't create ${path}`);
+  };
+  const bash: BashOperations = {
+    // The gateway's environment (options.env) is never sent: commands get the sandbox's own clean one.
+    exec: async (command, cwd, { onData, signal, timeout }) => {
+      if (signal?.aborted) throw new Error("aborted");
+      const timeoutSeconds = timeout ?? input.commandTimeoutSeconds;
+      const response = await post("/v1/exec", { command, cwd, timeoutSeconds }, signal);
+      if (!response.ok || !response.body) return failure(response, "sandbox: the command was not run");
+      let buffer = "";
+      let result: { exit?: number; timeout?: number; error?: string } | undefined;
+      const decoder = new TextDecoder();
+      try {
+        for await (const part of response.body as unknown as AsyncIterable<Uint8Array>) {
+          buffer += decoder.decode(part, { stream: true });
+          let at: number;
+          while ((at = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, at);
+            buffer = buffer.slice(at + 1);
+            if (!line) continue;
+            const message = JSON.parse(line) as { o?: string; exit?: number; timeout?: number; error?: string };
+            if (typeof message.o === "string") onData(Buffer.from(message.o, "base64"));
+            else result = message;
+          }
+        }
+      } catch (error) {
+        if (signal?.aborted) throw new Error("aborted");
+        throw new SandboxHttpError(`sandbox: the connection to the sandbox broke during the command (${error instanceof Error ? error.message : String(error)})`);
+      }
+      if (signal?.aborted) throw new Error("aborted");
+      if (!result) throw new SandboxHttpError("sandbox: the command ended without an exit status");
+      if (result.error) throw new Error(`sandbox: ${result.error}`);
+      if (result.timeout !== undefined) throw new Error(`timeout:${result.timeout}`);
+      return { exitCode: typeof result.exit === "number" ? result.exit : 1 };
+    },
+  };
+  return {
+    bash,
+    read: { readFile: read, access: accessFor(false) },
+    write: { writeFile, mkdir },
+    edit: { readFile: read, writeFile, access: accessFor(true) },
+  };
+}
+
+const SANDBOX_NOTE = "Runs in this conversation's sandbox: an isolated container with no network access, separate from the MindStone gateway. Files persist there between turns of this conversation.";
+
+/** Pi's tools for one turn, running in the sandbox, in the conversation's working folder. */
+export function createSandboxToolDefinitions(input: {
+  factories: PiToolFactories;
+  sandbox: PiSessionSandboxOptions;
+  sessionKey: string;
+  fetchImpl?: typeof fetch;
+}): PiToolDefinition[] {
+  const names = sandboxToolNames(input.sandbox.tools);
+  if (names.length === 0) return [];
+  const token = readSandboxToken(input.sandbox.tokenFile);
+  const operations = createSandboxOperations({ url: input.sandbox.url, token, commandTimeoutSeconds: input.sandbox.commandTimeoutSeconds, fetchImpl: input.fetchImpl });
+  const cwd = sandboxWorkdirForSession(input.sessionKey);
+  const make: Record<SandboxToolName, () => PiToolDefinition> = {
+    // No PI_* session variables either: they describe the gateway's session.
+    bash: () => input.factories.createBashToolDefinition(cwd, { operations: operations.bash, exposeSessionEnvironment: false }),
+    read: () => input.factories.createReadToolDefinition(cwd, { operations: operations.read }),
+    write: () => input.factories.createWriteToolDefinition(cwd, { operations: operations.write }),
+    edit: () => input.factories.createEditToolDefinition(cwd, { operations: operations.edit }),
+  };
+  return names.map((name) => {
+    const definition = make[name]();
+    if (definition.name !== name) throw new Error(`sandbox: Pi's ${name} tool factory made a tool named ${definition.name}`);
+    return {
+      ...definition,
+      description: `${definition.description ?? ""} ${SANDBOX_NOTE} Working folder: ${cwd}.`.trim(),
+    };
+  });
+}
+
+type ToolInfo = { name: string; sourceInfo?: { source?: string; path?: string } };
+
+/**
+ * Fail closed in sandbox mode: every Pi built-in name the session offers must be one of the sandbox
+ * tools, registered as an SDK tool, and be exactly the definition object created for this turn. A
+ * built-in the gateway would run itself, a same-named tool from an extension, or a Pi change that
+ * stopped letting SDK tools replace built-ins all refuse the turn.
+ */
+export function assertSandboxTools(
+  session: { getAllTools?(): ToolInfo[]; getToolDefinition?(name: string): unknown },
+  definitions: readonly PiToolDefinition[],
+  builtinNames: readonly string[],
+): void {
+  if (typeof session.getAllTools !== "function" || typeof session.getToolDefinition !== "function") {
+    throw new Error("sandbox: the Pi session can't be checked (no getAllTools/getToolDefinition); refusing to run with sandbox tools");
+  }
+  const expected = new Map(definitions.map((definition) => [definition.name, definition]));
+  const problems: string[] = [];
+  const offered = session.getAllTools();
+  for (const tool of offered) {
+    const looksBuiltin = builtinNames.includes(tool.name) || tool.sourceInfo?.source === "builtin" || tool.sourceInfo?.path?.startsWith("<builtin:");
+    if (!looksBuiltin) continue;
+    const mine = expected.get(tool.name);
+    if (!mine) {
+      problems.push(`${tool.name} is offered but is not a sandbox tool`);
+      continue;
+    }
+    if (tool.sourceInfo?.source !== "sdk" || tool.sourceInfo?.path !== `<sdk:${tool.name}>`) problems.push(`${tool.name} comes from ${tool.sourceInfo?.source ?? "?"} ${tool.sourceInfo?.path ?? ""}, not the sandbox`);
+    if (session.getToolDefinition(tool.name) !== mine) problems.push(`${tool.name} is not the sandbox's tool`);
+  }
+  for (const name of expected.keys()) {
+    if (!offered.some((tool) => tool.name === name)) problems.push(`the sandbox tool ${name} is missing`);
+  }
+  if (problems.length > 0) throw new Error(`sandbox: refusing the turn: ${problems.join("; ")}`);
+}
