@@ -1470,10 +1470,21 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
  */
 function entryForAudience(entry: TranscriptEntry | undefined, audience: RouteAudience): TranscriptEntry | undefined {
   if (!entry || audience === "owner" || !entry.metadata) return entry;
-  if (!("personaContext" in entry.metadata) && !("personaComponents" in entry.metadata) && !("providerDiagnostics" in entry.metadata)) return entry;
   // Nor its skills and knowledge bases (#125), nor the provider diagnostics (the #258 audience rule).
   const { personaContext: _hidden, personaComponents: _components, providerDiagnostics: _diagnostics, ...metadata } = entry.metadata;
-  return { ...entry, metadata };
+  return { ...entry, metadata: withoutRecallChunkIds(metadata) };
+}
+
+/**
+ * Reply metadata without the ids of the chunks recall used: they name the
+ * gateway's own stores (a transcript's id holds its session key), which is
+ * the owner's to see. What recall did (the query and the counts) stays.
+ */
+function withoutRecallChunkIds(metadata: Record<string, unknown>): Record<string, unknown> {
+  const recall = metadata.memoryRecall;
+  if (!recall || typeof recall !== "object" || !("chunkIds" in recall)) return metadata;
+  const { chunkIds: _ids, ...kept } = recall as Record<string, unknown>;
+  return { ...metadata, memoryRecall: kept };
 }
 
 /**
@@ -1487,12 +1498,7 @@ function entryForAudience(entry: TranscriptEntry | undefined, audience: RouteAud
 function entryForScopedRun(entry: TranscriptEntry | undefined): TranscriptEntry | undefined {
   if (!entry?.metadata) return entry;
   const { providerDiagnostics: _diagnostics, ...metadata } = entry.metadata;
-  const recall = metadata.memoryRecall;
-  if (recall && typeof recall === "object" && "chunkIds" in recall) {
-    const { chunkIds: _ids, ...kept } = recall as Record<string, unknown>;
-    metadata.memoryRecall = kept;
-  }
-  return { ...entry, metadata };
+  return { ...entry, metadata: withoutRecallChunkIds(metadata) };
 }
 
 /**
