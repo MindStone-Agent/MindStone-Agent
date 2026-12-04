@@ -20,7 +20,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-stack-address.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 cd "${ROOT}"
 echo "== Stack-address smoke test =="
-npm run build:mindstone >/dev/null
+npm run build:mindstone >"${TMP_DIR}/build.log" 2>&1 || { cat "${TMP_DIR}/build.log"; echo "FAIL: the build"; exit 2; }
 
 node --input-type=module <<'NODE'
 import http from "node:http";
