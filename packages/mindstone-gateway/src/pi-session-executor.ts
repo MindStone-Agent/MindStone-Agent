@@ -1,3 +1,4 @@
+import { createMindStoneToolsStatementExtension } from "./pi-tools-statement-extension.js";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import { randomUUID } from "node:crypto";
@@ -82,6 +83,12 @@ export type PiSessionExecutorOptions = PiSessionResourceLoaderOptions & {
   defaultModel?: string;
   /** Pi built-in tools to enable. Defaults to none; see piSessionExcludedBuiltinTools. */
   builtinTools?: unknown;
+  /**
+   * False when the turn is not the owner's (#61). The tools statement tells an owner with no tools where
+   * tools are set up, and anyone else to ask an administrator. Unset means the owner: the CLI and the
+   * terminal UI are the owner's own.
+   */
+  ownerTurn?: boolean;
 };
 
 type PiModel = {
@@ -966,6 +973,8 @@ export function piSessionResourceOptions(options: PiSessionExecutorOptions): PiS
     noContextFiles: options.noContextFiles,
     extensionFactories: [
       ...(options.extensionFactories ?? []),
+      // Every turn is told which tools it has, whatever else is switched off: this adds no tool and reads nothing.
+      createMindStoneToolsStatementExtension({ owner: options.ownerTurn !== false }) as unknown as MindStonePiExtensionFactory,
       ...buildMindStonePiExtensionFactories({
         contextManagement: options.contextManagement,
         compaction: options.compaction,

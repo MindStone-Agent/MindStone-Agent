@@ -92,6 +92,7 @@
     "smoke:gateway-runner-stream": "./scripts/smoke-gateway-runner-stream.sh",
     "smoke:conversation-titles": "./scripts/smoke-conversation-titles.sh",
     "smoke:chat-stream": "./scripts/smoke-chat-stream.sh",
+    "smoke:tools-statement": "./scripts/smoke-tools-statement.sh",
     "smoke:cli-chat": "./scripts/smoke-cli-chat.sh",
     "smoke:cli-chat-recall": "./scripts/smoke-cli-chat-recall.sh",
     "smoke:pi-session-runner": "./scripts/smoke-pi-session-runner.sh",
