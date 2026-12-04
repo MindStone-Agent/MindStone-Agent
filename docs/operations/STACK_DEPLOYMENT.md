@@ -126,4 +126,4 @@ Give an internal server, or an internal model endpoint, by its fully qualified n
 
 ## 8. Data and backups
 
-Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.
+Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`, and `console-src`, the Console's source at its ref, which the next run fetches again) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.

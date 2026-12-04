@@ -10,9 +10,11 @@
 #   console.env     600: the Console's secrets, the gateway token and the admin credential.
 #   librechat.yaml  the Console's config (from mindstone-console/mindstone/).
 #
-# Both images are built locally, from the public git repos at MINDSTONE_REF and
-# CONSOLE_REF. To build from local checkouts instead, set MINDSTONE_BUILD_CONTEXT
-# and CONSOLE_BUILD_CONTEXT to their paths.
+# Both images are built locally: the gateway from its public git repo at
+# MINDSTONE_REF, and the Console from the shallow clone install-stack.sh makes at
+# CONSOLE_REF (console-src, set as CONSOLE_BUILD_CONTEXT in .env). To build from
+# local checkouts instead, set MINDSTONE_BUILD_CONTEXT and CONSOLE_BUILD_CONTEXT
+# to their paths.
 #
 # Don't edit this file: an update replaces it. Put your own changes in
 # compose.override.yml beside it; the installers use it and never overwrite it.
