@@ -154,7 +154,7 @@ SYSCFG="${TMP_DIR}/system.gitconfig"
 printf '[http]\n\tsslBackend = schannel\n\tsslCAInfo = /etc/company-ca.pem\n[url "file:///nonexistent/"]\n\tinsteadOf = file://%s\n' "${FAKE}" >"${SYSCFG}"
 : >"${CALLS}"
 out="$(GIT_CONFIG_SYSTEM="${SYSCFG}" GIT_SSL_CAINFO=/etc/session-ca.pem run_ps1 "${INSTALL}" "-ConsoleRef 'main'" || true)"
-check "the system git config's TLS settings and GIT_SSL_CAINFO reach the clone, and nothing else from it" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]] && grep -q "^git .*-c http.sslBackend=schannel -c http.sslCAInfo=/etc/company-ca.pem.* fetch" "${CALLS}" && grep -q "^git-env ssl=/etc/session-ca.pem dir=unset" "${CALLS}"'
+check "the system git config's TLS settings and GIT_SSL_CAINFO reach the clone, and nothing else from it" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]] && grep -q "^git .*-c http.sslBackend=schannel -c http.sslCAInfo=/etc/company-ca.pem.* fetch" "${CALLS}" && [[ "$(awk '"'"'f { print; exit } /^git .* fetch /{ f = 1 }'"'"' "${CALLS}")" == "git-env ssl=/etc/session-ca.pem dir=unset" ]]'
 
 # A link at console-src is refused, and what it points at is left alone.
 VICTIM2="${TMP_DIR}/victim2"; mkdir -p "${VICTIM2}"; printf 'keep\n' >"${VICTIM2}/keep.txt"
