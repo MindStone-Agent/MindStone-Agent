@@ -405,17 +405,28 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         `${localTools.join(", ")} for mindstone chat and the TUI; gateway turns (the Console, channels) use routing.pi.gatewayBuiltinTools, which is empty`,
       );
     }
-    check(
-      checks,
-      piSessionSafety.projectResourcesTrusted ? "warn" : "pass",
-      "piSession.projectResources",
-      piSessionSafety.projectResourcesTrusted
-        ? "Pi resources load from the workspace's own .pi folder"
-        : "Pi resources in the workspace's .pi folder are not loaded",
-      piSessionSafety.projectResourcesTrusted
-        ? "routing.pi.trustProjectResources is true: a file written into the workspace's .pi folder changes what loads on the next turn"
-        : undefined,
-    );
+    // Project resources: the terminal's opt-in only; gateway turns never load them (#49).
+    const workspaceRoot = config?.workspace?.root ?? paths.root;
+    const workspacePi = join(workspaceRoot, ".pi");
+    if (piSessionSafety.projectResourcesTrusted) {
+      check(
+        checks,
+        "info",
+        "piSession.projectResources",
+        "Pi resources in the workspace's .pi folder load for the terminal chat",
+        `routing.pi.trustProjectResources is true: a file written into ${workspacePi} changes what the terminal chat loads on its next turn; gateway turns never load them`,
+      );
+    } else if (existsSync(workspacePi)) {
+      check(
+        checks,
+        "info",
+        "piSession.projectResources",
+        "The workspace's .pi folder is not loaded",
+        `${workspacePi} exists; its Pi settings, extensions, skills and prompts are ignored unless routing.pi.trustProjectResources is true (terminal chat only)`,
+      );
+    } else {
+      check(checks, "pass", "piSession.projectResources", "Pi resources in the workspace's .pi folder are not loaded");
+    }
   } else {
     check(checks, "info", "piSession.safety", "Pi-session safety checks are inactive", `routing.mode=${routingMode}`);
   }

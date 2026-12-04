@@ -911,7 +911,7 @@ Pi's built-in tools (`read`, `bash`, `edit`, `write`) are off unless named, and 
 
 - `routing.pi.builtinTools`: the terminal chat only (`mindstone chat`, the TUI).
 - `routing.pi.gatewayBuiltinTools`: every turn the gateway runs (the Console, WebChat, the OpenAI-compatible API, every channel). A channel message can reach these turns, and the tools run unsandboxed as the gateway user, so `mindstone doctor` warns when they are on while a channel is on.
-- `routing.pi.trustProjectResources`: `true` loads Pi resources from the workspace's own `.pi` folder (settings, extensions, skills, prompts, `SYSTEM.md`). Off by default, so a file written into the workspace can't change what loads on the next turn.
+- `routing.pi.trustProjectResources`: `true` loads Pi resources from the workspace's own `.pi` folder (settings, packages, extensions, skills, prompts, `SYSTEM.md`) in the terminal chat. Off by default, and gateway turns never load them. Context files (`AGENTS.md`, `CLAUDE.md`) are a separate switch, `routing.pi.noContextFiles`: they load unless it is set, so with `write` enabled a turn can still change what later turns are told.
 
 ## Pi adapter
 

@@ -117,7 +117,7 @@ docker compose run --rm --entrypoint bash mindstone-agent-pi -lc 'printf "%s\n" 
 
 Do not use global `pi install` for MindStone-Agent packages.
 
-Use project-local package settings under `.runtime/pi-agent` or project `.pi/` only when intentionally testing project-package behavior. The normal development path uses the vendored Pi base in:
+Use project-local package settings under `.runtime/pi-agent` or project `.pi/` only when intentionally testing project-package behavior. MindStone's own turns ignore a project `.pi/` folder: the gateway always, and the terminal chat unless `routing.pi.trustProjectResources` is `true` (#49). The standalone `./scripts/pi-agent` is Pi's own CLI and follows Pi's rules. The normal development path uses the vendored Pi base in:
 
 ```text
 vendor/pi

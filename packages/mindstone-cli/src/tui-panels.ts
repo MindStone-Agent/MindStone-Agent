@@ -143,7 +143,7 @@ export function buildTuiPiPanel(params: {
     `- compaction safeguard fallback: \`${safety.compaction.safeguardFallback}\``,
     `- built-in tools, terminal (routing.pi.builtinTools): \`${safety.builtinTools.local.join(", ") || "none"}\``,
     `- built-in tools, gateway (routing.pi.gatewayBuiltinTools): \`${safety.builtinTools.gateway.join(", ") || "none"}\``,
-    `- workspace .pi resources loaded: \`${safety.projectResourcesTrusted}\``,
+    `- workspace .pi resources loaded (terminal chat only): \`${safety.projectResourcesTrusted}\``,
     `- cwd: \`${params.config?.workspace?.root ?? process.cwd()}\``,
     `- default model: \`${params.config?.routing?.defaultModel ?? params.ctx.model.id}\``,
     `- active MindStone session: \`${params.ctx.sessionKey}\``,

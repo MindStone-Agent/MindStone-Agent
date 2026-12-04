@@ -157,10 +157,13 @@ export type MindStoneRoutingConfig = {
      */
     gatewayBuiltinTools?: string[];
     /**
-     * Load Pi resources from the workspace's own `.pi` folder (project settings, extensions, skills,
-     * prompts, themes, SYSTEM.md) and ancestor `.agents/skills`. Defaults to false (#49): a file the
-     * agent writes into the workspace must not change what loads on the next turn. MindStone's
-     * isolated agent dir and the configured additional*Paths are not affected.
+     * Terminal chat only (`mindstone chat`, the TUI): load Pi resources from the workspace's own `.pi`
+     * folder (project settings and packages, extensions, skills, prompts, themes, SYSTEM.md,
+     * APPEND_SYSTEM.md) and ancestor `.agents/skills`. Defaults to false (#49). A turn the gateway runs
+     * never loads them, whatever this says. Not covered by this switch: context files (AGENTS.md,
+     * CLAUDE.md in the working directory and its parents), which `noContextFiles` controls; MindStone's
+     * isolated agent dir (inside the working directory when workspace.root is unset); and the
+     * configured additional*Paths.
      */
     trustProjectResources?: boolean;
   };

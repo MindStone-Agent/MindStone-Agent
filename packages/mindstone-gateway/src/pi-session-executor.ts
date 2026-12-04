@@ -87,8 +87,9 @@ export type PiSessionExecutorOptions = PiSessionResourceLoaderOptions & {
    */
   builtinTools?: unknown;
   /**
-   * Load Pi project resources from the working directory's `.pi` folder (routing.pi.trustProjectResources).
-   * Anything but true leaves them out (#49), so a file written into the workspace can't change what loads.
+   * Load Pi project resources from the working directory's `.pi` folder (the terminal passes
+   * routing.pi.trustProjectResources; the gateway never sets it). Anything but true leaves them out (#49).
+   * Context files (AGENTS.md, CLAUDE.md) are not covered: noContextFiles controls those.
    */
   trustProjectResources?: unknown;
   /**

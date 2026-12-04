@@ -642,7 +642,8 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noContextFiles: config?.routing?.pi?.noContextFiles,
       // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
       builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
-      trustProjectResources: config?.routing?.pi?.trustProjectResources,
+      // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+      trustProjectResources: false,
     });
   }
   if (mode === "pi") {
@@ -702,7 +703,8 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExte
  * USER.md and the owner's recall; prompt templates and context files stay
  * off too. The owner always has tools. Built-in tools come from
  * routing.pi.gatewayBuiltinTools, never the terminal's routing.pi.builtinTools
- * (#49), and a non-owner turn never loads the workspace's project resources.
+ * (#49), and no gateway turn loads the workspace's own .pi resources
+ * (routing.pi.trustProjectResources is the terminal's).
  */
 export function piSessionRunnerOptions(
   config: MindStoneConfig | undefined,
@@ -730,7 +732,8 @@ export function piSessionRunnerOptions(
     noContextFiles: config?.routing?.pi?.noContextFiles,
     // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
     builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
-    trustProjectResources: config?.routing?.pi?.trustProjectResources,
+    // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
+    trustProjectResources: false,
   };
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
@@ -747,7 +750,6 @@ export function piSessionRunnerOptions(
     noPromptTemplates: true,
     noContextFiles: true,
     builtinTools: toolsAllowed ? options.builtinTools : [],
-    trustProjectResources: false,
   };
 }
 
