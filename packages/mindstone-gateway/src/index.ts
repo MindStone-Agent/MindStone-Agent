@@ -32,6 +32,8 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY } from "./pi-session-executor.js";
+import { mcpExtensionFactory } from "./mcp-extension.js";
+import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
@@ -565,6 +567,21 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
  */
 type RouteAudience = "owner" | "non_owner" | "tenant";
 
+/** The MCP extension for an owner turn: the allowed tools, with each call audited (never its arguments or result). */
+function mcpOwnerExtension(paths: MindStoneRuntimePaths): MindStonePiExtensionFactory {
+  return mcpExtensionFactory({
+    paths,
+    allowPrivateHosts: process.env.MINDSTONE_ENTERPRISE_PRIVATE_HOSTS === "1",
+    onCall: (event) => {
+      try {
+        appendAdminAudit(paths.dataDir, { userId: "agent", action: "mcp_tool_called", ...event });
+      } catch {
+        // An audit line that can't be written never fails the turn.
+      }
+    },
+  }) as unknown as MindStonePiExtensionFactory;
+}
+
 /**
  * PiSessionAgentRunner options for one turn. A non-owner turn gets none of
  * the owner's Pi resources (#61): no installed or extra extensions (the
@@ -605,7 +622,8 @@ export function piSessionRunnerOptions(
     noContextFiles: config?.routing?.pi?.noContextFiles,
     builtinTools: config?.routing?.pi?.builtinTools,
   };
-  if (audience === "owner") return options;
+  // The owner's turns get the MCP tools an admin has allowed; no other turn does.
+  if (audience === "owner") return { ...options, extensionFactories: [mcpOwnerExtension(paths)] };
   return {
     ...options,
     noDiscoveredExtensions: true,
