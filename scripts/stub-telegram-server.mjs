@@ -16,6 +16,7 @@ const TOKEN = process.env.STUB_TELEGRAM_TOKEN ?? "stub-token";
 let updates = [];
 let sent = [];
 let failNextSends = 0;
+let failQuotingPath = false;
 let updateSeq = 1;
 
 function json(res, status, body) {
@@ -44,6 +45,7 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/_test/fail") {
       const body = await readBody(req);
       failNextSends = Number(body.count ?? 1);
+      failQuotingPath = body.quotePath === true;
       json(res, 200, { ok: true, failNextSends });
       return;
     }
@@ -78,7 +80,8 @@ const server = createServer(async (req, res) => {
       const body = await readBody(req);
       if (failNextSends > 0) {
         failNextSends -= 1;
-        json(res, 500, { ok: false, description: "stub-injected delivery failure" });
+        // A server that quotes the request path in its error quotes the bot token with it.
+        json(res, 500, { ok: false, description: failQuotingPath ? `stub-injected delivery failure at ${url.pathname}` : "stub-injected delivery failure" });
         return;
       }
       sent.push(body);

@@ -220,6 +220,18 @@ QUEUE_FILE="${RUNTIME_DATA}/connectors/telegram/queue.json"
 grep -q '"attempts": 2' "${QUEUE_FILE}"
 grep -q '"status": "delivered"' "${QUEUE_FILE}"
 
+# A delivery failure whose text quotes the request path quotes the bot token: what is stored on the
+# queue entry and in the status, and what is logged, must not hold it (#95).
+curl -s -X POST "${STUB_URL}/_test/fail" -H "Content-Type: application/json" -d '{"count":1000,"quotePath":true}' >/dev/null
+push_update '{"message":{"message_id":105,"from":{"id":777},"chat":{"id":777,"type":"private"},"text":"fail and quote me"}}'
+wait_for_status "${QUEUE_FILE}" '"lastError": "[^"]*delivery failure at'
+grep -q 'delivery failure at /bot\*\*\*/sendMessage' "${QUEUE_FILE}" || { echo "the queue entry's error should keep its shape with the token masked: $(grep lastError "${QUEUE_FILE}")" >&2; exit 1; }
+for kept in "${QUEUE_FILE}" "${RUNTIME_DATA}/connectors/telegram/status.json" /tmp/mindstone-agent-telegram-gateway.log; do
+  if grep -q 'stub-token' "${kept}"; then echo "a send failure left the bot token in ${kept}: $(grep -m1 'stub-token' "${kept}" | cut -c1-300)" >&2; exit 1; fi
+done
+curl -s -X POST "${STUB_URL}/_test/fail" -H "Content-Type: application/json" -d '{"count":0}' >/dev/null
+wait_for_sent 4
+
 # Transcript entries carry connector source metadata.
 grep -rq 'connector:telegram' "${RUNTIME_DATA}/transcripts/"
 
@@ -251,6 +263,33 @@ grep -q '"connectorId": "telegram"' <<<"${STATUS_JSON}"
 grep -q '"present": true' <<<"${STATUS_JSON}"
 if grep -q 'stub-token' <<<"${STATUS_JSON}"; then
   echo "status output must never contain the bot token" >&2
+  exit 1
+fi
+
+# --- 4. A malformed API base URL: the fetch error quotes the URL, which holds
+#        the token; the stored error and the log must not (#95).
+node <<'NODE'
+const { readFileSync, writeFileSync } = require("node:fs");
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+config.channels.telegram.apiBaseUrl = "api.telegram-smoke.invalid";
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+NODE
+rm -f "${RUNTIME_DATA}/connectors/telegram/status.json"
+TELEGRAM_SMOKE_TOKEN="123456:SENTINEL-TG-TOKEN-95" ./scripts/start-gateway.sh >/tmp/mindstone-agent-telegram-gateway3.log 2>&1 &
+gateway_pid=$!
+wait_for_status "${RUNTIME_DATA}/connectors/telegram/status.json" '"state": "error"'
+grep -q '"lastError"' "${RUNTIME_DATA}/connectors/telegram/status.json" || { echo "the malformed URL should leave an error" >&2; exit 1; }
+if grep -q 'SENTINEL-TG-TOKEN-95' "${RUNTIME_DATA}/connectors/telegram/status.json"; then
+  echo "the connector's stored error contains the bot token: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2
+  exit 1
+fi
+grep -q 'bot\*\*\*' "${RUNTIME_DATA}/connectors/telegram/status.json" || { echo "the error should keep its shape with the token masked: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2; exit 1; }
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+unset gateway_pid
+if grep -q 'SENTINEL-TG-TOKEN-95' /tmp/mindstone-agent-telegram-gateway3.log; then
+  echo "the gateway log contains the bot token" >&2
   exit 1
 fi
 
