@@ -11,9 +11,10 @@
  * So, just before the agent starts, the prompt gets one section that names
  * exactly the tools of this turn, read from the session itself, and the two
  * sentences of Pi's prompt that say otherwise are taken out. A turn with no
- * tools also gets a plain preamble in place of the coding-agent one (which
- * drops Pi's tool, rule and documentation sections: they describe things the
- * turn can't do) and is not told the working directory.
+ * tools also gets a plain preamble in place of the coding-agent one and is
+ * not told the working directory. Where no extension replaced the prompt
+ * first, that preamble also drops Pi's tool, rule and documentation sections,
+ * which describe things the turn can't do.
  *
  * The handler returns the whole prompt, so it has the last word even when an
  * extension that ran before it (the MindStone adapter, with its identity and
@@ -33,12 +34,14 @@ export type MindStonePiBeforeAgentStartEvent = {
     /** Set when an earlier handler replaced the whole prompt. */
     forceSystemPrompt?: string;
     selectedTools?: string[];
+    /** The working directory, as Pi puts it in the prompt's cwd section. */
+    cwd?: string;
     sections: Record<string, string>;
   };
 };
 
 export type ToolsStatementOptions = {
-  /** The turn is the owner's: with no tools, the owner is told where tools are set up. */
+  /** False when the turn is not the owner's. An owner with no tools is told where tools are set up; anyone else is pointed to an administrator. */
   owner?: boolean;
 };
 
@@ -73,8 +76,8 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
     return [
       "You have no tools in this conversation: no shell, no file access, no web access, nothing to call.",
       "Do not try to call a tool, and do not write as if you had run one. Answer questions as usual, from what you know.",
-      options.owner
-        ? "If a request needs something you can't do without a tool, say so in a sentence. This conversation is the owner's: you can add that no tools are switched on for the agent, and that an administrator sets them up on the MindStone pages (MCP servers) or in the gateway's routing settings. Do not make up the steps."
+      options.owner !== false
+        ? "If a request needs something you can't do without a tool, say so in a sentence. This conversation is the owner's: you can add that no tools are switched on for the agent, and that they are switched on in the gateway's routing settings (routing.pi.builtinTools). Do not make up other steps."
         : "If a request needs something you can't do without a tool, say so in a sentence, and that they can ask an administrator of this MindStone install, who decides which tools a conversation has. Do not tell the user how to turn tools on or how to change this install's setup.",
     ].join("\n");
   }
@@ -87,9 +90,25 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
   ].join("\n");
 }
 
-/** The prompt without its working-directory section. */
-function withoutCwd(prompt: string): string {
-  return prompt.replace(/\n*<cwd>\n[\s\S]*?\n<\/cwd>/, "");
+/**
+ * The prompt without the working-directory section Pi wrote: that exact
+ * section and nothing else, so text that only looks like one (in an identity
+ * file, a recalled note) is left alone.
+ */
+function withoutCwd(prompt: string, cwd: string | undefined): string {
+  if (cwd === undefined) return prompt;
+  const section = `<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
+  const at = prompt.indexOf(`\n\n${section}`);
+  return at < 0 ? prompt : `${prompt.slice(0, at)}${prompt.slice(at + section.length + 2)}`;
+}
+
+/** The prompt without Pi's line about other tools, where Pi writes it: at the end of its tools section. */
+function withoutOtherToolsLine(prompt: string): string {
+  const start = prompt.indexOf("<tools>\n");
+  const end = start < 0 ? -1 : prompt.indexOf("\n</tools>", start);
+  if (end < 0) return prompt;
+  const section = prompt.slice(start, end);
+  return `${prompt.slice(0, start)}${section.replace(PI_OTHER_TOOLS_LINE, "").replace(/\s+$/, "")}${prompt.slice(end)}`;
 }
 
 /** The extension: one handler that settles the prompt's account of the turn's tools, for each run. */
@@ -115,9 +134,14 @@ export function createMindStoneToolsStatementExtension(statementOptions: ToolsSt
         // An earlier handler replaced the prompt with its own text: the statement goes on the end of that.
         prompt = `${options.forceSystemPrompt}\n\n<${TOOLS_STATEMENT_SECTION}>\n${statement}\n</${TOOLS_STATEMENT_SECTION}>`;
       }
-      prompt = prompt.replace(PI_DEFAULT_PREAMBLE, none ? NO_TOOLS_PREAMBLE : TOOLS_PREAMBLE).replace(PI_OTHER_TOOLS_LINE, "");
+      // Pi's own sentences only, where Pi writes them: its preamble opens the prompt, and an install's own
+      // system prompt, which takes the preamble's place, is never touched.
+      if (prompt.startsWith(PI_DEFAULT_PREAMBLE)) {
+        prompt = `${none ? NO_TOOLS_PREAMBLE : TOOLS_PREAMBLE}${prompt.slice(PI_DEFAULT_PREAMBLE.length)}`;
+        prompt = withoutOtherToolsLine(prompt);
+      }
       // A turn that can't read or run anything has no use for where the gateway's files are.
-      if (none) prompt = withoutCwd(prompt);
+      if (none) prompt = withoutCwd(prompt, options.cwd);
       return { systemPrompt: prompt };
     });
   };

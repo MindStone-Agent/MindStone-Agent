@@ -606,9 +606,11 @@ export function piSessionRunnerOptions(
     noContextFiles: config?.routing?.pi?.noContextFiles,
     builtinTools: config?.routing?.pi?.builtinTools,
   };
-  if (audience === "owner") return { ...options, ownerTurn: true };
+  if (audience === "owner") return options;
   return {
     ...options,
+    // Not the owner's turn: the tools statement points to an administrator.
+    ownerTurn: false,
     noDiscoveredExtensions: true,
     additionalExtensionPaths: [],
     additionalSkillPaths: toolsAllowed ? options.additionalSkillPaths : [],

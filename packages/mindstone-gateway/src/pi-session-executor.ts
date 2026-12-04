@@ -83,7 +83,11 @@ export type PiSessionExecutorOptions = PiSessionResourceLoaderOptions & {
   defaultModel?: string;
   /** Pi built-in tools to enable. Defaults to none; see piSessionExcludedBuiltinTools. */
   builtinTools?: unknown;
-  /** The turn is the owner's (#61): the tools statement tells an owner with no tools where tools are set up. */
+  /**
+   * False when the turn is not the owner's (#61). The tools statement tells an owner with no tools where
+   * tools are set up, and anyone else to ask an administrator. Unset means the owner: the CLI and the
+   * terminal UI are the owner's own.
+   */
   ownerTurn?: boolean;
 };
 
@@ -938,7 +942,7 @@ export function piSessionResourceOptions(options: PiSessionExecutorOptions): PiS
     extensionFactories: [
       ...(options.extensionFactories ?? []),
       // Every turn is told which tools it has, whatever else is switched off: this adds no tool and reads nothing.
-      createMindStoneToolsStatementExtension({ owner: options.ownerTurn === true }) as unknown as MindStonePiExtensionFactory,
+      createMindStoneToolsStatementExtension({ owner: options.ownerTurn !== false }) as unknown as MindStonePiExtensionFactory,
       ...buildMindStonePiExtensionFactories({
         contextManagement: options.contextManagement,
         compaction: options.compaction,

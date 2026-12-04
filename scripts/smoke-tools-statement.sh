@@ -36,50 +36,71 @@ fail() { echo "FAIL: $*" >&2; tail -n 20 "${TEMP_RUNTIME}/gateway.log" >&2 || tr
 # The statement on its own.
 node --input-type=module <<'JS' || fail "the tools statement"
 import { NO_TOOLS_PREAMBLE, PI_DEFAULT_PREAMBLE, PI_OTHER_TOOLS_LINE, TOOLS_PREAMBLE, createMindStoneToolsStatementExtension, toolsStatement } from "./packages/mindstone-gateway/dist/pi-tools-statement-extension.js";
+import { piSessionRunnerOptions } from "./packages/mindstone-gateway/dist/index.js";
 import fs from "node:fs";
 const bad = [];
+// Whose turn it is: only a turn that isn't the owner's says so. Unset is the owner (the CLI, the terminal UI).
+const piConfig = { routing: { mode: "pi-session", pi: { builtinTools: ["read"] } } };
+if (piSessionRunnerOptions(piConfig, "owner").ownerTurn === false) bad.push("an owner turn is marked as not the owner's");
+for (const [audience, tools] of [["non_owner", false], ["non_owner", true], ["tenant", false], ["tenant", true]]) {
+  if (piSessionRunnerOptions(piConfig, audience, tools).ownerTurn !== false) bad.push("a " + audience + " turn (tools " + tools + ") is not marked as not the owner's");
+}
 // The two sentences taken out of Pi's prompt are the ones Pi really writes.
 const piSource = fs.readFileSync("vendor/pi/packages/coding-agent/src/core/system-prompt.ts", "utf8");
 if (!piSource.includes(PI_DEFAULT_PREAMBLE) || !piSource.includes(PI_OTHER_TOOLS_LINE)) bad.push("Pi's prompt no longer has the sentences this replaces: update PI_DEFAULT_PREAMBLE / PI_OTHER_TOOLS_LINE");
-const none = toolsStatement([]);
+const none = toolsStatement([], { owner: false });
 if (!none.includes("You have no tools") || /exactly these/.test(none)) bad.push("no tools: " + none);
 if (!none.includes("they can ask an administrator of this MindStone install") || !none.includes("Do not tell the user how to turn tools on")) bad.push("a turn with no tools is not told to point to an administrator, without setup advice");
 if (/Do not suggest commands/.test(none) || !none.includes("Answer questions as usual")) bad.push("the no-tools text reads as a ban on ordinary answers");
-const ownerNone = toolsStatement([], { owner: true });
+const ownerNone = toolsStatement([]);
 if (!ownerNone.includes("You have no tools") || !ownerNone.includes("This conversation is the owner's") || ownerNone.includes("they can ask an administrator")) bad.push("an owner with no tools gets the other audience's text: " + ownerNone);
+if (!ownerNone.includes("routing.pi.builtinTools") || /MCP servers|MindStone pages/.test(ownerNone)) bad.push("the owner is not pointed to the routing setting, or is pointed to pages this build may not have: " + ownerNone);
 const some = toolsStatement(["read", "mcp_docs_search", "read", "bad name", "x".repeat(65)]);
 if (!some.includes("exactly these: mcp_docs_search, read.") || some.includes("bad name") || some.includes("xxxx")) bad.push("the list is not the valid names, once each, sorted: " + some);
 if (!some.includes("No other tool exists here.")) bad.push("a turn with tools is not told there are no others");
 if (!some.includes("outside server") || toolsStatement(["read", "memory_x"]).includes("outside server")) bad.push("the outside-server line does not follow the mcp_ tools");
 // A handler run: options as Pi gives them, with the prompt rendered from them as Pi renders it.
-const piPrompt = (o) => [o.customPrompt ?? PI_DEFAULT_PREAMBLE, ...(o.customPrompt ? [] : ["<tools>\n- read: Read a file\n\n" + PI_OTHER_TOOLS_LINE + "\n</tools>"]), "<cwd>\n/srv/internal/path\n</cwd>", ...Object.entries(o.sections).map(([k, v]) => "<" + k + ">\n" + v + "\n</" + k + ">")].join("\n\n");
+const CONTEXT = "<addendum>\nIDENTITY keep this.\n<cwd>\nNOT-THE-CWD-SECTION rules that must stay.\nMORE-RULES stay too.\n</addendum>";
+const piPrompt = (o) => [o.customPrompt ?? PI_DEFAULT_PREAMBLE, ...(o.customPrompt ? [] : ["<tools>\n- read: Read a file\n\n" + PI_OTHER_TOOLS_LINE + "\n</tools>"]), CONTEXT, "<cwd>\n/srv/internal/path\n</cwd>", ...Object.entries(o.sections).map(([k, v]) => "<" + k + ">\n" + v + "\n</" + k + ">")].join("\n\n");
 const run = (active, extra = {}, statementOptions = {}) => {
   let handler;
   createMindStoneToolsStatementExtension(statementOptions)({ on: (_event, h) => { handler = h; }, getActiveTools: active });
-  const options = { sections: {}, selectedTools: ["write"], ...extra };
+  const options = { sections: {}, selectedTools: ["write"], cwd: "/srv/internal/path", ...extra };
   const event = { type: "before_agent_start", systemPromptOptions: options, get systemPrompt() { return options.forceSystemPrompt ?? piPrompt(options); } };
   return { result: handler(event), options };
 };
 let out = run(() => []);
 if (!out.result.systemPrompt.startsWith(NO_TOOLS_PREAMBLE) || !out.result.systemPrompt.includes("You have no tools")) bad.push("a turn with no tools does not get the plain preamble and the statement");
-if (/<cwd>|\/srv\/internal\/path/.test(out.result.systemPrompt)) bad.push("a turn with no tools is told the working directory");
+if (/<cwd>\n\/srv|\/srv\/internal\/path/.test(out.result.systemPrompt)) bad.push("a turn with no tools is told the working directory");
+if (!out.result.systemPrompt.includes("NOT-THE-CWD-SECTION rules that must stay.\nMORE-RULES stay too.\n</addendum>")) bad.push("taking the working directory out took context with it: " + out.result.systemPrompt);
+// Names that can't be shown count as no tools, everywhere.
+out = run(() => ["bad name", "x".repeat(65)]);
+if (!out.result.systemPrompt.startsWith(NO_TOOLS_PREAMBLE) || !out.result.systemPrompt.includes("You have no tools") || out.result.systemPrompt.includes("exactly these")) bad.push("tools with unusable names are not treated as none throughout");
 out = run(() => ["read"]);
 if (!out.result.systemPrompt.startsWith(TOOLS_PREAMBLE) || !out.result.systemPrompt.includes("exactly these: read.")) bad.push("a turn with tools does not get its preamble and its tools: " + out.result.systemPrompt);
 if (out.result.systemPrompt.includes(PI_OTHER_TOOLS_LINE) || out.result.systemPrompt.includes("executing commands")) bad.push("a turn with tools still carries Pi's lines about other tools and running commands");
 if (!out.result.systemPrompt.includes("/srv/internal/path") || !out.result.systemPrompt.includes("- read: Read a file")) bad.push("a turn with tools lost its working directory or Pi's tool notes");
-out = run(() => [], { customPrompt: "The install's own prompt." });
-if (!out.result.systemPrompt.startsWith("The install's own prompt.")) bad.push("an install's own system prompt was replaced");
+const OWN = "The install's own prompt. Unlike pi, whose prompt says: " + PI_DEFAULT_PREAMBLE + " And: " + PI_OTHER_TOOLS_LINE + " END-OWN";
+out = run(() => [], { customPrompt: OWN });
+if (!out.result.systemPrompt.startsWith(OWN)) bad.push("an install's own system prompt was changed: " + out.result.systemPrompt.slice(0, 300));
+out = run(() => ["read"], { customPrompt: OWN });
+if (!out.result.systemPrompt.startsWith(OWN)) bad.push("an install's own system prompt was changed on a turn with tools");
 out = run(undefined);
 if (!out.result.systemPrompt.includes("exactly these: write.")) bad.push("without the session's list, the prompt's own tool list is not used");
 out = run(() => { throw new Error("stale"); });
 if (!out.result.systemPrompt.includes("exactly these: write.")) bad.push("a failing tool lookup broke the statement");
 // An earlier handler replaced the prompt (the MindStone adapter does): the statement still reaches the model, once.
-out = run(() => ["read", "mindstone_memory_search"], { forceSystemPrompt: PI_DEFAULT_PREAMBLE + "\n\n" + PI_OTHER_TOOLS_LINE + "\n\nIDENTITY-TEXT-FROM-ADAPTER" });
+out = run(() => ["read", "mindstone_memory_search"], { forceSystemPrompt: piPrompt({ sections: {} }) + "\n\nIDENTITY-TEXT-FROM-ADAPTER" });
 const forced = out.result.systemPrompt;
 if (!forced.includes("IDENTITY-TEXT-FROM-ADAPTER") || (forced.match(/<available_tools>/g) || []).length !== 1 || !forced.includes("exactly these: mindstone_memory_search, read.")) bad.push("a replaced prompt lost the statement or the earlier handler's text: " + forced);
 if (forced.includes(PI_OTHER_TOOLS_LINE) || forced.includes(PI_DEFAULT_PREAMBLE)) bad.push("a replaced prompt still carries Pi's lines");
-out = run(() => [], {}, { owner: true });
-if (!out.result.systemPrompt.includes("This conversation is the owner's")) bad.push("the handler does not pass the audience on");
+// A replaced prompt on a turn with no tools: the plain preamble, no working directory, the statement once.
+out = run(() => [], { forceSystemPrompt: piPrompt({ sections: {} }) + "\n\nIDENTITY-TEXT-FROM-ADAPTER" });
+if (!out.result.systemPrompt.startsWith(NO_TOOLS_PREAMBLE) || out.result.systemPrompt.includes("/srv/internal/path") || !out.result.systemPrompt.includes("IDENTITY-TEXT-FROM-ADAPTER") || !out.result.systemPrompt.includes("You have no tools")) bad.push("a replaced prompt on a turn with no tools: " + out.result.systemPrompt);
+out = run(() => [], {}, { owner: false });
+if (!out.result.systemPrompt.includes("they can ask an administrator")) bad.push("the handler does not pass the audience on");
+out = run(() => []);
+if (!out.result.systemPrompt.includes("This conversation is the owner's")) bad.push("with no audience given the turn is not treated as the owner's");
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("statement checks passed");
 JS
