@@ -44,6 +44,31 @@ for (const [address, want] of [
 ]) ok(addressOnAttachedNetwork(address, ifaces) === want, `subnet rule: ${address} should be ${want ? "on" : "off"} an attached network`);
 ok(!addressOnAttachedNetwork("8.8.8.8", [{ address: "0.0.0.0", netmask: "0.0.0.0", family: "IPv4", cidr: "0.0.0.0/0" }]), "a /0 interface does not make every address attached");
 
+// Only the stack's own networks: not the default route's network, not the gateway's own address, nor a
+// subnet's network, broadcast or gateway (host) address, and loopback only outside a container.
+const { systemSurroundings } = await import("./packages/mindstone-core/dist/index.js");
+const stack = [
+  { name: "lo", address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", cidr: "127.0.0.1/8", internal: true },
+  { name: "eth0", address: "172.18.0.3", netmask: "255.255.0.0", family: "IPv4", cidr: "172.18.0.3/16" },
+  { name: "eth1", address: "172.20.0.4", netmask: "255.255.0.0", family: "IPv4", cidr: "172.20.0.4/16" },
+  { name: "eth1", address: "fd00:1::4", netmask: "ffff:ffff:ffff:ffff::", family: "IPv6", cidr: "fd00:1::4/64" },
+];
+const inStack = { defaultRouteInterfaces: ["eth0"], inContainer: true };
+for (const [address, want, why] of [
+  ["172.20.0.9", true, "a service on the stack's own network"], ["fd00:1::9", true, "the same over IPv6"],
+  ["172.18.0.5", false, "a container on the default route's network"], ["172.20.0.1", false, "the network's gateway (the host)"],
+  ["172.20.0.0", false, "the network address"], ["172.20.255.255", false, "the broadcast address"], ["172.20.0.4", false, "the gateway's own address"],
+  ["fd00:1::1", false, "the IPv6 network's gateway"], ["fd00:1::", false, "the IPv6 network address"], ["127.0.0.1", false, "loopback in a container"],
+]) ok(addressOnAttachedNetwork(address, stack, inStack) === want, `in the stack, ${why} (${address}) should be ${want ? "allowed" : "refused"}`);
+ok(addressOnAttachedNetwork("127.0.0.1", stack, { defaultRouteInterfaces: ["eth0"], inContainer: false }), "loopback outside a container is allowed");
+// The default routes, read from Linux's tables.
+const tables = {
+  "/proc/net/route": "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\neth1\t000014AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n",
+  "/proc/net/ipv6_route": "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fd000000000000000000000000000001 00000400 00000001 00000000 00000003 eth2\n",
+};
+const read = systemSurroundings((path) => { if (!(path in tables)) throw new Error("no"); return tables[path]; }, (path) => path === "/.dockerenv");
+ok(JSON.stringify(read) === JSON.stringify({ defaultRouteInterfaces: ["eth0", "eth2"], inContainer: true }), "default routes and the container marker: " + JSON.stringify(read));
+
 // --- The check, with a stand-in resolver.
 const logs = [];
 const opts = (resolve) => ({ label: "sandbox", resolve, interfaces: () => ifaces, log: (line) => logs.push(line) });

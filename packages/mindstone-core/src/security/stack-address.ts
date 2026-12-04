@@ -1,4 +1,5 @@
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
+import { existsSync, readFileSync } from "node:fs";
 import { request as httpRequest, type IncomingHttpHeaders, type RequestOptions } from "node:http";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
@@ -15,7 +16,16 @@ import { Readable } from "node:stream";
  */
 
 export type StackAddressResolver = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
-export type StackInterfaces = () => Array<{ address: string; netmask: string; family: string | number; cidr?: string | null }>;
+export type StackInterface = { address: string; netmask: string; family: string | number; cidr?: string | null; name?: string; internal?: boolean };
+export type StackInterfaces = () => StackInterface[];
+
+/** Where the gateway's addresses may be: which interfaces carry its default route, and whether it runs in a container. */
+export type StackSurroundings = {
+  /** Interfaces that carry a default route: the gateway's way out, shared with the stack's other services. */
+  defaultRouteInterfaces: string[];
+  /** In a container, loopback is the gateway's own container, never a stack service. */
+  inContainer: boolean;
+};
 
 export type StackAddressOptions = {
   /** What the address is for, in messages: "sandbox", "deck service". */
@@ -24,6 +34,8 @@ export type StackAddressOptions = {
   resolve?: StackAddressResolver;
   /** Tests: a stand-in for the machine's interfaces. */
   interfaces?: StackInterfaces;
+  /** Tests: a stand-in for the default routes and the container marker. */
+  surroundings?: () => StackSurroundings;
   /** Where a refusal is written. One line, no secrets. Defaults to stderr. */
   log?: (line: string) => void;
 };
@@ -42,7 +54,25 @@ const systemResolve: StackAddressResolver = (hostname) =>
   });
 
 const systemInterfaces: StackInterfaces = () =>
-  Object.values(networkInterfaces()).flatMap((entries) => entries ?? []).map((entry) => ({ address: entry.address, netmask: entry.netmask, family: entry.family, cidr: entry.cidr }));
+  Object.entries(networkInterfaces()).flatMap(([name, entries]) => (entries ?? []).map((entry) => ({ address: entry.address, netmask: entry.netmask, family: entry.family, cidr: entry.cidr, name, internal: entry.internal })));
+
+/** Default routes from Linux's tables (/proc/net/route, /proc/net/ipv6_route); none elsewhere. */
+export function systemSurroundings(read: (path: string) => string = (path) => readFileSync(path, "utf8"), exists: (path: string) => boolean = existsSync): StackSurroundings {
+  const names = new Set<string>();
+  try {
+    for (const line of read("/proc/net/route").split("\n").slice(1)) {
+      const [iface, destination, , , , , , mask] = line.trim().split(/\s+/);
+      if (iface && destination === "00000000" && mask === "00000000") names.add(iface);
+    }
+  } catch { /* not Linux */ }
+  try {
+    for (const line of read("/proc/net/ipv6_route").split("\n")) {
+      const fields = line.trim().split(/\s+/);
+      if (fields.length >= 10 && /^0{32}$/.test(fields[0]) && fields[1] === "00" && fields[9] !== "lo") names.add(fields[9]);
+    }
+  } catch { /* not Linux, or no IPv6 */ }
+  return { defaultRouteInterfaces: [...names], inContainer: exists("/.dockerenv") };
+}
 
 /** An address as a number, with its bit length; undefined when it isn't an IP address. */
 function toBits(address: string): { value: bigint; bits: number } | undefined {
@@ -89,8 +119,16 @@ function prefixOf(netmask: string, cidr: string | null | undefined): number | un
   return count;
 }
 
-/** True when the address is inside the subnet of one of the given interfaces. */
-export function addressOnAttachedNetwork(address: string, interfaces: ReturnType<StackInterfaces>): boolean {
+/**
+ * True when the address can be a stack service on one of the gateway's own networks:
+ * - inside the subnet of one of the gateway's interfaces;
+ * - not on an interface that carries the gateway's default route (its way out, which the stack's
+ *   other services and the host share): the stack's services sit on networks of their own;
+ * - not the gateway's own address, nor the subnet's network, broadcast or gateway (first) address,
+ *   which on a container network is the host;
+ * - loopback only outside a container (a native gateway with a service on the same machine).
+ */
+export function addressOnAttachedNetwork(address: string, interfaces: StackInterface[], surroundings: StackSurroundings = { defaultRouteInterfaces: [], inContainer: false }): boolean {
   const target = toBits(address);
   if (!target) return false;
   return interfaces.some((entry) => {
@@ -100,7 +138,15 @@ export function addressOnAttachedNetwork(address: string, interfaces: ReturnType
     // A /0 would be "everything": no real interface has one, and it would make the check empty.
     if (prefix === 0) return false;
     const shift = BigInt(own.bits - prefix);
-    return own.value >> shift === target.value >> shift;
+    if (own.value >> shift !== target.value >> shift) return false;
+    const loopback = entry.internal === true || (own.bits === 32 ? own.value >> 24n === 127n : own.value === 1n);
+    if (loopback) return !surroundings.inContainer;
+    if (entry.name && surroundings.defaultRouteInterfaces.includes(entry.name)) return false;
+    if (target.value === own.value) return false;
+    const network = (own.value >> shift) << shift;
+    const size = 1n << shift;
+    if (size >= 4n && (target.value === network || target.value === network + 1n || (own.bits === 32 && target.value === network + size - 1n))) return false;
+    return true;
   });
 }
 
@@ -111,6 +157,7 @@ export function addressOnAttachedNetwork(address: string, interfaces: ReturnType
  */
 export async function checkStackAddress(hostname: string, options: StackAddressOptions): Promise<{ address: string; family: number; addresses: Array<{ address: string; family: number }> }> {
   const interfaces = (options.interfaces ?? systemInterfaces)();
+  const surroundings = (options.surroundings ?? (() => systemSurroundings()))();
   const host = hostname.replace(/^\[|\]$/g, "");
   let addresses: Array<{ address: string; family: number }>;
   if (isIP(host)) addresses = [{ address: host, family: isIP(host) }];
@@ -122,7 +169,7 @@ export async function checkStackAddress(hostname: string, options: StackAddressO
     }
   }
   if (addresses.length === 0) throw new StackAddressError(`the ${options.label} address doesn't resolve: the service may be stopped`);
-  const off = addresses.filter((entry) => !addressOnAttachedNetwork(entry.address, interfaces));
+  const off = addresses.filter((entry) => !addressOnAttachedNetwork(entry.address, interfaces, surroundings));
   if (off.length > 0) {
     const message = `the ${options.label} address resolves off the stack network: refusing`;
     (options.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(`[mindstone] ${message} (${host} -> ${off.map((entry) => entry.address).join(", ")})`);

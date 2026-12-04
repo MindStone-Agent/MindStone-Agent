@@ -59,8 +59,9 @@ variable `MINDSTONE_DECKS_MCP_URL`, which `compose.decks.yml` sets to `http://de
   other. Nothing is allowed for you.
 - Redirects are not followed, as for every MCP server.
 - The gateway only connects to the deck service on its own networks: before each call to that
-  address it resolves it, and every address must be on a network the gateway is attached to; the
-  call goes to that checked address. Otherwise the call is refused, the gateway logs "the deck
+  address it resolves it, and every address must be on one of the gateway's own stack networks (a
+  network it is attached to that isn't its default route, and not that network's gateway address
+  or the gateway's own); the call goes to that checked address. Otherwise the call is refused, the gateway logs "the deck
   service address resolves off the stack network: refusing", and `mindstone doctor` fails
   `decks.address`.
 - The file pins the gateway's DNS search domain (`dns_search: ["."]`), so the host's search
