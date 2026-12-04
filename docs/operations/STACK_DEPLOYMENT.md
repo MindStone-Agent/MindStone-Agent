@@ -122,7 +122,7 @@ Exa's keyless use has a free rate limit. With your own Exa key, Exa expects an `
 
 The server is reached from the gateway's host, so the host needs outbound HTTPS to it. Inside a network that blocks it, use an internal MCP server instead. Private addresses need `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` on the gateway; see MCP.md.
 
-Give an internal server, or an internal model endpoint, by its fully qualified name (`mcp.corp.example.com`, not `mcp`). The gateway's DNS search domain is pinned so that the stack's own service names resolve only on the stack's networks, and so a bare short name that only the host's search domain would complete doesn't resolve for the gateway. The stack's own names (`sandbox`, `ollama` with `--with-ollama`) and `host.docker.internal` work as before.
+Give an internal server, or an internal model endpoint, by its fully qualified name (`mcp.corp.example.com`, not `mcp`). The gateway's DNS search domain is pinned, so the host's search domain is never added to a name the gateway looks up, and a bare short name that only that search domain would complete doesn't resolve for the gateway. The stack's own names (`sandbox`, `ollama` with `--with-ollama`) and `host.docker.internal` work as before.
 
 ## 8. Data and backups
 
