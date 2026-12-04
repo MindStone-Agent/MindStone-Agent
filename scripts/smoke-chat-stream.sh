@@ -461,7 +461,15 @@ if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/re
 rm -f "${STUB_FLAGS}/failed-once"
 curl -s -o "${TEMP_RUNTIME}/retried-ownerrun.json" -X POST -H 'content-type: application/json' -d '{"input":"Try twice."}' "${URL}/agents/default/runs"
 grep -q '"providerDiagnostics"' "${TEMP_RUNTIME}/retried-ownerrun.json" || fail "an owner run lost its provider diagnostics"
-# The credential in the provider's error is masked in every answer and in the gateway's transcripts.
+rm -f "${STUB_FLAGS}/failed-once"
+[[ "$(curl -s -o "${TEMP_RUNTIME}/retried-responses-user.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H 'x-mindstone-conversation-id: conv-retried-responses' -d '{"model":"mindstone/default","input":"Try twice."}' "${URL}/v1/responses")" == "200" ]] || fail "a retried /v1/responses turn was not answered for a regular user"
+if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-responses-user.json"; then fail "a regular user was sent the provider diagnostics on /v1/responses"; fi
+for scoped in '{"input":"Try twice.","appId":"app1"}' '{"input":"Try twice.","userId":"u9"}'; do
+  rm -f "${STUB_FLAGS}/failed-once"
+  [[ "$(curl -s -o "${TEMP_RUNTIME}/retried-scoped.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d "${scoped}" "${URL}/agents/default/runs")" == "200" ]] || fail "a retried scoped run was not answered: ${scoped}"
+  if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-scoped.json"; then fail "a scoped run was sent the provider diagnostics: ${scoped}"; fi
+done
+# The credential in the provider's error is masked in every answer and in the reply entries of the gateway's transcripts.
 # (Pi's own session files on the host keep what the provider said, as given; they are not served.)
 RETRIED_TRANSCRIPTS="$(grep -rl 'Try twice' "${TEMP_RUNTIME}" --include='*.jsonl' 2>/dev/null | grep -v '/pi-sessions/' || true)"
 [[ -n "${RETRIED_TRANSCRIPTS}" ]] || fail "control: no gateway transcript of the retried turns was found"
