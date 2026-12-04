@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -61,6 +62,49 @@ export type MindStoneDoctorOptions = {
   /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
   containerMarkerPath?: string;
 };
+
+/**
+ * The stack-address check (security/stack-address.ts) for a stack service's address, run now. The
+ * doctor is synchronous and a name lookup isn't, so it runs in a short child process; the host and
+ * label reach it as environment values, never as code.
+ */
+function stackAddressCheck(
+  checks: MindStoneDoctorCheck[],
+  id: string,
+  label: string,
+  url: string,
+): void {
+  const title = label.charAt(0).toUpperCase() + label.slice(1);
+  let host: string;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:") throw new Error("not http");
+    host = parsed.hostname;
+  } catch {
+    check(checks, "fail", id, `${title} address is not a plain http URL: refusing`, url);
+    return;
+  }
+  const module = new URL("../security/stack-address.js", import.meta.url).href;
+  const script = `import { checkStackAddress } from ${JSON.stringify(module)};
+try { const r = await checkStackAddress(process.env.STACK_HOST, { label: process.env.STACK_LABEL, log: () => {} }); console.log(JSON.stringify({ ok: true, address: r.address })); }
+catch (e) { console.log(JSON.stringify({ ok: false, message: String(e && e.message), off: e && e.code === "stack_address" && /off the stack network/.test(String(e.message)) })); }`;
+  let result: { ok: boolean; address?: string; message?: string; off?: boolean } | undefined;
+  try {
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { PATH: process.env.PATH ?? "", STACK_HOST: host, STACK_LABEL: label },
+      timeout: 8000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    result = JSON.parse(output.trim().split("\n").pop() ?? "");
+  } catch {
+    result = undefined;
+  }
+  if (!result) check(checks, "warn", id, `${title} address could not be checked`, url);
+  else if (result.ok) check(checks, "pass", id, `${title} address is on the gateway's own network`, `${host} -> ${result.address}`);
+  else if (result.off) check(checks, "fail", id, `${title} address resolves off the stack network: refusing`, `${host}: calls to it are refused`);
+  else check(checks, "warn", id, `${title} address doesn't resolve now`, result.message ?? host);
+}
 
 function check(
   checks: MindStoneDoctorCheck[],
@@ -428,6 +472,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         tokenProblem ? "Sandbox is on but its token can't be used: sandbox turns are refused" : "Sandbox token is readable",
         tokenProblem ?? tokenFile,
       );
+      stackAddressCheck(checks, "sandbox.address", "sandbox", url);
       check(
         checks,
         "info",
@@ -436,6 +481,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         `${sandboxTools.join(", ") || "none"} at ${url}`,
       );
     }
+    // The deck service (deploy/docker/compose.decks.yml) sets its address on the gateway.
+    if (env.MINDSTONE_DECKS_MCP_URL) stackAddressCheck(checks, "decks.address", "deck service", env.MINDSTONE_DECKS_MCP_URL);
     if (sandboxOn) {
       check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway built-ins run in the sandbox only", "sandbox.enabled is true");
     } else if (gatewayTools.length === 0) {

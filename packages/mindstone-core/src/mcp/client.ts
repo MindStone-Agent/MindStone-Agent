@@ -25,6 +25,8 @@
  * the bearer token only ever reaches the address that was configured.
  */
 
+import { createStackFetch } from "../security/stack-address.js";
+
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 /** Versions this client speaks; a server that answers any other is refused. */
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26"]);
@@ -425,6 +427,22 @@ async function close(session: Session): Promise<void> {
   }
 }
 
+/**
+ * The stack's own MCP address (MINDSTONE_DECKS_MCP_URL, the deck service): a call to exactly that
+ * address goes through the stack-address check, which connects only to a service on a network the
+ * gateway is attached to. Every other address keeps the ordinary fetch and its own rules.
+ */
+function fetchFor(target: McpTarget, env: NodeJS.ProcessEnv = process.env): typeof fetch {
+  const stack = env.MINDSTONE_DECKS_MCP_URL;
+  if (!stack) return fetch;
+  try {
+    if (new URL(target.url).href === new URL(stack).href) return createStackFetch({ label: "deck service" });
+  } catch {
+    // Not URLs: the ordinary fetch, which will fail on its own.
+  }
+  return fetch;
+}
+
 async function withSession<T>(target: McpTarget, options: McpOptions, run: (call: (method: string, params?: Record<string, unknown>) => Promise<unknown>) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000);
@@ -433,7 +451,7 @@ async function withSession<T>(target: McpTarget, options: McpOptions, run: (call
   else options.signal?.addEventListener("abort", stop, { once: true });
   const session: Session = {
     target,
-    fetchImpl: options.fetchImpl ?? fetch,
+    fetchImpl: options.fetchImpl ?? fetchFor(target),
     signal: controller.signal,
     clientVersion: options.clientVersion ?? "0",
     nextId: 1,
