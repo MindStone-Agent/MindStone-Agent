@@ -5,13 +5,19 @@ The agent can use tools from [Model Context Protocol](https://modelcontextprotoc
 ## What it does
 
 - **An admin adds a server** by its https address, with an optional bearer token kept as a stored secret.
-- **The admin looks at the server's tools** and allows them one at a time. There is no "allow all".
-- **The owner's turns get the allowed tools.** In the Console, the owner is a signed-in admin. A regular Console user's turns, and other people's turns through connectors, get none of them.
+- **The admin looks at the server's tools** and allows them one at a time. There is no "allow all". The listing shows, for each tool, the description and input schema that allowing it would record.
+- **The owner's turns get the allowed tools.** That means turns the gateway runs for the owner in `pi-session` routing mode: in the Console, a signed-in admin's chats; a call to the gateway's API with no user-role header; the owner's verified direct messages and owner channels on a connector; and an App Engine run with no app, tenant or user scope. A regular Console user's turns, other people's turns through connectors, and scoped App Engine runs get none of them. `mindstone chat` and the terminal UI run the agent without the gateway and get none either.
+- **`routing.pi.noExtensions: true` switches the tools off**, along with every other extension's tools.
 - **The agent sees each tool as `mcp_<server>_<tool>`**, with letters, digits, `_` and `-` kept and anything else turned into `_`, at most 64 characters. If two tools would get the same name, the second can't be allowed until the first is removed.
 
 ## What is pinned
 
-Allowing a tool records its description and input schema as the server gave them at that moment, with a hash. The agent is given that recorded text, never a fresh listing. If the server later describes the tool differently, the agent still reads the text the admin allowed, and the server's tool list in the admin API marks the tool `changed`. To take the new description, remove the tool and allow it again.
+Allowing a tool records its description and input schema, with a sha256 hash over both. The agent is given that recorded text, never a fresh listing.
+
+- **What is recorded is what the admin was shown.** The listing gives each tool a `schemaHash`, and allowing a tool sends that hash back. The gateway asks the server again; if the server describes the tool differently by then, the tool is not allowed and the admin is told to list the tools again.
+- **The text is cleaned before it is shown or recorded.** Control characters, zero-width characters and bidirectional overrides are removed from the description and from every string in the schema. The description is cut to 1,024 characters and each string inside the schema to 300. The schema's top level must be an object schema (`"type": "object"`); a tool without one is listed as unusable and can't be allowed.
+- **A later change doesn't reach the agent.** If the server describes the tool differently afterwards, the agent still reads the recorded text, and the listing marks the tool `changed`. To take the new text, allow the tool again from a fresh listing.
+- **A hand-edited list is checked.** When a turn starts, each tool's name and hash are recomputed from the recorded text. A tool that doesn't match is left out of that turn.
 
 ## Limits
 
@@ -23,21 +29,24 @@ Allowing a tool records its description and input schema as the server gave them
 | Time for one call | 30 seconds |
 | Result given to the agent | the first 16,000 characters |
 | A tool's pinned description | 1,024 characters |
-| A tool's input schema | 16 KiB |
+| A string inside a tool's input schema | 300 characters |
+| A tool's input schema | 16 KiB, nested at most 12 levels |
 | One answer from a server | 1 MiB |
 
-A tool's result is given to the agent framed as content from an outside system, with the instruction not to follow instructions in it. That lowers the risk from a server that returns text written to steer the agent; it does not remove it. Allow tools only from servers you trust with what the agent can see and do.
+A tool's result is given to the agent between two marker lines, as content from an outside system, with the instruction not to follow instructions in it. The marker is random for each result, so text in a result can't end the frame early. That lowers the risk from a server that returns text written to steer the agent; it does not remove it. Allow tools only from servers you trust with what the agent can see and do.
 
 ## Addresses and tokens
 
 - The address follows the same rules as an enterprise model endpoint: https, a public host, and no credentials, query or fragment in the URL. A server that needs a key in the query string can't be added.
 - Private-network servers, and plain http to the gateway's own machine, are allowed only when the gateway host sets `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` in its own environment. The Console can't turn this on.
 - A token is stored first with `POST /admin/secrets/<name>` and named in the server's `secret`. It is sent as `Authorization: Bearer <token>` to that server's address only: a redirect is treated as an error, never followed. The token is not shown by the admin API and is not written to the audit log.
-- The address is checked again at each call.
+- The address and the stored secret are checked again at each call, with the same refusals as when they were saved.
+- **The address check looks at the name, not at where it resolves.** A public host name that resolves to a private address passes the check, as it does for an enterprise model endpoint. Add only servers whose names you control or trust.
+- **Errors can show how a server answered.** When a server can't be used, the error names the HTTP status or the JSON-RPC error code it gave. No text the server sent is ever in an error. With the private-hosts opt-in on, an admin with the advanced-settings permission can therefore learn the HTTP status of an address inside the network.
 
 ## What is spoken
 
-MCP's Streamable HTTP transport only: `initialize`, `tools/list` and `tools/call`. No stdio servers, no resources, prompts, sampling or elicitation, and no OAuth sign-in to a server.
+MCP's Streamable HTTP transport only: `initialize`, `tools/list` and `tools/call`. No stdio servers, no resources, prompts, sampling or elicitation, and no OAuth sign-in to a server. A server may answer with JSON or with an event stream; a stream is read only as far as the answer. Stopping a turn stops a call in progress.
 
 ## Audit
 
@@ -45,4 +54,4 @@ Adding, changing and removing a server, listing its tools, and allowing or remov
 
 ## The admin API
 
-See [the gateway API reference](../gateway/API_REFERENCE.md): `GET /admin/mcp`, `POST /admin/mcp/servers/<id>`, `POST /admin/mcp/servers/<id>/discover`, `POST /admin/mcp/servers/<id>/tools`, `POST /admin/mcp/servers/<id>/tools/remove` and `DELETE /admin/mcp/servers/<id>`. Every write needs the advanced-settings permission.
+See [the gateway API reference](../gateway/API_REFERENCE.md): `GET /admin/mcp`, `POST /admin/mcp/servers/<id>`, `POST /admin/mcp/servers/<id>/discover`, `POST /admin/mcp/servers/<id>/tools`, `POST /admin/mcp/servers/<id>/tools/remove` and `DELETE /admin/mcp/servers/<id>`. Every one of them except the `GET` needs the advanced-settings permission. A server that can't be reached or doesn't speak MCP gives `424` with the reason.

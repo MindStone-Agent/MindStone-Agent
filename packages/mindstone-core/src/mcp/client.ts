@@ -7,12 +7,18 @@
  * - every JSON-RPC message is its own POST, with an Accept header naming both
  *   application/json and text/event-stream;
  * - a request is answered with one JSON object or with an SSE stream that
- *   carries the response (other messages on the stream are ignored);
+ *   carries the response (other messages on the stream are ignored, and the
+ *   stream is read only as far as the response: a server that keeps it open
+ *   afterwards doesn't hold the call);
  * - `initialize` comes first, then the `notifications/initialized`
  *   notification; the server's `Mcp-Session-Id`, when it sends one, and the
  *   negotiated `MCP-Protocol-Version` go on every later request;
  * - a 404 for a request that carried a session id means the session is gone:
  *   the client initializes again, once.
+ *
+ * No text a server sends is ever put in an error message: an error names the
+ * method, an HTTP status or a JSON-RPC code, all of them this client's words
+ * or plain numbers.
  *
  * Every call is bounded: one deadline for the whole exchange, a cap on each
  * response body, a cap on pages and tools listed. A redirect is an error, so
@@ -49,6 +55,8 @@ export type McpCallResult = {
 export type McpOptions = {
   /** For the whole exchange: initialize, the call, and paging. */
   timeoutMs?: number;
+  /** Stops the exchange early, as a timeout does (the turn was stopped). */
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   clientVersion?: string;
 };
@@ -76,10 +84,46 @@ type Session = {
   nextId: number;
 };
 
-async function readCapped(response: Response): Promise<string> {
+/** The JSON-RPC response with this id in one SSE event's text, if it is one. */
+function responseInSseEvent(event: string, id: number): JsonRpcResponse | undefined {
+  const data = event
+    .split("\n")
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).replace(/^ /, ""))
+    .join("\n");
+  if (!data) return undefined;
+  let message: unknown;
+  try {
+    message = JSON.parse(data);
+  } catch {
+    return undefined;
+  }
+  if (typeof message === "object" && message !== null && (message as JsonRpcResponse).id === id && ("result" in message || "error" in message)) {
+    return message as JsonRpcResponse;
+  }
+  return undefined;
+}
+
+/** The JSON-RPC response with this id from a whole SSE body; other events are ignored. Lines may end in LF, CRLF or CR. */
+export function responseFromSse(body: string, id: number): JsonRpcResponse | undefined {
+  for (const event of body.replace(/\r\n?/g, "\n").split("\n\n")) {
+    const message = responseInSseEvent(event, id);
+    if (message) return message;
+  }
+  return undefined;
+}
+
+/**
+ * Reads a response body up to the cap. For an SSE body (`sseId` given) the
+ * events are looked at as they arrive, and reading stops at the response with
+ * that id: the rest of the stream is cancelled, not waited for.
+ */
+async function readCapped(response: Response, sseId?: number): Promise<{ text: string; message?: JsonRpcResponse }> {
   const reader = response.body?.getReader();
-  if (!reader) return "";
-  const chunks: Uint8Array[] = [];
+  if (!reader) return { text: "" };
+  const decoder = new TextDecoder("utf-8");
+  let text = "";
+  let scanned = 0;
   let size = 0;
   for (;;) {
     const { done, value } = await reader.read();
@@ -89,31 +133,23 @@ async function readCapped(response: Response): Promise<string> {
       await reader.cancel().catch(() => undefined);
       throw new McpClientError("the server's answer is larger than 1 MiB", "too_large");
     }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf-8");
-}
-
-/** The JSON-RPC response with this id from an SSE body; other events are ignored. */
-export function responseFromSse(body: string, id: number): JsonRpcResponse | undefined {
-  for (const event of body.split(/\r?\n\r?\n/)) {
-    const data = event
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).replace(/^ /, ""))
-      .join("\n");
-    if (!data) continue;
-    let message: unknown;
-    try {
-      message = JSON.parse(data);
-    } catch {
-      continue;
-    }
-    if (typeof message === "object" && message !== null && (message as JsonRpcResponse).id === id && ("result" in message || "error" in message)) {
-      return message as JsonRpcResponse;
+    text += decoder.decode(value, { stream: true });
+    if (sseId === undefined) continue;
+    // A CR at the very end may be the first half of a CRLF: leave it for the next chunk.
+    const settled = (text.endsWith("\r") ? text.slice(0, -1) : text).replace(/\r\n?/g, "\n");
+    for (;;) {
+      const end = settled.indexOf("\n\n", scanned);
+      if (end < 0) break;
+      const message = responseInSseEvent(settled.slice(scanned, end), sseId);
+      scanned = end + 2;
+      if (message) {
+        await reader.cancel().catch(() => undefined);
+        return { text, message };
+      }
     }
   }
-  return undefined;
+  text += decoder.decode();
+  return { text, ...(sseId === undefined ? {} : { message: responseFromSse(text, sseId) }) };
 }
 
 function headersFor(session: Session): Record<string, string> {
@@ -155,19 +191,20 @@ async function request(session: Session, method: string, params: Record<string, 
     await response.body?.cancel().catch(() => undefined);
     throw new McpClientError(`the server answered HTTP ${response.status} to ${method}`, "http");
   }
+  const type = (response.headers.get("content-type") ?? "").toLowerCase();
+  const isSse = type.includes("text/event-stream");
   let body: string;
+  let message: JsonRpcResponse | undefined;
   try {
-    body = await readCapped(response);
+    const read = await readCapped(response, isSse ? id : undefined);
+    body = read.text;
+    message = read.message;
   } catch (error) {
     if (error instanceof McpClientError) throw error;
     if (session.signal.aborted) throw new McpClientError("the server did not answer in time", "timeout");
     throw new McpClientError("the server's answer could not be read", "network");
   }
-  const type = (response.headers.get("content-type") ?? "").toLowerCase();
-  let message: JsonRpcResponse | undefined;
-  if (type.includes("text/event-stream")) {
-    message = responseFromSse(body, id);
-  } else {
+  if (!isSse) {
     try {
       const parsed = JSON.parse(body) as JsonRpcResponse;
       if (typeof parsed === "object" && parsed !== null && parsed.id === id) message = parsed;
@@ -177,8 +214,9 @@ async function request(session: Session, method: string, params: Record<string, 
   }
   if (!message) throw new McpClientError(`the server's answer to ${method} is not a JSON-RPC response`, "protocol");
   if (message.error) {
-    const text = typeof message.error.message === "string" ? message.error.message.slice(0, 300) : "no message";
-    throw new McpClientError(`the server refused ${method}: ${text}`, "rpc");
+    // The server's own words are never put in an error: only that it refused, and its numeric code.
+    const code = typeof message.error.code === "number" && Number.isInteger(message.error.code) ? ` (code ${message.error.code})` : "";
+    throw new McpClientError(`the server refused ${method}${code}`, "rpc");
   }
   if (method === "initialize") {
     const sessionId = response.headers.get("mcp-session-id");
@@ -198,7 +236,9 @@ async function initialize(session: Session): Promise<void> {
   }) as { protocolVersion?: unknown } | undefined;
   const version = typeof result?.protocolVersion === "string" ? result.protocolVersion : "";
   if (!SUPPORTED_PROTOCOL_VERSIONS.has(version)) {
-    throw new McpClientError(`the server speaks MCP ${version || "(no version)"}, which this client does not`, "protocol");
+    // The version is the server's text: shown only when it is a plain date, as real versions are.
+    const shown = /^\d{4}-\d{2}-\d{2}$/.test(version) ? ` (${version})` : "";
+    throw new McpClientError(`the server speaks an MCP version this client does not${shown}`, "protocol");
   }
   session.protocolVersion = version;
   const accepted = await post(session, { jsonrpc: "2.0", method: "notifications/initialized" });
@@ -206,7 +246,7 @@ async function initialize(session: Session): Promise<void> {
   if (!accepted.ok) throw new McpClientError(`the server answered HTTP ${accepted.status} to notifications/initialized`, "http");
 }
 
-/** Ends the session, best effort: a server may not allow it, and nothing depends on it. */
+/** Ends the session, best effort: a server may not allow it, nothing depends on it, and the caller doesn't wait for it. */
 async function close(session: Session): Promise<void> {
   if (!session.sessionId) return;
   try {
@@ -220,6 +260,9 @@ async function close(session: Session): Promise<void> {
 async function withSession<T>(target: McpTarget, options: McpOptions, run: (call: (method: string, params?: Record<string, unknown>) => Promise<unknown>) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000);
+  const stop = () => controller.abort();
+  if (options.signal?.aborted) stop();
+  else options.signal?.addEventListener("abort", stop, { once: true });
   const session: Session = {
     target,
     fetchImpl: options.fetchImpl ?? fetch,
@@ -249,7 +292,8 @@ async function withSession<T>(target: McpTarget, options: McpOptions, run: (call
     throw error;
   } finally {
     clearTimeout(timer);
-    await close(session);
+    options.signal?.removeEventListener("abort", stop);
+    void close(session);
   }
 }
 
