@@ -206,7 +206,8 @@ PY
 # The stub provider: records the user and assistant messages it is sent, and answers "reply N to: <last user text>".
 # A control file changes that: {"reply": "..."} is answered word for word, {"status": 500} fails the call,
 # {"waitMs": 3000} answers only after that long (and not at all if the caller has gone by then),
-# {"failOnce": "name"} fails the first call it sees under that name and answers the ones after.
+# {"failOnce": "name"} fails the first call it sees under that name and answers the ones after,
+# {"dribble": true} writes "part one" at once and the rest of the answer four seconds later.
 STUB_CTL="${TEMP_RUNTIME}/stub.ctl"
 echo '{}' >"${STUB_CTL}"
 STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node -e '
@@ -234,7 +235,11 @@ require("http").createServer((req, res) => {
       res.write(chunk({}, "stop"));
       res.end("data: [DONE]\n\n");
     };
-    if (ctl.waitMs) setTimeout(answer, ctl.waitMs); else answer();
+    if (ctl.dribble) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(chunk({ role: "assistant", content: "part one" }, null));
+      setTimeout(() => { if (res.destroyed) return; res.write(chunk({ content: " and part two" }, null)); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); }, 4000);
+    } else if (ctl.waitMs) setTimeout(answer, ctl.waitMs); else answer();
   });
 }).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
 stub_pid=$!
@@ -514,6 +519,37 @@ ctl({});
 t = await turn("the turn after two failed ones", "conv-fails-twice", [...held, U("six")]);
 expect("after two failed turns the client dropped", t.saw, [...held, U("six")]);
 
+// A streamed regenerate the client stops after some of the new reply was shown: the shown part is
+// the reply now, in the session as on the screen, and the regenerate stands.
+held = await three("conv-stopped-part");
+ctl({ dribble: true });
+{
+  const gone = new AbortController();
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-stopped-part" }, body: JSON.stringify({ model: "mindstone/default", stream: true, messages: held.slice(0, 5) }), signal: gone.signal });
+  const reader = response.body.getReader(); const decoder = new TextDecoder(); let got = "";
+  while (!got.includes("part one")) { const { value, done } = await reader.read(); if (done) fail("the streamed regenerate ended before any text arrived: " + got.slice(0, 200)); got += decoder.decode(value, { stream: true }); }
+  gone.abort(); await reader.cancel().catch(() => undefined);
+  ctl({}); await sleep(300);
+}
+t = await turn("the turn after a regenerate stopped part way", "conv-stopped-part", [...held.slice(0, 5), A("part one"), U("four")]);
+expect("after a streamed regenerate stopped part way, the shown part is the reply", t.saw, [...held.slice(0, 5), A("part one"), U("four")]);
+
+// A streamed edit the client stops after some of the new reply was shown is the conversation's
+// recorded path from then on: regenerating that reply takes back the edit's turn, not the turn the
+// edit replaced, and the model is sent the edited message once, without the part that was shown.
+held = await three("conv-stopped-edit");
+ctl({ dribble: true });
+{
+  const gone = new AbortController();
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-stopped-edit" }, body: JSON.stringify({ model: "mindstone/default", stream: true, messages: [...held.slice(0, 4), U("three, edited")] }), signal: gone.signal });
+  const reader = response.body.getReader(); const decoder = new TextDecoder(); let got = "";
+  while (!got.includes("part one")) { const { value, done } = await reader.read(); if (done) fail("the streamed edit ended before any text arrived: " + got.slice(0, 200)); got += decoder.decode(value, { stream: true }); }
+  gone.abort(); await reader.cancel().catch(() => undefined);
+  ctl({}); await sleep(300);
+}
+t = await turn("the regenerate of a stopped edit", "conv-stopped-edit", [...held.slice(0, 4), U("three, edited")]);
+expect("after a streamed edit stopped part way, its regenerate", t.saw, [...held.slice(0, 4), U("three, edited")]);
+
 // An ordinary turn that fails is recorded as asked and not answered. A client that drops it and says
 // something else takes it back: the model is not sent a question the client no longer shows.
 held = await three("conv-fail-turn");
@@ -575,9 +611,9 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
-[[ "${EVENTS}" == "19" ]] || fail "expected 19 rewinds in the transcripts, found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "19" ]] || fail "expected 19 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
-[[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "3" ]] || fail "expected 3 stops in the gateway log"
+[[ "${EVENTS}" == "22" ]] || fail "expected 22 rewinds in the transcripts (the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "22" ]] || fail "expected 22 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
 grep -q 'conversation taken back 1 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log does not say a conversation was taken back"
