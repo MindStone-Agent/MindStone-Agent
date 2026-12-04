@@ -20,6 +20,16 @@ npm run build:mindstone >/dev/null
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 SKILLS_DIR="${TEMP_RUNTIME}/mindstone/skills"
 
+doctor_check() {
+  # Prints "<status> <detail>" for one doctor check, from the doctor's text report.
+  local out
+  out="$(./scripts/mindstone doctor 2>&1 || true)"
+  awk -v id="$1" '
+    index($0, "] " id ":") { match($0, /\[[a-z]+\]/); status = substr($0, RSTART + 1, RLENGTH - 2); getline detail; print status " " detail; found = 1 }
+    END { if (!found) { print "missing"; } }
+  ' <<<"${out}"
+}
+
 # 1. Listed as a built-in before anything is installed.
 LIST_JSON="$(./scripts/mindstone skill list --json)"
 LIST_JSON="${LIST_JSON}" node -e '
@@ -29,6 +39,8 @@ const qa = skills.find((s) => s.id === "qa");
 if (!qa || qa.source !== "builtin") throw new Error("qa is not listed as a built-in: " + JSON.stringify(qa));
 if (qa.label !== "QA" || !qa.version) throw new Error("qa label or version missing");
 '
+
+[[ "$(doctor_check skills.promptBudget)" == missing ]] || { echo "skills.promptBudget should be absent with nothing installed" >&2; exit 1; }
 
 # 2. Draft from the built-in, then install: the approval step is the same as for any skill.
 ./scripts/mindstone skill build --from-builtin qa --json >/dev/null
@@ -48,20 +60,11 @@ grep -q "QA receipt" <<<"${LOAD_OUT}"
 # 4. The doctor: catalog and prompt budget pass with QA and the Integration Builder installed.
 ./scripts/mindstone skill build --from-builtin integration-builder --json >/dev/null
 ./scripts/mindstone skill install integration-builder --json >/dev/null
-doctor_check() {
-  # Prints "<status> <detail>" for one doctor check, from the doctor's text report.
-  local out
-  out="$(./scripts/mindstone doctor 2>&1 || true)"
-  awk -v id="$1" '
-    index($0, "] " id ":") { match($0, /\[[a-z]+\]/); status = substr($0, RSTART + 1, RLENGTH - 2); getline detail; print status " " detail; found = 1 }
-    END { if (!found) { print "missing"; } }
-  ' <<<"${out}"
-}
 CATALOG="$(doctor_check skills.catalog)"
 [[ "${CATALOG}" == pass* ]] || { echo "skills.catalog: ${CATALOG}" >&2; exit 1; }
 BUDGET="$(doctor_check skills.promptBudget)"
 [[ "${BUDGET}" == pass* ]] || { echo "skills.promptBudget: ${BUDGET}" >&2; exit 1; }
-grep -q "2 installed skill(s)" <<<"${BUDGET}" || { echo "budget line: ${BUDGET}" >&2; exit 1; }
+grep -Eq "2 installed skill\(s\), 12[0-9]{3} of 24000 characters" <<<"${BUDGET}" || { echo "budget line: ${BUDGET}" >&2; exit 1; }
 
 # 5. In the owner's prompt, in full; sizes; and the over-budget case.
 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" SKILLS_DIR="${SKILLS_DIR}" npx tsx <<'TS'
@@ -90,6 +93,10 @@ for (const part of ["## Your position", "## When review is required", "## Verdic
   assert.ok(markdown.includes(part), `SKILL.md is missing: ${part}`);
 }
 assert.equal(QA_SKILL.id, "qa");
+assert.equal(QA_SKILL_MARKDOWN_LIMIT, 8000);
+for (const part of ["write no receipt for it", "a fresh conversation with no memory of this one", "persona switch is still self-review", "Never for a self-check"]) {
+  assert.ok(markdown.includes(part), `SKILL.md is missing: ${part}`);
+}
 assert.ok(builtinMindStoneSkills().some((skill) => skill.artifact.id === "qa" && skill.skillMarkdown === markdown));
 
 // What was installed is the built-in's text, unchanged.
@@ -108,6 +115,11 @@ const ib = loadMindStoneSkill(skillsDir, "integration-builder");
 assert.ok(ib.ok);
 const ibBlock = renderMindStoneSkillForPrompt(ib.skill.artifact, ib.skill.skillMarkdown ?? "").length;
 assert.equal(prompt.used, qaBlock + ibBlock);
+assert.equal(prompt.budget, SKILLS_PROMPT_BUDGET);
+assert.equal(SKILLS_PROMPT_BUDGET, 24_000);
+assert.ok(prompt.promptText.includes("not independent, and you must say so"), "the QA safety notes are not in the prompt");
+// The sizes the guide states.
+assert.ok(qaBlock > 9200 && qaBlock < 9400 && ibBlock > 2850 && ibBlock < 2950, `sizes moved: qa ${qaBlock}, integration-builder ${ibBlock}`);
 
 // A third skill of 9,100 characters (a house-style skill is about that size) still leaves all three in full.
 const filler = (id: string, size: number) => {
@@ -128,6 +140,7 @@ prompt = buildMindStoneSkillsPrompt(skillsDir);
 assert.deepEqual(prompt.listedOnly, ["qa"]);
 assert.ok(!prompt.promptText.includes("Independence is the active ingredient"));
 assert.ok(prompt.promptText.includes("over the prompt budget"));
+assert.ok(prompt.promptText.includes("instructions aren't loaded"));
 assert.ok(prompt.promptText.includes("- qa: QA."));
 console.log("qa skill prompt checks passed");
 TS
@@ -135,6 +148,24 @@ TS
 # 6. The doctor says which skill is over the budget.
 BUDGET="$(doctor_check skills.promptBudget)"
 [[ "${BUDGET}" == warn* ]] || { echo "skills.promptBudget should warn when over: ${BUDGET}" >&2; exit 1; }
-grep -q "name and description of: qa" <<<"${BUDGET}" || { echo "over-budget line does not name qa: ${BUDGET}" >&2; exit 1; }
+grep -q "budget of 24000 characters" <<<"${BUDGET}" && grep -q "name and description of: qa" <<<"${BUDGET}" || { echo "over-budget line does not name qa: ${BUDGET}" >&2; exit 1; }
+
+# 7. With an active persona that lists only qa, the doctor measures what a turn loads: qa fits.
+node <<'NODE'
+const { mkdirSync, writeFileSync, readFileSync } = require("node:fs");
+const runtime = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone`;
+const configPath = `${runtime}/config.json`;
+const config = JSON.parse(readFileSync(configPath, "utf8"));
+config.personas = { active: "reviewer" };
+writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+const dir = `${runtime}/personas/reviewer`;
+mkdirSync(dir, { recursive: true });
+writeFileSync(`${dir}/PERSONA.md`, "# Reviewer\n\nReviews work.");
+writeFileSync(`${dir}/metadata.json`, JSON.stringify({ name: "Reviewer" }));
+writeFileSync(`${dir}/skills.json`, JSON.stringify(["qa"]));
+NODE
+BUDGET="$(doctor_check skills.promptBudget)"
+[[ "${BUDGET}" == pass* ]] || { echo "with a persona that lists only qa the budget check should pass: ${BUDGET}" >&2; exit 1; }
+grep -q "1 skill(s) in the prompt, .* of 24000 characters (the active persona's skill list)" <<<"${BUDGET}" || { echo "persona budget line: ${BUDGET}" >&2; exit 1; }
 
 echo "PASS: QA skill listed, drafted, installed, loaded, in the prompt in full, and the over-budget case is said"

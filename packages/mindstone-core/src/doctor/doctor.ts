@@ -581,7 +581,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   );
   // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
   // which looks like a skill that doesn't work. Say which.
-  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir);
+  // Measured as a turn measures it: an active persona with its own skill list loads only those.
+  const budgetPersona = config?.personas?.active ? loadMindStonePersona(personasDirFromConfig(config, paths), config.personas.active) : undefined;
+  const personaSkills = budgetPersona?.ok && budgetPersona.persona.skills.length ? budgetPersona.persona.skills : undefined;
+  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills });
   if (skillsPrompt.installed > 0) {
     check(
       checks,
@@ -589,8 +592,10 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "skills.promptBudget",
       "Installed skills fit the prompt budget",
       skillsPrompt.listedOnly.length > 0
-        ? `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room`
-        : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+        ? `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room${personaSkills ? " (measured for the active persona's skill list)" : ""}`
+        : personaSkills
+          ? `${skillsPrompt.inPrompt.length} skill(s) in the prompt, ${skillsPrompt.used} of ${skillsPrompt.budget} characters (the active persona's skill list)`
+          : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
     );
   }
 

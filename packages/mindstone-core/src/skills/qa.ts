@@ -5,7 +5,7 @@ import type { MindStoneSkillDefinition } from "./types.js";
  * someone. A built-in next to the Integration Builder: an admin makes a draft
  * from it and installs it, and from then on it is in the owner's prompt.
  *
- * Its SKILL.md is kept under QA_SKILL_MARKDOWN_LIMIT characters so that it
+ * Its SKILL.md is kept at or under QA_SKILL_MARKDOWN_LIMIT characters so that it
  * loads in full beside other installed skills (the skills prompt budget is
  * shared, see prompt.ts).
  */
@@ -52,8 +52,10 @@ const QA_SKILL_MARKDOWN = `# QA
 
 ## Your position
 
-- **Reviewer.** Someone brings work you did not write in this conversation. Review it as below.
-- **Author.** You wrote or edited it in this conversation. Your check of it is a self-check, not a review. Say so plainly, write no receipt for it, and say what would make it independent: a fresh conversation, another agent or persona, or another person, ideally on a different model. Then write that reviewer's brief. A second pass or persona switch here is still self-review.
+- **Reviewer.** Someone brings work you did not write or edit, here or in a conversation you remember. Review it as below.
+- **Author.** You wrote or edited it, here or in a conversation you remember. Your check of it is a self-check, not a review. Say so, write no receipt for it, and say what would make it independent: another person, another agent, or a fresh conversation with no memory of this one. Then write that reviewer's brief. A second pass or persona switch is still self-review.
+
+Keep a short piece short. You report what is open; the owner decides what leaves.
 
 Never claim you fetched, ran or counted something you did not. A claim you could not check is \`can't tell yet\`, never \`holds\`.
 
@@ -66,7 +68,7 @@ At every handoff ask: who is this going to, and what does it touch? Independent 
 - trust boundaries and security: authentication, authorization, uploads, credentials (plus a separate security pass, not started by the author)
 - anything a customer or third party will accept or act on: changes, proposals, reports, findings, decks, drafted messages
 
-Ask every time, not only when worried. Elsewhere, review is a judgment call scaled to risk. A green test run does not discharge it: review asks what the tests miss. If a required review cannot happen, say so. Never quietly substitute a self-check.
+Elsewhere, review is a judgment call scaled to risk. A green test run does not discharge it: review asks what the tests miss. If a required review cannot happen, say so. Never quietly substitute a self-check.
 
 ## Verdicts
 
@@ -77,7 +79,7 @@ The reviewer blocks; it does not advise. Each claim checked gets one verdict:
 - \`can't tell yet\`: give the condition that would settle it and the owner who can.
 - \`true but unprovable from this source\`: believed, but not a pass and not a finding. Name the source that would settle it.
 
-For the whole artifact, \`nothing real found\` (\`ROUND CLEAN\` in later rounds) means no severity 1 or 2 finding. It is an acceptable answer. Open \`can't tell yet\` items become residuals with owners.
+For the whole artifact, \`nothing real found\` (\`ROUND CLEAN\` in later rounds) means no severity 1 or 2 finding. Open \`can't tell yet\` items become residuals with owners.
 
 Severity: **1** is fixed before the work leaves, or rejected with a recorded reason the next round can contest. **2** holds the handoff until fixed, rejected with a reason, or the person accountable for the release (never the author) records a decision to proceed, with a ticket. **3** is a nit.
 
@@ -90,7 +92,7 @@ Refute, do not confirm. Check each claim against its primary source, and name th
 - **Prose:** the document and its companions.
 - **Data:** the store, queried, not the dashboard.
 
-If you cannot reach a source, ask for it. Round 1 attacks the axes listed in the round-1 brief, in that order, facts first.
+If you cannot reach a source, ask for it. Attack the round-1 brief's axes in order, facts first.
 
 Rules for reviewer and author alike:
 
@@ -111,10 +113,10 @@ The defect class: **a check whose success condition is easier to satisfy than th
 1. **Round 1.** A fresh reviewer attacks everything.
 2. **Apply** each fix as an exact replacement. **A reviewer's replacement text is a draft**: re-derive its numbers and include it in the next re-attack. Reject a finding only with a written reason, which goes to the next reviewer.
 3. **Round N.** A new fresh reviewer re-attacks the edits.
-4. **Closing pass** once fixes start adding mechanism (often round 3 or 4): mechanisms have defects.
+4. **Closing pass** once fixes start adding mechanism: mechanisms have defects.
 5. **Stop** when a round returns no severity 1 or 2 (a severity 2 carried by a recorded decision counts as resolved). Apply the nits and write the receipt. A falling severity trend says done; a round count or "I am confident now" does not.
 
-One pass is not the procedure: a fix can open a hole.
+One pass is not enough: fixes open holes.
 
 ## Briefs
 
@@ -141,7 +143,7 @@ Output: first line "nothing real found" or "ROUND CLEAN" (acceptable), or "NOT C
 
 ## Receipt
 
-After a real review, write this as text, every field filled.
+Write this, every field filled, when the loop stops or the owner asks after your review. Never for a self-check.
 
 \`\`\`
 QA receipt
