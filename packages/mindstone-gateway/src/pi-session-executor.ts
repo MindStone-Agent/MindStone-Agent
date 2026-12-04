@@ -1019,13 +1019,10 @@ export function keepStoppedPiSessionReply(sessionManager: unknown, text: string)
 export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
 
 /**
- * The reply as it was shown while it was written: every assistant message's
- * text in order, an empty line between. A message whose model call broke off
- * stays, and a retry that starts with the same text carries on from it rather
- * than repeating it (`ReplyStreamFilter` decides, as it did for the live
- * text). Undefined when no message had text.
+ * A turn whose model never answered: its last model call ended in an error and
+ * nothing was written. `message` carries the provider's own words, as given:
+ * whoever stores or sends it masks credentials first.
  */
-/** A turn whose model never answered: its last model call ended in an error and nothing was written. */
 export class PiSessionModelCallFailedError extends Error {
   constructor(detail: string) {
     super(`the model call failed: ${detail}`);
@@ -1043,11 +1040,20 @@ export function piSessionFinalModelError(capture: Pick<PiSessionEventCapture, "e
     const event = capture.events[index] as { type?: unknown; messageRole?: unknown; stopReason?: unknown; errorMessage?: unknown };
     if (event.type !== "message_end" || event.messageRole !== "assistant") continue;
     if (event.stopReason !== "error") return undefined;
-    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? event.errorMessage.trim().slice(0, 500) : "no detail was given";
+    // Cut generously here: the caller masks credentials and then cuts to what it shows, in that order,
+    // so a credential is never cut in half before it is masked.
+    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? event.errorMessage.trim().slice(0, 4_000) : "no detail was given";
   }
   return undefined;
 }
 
+/**
+ * The reply as it was shown while it was written: every assistant message's
+ * text in order, an empty line between. A message whose model call broke off
+ * stays, and a retry that starts with the same text carries on from it rather
+ * than repeating it (`ReplyStreamFilter` decides, as it did for the live
+ * text). Undefined when no message had text.
+ */
 export function piSessionAllText(capture: Pick<PiSessionEventCapture, "assistantMessages">): string | undefined {
   if (capture.assistantMessages.length === 0) return undefined;
   const reply = new ReplyStreamFilter();
