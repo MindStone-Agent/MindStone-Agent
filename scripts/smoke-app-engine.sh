@@ -181,6 +181,21 @@ grep -q '"tenantId": *"t1"' <<<"${RUN_JSON}" || grep -q '"tenantId":"t1"' <<<"${
 grep -q 'Mock response' <<<"${RUN_JSON}"
 grep -q '"sessionKey": *"tenant:t1:user:u1:agent:mesh-analyst:main"' <<<"${RUN_JSON}" || grep -q '"sessionKey":"tenant:t1:user:u1:agent:mesh-analyst:main"' <<<"${RUN_JSON}"
 grep -q 'forced:request' <<<"${RUN_JSON}"
+# A scoped run's reply says what recall did (the query, how many hits) but not which chunks: their
+# ids name the gateway's own stores. The owner's run of the same question keeps them.
+OWNER_RUN_JSON="$(curl -s -X POST "http://127.0.0.1:${GATEWAY_PORT}/agents/mesh-analyst/runs" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"what is our substation credential rotation policy"}')"
+RUN_JSON="${RUN_JSON}" OWNER_RUN_JSON="${OWNER_RUN_JSON}" node -e '
+const scoped = JSON.parse(process.env.RUN_JSON), owner = JSON.parse(process.env.OWNER_RUN_JSON);
+const recall = (body) => body.entry && body.entry.metadata && body.entry.metadata.memoryRecall;
+const fail = (message) => { console.error(message); process.exit(1); };
+if (!recall(owner) || !Array.isArray(recall(owner).chunkIds) || recall(owner).chunkIds.length === 0) fail("control: the owner run has no recall chunk ids, so the scoped check proves nothing: " + JSON.stringify(recall(owner)));
+if (!recall(scoped) || !(recall(scoped).hitCount > 0)) fail("control: the scoped run recalled nothing: " + JSON.stringify(recall(scoped)));
+if ("chunkIds" in recall(scoped)) fail("a scoped run was sent the ids of the chunks recall used: " + JSON.stringify(recall(scoped).chunkIds));
+if (typeof recall(scoped).query !== "string") fail("the scoped run lost what recall did");
+for (const id of recall(owner).chunkIds) if (JSON.stringify(scoped).includes(id)) fail("a scoped run reply holds a chunk id somewhere: " + id);
+'
 
 # A second logically isolated agent runs through the SAME gateway daemon.
 RUN2_JSON="$(curl -s -X POST "http://127.0.0.1:${GATEWAY_PORT}/agents/mesh-billing/runs" \
