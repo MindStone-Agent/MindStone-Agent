@@ -9,11 +9,11 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ### Added
 - **Files out: the agent can hand the user a file** (#219).
   - **Two ways in:** the sandbox's new `share_file` tool streams a file (up to 50 MB) into a gateway file store. A file an allowed MCP tool returns as an embedded resource (`{type: "resource", resource: {uri, name, mimeType, blob}}`, 16 MiB at most, 3 a turn) is stored the same way. This is the deck builder's path.
-  - **What the model reads:** the gateway's own line, `stored <name>, <size>: /api/mindstone/files/<id>/<name>`, which it puts in its reply. It never sees the bytes. For an MCP tool the line is inside the outside-content frame. The `uri` is never fetched.
-  - **Downloads:** for now, signed-in Console admins only, through the Console's new `/api/mindstone/files/<id>/<name>` (mindstone-console companion PR) and the gateway's admin `GET /admin/files/<id>`. Always as an attachment, with a type from an allow-list by extension (anything else is `application/octet-stream` under a `.bin` name), nosniff, a sandbox CSP and no caching.
+  - **What the model reads:** the gateway's own line, `stored <name>, <size>: /api/mindstone/files/<id>/<name>`, which it puts in its reply. It never sees the bytes. For an MCP tool the gateway's lines come before the outside-content frame, outside it, so a server can neither push them out of view nor pass off its own. The `uri` is never fetched.
+  - **Downloads:** for now, signed-in Console admins only. Clicking the link in a chat reply downloads it with the session, through the Console's new `/api/mindstone/files/<id>/<name>` (mindstone-console companion PR) and the gateway's admin `GET /admin/files/<id>`. Always as an attachment, with a type from an allow-list by extension (anything else is `application/octet-stream` under a `.bin` name), nosniff, a sandbox CSP and no caching.
   - **Names:** the last segment only, cleaned and cut to 120 characters. A server's declared type is never served.
   - **Lifetime:** 24 hours by default (`files.ttlHours`), checked on read and pruned on write. There is a 2 GB total cap.
-  - **MCP answers:** a tools/call answer may now be up to 24 MiB. Over 8 MiB, answers are read one at a time across the gateway.
+  - **MCP answers:** a tools/call answer may now be up to 24 MiB. Over 8 MiB, answers are read one at a time across the gateway; the one holding the turn has 10 seconds to finish, and a stopped call stops waiting. At most 10 files are read from one result, and every file a turn tries to store counts against its 3. `share_file` takes 5 a turn.
   - **Record:** each file's meta keeps its source, session key and audience. Stores and downloads are audited (id, name, size, sha256).
   - **Known limit:** a link in a channel reply points at the Console and doesn't work in the channel.
   - Guide: `docs/operations/FILES.md`. New smoke: `scripts/smoke-files.sh`. `scripts/smoke-sandbox.sh` covers `share_file`.
