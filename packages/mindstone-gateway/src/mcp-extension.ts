@@ -17,7 +17,7 @@ import {
   mcpArgumentsRefusal,
   mcpCallTool,
   mcpPinnedToolIsIntact,
-  parseEnterpriseUrl,
+  parseMcpServerUrl,
   readMcpRegistry,
   type McpPinnedTool,
   type McpResultFile,
@@ -141,7 +141,7 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
           }
           // The address was checked when the admin added it; it is checked again here, so a
           // hand-edited list or a changed host policy can't send a call somewhere else.
-          const url = parseEnterpriseUrl(server.url, "url", { allowPrivateHosts: options.allowPrivateHosts });
+          const url = parseMcpServerUrl(server.url, "url", { allowPrivateHosts: options.allowPrivateHosts });
           if ("error" in url) {
             done("refused", "address");
             return text(`Not called: the address of the MCP server "${server.id}" isn't allowed (${url.error}).`, { error: "address" });
