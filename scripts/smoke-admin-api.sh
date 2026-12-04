@@ -535,11 +535,18 @@ require("http").createServer((req, res) => {
   require("fs").appendFileSync(process.env.FAKE_LOG, JSON.stringify({ url: req.url, auth: req.headers.authorization ?? null }) + "\n");
   if (req.url === "/v1/models") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "fake-large" }, { id: "fake-small" }, { id: "bad‮id" }, { id: "fake-large" }] })); return; }
   if (req.url === "/text/models") { res.writeHead(200); res.end("INTERNAL-SECRET-TEXT not json"); return; }
-  // The native Ollama API says what a model can do. "fake-small" is an embedding model; "fake-large" has no answer (kept).
-  if (req.url === "/api/show" && req.method === "POST") {
+  // A stand-in Ollama under /ollama: its model list, and what its own API says each model can do.
+  // fake-chat can chat; fake-small is an embedding model; fake-empty lists no capabilities; fake-large has no answer.
+  if (req.url === "/ollama/v1/models") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "fake-chat" }, { id: "fake-small" }, { id: "fake-empty" }, { id: "fake-large" }] })); return; }
+  // One that holds only embedding models.
+  if (req.url === "/allembed/v1/models") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "fake-small" }, { id: "fake-embed-2" }] })); return; }
+  if ((req.url === "/ollama/api/show" || req.url === "/allembed/api/show") && req.method === "POST") {
     let raw = ""; req.on("data", (c) => { raw += c; }); req.on("end", () => {
       let model = ""; try { model = JSON.parse(raw).model; } catch {}
-      if (model === "fake-small") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ capabilities: ["embedding"] })); return; }
+      const answer = (capabilities) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ capabilities })); };
+      if (model === "fake-chat") { answer(["completion", "tools"]); return; }
+      if (model === "fake-small" || model === "fake-embed-2") { answer(["embedding"]); return; }
+      if (model === "fake-empty") { answer([]); return; }
       res.writeHead(404, { "content-type": "application/json" }); res.end(JSON.stringify({ error: "not found" }));
     });
     return;
@@ -620,14 +627,28 @@ expect "$(post /admin/providers/ollama '{"baseUrl":"http://127.0.0.1:9/v1"}')" 4
 # A single-label host, such as the Docker stack's "ollama" service (#171), is local:
 # checked (and unreachable here), not refused as public.
 expect "$(post /admin/providers/ollama '{"baseUrl":"http://ollama-smoke-unresolvable:9/v1"}')" 422 "a single-label host is a local server"
-# A local Ollama's listing leaves out the models Ollama itself says can't chat (embedding models, #205):
-# "fake-small" answers capabilities ["embedding"]; "fake-large" has no answer and is kept. The same listing
-# through the openai-compatible preset (above) keeps both, so only the Ollama preset asks.
-expect "$(post /admin/providers/ollama '{"baseUrl":"'"${LOCAL}"'"}')" 200 "a local Ollama registered from its listing"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-large"]))process.exit(1)' "${BODY}" || { echo "a local Ollama's listing should leave out its embedding model: $(cat "${BODY}")" >&2; exit 1; }
-grep -q '"url":"/api/show"' "${FAKE_LOG}" || { echo "the Ollama preset never asked /api/show, so the check above proves nothing" >&2; exit 1; }
-expect "$(post /admin/providers/ollama '{"baseUrl":"'"${LOCAL}"'","models":["fake-small"]}')" 200 "a model the caller names is kept, embedding or not"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-small"]))process.exit(1)' "${BODY}" || { echo "named models should be registered as given: $(cat "${BODY}")" >&2; exit 1; }
+# A local Ollama's listing leaves out the models Ollama itself says can't chat (embedding models, #205), and
+# nothing else: a model that can chat, one that lists no capabilities and one with no answer are all kept.
+OLLAMA_STUB="http://127.0.0.1:${FAKE_PORT}/ollama/v1"
+stored_ollama_models() { node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log((c.providers.ollama?.models ?? []).map((m) => m.id).sort().join(","))' "${MODELS_JSON}"; }
+# Named models are registered as given, embedding or not: both of these are stored.
+expect "$(post /admin/providers/ollama '{"baseUrl":"'"${OLLAMA_STUB}"'","models":["fake-chat","fake-small"]}')" 200 "named models, one of them an embedding model"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-chat","ollama/fake-small"]))process.exit(1)' "${BODY}" || { echo "named models should be registered as given: $(cat "${BODY}")" >&2; exit 1; }
+stored_has() { [[ ",$(stored_ollama_models)," == *",$1,"* ]]; }
+stored_has fake-chat && stored_has fake-small || { echo "named models should both be stored: $(stored_ollama_models)" >&2; exit 1; }
+# Registered again from its listing: the embedding model is left out of the answer AND taken out of what was stored.
+: >"${FAKE_LOG}"
+expect "$(post /admin/providers/ollama '{"baseUrl":"'"${OLLAMA_STUB}"'"}')" 200 "a local Ollama registered from its listing"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-chat","ollama/fake-empty","ollama/fake-large"]))process.exit(1)' "${BODY}" || { echo "a local Ollama's listing should leave out only its embedding model: $(cat "${BODY}")" >&2; exit 1; }
+stored_has fake-chat && stored_has fake-empty && stored_has fake-large || { echo "the models that can chat, or may, should be stored: $(stored_ollama_models)" >&2; exit 1; }
+stored_has fake-small && { echo "the embedding model stored by the earlier registration should be gone from models.json: $(stored_ollama_models)" >&2; exit 1; }
+[[ "$(grep -c '"url":"/ollama/api/show"' "${FAKE_LOG}")" == "4" ]] || { echo "each listed model should be asked about once: $(cat "${FAKE_LOG}")" >&2; exit 1; }
+grep '"url":"/ollama/api/show"' "${FAKE_LOG}" | grep -vq '"auth":null' && { echo "a key was sent with the /api/show lookup: $(cat "${FAKE_LOG}")" >&2; exit 1; }
+grep '"action":"provider_registered"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" | tail -1 | grep -q '"notChatModels":\["fake-small"\]' || { echo "the audit should name the model left out" >&2; exit 1; }
+# A server that holds only embedding models: all are kept, so registering never ends with no models.
+expect "$(post /admin/providers/ollama '{"baseUrl":"http://127.0.0.1:'"${FAKE_PORT}"'/allembed/v1"}')" 200 "a local Ollama with only embedding models"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-small","ollama/fake-embed-2"]))process.exit(1)' "${BODY}" || { echo "with only embedding models listed, all should be kept: $(cat "${BODY}")" >&2; exit 1; }
+# The same kind of listing through another preset is never filtered (the openai-compatible check above keeps fake-small).
 expect "$(post /admin/providers/ollama '{"models":["llama3"]}')" 200 "a local server with explicit models"
 # Headers set on the host don't follow a provider re-registered from the Console.
 node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.readFileSync(f,"utf8")); c.providers.lmstudio.headers={"X-Host":"HOSTHDR-SENTINEL"}; c.providers.lmstudio.baseUrl="https://user:HOSTPW-SENTINEL@lm.example/v1"; c.providers.lmstudio.apiKey="sk-ab$CDEF"; fs.writeFileSync(f, JSON.stringify(c,null,2))' "${MODELS_JSON}"

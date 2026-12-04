@@ -784,13 +784,27 @@ export function titleSourceText(messages: unknown[]): string {
     const text = transcriptTextFromOpenAiContent(record.content)?.trim();
     if (text) lines.push(`${record.role}: ${text}`);
   }
-  return lines.join("\n").slice(0, TITLE_INPUT_MAX_CHARS);
+  return [...lines.join("\n")].slice(0, TITLE_INPUT_MAX_CHARS).join("");
 }
 
-/** A model's answer as a one-line title: first line, no wrapping quotes, capped. */
+/**
+ * A model's answer as a one-line title: reasoning a model wrote inline
+ * (`<think>…</think>`) taken out, then the first line, no wrapping quotes, cut
+ * to the cap by whole characters. Reasoning that never closes leaves nothing:
+ * no title, rather than the tag as one.
+ */
 export function cleanTitle(text: string): string {
-  const firstLine = text.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
-  return firstLine.replace(/^["'“”‘’`]+|["'“”‘’`.]+$/g, "").trim().slice(0, TITLE_MAX_CHARS);
+  const answer = text.replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, "").replace(/<think\b[^>]*>[\s\S]*$/i, "");
+  const firstLine = answer.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
+  return [...firstLine.replace(/^["'“”‘’`]+|["'“”‘’`.]+$/g, "").trim()].slice(0, TITLE_MAX_CHARS).join("");
+}
+
+/** Token counts under the names an OpenAI-style client reads. */
+function openAiUsage(usage: unknown): Record<string, number> | undefined {
+  const record = typeof usage === "object" && usage !== null ? usage as Record<string, unknown> : {};
+  const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+  const prompt = count(record.inputTokens), completion = count(record.outputTokens);
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: count(record.totalTokens) || prompt + completion };
 }
 
 async function conversationTitle(config: MindStoneConfig | undefined, agentId: string, source: string): Promise<{ title: string; usage?: unknown }> {
@@ -3582,6 +3596,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     let models = parsed.models;
+    let notChatModels: string[] = [];
     if (!models) {
       const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
       if (!probe.ok) {
@@ -3593,7 +3608,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // A local Ollama lists its embedding models too; they aren't chat models
       // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
       if (presetId === "ollama") {
-        models = (await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models })).ids;
+        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
+        models = chat.ids;
+        notChatModels = chat.dropped;
       }
     }
     const registeredModels = models;
@@ -3610,12 +3627,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         api: preset.api,
         apiKey,
         models: registeredModels.map((id) => ({ id })),
-      });
+        // An earlier registration may have stored the models left out now; they go too.
+      }, { removeModelIds: notChatModels });
       if (result.error) {
         refuse(409, { error: "the isolated models.json can't be read; fix or remove it on the gateway host" }, { reason: "models_json_unreadable", provider: presetId });
         return;
       }
-      appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length });
+      appendAdminAudit(paths.dataDir, { userId, action: "provider_registered", provider: preset.providerId, baseUrl: parsed.baseUrl, keySource, models: registeredModels.length, ...(notChatModels.length ? { notChatModels } : {}) });
       // The key is never echoed.
       sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount, models: registeredModels.map((id) => `${preset.providerId}/${id}`) });
     });
@@ -5448,9 +5466,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       if (!titled.title) {
+        console.warn("[mindstone] no conversation title: the model's answer had no title in it");
         sendJson(res, 502, openAiError("no title could be written", "title_error", "title_error"));
         return;
       }
+      // A count only: who asked and how much was read, never the text.
+      console.info(`[mindstone] conversation title written (${audience}, ${titleSource.length} characters read)`);
       const id = `chatcmpl-title-${Date.now().toString(36)}`;
       if (input.stream === true) {
         sendOpenAiStream(res, { id, model: TITLE_MODEL, content: titled.title });
@@ -5462,7 +5483,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         created: Math.floor(Date.now() / 1000),
         model: TITLE_MODEL,
         choices: [{ index: 0, message: { role: "assistant", content: titled.title }, finish_reason: "stop" }],
-        ...(titled.usage ? { usage: titled.usage } : {}),
+        ...(titled.usage ? { usage: openAiUsage(titled.usage) } : {}),
         mindstone: { persisted: false },
       });
       return;

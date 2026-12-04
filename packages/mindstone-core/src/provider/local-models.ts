@@ -197,7 +197,7 @@ export function upsertIsolatedProvider(
   agentDir: string,
   providerId: string,
   provider: IsolatedProviderConfig,
-  options: { dryRun?: boolean; replace?: boolean } = {},
+  options: { dryRun?: boolean; replace?: boolean; removeModelIds?: string[] } = {},
 ): UpsertIsolatedProviderResult {
   const current = readIsolatedModelsConfig(agentDir);
   if (current.error) {
@@ -211,7 +211,9 @@ export function upsertIsolatedProvider(
     : {
         ...existing,
         ...provider,
-        models: mergeModelLists(existing?.models, provider.models),
+        // removeModelIds: ids a fresh listing leaves out on purpose (a local Ollama's
+        // embedding models), taken out of what an earlier registration stored too.
+        models: mergeModelLists(existing?.models, provider.models)?.filter((model) => !options.removeModelIds?.includes(model.id)),
       };
   const nextConfig: IsolatedModelsConfig = {
     providers: { ...current.config.providers, [providerId]: merged },
@@ -265,6 +267,7 @@ function normalizeBaseUrl(baseUrl: string): string {
 /** How many models are asked about; the rest are kept unasked. */
 const OLLAMA_SHOW_MAX = 100;
 const OLLAMA_SHOW_BATCH = 8;
+const OLLAMA_SHOW_MAX_CHARS = 2 * 1024 * 1024;
 
 /**
  * Of an Ollama server's model ids, the ones that can chat. Ollama's
@@ -282,6 +285,7 @@ export async function ollamaChatModelIds(params: {
   /** The OpenAI-compatible base URL, ending in /v1. */
   baseUrl: string;
   ids: string[];
+  /** For all the lookups together: registration answers inside the Console proxy's 15 seconds. */
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<{ ids: string[]; dropped: string[] }> {
@@ -289,9 +293,11 @@ export async function ollamaChatModelIds(params: {
   if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [] };
   const root = base.slice(0, -"/v1".length);
   const fetchImpl = params.fetchImpl ?? fetch;
+  // One deadline for every lookup: a server that stops answering costs this long, once.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 6_000);
   const cannotChat = async (id: string): Promise<boolean> => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 4_000);
+    if (controller.signal.aborted) return false;
     try {
       const response = await fetchImpl(`${root}/api/show`, {
         method: "POST",
@@ -301,13 +307,14 @@ export async function ollamaChatModelIds(params: {
         signal: controller.signal,
       });
       if (!response.ok) return false;
-      const body = await response.json() as { capabilities?: unknown };
+      // A model's description is small; a large answer is not read.
+      const text = await response.text();
+      if (text.length > OLLAMA_SHOW_MAX_CHARS) return false;
+      const body = JSON.parse(text) as { capabilities?: unknown };
       const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.filter((value): value is string => typeof value === "string") : [];
       return capabilities.length > 0 && !capabilities.includes("completion");
     } catch {
       return false;
-    } finally {
-      clearTimeout(timeout);
     }
   };
   const asked = params.ids.slice(0, OLLAMA_SHOW_MAX);
@@ -317,6 +324,7 @@ export async function ollamaChatModelIds(params: {
     const verdicts = await Promise.all(batch.map(cannotChat));
     batch.forEach((id, index) => { if (verdicts[index]) dropped.add(id); });
   }
+  clearTimeout(timeout);
   const ids = params.ids.filter((id) => !dropped.has(id));
   if (ids.length === 0) return { ids: params.ids, dropped: [] };
   return { ids, dropped: [...dropped] };
