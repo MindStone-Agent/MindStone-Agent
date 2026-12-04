@@ -198,11 +198,20 @@ const ownerResources = piSessionResourceOptions(owner);
 const guestResources = piSessionResourceOptions(guest);
 assert.ok(!ownerResources.noExtensions, "control: the owner's discovered extensions load");
 assert.equal(guestResources.noExtensions, true, "a non-owner turn skips discovered extensions (the MindStone adapter)");
+// The MCP tools an admin allowed are the owner's only: one extension factory on an owner turn, none on any other.
+assert.equal(owner.extensionFactories?.length, 1, "an owner turn gets the MCP extension");
+for (const [audience, tools] of [["non_owner", false], ["non_owner", true], ["tenant", false], ["tenant", true]] as const) {
+  assert.equal(piSessionRunnerOptions(config, audience, tools).extensionFactories, undefined, `a ${audience} turn (tools ${tools}) gets no MCP extension`);
+}
+assert.ok((guestResources.extensionFactories?.length ?? 0) > 0, "MindStone's own pruning/compaction extensions still run on a non-owner turn");
 assert.equal(
-  guestResources.extensionFactories?.length,
   ownerResources.extensionFactories?.length,
-  "MindStone's own pruning/compaction extensions still run on a non-owner turn",
+  guestResources.extensionFactories!.length + 1,
+  "an owner turn has MindStone's own extensions and the MCP extension, nothing else",
 );
+// routing.pi.noExtensions switches the MCP tools off too.
+const noExtensions = { ...(config as object), routing: { mode: "pi-session" as const, pi: { noExtensions: true } } } as never;
+assert.equal(piSessionRunnerOptions(noExtensions, "owner").extensionFactories, undefined, "noExtensions: the owner gets no MCP extension");
 console.log("pi audience assertions passed");
 TS
 

@@ -25,3 +25,4 @@ export * from "./security/gateway-auth.js";
 export * from "./status/index.js";
 export * from "./doctor/index.js";
 export * from "./lifecycle/index.js";
+export * from "./mcp/index.js";

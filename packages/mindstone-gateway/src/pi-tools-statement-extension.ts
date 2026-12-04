@@ -79,7 +79,7 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
       "You have no tools in this conversation: no shell, no file access, no web access, nothing to call.",
       "Do not try to call a tool, and do not write as if you had run one. Answer questions as usual, from what you know.",
       options.owner !== false
-        ? "If a request needs something you can't do without a tool, say so in a sentence. This conversation is the owner's: you can add that no tools are switched on for the agent, and that they are switched on in the gateway's routing settings (routing.pi.builtinTools). Do not make up other steps."
+        ? "If a request needs something you can't do without a tool, say so in a sentence. This conversation is the owner's: you can add that no tools are switched on for the agent, and that an administrator switches them on in the gateway's routing settings (routing.pi.builtinTools) or allows tools from an MCP server on the Console's MCP servers page. Do not make up other steps."
         : "If a request needs something you can't do without a tool, say so in a sentence, and that they can ask an administrator of this MindStone install, who decides which tools a conversation has. Do not tell the user how to turn tools on or how to change this install's setup.",
     ].join("\n");
   }

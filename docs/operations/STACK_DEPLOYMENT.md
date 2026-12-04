@@ -106,6 +106,8 @@ Guided setup's provider step offers the enterprise endpoints as well as Ollama. 
 
 Memory needs an embedding model. With an Azure endpoint, an embedding deployment (such as `text-embedding-3-small`) can serve it, so no Ollama is needed. Without one, run Ollama in the stack with `--with-ollama` and let guided setup download the embedding model.
 
+If you use MCP servers ([MCP.md](MCP.md)), don't cap the gateway container's memory below about 4 GB for now: listing a server's tools holds its whole answer in memory. The stock compose file sets no limit.
+
 ## 7. Data and backups
 
 Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.

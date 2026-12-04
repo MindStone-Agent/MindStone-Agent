@@ -1,0 +1,75 @@
+# MCP servers
+
+The agent can use tools from [Model Context Protocol](https://modelcontextprotocol.io) servers that an admin adds. Nothing is set up by default: a fresh install has no servers and no tools, and a tool is usable only after an admin allows that one tool.
+
+## What it does
+
+- **An admin adds a server** by its https address, with an optional bearer token kept as a stored secret.
+- **The admin looks at the server's tools** and allows them one at a time. There is no "allow all". The listing shows, for each tool, the description and input schema that allowing it would record.
+- **The owner's turns get the allowed tools.** That means turns the gateway runs for the owner in `pi-session` routing mode: in the Console, a signed-in admin's chats; a call to the gateway's chat-completions or Responses API with no user-role header; the gateway's own `POST /chat/send` and `chat.send` RPC, whatever headers they carry; the owner's verified direct messages and owner channels on a connector; and an App Engine run with no app, tenant or user scope. A regular Console user's turns, other people's turns through connectors, and scoped App Engine runs get none of them. `mindstone chat` and the terminal UI run the agent without the gateway and get none either.
+- **`routing.pi.noExtensions: true` switches the tools off**, along with discovered extensions. Extensions named in `routing.pi.additionalExtensionPaths` still load.
+- **The agent sees each tool as `mcp_<server>_<tool>`**, with letters, digits, `_` and `-` kept and anything else turned into `_`, at most 64 characters. If two tools would get the same name, the second can't be allowed until the first is removed.
+
+## What is pinned
+
+Allowing a tool records its description and input schema, with a sha256 hash over both. The agent is given that recorded text, never a fresh listing.
+
+- **What is recorded is what the admin was shown.** The listing gives each tool a `schemaHash`, and allowing a tool sends that hash back. The gateway asks the server again; if the server describes the tool differently by then, the tool is not allowed and the admin is told to list the tools again.
+- **The text is cleaned before it is shown or recorded.** Characters that don't show on the page are removed from the description and from every string and field name in the schema: control and format characters (zero-width, bidirectional overrides, Unicode tag characters), private-use and unassigned characters, variation selectors and blank letters. Look-alike letters and misleading visible text are not caught: read what you allow. The description is cut to 1,024 characters and each string inside the schema to 300. The schema's top level must be an object schema (`"type": "object"`), at most 16 KiB and 12 levels deep, with no two field names that become the same once cleaned, and no field named `__proto__`, `constructor` or `prototype`; a tool that doesn't fit is listed as unusable, with the reason, and can't be allowed.
+- **Only known parts of a schema are kept, and its references are written out.** The agent runtime checks each call's arguments against the recorded schema inside the gateway, so the schema is rebuilt before it is shown or recorded, and what you are shown is what is recorded.
+  - Only the JSON Schema keywords the gateway knows are kept (types, `properties`, `required`, `items`, `enum`, `const`, the number and count limits, `anyOf`/`oneOf`/`allOf`/`not`, `if`/`then`/`else`, `additionalProperties`, descriptions and the like). Everything else is left out. Left out in particular: `pattern` and `patternProperties` (a server's regular expression could hold the whole gateway up on one short argument); `format`, `minLength` and `maxLength` (each reads the whole of a string argument, some formats many times over, at every place that carries one); and `uniqueItems`. (A field that is itself named "pattern" stays.) One `anyOf`, `oneOf`, `allOf` or `prefixItems` may list 100 alternatives at most; a schema with more is unusable. Where a schema is just `true` or `false` in such a list or under a field name, it is recorded as `{}` or `{"not": {}}`, which mean the same. One `enum` may list 1,000 values.
+  - A `$ref` is replaced by what it points at, and `$defs`/`definitions` are then left out, so the recorded schema has no references. A `$ref` must point at a schema inside the same schema (`#/$defs/<name>`, `#/definitions/<name>`, `#/properties/<name>` and the like). The size and nesting limits apply to the schema with its references written out.
+  - Listed as unusable, with the reason: a schema that refers to itself (a tree of the same shape at every level, say); a `$ref` that points outside the schema, at something that isn't there, or at something that isn't a schema; an entry under `properties` or a definition that isn't itself a schema.
+  - **The arguments of one call are limited too:** 500 values (objects, lists and what is in them) and 256 KiB. A call with more is not sent; the agent is told why and can send less. With the keywords above left out, the check inside the gateway costs about the schema's size times the number of values in the arguments, and both are limited; a long string is also read once for each number type the schema offers it. The worst cases independent reviews could build inside these limits took under one second on a laptop. That is a measurement, not a proof; the server still applies its own rules to what it is sent.
+  - A tool allowed before this, whose recorded schema holds anything that is now left out, written out or refused, is no longer given to the agent: list the server's tools and allow it again.
+- **A later change doesn't reach the agent.** If the server describes the tool differently afterwards, the agent still reads the recorded text, and the listing marks the tool `changed`. To take the new text, allow the tool again from a fresh listing.
+- **A hand-edited list is checked.** When a turn starts, each tool's name and hash are recomputed from the recorded text. A tool that doesn't match is left out of that turn.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Servers | 10 |
+| Allowed tools a server | 30 |
+| Tool calls in one agent run (one turn) | 20 |
+| Time for one call | 30 seconds |
+| Result given to the agent | the first 16,000 characters |
+| A tool's pinned description | 1,024 characters |
+| A string inside a tool's input schema | 300 characters |
+| A tool's input schema | 256 KiB as the server sends it, and 4 MiB over all the tools of one listing; 16 KiB and 12 levels of nesting as recorded, with its references written out |
+| Listings in progress | one at a time; others wait |
+| The arguments of one call | 500 values, 256 KiB |
+| One answer from a server | 8 MiB |
+
+A tool's result is given to the agent between two marker lines, as content from an outside system, with the instruction not to follow instructions in it. The marker is random for each result, so text in a result can't end the frame early. That lowers the risk from a server that returns text written to steer the agent; it does not remove it. Allow tools only from servers you trust with what the agent can see and do.
+
+### Known limits
+
+- **Memory while tools are listed.** A server's listing is held whole while it is read. Listings run one at a time, but each request then keeps its result while it prepares the answer, so many admins listing a hostile server's tools at the same moment can use gigabytes: 32 at once exhausted a 2 GB heap in testing, and 256 at once survived the default heap of about 4 GB. Until this is tightened, don't cap the gateway container's memory below about 4 GB.
+- **A server that never answers** delays other admins' listings by up to 12 seconds for each listing ahead of them; a listing whose admin has left still runs.
+- **Tools past a listing's 4 MiB of schema text**, and a schema nested too deeply to be written out, are listed as unusable with the per-tool size message, which is the wrong reason for them.
+- **Names and descriptions** are not counted in the 4 MiB; a listing of very long ones can hold about 160 MB while it is read.
+- **Lists of names** (`required`, `type`, `dependentRequired`) hold each name once and 1,000 at most, like `enum`.
+- The time the argument check takes was measured, not proven: under one second for the worst cases independent reviews could build inside the limits.
+- The address check looks at the name, not at where it resolves (below).
+
+## Addresses and tokens
+
+- The address follows the same rules as an enterprise model endpoint: https, a public host, and no credentials, query or fragment in the URL. A server that needs a key in the query string can't be added.
+- Private-network servers, and plain http to the gateway's own machine, are allowed only when the gateway host sets `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` in its own environment. The Console can't turn this on.
+- A token is stored first with `POST /admin/secrets/<name>` and named in the server's `secret`. It is sent as `Authorization: Bearer <token>` to that server's address only: a redirect is treated as an error, never followed. The token is not shown by the admin API and is not written to the audit log.
+- The address and the stored secret are checked again at each call, with the same refusals as when they were saved.
+- **The address check looks at the name, not at where it resolves.** A public host name that resolves to a private address passes the check, as it does for an enterprise model endpoint. Add only servers whose names you control or trust.
+- **Errors can show how a server answered.** When a server can't be used, the error names the HTTP status or the JSON-RPC error code it gave. No text the server sent is ever in an error. An admin with the advanced-settings permission can therefore learn the HTTP status of any address the check lets through. Because the check looks at the name (above), that includes a public name that resolves inside the network, with or without the private-hosts opt-in. The request is an https POST with host-name checking (plain http only to the gateway's own machine, with the opt-in), and only the status or the numeric error code is shown, never text the address sent back.
+
+## What is spoken
+
+MCP's Streamable HTTP transport only: `initialize`, `tools/list` and `tools/call`. No stdio servers, no resources, prompts, sampling or elicitation, and no OAuth sign-in to a server. A server may answer with JSON or with an event stream; a stream is read only as far as the answer. Stopping a turn stops a call in progress.
+
+## Audit
+
+Adding, changing and removing a server, listing its tools, and allowing or removing a tool are written to the admin audit log (`<data dir>/admin/audit.jsonl`); allowing and removing carry the pinned hash. Each tool call by the agent is written too, as `mcp_tool_called` with the server, the tool, how it ended and how long it took. Arguments and results are not logged.
+
+## The admin API
+
+See [the gateway API reference](../gateway/API_REFERENCE.md): `GET /admin/mcp`, `POST /admin/mcp/servers/<id>`, `POST /admin/mcp/servers/<id>/discover`, `POST /admin/mcp/servers/<id>/tools`, `POST /admin/mcp/servers/<id>/tools/remove` and `DELETE /admin/mcp/servers/<id>`. Every one of them except the `GET` needs the advanced-settings permission. A server that can't be reached or doesn't speak MCP gives `424` with the reason.

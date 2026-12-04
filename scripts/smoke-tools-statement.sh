@@ -54,7 +54,7 @@ if (!none.includes("they can ask an administrator of this MindStone install") ||
 if (/Do not suggest commands/.test(none) || !none.includes("Answer questions as usual")) bad.push("the no-tools text reads as a ban on ordinary answers");
 const ownerNone = toolsStatement([]);
 if (!ownerNone.includes("You have no tools") || !ownerNone.includes("This conversation is the owner's") || ownerNone.includes("they can ask an administrator")) bad.push("an owner with no tools gets the other audience's text: " + ownerNone);
-if (!ownerNone.includes("routing.pi.builtinTools") || /MCP servers|MindStone pages/.test(ownerNone)) bad.push("the owner is not pointed to the routing setting, or is pointed to pages this build may not have: " + ownerNone);
+if (!ownerNone.includes("routing.pi.builtinTools") || !ownerNone.includes("MCP servers page")) bad.push("the owner is not pointed to the routing setting and the MCP servers page: " + ownerNone);
 const some = toolsStatement(["read", "mcp_docs_search", "read", "bad name", "x".repeat(65)]);
 if (!some.includes("exactly these: mcp_docs_search, read.") || some.includes("bad name") || some.includes("xxxx")) bad.push("the list is not the valid names, once each, sorted: " + some);
 if (!some.includes("No other tool exists here.")) bad.push("a turn with tools is not told there are no others");
