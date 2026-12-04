@@ -299,6 +299,11 @@ export type MindStoneKnowledgebasesConfigSection = {
 export type MindStoneConfig = {
   workspace?: { root?: string };
   sandbox?: MindStoneSandboxConfig;
+  /** Files the agent hands the user (#219). */
+  files?: {
+    /** How long a stored file can be downloaded, in hours. Defaults to 24 (at most 720). */
+    ttlHours?: number;
+  };
   onboarding?: MindStoneOnboardingConfig;
   personas?: MindStonePersonasConfigSection;
   workflows?: MindStoneWorkflowsConfigSection;

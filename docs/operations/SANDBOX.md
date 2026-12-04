@@ -49,7 +49,7 @@ The gateway reaches the sandbox's exec server (`sandbox/server.mjs`) at `http://
 - **Paths:** `~` means `/workspace` in every tool, as it does for `bash`.
 - **Images:** a PNG, JPEG, GIF or WebP file reads as an image.
 
-Getting a file out to the user (a download link in the Console) is the next step (#219). Until then, an admin can copy one out:
+To hand the user a file, the agent calls `share_file` with its path. The file (up to 50 MB) goes into the gateway's file store, and the agent puts the download link in its reply. Signed-in Console admins can download it for 24 hours. See [FILES.md](FILES.md). An admin can also copy a file out directly:
 
 ```bash
 docker compose cp sandbox:/workspace/<folder>/report.md ./report.md
@@ -73,7 +73,6 @@ To wipe every conversation's files: `docker compose restart sandbox`.
 ## Limits and what comes next
 
 - **Egress allowlist** (#220): a proxy with a domain allowlist, edited through approvals, so package installs can work.
-- **Files out** (#219): the download link above.
 - **Files don't survive a restart of the sandbox.** A persistent, size-limited workspace needs a volume with a quota on the host. That's a follow-up; an unlimited volume would let one command fill the stack's disk.
 - **One sandbox per install, shared across the owner's conversations.** Per-conversation containers need something that can create containers. That will be a separate broker, never the gateway (#223, with the Azure Container Apps and AKS backends).
 - **Native installs** have no sandbox service. `MINDSTONE_SANDBOX_URL` and `MINDSTONE_SANDBOX_TOKEN_FILE` in the gateway's environment can point at a sandbox container you run yourself, but the stack is the supported setup.

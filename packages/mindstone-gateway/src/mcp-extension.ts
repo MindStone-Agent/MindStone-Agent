@@ -21,6 +21,7 @@ import {
   parseMcpServerUrl,
   readMcpRegistry,
   type McpPinnedTool,
+  type McpResultFile,
   type McpServerEntry,
   type MindStoneRuntimePaths,
 } from "@mindstone-agent/core";
@@ -53,7 +54,15 @@ export type McpExtensionOptions = {
   /** Recorded for each call: the server, the tool and how it ended. Never arguments or results. */
   onCall?(event: { server: string; tool: string; outcome: "ok" | "tool_error" | "refused" | "failed"; reason?: string; ms: number }): void;
   callTool?: typeof mcpCallTool;
+  /**
+   * Files out (#219): stores a file an allowed tool returned and gives back the line the model reads
+   * ("stored <name>, <size>: <link>"), written by the gateway. Without it, files are not kept.
+   */
+  storeFile?(file: McpResultFile, from: { server: string; tool: string }): { ok: true; line: string } | { ok: false; reason: string };
 };
+
+/** At most this many files are stored from one turn's MCP calls (#219). */
+export const MCP_MAX_FILES_PER_SESSION = 3;
 
 function text(value: string, details?: Record<string, unknown>): PiToolResult {
   return { content: [{ type: "text", text: value }], ...(details ? { details } : {}) };
@@ -90,6 +99,23 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
     if (typeof api.registerTool !== "function") return;
     const callTool = options.callTool ?? mcpCallTool;
     let calls = 0;
+    // Every file this turn tries to store counts, kept or not, so a file that fails can't buy another try.
+    let fileAttempts = 0;
+    /** The gateway's own lines for the files a result carried: stored, or why not. */
+    const fileLines = (result: { files?: McpResultFile[]; fileRefusals?: string[] }, from: { server: string; tool: string }): string[] => {
+      const lines: string[] = [];
+      let overCap = 0;
+      for (const file of result.files ?? []) {
+        if (!options.storeFile) { lines.push("[a file was returned; files aren't kept here]"); break; }
+        if (fileAttempts >= MCP_MAX_FILES_PER_SESSION) { overCap += 1; continue; }
+        fileAttempts += 1;
+        const stored = options.storeFile(file, from);
+        lines.push(stored.ok ? stored.line : `[a file was returned and not kept: ${stored.reason}]`);
+      }
+      if (overCap) lines.push(`[${overCap} more file${overCap === 1 ? " was" : "s were"} returned and not kept: this turn has already handled ${MCP_MAX_FILES_PER_SESSION} files, the most allowed]`);
+      for (const reason of (result.fileRefusals ?? []).slice(0, 5)) lines.push(`[a file was returned and not kept: ${reason}]`);
+      return lines;
+    };
     for (const { server, tool } of mcpToolsToRegister(options.paths)) {
       api.registerTool({
         name: tool.agentName,
@@ -136,7 +162,14 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
           try {
             const result = await callTool({ url: url.toString(), ...(bearer ? { bearer } : {}) }, tool.name, params ?? {}, { timeoutMs: MCP_CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
             done(result.isError ? "tool_error" : "ok");
-            return text(frameMcpResult(server.id, tool.name, result.text, result.isError), { server: server.id, tool: tool.name, isError: result.isError });
+            // A file in the result is stored by the gateway; the model reads the gateway's line about it,
+            // never the bytes (#219). A tool error keeps nothing.
+            const lines = result.isError ? [] : fileLines(result, { server: server.id, tool: tool.name });
+            const framed = frameMcpResult(server.id, tool.name, result.text, result.isError);
+            // The gateway's lines go before the frame, outside it: the server's text can't push them out
+            // of view (the frame is cut to a size), and a look-alike line inside the frame is the server's.
+            const head = lines.length ? `MindStone kept these files from the result (written by MindStone, not by the server). Give the user each file's Markdown link exactly as written below, not inside code or backticks:\n${lines.join("\n")}\n\n` : "";
+            return text(head + framed, { server: server.id, tool: tool.name, isError: result.isError, ...(lines.length ? { files: lines.length } : {}) });
           } catch (error) {
             if (signal?.aborted) {
               done("failed", "aborted");
