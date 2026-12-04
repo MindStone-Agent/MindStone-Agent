@@ -76,6 +76,23 @@ before="$(cksum < "${AUTH_PATH}")"
 if out="$(ms auth remove groq 2>&1)"; then fail "auth remove of a provider with no entry should fail: ${out}"; fi
 grep -q "has no entry for groq" <<<"${out}" || fail "auth remove of a missing entry should say so: ${out}"
 [[ "$(cksum < "${AUTH_PATH}")" == "${before}" ]] || fail "a refused auth remove rewrote auth.json"
+# One provider at a time: a second name is refused, and neither entry is removed.
+if out="$(ms auth remove anthropic openai-codex 2>&1)"; then fail "auth remove with two providers should fail: ${out}"; fi
+grep -qF "One provider at a time. Example: mindstone auth remove anthropic" <<<"${out}" || fail "auth remove with two providers should say one at a time: ${out}"
+[[ "$(cksum < "${AUTH_PATH}")" == "${before}" ]] || fail "auth remove with two providers changed auth.json"
+# While something else holds Pi's lock on the file (a directory beside it, auth.json.lock, which
+# counts as held for 30 seconds), the command waits 8 seconds, says so and changes nothing.
+mkdir "${AUTH_PATH}.lock"
+lock_started="${SECONDS}"
+if out="$(ms auth remove anthropic 2>&1)"; then rmdir "${AUTH_PATH}.lock" 2>/dev/null; fail "auth remove under a held lock should fail: ${out}"; fi
+lock_waited="$((SECONDS - lock_started))"
+[[ -d "${AUTH_PATH}.lock" ]] || fail "control: the held lock was gone when auth remove returned"
+rmdir "${AUTH_PATH}.lock"
+grep -qF "Nothing was changed: ${AUTH_PATH} is locked by another process (waited 8 seconds). Try again." <<<"${out}" || fail "auth remove under a held lock should say the file is locked: ${out}"
+if grep -q "operation was aborted" <<<"${out}"; then fail "auth remove under a held lock printed the raw abort: ${out}"; fi
+[[ "${lock_waited}" -ge 7 && "${lock_waited}" -le 25 ]] || fail "auth remove under a held lock should wait about 8 seconds, waited ${lock_waited}"
+[[ "$(cksum < "${AUTH_PATH}")" == "${before}" ]] || fail "auth remove under a held lock changed auth.json"
+# (Control for both: the same command with one provider and the lock released removes the entry.)
 out="$(ms auth remove anthropic 2>&1)" || fail "auth remove failed: ${out}"
 grep -q "Removed the anthropic entry (api_key) from the isolated auth file: ${AUTH_PATH}" <<<"${out}" || fail "auth remove should say what it did: ${out}"
 if grep -q "SENTINEL" <<<"${out}"; then fail "auth remove printed a credential"; fi

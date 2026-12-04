@@ -91,7 +91,7 @@ import {
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
 } from "@mindstone-agent/core";
-import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, removePiProviderEntry } from "@mindstone-agent/gateway";
+import { MockMindStoneProvider, PI_AUTH_LOCK_WAIT_MS, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, removePiProviderEntry } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
 
 type Command = "chat" | "tui" | "config" | "onboard" | "reset" | "auth" | "gateway" | "identity" | "persona" | "skill" | "kb" | "packs" | "channels" | "approvals" | "calendar" | "status" | "doctor" | "memory" | "help";
@@ -1636,9 +1636,15 @@ async function runAuthRemove(argv: string[]): Promise<void> {
   if (!providerId || providerId.startsWith("--")) {
     throw new Error("Provider is required. Example: mindstone auth remove anthropic");
   }
+  if (argv.length > 5) throw new Error("One provider at a time. Example: mindstone auth remove anthropic");
   const paths = runtimePathsFromEnv();
   const authPath = join(paths.piAgentDir, "auth.json");
-  const removal = await removePiProviderEntry(paths.piAgentDir, providerId, paths.root);
+  const removal = await removePiProviderEntry(paths.piAgentDir, providerId, paths.root).catch((error: unknown) => {
+    // The wait for Pi's lock on the file ran out: something else holds it.
+    const name = error instanceof Error ? error.name : "";
+    if (name !== "AbortError" && name !== "TimeoutError") throw error;
+    throw new Error(`Nothing was changed: ${authPath} is locked by another process (waited ${PI_AUTH_LOCK_WAIT_MS / 1000} seconds). Try again.`);
+  });
   if (removal.result === "unreadable") {
     throw new Error(`Nothing was changed: ${authPath} is not a regular file holding a JSON object (a symlink is refused).`);
   }

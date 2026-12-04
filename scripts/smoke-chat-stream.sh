@@ -485,8 +485,12 @@ done
 # (The runtime dir is looked for by its last segment: the path a reply carries is the resolved one,
 # which need not be spelled like ${TEMP_RUNTIME}.)
 RUNTIME_NAME="$(basename "${TEMP_RUNTIME}")"
-# No reply to a non-owner names a path on the host: not the identity files', not anything under the runtime dir.
-grep -q '"identityPath"' "${TEMP_RUNTIME}/retried-admin.json" && grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the owner's reply does not carry the identity file's path, so the checks below prove nothing: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify(b.mindstone&&b.mindstone.identityContext))' "${TEMP_RUNTIME}/retried-admin.json")"
+# No reply names where the identity files are on the host, the owner's included (the identity context itself stays).
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const c=b.mindstone&&b.mindstone.identityContext;process.exit(c&&c.injected===true&&c.name?0:1)' "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the owner's reply has no identity context, so the check below proves nothing: $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify(b.mindstone&&b.mindstone.identityContext))' "${TEMP_RUNTIME}/retried-admin.json")"
+if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/retried-admin.json"; then fail "the owner's reply names an identity file's path on the host: $(grep -o '"identityContext":{[^}]*}' "${TEMP_RUNTIME}/retried-admin.json" | head -c 300)"; fi
+# No reply to a non-owner names any path on the host: nothing under the runtime dir.
+# (Control: the owner's reply does name one, in its provider diagnostics, so the name can be found in a reply.)
+grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the owner's reply names nothing under the runtime dir, so the checks below prove nothing"
 for reply in retried-user retried-tenant; do
   if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/${reply}.json" || grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/${reply}.json"; then fail "${reply}: a non-owner reply names a path on the host: $(grep -o '"identityContext":{[^}]*}' "${TEMP_RUNTIME}/${reply}.json" | head -c 300)"; fi
   grep -q '"identityContext"' "${TEMP_RUNTIME}/${reply}.json" || fail "${reply}: the reply lost its identity context altogether"

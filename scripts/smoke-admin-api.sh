@@ -174,8 +174,14 @@ assert.equal(JSON.stringify(protoCopy), "{\"__proto__\":{\"keep\":1},\"n\":2}", 
 assert.equal(Object.getPrototypeOf(protoCopy), Object.prototype, "the copy keeps the ordinary prototype");
 assert.ok(Object.hasOwn(protoCopy, "__proto__") && ({}).dir === undefined && protoCopy.keep === undefined, "nothing reached a prototype");
 // A cycle and very deep input end: the repeated object and what lies past the depth limit are dropped.
-const cycle = { a: 1, list: [] }; cycle.self = cycle; cycle.list.push(cycle, "kept");
-assert.deepEqual(dropHostPaths(cycle, []), { a: 1, list: ["kept"] }, "an object inside itself is dropped");
+const selfRef = { a: 1 }; selfRef.self = selfRef;
+assert.deepEqual(dropHostPaths(selfRef, []), { a: 1 }, "an object inside itself is dropped");
+const inList = { list: [] }; inList.list.push(inList, "kept");
+assert.deepEqual(dropHostPaths(inList, []), { list: ["kept"] }, "an object inside its own list is dropped");
+// A bare "~" is the home directory under a location key and plain text under any other; a file: URL on
+// another host is not a path on this one, and one that does not decode is dropped under a location key.
+assert.deepEqual(dropHostPaths({ home: "~", note: "~" }, []), { note: "~" }, "a bare ~ under a location key");
+assert.deepEqual(dropHostPaths({ note: "file://other-host/srv/rt/x", dir: "file:///%zz" }, ["/srv/rt"]), { note: "file://other-host/srv/rt/x" }, "file: URLs on another host and ones that do not decode");
 const shared = { n: 1 };
 assert.deepEqual(dropHostPaths({ one: shared, two: shared }, []), { one: { n: 1 }, two: { n: 1 } }, "the same object in two places is not a cycle");
 let deep = { leaf: "/srv/rt/x" }; for (let i = 0; i < 200000; i += 1) deep = { level: i, a: deep };
@@ -229,6 +235,12 @@ assert.equal(isAdvancedChange("agents.default", { agents: {} }, { agents: { defa
 assert.equal(isAdvancedChange("agents.other.id", { agents: { default: { id: "default" } } }, { agents: { ...one.agents, ...other.agents } }), true, "removing one of two agents");
 assert.equal(isAdvancedChange("agents.default.id", { agents: { default: "text" } }, one), true, "an agent replaced by something that is not an object");
 assert.equal(isAdvancedChange("agents.default.id", { agents: { default: {} } }, one), false, "removing a safe setting leaves the agent, and stays free");
+assert.equal(isAdvancedChange("agents.default.id", { agents: { default: [] } }, one), true, "an agent replaced by a list");
+// An entry that is not an object (made by hand on the host) is no agent: giving it settings creates one.
+for (const handMade of ["text", 7, false, [], null]) {
+  const before = { agents: { ...one.agents, x: handMade } };
+  assert.equal(isAdvancedChange("agents.x.profileId", { agents: { ...one.agents, x: { profileId: "analyst" } } }, before), true, "an entry that was " + JSON.stringify(handMade) + " turned into an agent");
+}
 console.log("status path rule and first-agent rule ok");'
 
 # 1. Auth "none": the admin API does not exist, admin credential and role or not.
@@ -1573,10 +1585,10 @@ if (by("cerebras").auth!==null||"onHost" in by("cerebras")) bad.push("cerebras: 
 if (bad.length) { console.error("unexpected hosted provider rows: "+bad.join("; ")); process.exit(1); }' "${BODY}" || exit 1
 for provider in together fireworks nvidia; do
   expect "$(post "/admin/auth/${provider}" '{"secret":"anth.key"}')" 409 "replacing ${provider}'s host-made key"
-  grep -q 'set up on the gateway host' "${BODY}" || { echo "the refusal does not say the key is the host's: $(cat "${BODY}")" >&2; exit 1; }
+  grep -qF "API key was set up on the gateway host, or was stored before this gateway marked the keys it stores. Run \`mindstone auth remove ${provider}\` on the host once, then store it again here." "${BODY}" || { echo "the refusal does not say what to run on the host: $(cat "${BODY}")" >&2; exit 1; }
   grep -q 'HOST-KEY-SENTINEL-98' "${BODY}" && { echo "a refusal echoed a host-made key" >&2; exit 1; }
   expect "$(del "/admin/auth/${provider}")" 409 "removing ${provider}'s host-made key"
-  grep -q 'set up on the gateway host' "${BODY}" || { echo "the refusal does not say the key is the host's: $(cat "${BODY}")" >&2; exit 1; }
+  grep -qF "API key was set up on the gateway host, or was stored before this gateway marked the keys it stores. Run \`mindstone auth remove ${provider}\` on the host once, then store it again here." "${BODY}" || { echo "the refusal does not say what to run on the host: $(cat "${BODY}")" >&2; exit 1; }
 done
 [[ "$(cksum < "${AUTHJSON}")" == "${HOST_SUM}" ]] || { echo "a refused change rewrote auth.json" >&2; exit 1; }
 [[ "$(mode_of "${AUTHJSON}")" == 640 ]] || { echo "a refused change altered auth.json's mode: $(mode_of "${AUTHJSON}")" >&2; exit 1; }

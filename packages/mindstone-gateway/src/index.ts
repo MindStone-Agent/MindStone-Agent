@@ -43,7 +43,7 @@ import { GatewayRunManager } from "./run-manager.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
-export { PiMindStoneProvider, removePiProviderEntry, type PiProviderEntryRemoval } from "./pi-provider.js";
+export { PI_AUTH_LOCK_WAIT_MS, PiMindStoneProvider, removePiProviderEntry, type PiProviderEntryRemoval } from "./pi-provider.js";
 export {
   buildMindStonePiExtensionFactories,
   createMindStoneCompactionSafeguardExtension,
@@ -1786,6 +1786,34 @@ function withoutHostPaths<T>(context: T): T {
   return rest as T;
 }
 
+/** The session list as a route returns it: each session's key, size and time, without where its transcript is on the host. */
+function sessionsWithoutHostPaths() {
+  return listTranscriptSessions().map(({ path: _path, ...session }) => session);
+}
+
+/**
+ * A transcript entry as the history routes return it, without where the
+ * handoff file and the checkpoint log are on the host: the keys that hold
+ * those paths are left out, and the entry's text names the file only. The
+ * digest, the counts and the flags stay, and so does the transcript on disk.
+ */
+function entryWithoutHandoffPaths(entry: TranscriptEntry): TranscriptEntry {
+  const handoff = entry.metadata?.handoff;
+  if (!entry.metadata || !handoff || typeof handoff !== "object") return entry;
+  const { path, latestPath, logPath, ...kept } = handoff as Record<string, unknown>;
+  const metadata: Record<string, unknown> = { ...entry.metadata, handoff: kept };
+  const compaction = metadata.compaction as { details?: Record<string, unknown> } | undefined;
+  if (compaction?.details && "handoffPath" in compaction.details) {
+    const { handoffPath: _handoffPath, ...details } = compaction.details;
+    metadata.compaction = { ...compaction, details };
+  }
+  let text = entry.text;
+  for (const hostPath of [path, latestPath, logPath]) {
+    if (text && typeof hostPath === "string" && hostPath) text = text.split(hostPath).join(basename(hostPath));
+  }
+  return { ...entry, text, metadata };
+}
+
 /** Where the gateway records that an agent's identity formation has started (#102). */
 function identityFormationMarker(agentId: string): string {
   return join(runtimePathsFromEnv().dataDir, "identity-formation", `${encodeURIComponent(agentId)}.json`);
@@ -2323,8 +2351,9 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
-        // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
-        identityContext: input.audience === "owner" ? route.identityContext : withoutHostPaths(route.identityContext),
+        // Where the identity files are on the host is in no reply: these routes see the service
+        // credential and at most a role header, so they can't tell the owner from another holder of it.
+        identityContext: withoutHostPaths(route.identityContext),
         personaContext: route.personaContext,
         ...(personaComponents ? { personaComponents } : {}),
         workflow: workflowOutcome
@@ -2339,9 +2368,9 @@ async function runConfiguredRouteUncounted(input: {
           prunedEntries: route.promptWindow.prunedEntries.length,
           autoCompact: route.promptWindow.autoCompactEvent,
         },
+        // The handoff is named by its digest; where the file is on the host stays in the transcript on disk.
         handoffReplay: route.handoffReplay
           ? {
-              path: route.handoffReplay.path,
               sha256: route.handoffReplay.sha256,
               updatedAt: route.handoffReplay.updatedAt,
               tokenEstimate: route.handoffReplay.tokenEstimate,
@@ -2396,7 +2425,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
   }
 
   if (method === "chat.sessions") {
-    return { status: 200, body: rpcSuccess(id, { sessions: listTranscriptSessions() }) };
+    return { status: 200, body: rpcSuccess(id, { sessions: sessionsWithoutHostPaths() }) };
   }
 
   if (method === "chat.history") {
@@ -2415,7 +2444,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     const limit = typeof params.limit === "number" ? params.limit : undefined;
     return {
       status: 200,
-      body: rpcSuccess(id, { sessionKey, entries: readTranscriptEntries(sessionKey, limit ? { limit } : {}) }),
+      body: rpcSuccess(id, { sessionKey, entries: readTranscriptEntries(sessionKey, limit ? { limit } : {}).map(entryWithoutHandoffPaths) }),
     };
   }
 
@@ -3778,7 +3807,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         } else if (change === "not_api_key") {
           refuse(409, { error: `${info.name} is signed in on the gateway host (not with an API key); change it there` }, { reason: "not_api_key", provider: providerId });
         } else if (change === "host_made") {
-          refuse(409, { error: `${info.name}'s API key was set up on the gateway host; change it there` }, { reason: "host_made", provider: providerId });
+          refuse(409, { error: `${info.name}'s API key was set up on the gateway host, or was stored before this gateway marked the keys it stores. Run \`mindstone auth remove ${providerId}\` on the host once, then store it again here.` }, { reason: "host_made", provider: providerId });
         } else if (change === "not_found") {
           refuse(404, { error: `${info.name} has no stored API key` }, { reason: "not_found", provider: providerId });
         } else {
@@ -5963,7 +5992,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/chat/sessions") {
     sendJson(res, 200, {
       ok: true,
-      sessions: listTranscriptSessions(),
+      sessions: sessionsWithoutHostPaths(),
     });
     return;
   }
@@ -5986,7 +6015,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     sendJson(res, 200, {
       ok: true,
       sessionKey,
-      entries: readTranscriptEntries(sessionKey, Number.isFinite(limit) ? { limit } : {}),
+      entries: readTranscriptEntries(sessionKey, Number.isFinite(limit) ? { limit } : {}).map(entryWithoutHandoffPaths),
     });
     return;
   }

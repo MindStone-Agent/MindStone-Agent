@@ -89,9 +89,32 @@ if (compactEvent.metadata?.compaction?.available !== false) process.exit(1);
 if (compactEvent.metadata?.compaction?.substrate !== "none") process.exit(1);
 if (compactEvent.metadata?.compaction?.reason !== "substrate_compaction_not_available_for_routing_mode") process.exit(1);
 const latest = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "transcripts", ".handoff.md");
-if (compactEvent.metadata.handoff.path !== latest) process.exit(1);
-if (compactEvent.metadata.handoff.latestPath !== latest) process.exit(1);
 if (!fs.existsSync(latest)) process.exit(1);
+// The history routes name no path on the host: not the handoff file's, not the checkpoint log's.
+// The runtime dir is looked for by its last segment (the resolved path need not be spelled like the
+// variable). Controls: the transcript on disk keeps the paths, so the entry had them to leave out.
+const runtimeName = path.basename(process.env.MINDSTONE_AGENT_RUNTIME_DIR);
+const transcriptDir = path.dirname(latest);
+const stored = () => fs.readdirSync(transcriptDir).filter((name) => name.endsWith(".jsonl"))
+  .flatMap((name) => fs.readFileSync(path.join(transcriptDir, name), "utf-8").split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+const fail = (message) => { console.error(message); process.exit(1); };
+const noHostPath = (label, value) => {
+  const text = JSON.stringify(value);
+  if (text.includes(runtimeName) || text.includes("/.handoff.md")) fail(`${label} names a path on the host: ${text.slice(0, 600)}`);
+};
+const storedCompact = stored().find((entry) => entry.metadata?.event === "auto_compact_required");
+if (!runtimeName.startsWith("mindstone-agent-auto-compact-smoke.")) fail(`control: unexpected runtime dir name ${runtimeName}`);
+if (storedCompact?.metadata?.handoff?.path !== latest || storedCompact.metadata.handoff.latestPath !== latest || !storedCompact.metadata.handoff.logPath?.includes(runtimeName)
+  || storedCompact.metadata.compaction?.details?.handoffPath !== latest || !storedCompact.text?.includes(latest)) {
+  fail(`control: the stored auto-compact event should hold the handoff's path in its metadata and text: ${JSON.stringify(storedCompact)}`);
+}
+if (storedCompact.id !== compactEvent.id) fail("control: the history entry is not the stored auto-compact event");
+for (const key of ["path", "latestPath", "logPath"]) if (key in compactEvent.metadata.handoff) fail(`GET /chat/history: the auto-compact event carries handoff.${key}`);
+if ("handoffPath" in (compactEvent.metadata.compaction.details ?? {})) fail("GET /chat/history: the auto-compact event carries compaction.details.handoffPath");
+if (compactEvent.metadata.handoff.entryCount !== storedCompact.metadata.handoff.entryCount || compactEvent.metadata.handoff.recentEntryCount !== storedCompact.metadata.handoff.recentEntryCount) fail("the auto-compact event lost its handoff counts");
+if (compactEvent.metadata.compaction.details?.routingMode !== "mock") fail("the auto-compact event lost its compaction details");
+if (!compactEvent.text?.includes("Emergency auto-handoff written to .handoff.md.")) fail(`the auto-compact event's text should name the handoff file only: ${compactEvent.text}`);
+noHostPath("GET /chat/history", history);
 if (!fs.readFileSync(latest, "utf-8").includes("MindStone-Agent Auto-Compact Handoff")) process.exit(1);
 
 const status = await request("/status", undefined, 200);
@@ -113,8 +136,11 @@ const replay = await request(
 );
 if (!replay.ok || replay.provider !== "mock") process.exit(1);
 if (!replay.handoffReplay) process.exit(1);
-if (replay.handoffReplay.path !== latest) process.exit(1);
 if (replay.handoffReplay.sha256 !== status.handoff.sha256) process.exit(1);
+// The reply says which handoff was replayed by its digest, size and time, and not where the file is.
+if (!(replay.handoffReplay.tokenEstimate > 0) || !replay.handoffReplay.updatedAt) fail(`the reply's handoffReplay lost its fields: ${JSON.stringify(replay.handoffReplay)}`);
+if ("path" in replay.handoffReplay) fail(`POST /chat/send: handoffReplay carries the file's path: ${JSON.stringify(replay.handoffReplay)}`);
+noHostPath("POST /chat/send", replay);
 
 history = await request("/chat/history", undefined, 200);
 const replayEvent = history.entries.find((entry) => entry.metadata?.event === "handoff_replayed");
@@ -129,6 +155,19 @@ if (maintenanceEvent.metadata?.dreamCycle !== "pending_policy") process.exit(1);
 if (maintenanceEvent.metadata?.durableMemoryWritten !== false) process.exit(1);
 if (maintenanceEvent.metadata?.trigger !== "handoff_replayed") process.exit(1);
 if (maintenanceEvent.metadata?.handoff?.sha256 !== status.handoff.sha256) process.exit(1);
+// Controls: on disk the replay event and the maintenance event hold the handoff's path.
+const storedReplay = stored().find((entry) => entry.id === replayEvent.id);
+const storedMaintenance = stored().find((entry) => entry.id === maintenanceEvent.id);
+if (storedReplay?.metadata?.handoff?.path !== latest || storedReplay.text !== `Replayed current handoff into prompt context from ${latest}.`) fail(`control: the stored replay event should hold the handoff's path: ${JSON.stringify(storedReplay)}`);
+if (storedMaintenance?.metadata?.handoff?.path !== latest) fail(`control: the stored maintenance event should hold the handoff's path: ${JSON.stringify(storedMaintenance)}`);
+if ("path" in replayEvent.metadata.handoff || "path" in maintenanceEvent.metadata.handoff) fail("GET /chat/history: a replay event carries handoff.path");
+if (replayEvent.text !== "Replayed current handoff into prompt context from .handoff.md.") fail(`the replay event's text should name the handoff file only: ${replayEvent.text}`);
+if (!(replayEvent.metadata.handoff.tokenEstimate > 0)) fail("the replay event lost its handoff fields");
+noHostPath("GET /chat/history after the replay", history);
+// The same entries over RPC.
+const rpcHistory = await request("/rpc", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "h1", method: "chat.history", params: {} }) }, 200);
+if (rpcHistory.result?.entries?.length !== history.entries.length || !rpcHistory.result.entries.some((entry) => entry.id === replayEvent.id) || !rpcHistory.result.entries.some((entry) => entry.id === compactEvent.id)) fail("control: chat.history should return the same entries");
+noHostPath("chat.history", rpcHistory);
 NODE
 
 echo "Auto-compact runtime policy smoke test passed."

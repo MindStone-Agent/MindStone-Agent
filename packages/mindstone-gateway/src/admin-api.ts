@@ -568,12 +568,15 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   if (agent) {
     const before = valueAt(previousConfig, `agents.${agent[1]}`);
     const after = valueAt(nextConfig, `agents.${agent[1]}`);
-    if (before === undefined && !isSetupFirstAgent(agent[1]!, previousConfig)) return true;
+    // An entry that is not an object (a string, a number, a list, null: made by
+    // hand on the host) is no agent, so giving it settings creates one.
+    const existed = Boolean(before) && typeof before === "object" && !Array.isArray(before);
+    if (!existed && !isSetupFirstAgent(agent[1]!, previousConfig)) return true;
     // Removing an agent needs the permission too, whichever settings it had:
     // with the last one gone, the first-agent case above would let the next
     // patch create one under any id routing was pointed at. An entry replaced
     // by something that is not an object counts as removed.
-    if (before !== undefined && (!after || typeof after !== "object" || Array.isArray(after))) return true;
+    if (existed && (!after || typeof after !== "object" || Array.isArray(after))) return true;
   }
   const rule = SAFE_SETTINGS.find((candidate) => matchesPattern(candidate.pattern, path));
   if (!rule) return true;

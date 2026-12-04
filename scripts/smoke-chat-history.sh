@@ -118,6 +118,33 @@ if (!Array.isArray(sessions.sessions) || sessions.sessions.length !== 1 || sessi
   process.exit(1);
 }
 
+// The session list names no path on the host, over REST or over RPC. The runtime dir is looked for
+// by its last segment: the path the gateway resolves need not be spelled like the variable.
+{
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const runtimeName = path.basename(process.env.MINDSTONE_AGENT_RUNTIME_DIR);
+  const transcriptDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "transcripts");
+  const files = fs.readdirSync(transcriptDir).filter((name) => name.endsWith(".jsonl"));
+  // Controls: the session's transcript is a file under the runtime dir, and the check below can see that name.
+  if (!runtimeName.startsWith("mindstone-agent-chat-smoke.") || files.length !== 1 || !path.join(transcriptDir, files[0]).includes(runtimeName)) {
+    console.error(`control: expected one transcript under the runtime dir ${runtimeName}: ${JSON.stringify(files)}`);
+    process.exit(1);
+  }
+  const rpcSessions = await request("/rpc", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "s1", method: "chat.sessions", params: {} }) }, 200);
+  for (const [label, list] of [["GET /chat/sessions", sessions.sessions], ["chat.sessions", rpcSessions.result?.sessions]]) {
+    // Control: this is the list with the session in it, with its counts.
+    if (!Array.isArray(list) || list.length !== 1 || list[0].sessionKey !== sessionKey || list[0].entries !== 5 || !(list[0].bytes > 0) || !list[0].updatedAt) {
+      console.error(`control: ${label} should list the session with its counts: ${JSON.stringify(list)}`);
+      process.exit(1);
+    }
+    if ("path" in list[0] || JSON.stringify(list).includes(runtimeName) || JSON.stringify(list).includes(files[0])) {
+      console.error(`${label} names the transcript's path on the host: ${JSON.stringify(list)}`);
+      process.exit(1);
+    }
+  }
+}
+
 const history = await request("/chat/history", undefined, 200);
 if (history.sessionKey !== sessionKey) process.exit(1);
 if (!Array.isArray(history.entries) || history.entries.length !== 5) process.exit(1);
