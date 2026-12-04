@@ -1025,6 +1025,29 @@ export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
  * than repeating it (`ReplyStreamFilter` decides, as it did for the live
  * text). Undefined when no message had text.
  */
+/** A turn whose model never answered: its last model call ended in an error and nothing was written. */
+export class PiSessionModelCallFailedError extends Error {
+  constructor(detail: string) {
+    super(`the model call failed: ${detail}`);
+    this.name = "PiSessionModelCallFailedError";
+  }
+}
+
+/**
+ * The error the turn's last model call ended in, or undefined when it ended
+ * any other way (text, a tool call, nothing at all). Retries are calls of
+ * their own, so this is the last attempt's.
+ */
+export function piSessionFinalModelError(capture: Pick<PiSessionEventCapture, "events">): string | undefined {
+  for (let index = capture.events.length - 1; index >= 0; index -= 1) {
+    const event = capture.events[index] as { type?: unknown; messageRole?: unknown; stopReason?: unknown; errorMessage?: unknown };
+    if (event.type !== "message_end" || event.messageRole !== "assistant") continue;
+    if (event.stopReason !== "error") return undefined;
+    return typeof event.errorMessage === "string" && event.errorMessage.trim() ? event.errorMessage.trim().slice(0, 500) : "no detail was given";
+  }
+  return undefined;
+}
+
 export function piSessionAllText(capture: Pick<PiSessionEventCapture, "assistantMessages">): string | undefined {
   if (capture.assistantMessages.length === 0) return undefined;
   const reply = new ReplyStreamFilter();
@@ -1489,6 +1512,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
+        // No text, and the last model call ended in an error (the provider refused, was down, named a
+        // model that is gone): the turn failed. It is said as a failure, not handed back as an empty
+        // reply that would be stored and shown as if the model had answered with nothing (#147).
+        if (!text.trim()) {
+          const failed = piSessionFinalModelError(capture);
+          if (failed !== undefined) throw new PiSessionModelCallFailedError(failed);
+        }
         // Turns were taken back for this one. It stands only if it was answered: a reply with no text
         // (the model call failed) leaves the client holding the old reply, so the session goes back to it.
         if (text.trim()) rewind.settle();

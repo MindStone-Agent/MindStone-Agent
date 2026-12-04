@@ -433,6 +433,20 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
 }
 
 /** What a streamed reply ends with when the turn fails after some of it was shown: the text stays, and this says it is not the whole answer. */
+/** How a failure reads when the turn's model never answered (PiSessionModelCallFailedError). */
+const MODEL_CALL_FAILED_PREFIX = "the model call failed";
+
+/**
+ * What a client is told when a routed turn failed. A model that never answered
+ * is said as that (#147): the owner is told what the provider said, with
+ * anything that looks like a secret masked; anyone else only that it failed.
+ */
+function routingFailureMessage(body: unknown, audience: RouteAudience): string {
+  const detail = typeof (body as { error?: unknown } | undefined)?.error === "string" ? (body as { error: string }).error : "";
+  if (!detail.startsWith(MODEL_CALL_FAILED_PREFIX)) return "MindStone routing failed";
+  return audience === "owner" ? maskInlineSecrets(detail).slice(0, 400) : "the model did not answer: its provider returned an error";
+}
+
 const STREAM_STOPPED_NOTE = "[The reply stopped here: the turn failed before it was finished.]";
 
 function sendOpenAiStream(res: ServerResponse, input: { id: string; model: string; content: string }): void {
@@ -5868,7 +5882,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError("MindStone routing failed", "routing_error", "routing_error"));
+      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
       return;
     }
 
@@ -6210,9 +6224,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
-    if (live && routed.routed && routed.status === 200 && endedOnFailure) {
-      // The route finished, but its last model call broke off: what was shown is not the whole answer,
-      // and when nothing was shown the line alone says why the reply is empty.
+    if (live && routed.routed && endedOnFailure) {
+      // The route finished, or failed because its model never answered (#147), and its last model call
+      // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
+      // says why the reply is empty.
       failStream();
       return;
     }
@@ -6253,7 +6268,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed) {
-      sendJson(res, routed.status, openAiError("MindStone routing failed", "routing_error", "routing_error"));
+      sendJson(res, routed.status, openAiError(routingFailureMessage(routed.body, audience), "routing_error", "routing_error"));
       return;
     }
 

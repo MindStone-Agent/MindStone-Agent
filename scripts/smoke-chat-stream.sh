@@ -365,6 +365,29 @@ if (!/^\[The reply stopped here[^\]]*\]$/.test(r.text)) bad.push("a turn whose m
 if (r.text.includes("PROVIDER-DOWN")) bad.push("the provider error text reached the client");
 if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
 ' || fail "a provider that fails before any text"
+# The same without stream is an error status, not a 200 with an empty reply (#147): the owner is told
+# what the provider said, a regular user only that it failed.
+plain_fail() { curl -s -o "${TEMP_RUNTIME}/fail-$1.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H "x-mindstone-user-role: $1" -H "x-mindstone-user-id: smoke-$1" -H "x-mindstone-conversation-id: conv-fail-$1" -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Anyone there, plainly?"}]}' "${URL}/v1/chat/completions"; }
+[[ "$(plain_fail admin)" == "500" ]] || fail "a turn whose model never answered was answered $(cat "${TEMP_RUNTIME}/fail-admin.json" | head -c 300), not with an error status"
+grep -q 'the model call failed' "${TEMP_RUNTIME}/fail-admin.json" && grep -q 'PROVIDER-DOWN' "${TEMP_RUNTIME}/fail-admin.json" || fail "the owner was not told what the provider said: $(head -c 300 "${TEMP_RUNTIME}/fail-admin.json")"
+[[ "$(plain_fail user)" == "500" ]] || fail "a regular user's turn whose model never answered was not answered with an error status"
+grep -q 'the model did not answer' "${TEMP_RUNTIME}/fail-user.json" || fail "a regular user was not told the model did not answer: $(head -c 300 "${TEMP_RUNTIME}/fail-user.json")"
+if grep -q 'PROVIDER-DOWN' "${TEMP_RUNTIME}/fail-user.json"; then fail "a regular user was sent the provider error text"; fi
+# Nothing is stored as a reply for any of the three: the transcripts hold the failure as an event, and no empty assistant entry.
+TEMP_RUNTIME="${TEMP_RUNTIME}" node -e '
+const fs = require("fs"), path = require("path");
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+walk(process.env.TEMP_RUNTIME);
+let failed = 0; const empty = [];
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+  if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+  if (typeof e.sessionKey !== "string" || !/conv-stream-8|conv-fail-/.test(e.sessionKey)) continue;
+  if (e.role === "assistant" && !String(e.text ?? "").trim()) empty.push(e.sessionKey);
+  if (e.role === "event" && e.metadata && e.metadata.event === "routing_failed" && /the model call failed/.test(String(e.text))) failed += 1;
+}
+if (empty.length) { console.error("an empty assistant reply was stored for " + empty.join(", ")); process.exit(1); }
+if (failed !== 3) { console.error(failed + " of the 3 failed turns are recorded as failures"); process.exit(1); }
+' || fail "a turn whose model never answered is stored as a failure"
 rm "${STUB_FLAGS}/always-500"
 
 # The model call breaks once and its retry succeeds: the start the retry repeats is not shown twice,
