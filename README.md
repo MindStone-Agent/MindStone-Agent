@@ -120,7 +120,7 @@ Bounds and what remains untested for these three: `docs/operations/LOCAL_MODELS.
 
 ### Install everything (Docker)
 
-The gateway, the web Console and its database, all in Docker. You need only Docker with Compose v2 or newer (Docker Desktop on macOS or Windows; Docker Engine on Linux):
+The gateway, the web Console and its database, all in Docker. You need Docker with Compose v2 or newer (Docker Desktop on macOS or Windows; Docker Engine on Linux), and `git`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | bash
@@ -189,7 +189,7 @@ The commands below assume the default install folder `~/.mindstone-stack` and th
 
 #### A0. Requirements
 
-- macOS or Linux (arm64 or x86_64), with `curl`. For Windows, see [A6](#a6-windows-powershell).
+- macOS or Linux (arm64 or x86_64), with `curl` and `git`. For Windows, see [A6](#a6-windows-powershell).
 - Docker with Compose v2 or newer: Docker Desktop on macOS, or Docker Engine with the Compose plugin on Linux. Docker must be running.
 - About 10 GB of free disk space for the images. The first build takes 10 to 20 minutes.
 - Your user can run Docker. On Linux, that means being in the `docker` group (`sudo usermod -aG docker $USER`, then log in again). Don't run the installer with `sudo`: it would install into root's home, with root's ids.
@@ -222,7 +222,7 @@ The Console makes only its first account an admin. When it already has accounts,
 
 Options go after `bash -s --`:
 - `--dir <path>`: the install folder. It must be new, empty, or an earlier stack install (it carries a `.mindstone-stack` marker file). The installer resolves the path physically first (following `..` and any symlinked parent, as `/tmp` is on macOS), then refuses any other folder, a symlink given as the folder itself, your home folder, and any folder that contains it.
-- `--ref <git ref>` and `--console-ref <git ref>`: the MindStone-Agent and Console versions to build, `main` by default.
+- `--ref <git ref>` and `--console-ref <git ref>`: the MindStone-Agent and Console versions to build, `main` by default: a branch, a tag or a full commit. The Console is fetched at its ref as a shallow clone into `console-src` in the install folder and built from there; the installer prints the commit and keeps it in `.env` as `CONSOLE_COMMIT`. Each run fetches it again at the ref it is given.
 - `--source <path>` and `--console-source <path>`: build from local checkouts instead, such as a fork or a private copy cloned with your own credentials. The compose file and the Console's config come from the checkouts too, and `.env` keeps both paths for later runs; `--from-github` goes back to GitHub. To serve the stack to other people (HTTPS, accounts, branding, a cloud provider), see [docs/operations/STACK_DEPLOYMENT.md](docs/operations/STACK_DEPLOYMENT.md).
 - `--admin-name <name>`.
 - `--with-ollama` runs Ollama in the stack too, and `--without-ollama` goes back to Ollama on this machine. If you switch after setup is done, also change the Ollama provider's address in the Console (Settings, **Your setup**, model provider): chat keeps the address it was set up with, while memory follows the new one.

@@ -15,6 +15,10 @@ MSA_REPO="MindStone-Agent/MindStone-Agent"
 CONSOLE_REPO="MindStone-Agent/mindstone-console"
 RAW_MSA="https://raw.githubusercontent.com/${MSA_REPO}"
 RAW_CONSOLE="https://raw.githubusercontent.com/${CONSOLE_REPO}"
+CONSOLE_GIT_URL="https://github.com/${CONSOLE_REPO}.git"
+# The Console is built from a local shallow clone at the pinned ref (#174), so Docker applies the
+# Console's .dockerignore (it doesn't to a git-URL build context). It lives in the install folder.
+CONSOLE_CLONE_NAME="console-src"
 # The MindStone-Agent checkout this script sits in, when it is run from one
 # (empty for curl | bash).
 SCRIPT_CHECKOUT=""
@@ -235,6 +239,36 @@ check_source() {
   printf '%s' "${dir}"
 }
 
+# A ref the Console is cloned at: the refs the installer accepts, and nothing git would read as an
+# option or a range. A commit can be given in full (40 hex).
+valid_clone_ref() {
+  local ref="$1"
+  [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ && "${ref}" != -* && "${ref}" != */ && "${ref}" != *..* && "${ref}" != *//* && "${ref}" != *.lock && "${ref}" != *@\{* ]] || return 1
+  [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || git check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
+}
+
+# A shallow clone of the Console at the ref, into the install folder, replacing the one an earlier
+# run made. Prints the commit it is at.
+clone_console() {
+  local ref="$1" dir="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}" next="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}.new" commit
+  valid_clone_ref "${ref}" || fail "Not a git ref the Console can be cloned at: ${ref}"
+  rm -rf "${next}"
+  git init -q "${next}" || fail "git could not make ${next}."
+  # No prompt for a password, no credential helper: the Console's repository is public.
+  if ! GIT_TERMINAL_PROMPT=0 git -C "${next}" -c credential.helper= fetch -q --depth 1 --no-tags "${CONSOLE_GIT_URL}" "${ref}" 2>"${next}.err"; then
+    local why; why="$(tail -n 2 "${next}.err" 2>/dev/null | tr '\n' ' ')"
+    rm -rf "${next}" "${next}.err"
+    fail "The Console could not be fetched from ${CONSOLE_GIT_URL} at ${ref}. ${why}"
+  fi
+  rm -f "${next}.err"
+  git -C "${next}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || { rm -rf "${next}"; fail "The Console at ${ref} could not be checked out."; }
+  commit="$(git -C "${next}" rev-parse HEAD)"
+  [[ -f "${next}/Dockerfile" && -f "${next}/mindstone/librechat.yaml" && -f "${next}/mindstone/.env.example" ]] || { rm -rf "${next}"; fail "The Console at ${ref} is not a MindStone Console checkout (no Dockerfile or mindstone/ files)."; }
+  rm -rf "${dir}"
+  mv "${next}" "${dir}"
+  printf '%s' "${commit}"
+}
+
 # How a local checkout is shown: its path, commit and whether it has local changes.
 describe_source() {
   local commit
@@ -293,7 +327,7 @@ print_delete_commands() {
 To delete the stack's data as well, which can't be undone:
   docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
-  cd "${INSTALL_DIR}" && rm -rf data && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
+  cd "${INSTALL_DIR}" && rm -rf data ${CONSOLE_CLONE_NAME} && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)
 MSG
 }
@@ -426,6 +460,7 @@ MSG
     warn "Running as root: the stack would be installed for root (in its home folder, with its ids). If that's because of curl | sudo bash, stop and add your user to the docker group instead."
   fi
   command -v curl >/dev/null 2>&1 || fail "curl is required."
+  command -v git >/dev/null 2>&1 || [[ -n "${arg_console_source}" ]] || fail "git is required (the Console is cloned at its ref and built locally). Install git, or give a Console checkout with --console-source."
   command -v docker >/dev/null 2>&1 || fail "Docker is required: install Docker Desktop (macOS) or Docker Engine (Linux), then run this again."
   if ! docker info >/dev/null 2>&1; then
     fail "Docker isn't reachable (docker info failed). Start Docker. On Linux, if Docker is running, your user may not be in the docker group: run 'sudo usermod -aG docker \$USER', log out and back in, then run this again. Don't run this installer with sudo: it would install into root's home with root's ids."
@@ -468,6 +503,8 @@ MSG
     CONSOLE_SOURCE="$(setting CONSOLE_BUILD_CONTEXT "${arg_console_source}" "" "")"
     [[ -n "${arg_source}" || "${MINDSTONE_SOURCE}" == /* ]] || MINDSTONE_SOURCE=""
     [[ -n "${arg_console_source}" || "${CONSOLE_SOURCE}" == /* ]] || CONSOLE_SOURCE=""
+    # The clone an earlier run made (#174) is the installer's own, cloned again at the ref each run.
+    [[ -n "${arg_console_source}" || "${CONSOLE_SOURCE}" != "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}" ]] || CONSOLE_SOURCE=""
   fi
   local msa_flag="--source" console_flag="--console-source"
   [[ -n "${arg_source}" ]] || msa_flag="MINDSTONE_BUILD_CONTEXT in ${ENV_FILE} (from an earlier run; --from-github clears it):"
@@ -479,7 +516,11 @@ MSG
   if [[ "${from_github}" != "1" ]]; then
     [[ -n "${MINDSTONE_SOURCE}" ]] || msa_other_context="$(env_get "${ENV_FILE}" MINDSTONE_BUILD_CONTEXT)"
     [[ -n "${CONSOLE_SOURCE}" ]] || console_other_context="$(env_get "${ENV_FILE}" CONSOLE_BUILD_CONTEXT)"
+    [[ "${console_other_context}" != "${INSTALL_DIR}/${CONSOLE_CLONE_NAME}" ]] || console_other_context=""
   fi
+  # No checkout and no build context of your own: the Console is cloned at its ref (#174).
+  local console_clone=0
+  [[ -n "${CONSOLE_SOURCE}" || -n "${console_other_context}" ]] || console_clone=1
   MINDSTONE_GATEWAY_PORT="$(setting MINDSTONE_GATEWAY_PORT "" MINDSTONE_GATEWAY_PORT 19789)"
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
   local profiles ollama_url
@@ -573,7 +614,7 @@ MSG
   elif [[ -n "${console_other_context}" ]]; then
     log "MindStone Console:  built from ${console_other_context} (CONSOLE_BUILD_CONTEXT in .env); files from github.com/${CONSOLE_REPO} at ${CONSOLE_REF}"
   else
-    log "MindStone Console:  github.com/${CONSOLE_REPO} at ${CONSOLE_REF}"
+    log "MindStone Console:  github.com/${CONSOLE_REPO} at ${CONSOLE_REF} (a shallow clone in ${INSTALL_DIR}/${CONSOLE_CLONE_NAME}, built there)"
   fi
   # Run from a checkout (a fork, say) without --source: say it isn't what gets built.
   if [[ -z "${MINDSTONE_SOURCE}" && -z "${msa_other_context}" && -n "${SCRIPT_CHECKOUT}" ]]; then
@@ -608,10 +649,19 @@ MSG
   elif [[ "${from_github}" == "1" ]]; then
     env_unset "${ENV_FILE}" MINDSTONE_BUILD_CONTEXT
   fi
-  if [[ -n "${CONSOLE_SOURCE}" ]]; then
+  local console_commit=""
+  if [[ "${console_clone}" == "1" ]]; then
+    log "Cloning the Console at ${CONSOLE_REF}..."
+    console_commit="$(clone_console "${CONSOLE_REF}")"
+    log "MindStone Console:  commit ${console_commit}"
+    env_set "${ENV_FILE}" CONSOLE_BUILD_CONTEXT <<<"${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
+    env_set "${ENV_FILE}" CONSOLE_COMMIT <<<"${console_commit}"
+  elif [[ -n "${CONSOLE_SOURCE}" ]]; then
     env_set "${ENV_FILE}" CONSOLE_BUILD_CONTEXT <<<"${CONSOLE_SOURCE}"
+    env_unset "${ENV_FILE}" CONSOLE_COMMIT
   elif [[ "${from_github}" == "1" ]]; then
     env_unset "${ENV_FILE}" CONSOLE_BUILD_CONTEXT
+    env_unset "${ENV_FILE}" CONSOLE_COMMIT
   fi
   env_set "${ENV_FILE}" UID <<<"$(id -u)"
   env_set "${ENV_FILE}" GID <<<"$(id -g)"
@@ -626,6 +676,7 @@ MSG
   local msa_files="${RAW_MSA}/${MINDSTONE_REF}" console_files="${RAW_CONSOLE}/${CONSOLE_REF}"
   [[ -z "${MINDSTONE_SOURCE}" ]] || msa_files="${MINDSTONE_SOURCE}"
   [[ -z "${CONSOLE_SOURCE}" ]] || console_files="${CONSOLE_SOURCE}"
+  [[ "${console_clone}" != "1" ]] || console_files="${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
   log "Getting the stack's files..."
   download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
