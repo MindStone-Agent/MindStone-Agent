@@ -112,9 +112,9 @@ PowerPoint would fetch when a deck is opened; embed it instead. Ordinary web lin
 
 A deck's file properties are its own: author and last editor "MindStone", the deck's title, and
 the time it was built. The master's author, dates, preview picture, company, slide titles, custom
-properties (sensitivity labels among them), change and revision history, and the list of people
-who edited or commented on it do not carry over. With `keep_template_slides`, the kept slides'
-comments stay, and so does the list of their authors. If the master's notes page has no text area, speaker notes have nowhere to go and
+properties and sensitivity labels, change and revision history, and the list of people who edited
+or commented on it do not carry over. With `keep_template_slides`, comments on the kept slides
+stay, and when there are any, so does the master's list of comment authors. If the master's notes page has no text area, speaker notes have nowhere to go and
 are left out.
 
 The folder is mounted read-only. The service checks it when it starts, by building a test deck of

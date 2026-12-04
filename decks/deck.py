@@ -85,15 +85,22 @@ def load_brand(folder: str | None) -> Brand:
         return Brand()
     path = os.path.join(folder, "brand.json")
     # A folder the service can't list or enter would look empty, and the decks would quietly be plain.
-    # Only a folder or brand.json that is really not there means no brand.
+    # Only a folder or brand.json that is really not there means no brand: lstat, so a brand.json
+    # link that points nowhere inside the container counts as there, and is refused below.
     try:
+        if os.path.exists(folder) and not os.path.isdir(folder):
+            raise DeckError("the brand folder is a file, not a folder")
         if os.path.isdir(folder):
             os.listdir(folder)
-        os.stat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return Brand()
     except OSError:
         raise DeckError("the brand folder or brand.json can't be read by the service: it runs as uid 1000, and needs to read and enter the folder") from None
+    try:
+        os.stat(path)
+    except OSError:
+        raise DeckError("brand.json is a link the service can't follow: inside the container only the brand folder is mounted, so put the file itself there") from None
     if not os.path.isfile(path):
         raise DeckError("brand.json is not a file")
     with open(path, "r", encoding="utf-8") as handle:
@@ -231,6 +238,10 @@ HISTORY_RELS = {
     "http://schemas.microsoft.com/office/2015/10/relationships/revisionInfo",
 }
 AUTHOR_RELS = {RT.COMMENT_AUTHORS, "http://schemas.microsoft.com/office/2018/10/relationships/authors"}
+#: A slide's comments, old and new style: when a kept slide has some, the author lists stay for them.
+COMMENT_RELS = {RT.COMMENTS, "http://schemas.microsoft.com/office/2018/10/relationships/comments"}
+#: A sensitivity label stored as its own part (docMetadata/LabelInfo.xml).
+LABEL_REL = "http://schemas.microsoft.com/office/2020/02/relationships/classificationlabels"
 
 #: What a deck says about itself: nothing of the template's or python-pptx's own history.
 APP_PROPERTIES = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
@@ -250,13 +261,14 @@ def _fresh_metadata(prs, title: str, kept_slides: bool = False) -> None:
         props._element.remove(printed)
     package = prs.part.package
     for rid, rel in list(package._rels.items()):
-        if rel.reltype in (RT.THUMBNAIL, RT.CUSTOM_PROPERTIES):
-            # A picture of the template's first slide, shown in file previews; the template's custom fields.
+        if rel.reltype in (RT.THUMBNAIL, RT.CUSTOM_PROPERTIES, LABEL_REL):
+            # A picture of the template's first slide, shown in file previews; its custom fields; its label.
             package._rels.pop(rid)
         elif rel.reltype == RT.EXTENDED_PROPERTIES:
             # app.xml lists the template's slide titles, its company and its manager.
             rel.target_part._blob = APP_PROPERTIES
-    drop = HISTORY_RELS if kept_slides else HISTORY_RELS | AUTHOR_RELS
+    commented = kept_slides and any(rel.reltype in COMMENT_RELS for slide in prs.slides for rel in slide.part.rels.values())
+    drop = HISTORY_RELS if commented else HISTORY_RELS | AUTHOR_RELS
     for rid, rel in list(prs.part.rels.items()):
         if not rel.is_external and rel.reltype in drop:
             prs.part.rels.pop(rid)

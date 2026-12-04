@@ -343,6 +343,7 @@ attach(history.part, "/ppt/changesInfos/changesInfo1.xml", "application/vnd.ms-p
 attach(history.part, "/ppt/revisionInfo.xml", "application/vnd.ms-powerpoint.revisioninfo+xml", "http://schemas.microsoft.com/office/2015/10/relationships/revisionInfo", "REVISION-MARK")
 attach(history.part, "/customXml/item1.xml", "application/xml", RT.CUSTOM_XML, "LIBRARY-MARK")
 attach(history.part.package, "/docProps/custom.xml", "application/vnd.openxmlformats-officedocument.custom-properties+xml", RT.CUSTOM_PROPERTIES, "MSIP_Label_TEMPLATE")
+attach(history.part.package, "/docMetadata/LabelInfo.xml", "application/vnd.ms-office.classificationlabels+xml", "http://schemas.microsoft.com/office/2020/02/relationships/classificationlabels", "LABELINFO-MARK")
 history.core_properties.last_printed = __import__("datetime").datetime(2019, 1, 1)
 history.save(os.path.join(folder, "history.pptx"))
 with zipfile.ZipFile(os.path.join(folder, "history.pptx")) as source:
@@ -351,11 +352,34 @@ for keep in (False, True):
     json.dump({"template": "history.pptx", "keep_template_slides": keep}, open(os.path.join(folder, "brand.json"), "w"))
     made, _ = deck.build(one(bullets=["x"]), deck.load_brand(folder))
     archive = zipfile.ZipFile(io.BytesIO(made)); everything = b"".join(archive.read(n) for n in archive.namelist())
-    gone = [b"CHANGES-PERSON", b"REVISION-MARK", b"LIBRARY-MARK", b"MSIP_Label_TEMPLATE"] + ([] if keep else [b"AUTHOR-PERSON", b"COMMENT-PERSON"])
+    # No kept slide has a comment, so the author lists go even with the slides kept.
+    gone = [b"CHANGES-PERSON", b"REVISION-MARK", b"LIBRARY-MARK", b"MSIP_Label_TEMPLATE", b"LABELINFO-MARK", b"AUTHOR-PERSON", b"COMMENT-PERSON"]
     for marker in gone:
         if marker in everything: bad.append(f"history master, keep={keep}: {marker.decode()} is in the deck")
     if b"lastPrinted" in archive.read("docProps/core.xml"): bad.append(f"history master, keep={keep}: the master's last-printed date is in the deck")
     for problem in dangling(made): bad.append(f"history master, keep={keep}: a reference to a part that is gone: {problem}")
+# A kept slide with a comment keeps the comment and the author list it names; dropped, both go.
+commented = Presentation(os.path.join(folder, "history.pptx"))
+comment_part = Part(PackURI("/ppt/comments/comment1.xml"), "application/vnd.openxmlformats-officedocument.presentationml.comments+xml", commented.part.package, b'<?xml version="1.0" encoding="UTF-8"?><p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cm authorId="0" dt="2020-01-01T00:00:00" idx="1"><p:pos x="10" y="10"/><p:text>KEPT-COMMENT</p:text></p:cm></p:cmLst>')
+commented.slides[0].part.relate_to(comment_part, RT.COMMENTS)
+commented.save(os.path.join(folder, "commented.pptx"))
+for keep in (False, True):
+    json.dump({"template": "commented.pptx", "keep_template_slides": keep}, open(os.path.join(folder, "brand.json"), "w"))
+    made, _ = deck.build(one(bullets=["x"]), deck.load_brand(folder))
+    everything = b"".join(zipfile.ZipFile(io.BytesIO(made)).read(n) for n in zipfile.ZipFile(io.BytesIO(made)).namelist())
+    if keep and not (b"KEPT-COMMENT" in everything and b"COMMENT-PERSON" in everything): bad.append("commented master, kept: the kept slide's comment or its author list is gone")
+    if not keep and (b"KEPT-COMMENT" in everything or b"COMMENT-PERSON" in everything or b"AUTHOR-PERSON" in everything): bad.append("commented master, dropped: a comment or an author list is in the deck")
+    for problem in dangling(made): bad.append(f"commented master, keep={keep}: a reference to a part that is gone: {problem}")
+# A brand.json that is a link pointing nowhere inside the container stops the start; so does a brand path that is a file.
+linked_folder = os.environ["BRAND_DIR"] + "-dangling"; os.makedirs(linked_folder)
+os.symlink("/nowhere/brand.json", os.path.join(linked_folder, "brand.json"))
+try: deck.load_brand(linked_folder); bad.append("a brand.json link that points nowhere was taken as no brand")
+except deck.DeckError as error:
+    if "link the service can't follow" not in str(error): bad.append(f"a dangling brand.json link: {error!r}")
+not_a_folder = os.environ["BRAND_DIR"] + "-file"; open(not_a_folder, "w").write("{}")
+try: deck.load_brand(not_a_folder); bad.append("a brand path that is a file was accepted")
+except deck.DeckError as error:
+    if "is a file, not a folder" not in str(error): bad.append(f"a brand path that is a file: {error!r}")
 # A brand folder that can be listed but not entered (a common chmod -R 644) stops the start too.
 listable = os.environ["BRAND_DIR"] + "-listable"; os.makedirs(listable); open(os.path.join(listable, "brand.json"), "w").write("{}"); os.chmod(listable, 0o644)
 try:
