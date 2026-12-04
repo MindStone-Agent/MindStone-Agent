@@ -143,6 +143,11 @@ export function mcpSchemaHash(description: string, inputSchema: unknown): string
   return createHash("sha256").update(JSON.stringify([description, stable(inputSchema)])).digest("hex");
 }
 
+/** A server's description of a tool as it is pinned: control characters out, cut to the limit. The rest is the server's own words. */
+export function mcpPinnedDescription(description: string | undefined): string {
+  return (description ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").slice(0, MCP_MAX_DESCRIPTION_CHARS);
+}
+
 /**
  * What allowing a tool pins. Refused: a name or schema outside the limits,
  * and a name that would collide, once sanitized, with a tool already allowed
@@ -168,8 +173,7 @@ export function pinMcpTool(input: {
       }
     }
   }
-  // Control characters out of the text the model will read; the rest is the server's own words.
-  const description = (tool.description ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").slice(0, MCP_MAX_DESCRIPTION_CHARS);
+  const description = mcpPinnedDescription(tool.description);
   return {
     name: tool.name,
     agentName,
