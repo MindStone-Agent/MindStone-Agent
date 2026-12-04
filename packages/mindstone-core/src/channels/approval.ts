@@ -684,8 +684,15 @@ function splitProposalBlocks(replyText: string): { text: string; blocks: Array<{
  *
  * A reply written in several parts (text, a tool call, more text) is the
  * parts, each trimmed, with an empty line between: `segmentBreak()`. A part
- * whose model call failed is written again when the call is retried; the
- * start of the retry that repeats what was already shown is not shown twice.
+ * whose model call broke off stays in the reply. When the call is retried and
+ * the retry starts with the same text, that start is not written twice: the
+ * retry carries on from where the broken-off part stopped. A retry that says
+ * something else is a part of its own after it.
+ *
+ * `raw` is the reply so far before proposal blocks are taken out. Feeding the
+ * finished messages of a turn through a filter, one `push` and one
+ * `segmentBreak` each, gives the same reply the live text gave: that is how
+ * the stored reply is made to be what was shown.
  */
 export class ReplyStreamFilter {
   /** The reply so far, before proposal blocks are taken out. */
@@ -753,9 +760,17 @@ export class ReplyStreamFilter {
    * the same part again.
    */
   segmentBreak(options: { failed?: boolean } = {}): void {
+    // A message with no text changes nothing: what a broken-off part is waiting to have repeated stays.
+    if (!this.#partHasText && !this.#repeated) return;
+    // A retry that finished while still repeating the broken-off part is shorter than it: a part of its own.
+    if (this.#repeated && !options.failed) {
+      this.#raw += `${this.#join}${this.#repeated}`;
+      this.#partHasText = true;
+      this.#partStart = this.#raw.length - this.#repeated.length;
+    }
     this.#raw = this.#raw.replace(/\s+$/, "");
     if (this.#settledChars > this.#raw.length) this.#resettle();
-    // A retry that was still repeating ended early: nothing of it was new.
+    // A retry that broke off while still repeating added nothing new.
     this.#repeated = "";
     // A retry that failed while still repeating leaves the same text to be repeated by the next one.
     this.#repeat = options.failed ? (this.#partHasText ? this.#raw.slice(this.#partStart) : this.#repeat) : "";
@@ -771,7 +786,9 @@ export class ReplyStreamFilter {
     const final = finalText.replace(/^\s+/, "");
     if (!final.startsWith(this.#shown)) {
       this.diverged = true;
-      return "";
+      // What was shown isn't the start of the stored reply. The filter's own text is still shown to its end,
+      // so a reply is never left cut off.
+      return this.#show(splitProposalBlocks(this.#raw).text.trim());
     }
     const rest = final.slice(this.#shown.length);
     this.#shown = final;
@@ -781,6 +798,11 @@ export class ReplyStreamFilter {
   /** Everything shown so far. */
   get shown(): string {
     return this.#shown;
+  }
+
+  /** The reply so far, before proposal blocks are taken out: parts trimmed, an empty line between. */
+  get raw(): string {
+    return this.#raw.replace(/\s+$/, "");
   }
 
   #show(candidate: string): string {
@@ -801,15 +823,23 @@ export class ReplyStreamFilter {
     const lines = this.#raw.slice(this.#settledChars).split("\n");
     // The last element is the line still being written.
     const complete = lines.length - 1;
+    // The complete lines, read the way splitProposalBlocks reads them: a proposal fence opened after
+    // text on a line becomes two lines when the walk reaches it. `source` says which line each came from.
+    const work = lines.slice(0, complete);
+    const source = work.map((_, index) => index);
     let i = 0;
-    let tail = "";
+    // The walk stopped at a fence that isn't closed yet; `plain`: an ordinary one.
     let open = false;
-    while (i < complete) {
-      const line = lines[i]!;
+    let plain = false;
+    while (i < work.length) {
+      const line = work[i]!;
       const inline = PROPOSAL_INLINE_OPENER.exec(line);
-      // A proposal fence opened after text on the same line: only the text before it can be settled.
-      const fenceLine = inline ? inline[2]! : line;
-      const opener = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(fenceLine);
+      if (inline) {
+        work.splice(i, 1, inline[1]!, inline[2]!);
+        source.splice(i, 1, source[i]!, source[i]!);
+        continue;
+      }
+      const opener = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(line);
       if (!opener || (opener[1]![0] === "`" && opener[2]!.includes("`"))) {
         i += 1;
         continue;
@@ -817,36 +847,43 @@ export class ReplyStreamFilter {
       const marker = opener[1]!;
       const bare = !opener[2]!.trim() && marker === "```";
       // A bare fence may name its kind on the next line, which isn't complete yet.
-      if (bare && i + 1 >= complete) {
+      if (bare && i + 1 >= work.length) {
         open = true;
         break;
       }
-      const kindOnNextLine = bare ? PROPOSAL_INFO.exec(lines[i + 1]!.trim())?.[1] : undefined;
+      const kindOnNextLine = bare ? PROPOSAL_INFO.exec(work[i + 1]!.trim())?.[1] : undefined;
       const kind = PROPOSAL_INFO.exec(opener[2]!.trim())?.[1] ?? kindOnNextLine;
       const bodyStart = kindOnNextLine && !PROPOSAL_INFO.test(opener[2]!.trim()) ? i + 2 : i + 1;
       const close = new RegExp(`^ {0,3}\\${marker[0]}{${marker.length},}[ \\t\\r]*$`);
       const closesInline = (text: string) => kind !== undefined && marker === "```" && /\S[ \t]*```[ \t]*\r?$/.test(text);
       let j = bodyStart;
-      while (j < complete && !close.test(lines[j]!) && !closesInline(lines[j]!)) j += 1;
-      if (j < complete) {
+      while (j < work.length && !close.test(work[j]!) && !closesInline(work[j]!)) j += 1;
+      if (j < work.length) {
         i = j + 1;
         continue;
       }
       // Not closed yet. An ordinary fence is text whether or not it closes, so it is let through as written.
-      if (!kind && !inline) tail = lines.slice(i).join("\n");
-      else if (inline) tail = inline[1]!;
       open = true;
+      plain = !kind;
       break;
     }
-    if (i > 0) {
-      const settled = lines.slice(0, i);
-      this.#settledText += `${splitProposalBlocks(settled.join("\n")).text}\n`;
-      this.#settledChars += settled.join("\n").length + 1;
+    // Only whole lines of the reply are settled: text split off the front of the line the walk stopped in stays unsettled.
+    let settleTo = i;
+    while (settleTo > 0 && settleTo < work.length && source[settleTo] === source[settleTo - 1]) settleTo -= 1;
+    if (settleTo > 0) {
+      const sourceLines = settleTo < work.length ? source[settleTo]! : complete;
+      this.#settledText += `${splitProposalBlocks(work.slice(0, settleTo).join("\n")).text}\n`;
+      this.#settledChars += lines.slice(0, sourceLines).join("\n").length + 1;
     }
-    if (!open) {
+    let tail: string;
+    if (open) {
+      // Text before the unclosed fence on its own line; then, for an ordinary fence, everything in it so far.
+      const before = work.slice(settleTo, i);
+      tail = (plain ? [...before, ...work.slice(i), lines[complete]!] : before).join("\n");
+    } else {
       const partial = lines[complete]!;
       // A line that may yet open a fence is held whole; otherwise a tail that may yet open a proposal fence is.
-      if (!/^ {0,3}(?:[`~]| *$)/.test(partial)) tail = partial.replace(/[ \t]*`{1,3}[a-z-]{0,40}[ \t]*$/, "");
+      tail = /^ {0,3}(?:[`~]| *$)/.test(partial) ? "" : partial.replace(/[ \t]*`{1,3}[a-z-]{0,40}[ \t\r]*$/, "");
     }
     return `${this.#settledText}${tail}`.trim();
   }

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { neutralizeProviderPayload } from "@mindstone-agent/core";
+import { ReplyStreamFilter, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -273,8 +273,8 @@ type PiSessionEventCapture = {
   events: PiSessionEventSummary[];
   eventCounts: Record<string, number>;
   assistantTexts: string[];
-  /** Each finished assistant message's text, trimmed, in order (empty ones left out). */
-  completedAssistantTexts: string[];
+  /** Each assistant message that ended with text, in order; `brokeOff`: its model call failed or was aborted. */
+  assistantMessages: Array<{ text: string; brokeOff: boolean }>;
   lastAssistantText?: string;
   /**
    * The text of the latest assistant message seen, empty when that message
@@ -748,7 +748,8 @@ function textDeltaFromAssistantStreamEvent(value: unknown): string | undefined {
   const input = record(value);
   if (!input) return undefined;
   if (input.type !== "text_delta") return undefined;
-  return stringValue(input.delta);
+  // As the model sent it: a delta that is only a line break or a space is text too (#209).
+  return typeof input.delta === "string" && input.delta ? input.delta : undefined;
 }
 
 function assistantStreamEventSummary(value: unknown): Partial<PiSessionEventSummary> {
@@ -799,9 +800,21 @@ export const PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY = "__mindstoneFinalTextOnly
  */
 export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
 
-/** Every finished assistant message's text, joined by an empty line; undefined when there is none. */
-export function piSessionAllText(capture: Pick<PiSessionEventCapture, "completedAssistantTexts">): string | undefined {
-  return capture.completedAssistantTexts.length ? capture.completedAssistantTexts.join("\n\n") : undefined;
+/**
+ * The reply as it was shown while it was written: every assistant message's
+ * text in order, an empty line between. A message whose model call broke off
+ * stays, and a retry that starts with the same text carries on from it rather
+ * than repeating it (`ReplyStreamFilter` decides, as it did for the live
+ * text). Undefined when no message had text.
+ */
+export function piSessionAllText(capture: Pick<PiSessionEventCapture, "assistantMessages">): string | undefined {
+  if (capture.assistantMessages.length === 0) return undefined;
+  const reply = new ReplyStreamFilter();
+  for (const message of capture.assistantMessages) {
+    reply.push(message.text);
+    reply.segmentBreak({ failed: message.brokeOff });
+  }
+  return reply.raw || undefined;
 }
 
 /**
@@ -865,7 +878,7 @@ function piSessionEventCallbackFromMetadata(metadata: Record<string, unknown> | 
 }
 
 export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEventCapture; record: (event: PiAgentEvent) => PiSessionEventSummary } {
-  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], completedAssistantTexts: [] };
+  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
     if (message?.role !== "assistant") return;
     const text = textFromContent(message.content).trim();
@@ -884,10 +897,8 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
       if (capture.events.length > limit) capture.events.splice(0, capture.events.length - limit);
       rememberAssistantText(event.message);
       if (type === "message_end" && event.message?.role === "assistant") {
-        // A message whose model call broke off is not part of the reply: a retry writes it again.
-        const brokeOff = summary.stopReason === "error" || summary.stopReason === "aborted";
         const finished = textFromContent(event.message.content).trim();
-        if (finished && !brokeOff) capture.completedAssistantTexts.push(finished);
+        if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));

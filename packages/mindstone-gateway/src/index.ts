@@ -479,24 +479,29 @@ async function runGatewayRunner(input: {
   }
   const streamEvents: AgentRunStreamEvent[] = [];
   let route: AgentRunResult | undefined;
-  // One of the model's messages has text so far: a second text block in it starts on a new line, as its stored text does.
+  // One of the model's messages has text so far, and another text block has started in it: that
+  // block's first text starts on a new line, as the message's stored text does.
   let textInMessage = false;
+  let newBlock = false;
   for await (const event of input.runner.stream(input.runInput)) {
     if (input.streamOptions.persistTranscriptEvents) streamEvents.push(event);
     if (event.type === "run_completed") route = event.result;
     if (!input.onReplyStream) continue;
     if (event.type === "text_delta") {
       if (!event.text) continue;
+      input.onReplyStream({ type: "text", text: newBlock ? `\n${event.text}` : event.text });
       textInMessage = true;
-      input.onReplyStream({ type: "text", text: event.text });
+      newBlock = false;
     } else if (event.type === "substrate_event") {
       const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown };
       if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
         textInMessage = false;
+        newBlock = false;
         // failed: the model call broke off. It may be retried, and then writes the message again.
         input.onReplyStream({ type: "break", failed: substrate.stopReason === "error" || substrate.stopReason === "aborted" });
       } else if (substrate.type === "message_update" && substrate.assistantStreamEventType === "text_start" && textInMessage) {
-        input.onReplyStream({ type: "text", text: "\n" });
+        // Only once that block has text: an empty block adds nothing to the stored text either.
+        newBlock = true;
       }
     }
   }
@@ -5704,8 +5709,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       throw error;
     }
     if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
-    if (live && routed.routed && routed.status === 200 && endedOnFailure && live.started) {
-      // The route finished, but its last model call broke off: what was shown is not the whole answer.
+    if (live && routed.routed && routed.status === 200 && endedOnFailure) {
+      // The route finished, but its last model call broke off: what was shown is not the whole answer,
+      // and when nothing was shown the line alone says why the reply is empty.
       failStream();
       return;
     }
