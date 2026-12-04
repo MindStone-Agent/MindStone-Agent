@@ -96,6 +96,9 @@ services:
       - ./console.env:/app/.env:ro
       - ./librechat.yaml:/app/librechat.yaml:ro
       - ./data/uploads:/app/uploads
+      # Chat images. The image's own folder belongs to its node user, and the
+      # Console runs as UID:GID, so it must be a folder the stack's user owns.
+      - ./data/images:/app/client/public/images
       - ./data/logs:/app/logs
       - console-data:/app/data
 

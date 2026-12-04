@@ -1045,7 +1045,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Exit-Install "The compose.yml of MindStone-Agent $agentGitRef predates install-stack.ps1 (it has no MINDSTONE_MONGO_DATA). Install a newer ref with -Ref."
         }
         $dataDir = [IO.Path]::Combine($S.InstallDir, 'data')
-        foreach ($sub in @('uploads', 'logs')) { [void][IO.Directory]::CreateDirectory([IO.Path]::Combine($dataDir, $sub)) }
+        foreach ($sub in @('uploads', 'images', 'logs')) { [void][IO.Directory]::CreateDirectory([IO.Path]::Combine($dataDir, $sub)) }
         if (-not $mongoInVolume) { [void][IO.Directory]::CreateDirectory([IO.Path]::Combine($dataDir, 'mongo')) }
         if ([IO.File]::Exists([IO.Path]::Combine($S.InstallDir, 'compose.override.yml'))) {
             Write-InstallLog 'Using your compose.override.yml.'

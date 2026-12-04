@@ -630,7 +630,7 @@ MSG
   download "${msa_files}/deploy/docker/compose.yml" "${INSTALL_DIR}/compose.yml"
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
-  mkdir -p "${INSTALL_DIR}/data/mongo" "${INSTALL_DIR}/data/uploads" "${INSTALL_DIR}/data/logs"
+  mkdir -p "${INSTALL_DIR}/data/mongo" "${INSTALL_DIR}/data/uploads" "${INSTALL_DIR}/data/images" "${INSTALL_DIR}/data/logs"
   if [[ -f "${INSTALL_DIR}/compose.override.yml" ]]; then
     log "Using your compose.override.yml."
   fi
