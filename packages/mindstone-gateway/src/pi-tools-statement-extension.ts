@@ -9,23 +9,37 @@
  * for one it wasn't given.
  *
  * So, just before the agent starts, the prompt gets one section that names
- * exactly the tools of this turn, read from the session itself. A turn with
- * none also gets a plain preamble in place of the coding-agent one, which
+ * exactly the tools of this turn, read from the session itself, and the two
+ * sentences of Pi's prompt that say otherwise are taken out. A turn with no
+ * tools also gets a plain preamble in place of the coding-agent one (which
  * drops Pi's tool, rule and documentation sections: they describe things the
- * turn can't do.
+ * turn can't do) and is not told the working directory.
+ *
+ * The handler returns the whole prompt, so it has the last word even when an
+ * extension that ran before it (the MindStone adapter, with its identity and
+ * recall text) already replaced the prompt with its own rendering.
  */
 export type MindStonePiToolsStatementApi = {
-  on(event: "before_agent_start", handler: (event: MindStonePiBeforeAgentStartEvent) => unknown): void;
+  on(event: "before_agent_start", handler: (event: MindStonePiBeforeAgentStartEvent) => { systemPrompt: string } | undefined): void;
   getActiveTools?(): string[];
 };
 
 export type MindStonePiBeforeAgentStartEvent = {
   type: "before_agent_start";
+  /** The prompt as it stands now: rendered from systemPromptOptions, or an earlier handler's replacement. */
+  readonly systemPrompt: string;
   systemPromptOptions: {
     customPrompt?: string;
+    /** Set when an earlier handler replaced the whole prompt. */
+    forceSystemPrompt?: string;
     selectedTools?: string[];
     sections: Record<string, string>;
   };
+};
+
+export type ToolsStatementOptions = {
+  /** The turn is the owner's: with no tools, the owner is told where tools are set up. */
+  owner?: boolean;
 };
 
 /** The prompt section's name: a tag the model sees as `<available_tools>`. */
@@ -35,17 +49,33 @@ export const TOOLS_STATEMENT_SECTION = "available_tools";
 export const NO_TOOLS_PREAMBLE =
   "You are an assistant answering in a conversation. You answer from what you know, from this conversation, and from the context given to you below.";
 
+/** The preamble of a turn with tools, in place of Pi's, which promises file and command access whatever the tools are. */
+export const TOOLS_PREAMBLE =
+  "You are an assistant working inside MindStone-Agent, which runs on the pi agent harness. What you can do in this conversation is set by the tools listed under available_tools.";
+
+/** Pi's own preamble and its line about other tools (vendor/pi coding-agent core/system-prompt.ts), as they are written there. */
+export const PI_DEFAULT_PREAMBLE =
+  "You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.";
+export const PI_OTHER_TOOLS_LINE = "In addition to the tools above, you may have access to other custom tools depending on the project.";
+
 /** A tool name as it may be shown to the model: the characters providers accept, at most 64. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
+/** The tools as they are named in the statement: valid names, once each, sorted. */
+export function statedToolNames(tools: readonly string[]): string[] {
+  return [...new Set(tools.filter((name) => TOOL_NAME.test(name)))].sort();
+}
+
 /** The section's text for a turn with these tools. */
-export function toolsStatement(tools: readonly string[]): string {
-  const names = [...new Set(tools.filter((name) => TOOL_NAME.test(name)))].sort();
+export function toolsStatement(tools: readonly string[], options: ToolsStatementOptions = {}): string {
+  const names = statedToolNames(tools);
   if (names.length === 0) {
     return [
       "You have no tools in this conversation: no shell, no file access, no web access, nothing to call.",
-      "Do not try to call a tool, and do not write as if you had run one.",
-      "If a request needs something you can't do without a tool, say so in a sentence, and say that an administrator of this MindStone install decides which tools a conversation has. Do not suggest commands to run or configuration to edit.",
+      "Do not try to call a tool, and do not write as if you had run one. Answer questions as usual, from what you know.",
+      options.owner
+        ? "If a request needs something you can't do without a tool, say so in a sentence. This conversation is the owner's: you can add that no tools are switched on for the agent, and that an administrator sets them up on the MindStone pages (MCP servers) or in the gateway's routing settings. Do not make up the steps."
+        : "If a request needs something you can't do without a tool, say so in a sentence, and that they can ask an administrator of this MindStone install, who decides which tools a conversation has. Do not tell the user how to turn tools on or how to change this install's setup.",
     ].join("\n");
   }
   const outside = names.some((name) => name.startsWith("mcp_"));
@@ -57,8 +87,13 @@ export function toolsStatement(tools: readonly string[]): string {
   ].join("\n");
 }
 
-/** The extension: one handler that writes the section (and, with no tools, the preamble) for each run. */
-export function createMindStoneToolsStatementExtension(): (api: MindStonePiToolsStatementApi) => void {
+/** The prompt without its working-directory section. */
+function withoutCwd(prompt: string): string {
+  return prompt.replace(/\n*<cwd>\n[\s\S]*?\n<\/cwd>/, "");
+}
+
+/** The extension: one handler that settles the prompt's account of the turn's tools, for each run. */
+export function createMindStoneToolsStatementExtension(statementOptions: ToolsStatementOptions = {}): (api: MindStonePiToolsStatementApi) => void {
   return (api) => {
     api.on("before_agent_start", (event) => {
       const options = event.systemPromptOptions;
@@ -68,10 +103,22 @@ export function createMindStoneToolsStatementExtension(): (api: MindStonePiTools
       } catch {
         tools = options.selectedTools ?? [];
       }
-      options.sections[TOOLS_STATEMENT_SECTION] = toolsStatement(tools);
-      // Only where nothing chose a preamble already: an install's own system prompt stays.
-      if (tools.length === 0 && !options.customPrompt) options.customPrompt = NO_TOOLS_PREAMBLE;
-      return undefined;
+      const none = statedToolNames(tools).length === 0;
+      const statement = toolsStatement(tools, statementOptions);
+      let prompt: string;
+      if (options.forceSystemPrompt === undefined) {
+        options.sections[TOOLS_STATEMENT_SECTION] = statement;
+        // Only where nothing chose a preamble already: an install's own system prompt stays.
+        if (none && !options.customPrompt) options.customPrompt = NO_TOOLS_PREAMBLE;
+        prompt = event.systemPrompt;
+      } else {
+        // An earlier handler replaced the prompt with its own text: the statement goes on the end of that.
+        prompt = `${options.forceSystemPrompt}\n\n<${TOOLS_STATEMENT_SECTION}>\n${statement}\n</${TOOLS_STATEMENT_SECTION}>`;
+      }
+      prompt = prompt.replace(PI_DEFAULT_PREAMBLE, none ? NO_TOOLS_PREAMBLE : TOOLS_PREAMBLE).replace(PI_OTHER_TOOLS_LINE, "");
+      // A turn that can't read or run anything has no use for where the gateway's files are.
+      if (none) prompt = withoutCwd(prompt);
+      return { systemPrompt: prompt };
     });
   };
 }

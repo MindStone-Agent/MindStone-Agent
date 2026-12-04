@@ -606,7 +606,7 @@ export function piSessionRunnerOptions(
     noContextFiles: config?.routing?.pi?.noContextFiles,
     builtinTools: config?.routing?.pi?.builtinTools,
   };
-  if (audience === "owner") return options;
+  if (audience === "owner") return { ...options, ownerTurn: true };
   return {
     ...options,
     noDiscoveredExtensions: true,
