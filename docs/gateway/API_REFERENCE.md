@@ -319,6 +319,10 @@ Returns an OpenAI-style model list derived from configured agents/default model,
 
 OpenAI chat-completions-compatible endpoint, answered as JSON or, with `stream: true`, as server-sent events.
 
+**Size.** A request body can be up to 32 MiB (#278; other routes keep 1 MiB). The Console sends the whole conversation with every request, and every earlier image in it again as base64, so a screenshot or two passes 1 MiB. Over 32 MiB the answer is `400` with code `request_too_large` and a message saying so (the whole body is read first, so the client gets the answer rather than a reset connection).
+
+**Images.** Until the gateway reads images (#228), an image part (`image_url`, `input_image`) reads as the fixed note `[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]`, in the transcript and in what the model is sent. A message that is only an image is still a turn, the model can say it can't see it, and the same message reads the same each time it is sent again, so regenerate and edit work as for text.
+
 Required body fields:
 
 | Field | Notes |
