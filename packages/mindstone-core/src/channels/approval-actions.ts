@@ -181,9 +181,11 @@ export function checkApprovable(store: ApprovalStore, id: string): ApprovalCheck
   if (!repair && action.parentApprovalId) componentParentOrRefuse(store, action);
   if (repair && action.queuingBy && approverStillRunning(action.queuingBy, action.decidedAt)) {
     throw new ApprovalActionError(
-      `an approve of ${action.id} looks to be still running (process ${action.queuingBy.pid} on ${action.queuingBy.host}); let it finish, or stop it and approve again. If it is gone, approving again works ${Math.round(APPROVE_CLAIM_MAX_MS / 60_000)} minutes after it started`,
+      `an approve of ${action.id} looks to be still running (process ${action.queuingBy.pid} on ${action.queuingBy.host}); let it finish, or stop it and approve again. If it is gone, approving or rejecting works ${Math.round(APPROVE_CLAIM_MAX_MS / 60_000)} minutes after it started`,
       "approve_running",
       409,
+      // For callers outside this host: without the process and host names.
+      `an approve of ${action.id} looks to be still running; if it is gone, approving or rejecting works ${Math.round(APPROVE_CLAIM_MAX_MS / 60_000)} minutes after it started`,
     );
   }
   return { action, repair };
@@ -587,8 +589,33 @@ export function rejectProposedAction(
   id: string,
   options: { decidedBy: string; note?: string; now?: () => string; onDecision?: ApprovalDecisionHook },
 ): ProposedAction {
-  const action = store.get(id);
+  let action = store.get(id);
   if (!action) throw new ApprovalActionError(`no proposed action matches id "${id}"`, "not_found", 404);
+  // An approve that was interrupted before its send was queued (#91) can be rejected instead of
+  // completed, once its process is gone or its claim has run out: the approval is undone under the
+  // queue's lock, and only if nothing was queued. Then it is rejected like any pending action.
+  const interrupted = action.status === "approved" && action.queueState === "queuing" ? approvalQueueTarget(action) : undefined;
+  if (interrupted) {
+    if (action.queuingBy && approverStillRunning(action.queuingBy, action.decidedAt)) {
+      throw new ApprovalActionError(
+        `an approve of ${action.id} looks to be still running (process ${action.queuingBy.pid} on ${action.queuingBy.host}); let it finish, or stop it. If it is gone, rejecting works ${Math.round(APPROVE_CLAIM_MAX_MS / 60_000)} minutes after it started`,
+        "approve_running",
+        409,
+        `an approve of ${action.id} looks to be still running; if it is gone, rejecting works ${Math.round(APPROVE_CLAIM_MAX_MS / 60_000)} minutes after it started`,
+      );
+    }
+    const approved = action;
+    let undone = false;
+    try {
+      undone = new ConnectorDeliveryQueue(interrupted.connectorId).withApprovalLocked(approved.id, (queued) => !queued && store.undoApproval(approved.id, approved.decidedAt));
+    } catch (error) {
+      throw new ApprovalActionError(`the ${interrupted.connectorId} delivery queue is busy or unreadable (${error instanceof Error ? error.message : String(error)}); try again`, "queue_busy", 409, "the connector's delivery queue is busy or unreadable; try again");
+    }
+    if (!undone) {
+      throw new ApprovalActionError(`a send for ${approved.id} is already queued, or the approval changed, so rejecting it wouldn't stop it; check the ${interrupted.connectorId} queue`, "already_queued", 409);
+    }
+    action = store.get(id) ?? approved;
+  }
   if (action.status !== "pending") throw new ApprovalActionError(`action ${action.id} is already ${action.status}`, "already_decided", 409);
   const rejectQueue = action.kind === "connector_send" ? action.connectorId : action.kind === "connector_mutation" ? action.mutation?.connectorId : undefined;
   if (rejectQueue && new ConnectorDeliveryQueue(rejectQueue).hasApprovalEntry(action.id)) {

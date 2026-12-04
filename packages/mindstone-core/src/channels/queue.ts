@@ -317,7 +317,7 @@ export class ConnectorDeliveryQueue {
         return;
       } catch (error) {
         if (attempt >= waits.length) throw error;
-        await new Promise<void>((resolve) => setTimeout(resolve, waits[attempt]));
+        await new Promise<void>((resolve) => setTimeout(resolve, waits[attempt]).unref?.());
       }
     }
   }
@@ -328,7 +328,15 @@ export class ConnectorDeliveryQueue {
   ): Promise<void> {
     const timeoutMs = options.sendTimeoutMs ?? SEND_TIMEOUT_MS;
     const hardCapMs = options.sendHardCapMs ?? SEND_HARD_CAP_MS;
-    const notice = options.onNotice ?? ((message: string) => console.warn(`[mindstone] [queue] ${this.connectorId}: ${message}`));
+    const say = options.onNotice ?? ((message: string) => console.warn(`[mindstone] [queue] ${this.connectorId}: ${message}`));
+    // A notice that throws must not fail a drain or leave a rejection unhandled.
+    const notice = (message: string): void => {
+      try {
+        say(message);
+      } catch {
+        // Nothing to do: the queue file holds the outcome.
+      }
+    };
     // The clock for backoff; tests pass nowMs to step past it.
     const clock = () => options.nowMs ?? Date.now();
     for (const { id } of this.pending()) {
@@ -381,17 +389,29 @@ export class ConnectorDeliveryQueue {
             return;
           }
           // Never settled (#91): given up on, said, and no longer held. Should it succeed after all,
-          // that is still recorded.
-          this.#mutate((file) => {
-            const entry = file.entries.find((candidate) => candidate.id === id);
-            if (entry && entry.status === "pending") {
-              entry.status = "dead";
-              entry.lastError = `send did not finish within ${Math.round(hardCapMs / 1000)} s and was given up on; it may or may not have been delivered`;
-              entry.nextAttemptAt = undefined;
-            }
-          });
-          notice(`a send (entry ${id}) did not finish within ${Math.round(hardCapMs / 1000)} s and was dead-lettered; it may or may not have been delivered`);
+          // that is still recorded: listened for first, so that a write that fails below can't lose it.
           void sending.then(() => this.#recordLateSuccess(id, options)).catch(() => undefined);
+          const waits = options.lateRecordRetryMs ?? LATE_RECORD_RETRY_MS;
+          let gaveUp = false;
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              gaveUp = this.#mutate((file) => {
+                const entry = file.entries.find((candidate) => candidate.id === id);
+                // Only an entry still waiting: one that ran out of attempts keeps its own error, and
+                // one delivered meanwhile stays delivered.
+                if (!entry || entry.status !== "pending") return false;
+                entry.status = "dead";
+                entry.lastError = `send did not finish within ${Math.round(hardCapMs / 1000)} s of timing out and was given up on; it may or may not have been delivered`;
+                entry.nextAttemptAt = undefined;
+                return true;
+              });
+              break;
+            } catch (error) {
+              if (attempt >= waits.length) throw error;
+              await new Promise<void>((resolve) => setTimeout(resolve, waits[attempt]).unref?.());
+            }
+          }
+          if (gaveUp) notice(`a send (entry ${id}) did not finish within ${Math.round(hardCapMs / 1000)} s of timing out and was dead-lettered; it may or may not have been delivered`);
         })();
         sendsInFlight.set(key, settle);
         void settle.then(
