@@ -1228,9 +1228,18 @@ async function awaitRecallIndex(ms = 5_000): Promise<void> {
 
 /** Identity a front end forwards on behalf of its logged-in user (LibreChat can set these from
  *  {{LIBRECHAT_USER_ID}} / {{LIBRECHAT_USER_ROLE}} / {{LIBRECHAT_BODY_CONVERSATIONID}} placeholders). */
-function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string } {
+/**
+ * Whether a forwarded parent-message id says "this message has no parent": it
+ * is the first of its conversation. The Console (LibreChat) sends the all-zero
+ * UUID for that. No header says nothing.
+ */
+function isNoParentMessageId(parentMessageId: string | undefined): boolean {
+  return parentMessageId === "00000000-0000-0000-0000-000000000000";
+}
+
+function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: string; conversationId?: string; parentMessageId?: string } {
   const h = (name: string): string | undefined => { const v = req.headers[name]; const s = Array.isArray(v) ? v[0] : v; return s && s.trim() ? s.trim() : undefined; };
-  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id") };
+  return { userId: h("x-mindstone-user-id"), userRole: h("x-mindstone-user-role"), conversationId: h("x-mindstone-conversation-id"), parentMessageId: h("x-mindstone-parent-message-id") };
 }
 
 /**
@@ -5988,7 +5997,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { firstMessage: isNoParentMessageId(forwarded.parentMessageId) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.
