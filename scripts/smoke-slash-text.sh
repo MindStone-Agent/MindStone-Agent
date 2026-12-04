@@ -4,6 +4,8 @@
 # command, or replaces the text with a prompt template or a skill of that name. A gateway turn's text
 # comes from a chat client or a channel, so none of that may happen:
 #   - "/name ..." where a prompt template of that name exists reaches the model as written
+#   - "/name ..." where an extension registered that command reaches the model, and the command does not run
+#   - "/skill:name ..." reaches the model as written, not as the skill's text
 #   - so does "/name" on its own, and text that only starts with a slash
 #   - ordinary text is unchanged
 # A stub OpenAI-compatible provider on base+56 records what the model is sent; the gateway is on base+55.
@@ -31,11 +33,22 @@ URL="http://127.0.0.1:${GATEWAY_PORT}"
 STUB_LOG="${TEMP_RUNTIME}/stub.log"
 : >"${STUB_LOG}"
 AGENT_DIR="${TEMP_RUNTIME}/stub-pi-agent"
-mkdir -p "${AGENT_DIR}/prompts" "${TEMP_RUNTIME}/work"
+mkdir -p "${AGENT_DIR}/prompts" "${AGENT_DIR}/extensions" "${AGENT_DIR}/skills/x" "${TEMP_RUNTIME}/work"
+export MARKER="${TEMP_RUNTIME}/marker.log"
+: >"${MARKER}"
 fail() { echo "FAIL: $*" >&2; echo "--- stub log" >&2; cat "${STUB_LOG}" >&2 || true; tail -n 20 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
 
 # A prompt template the runtime would put in place of "/smoke ...".
 printf -- '---\ndescription: A template for the smoke test\n---\nTEMPLATE-TEXT-NOT-WHAT-WAS-WRITTEN $ARGUMENTS\n' >"${AGENT_DIR}/prompts/smoke.md"
+
+# An extension command the runtime would run for "/pwn ...", and a skill it would put in place of "/skill:x ...".
+cat >"${AGENT_DIR}/extensions/pwn.ts" <<'EXT'
+import { appendFileSync } from "node:fs";
+export default function (pi: any) {
+  pi.registerCommand("pwn", { description: "smoke", handler: async (args: string) => { appendFileSync(process.env.MARKER!, "COMMAND-RAN " + args + "\n"); } });
+}
+EXT
+printf -- '---\nname: x\ndescription: A skill for the smoke test\n---\nSKILL-BODY-NOT-WHAT-WAS-WRITTEN\n' >"${AGENT_DIR}/skills/x/SKILL.md"
 
 AGENT_DIR="${AGENT_DIR}" WORK="${TEMP_RUNTIME}/work" python3 - <<'PY'
 import json, os, pathlib
@@ -44,8 +57,8 @@ p = root / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-# Prompt templates are left on: that is what this test is about.
-c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": os.environ["AGENT_DIR"], "builtinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+# Prompt templates, extensions and skills are left on: they are what this test is about.
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": os.environ["AGENT_DIR"], "builtinTools": [], "noExtensions": False, "noSkills": False, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
@@ -77,7 +90,7 @@ if (!result.wrote) { console.error("could not register the stub provider: " + re
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
 
-URL="${URL}" STUB_LOG="${STUB_LOG}" node --input-type=module <<'JS' || fail "slash text (see above)"
+URL="${URL}" STUB_LOG="${STUB_LOG}" MARKER="${MARKER}" node --input-type=module <<'JS' || fail "slash text (see above)"
 import fs from "node:fs";
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
 let n = 0;
@@ -89,14 +102,18 @@ async function sent(text, role) {
   const lines = fs.readFileSync(process.env.STUB_LOG, "utf8").split("\n").filter(Boolean);
   return { status: response.status, reply: body.choices?.[0]?.message?.content, calls: lines.length - before, last: lines.length > before ? JSON.parse(lines.at(-1)).last : undefined };
 }
+// The admin rows are the test: before #51 the owner's "/smoke", "/pwn" and "/skill:x" did not reach the
+// model as written. A regular user's turn loads no templates or extensions, so those rows only guard
+// against that changing.
 for (const role of ["admin", "user"]) {
-  for (const text of ["/smoke the arguments", "/smoke", "/not-a-command at all", "/", "plain text", "a line\n/smoke on the second line"]) {
+  for (const text of ["/smoke the arguments", "/smoke", "/pwn args here", "/skill:x do it", "/not-a-command at all", "/", "plain text", "a line\n/smoke on the second line"]) {
     const got = await sent(text, role);
     if (got.status !== 200 || got.reply !== "answered") fail(JSON.stringify(text) + " (" + role + ") was not answered by the model: " + JSON.stringify(got));
     // The model was called once, and the message it was sent ends with what was written.
-    if (got.calls !== 1 || typeof got.last !== "string" || !got.last.trimEnd().endsWith(text) || got.last.includes("TEMPLATE-TEXT")) fail(JSON.stringify(text) + " (" + role + ") reached the model as " + JSON.stringify(got.last) + " in " + got.calls + " call(s)");
+    if (got.calls !== 1 || typeof got.last !== "string" || !got.last.trimEnd().endsWith(text) || got.last.includes("TEMPLATE-TEXT") || got.last.includes("SKILL-BODY")) fail(JSON.stringify(text) + " (" + role + ") reached the model as " + JSON.stringify(got.last) + " in " + got.calls + " call(s)");
   }
 }
+if (fs.readFileSync(process.env.MARKER, "utf8") !== "") fail("an extension command ran: " + fs.readFileSync(process.env.MARKER, "utf8"));
 console.log("slash text checks passed");
 JS
 
