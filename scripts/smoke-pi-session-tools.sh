@@ -271,6 +271,46 @@ if (unset.builtinTools !== undefined && JSON.stringify(unset.builtinTools) !== "
 console.log("ok: gateway runner options per audience");
 NODE
 
+# mindstone doctor: what it says about built-ins per surface and about project resources.
+node --input-type=module <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+import { getMindStoneDoctorReport } from "./packages/mindstone-core/dist/index.js";
+const fail = (m) => { console.error("FAIL: doctor: " + m); process.exit(1); };
+const path = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const base = JSON.parse(readFileSync(path, "utf8"));
+const report = (pi, channels) => {
+  writeFileSync(path, JSON.stringify({ ...base, routing: { ...base.routing, mode: "pi-session", pi: { agentDir: base.routing.pi.agentDir, ...pi } }, channels }));
+  return Object.fromEntries(getMindStoneDoctorReport().checks.map((c) => [c.id, c]));
+};
+const expect = (label, checks, id, severity) => {
+  const got = checks[id]?.severity;
+  if (got !== severity) fail(`${label}: ${id} is ${got ?? "missing"}, expected ${severity ?? "missing"}`);
+  console.log(`ok: doctor: ${label}: ${id} ${got ?? "absent"}`);
+};
+const telegram = { telegram: { enabled: true, allowedSenders: ["1"] } };
+let c = report({}, telegram);
+expect("nothing enabled", c, "piSession.gatewayBuiltinTools", "pass");
+expect("nothing enabled", c, "piSession.localBuiltinTools", undefined);
+expect("nothing enabled", c, "piSession.projectResources", "pass");
+c = report({ gatewayBuiltinTools: ["read", "bash"] }, telegram);
+expect("gateway built-ins with a channel on", c, "piSession.gatewayBuiltinTools", "warn");
+if (!/telegram/.test(c["piSession.gatewayBuiltinTools"].detail ?? "")) fail("the warning should name the channel: " + c["piSession.gatewayBuiltinTools"].detail);
+c = report({ gatewayBuiltinTools: ["read"] }, { telegram: { enabled: false } });
+expect("gateway built-ins, channel off", c, "piSession.gatewayBuiltinTools", "info");
+c = report({ gatewayBuiltinTools: ["read"] }, { loopback: { enabled: true } });
+expect("gateway built-ins, loopback only", c, "piSession.gatewayBuiltinTools", "info");
+c = report({ gatewayBuiltinTools: ["nope"] }, telegram);
+expect("gateway setting with no valid name", c, "piSession.gatewayBuiltinTools", "pass");
+c = report({ builtinTools: ["bash"] }, telegram);
+expect("terminal built-ins only", c, "piSession.localBuiltinTools", "info");
+expect("terminal built-ins only", c, "piSession.gatewayBuiltinTools", "pass");
+c = report({ trustProjectResources: true }, undefined);
+expect("project resources trusted", c, "piSession.projectResources", "warn");
+c = report({ trustProjectResources: "yes" }, undefined);
+expect("project resources as a string", c, "piSession.projectResources", "pass");
+writeFileSync(path, JSON.stringify(base));
+NODE
+
 # The fail-closed guard: a session that offers a built-in that was not enabled must throw.
 node --input-type=module <<'NODE'
 import { assertNoUnexpectedPiBuiltinTools } from "./packages/mindstone-gateway/dist/index.js";

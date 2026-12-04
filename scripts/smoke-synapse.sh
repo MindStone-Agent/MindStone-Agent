@@ -380,7 +380,7 @@ assert.equal(isConnectorToolSender({ config: { channels: { synapse: { toolSender
 }
 // The runner options a tool turn gets: built-in tools and skills back, nothing else.
 const piConfig = {
-  routing: { mode: "pi-session", pi: { builtinTools: ["read", "bash"], additionalSkillPaths: ["/x/skills"], additionalExtensionPaths: ["/x/adapter"], additionalPromptTemplatePaths: ["/x/pt"] } },
+  routing: { mode: "pi-session", pi: { gatewayBuiltinTools: ["read", "bash"], additionalSkillPaths: ["/x/skills"], additionalExtensionPaths: ["/x/adapter"], additionalPromptTemplatePaths: ["/x/pt"] } },
 } as never;
 const piOwner = piSessionRunnerOptions(piConfig, "owner");
 const piTool = piSessionRunnerOptions(piConfig, "non_owner", true);
@@ -1724,7 +1724,7 @@ if grep -q "mentionSenderInReply" packages/mindstone-gateway/src/connectors/syna
 else
   echo "TODO(#191 merge): mentionSenderInReply is not in this base yet; the @sender prefix checks are skipped" >&2
 fi
-SYNAPSE_EXTRA="${TOOL_EXTRA}" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"builtinTools\":[\"read\"]}}" write_config true 100 '["*"]'
+SYNAPSE_EXTRA="${TOOL_EXTRA}" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"gatewayBuiltinTools\":[\"read\"]}}" write_config true 100 '["*"]'
 start_gateway
 wait_for_log_count "polling #general, #ops, #owner-private, #quiet" 3
 sleep 0.5
@@ -1903,7 +1903,7 @@ stop_gateway
 # tools and no skills (shown in what the runner offered the model). On a turn
 # with tools, an outsider's earlier message is not quoted; a plain turn still
 # sees the whole history.
-SYNAPSE_EXTRA="$(node -e 'const x=JSON.parse(process.argv[1]);x.toolChannels=["#General"];x.contextMessages=20;console.log(JSON.stringify(x))' "${TOOL_EXTRA}")" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"builtinTools\":[\"read\"]}}" write_config true 100 '["*"]'
+SYNAPSE_EXTRA="$(node -e 'const x=JSON.parse(process.argv[1]);x.toolChannels=["#General"];x.contextMessages=20;console.log(JSON.stringify(x))' "${TOOL_EXTRA}")" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"gatewayBuiltinTools\":[\"read\"]}}" write_config true 100 '["*"]'
 start_gateway
 wait_for_log_count "polling #general, #ops, #owner-private, #quiet" 4
 sleep 0.5
@@ -1951,7 +1951,7 @@ echo "ok: toolChannels: a tool sender outside them gets no built-in tools and no
 # The loopback connector (which doesn't answer every trigger) shows the silent
 # no-text path: one log line, lastError set, nothing posted.
 OWN_EXTRA="$(node -e 'const x=JSON.parse(process.argv[1]);x.toolChannels=["general"];x.contextMessages=20;x.toolSenders=["builder","builder2"];console.log(JSON.stringify(x))' "${TOOL_EXTRA}")"
-OWN_ROUTING="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"builtinTools\":[\"read\"]}}"
+OWN_ROUTING="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"gatewayBuiltinTools\":[\"read\"]}}"
 SYNAPSE_EXTRA="${OWN_EXTRA}" LOOPBACK_ON=1 ROUTING_JSON="${OWN_ROUTING}" write_config true 100 '["*"]'
 start_gateway_polling
 BEFORE="$(posted_count)"
@@ -2012,7 +2012,7 @@ echo "ok: stopping the gateway with a turn running and one queued posts the fixe
 # dispatchTimeoutMs only (deprecated): still the turn deadline, logged as
 # deprecated; a value under 10 s (it never aborted anything before) is raised
 # to 10 s. Past it: aborted, the fixed reply once, the late answer never posted.
-SYNAPSE_EXTRA="$(node -e 'const x=JSON.parse(process.argv[1]);x.dispatchTimeoutMs=4000;console.log(JSON.stringify(x))' "${TOOL_EXTRA}")" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"builtinTools\":[\"read\"]}}" write_config true 100 '["*"]'
+SYNAPSE_EXTRA="$(node -e 'const x=JSON.parse(process.argv[1]);x.dispatchTimeoutMs=4000;console.log(JSON.stringify(x))' "${TOOL_EXTRA}")" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"gatewayBuiltinTools\":[\"read\"]}}" write_config true 100 '["*"]'
 start_gateway_polling
 wait_for_log "its 4000ms is below the 10000ms minimum turn timeout, so turnTimeoutMs is 10000ms"
 DEADLINE_LINES="$(grep -c "ended without an answer (it ran past 10000ms and was aborted)" "${GATEWAY_LOG}" || true)"
@@ -2043,7 +2043,7 @@ echo "ok: a config with only dispatchTimeoutMs still works (raised to the 10 s m
 # turnTimeoutMs: per turn; past it only that run is aborted (not another
 # surface's run on the same session key), the fixed reply posts once, and the
 # late answer never posts.
-SYNAPSE_EXTRA="$(node -e 'const x=JSON.parse(process.argv[1]);x.turnTimeoutMs=10000;console.log(JSON.stringify(x))' "${TOOL_EXTRA}")" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"builtinTools\":[\"read\"]}}" write_config true 100 '["*"]'
+SYNAPSE_EXTRA="$(node -e 'const x=JSON.parse(process.argv[1]);x.turnTimeoutMs=10000;console.log(JSON.stringify(x))' "${TOOL_EXTRA}")" ROUTING_JSON="{\"mode\":\"pi-session\",\"defaultAgentId\":\"default\",\"defaultModel\":\"local-openai/stub-model\",\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/pi-agent\",\"gatewayBuiltinTools\":[\"read\"]}}" write_config true 100 '["*"]'
 start_gateway_polling
 DEADLINE_LINES="$(grep -c "ended without an answer (it ran past 10000ms and was aborted)" "${GATEWAY_LOG}" || true)"
 HANG_KEY="$(SENDER=builder CHANNEL=general MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx -e '
