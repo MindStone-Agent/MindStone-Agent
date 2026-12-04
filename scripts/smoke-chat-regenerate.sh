@@ -365,7 +365,7 @@ expect("an edited first message is added when the caller does not say it is the 
 // request with no history is the first message edited (#248). Any other value says nothing.
 const FULL = "full";
 // The Console's parent for a conversation's first message (LibreChat's Constants.NO_PARENT), sent as
-// x-mindstone-parent-message-id from {{LIBRECHAT_BODY_PARENTMESSAGEID}} (#252).
+// x-mindstone-parent-message-id from {{LIBRECHAT_BODY_USERPARENTMESSAGEID}}: the parent its client gave the user message (#252).
 const ROOT = "00000000-0000-0000-0000-000000000000";
 const FIRST = { history: FULL, parent: ROOT };
 const g1 = U("Name a metal.");
@@ -405,7 +405,7 @@ expect("the record followed the edited first message: a regenerate sees the turn
   expect("trimmed to the newest message (its parent the previous reply): the session keeps every turn", t.saw, [...held, pasted]);
   held.push(pasted, A(t.reply));
   // The same without the parent header (an older Console) or with the placeholder left unresolved: kept.
-  for (const [label, options] of [["no parent header", { history: FULL }], ["an unresolved placeholder", { history: FULL, parent: "{{LIBRECHAT_BODY_PARENTMESSAGEID}}" }], ["the root in other letters", { history: FULL, parent: ROOT.toUpperCase().replace(/0/g, "O") }]]) {
+  for (const [label, options] of [["no parent header", { history: FULL }], ["an unresolved placeholder", { history: FULL, parent: "{{LIBRECHAT_BODY_USERPARENTMESSAGEID}}" }], ["a look-alike of the root", { history: FULL, parent: ROOT.toUpperCase().replace(/0/g, "O") }]]) {
     const next = U("And one more: " + label + ".");
     t = await turn("trimmed, " + label, "conv-trim252", [next], options);
     expect("trimmed to the newest message, " + label + ": the session keeps every turn", t.saw, [...held, next]);
