@@ -6,8 +6,9 @@
 #   - a draft of the same id is left as it is, and installing it brings the
 #     skill back into the prompt; a built-in likewise, from a new draft
 #   - refused: ids that are not a skill id, a skill folder that is a link, a
-#     caller without the admin credential or the admin role, and a caller
-#     without the advanced-settings permission (each as install refuses it)
+#     caller without the admin credential or the admin role (each as install
+#     refuses it); without the advanced-settings permission install is refused
+#     and uninstall is not
 #   - nothing but the one skill's folder changes; the audit names the skill
 #     and no host path
 #   - a persona that lists the uninstalled skill still answers
@@ -158,14 +159,18 @@ for route in "DELETE /admin/skills/weekly-report" "POST /admin/skills/weekly-rep
   code="$(curl -s -o "${BODY}" -w '%{http_code}' -X "${method}" "${SERVICE[@]}" -H "x-mindstone-admin-token: ${UNINSTALL_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'content-type: application/json' ${data[@]+"${data[@]}"} "${BASE}${path}")"
   expect "${code}" 400 "${route} without a user id"
 done
-# Without the advanced-settings permission: 403, as for install.
+# Without the advanced-settings permission: installing is refused, uninstalling is not
+# (it only takes a skill out of the prompt). A folder made for this case is uninstalled;
+# the skills the later cases use are left as they are.
 printf '{"advancedSettings":false}\n' > "${PERMS}"
 expect "$(post /admin/skills/weekly-report/install '{"force":true}')" 403 "installing without the advanced permission"
-INSTALL_REFUSAL="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(Object.keys(b).sort().join(","))' "${BODY}")"
-expect "$(del /admin/skills/weekly-report)" 403 "uninstalling without the advanced permission"
-body_is '{"ok":false,"error":"uninstalling a skill needs the advanced-settings permission"}' "uninstalling without the advanced permission"
-[[ "$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(Object.keys(b).sort().join(","))' "${BODY}")" == "${INSTALL_REFUSAL}" ]] || fail "the permission refusal should have the fields install's has (${INSTALL_REFUSAL})"
-grep -q '"userId":"smoke-admin","action":"refused","status":403,"reason":"advanced","skill":"weekly-report"' "${AUDIT}" || fail "the permission refusal was not audited"
+mkdir -p "${SKILLS}/free-to-remove"
+printf 'x\n' > "${SKILLS}/free-to-remove/SKILL.md"
+expect "$(del /admin/skills/free-to-remove)" 200 "uninstalling without the advanced permission"
+body_is '{"ok":true,"id":"free-to-remove"}' "uninstalling without the advanced permission"
+[[ ! -e "${SKILLS}/free-to-remove" ]] || fail "the skill uninstalled without the permission is still there"
+grep -q '"userId":"smoke-admin","action":"skill_uninstalled","skill":"free-to-remove"' "${AUDIT}" || fail "the uninstall without the permission was not audited"
+expect "$(post /admin/skills/weekly-report/install '{"force":true}')" 403 "installing is still refused after an uninstall without the permission"
 unchanged "refused callers" "${ALL}"
 grant
 echo "refused callers ok"

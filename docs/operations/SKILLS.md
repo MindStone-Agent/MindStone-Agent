@@ -91,9 +91,9 @@ Uninstalling deletes the skill's installed folder, `<skills dir>/<id>`. The
 skill is out of the owner's prompt from the next turn, and the Skills list no
 longer shows it as installed.
 
-- Admin API: `DELETE /admin/skills/<id>`. It needs the advanced-settings
-  permission, the same as installing, and is audited as `skill_uninstalled`
-  with the skill's id.
+- Admin API: `DELETE /admin/skills/<id>`. It needs no advanced-settings
+  permission (installing a skill does; taking one out of the prompt does
+  not), and is audited as `skill_uninstalled` with the skill's id.
 - CLI, on the gateway host: `mindstone skill uninstall <id> [--json]`.
 
 What it leaves alone: drafts (a draft of the same id included), every other

@@ -3410,15 +3410,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const skillUninstallMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
   if (req.method === "DELETE" && skillUninstallMatch) {
     // Uninstall a skill (#117): its installed folder is deleted, so it leaves
-    // the owner's prompt from the next turn. The same permission as install,
-    // for the same reason. Drafts and built-ins are not touched: "drafts" is
-    // not a skill id, so DELETE /admin/skills/drafts is a 404.
+    // the owner's prompt from the next turn. It needs no advanced-settings
+    // permission: taking a skill out of the prompt only turns something off
+    // (installing one still needs it). Drafts and built-ins are not touched:
+    // "drafts" is not a skill id, so DELETE /admin/skills/drafts is a 404.
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
     const id = skillUninstallMatch[1]!;
-    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "uninstalling a skill needs the advanced-settings permission" }, { reason: "advanced", skill: id });
-      return;
-    }
     await withAdminWriteLock(() => {
       let result: ReturnType<typeof uninstallMindStoneSkill>;
       try {
