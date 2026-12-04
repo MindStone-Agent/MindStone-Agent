@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
 import type { ConnectorOutboundMessage } from "./connector.js";
+import { withFileLock } from "./file-lock.js";
 import { parsePersonaProposal, PERSONA_TEXT_INVISIBLE, STACKED_MARKS, type PersonaComponentCatalog, type PersonaProposalPayload } from "../persona/create.js";
 import { validateWorkflowDefinition, WORKFLOW_ID, type WorkflowDefinitionInput } from "../workflow/validate.js";
 import { builtinMindStoneSkills } from "../skills/artifacts.js";
@@ -205,12 +206,27 @@ export class ApprovalStore {
     renameSync(temp, this.#path);
   }
 
+  /**
+   * Read, change and write the approvals file under an exclusive lock file, so
+   * a write from another process (the gateway proposes, the CLI and the
+   * gateway decide) is never overwritten by a stale copy (#76). `change`
+   * returns its result and whether the file is to be written.
+   */
+  #mutate<T>(change: (file: ApprovalFile) => { result: T; write: boolean }): T {
+    return withFileLock(`${this.#path}.lock`, `approvals file ${this.#path}`, () => {
+      const file = this.#read();
+      const { result, write } = change(file);
+      if (write) this.#write(file);
+      return result;
+    });
+  }
+
   propose(action: Omit<ProposedAction, "id" | "status">): ProposedAction {
-    const file = this.#read();
-    const record: ProposedAction = { ...action, id: randomUUID(), status: "pending" };
-    file.actions.push(record);
-    this.#write(file);
-    return record;
+    return this.#mutate((file) => {
+      const record: ProposedAction = { ...action, id: randomUUID(), status: "pending" };
+      file.actions.push(record);
+      return { result: record, write: true };
+    });
   }
 
   list(): ProposedAction[] {
@@ -246,7 +262,7 @@ export class ApprovalStore {
       queuingBy?: { pid: number; host: string };
     },
   ): ProposedAction {
-    const file = this.#read();
+    return this.#mutate((file) => {
     const target = file.actions.find((action) => action.id === id) ?? (id.length >= 8 ? singlePrefixMatch(file.actions, id) : undefined);
     if (!target) throw new Error(`no proposed action matches id "${id}"`);
     if (target.status !== "pending") throw new Error(`action ${target.id} is already ${target.status}; decisions are immutable`);
@@ -258,19 +274,19 @@ export class ApprovalStore {
       target.queueState = decision.queueState;
       if (decision.queuingBy) target.queuingBy = decision.queuingBy;
     }
-    this.#write(file);
-    return target;
+    return { result: target, write: true };
+    });
   }
 
   /** Record that this approval's queue entry is written. Only this exact decision is marked. */
   markQueued(id: string, decidedAt: string | undefined): boolean {
-    const file = this.#read();
-    const target = file.actions.find((action) => action.id === id);
-    if (!target || target.status !== "approved" || target.decidedAt !== decidedAt) return false;
-    target.queueState = "queued";
-    delete target.queuingBy;
-    this.#write(file);
-    return true;
+    return this.#mutate((file) => {
+      const target = file.actions.find((action) => action.id === id);
+      if (!target || target.status !== "approved" || target.decidedAt !== decidedAt) return { result: false, write: false };
+      target.queueState = "queued";
+      delete target.queuingBy;
+      return { result: true, write: true };
+    });
   }
 
   /**
@@ -279,17 +295,17 @@ export class ApprovalStore {
    * Only this exact decision is undone: a later one is left alone.
    */
   undoApproval(id: string, decidedAt: string | undefined): boolean {
-    const file = this.#read();
+    return this.#mutate((file) => {
     const target = file.actions.find((action) => action.id === id);
-    if (!target || target.status !== "approved" || target.decidedAt !== decidedAt) return false;
+    if (!target || target.status !== "approved" || target.decidedAt !== decidedAt) return { result: false, write: false };
     target.status = "pending";
     delete target.decidedAt;
     delete target.decidedBy;
     delete target.decisionNote;
     delete target.queueState;
     delete target.queuingBy;
-    this.#write(file);
-    return true;
+    return { result: true, write: true };
+    });
   }
 
   status(): ApprovalStoreStatus {
