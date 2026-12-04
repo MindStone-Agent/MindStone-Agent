@@ -5685,12 +5685,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn) : undefined;
-    // Set by the session when a regenerate or edit was not answered and it went back to where it was.
-    let sessionPutBack = false;
+    // Set by the session when this turn's message is in it at the end of a turn that looked like a
+    // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
+    // not match and the turn was asked on top of it.
+    let turnInSession = false;
     const rewind: PiSessionRewindRequest | undefined = takenBack
       ? {
-          onPutBack: () => {
-            sessionPutBack = true;
+          onTurnInSession: () => {
+            turnInSession = true;
           },
           keptUserHashes: takenBack.kept,
           userHashes: takenBack.dropped,
@@ -5714,12 +5716,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // What the client holds after this turn is recorded, to compare the next request with (#210): its
     // history, this turn, and the reply. A turn that was not answered is recorded with no reply, so
     // that a client that then drops it, sends it again or regenerates it is seen to take it back.
-    // The exception is a regenerate or edit that was not answered: when the session says it went
-    // back to where it was, the record stays as it was too, and the two go on agreeing. The session
-    // decides, not the reply: a reply that is only a proposal block has no text left and still stands.
+    // The exception is a request that looked like a regenerate or edit: it is recorded only when the
+    // session says the turn is in it. When the session was put back to where it was, or the request
+    // was stopped or refused before it reached the session, the record stays as it was too, and the
+    // two go on agreeing. The session decides, not the reply's text: a reply that is only a proposal
+    // block has no text left and still stands.
     const recordConversationPath = (replyText: string): void => {
       if (!conversationPaths || !pathHistory || !pathNewTurn) return;
-      if (sessionPutBack) return;
+      if (takenBack && !turnInSession) return;
       try {
         writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {

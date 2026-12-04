@@ -146,6 +146,23 @@ applied = rewindPiSession(m, { keptUserHashes: kept2, userHashes: [ph("three")],
 applied.settle();
 is("applied: a callback that throws", [shown(applied), m.calls], [{ rewound: true, droppedUserTurns: 1 }, ["branch a2"]]);
 for (const notARequest of [undefined, "x", [ph("three")], { userHashes: "x", keptUserHashes: kept2 }, { userHashes: [ph("three")] }, { userHashes: [ph("three")], keptUserHashes: "x" }, { userHashes: ["three"], keptUserHashes: kept2 }, { userHashes: [ph("three")], keptUserHashes: ["one", "two"] }, { userHashes: [ph("three"), 2], keptUserHashes: kept2 }]) { m = manager(branch); is("applied: not a rewind request", [shown(rewindPiSession(m, notARequest)), m.calls], [{ rewound: false, droppedUserTurns: 0 }, []]); }
+// The caller is told the turn is in the session when the rewind stands, when the session did not match
+// and the model was asked, and when the session could not be put back; not when it was put back.
+{
+  const tell = () => { const seen = []; return { seen, request: (extra = {}) => ({ keptUserHashes: kept2, userHashes: [ph("three")], onTurnInSession: () => seen.push("in"), ...extra }) }; };
+  let t = tell(); let r = rewindPiSession(manager(branch), t.request()); r.settle(); r.asked(); r.undo();
+  is("told: the rewind stood", t.seen, ["in"]);
+  t = tell(); r = rewindPiSession(manager(branch), t.request()); r.asked(); is("told: not before the turn ends", t.seen, []); r.undo(); r.asked();
+  is("told: put back", t.seen, []);
+  t = tell(); const broken = manager(branch); broken.appendCustomEntry = () => { throw new Error("disk"); };
+  r = rewindPiSession(broken, t.request(), () => { throw new Error("no file"); }); is("told: not before the put-back is tried", t.seen, []); r.undo();
+  is("told: could not be put back", t.seen, ["in"]);
+  t = tell(); r = rewindPiSession(manager(branch), t.request({ keptUserHashes: [ph("other"), ph("two")] }));
+  is("told: a session that did not match, before the model is asked", [shown(r), t.seen], [{ rewound: false, droppedUserTurns: 0 }, []]);
+  r.settle(); r.undo(); is("told: a session that did not match, turn ended without the model being asked", t.seen, []);
+  r.asked(); r.asked(); is("told: a session that did not match, once the model was asked", t.seen, ["in"]);
+  t = tell(); r = rewindPiSession(manager(branch), "not a request"); r.asked(); r.settle(); is("told: not a rewind request", t.seen, []);
+}
 // A request body can't carry the gateway's own keys.
 is("body metadata", requestBodyMetadata({ model: "m", __mindstoneRewind: { userHashes: [] }, __mindstoneFinalTextOnly: true, agentId: "a" }), { model: "m", agentId: "a" });
 is("no body metadata", requestBodyMetadata("x"), undefined);
@@ -277,6 +294,14 @@ const aMore = A(t.reply);
 // (Known limit, the same one: a session the client has left behind is never moved.)
 t = await turn("regenerate on the older branch", "conv-a", [u1, a1, u2, a2, u3, a3, U("One more.")]);
 expect("a regenerate on a branch the session is not on takes nothing back", t.saw, [u1, a1, u2e, a2e, U("One more."), aMore, U("One more.")]);
+// It was asked on top of the session, so it is in the session, and it is recorded like any turn: the
+// record holds this reply.
+{
+  const { createHash } = await import("node:crypto");
+  const replyHash = createHash("sha256").update(t.reply.trim()).digest("hex");
+  const dir = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/console/paths";
+  if (!fs.readdirSync(dir).some((name) => fs.readFileSync(dir + "/" + name, "utf8").includes(replyHash))) fail("a turn asked on top of a session that did not match was not recorded");
+}
 
 // --- Conversation F: regenerate the first reply.
 const f1 = U("Name a colour.");
@@ -478,7 +503,8 @@ REWINDS="$(grep -rl '"event":"conversation_rewound"\|"event": "conversation_rewo
 EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conversation_rewound' {} + 2>/dev/null | grep -c '"role": \?"event"' || true)"
 # regenerate, edit, first reply, a regenerate tried again, a failed turn dropped, a failed turn sent again
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
-# and its regenerate, the turn after two failed ones.
+# and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
+# its regenerate.
 [[ "${EVENTS}" == "15" ]] || fail "expected 15 rewinds in the transcripts, found ${EVENTS}"
 [[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "15" ]] || fail "expected 15 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "2" ]] || fail "expected 2 stops in the gateway log"
