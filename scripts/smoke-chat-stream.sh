@@ -198,6 +198,7 @@ require("http").createServer((req, res) => {
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ stream: body.stream === true, afterTool }) + "\n");
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     if (flag("always-500")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN, sent Authorization: Bearer tokABC123def456GHI789" } })); return; }
+    if (flag("fail-once") && !fs.existsSync(process.env.STUB_FLAGS + "/failed-once")) { fs.writeFileSync(process.env.STUB_FLAGS + "/failed-once", ""); res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN, sent Authorization: Bearer tokABC123def456GHI789" } })); return; }
     if (flag("empty-stop")) { res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(chunk({ role: "assistant", content: "" }, null));
@@ -442,6 +443,31 @@ rm "${STUB_FLAGS}/always-500"
 touch "${STUB_FLAGS}/empty-stop"
 [[ "$(curl -s -o "${TEMP_RUNTIME}/empty-stop.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-conversation-id: conv-empty-stop' -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Say nothing."}]}' "${URL}/v1/chat/completions")" == "200" ]] || fail "a model that stopped without text was treated as a failed model call: $(head -c 300 "${TEMP_RUNTIME}/empty-stop.json")"
 rm "${STUB_FLAGS}/empty-stop"
+# A first attempt the provider failed and a retry that answered: the reply is a 200, and its provider
+# diagnostics (which hold what the provider said, and the session file's path) go to the owner only,
+# with credentials masked. A regular user and a scoped run get the reply without them.
+touch "${STUB_FLAGS}/fail-once" "${STUB_FLAGS}/plain"
+retried() { rm -f "${STUB_FLAGS}/failed-once"; curl -s -o "${TEMP_RUNTIME}/retried-$1.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H "x-mindstone-user-role: $1" -H "x-mindstone-user-id: smoke-$1" -H "x-mindstone-conversation-id: conv-retried-$1" -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Try twice."}]}' "${URL}/v1/chat/completions"; }
+[[ "$(retried admin)" == "200" ]] || fail "a retried turn was not answered for the owner: $(head -c 300 "${TEMP_RUNTIME}/retried-admin.json")"
+grep -q 'One plain answer, no tools.' "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the retry's answer is not the reply: $(head -c 300 "${TEMP_RUNTIME}/retried-admin.json")"
+grep -q '"providerDiagnostics"' "${TEMP_RUNTIME}/retried-admin.json" && grep -q 'PROVIDER-DOWN' "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the owner's reply does not carry the diagnostics with what the provider said, so the checks below prove nothing"
+[[ "$(retried user)" == "200" ]] || fail "a retried turn was not answered for a regular user"
+grep -q 'One plain answer, no tools.' "${TEMP_RUNTIME}/retried-user.json" || fail "a regular user did not get the retry's answer"
+if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-user.json"; then fail "a regular user was sent the provider diagnostics: $(grep -o '.\{60\}PROVIDER-DOWN.\{20\}' "${TEMP_RUNTIME}/retried-user.json" | head -1)"; fi
+rm -f "${STUB_FLAGS}/failed-once"
+[[ "$(curl -s -o "${TEMP_RUNTIME}/retried-tenant.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"input":"Try twice.","tenantId":"acme","userId":"u2"}' "${URL}/agents/default/runs")" == "200" ]] || fail "a retried tenant run was not answered: $(head -c 300 "${TEMP_RUNTIME}/retried-tenant.json")"
+grep -q 'One plain answer, no tools.' "${TEMP_RUNTIME}/retried-tenant.json" || fail "a tenant run did not get the retry's answer"
+if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-tenant.json"; then fail "a tenant run was sent the provider diagnostics"; fi
+rm -f "${STUB_FLAGS}/failed-once"
+curl -s -o "${TEMP_RUNTIME}/retried-ownerrun.json" -X POST -H 'content-type: application/json' -d '{"input":"Try twice."}' "${URL}/agents/default/runs"
+grep -q '"providerDiagnostics"' "${TEMP_RUNTIME}/retried-ownerrun.json" || fail "an owner run lost its provider diagnostics"
+# The credential in the provider's error is masked in every answer and in the gateway's transcripts.
+# (Pi's own session files on the host keep what the provider said, as given; they are not served.)
+RETRIED_TRANSCRIPTS="$(grep -rl 'Try twice' "${TEMP_RUNTIME}" --include='*.jsonl' 2>/dev/null | grep -v '/pi-sessions/' || true)"
+[[ -n "${RETRIED_TRANSCRIPTS}" ]] || fail "control: no gateway transcript of the retried turns was found"
+grep -q 'PROVIDER-DOWN' ${RETRIED_TRANSCRIPTS} || fail "control: the stored diagnostics do not hold what the provider said"
+if grep -q 'tokABC123def456GHI789' "${TEMP_RUNTIME}"/retried-*.json ${RETRIED_TRANSCRIPTS}; then fail "a credential from a failed attempt's error was sent or stored with a reply"; fi
+rm -f "${STUB_FLAGS}/fail-once" "${STUB_FLAGS}/failed-once" "${STUB_FLAGS}/plain"
 
 # The model call breaks once and its retry succeeds: the start the retry repeats is not shown twice,
 # and what was shown is the whole reply, as stored.
