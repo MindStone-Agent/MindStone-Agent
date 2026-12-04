@@ -269,6 +269,7 @@ import {
   enterpriseProviderOrigins,
   parseEnterpriseRegistration,
   parseEnterpriseUrl,
+  parseMcpServerUrl,
   removeIsolatedProvider,
   literalConfigValue,
   MCP_CALL_TIMEOUT_MS,
@@ -3566,7 +3567,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let listingHandled: () => void = () => undefined;
     // The server's tools as it lists them now, asked with its stored secret.
     const listLive = async (server: McpServerEntry): Promise<McpTool[] | undefined> => {
-      const address = parseEnterpriseUrl(server.url, "url", { allowPrivateHosts });
+      const address = parseMcpServerUrl(server.url, "url", { allowPrivateHosts });
       if ("error" in address) {
         refuse(400, { error: address.error }, { reason: "address", mcpServer: serverId });
         return undefined;
@@ -3622,7 +3623,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       if (action === "save") {
         const unknown = Object.keys(body).filter((key) => key !== "url" && key !== "secret");
         if (unknown.length) throw new McpRegistryError(`unknown field: ${unknown[0]} (a token is given as "secret", the name of a stored secret, never as a value)`, "invalid");
-        const address = parseEnterpriseUrl(body.url, "url", { allowPrivateHosts });
+        const address = parseMcpServerUrl(body.url, "url", { allowPrivateHosts });
         if ("error" in address) throw new McpRegistryError(address.error, "address");
         if (body.secret !== undefined && (typeof body.secret !== "string" || !MCP_SECRET_NAME.test(body.secret))) throw new McpRegistryError("secret must be the name of a stored secret", "invalid");
         if (typeof body.secret === "string") {

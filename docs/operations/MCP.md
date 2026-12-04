@@ -58,6 +58,7 @@ A tool's result is given to the agent between two marker lines, as content from 
 
 - The address follows the same rules as an enterprise model endpoint: https, a public host, and no credentials, query or fragment in the URL. A server that needs a key in the query string can't be added.
 - Private-network servers, and plain http to the gateway's own machine, are allowed only when the gateway host sets `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` in its own environment. The Console can't turn this on.
+- One more plain-http address is accepted: the Docker stack's own deck service, when the gateway's environment names it (`MINDSTONE_DECKS_MCP_URL`) and the server's address is that URL exactly. See [DECKS.md](DECKS.md).
 - A token is stored first with `POST /admin/secrets/<name>` and named in the server's `secret`. It is sent as `Authorization: Bearer <token>` to that server's address only: a redirect is treated as an error, never followed. The token is not shown by the admin API and is not written to the audit log.
 - The address and the stored secret are checked again at each call, with the same refusals as when they were saved.
 - **The address check looks at the name, not at where it resolves.** A public host name that resolves to a private address passes the check, as it does for an enterprise model endpoint. Add only servers whose names you control or trust.
