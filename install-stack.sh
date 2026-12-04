@@ -244,6 +244,8 @@ check_source() {
 valid_clone_ref() {
   local ref="$1"
   [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ && "${ref}" != -* && "${ref}" != */ && "${ref}" != *..* && "${ref}" != *//* && "${ref}" != *.lock && "${ref}" != *@\{* ]] || return 1
+  # A pull request's ref is whoever opened it, not a version of the Console.
+  [[ "${ref}" != pull/* && "${ref}" != refs/pull/* ]] || return 1
   [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || git check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
 }
 
@@ -252,20 +254,26 @@ valid_clone_ref() {
 clone_console() {
   local ref="$1" dir="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}" next="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}.new" commit
   valid_clone_ref "${ref}" || fail "Not a git ref the Console can be cloned at: ${ref}"
-  rm -rf "${next}"
-  git init -q "${next}" || fail "git could not make ${next}."
+  rm -rf "${next}" "${next}.err"
+  # The clone is made with no user or system git config and none of git's location variables: a
+  # hook, a template, a URL rewrite or a GIT_DIR from the calling shell can't change what is fetched
+  # or run anything. (Proxies set in the environment, HTTPS_PROXY and the like, still apply.)
+  sgit() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c credential.helper= "$@"; }
+  sgit init -q --template= "${next}" || fail "git could not make ${next}."
   # No prompt for a password, no credential helper: the Console's repository is public.
-  if ! GIT_TERMINAL_PROMPT=0 git -C "${next}" -c credential.helper= fetch -q --depth 1 --no-tags "${CONSOLE_GIT_URL}" "${ref}" 2>"${next}.err"; then
+  if ! sgit -C "${next}" fetch -q --depth 1 --no-tags "${CONSOLE_GIT_URL}" "${ref}" 2>"${next}.err"; then
     local why; why="$(tail -n 2 "${next}.err" 2>/dev/null | tr '\n' ' ')"
     rm -rf "${next}" "${next}.err"
     fail "The Console could not be fetched from ${CONSOLE_GIT_URL} at ${ref}. ${why}"
   fi
   rm -f "${next}.err"
-  git -C "${next}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || { rm -rf "${next}"; fail "The Console at ${ref} could not be checked out."; }
-  commit="$(git -C "${next}" rev-parse HEAD)"
+  sgit -C "${next}" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || { rm -rf "${next}"; fail "The Console at ${ref} could not be checked out."; }
+  commit="$(sgit -C "${next}" rev-parse HEAD)"
   [[ -f "${next}/Dockerfile" && -f "${next}/mindstone/librechat.yaml" && -f "${next}/mindstone/.env.example" ]] || { rm -rf "${next}"; fail "The Console at ${ref} is not a MindStone Console checkout (no Dockerfile or mindstone/ files)."; }
   rm -rf "${dir}"
-  mv "${next}" "${dir}"
+  [[ ! -e "${dir}" ]] || { rm -rf "${next}"; fail "${dir} could not be replaced (a folder you can't delete, from an earlier run as another user?). Remove it and run this again."; }
+  mv "${next}" "${dir}" || fail "The Console's clone could not be moved into ${dir}."
+  [[ "$(sgit -C "${dir}" rev-parse HEAD 2>/dev/null)" == "${commit}" ]] || fail "The Console's clone in ${dir} is not at ${commit}."
   printf '%s' "${commit}"
 }
 
@@ -327,7 +335,7 @@ print_delete_commands() {
 To delete the stack's data as well, which can't be undone:
   docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
-  cd "${INSTALL_DIR}" && rm -rf data ${CONSOLE_CLONE_NAME} && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
+  cd "${INSTALL_DIR}" && rm -rf data ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)
 MSG
 }
@@ -460,7 +468,6 @@ MSG
     warn "Running as root: the stack would be installed for root (in its home folder, with its ids). If that's because of curl | sudo bash, stop and add your user to the docker group instead."
   fi
   command -v curl >/dev/null 2>&1 || fail "curl is required."
-  command -v git >/dev/null 2>&1 || [[ -n "${arg_console_source}" ]] || fail "git is required (the Console is cloned at its ref and built locally). Install git, or give a Console checkout with --console-source."
   command -v docker >/dev/null 2>&1 || fail "Docker is required: install Docker Desktop (macOS) or Docker Engine (Linux), then run this again."
   if ! docker info >/dev/null 2>&1; then
     fail "Docker isn't reachable (docker info failed). Start Docker. On Linux, if Docker is running, your user may not be in the docker group: run 'sudo usermod -aG docker \$USER', log out and back in, then run this again. Don't run this installer with sudo: it would install into root's home with root's ids."
@@ -521,6 +528,13 @@ MSG
   # No checkout and no build context of your own: the Console is cloned at its ref (#174).
   local console_clone=0
   [[ -n "${CONSOLE_SOURCE}" || -n "${console_other_context}" ]] || console_clone=1
+  if [[ "${console_clone}" == "1" ]]; then
+    # `command -v` isn't enough: on a Mac without the Command Line Tools, /usr/bin/git is a stub that fails.
+    git --version >/dev/null 2>&1 || fail "git is required: the Console is cloned at its ref and built locally. Install git (on macOS: xcode-select --install), or give a Console checkout with --console-source."
+    valid_clone_ref "${CONSOLE_REF}" || fail "Not a git ref the Console can be cloned at: ${CONSOLE_REF}"
+    # Compose reads the build context from .env: a path with characters it treats specially would be misread.
+    [[ "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/@+\ -]*$ ]] || fail "${INSTALL_DIR}: the install folder's path may hold only letters, digits, spaces and . _ / @ + - for the Console to be built there. Choose another --dir."
+  fi
   MINDSTONE_GATEWAY_PORT="$(setting MINDSTONE_GATEWAY_PORT "" MINDSTONE_GATEWAY_PORT 19789)"
   COMPOSE_PROJECT_NAME="$(setting COMPOSE_PROJECT_NAME "" MINDSTONE_PROJECT mindstone-stack)"
   local profiles ollama_url
@@ -543,7 +557,9 @@ MSG
   [[ "${CONSOLE_PORT}" != "${MINDSTONE_GATEWAY_PORT}" ]] || fail "CONSOLE_PORT and MINDSTONE_GATEWAY_PORT must differ."
   [[ "${COMPOSE_PROJECT_NAME}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail "MINDSTONE_PROJECT must be lowercase letters, digits, - and _."
   for ref in "${MINDSTONE_REF}" "${CONSOLE_REF}"; do
-    [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "Not a git ref: ${ref}"
+    # The refs go into download URLs and into git: no "..", which a URL path collapses into
+    # another repository, no leading "-", no empty path segment.
+    [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ && "${ref}" != -* && "${ref}" != *..* && "${ref}" != *//* && "${ref}" != /* && "${ref}" != */ ]] || fail "Not a git ref: ${ref}"
   done
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
@@ -640,7 +656,8 @@ MSG
   # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
   env_set "${ENV_FILE}" COMPOSE_PROJECT_NAME <<<"${COMPOSE_PROJECT_NAME}"
   env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
-  env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
+  # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
+  [[ "${console_clone}" == "1" ]] || env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
   env_set "${ENV_FILE}" CONSOLE_PORT <<<"${CONSOLE_PORT}"
   env_set "${ENV_FILE}" MINDSTONE_GATEWAY_PORT <<<"${MINDSTONE_GATEWAY_PORT}"
   env_set "${ENV_FILE}" OLLAMA_BASE_URL <<<"${ollama_url}"
@@ -654,6 +671,7 @@ MSG
     log "Cloning the Console at ${CONSOLE_REF}..."
     console_commit="$(clone_console "${CONSOLE_REF}")"
     log "MindStone Console:  commit ${console_commit}"
+    env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
     env_set "${ENV_FILE}" CONSOLE_BUILD_CONTEXT <<<"${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
     env_set "${ENV_FILE}" CONSOLE_COMMIT <<<"${console_commit}"
   elif [[ -n "${CONSOLE_SOURCE}" ]]; then

@@ -189,7 +189,7 @@ The commands below assume the default install folder `~/.mindstone-stack` and th
 
 #### A0. Requirements
 
-- macOS or Linux (arm64 or x86_64), with `curl` and `git`. For Windows, see [A6](#a6-windows-powershell).
+- macOS or Linux (arm64 or x86_64), with `curl` and `git`. On macOS, `git` comes with the Command Line Tools: `xcode-select --install` if `git --version` asks for them. For Windows, see [A6](#a6-windows-powershell).
 - Docker with Compose v2 or newer: Docker Desktop on macOS, or Docker Engine with the Compose plugin on Linux. Docker must be running.
 - About 10 GB of free disk space for the images. The first build takes 10 to 20 minutes.
 - Your user can run Docker. On Linux, that means being in the `docker` group (`sudo usermod -aG docker $USER`, then log in again). Don't run the installer with `sudo`: it would install into root's home, with root's ids.
@@ -1051,7 +1051,7 @@ Your changes go in `compose.override.yml` beside `compose.yml`: the installer in
 
 Restarting the gateway from the Console works: the service declares `MINDSTONE_AGENT_SUPERVISOR=docker` and `restart: unless-stopped`, so the gateway exits with code 75 and Docker starts it again (`docs/operations/GATEWAY_RESTART.md`). The gateway's own port can't be changed from the Console's settings in this stack: it listens on 19789 inside the container, and `MINDSTONE_GATEWAY_PORT` moves the host port.
 
-To build from local checkouts instead of the git URLs, run the installer with `--source` and `--console-source`; it keeps their paths in `.env` as `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT`. A build context set there by hand that isn't an absolute path (a git URL, say) is left as it is.
+The installer builds the gateway from its git URL and the Console from a shallow clone at its ref (`console-src` in the install folder). To build from local checkouts instead, run the installer with `--source` and `--console-source`; it keeps their paths in `.env` as `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT`. A build context set there by hand that isn't an absolute path (a git URL, say) is left as it is.
 
 ### The Pi container
 
