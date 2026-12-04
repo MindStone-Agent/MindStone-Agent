@@ -805,11 +805,18 @@ export const PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY = "__mindstoneFinalTextOnly
  * every user message the conversation held, as `piSessionUserTextHash`
  * values, oldest first: the ones that stay and the ones taken back. The
  * session moves only if those are exactly the user messages it holds.
- * `onRewound` is called once the turn that follows has been answered.
+ * `onRewound` is called once the turn that follows has been answered;
+ * `onPutBack` when it was not, and the session is back where it was.
  */
 export const PI_SESSION_REWIND_METADATA_KEY = "__mindstoneRewind";
 
-export type PiSessionRewindRequest = { keptUserHashes: string[]; userHashes: string[]; onRewound?: (droppedUserTurns: number) => void };
+export type PiSessionRewindRequest = {
+  keptUserHashes: string[];
+  userHashes: string[];
+  onRewound?: (droppedUserTurns: number) => void;
+  /** Called when the turn was not answered and the session has been put back to where it was: nothing of this turn is left in it. */
+  onPutBack?: () => void;
+};
 
 /** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
 export function piSessionUserTextHash(text: string): string {
@@ -912,7 +919,14 @@ export function rewindPiSession(sessionManager: unknown, request: unknown, reope
       } catch {
         fresh = undefined;
       }
-      if (putBack(fresh) || putBack(manager)) return;
+      if (putBack(fresh) || putBack(manager)) {
+        try {
+          wanted.onPutBack?.();
+        } catch {
+          // Being told is a courtesy.
+        }
+        return;
+      }
       // The session stays on the new branch, without the turns that were taken back. Said, because
       // the client still shows them.
       console.warn("[mindstone] [chat] a regenerate or edit was not answered and the session could not be put back to where it was");
