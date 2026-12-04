@@ -60,7 +60,8 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (botMatch[1] !== TOKEN) {
-      json(res, 401, { ok: false, description: "Unauthorized" });
+      // Quotes the path it was asked for, as some servers do: the path holds the token as the URL parser wrote it.
+      json(res, 401, { ok: false, description: `Unauthorized: ${url.pathname}` });
       return;
     }
     const method = botMatch[2];

@@ -6114,19 +6114,35 @@ const runningConnectors = new Map<string, RunningConnector>();
  * minute, so a queue that stays unreadable doesn't flood the log.
  */
 const lastQueueReport = new Map<string, { message: string; at: number }>();
-/** Each running connector's resolved credential, so no error text it produces is stored or logged with it (#95). */
-const connectorCredentials = new Map<string, string>();
+/** Each running connector's resolved secrets (its credential, and any further one it resolves itself), so no error text it produces is stored or logged with them (#95). */
+const connectorCredentials = new Map<string, Set<string>>();
 
 /**
- * Text about a connector with its credential (as is, and URL-encoded) replaced
+ * The ways a secret can be written in an error: as is, URL-encoded, as a URL
+ * parser rewrites it in a path, and each of its parts when it holds white
+ * space (a path or header is cut at it). Shorter than 4 characters it is not
+ * replaced: it would match ordinary words.
+ */
+function credentialForms(credential: string): string[] {
+  const forms = new Set([credential, encodeURIComponent(credential), encodeURI(credential)]);
+  try {
+    forms.add(new URL(`http://x/${credential}`).pathname.slice(1));
+  } catch {
+    // Not URL-shaped.
+  }
+  for (const part of credential.split(/\s+/)) if (part.length >= 8) forms.add(part);
+  return [...forms].filter((form) => form.length >= 4).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Text about a connector with its secrets (in the forms above) replaced
  * by *** and other inline secrets masked, for anything the gateway stores or
  * logs about it: runtime status, the log, queue entries (#95).
  */
 function redactConnectorText(connectorId: string, text: string): string {
   let out = text;
-  const credential = connectorCredentials.get(connectorId);
-  if (credential && credential.length >= 4) {
-    for (const form of new Set([credential, encodeURIComponent(credential)])) out = out.split(form).join("***");
+  for (const credential of connectorCredentials.get(connectorId) ?? []) {
+    for (const form of credentialForms(credential)) out = out.split(form).join("***");
   }
   return maskInlineSecrets(out);
 }
@@ -6518,9 +6534,9 @@ export async function startConfiguredConnectors(): Promise<void> {
         }
         credential = resolved.value;
       }
-      if (credential) connectorCredentials.set(connectorId, credential);
-      else connectorCredentials.delete(connectorId);
-      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential };
+      const secrets = new Set<string>(credential ? [credential] : []);
+      connectorCredentials.set(connectorId, secrets);
+      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential, registerSecret: (value) => { if (value) secrets.add(value); } };
       const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
       running.handle = await connector.startInbound(ctx, (message) =>
         handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
@@ -6561,10 +6577,13 @@ export async function startConfiguredConnectors(): Promise<void> {
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      // Said in the log too: a connector that does not start was only visible in its status file.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: failed to start: ${redactConnectorText(connectorId, text)}\n`);
       writeConnectorRuntimeStatus({
         connectorId,
         state: "error",
-        lastError: error instanceof Error ? error.message : String(error),
+        lastError: text,
         updatedAt: new Date().toISOString(),
       });
     }
