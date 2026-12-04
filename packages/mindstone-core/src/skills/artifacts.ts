@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { INTEGRATION_BUILDER_SKILL, formatIntegrationBuilderSkillMarkdown } from "./integration-builder.js";
+import { QA_SKILL, QA_SKILL_VERSION, formatQaSkillMarkdown } from "./qa.js";
 import type { MindStoneSkillDefinition } from "./types.js";
 
 /**
@@ -62,6 +63,11 @@ export function builtinMindStoneSkills(): MindStoneSkill[] {
       artifact: { ...INTEGRATION_BUILDER_SKILL, version: "1.0.0", origin: "builtin" },
       source: "builtin",
       skillMarkdown: formatIntegrationBuilderSkillMarkdown(),
+    },
+    {
+      artifact: { ...QA_SKILL, version: QA_SKILL_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: formatQaSkillMarkdown(),
     },
   ];
 }

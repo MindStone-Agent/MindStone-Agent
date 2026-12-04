@@ -943,7 +943,7 @@ the core agent identity — an overlay never overrides `IDENTITY.md`/`USER.md`,
 user boundaries, or safety rules.
 
 - **Personas** — role/domain overlays that reference their own skills, workflows, and knowledgebases.
-- **Skills** — a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** is the first example.
+- **Skills** — a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it.
 - **Knowledgebases** — curated markdown sources with a deterministic, citation-preserving, extractive index and a dedicated search path.
 - **Workflows** — a deterministic router that forces persona/skill/KB selection from conditions rather than model judgment, before inference.
 

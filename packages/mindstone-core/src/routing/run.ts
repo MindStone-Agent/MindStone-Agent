@@ -272,6 +272,8 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     skills: skills
       ? {
           tokens: skills.tokens,
+          used: skills.used,
+          budget: skills.budget,
           installed: skills.installed,
           inPrompt: skills.inPrompt,
           listedOnly: skills.listedOnly,
