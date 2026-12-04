@@ -110,7 +110,12 @@ Uninstalling a skill that is not installed is refused: `404` from the API
 (`not_found`), an error from the CLI. A skill folder that is a link is never
 removed (`409`, `unsafe_path`): remove the link on the host. A folder the list
 shows as installed with an error (a skill that doesn't load) can be
-uninstalled like any other.
+uninstalled like any other when its name is a skill id (lowercase letters,
+digits and hyphens; up to 64 characters for the API). A folder under any other
+name is not a skill id: remove it on the host. When some files can't be
+removed (`500`, `uninstall_failed`), others may already be gone: the skill can
+be out of the prompt and listed as installed with an error. List again, fix
+the folder on the host, and uninstall again.
 
 **Personas that list the skill.** A persona's `skills.json` is not changed.
 While that persona is active, the missing skill is skipped and its other

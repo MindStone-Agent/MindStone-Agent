@@ -79,7 +79,7 @@ chat() {
   : > "${CAPTURE}"
   local code
   code="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST "${SERVICE[@]}" -H 'content-type: application/json' \
-    -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H "x-mindstone-conversation-id: uninstall-${turn}" \
+    -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H "x-mindstone-conversation-id: ${CONV:-uninstall-${turn}}" \
     -d '{"model":"mindstone/default","messages":[{"role":"user","content":"What can you do for me today?"}]}' "${BASE}/v1/chat/completions")"
   [[ "${code}" == 200 ]] || fail "the owner turn for $1 failed (${code}): $(cat "${BODY}")"
   node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); if (!l.length) { console.error("the mock provider captured no prompt"); process.exit(1); } process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/$1.prompt"
@@ -207,16 +207,29 @@ done
 unchanged "linked skill folders" "${LINKED}"
 grep -q '"userId":"smoke-admin","action":"refused","status":409,"reason":"unsafe_path","skill":"linked-out"' "${AUDIT}" || fail "the link refusal was not audited"
 rm "${SKILLS}/linked-out" "${SKILLS}/linked-in" "${SKILLS}/linked-drafts"
+# A link inside a skill's folder is removed as a link: what it points at stays.
+mkdir -p "${SKILLS}/has-links" "${TEMP_RUNTIME}/outside-kept/sub"
+printf 'KEPT\n' > "${TEMP_RUNTIME}/outside-kept/file"; printf 'KEPT\n' > "${TEMP_RUNTIME}/outside-kept/sub/file"
+ln -s "${TEMP_RUNTIME}/outside-kept" "${SKILLS}/has-links/dir-link"
+ln -s "${TEMP_RUNTIME}/outside-kept/file" "${SKILLS}/has-links/file-link"
+ln -s "${SKILLS}/keep-me" "${SKILLS}/has-links/skill-link"
+ln -s ../drafts "${SKILLS}/has-links/drafts-link"
+INNER="$(snapshot has-links)"
+expect "$(del /admin/skills/has-links)" 200 "uninstalling a skill whose folder holds links"
+[[ ! -e "${SKILLS}/has-links" && "$(cat "${TEMP_RUNTIME}/outside-kept/file" "${TEMP_RUNTIME}/outside-kept/sub/file")" == $'KEPT\nKEPT' ]] || fail "the uninstall followed a link inside the skill's folder"
+unchanged "links inside the skill's folder" "${INNER}" has-links
 echo "linked folders ok"
 
 # --- 4. Uninstall: gone from the folder, the list and the prompt; nothing else changes.
+CONV=same-conversation chat same-before
+in_prompt same-before present "UNINSTALL-SENTINEL-117"
 OTHERS="$(snapshot weekly-report)"
 expect "$(del /admin/skills/weekly-report)" 200 "uninstalling weekly-report"
 body_is '{"ok":true,"id":"weekly-report"}' "uninstalling weekly-report"
 [[ ! -e "${SKILLS}/weekly-report" ]] || fail "the uninstalled skill's folder is still there"
 unchanged "the uninstall" "${OTHERS}" weekly-report
 grep -q '"userId":"smoke-admin","action":"skill_uninstalled","skill":"weekly-report"' "${AUDIT}" || fail "the uninstall was not audited: $(tail -3 "${AUDIT}")"
-[[ "$(grep -c '"action":"skill_uninstalled"' "${AUDIT}")" == 1 ]] || fail "exactly one uninstall should be audited so far"
+[[ "$(grep -c '"action":"skill_uninstalled","skill":"weekly-report"' "${AUDIT}")" == 1 ]] || fail "exactly one uninstall of weekly-report should be audited so far"
 no_host_path "${AUDIT}" "the admin audit"
 if listed weekly-report installed; then fail "the uninstalled skill is still listed as installed: $(cat "${BODY}")"; fi
 listed weekly-report draft || fail "the draft of the same id should still be listed: $(cat "${BODY}")"
@@ -224,6 +237,10 @@ listed keep-me installed || fail "the other skill should still be listed as inst
 expect "$(get '/admin/skills/weekly-report?source=installed')" 404 "reading the uninstalled skill as installed"
 grep -q 'SECOND-DRAFT-SENTINEL-117' "${SKILLS}/drafts/weekly-report/SKILL.md" || fail "the draft of the same id was changed"
 chat uninstalled
+# The next turn of a conversation that had the skill: gone there too.
+CONV=same-conversation chat same-after
+in_prompt same-after absent '<skill id="weekly-report">' "UNINSTALL-SENTINEL-117"
+in_prompt same-after present "KEEP-SENTINEL-117"
 in_prompt uninstalled absent '<skill id="weekly-report">' "UNINSTALL-SENTINEL-117" "SECOND-DRAFT-SENTINEL-117"
 in_prompt uninstalled present "KEEP-SENTINEL-117" "${QA_LINE}"
 # Again: a clear 404, audited as a refusal, and still nothing else changed.
@@ -286,7 +303,7 @@ expect "$(del /admin/skills/broken-skill)" 200 "uninstalling a broken skill"
 mkdir -p "${SKILLS}/stuck-skill/inner" && printf 'x\n' > "${SKILLS}/stuck-skill/inner/file"
 chmod 555 "${SKILLS}/stuck-skill/inner"
 expect "$(del /admin/skills/stuck-skill)" 500 "uninstalling a skill whose files can't be removed"
-body_is '{"ok":false,"error":"the files of skill \"stuck-skill\" could not be removed; check the skills directory on the gateway host","code":"uninstall_failed"}' "uninstalling a skill whose files can't be removed"
+body_is '{"ok":false,"error":"some files of skill \"stuck-skill\" could not be removed, and it may no longer load; check the skills directory on the gateway host","code":"uninstall_failed"}' "uninstalling a skill whose files can't be removed"
 grep -q '"userId":"smoke-admin","action":"refused","status":500,"reason":"uninstall_failed","skill":"stuck-skill"' "${AUDIT}" || fail "the failed uninstall was not audited: $(tail -2 "${AUDIT}")"
 no_host_path "${AUDIT}" "the admin audit after a failed uninstall"
 chmod 755 "${SKILLS}/stuck-skill/inner"

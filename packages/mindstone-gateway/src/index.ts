@@ -3425,7 +3425,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         result = uninstallMindStoneSkill(skillsDir, id);
       } catch {
         // A file-system error names a host path: neither the answer nor the audit repeats it.
-        refuse(500, { error: `the files of skill "${id}" could not be removed; check the skills directory on the gateway host`, code: "uninstall_failed" }, { reason: "uninstall_failed", skill: id });
+        refuse(500, { error: `some files of skill "${id}" could not be removed, and it may no longer load; check the skills directory on the gateway host`, code: "uninstall_failed" }, { reason: "uninstall_failed", skill: id });
         return;
       }
       if (!result.ok) {
