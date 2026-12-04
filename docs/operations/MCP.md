@@ -65,7 +65,9 @@ A tool's result is given to the agent between two marker lines, as content from 
 
 ## What is spoken
 
-MCP's Streamable HTTP transport only: `initialize`, `tools/list` and `tools/call`. No stdio servers, no resources, prompts, sampling or elicitation, and no OAuth sign-in to a server. A server may answer with JSON or with an event stream; a stream is read only as far as the answer. Stopping a turn stops a call in progress.
+MCP's Streamable HTTP transport only: `initialize`, `tools/list` and `tools/call`. No stdio servers, no resources (except a file a tool returns, below), prompts, sampling or elicitation, and no OAuth sign-in to a server.
+
+A tool may return a file as an embedded resource with a `blob` (#219). The gateway stores it (16 MiB at most, 3 a turn) and the model reads the gateway's line with a download link instead of the bytes. A tools/call answer may then be up to 24 MiB, and answers over 8 MiB are read one at a time. The resource's `uri` is never fetched. See [FILES.md](FILES.md). A server may answer with JSON or with an event stream; a stream is read only as far as the answer. Stopping a turn stops a call in progress.
 
 ## Audit
 
