@@ -328,6 +328,47 @@ for label, made in [("plain", deck.build(one(bullets=["x"]))[0]), ("branded", de
     for leak in (b"Steve Canny", b"BRAND-AUTHOR", b"BRAND-KEYWORDS", b"BRAND-COMPANY", b"TitlesOfParts"):
         if leak in docprops: bad.append(f"{label}: the deck's properties carry {leak.decode()}")
     if props.author != "MindStone" or props.title != "t" or props.created.year < 2025: bad.append(f"{label}: properties {props.author!r} {props.title!r} {props.created}")
+# Parts that say who worked on the master, and how, stay behind: authors (with their emails), comment
+# authors, change and revision history, custom properties (sensitivity labels), document-library XML.
+from pptx.opc.package import Part
+from pptx.opc.packuri import PackURI
+history = Presentation()
+s = history.slides.add_slide(history.slide_layouts[1]); s.shapes.title.text = "SAMPLE-SLIDE"
+def attach(owner, name, content_type, reltype, marker):
+    part = Part(PackURI(name), content_type, history.part.package, f'<?xml version="1.0" encoding="UTF-8"?><x note="{marker}"/>'.encode())
+    owner.relate_to(part, reltype)
+attach(history.part, "/ppt/authors.xml", "application/vnd.ms-powerpoint.authors+xml", "http://schemas.microsoft.com/office/2018/10/relationships/authors", "AUTHOR-PERSON@example.com")
+attach(history.part, "/ppt/commentAuthors.xml", "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml", RT.COMMENT_AUTHORS, "COMMENT-PERSON@example.com")
+attach(history.part, "/ppt/changesInfos/changesInfo1.xml", "application/vnd.ms-powerpoint.changesinfo+xml", "http://schemas.microsoft.com/office/2016/11/relationships/changesInfo", "CHANGES-PERSON@example.com")
+attach(history.part, "/ppt/revisionInfo.xml", "application/vnd.ms-powerpoint.revisioninfo+xml", "http://schemas.microsoft.com/office/2015/10/relationships/revisionInfo", "REVISION-MARK")
+attach(history.part, "/customXml/item1.xml", "application/xml", RT.CUSTOM_XML, "LIBRARY-MARK")
+attach(history.part.package, "/docProps/custom.xml", "application/vnd.openxmlformats-officedocument.custom-properties+xml", RT.CUSTOM_PROPERTIES, "MSIP_Label_TEMPLATE")
+history.core_properties.last_printed = __import__("datetime").datetime(2019, 1, 1)
+history.save(os.path.join(folder, "history.pptx"))
+with zipfile.ZipFile(os.path.join(folder, "history.pptx")) as source:
+    if sum(m in source.read(n) for n in source.namelist() for m in (b"AUTHOR-PERSON", b"MSIP_Label_TEMPLATE", b"LIBRARY-MARK")) != 3: bad.append("the history test master lacks its parts: the check below would prove nothing")
+for keep in (False, True):
+    json.dump({"template": "history.pptx", "keep_template_slides": keep}, open(os.path.join(folder, "brand.json"), "w"))
+    made, _ = deck.build(one(bullets=["x"]), deck.load_brand(folder))
+    archive = zipfile.ZipFile(io.BytesIO(made)); everything = b"".join(archive.read(n) for n in archive.namelist())
+    gone = [b"CHANGES-PERSON", b"REVISION-MARK", b"LIBRARY-MARK", b"MSIP_Label_TEMPLATE"] + ([] if keep else [b"AUTHOR-PERSON", b"COMMENT-PERSON"])
+    for marker in gone:
+        if marker in everything: bad.append(f"history master, keep={keep}: {marker.decode()} is in the deck")
+    if b"lastPrinted" in archive.read("docProps/core.xml"): bad.append(f"history master, keep={keep}: the master's last-printed date is in the deck")
+    for problem in dangling(made): bad.append(f"history master, keep={keep}: a reference to a part that is gone: {problem}")
+# A brand folder that can be listed but not entered (a common chmod -R 644) stops the start too.
+listable = os.environ["BRAND_DIR"] + "-listable"; os.makedirs(listable); open(os.path.join(listable, "brand.json"), "w").write("{}"); os.chmod(listable, 0o644)
+try:
+    if os.geteuid() != 0:
+        try: deck.load_brand(listable); bad.append("a brand folder that can be listed but not entered was taken as no brand")
+        except deck.DeckError as error:
+            if "can't be read by the service" not in str(error): bad.append(f"a listable, unenterable brand folder: {error!r}")
+finally: os.chmod(listable, 0o755)
+# A brand pack with layouts and no template is checked at start too: the names must be python-pptx's own.
+try: deck.check_brand(deck.Brand(layouts={"table": "No Such Layout"})); bad.append("a brand pack with a bad layout name and no template passed the start-up check")
+except deck.DeckError as error:
+    if "a test deck can't be built on the brand pack" not in str(error): bad.append(f"layouts without a template: {error!r}")
+deck.check_brand(deck.Brand(layouts={"table": "Title Only"}, font="Montserrat"))
 # The size cap refuses a deck over it.
 saved_cap = deck.MAX_DECK_BYTES; deck.MAX_DECK_BYTES = 1000
 try: deck.build(one(bullets=["x"])); bad.append("a deck over the size cap was built")
@@ -430,6 +471,9 @@ else:
     body = gateway.group(1)
     if not re.search(r'^    dns_search: \["\."\]\s*$', body, re.M): bad.append('the gateway entry does not set dns_search: ["."]')
     if "MINDSTONE_DECKS_MCP_URL: http://decks:8080/mcp" not in body or not re.search(r"^    networks: \[decks\]", body, re.M): bad.append("the gateway entry lost its address or network")
+# The file's own instructions for an existing override name all three gateway entries.
+header = text.split("services:", 1)[0]
+if not all(word in header for word in ("MINDSTONE_DECKS_MCP_URL", "decks", "dns_search")) or "two entries" in header: bad.append("the file's header doesn't name the gateway's three entries")
 if bad: print("\n".join(bad)); sys.exit(1)
 print("override file checks passed")
 PY

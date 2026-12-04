@@ -83,15 +83,19 @@ def load_brand(folder: str | None) -> Brand:
     """Reads `brand.json` from the folder. A missing folder or file is no brand; a bad one is an error at start."""
     if not folder:
         return Brand()
-    if os.path.isdir(folder):
-        # A folder the service can't read would look empty, and the decks would quietly be plain.
-        try:
-            os.listdir(folder)
-        except OSError:
-            raise DeckError("the brand folder can't be read by the service: it runs as uid 1000") from None
     path = os.path.join(folder, "brand.json")
-    if not os.path.isfile(path):
+    # A folder the service can't list or enter would look empty, and the decks would quietly be plain.
+    # Only a folder or brand.json that is really not there means no brand.
+    try:
+        if os.path.isdir(folder):
+            os.listdir(folder)
+        os.stat(path)
+    except FileNotFoundError:
         return Brand()
+    except OSError:
+        raise DeckError("the brand folder or brand.json can't be read by the service: it runs as uid 1000, and needs to read and enter the folder") from None
+    if not os.path.isfile(path):
+        raise DeckError("brand.json is not a file")
     with open(path, "r", encoding="utf-8") as handle:
         raw = json.load(handle)
     if not isinstance(raw, dict):
@@ -218,29 +222,44 @@ def _check_template(prs) -> None:
                 raise DeckError(f"brand.json: the template links to a file outside itself ({rel.reltype.rsplit('/', 1)[-1]} at an address); put that file inside the template instead")
 
 
+#: Parts that say who worked on the template and how: dropped from every deck. Comment authors stay
+#: when the template's slides are kept, since their comments name them.
+HISTORY_RELS = {
+    RT.CUSTOM_PROPERTIES,  # docProps/custom.xml: custom fields, sensitivity labels
+    RT.CUSTOM_XML,  # customXml/*: document-library metadata
+    "http://schemas.microsoft.com/office/2016/11/relationships/changesInfo",
+    "http://schemas.microsoft.com/office/2015/10/relationships/revisionInfo",
+}
+AUTHOR_RELS = {RT.COMMENT_AUTHORS, "http://schemas.microsoft.com/office/2018/10/relationships/authors"}
+
 #: What a deck says about itself: nothing of the template's or python-pptx's own history.
 APP_PROPERTIES = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
                   b'<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
                   b'<Application>MindStone</Application></Properties>')
 
 
-def _fresh_metadata(prs, title: str) -> None:
-    """The file's properties are this deck's: the template's author, dates, preview and slide titles stay behind."""
+def _fresh_metadata(prs, title: str, kept_slides: bool = False) -> None:
+    """The file's properties are this deck's: the template's authors, history, dates, preview and slide titles stay behind."""
     props = prs.core_properties
     now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
     props.title, props.author, props.last_modified_by = title, "MindStone", "MindStone"
     for field in ("subject", "keywords", "comments", "category", "content_status", "identifier", "language", "version"):
         setattr(props, field, "")
     props.created, props.modified, props.revision = now, now, 1
-    props.last_printed = now
+    for printed in props._element.findall("{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}lastPrinted"):
+        props._element.remove(printed)
     package = prs.part.package
     for rid, rel in list(package._rels.items()):
-        if rel.reltype == RT.THUMBNAIL:
-            # A picture of the template's first slide, shown in file previews.
+        if rel.reltype in (RT.THUMBNAIL, RT.CUSTOM_PROPERTIES):
+            # A picture of the template's first slide, shown in file previews; the template's custom fields.
             package._rels.pop(rid)
         elif rel.reltype == RT.EXTENDED_PROPERTIES:
             # app.xml lists the template's slide titles, its company and its manager.
             rel.target_part._blob = APP_PROPERTIES
+    drop = HISTORY_RELS if kept_slides else HISTORY_RELS | AUTHOR_RELS
+    for rid, rel in list(prs.part.rels.items()):
+        if not rel.is_external and rel.reltype in drop:
+            prs.part.rels.pop(rid)
 
 
 def _layout(prs, brand: Brand, kind: str):
@@ -376,7 +395,7 @@ def _add_to_last_section(prs, slide_ids: list[int]) -> None:
 
 def check_brand(brand: Brand) -> None:
     """Builds a small deck on the brand at start, so a template that can't carry a deck stops the start."""
-    if not brand.template:
+    if brand == Brand():
         return
     sample = {"title": "Brand check", "slides": [{"layout": kind, "title": kind, "notes": "notes", **extra} for kind, extra in (
         ("title", {"subtitle": "s"}), ("section", {}), ("bullets", {"bullets": ["a"]}), ("two_column", {"left": ["a"], "right": ["b"]}),
@@ -438,12 +457,12 @@ def build(description: object, brand: Brand | None = None) -> tuple[bytes, dict]
                 frame.text = entry["notes"]
     if brand.template and brand.keep_template_slides:
         _add_to_last_section(prs, [entry.id for entry in list(prs.slides._sldIdLst)[kept:]])
-    _fresh_metadata(prs, deck["title"])
+    _fresh_metadata(prs, deck["title"], kept_slides=bool(brand.template and brand.keep_template_slides))
     out = io.BytesIO()
     prs.save(out)
     data = out.getvalue()
     if len(data) > MAX_DECK_BYTES:
-        raise DeckError(f"the finished deck is {len(data) / (1024 * 1024):.1f} MiB, over the {MAX_DECK_BYTES // (1024 * 1024)} MiB limit; use fewer slides")
+        raise DeckError(f"the finished deck is {len(data) / (1024 * 1024):.1f} MiB, over the {MAX_DECK_BYTES // (1024 * 1024)} MiB limit; use fewer slides, or a brand master with smaller pictures")
     # Two parts under one name make a file PowerPoint repairs or refuses: never hand one out.
     names = zipfile.ZipFile(io.BytesIO(data)).namelist()
     if len(names) != len(set(names)):

@@ -94,7 +94,9 @@ your own slide master, put a folder named `brand` beside `compose.override.yml`,
 ```
 
 - `template`: the file's name. It must be in the `brand` folder.
-- `layouts`: for each kind of slide, the name of the layout in your master to use. A kind you
+- `layouts`: for each kind of slide, the name of the layout in your master to use (with no
+  `template`, one of python-pptx's own: Title Slide, Title and Content, Section Header, Two
+  Content, Title Only). A kind you
   leave out uses the layout of that standard name if the master has one, and otherwise the
   master's first layout that has a title. A name the master does not have is an error when a deck
   asks for that kind.
@@ -109,8 +111,10 @@ The master must be a plain presentation: a macro-enabled file, a show or a templ
 PowerPoint would fetch when a deck is opened; embed it instead. Ordinary web links are fine.
 
 A deck's file properties are its own: author and last editor "MindStone", the deck's title, and
-the time it was built. The master's author, dates, preview picture, company and slide titles do
-not carry over. If the master's notes page has no text area, speaker notes have nowhere to go and
+the time it was built. The master's author, dates, preview picture, company, slide titles, custom
+properties (sensitivity labels among them), change and revision history, and the list of people
+who edited or commented on it do not carry over. With `keep_template_slides`, the kept slides'
+comments stay, and so does the list of their authors. If the master's notes page has no text area, speaker notes have nowhere to go and
 are left out.
 
 The folder is mounted read-only. The service checks it when it starts, by building a test deck of
