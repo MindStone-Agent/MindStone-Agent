@@ -4,7 +4,8 @@
 #   - a streamed turn whose client leaves: the model call is cut short, not read to its end
 #   - the conversation is free at once: the next message is answered without waiting for the old reply
 #   - the same for a request without stream
-#   - a turn in another conversation, running at the same time, is not touched
+#   - a turn in another conversation, running at the same time, is not touched; nor is another
+#     request on the same conversation, whichever of the two is the one that is stopped
 #   - a turn whose client stays is answered whole, and is not counted as stopped
 #   - the stopped turn's question is still in the conversation the model is sent next
 # A stub OpenAI-compatible provider on base+54 writes slowly; the gateway is on base+53. Synthetic text only.
@@ -115,9 +116,10 @@ async function answer(label, conversation, messages) {
   return body.choices[0].message.content;
 }
 // A streamed turn that the client leaves after it has seen `chunks` pieces of text.
-async function streamedThenStopped(conversation, messages, chunks = 3) {
+async function streamedThenStopped(conversation, messages, chunks = 3, afterStart = () => undefined) {
   const stop = new AbortController();
   const response = await request(conversation, messages, { stream: true, signal: stop.signal });
+  await afterStart();
   if (response.status !== 200) fail("a streamed turn: status " + response.status);
   const reader = response.body.getReader(); const decoder = new TextDecoder();
   let got = 0, buffered = "";
@@ -166,17 +168,36 @@ const want = Array.from({ length: 80 }, (_, i) => "word" + (i + 1)).join(" ");
 if (whole !== want) fail("a turn in another conversation was not answered whole while one was stopped: " + JSON.stringify(whole.slice(0, 80)) + " (" + whole.split(" ").length + " words)");
 lines = stubLog();
 if (!lines.some((l) => l.at === "done" && l.asked === "slow three") || lines.some((l) => l.at === "cut" && l.asked === "slow three")) fail("the other conversation's model call was cut");
+// Two requests on one conversation: only the one whose client leaves is stopped.
+// The one that is waiting is stopped; the one that is running is answered whole.
+const running = answer("the running request of two", "conv-same-1", [U("slow six")]);
+await logged("the running request of two", (l) => l.at === "start" && l.asked === "slow six");
+const waiting = new AbortController();
+const waited = request("conv-same-1", [U("slow seven")], { signal: waiting.signal }).then(() => "answered", () => "gone");
+await sleep(400);
+waiting.abort();
+if (await waited !== "gone") fail("control: the waiting request was answered before it was given up");
+if (await running !== want) fail("a running request was not answered whole when a waiting one on its conversation was stopped");
+// The one that is running is stopped; the one that is waiting is answered whole.
+let second;
+await streamedThenStopped("conv-same-2", [U("slow eight")], 12, async () => {
+  await logged("the running request that will be stopped", (l) => l.at === "start" && l.asked === "slow eight");
+  second = answer("the waiting request of two", "conv-same-2", [U("slow nine")]);
+  await sleep(300);
+});
+await logged("the stopped running request", (l) => l.at === "cut" && l.asked === "slow eight");
+if (await second !== want) fail("a waiting request was not answered whole after the running one on its conversation was stopped");
 // A streamed turn read to its end is not a stop.
 const full = await request("conv-full", [U("quick five")], { stream: true });
 const fullText = await full.text();
 if (!fullText.includes("quick reply to: quick five") || !fullText.trimEnd().endsWith("data: [DONE]")) fail("a streamed turn read to its end: " + JSON.stringify(fullText.slice(-200)));
 const cuts = stubLog().filter((l) => l.at === "cut").map((l) => l.asked).sort();
-if (JSON.stringify(cuts) !== JSON.stringify(["slow four", "slow one", "slow two"])) fail("model calls cut short: " + JSON.stringify(cuts));
+if (JSON.stringify(cuts) !== JSON.stringify(["slow eight", "slow four", "slow one", "slow two"])) fail("model calls cut short: " + JSON.stringify(cuts));
 console.log("stop checks passed");
 JS
 
 # Each stop is in the gateway log, and only those.
 STOPS="$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log" || true)"
-[[ "${STOPS}" == "3" ]] || fail "expected 3 stops in the gateway log, found ${STOPS}"
+[[ "${STOPS}" == "5" ]] || fail "expected 5 stops in the gateway log, found ${STOPS}"
 
-echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question still in it, a turn in another conversation is untouched, and a turn read to its end is not a stop"
+echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question still in it, a turn in another conversation and another request on the same conversation are untouched, and a turn read to its end is not a stop"

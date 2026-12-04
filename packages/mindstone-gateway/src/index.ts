@@ -5702,10 +5702,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         configPath: loadedConfig.path,
         metadata: { ...metadata, model, ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true } : {}) },
         identityFormation,
+        // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
         onRunStarted: (id) => {
           runId = id;
-          // The client left before the run was registered.
-          if (clientGone) runManager.abort(id);
         },
         ...(live
           ? {
