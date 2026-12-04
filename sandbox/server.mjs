@@ -27,7 +27,7 @@ const WORKSPACE = process.env.SANDBOX_WORKSPACE ?? "/workspace";
 const DEFAULT_TIMEOUT_S = Number(process.env.SANDBOX_DEFAULT_TIMEOUT_SECONDS ?? 300);
 const MAX_TIMEOUT_S = Number(process.env.SANDBOX_MAX_TIMEOUT_SECONDS ?? 1800);
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
-const MAX_READ_BYTES = 32 * 1024 * 1024;
+const MAX_READ_BYTES = 50 * 1024 * 1024;
 // What one command sends back: Pi's bash tool keeps at most 50 KB / 2000 lines in memory and writes
 // anything more to a temp file on the gateway's disk. The sandbox keeps under both, so nothing it
 // produces lands on the gateway: the head streams live, the tail comes at the end, and the full

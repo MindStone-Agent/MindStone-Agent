@@ -28,7 +28,17 @@ export type PiSessionSandboxOptions = {
   tools: string[];
   /** Default command timeout when the model gives none, in seconds. */
   commandTimeoutSeconds?: number;
+  /**
+   * Files out (#219): stores a sandbox file for the user and gives back the gateway's line about it.
+   * With it, the turn also gets a share_file tool.
+   */
+  shareFile?: (file: { path: string; stream: AsyncIterable<Uint8Array> }) => Promise<{ line: string; expiresAt: string }>;
 };
+
+/** The largest sandbox file share_file takes (#219). It streams to disk, never held whole. */
+export const SANDBOX_SHARE_MAX_BYTES = 50 * 1024 * 1024;
+/** share_file calls one turn may make (#219). */
+export const SANDBOX_SHARE_MAX_PER_TURN = 5;
 
 type BashOperations = {
   exec: (command: string, cwd: string, options: { onData: (data: Buffer) => void; signal?: AbortSignal; timeout?: number; env?: unknown }) => Promise<{ exitCode: number | null }>;
@@ -103,6 +113,8 @@ export function createSandboxOperations(input: { url: string; token: string; com
   read: ReadOperations;
   write: WriteOperations;
   edit: EditOperations;
+  /** A file's bytes as they arrive (share_file), not held whole. */
+  openRead: (path: string, signal?: AbortSignal) => Promise<AsyncIterable<Uint8Array>>;
 } {
   const base = sandboxBaseUrl(input.url);
   const doFetch = input.fetchImpl ?? fetch;
@@ -212,7 +224,13 @@ export function createSandboxOperations(input: { url: string; token: string; com
       return { exitCode: typeof result.exit === "number" ? result.exit : 1 };
     },
   };
+  const openRead = async (path: string, signal?: AbortSignal): Promise<AsyncIterable<Uint8Array>> => {
+    const response = await post("/v1/read", { path }, signal);
+    if (!response.ok || !response.body) return failure(response, `can't read ${path}`);
+    return response.body as unknown as AsyncIterable<Uint8Array>;
+  };
   return {
+    openRead,
     bash,
     read: {
       readFile: read,
@@ -250,7 +268,7 @@ export function createSandboxToolDefinitions(input: {
     write: () => input.factories.createWriteToolDefinition(cwd, { operations: operations.write }),
     edit: () => input.factories.createEditToolDefinition(cwd, { operations: operations.edit }),
   };
-  return names.map((name) => {
+  const definitions: PiToolDefinition[] = names.map((name) => {
     const definition = make[name]();
     if (definition.name !== name) throw new Error(`sandbox: Pi's ${name} tool factory made a tool named ${definition.name}`);
     const execute = definition.execute as ((...args: unknown[]) => unknown) | undefined;
@@ -264,6 +282,43 @@ export function createSandboxToolDefinitions(input: {
         execute.call(definition, toolCallId, withSandboxHome(params), signal, onUpdate, withSandboxCwd(ctx, cwd)),
     };
   });
+  const shareFile = input.sandbox.shareFile;
+  if (shareFile) definitions.push(createShareFileTool({ cwd, openRead: operations.openRead, shareFile }));
+  return definitions;
+}
+
+/**
+ * share_file (#219): hands the user a file from the sandbox. The gateway stores it and writes the line
+ * the model gets, with the download link, which the model puts in its reply as given.
+ */
+function createShareFileTool(input: {
+  cwd: string;
+  openRead: (path: string, signal?: AbortSignal) => Promise<AsyncIterable<Uint8Array>>;
+  shareFile: NonNullable<PiSessionSandboxOptions["shareFile"]>;
+}): PiToolDefinition {
+  let shared = 0;
+  return {
+    name: "share_file",
+    label: "share_file",
+    description: `Gives the user a file from this conversation's sandbox (a report, a deck, a zip, at most ${SANDBOX_SHARE_MAX_BYTES / (1024 * 1024)} MB). The file is copied out and you get a Markdown download link: put that Markdown link in your reply exactly as given, not inside code or backticks. The user downloads it from the MindStone Console; the link expires. Relative paths are in the working folder ${input.cwd}.`,
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string", description: "The file's path in the sandbox, relative to the working folder or absolute." } },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    execute: async (_toolCallId: unknown, params: unknown, signal?: AbortSignal) => {
+      const raw = typeof (params as { path?: unknown } | undefined)?.path === "string" ? (params as { path: string }).path : "";
+      if (!raw.trim()) throw new Error("share_file needs the file's path");
+      if (shared >= SANDBOX_SHARE_MAX_PER_TURN) throw new Error(`this turn has already shared ${SANDBOX_SHARE_MAX_PER_TURN} files, the most allowed`);
+      shared += 1;
+      const home = raw === "~" || raw.startsWith("~/") ? SANDBOX_WORKSPACE_ROOT + raw.slice(1) : raw;
+      const path = posix.resolve(input.cwd, home);
+      const stream = await input.openRead(path, signal);
+      const stored = await input.shareFile({ path, stream });
+      return { content: [{ type: "text", text: stored.line }], details: { expiresAt: stored.expiresAt } };
+    },
+  };
 }
 
 /**
