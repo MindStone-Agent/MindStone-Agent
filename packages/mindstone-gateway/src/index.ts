@@ -6119,16 +6119,18 @@ const connectorCredentials = new Map<string, Set<string>>();
 
 /**
  * The ways a secret can be written in an error: as is, URL-encoded, as a URL
- * parser rewrites it in a path, and each of its parts when it holds white
- * space (a path or header is cut at it). Shorter than 4 characters it is not
- * replaced: it would match ordinary words.
+ * parser rewrites it in a path, and each of its parts of 8 or more
+ * characters when it holds white space (a path or header is cut at it). A
+ * form shorter than 4 characters is not replaced: it would match ordinary words.
  */
 function credentialForms(credential: string): string[] {
-  const forms = new Set([credential, encodeURIComponent(credential), encodeURI(credential)]);
-  try {
-    forms.add(new URL(`http://x/${credential}`).pathname.slice(1));
-  } catch {
-    // Not URL-shaped.
+  const forms = new Set([credential]);
+  for (const write of [encodeURIComponent, encodeURI, (text: string) => new URL(`http://x/${text}`).pathname.slice(1)]) {
+    try {
+      forms.add(write(credential));
+    } catch {
+      // Not something that can be written that way.
+    }
   }
   for (const part of credential.split(/\s+/)) if (part.length >= 8) forms.add(part);
   return [...forms].filter((form) => form.length >= 4).sort((a, b) => b.length - a.length);
@@ -6141,9 +6143,9 @@ function credentialForms(credential: string): string[] {
  */
 function redactConnectorText(connectorId: string, text: string): string {
   let out = text;
-  for (const credential of connectorCredentials.get(connectorId) ?? []) {
-    for (const form of credentialForms(credential)) out = out.split(form).join("***");
-  }
+  // Longest first over all of them: one secret can hold another.
+  const forms = [...(connectorCredentials.get(connectorId) ?? [])].flatMap(credentialForms).sort((a, b) => b.length - a.length);
+  for (const form of forms) out = out.split(form).join("***");
   return maskInlineSecrets(out);
 }
 

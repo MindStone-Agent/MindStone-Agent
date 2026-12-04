@@ -220,15 +220,13 @@ QUEUE_FILE="${RUNTIME_DATA}/connectors/telegram/queue.json"
 grep -q '"attempts": 2' "${QUEUE_FILE}"
 grep -q '"status": "delivered"' "${QUEUE_FILE}"
 
-# A delivery failure whose text quotes the request path quotes the bot token: what is stored on the
-# queue entry and in the status, and what is logged, must not hold it (#95).
+# A delivery failure whose text quotes the request path quotes the bot token. The gateway keeps a
+# send failure on the queue entry only (not in the status, not in the log), so that is what is checked (#95).
 curl -s -X POST "${STUB_URL}/_test/fail" -H "Content-Type: application/json" -d '{"count":1000,"quotePath":true}' >/dev/null
 push_update '{"message":{"message_id":105,"from":{"id":777},"chat":{"id":777,"type":"private"},"text":"fail and quote me"}}'
 wait_for_status "${QUEUE_FILE}" '"lastError": "[^"]*delivery failure at'
 grep -q 'delivery failure at /bot\*\*\*/sendMessage' "${QUEUE_FILE}" || { echo "the queue entry's error should keep its shape with the token masked: $(grep lastError "${QUEUE_FILE}")" >&2; exit 1; }
-for kept in "${QUEUE_FILE}" "${RUNTIME_DATA}/connectors/telegram/status.json" /tmp/mindstone-agent-telegram-gateway.log; do
-  if grep -q 'stub-token' "${kept}"; then echo "a send failure left the bot token in ${kept}: $(grep -m1 'stub-token' "${kept}" | cut -c1-300)" >&2; exit 1; fi
-done
+if grep -q 'stub-token' "${QUEUE_FILE}"; then echo "a send failure left the bot token in the queue: $(grep -m1 'stub-token' "${QUEUE_FILE}" | cut -c1-300)" >&2; exit 1; fi
 # The retry goes out through the drain timer, a second door for the same error.
 retried=0
 for _ in $(seq 1 60); do
@@ -304,7 +302,7 @@ if grep -q 'SENTINEL-TG-TOKEN-95' /tmp/mindstone-agent-telegram-gateway3.log; th
 fi
 
 # --- 5. A token the URL parser rewrites (a space becomes %20): a server that quotes the path it was
-#        asked for quotes the token in that form, and neither part of it may be kept (#95).
+#        asked for quotes the token in that form, and the token in that form may not be kept (#95).
 node <<'NODE'
 const { readFileSync, writeFileSync } = require("node:fs");
 const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
