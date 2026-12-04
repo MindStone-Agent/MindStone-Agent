@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { neutralizeProviderPayload } from "@mindstone-agent/core";
+import { ReplyStreamFilter, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -280,6 +280,8 @@ type PiSessionEventCapture = {
   events: PiSessionEventSummary[];
   eventCounts: Record<string, number>;
   assistantTexts: string[];
+  /** Each assistant message that ended with text, in order; `brokeOff`: its model call failed or was aborted. */
+  assistantMessages: Array<{ text: string; brokeOff: boolean }>;
   lastAssistantText?: string;
   /**
    * The text of the latest assistant message seen, empty when that message
@@ -753,7 +755,8 @@ function textDeltaFromAssistantStreamEvent(value: unknown): string | undefined {
   const input = record(value);
   if (!input) return undefined;
   if (input.type !== "text_delta") return undefined;
-  return stringValue(input.delta);
+  // As the model sent it: a delta that is only a line break or a space is text too (#209).
+  return typeof input.delta === "string" && input.delta ? input.delta : undefined;
 }
 
 function assistantStreamEventSummary(value: unknown): Partial<PiSessionEventSummary> {
@@ -795,6 +798,31 @@ function messageSummary(message: PiAgentMessage | undefined): Partial<PiSessionE
  * message's text only (a connector that answers every trigger, Synapse).
  */
 export const PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY = "__mindstoneFinalTextOnly";
+
+/**
+ * Request metadata key: true when the caller shows the reply while it is
+ * written (a streamed chat completion, #209). The turn's reply is then every
+ * assistant message's text, in order, with an empty line between: what the
+ * caller watched appear, not only the last message.
+ */
+export const PI_SESSION_ALL_TEXT_METADATA_KEY = "__mindstoneAllAssistantText";
+
+/**
+ * The reply as it was shown while it was written: every assistant message's
+ * text in order, an empty line between. A message whose model call broke off
+ * stays, and a retry that starts with the same text carries on from it rather
+ * than repeating it (`ReplyStreamFilter` decides, as it did for the live
+ * text). Undefined when no message had text.
+ */
+export function piSessionAllText(capture: Pick<PiSessionEventCapture, "assistantMessages">): string | undefined {
+  if (capture.assistantMessages.length === 0) return undefined;
+  const reply = new ReplyStreamFilter();
+  for (const message of capture.assistantMessages) {
+    reply.push(message.text);
+    reply.segmentBreak({ failed: message.brokeOff });
+  }
+  return reply.raw || undefined;
+}
 
 /**
  * A turn's reply. With `finalOnly` (a connector that answers every trigger,
@@ -857,7 +885,7 @@ function piSessionEventCallbackFromMetadata(metadata: Record<string, unknown> | 
 }
 
 export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEventCapture; record: (event: PiAgentEvent) => PiSessionEventSummary } {
-  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [] };
+  const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
     if (message?.role !== "assistant") return;
     const text = textFromContent(message.content).trim();
@@ -875,6 +903,10 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
       capture.events.push(summary);
       if (capture.events.length > limit) capture.events.splice(0, capture.events.length - limit);
       rememberAssistantText(event.message);
+      if (type === "message_end" && event.message?.role === "assistant") {
+        const finished = textFromContent(event.message.content).trim();
+        if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
+      }
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
       }
@@ -1214,7 +1246,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         throwIfAborted(request.signal);
         await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc" });
         throwIfAborted(request.signal);
-        const text = piSessionFinalText(capture, session.messages ?? session.state?.messages, {
+        const allText = request.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true ? piSessionAllText(capture) : undefined;
+        const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
         return {

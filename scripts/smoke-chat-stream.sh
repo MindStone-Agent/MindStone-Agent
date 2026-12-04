@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# Streamed chat completions smoke (#209): with stream:true the reply goes out as the model writes it.
+#   - text arrives in many chunks spread over time, not as one chunk at the end
+#   - text written before a tool call is shown and kept, with an empty line before what follows
+#   - a proposal block is never shown; what was shown is exactly what is stored
+#   - a turn that fails after text was shown keeps the text and ends with a line saying it stopped, then [DONE]
+#   - a model call that breaks off and is retried is not shown twice; a retry that says something
+#     else follows the broken-off text; either way the stored reply is what was shown
+#   - line breaks and spaces that arrive as deltas of their own are kept
+#   - a provider that fails before any text ends the stream with the line saying the reply stopped
+#   - without stream the answer is JSON, as before
+#   - the filter that decides what may be shown, checked against the proposal stripper over random replies
+# A stub OpenAI-compatible provider on base+48 answers Pi; the gateway is on base+47. Synthetic text only.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-chat-stream-smoke.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 47))"
+STUB_PORT="$((SMOKE_PORT_BASE + 48))"
+cleanup() {
+  for pid in "${gateway_pid:-}" "${stub_pid:-}"; do
+    if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; fi
+  done
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+cd "${PROJECT_ROOT}"
+echo "== Streamed chat completions smoke test =="
+npm run build:mindstone
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+
+# The filter on its own: over random replies cut at random places, what it shows is always the start of
+# the stored reply (proposal blocks out), and the whole of it at the end.
+node --input-type=module <<'JS' || { echo "FAIL: the reply stream filter" >&2; exit 1; }
+import { ReplyStreamFilter, extractActionProposals } from "./packages/mindstone-core/dist/index.js";
+let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+const pick = (a) => a[Math.floor(rnd() * a.length)];
+const P = (k, body) => "```mindstone-" + k + "-proposal\n" + body + "\n```";
+const pieces = [
+  "Hello there.", "Here is a list:\n- one\n- two", "Use `npm test` to run it.", "  indented text", "",
+  "```js\nconst a = `x`;\nconsole.log(a);\n```", "~~~\nplain tilde block\n~~~", "```\nbare fence\n```",
+  P("memory", '{"path":"a.md","content":"x"}'), P("skill", '{"id":"s","label":"l","description":"d"}'),
+  "```\nmindstone-memory-proposal\n{\"path\":\"b.md\",\"content\":\"y\"}\n```",
+  "Text then a block ```mindstone-memory-proposal\n{\"path\":\"c.md\",\"content\":\"z\"}\n```",
+  "```mindstone-memory-proposal\n{\"path\":\"never.md\"", "````md\n```mindstone-memory-proposal\n{}\n```\n````",
+  "A line ending in backticks ```", "``", "~~ strike ~~", "trailing spaces   ", "\n\n", "`", "code: ```inline``` done",
+  "```mindstone-calendar-proposal\n{\"operation\":\"create\"}```", "x ```mindstone-", "```python", "end.",
+  "~~~mindstone-memory-proposal\n{\"path\":\"t.md\",\"content\":\"t\"}\n~~~", "~~~ ```mindstone-memory-proposal\n{}\n```\n~~~",
+  "Windows line.\r\nNext line.\r\n", "Saving this now. ```mindstone-memory-proposal\r\n{\"path\":\"w.md\",\"content\":\"w\"}\r\n```\r\nRest.\r\n",
+  "```mindstone-skill-proposal\r\n{\"id\":\"s\"}\r\n```", "- ```mindstone-memory-proposal\r", "\r\n", " ",
+];
+let fails = 0, runs = 0, lagMax = 0;
+for (let n = 0; n < 4000; n++) {
+  const segs = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => Array.from({ length: 1 + Math.floor(rnd() * 6) }, () => pick(pieces)).join(pick(["\n", "\n\n", " ", ""])));
+  const joined = segs.map((s) => s.trim()).filter(Boolean).join("\n\n");
+  const final = extractActionProposals(joined).text;
+  const f = new ReplyStreamFilter(); let shown = "", ok = true;
+  for (const seg of segs) {
+    let i = 0;
+    while (i < seg.length) { const k = 1 + Math.floor(rnd() * 9); shown += f.push(seg.slice(i, i + k)); i += k; if (!final.startsWith(shown)) { ok = false; break; } }
+    if (!ok) break; f.segmentBreak();
+  }
+  if (ok) { shown += f.finish(final); if (shown !== final || f.diverged) ok = false; }
+  runs++; if (!ok) { fails++; if (fails <= 3) console.log("FAIL", JSON.stringify(segs), "\nshown:", JSON.stringify(shown), "\nfinal:", JSON.stringify(final)); }
+}
+// Prose lag: how far behind the raw text plain prose is shown.
+const prose = "The quick brown fox jumps over the lazy dog. ".repeat(40); const g = new ReplyStreamFilter(); let s2 = "";
+for (let i = 0; i < prose.length; i += 4) { s2 += g.push(prose.slice(i, i + 4)); lagMax = Math.max(lagMax, Math.min(i + 4, prose.length) - s2.length); }
+const code = "```js\n" + "const x = 1;\n".repeat(30); const h = new ReplyStreamFilter(); let s3 = "";
+for (let i = 0; i < code.length; i += 5) s3 += h.push(code.slice(i, i + 5));
+// A part that fails and is retried: the repeated start is shown once.
+const r = new ReplyStreamFilter(); let s4 = r.push("First part."); r.segmentBreak();
+s4 += r.push("The answer is fo"); r.segmentBreak({ failed: true });
+s4 += r.push("The ans"); r.segmentBreak({ failed: true });
+for (const piece of ["The an", "swer is forty", "-two."]) s4 += r.push(piece);
+r.segmentBreak(); s4 += r.finish("First part.\n\nThe answer is forty-two.");
+if (s4 !== "First part.\n\nThe answer is forty-two." || r.diverged) { fails++; console.log("FAIL retry:", JSON.stringify(s4)); }
+// A retry that says something else is a part of its own.
+const d = new ReplyStreamFilter(); let s5 = d.push("Old start"); d.segmentBreak({ failed: true }); s5 += d.push("Ol"); s5 += d.push("ive branch"); d.segmentBreak();
+if (s5 !== "Old start\n\nOlive branch") { fails++; console.log("FAIL diverging retry:", JSON.stringify(s5)); }
+// A retry shorter than the broken-off part it repeats is a part of its own.
+const sh = new ReplyStreamFilter(); let s6 = sh.push("The long first try"); sh.segmentBreak({ failed: true }); s6 += sh.push("The long"); sh.segmentBreak(); s6 += sh.finish(sh.raw);
+if (sh.raw !== "The long first try\n\nThe long" || s6 !== sh.raw) { fails++; console.log("FAIL short retry:", JSON.stringify([sh.raw, s6])); }
+// A retry that writes exactly the broken-off text again leaves it there once, however it is cut up and
+// whatever whitespace it ends on; and the same on the stored side, which sees trimmed whole messages.
+for (const pieces of [["The note says hello."], ["The note", " says hello.", "\n"], ["The note says hello.\n\n"]]) {
+  const eq = new ReplyStreamFilter(); let shownEq = eq.push("First."); eq.segmentBreak();
+  shownEq += eq.push("The note says hello."); eq.segmentBreak({ failed: true });
+  for (const piece of pieces) shownEq += eq.push(piece);
+  eq.segmentBreak(); shownEq += eq.finish(eq.raw);
+  if (eq.raw !== "First.\n\nThe note says hello." || shownEq !== eq.raw) { fails++; console.log("FAIL an identical retry:", JSON.stringify(pieces), JSON.stringify(eq.raw), JSON.stringify(shownEq)); }
+}
+// A retry cut off at whitespace is still a retry: the next one carries on from the first broken-off text.
+const tw = new ReplyStreamFilter(); let shownTw = tw.push("Hello world"); tw.segmentBreak({ failed: true });
+shownTw += tw.push("Hello"); shownTw += tw.push("\n"); tw.segmentBreak({ failed: true });
+shownTw += tw.push("Hello world. Done."); tw.segmentBreak(); shownTw += tw.finish(tw.raw);
+if (tw.raw !== "Hello world. Done." || shownTw !== tw.raw || tw.diverged) { fails++; console.log("FAIL a retry cut off at whitespace:", JSON.stringify(tw.raw), JSON.stringify(shownTw)); }
+// The same proposal block twice in one reply (a broken-off call and its reworded retry) is one proposal.
+const twiceBlock = "```mindstone-calendar-proposal\n{\"operation\":\"create\",\"resource\":\"event\",\"data\":{\"title\":\"Review\"}}\n```";
+const twiceText = "Booked it.\n\n" + twiceBlock + "\n\nAnything el\n\nDone, it is on the calendar.\n\n" + twiceBlock;
+const once = { repeatedBlocksOnce: true };
+const proposed = extractActionProposals(twiceText, once);
+if (proposed.mutations.length !== 1) { fails++; console.log("FAIL a block repeated in a streamed reply is proposed", proposed.mutations.length, "times"); }
+// Only a streamed turn's reply is read that way: anywhere else each block counts, as before.
+for (const options of [undefined, {}, { repeatedBlocksOnce: false }]) {
+  const each = extractActionProposals(twiceText, options);
+  if (each.mutations.length !== 2) { fails++; console.log("FAIL a block repeated in a reply that was not streamed is proposed", each.mutations.length, "times with", JSON.stringify(options)); }
+}
+const twoBlocks = extractActionProposals(twiceBlock + "\n\n" + twiceBlock.replace("Review", "Planning"), once);
+if (twoBlocks.mutations.length !== 2) { fails++; console.log("FAIL two different blocks are no longer two proposals:", twoBlocks.mutations.length); }
+// The same block closed on its own line and closed after a blank line is the same block.
+const spaced = extractActionProposals(twiceBlock + "\n\n" + twiceBlock.replace("}}\n```", "}}\n\n```"), once);
+if (spaced.mutations.length !== 1) { fails++; console.log("FAIL a block repeated with other spacing at its end is proposed", spaced.mutations.length, "times"); }
+// The same words under two kinds of block are two blocks: both are read.
+const sameBody = "{\"path\":\"k.md\",\"content\":\"k\"}";
+const kinds = extractActionProposals("```mindstone-memory-proposal\n" + sameBody + "\n```\n\n```mindstone-skill-proposal\n" + sameBody + "\n```", once);
+if (!kinds.memory || !(kinds.skill || kinds.skillProposalError)) { fails++; console.log("FAIL the same words under two kinds of block were read as one block:", JSON.stringify(kinds).slice(0, 300)); }
+// The stored reply is made by feeding whole messages through a filter: it must be the reply the live
+// text gave, whatever the chunks and whichever parts broke off, and what was shown must be its start.
+let replayFails = 0;
+for (let n = 0; n < 3000; n++) {
+  const messages = Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => {
+    const text = Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => pick(pieces)).join(pick(["\n", "\n\n", " ", ""]));
+    return { text, failed: rnd() < 0.35 };
+  });
+  // Some retries repeat the start of the part that broke off, as a model usually does.
+  for (let i = 1; i < messages.length; i++) {
+    if (!messages[i - 1].failed || rnd() >= 0.7) continue;
+    const before = messages[i - 1].text.trim();
+    // The whole text again, more after it, or only its start; with or without whitespace on the end.
+    const again = rnd() < 0.3 ? before.slice(0, Math.floor(rnd() * (before.length + 1))) : before;
+    messages[i].text = again + pick(["", "", " and more.", "\n\nThen this."]) + pick(["", "", "\n", " ", "\n\n"]);
+  }
+  const live = new ReplyStreamFilter(); let shown = "", ok = true;
+  const whole = new ReplyStreamFilter();
+  for (const message of messages) {
+    for (let i = 0; i < message.text.length;) { const k = 1 + Math.floor(rnd() * 9); shown += live.push(message.text.slice(i, i + k)); i += k; }
+    live.segmentBreak({ failed: message.failed });
+    // What the executor stores: the message's own text, trimmed, when it has any.
+    if (message.text.trim()) { whole.push(message.text.trim()); whole.segmentBreak({ failed: message.failed }); }
+  }
+  const stored = extractActionProposals(whole.raw).text;
+  if (live.raw !== whole.raw) ok = false;
+  if (ok && !stored.startsWith(shown)) ok = false;
+  if (ok) { shown += live.finish(stored); if (shown !== stored || live.diverged) ok = false; }
+  if (!ok) { replayFails++; if (replayFails <= 3) console.log("FAIL live vs stored", JSON.stringify(messages), "\nlive raw:", JSON.stringify(live.raw), "\nwhole raw:", JSON.stringify(whole.raw), "\nshown:", JSON.stringify(shown)); }
+}
+fails += replayFails;
+// If the stored reply turns out not to start with what was shown, the filter still shows its own text to the end.
+const dv = new ReplyStreamFilter(); let s7 = dv.push("Hello `co"); s7 += dv.finish("Something else entirely");
+if (s7 !== "Hello `co" || !dv.diverged) { fails++; console.log("FAIL a diverging stored reply cut the shown text off:", JSON.stringify(s7), dv.diverged); }
+if (lagMax > 3) { fails++; console.log("FAIL plain prose is shown", lagMax, "characters late"); }
+if (s3.length < code.length - 3) { fails++; console.log("FAIL an open code block is held back:", s3.length, "of", code.length); }
+console.log("filter checks:", runs, "random replies,", fails, "failures");
+process.exit(fails ? 1 : 0);
+JS
+URL="http://127.0.0.1:${GATEWAY_PORT}"
+OUT="${TEMP_RUNTIME}/out"
+STUB_LOG="${TEMP_RUNTIME}/stub.log"
+STUB_FLAGS="${TEMP_RUNTIME}/stub-flags"
+WORK="${TEMP_RUNTIME}/work"
+mkdir -p "${OUT}" "${STUB_FLAGS}" "${TEMP_RUNTIME}/stub-pi-agent" "${WORK}"
+echo "the note says hello" >"${WORK}/note.txt"
+fail() { echo "FAIL: $*" >&2; echo "--- gateway log tail ---" >&2; tail -n 25 "${TEMP_RUNTIME}/gateway.log" >&2 || true; exit 1; }
+
+WORK="${WORK}" python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"])
+p = root / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c.setdefault("gateway", {})["auth"] = {"mode": "none"}
+c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": ["read"], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+c["workspace"] = {"root": os.environ["WORK"]}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+
+# The stub provider. A request whose messages hold no tool result is the first of a turn: it writes some
+# text and calls the read tool. The request after the tool result writes the answer, with a proposal block
+# in the middle, a few characters at a time.
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_FLAGS="${STUB_FLAGS}" WORK="${WORK}" node -e '
+const fs = require("fs");
+const flag = (name) => fs.existsSync(process.env.STUB_FLAGS + "/" + name);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const PROPOSAL = "```mindstone-memory-proposal\n{\"path\":\"stream-smoke.md\",\"content\":\"PROPOSAL-BODY-NOT-SHOWN\"}\n```";
+const ANSWER = "The note says hello.\n\n" + PROPOSAL + "\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```";
+require("http").createServer((req, res) => {
+  let raw = "";
+  req.on("data", (chunk) => { raw += chunk; });
+  req.on("end", async () => {
+    let body = {}; try { body = JSON.parse(raw); } catch {}
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const afterTool = messages.some((m) => m.role === "tool");
+    fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ stream: body.stream === true, afterTool }) + "\n");
+    const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
+    if (flag("always-500")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN" } })); return; }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(chunk({ role: "assistant", content: "" }, null));
+    const say = async (text, size, ms) => { for (let i = 0; i < text.length; i += size) { res.write(chunk({ content: text.slice(i, i + size) }, null)); await sleep(ms); } };
+    if (flag("spaced")) {
+      // Line breaks and spaces as deltas of their own, as some providers send them.
+      for (const delta of ["Hello", ",", " world", ".", "\n\n", "Second", " ", "paragraph", ".", "\n\n", "1", ".", " first", "\n", "2", ".", " second"]) { res.write(chunk({ content: delta }, null)); await sleep(10); }
+      res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return;
+    }
+    if (flag("twice")) {
+      // The same calendar block twice in one reply.
+      const block = "```mindstone-calendar-proposal\n{\"operation\":\"create\",\"resource\":\"event\",\"data\":{\"summary\":\"Review\"}}\n```";
+      await say("Booked it.\n\n" + block + "\n\nAnd once more.\n\n" + block, 9, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return;
+    }
+    if (flag("plain")) { await say("  One plain answer, no tools.  ", 4, 25); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    if (!afterTool) {
+      await say("Let me read the note first.\n", 5, 40);
+      res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: process.env.WORK + "/note.txt" }) } }] }, null));
+      res.write(chunk({}, "tool_calls"));
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (flag("break-after-tool")) { await say("Half an ans", 4, 40); res.destroy(); return; }
+    if (flag("reword") && !fs.existsSync(process.env.STUB_FLAGS + "/reworded")) { fs.writeFileSync(process.env.STUB_FLAGS + "/reworded", ""); await say("Old start of the answer that", 5, 30); res.destroy(); return; }
+    if (flag("reword")) { await say("A completely different answer.\n`last` line", 5, 30); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    if (flag("break-once") && !fs.existsSync(process.env.STUB_FLAGS + "/broke")) { fs.writeFileSync(process.env.STUB_FLAGS + "/broke", ""); await say("The note says he", 4, 40); res.destroy(); return; }
+    await say(ANSWER, 6, 30);
+    res.write(chunk({}, "stop"));
+    res.end("data: [DONE]\n\n");
+  });
+}).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
+stub_pid=$!
+STUB_PORT="${STUB_PORT}" node --input-type=module -e '
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/stub-pi-agent", "stub", { baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
+if (!result.wrote) { console.error("could not register the stub provider: " + result.error); process.exit(1); }'
+
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+
+# stream NAME CONVERSATION TEXT: a streamed turn; each content chunk is written to ${OUT}/NAME.json with when it arrived.
+stream() {
+  URL="${URL}" node --input-type=module -e '
+import fs from "node:fs";
+const [name, conversation, text] = process.argv.slice(1);
+const started = Date.now();
+const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": conversation }, body: JSON.stringify({ model: "mindstone/default", stream: true, messages: [{ role: "user", content: text }] }), signal: AbortSignal.timeout(90000) });
+const chunks = []; let buffer = "", done = false, finish = null; const decoder = new TextDecoder();
+for await (const part of response.body) {
+  buffer += decoder.decode(part, { stream: true });
+  let at;
+  while ((at = buffer.indexOf("\n\n")) >= 0) {
+    const data = buffer.slice(0, at).replace(/^data: /, ""); buffer = buffer.slice(at + 2);
+    if (data === "[DONE]") { done = true; continue; }
+    const parsed = JSON.parse(data); const choice = parsed.choices[0];
+    if (choice.finish_reason) finish = choice.finish_reason;
+    if (choice.delta.content) chunks.push({ at: Date.now() - started, text: choice.delta.content });
+  }
+}
+fs.writeFileSync(name, JSON.stringify({ status: response.status, type: response.headers.get("content-type"), chunks, text: chunks.map((c) => c.text).join(""), done, finish, ms: Date.now() - started }));' "${OUT}/$1.json" "$2" "$3"
+}
+check() { node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const bad = []; new Function("r", "bad", process.argv[2])(r, bad); if (bad.length) { console.error(bad.join("; ") + "\n" + JSON.stringify({ ...r, chunks: r.chunks.length }).slice(0, 1500)); process.exit(1); }' "${OUT}/$1.json" "$2"; }
+
+EXPECTED="$(node -e 'process.stdout.write("Let me read the note first.\n\nThe note says hello.\n\n\n\nThat is all of it, and `code` stays as written:\n\n```js\nconst kept = true;\n```")')"
+
+# A turn with text, a tool call, and an answer that carries a proposal block.
+stream tool conv-stream-1 "What does the note say?"
+EXPECTED="${EXPECTED}" check tool '
+if (r.status !== 200 || !/text\/event-stream/.test(r.type)) bad.push("not a 200 event stream");
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+if (r.text !== process.env.EXPECTED) bad.push("the streamed text is not the reply with its parts an empty line apart and the proposal block out");
+if (r.text.includes("mindstone-memory-proposal") || r.text.includes("PROPOSAL-BODY")) bad.push("a proposal block was shown");
+if (r.chunks.length < 15) bad.push("only " + r.chunks.length + " content chunks");
+const first = r.chunks[0]?.at ?? 0, last = r.chunks.at(-1)?.at ?? 0;
+if (last - first < 700) bad.push("the text arrived within " + (last - first) + " ms: not as it was written");
+let seen = "", preToolAt;
+for (const c of r.chunks) { seen += c.text; if (preToolAt === undefined && seen.includes("Let me read the note first.")) preToolAt = c.at; }
+if (preToolAt === undefined || r.ms - preToolAt < 500) bad.push("text before the tool call was not shown well before the answer was finished");
+' || fail "a streamed turn with a tool call"
+grep -q '"afterTool":true' "${STUB_LOG}" || fail "the stub never saw the tool result: the tool call did not run"
+
+# What was shown is what is stored.
+# stored [TEXT]: the last stored assistant reply that carries TEXT (the note answer by default).
+stored() {
+  CARRIES="${1:-The note says hello}" \
+  node --input-type=module -e '
+import fs from "node:fs";
+import path from "node:path";
+const dir = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } }; walk(dir);
+const texts = [];
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) { if (!line.trim()) continue; try { const e = JSON.parse(line); if (e.role === "assistant" && typeof e.text === "string" && e.text.includes(process.env.CARRIES)) texts.push(e.text); } catch {} }
+process.stdout.write(texts.at(-1) ?? "");'
+}
+STORED="$(stored)"
+[[ "${STORED}" == "${EXPECTED}" ]] || fail "the stored reply is not what was streamed: $(printf '%s' "${STORED}" | head -c 400)"
+
+# A plain answer: leading and trailing whitespace is not shown, and it still arrives in pieces.
+touch "${STUB_FLAGS}/plain"
+stream plain conv-stream-2 "Say something plain."
+check plain '
+if (r.text !== "One plain answer, no tools.") bad.push("the plain reply is " + JSON.stringify(r.text));
+if (r.chunks.length < 4) bad.push("only " + r.chunks.length + " chunks");
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a plain streamed turn"
+
+# Line breaks and spaces that arrive as deltas of their own are part of the text.
+touch "${STUB_FLAGS}/spaced"
+stream spaced conv-stream-6 "Say it in pieces."
+check spaced '
+const want = "Hello, world.\n\nSecond paragraph.\n\n1. first\n2. second";
+if (r.text !== want) bad.push("deltas that are only whitespace were dropped: " + JSON.stringify(r.text));
+' || fail "a reply whose line breaks arrive as their own deltas"
+[[ "$(stored 'Second paragraph')" == "$(printf 'Hello, world.\n\nSecond paragraph.\n\n1. first\n2. second')" ]] || fail "the stored reply with its line breaks is not what was streamed"
+rm "${STUB_FLAGS}/spaced"
+
+# Without stream: JSON, and the reply is the last message only, as before.
+curl -s --max-time 60 -o "${OUT}/json" -H 'Content-Type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-stream-3' \
+  -d '{"model":"mindstone/default","messages":[{"role":"user","content":"plain json"}]}' "${URL}/v1/chat/completions"
+grep -q '"object": \?"chat.completion"' "${OUT}/json" || { cat "${OUT}/json"; fail "a request without stream was not answered as JSON"; }
+grep -q 'One plain answer, no tools.' "${OUT}/json" || { cat "${OUT}/json"; fail "the JSON answer has no reply"; }
+rm "${STUB_FLAGS}/plain"
+
+# A block written twice in one reply: one proposal when the turn was streamed (its reply holds a broken-off
+# call's text and its retry's), two when it was not, as before.
+proposals() { { grep -rho '"approval_proposed"' "${TEMP_RUNTIME}/mindstone" 2>/dev/null || true; } | wc -l | tr -d ' '; }
+touch "${STUB_FLAGS}/twice"
+BEFORE="$(proposals)"
+stream twice conv-stream-twice "Book the review."
+check twice 'if (r.text !== "Booked it.\n\n\n\nAnd once more.") bad.push("the reply with two blocks was shown as " + JSON.stringify(r.text));' || fail "a streamed reply with the same block twice"
+STREAMED="$(( $(proposals) - BEFORE ))"
+curl -s --max-time 60 -o "${OUT}/twice-json" -H 'Content-Type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-conversation-id: conv-plain-twice' \
+  -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Book the review."}]}' "${URL}/v1/chat/completions"
+PLAIN="$(( $(proposals) - BEFORE - STREAMED ))"
+rm "${STUB_FLAGS}/twice"
+[[ "${STREAMED}" -ge 1 && "${PLAIN}" == "$(( STREAMED * 2 ))" ]] || fail "the same block twice: ${STREAMED} proposal record(s) for the streamed turn, ${PLAIN} for the one without stream (twice as many expected)"
+
+# The model call breaks after the tool call, part way through the answer: what was shown stays, and a line says it stopped.
+touch "${STUB_FLAGS}/break-after-tool"
+stream broken conv-stream-4 "What does the note say?"
+check broken '
+if (r.status !== 200) bad.push("status " + r.status);
+if (!/^Let me read the note first\.\n\nHalf an ans\n\n\[The reply stopped here[^\]]*\]$/.test(r.text)) bad.push("not the text shown before the failure, once, then a line saying the reply stopped");
+if (!r.done || r.finish !== "stop") bad.push("the stream did not end with a stop chunk and [DONE]");
+' || fail "a turn that fails after text was shown"
+[[ "$(stored 'Half an ans')" == "$(printf 'Let me read the note first.\n\nHalf an ans')" ]] || fail "after a failure part way the stored reply is not the text that was shown (without the line saying it stopped): $(stored 'Half an ans' | head -c 300)"
+rm "${STUB_FLAGS}/break-after-tool"
+
+# The model call breaks off and its retry says something else: the broken-off text stays, the new
+# answer follows it whole, and that is what is stored.
+touch "${STUB_FLAGS}/reword"
+stream reworded conv-stream-7 "What does the note say?"
+REWORDED="$(printf 'Let me read the note first.\n\nOld start of the answer that\n\nA completely different answer.\n`last` line')"
+REWORDED="${REWORDED}" check reworded '
+if (r.text !== process.env.REWORDED) bad.push("a retry that says something else did not leave both texts, to the end: " + JSON.stringify(r.text));
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a model call whose retry says something else"
+[[ "$(stored 'A completely different answer')" == "${REWORDED}" ]] || fail "after a reworded retry the stored reply is not what was streamed: $(stored 'A completely different answer' | head -c 300)"
+rm "${STUB_FLAGS}/reword"
+
+# The provider fails every time, before any text: the stream says the reply stopped, not an empty answer.
+touch "${STUB_FLAGS}/always-500"
+stream down conv-stream-8 "Anyone there?"
+check down '
+if (!/^\[The reply stopped here[^\]]*\]$/.test(r.text)) bad.push("a turn whose model never answered did not say so: " + JSON.stringify(r.text));
+if (r.text.includes("PROVIDER-DOWN")) bad.push("the provider error text reached the client");
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a provider that fails before any text"
+rm "${STUB_FLAGS}/always-500"
+
+# The model call breaks once and its retry succeeds: the start the retry repeats is not shown twice,
+# and what was shown is the whole reply, as stored.
+touch "${STUB_FLAGS}/break-once"
+stream retried conv-stream-5 "What does the note say?"
+EXPECTED="${EXPECTED}" check retried '
+if (r.text !== process.env.EXPECTED) bad.push("a retried model call did not leave the reply as it is when nothing fails");
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a model call that fails once and is retried"
+[[ -f "${STUB_FLAGS}/broke" ]] || fail "the stub never broke a call: the retry case tested nothing"
+STORED="$(stored)"
+[[ "${STORED}" == "${EXPECTED}" ]] || fail "after a retried model call the stored reply is not what was streamed (the broken-off text was kept?): $(printf '%s' "${STORED}" | head -c 400)"
+rm "${STUB_FLAGS}/break-once"
+
+echo "PASS: a streamed reply arrives as it is written; text before a tool call is shown and kept; a proposal block is never shown; what is shown is what is stored; whitespace at the ends is not shown; line breaks sent as their own deltas are kept; a failure part way keeps the text, says so, and stores the text; a retried model call is not shown twice, and one that says something else follows the broken-off text; a model that never answers says the reply stopped; without stream the answer is JSON"
