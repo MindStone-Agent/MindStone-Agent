@@ -53,9 +53,6 @@ function toBits(address: string): { value: bigint; bits: number } | undefined {
     return { value: parts.reduce((sum, part) => (sum << 8n) + BigInt(part), 0n), bits: 32 };
   }
   if (kind === 6) {
-    // An IPv4-mapped address is compared as IPv4: that is how the kernel routes it.
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(plain);
-    if (mapped) return toBits(mapped[1]);
     let [head, tail] = plain.includes("::") ? plain.split("::") : [plain, undefined];
     const headParts = head ? head.split(":") : [];
     let tailParts = tail !== undefined && tail !== "" ? tail.split(":") : [];
@@ -70,7 +67,11 @@ function toBits(address: string): { value: bigint; bits: number } | undefined {
     const missing = 8 - headGroups.length - tailParts.length;
     const groups = tail === undefined ? headGroups : [...headGroups, ...Array(Math.max(0, missing)).fill("0"), ...tailParts];
     if (groups.length !== 8) return undefined;
-    return { value: groups.reduce((sum, group) => (sum << 16n) + BigInt(parseInt(group || "0", 16)), 0n), bits: 128 };
+    const value = groups.reduce((sum, group) => (sum << 16n) + BigInt(parseInt(group || "0", 16)), 0n);
+    // An IPv4-mapped address (::ffff:a.b.c.d, in any spelling) is compared as IPv4: that is how the
+    // kernel routes it.
+    if (value >> 32n === 0xffffn) return { value: value & 0xffffffffn, bits: 32 };
+    return { value, bits: 128 };
   }
   return undefined;
 }
@@ -104,11 +105,11 @@ export function addressOnAttachedNetwork(address: string, interfaces: ReturnType
 }
 
 /**
- * Resolves a stack service's host and returns the one address to connect to, or throws
- * StackAddressError. Every address the name resolves to must be on an attached network: a mixed
- * answer is refused, not narrowed to its good half.
+ * Resolves a stack service's host and returns the addresses to connect to (IPv4 first: the stack's
+ * services listen on IPv4), or throws StackAddressError. Every address the name resolves to must be
+ * on an attached network: a mixed answer is refused, not narrowed to its good half.
  */
-export async function checkStackAddress(hostname: string, options: StackAddressOptions): Promise<{ address: string; family: number }> {
+export async function checkStackAddress(hostname: string, options: StackAddressOptions): Promise<{ address: string; family: number; addresses: Array<{ address: string; family: number }> }> {
   const interfaces = (options.interfaces ?? systemInterfaces)();
   const host = hostname.replace(/^\[|\]$/g, "");
   let addresses: Array<{ address: string; family: number }>;
@@ -127,7 +128,22 @@ export async function checkStackAddress(hostname: string, options: StackAddressO
     (options.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(`[mindstone] ${message} (${host} -> ${off.map((entry) => entry.address).join(", ")})`);
     throw new StackAddressError(message);
   }
-  return addresses[0];
+  const ordered = [...addresses.filter((entry) => entry.family === 4), ...addresses.filter((entry) => entry.family !== 4)];
+  return { ...ordered[0], addresses: ordered };
+}
+
+/** Rejects as soon as the signal stops, whatever the promise is still doing (a name lookup can't be cancelled). */
+function untilStopped<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", stop); resolve(value); },
+      (error) => { signal.removeEventListener("abort", stop); reject(error); },
+    );
+  });
 }
 
 function toHeaders(raw: IncomingHttpHeaders): Headers {
@@ -151,7 +167,7 @@ export function createStackFetch(options: StackAddressOptions): typeof fetch {
     if (url.protocol !== "http:") throw new StackAddressError(`the ${options.label} address must be plain http on the stack network`);
     const signal = init.signal ?? undefined;
     if (signal?.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
-    const pinned = await checkStackAddress(url.hostname, options);
+    const pinned = await untilStopped(checkStackAddress(url.hostname, options), signal);
     if (signal?.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
     const body = init.body;
     if (body !== undefined && body !== null && typeof body !== "string" && !(body instanceof Uint8Array)) {
@@ -167,11 +183,14 @@ export function createStackFetch(options: StackAddressOptions): typeof fetch {
           path: `${url.pathname}${url.search}`,
           method: init.method ?? "GET",
           headers: Object.fromEntries(headers.entries()),
-          // The connection goes to the checked address: no second lookup, whatever DNS says now.
+          // The connection goes to the checked addresses, tried in turn: no second lookup, whatever
+          // DNS says now.
           lookup: ((_hostname: string, lookupOptions: { all?: boolean }, callback: (...args: unknown[]) => void) => {
-            if (lookupOptions?.all) callback(null, [{ address: pinned.address, family: pinned.family }]);
+            if (lookupOptions?.all) callback(null, pinned.addresses.map((entry) => ({ address: entry.address, family: entry.family })));
             else callback(null, pinned.address, pinned.family);
           }) as unknown as RequestOptions["lookup"],
+          // Try each address in turn (Node's own option; not in every @types/node release).
+          ...({ autoSelectFamily: true } as object),
           agent: false,
         },
         (response) => {
@@ -183,8 +202,22 @@ export function createStackFetch(options: StackAddressOptions): typeof fetch {
             reject(new TypeError(`the ${options.label} answered with a redirect, which is not followed`));
             return;
           }
-          const nullBody = status === 204 || status === 304 || (init.method ?? "GET").toUpperCase() === "HEAD";
-          resolve(new Response(nullBody ? null : (Readable.toWeb(response) as ReadableStream<Uint8Array>), { status, statusText: response.statusMessage ?? "", headers: toHeaders(response.headers) }));
+          // A status a Response can't carry is this call's error, never an exception in Node's
+          // callback (which would end the gateway).
+          if (status < 200 || status > 599) {
+            response.destroy();
+            reject(new TypeError(`the ${options.label} answered with status ${status}, which is not an answer`));
+            return;
+          }
+          const nullBody = status === 204 || status === 205 || status === 304 || (init.method ?? "GET").toUpperCase() === "HEAD";
+          // A body-less answer is read to its end, so the connection closes and the stop listener goes.
+          if (nullBody) response.resume();
+          try {
+            resolve(new Response(nullBody ? null : (Readable.toWeb(response) as ReadableStream<Uint8Array>), { status, headers: toHeaders(response.headers) }));
+          } catch (error) {
+            response.destroy();
+            reject(error instanceof Error ? error : new TypeError(String(error)));
+          }
         },
       );
       // A stop mid-answer ends the answer's stream too, not only the request.

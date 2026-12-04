@@ -40,6 +40,7 @@ for (const [address, want] of [
   ["172.20.0.9", true], ["172.20.255.254", true], ["172.21.0.9", false], ["192.168.1.20", false], ["203.0.113.5", false],
   ["127.0.0.1", true], ["fd00:1::abcd", true], ["fd00:2::1", false], ["::ffff:172.20.0.9", true], ["::ffff:192.168.1.20", false],
   ["10.9.8.200", true], ["10.9.9.1", false], ["[fd00:1::5]", true], ["not-an-ip", false], ["", false],
+  ["::ffff:ac14:9", true], ["0:0:0:0:0:ffff:172.20.0.9", true], ["::ffff:c0a8:114", false],
 ]) ok(addressOnAttachedNetwork(address, ifaces) === want, `subnet rule: ${address} should be ${want ? "on" : "off"} an attached network`);
 ok(!addressOnAttachedNetwork("8.8.8.8", [{ address: "0.0.0.0", netmask: "0.0.0.0", family: "IPv4", cidr: "0.0.0.0/0" }]), "a /0 interface does not make every address attached");
 
@@ -114,6 +115,39 @@ const beforeFlip = connections;
 try { await flipFetch(`http://${name}:${port}/echo`, { method: "POST", body: "two" }); bad.push("the request after the flip was fetched"); }
 catch (error) { ok(error instanceof StackAddressError, "after the flip: " + error); }
 ok(connections === beforeFlip && !seenBodies.includes("two"), "after the flip nothing is sent");
+// Status lines a Response can't carry are that call's error; the process carries on.
+const net = await import("node:net");
+const { getEventListeners } = await import("node:events");
+const raw = net.createServer((socket) => socket.once("data", (chunk) => {
+  const path = String(chunk).split(" ")[1];
+  const line = { "/s205": "HTTP/1.1 205 Reset Content", "/s600": "HTTP/1.1 600 Odd", "/s101": "HTTP/1.1 101 Switching", "/ctl": "HTTP/1.1 200 O\x01K" }[path] ?? "HTTP/1.1 204 No Content";
+  socket.end(`${line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`);
+}));
+await new Promise((r) => raw.listen(0, "127.0.0.1", r));
+const rawUrl = (path) => `http://${name}:${raw.address().port}${path}`;
+response = await stackFetch(rawUrl("/s205")); ok(response.status === 205, "a 205 is an answer with no body");
+for (const path of ["/s600", "/s101"]) {
+  const outcome = await stackFetch(rawUrl(path)).then((r) => "answered " + r.status, (error) => error);
+  ok(outcome instanceof TypeError, `${path}: an odd status is this call's error: ` + outcome);
+}
+response = await stackFetch(rawUrl("/ctl")); ok(response.status === 200, "a control character in the reason phrase doesn't break the answer");
+// Body-less answers leave no stop listener behind.
+const shared = new AbortController();
+for (let i = 0; i < 30; i += 1) await stackFetch(rawUrl("/none"), { signal: shared.signal });
+await new Promise((r) => setTimeout(r, 200));
+ok(getEventListeners(shared.signal, "abort").length === 0, "body-less answers leave stop listeners: " + getEventListeners(shared.signal, "abort").length);
+raw.close();
+// localhost: both families resolve, the service listens on IPv4 only; the IPv4 address is used.
+const both = createStackFetch({ label: "sandbox", resolve: async () => [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }], interfaces: () => [...local, { address: "::1", netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", family: "IPv6", cidr: "::1/128" }], log: () => {} });
+response = await both(`http://localhost:${port}/echo`, { method: "POST", body: "lh" }).catch((error) => error);
+ok(response?.status === 200, "localhost (::1 and 127.0.0.1) reaches an IPv4-only service: " + (response?.status ?? response));
+// A stop while the name is still being looked up ends the call at once.
+const hang = createStackFetch({ label: "sandbox", resolve: () => new Promise(() => {}), interfaces: () => local, log: () => {} });
+const stopper = new AbortController();
+const started = Date.now();
+setTimeout(() => stopper.abort(), 100);
+const stopped = await hang(`http://${name}:${port}/`, { signal: stopper.signal }).then(() => "answered", (error) => error);
+ok(stopped !== "answered" && Date.now() - started < 1500, "a stop during the lookup ends the call: " + (Date.now() - started) + " ms");
 // Plain http only.
 try { await stackFetch(`https://${name}:${port}/`); bad.push("https was accepted"); } catch (error) { ok(error instanceof StackAddressError, "https: " + error); }
 server.close();
@@ -192,6 +226,13 @@ checks = run({ MINDSTONE_SANDBOX_URL: "http://mindstone-nothing.invalid:8080" })
 const missing = find(checks, "sandbox.address");
 if (missing?.severity !== "warn" || !/doesn't resolve/.test(missing.title)) bad.push("a sandbox name that doesn't resolve: " + JSON.stringify(missing));
 if (find(checks, "decks.address")) bad.push("decks.address appears without MINDSTONE_DECKS_MCP_URL");
+// Results the caller already has are used as they are (the gateway's endpoint): no child process.
+const given = getMindStoneDoctorReport({ env: { ...process.env, MINDSTONE_SANDBOX_TOKEN_FILE: "", MINDSTONE_SANDBOX_URL: "http://given-host.invalid:8080" }, stackAddressResults: { "given-host.invalid": { ok: false, off: true, message: "x" } } }).checks;
+if (find(given, "sandbox.address")?.severity !== "fail") bad.push("a given off-network result is not used: " + JSON.stringify(find(given, "sandbox.address")));
+const { stackAddressDoctorResult, stackAddressDoctorHosts } = await import("./packages/mindstone-core/dist/index.js");
+const hosts = stackAddressDoctorHosts({ env: { MINDSTONE_SANDBOX_URL: "http://127.0.0.1:8080", MINDSTONE_DECKS_MCP_URL: "http://203.0.113.9:8080/mcp" } });
+const results = Object.fromEntries(await Promise.all(hosts.map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)])));
+if (!results["127.0.0.1"]?.ok || !results["203.0.113.9"]?.off) bad.push("the async results: " + JSON.stringify(results));
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("ok: the doctor's sandbox.address and decks.address lines");
 NODE
