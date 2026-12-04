@@ -42,7 +42,7 @@ p = root / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "gatewayBuiltinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY

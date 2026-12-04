@@ -40,7 +40,7 @@ import { piSessionRunnerOptions } from "./packages/mindstone-gateway/dist/index.
 import fs from "node:fs";
 const bad = [];
 // Whose turn it is: only a turn that isn't the owner's says so. Unset is the owner (the CLI, the terminal UI).
-const piConfig = { routing: { mode: "pi-session", pi: { builtinTools: ["read"] } } };
+const piConfig = { routing: { mode: "pi-session", pi: { gatewayBuiltinTools: ["read"] } } };
 if (piSessionRunnerOptions(piConfig, "owner").ownerTurn === false) bad.push("an owner turn is marked as not the owner's");
 for (const [audience, tools] of [["non_owner", false], ["non_owner", true], ["tenant", false], ["tenant", true]]) {
   if (piSessionRunnerOptions(piConfig, audience, tools).ownerTurn !== false) bad.push("a " + audience + " turn (tools " + tools + ") is not marked as not the owner's");
@@ -54,7 +54,7 @@ if (!none.includes("they can ask an administrator of this MindStone install") ||
 if (/Do not suggest commands/.test(none) || !none.includes("Answer questions as usual")) bad.push("the no-tools text reads as a ban on ordinary answers");
 const ownerNone = toolsStatement([]);
 if (!ownerNone.includes("You have no tools") || !ownerNone.includes("This conversation is the owner's") || ownerNone.includes("they can ask an administrator")) bad.push("an owner with no tools gets the other audience's text: " + ownerNone);
-if (!ownerNone.includes("routing.pi.builtinTools") || !ownerNone.includes("MCP servers page")) bad.push("the owner is not pointed to the routing setting and the MCP servers page: " + ownerNone);
+if (!ownerNone.includes("routing.pi.gatewayBuiltinTools") || !ownerNone.includes("routing.pi.builtinTools") || !ownerNone.includes("MCP servers page")) bad.push("the owner is not pointed to the routing setting and the MCP servers page: " + ownerNone);
 const some = toolsStatement(["read", "mcp_docs_search", "read", "bad name", "x".repeat(65)]);
 if (!some.includes("exactly these: mcp_docs_search, read.") || some.includes("bad name") || some.includes("xxxx")) bad.push("the list is not the valid names, once each, sorted: " + some);
 if (!some.includes("No other tool exists here.")) bad.push("a turn with tools is not told there are no others");
@@ -115,7 +115,7 @@ p = root / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "builtinTools": ["read"], "noSkills": True, "noContextFiles": True}}
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "gatewayBuiltinTools": ["read"], "noSkills": True, "noContextFiles": True}}
 c["workspace"] = {"root": os.environ["WORK"]}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
@@ -203,7 +203,7 @@ if (!r.tools.some((name) => name.startsWith("mindstone_memory"))) bad.push("cont
 set_pi additionalExtensionPaths '[]'
 
 # An owner with no tools switched on is told so, as the owner.
-set_pi builtinTools '[]'
+set_pi gatewayBuiltinTools '[]'
 [[ "$(turn admin smoke-admin conv-tools-owner-none 'OWNER-NONE-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with no tools was not answered"; }
 sent OWNER-NONE-MARK '
 if (r.tools.length) bad.push("control: tools were sent: " + r.tools.join(","));
