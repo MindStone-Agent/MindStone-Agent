@@ -52,6 +52,7 @@ import {
   renderPersonaMarkdown,
   resolveMindStonePersona,
   resolveSkillRefs,
+  uninstallMindStoneSkill,
   searchMindStoneKnowledgebase,
   skillsDirFromConfig,
   writeMindStoneConfig,
@@ -123,6 +124,8 @@ function usage(): string {
     "                         Generate a skill DRAFT artifact (not usable until installed)",
     "  mindstone skill install <id> [--force] [--json]",
     "                         Approve a draft skill: promote it to installed",
+    "  mindstone skill uninstall <id> [--json]",
+    "                         Remove an installed skill: its installed files are deleted; drafts and built-ins stay",
     "  mindstone skill status [--json]  Skill catalog state + active persona skill/KB reference checks",
     "  mindstone skill integration-builder [--name NAME] [--kind KIND] [--goal TEXT] [--json]",
     "                         Build an integration/channel/tool implementation brief",
@@ -1259,6 +1262,19 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     return;
   }
 
+  if (subcommand === "uninstall") {
+    const skillId = argv[4];
+    if (!skillId || skillId.startsWith("--")) throw new Error("Usage: mindstone skill uninstall <skill-id>");
+    const result = uninstallMindStoneSkill(skillsDir, skillId);
+    if (!result.ok) throw new Error(result.error);
+    if (json) {
+      output.write(`${JSON.stringify(result, null, 2)}\n`);
+      return;
+    }
+    output.write(`${gold("🔶")} Uninstalled skill ${bold(result.skillId)}. The agent no longer reads it from its next turn.\n`);
+    return;
+  }
+
   if (subcommand === "status") {
     const skills = discoverMindStoneSkills(skillsDir);
     const broken = skills.filter((skill) => skill.error);
@@ -1322,7 +1338,7 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     return;
   }
 
-  if (subcommand !== "integration-builder") throw new Error(`Unknown skill subcommand: ${subcommand} (expected list | build | install <id> | status | load <id> | integration-builder)`);
+  if (subcommand !== "integration-builder") throw new Error(`Unknown skill subcommand: ${subcommand} (expected list | build | install <id> | uninstall <id> | status | load <id> | integration-builder)`);
 
   if (hasOption(argv, "--emit-skill-md")) {
     output.write(formatIntegrationBuilderSkillMarkdown());

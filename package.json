@@ -57,6 +57,7 @@
     "smoke:persona": "./scripts/smoke-persona.sh",
     "smoke:workflow": "./scripts/smoke-workflow.sh",
     "smoke:qa-skill": "./scripts/smoke-qa-skill.sh",
+    "smoke:skill-uninstall": "./scripts/smoke-skill-uninstall.sh",
     "smoke:redact": "./scripts/smoke-redact.sh",
     "smoke:skill": "./scripts/smoke-skill.sh",
     "smoke:kb": "./scripts/smoke-kb.sh",

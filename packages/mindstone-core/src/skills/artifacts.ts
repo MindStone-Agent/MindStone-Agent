@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
@@ -345,6 +345,40 @@ export function writeInstalledMindStoneSkill(skillsDir: string, artifact: MindSt
     rmSync(json, { force: true });
   }
   return installedDir;
+}
+
+export type UninstallSkillResult =
+  | { ok: true; skillId: string }
+  | { ok: false; code: "invalid_id" | "not_found" | "unsafe_path"; error: string };
+
+/**
+ * Uninstall one skill (#117): delete its installed folder, `<skillsDir>/<id>`.
+ * The folder is found from the id alone, and only a real folder directly
+ * inside the skills directory is removed: a link is refused, since its real
+ * path is somewhere else. Drafts, other skills and the built-ins are not
+ * touched, so the skill can be installed again from a draft. A folder the
+ * list shows as installed but broken can be removed too. The errors returned
+ * name no host path.
+ */
+export function uninstallMindStoneSkill(skillsDir: string, skillId: string): UninstallSkillResult {
+  const idError = validateSkillId(skillId);
+  if (idError) return { ok: false, code: "invalid_id", error: idError };
+  const notFound: UninstallSkillResult = { ok: false, code: "not_found", error: `no installed skill named "${skillId}"` };
+  const dir = join(skillsDir, skillId);
+  try {
+    // Named exactly this in the directory's own listing: on a file system
+    // that ignores case, a folder under another spelling is not this skill.
+    if (!existsSync(skillsDir) || !readdirSync(skillsDir).includes(skillId)) return notFound;
+    if (realpathSync(dir) !== join(realpathSync(skillsDir), skillId)) {
+      return { ok: false, code: "unsafe_path", error: `the folder of skill "${skillId}" is a link, not a folder in the skills directory; remove it on the host` };
+    }
+    if (!lstatSync(dir).isDirectory()) return notFound;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return notFound;
+    throw error;
+  }
+  rmSync(dir, { recursive: true, force: true });
+  return { ok: true, skillId };
 }
 
 /** Resolve persona/workflow skills[] references against the discoverable skill surfaces. */
