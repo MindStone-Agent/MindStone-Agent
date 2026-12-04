@@ -464,6 +464,13 @@ rm -f "${STUB_FLAGS}/failed-once"
 [[ "$(curl -s -o "${TEMP_RUNTIME}/retried-tenant.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"input":"Try twice.","tenantId":"acme","userId":"u2"}' "${URL}/agents/default/runs")" == "200" ]] || fail "a retried tenant run was not answered: $(head -c 300 "${TEMP_RUNTIME}/retried-tenant.json")"
 grep -q 'One plain answer, no tools.' "${TEMP_RUNTIME}/retried-tenant.json" || fail "a tenant run did not get the retry's answer"
 if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-tenant.json"; then fail "a tenant run was sent the provider diagnostics"; fi
+# Nor the ids of the chunks recall used, which name the gateway's own stores. (Recall runs for the owner
+# and for scoped runs only, so today a regular user's reply has no recall record to strip: for them this
+# holds a rule in place. The tenant run has one, and smoke-app-engine checks a scoped run with real hits.)
+grep -q '"chunkIds"' "${TEMP_RUNTIME}/retried-admin.json" || fail "control: the owner's reply has no recall chunk ids, so the check below proves nothing: $(grep -o '"memoryRecall":{[^}]*}' "${TEMP_RUNTIME}/retried-admin.json" | head -c 300)"
+for reply in retried-user retried-tenant; do
+  if grep -q '"chunkIds"' "${TEMP_RUNTIME}/${reply}.json"; then fail "${reply}: a non-owner reply carries recall chunk ids"; fi
+done
 # (The runtime dir is looked for by its last segment: the path a reply carries is the resolved one,
 # which need not be spelled like ${TEMP_RUNTIME}.)
 RUNTIME_NAME="$(basename "${TEMP_RUNTIME}")"
@@ -479,6 +486,7 @@ grep -q '"providerDiagnostics"' "${TEMP_RUNTIME}/retried-ownerrun.json" || fail 
 rm -f "${STUB_FLAGS}/failed-once"
 [[ "$(curl -s -o "${TEMP_RUNTIME}/retried-responses-user.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H 'x-mindstone-conversation-id: conv-retried-responses' -d '{"model":"mindstone/default","input":"Try twice."}' "${URL}/v1/responses")" == "200" ]] || fail "a retried /v1/responses turn was not answered for a regular user"
 if grep -q 'PROVIDER-DOWN\|providerDiagnostics\|sessionFile' "${TEMP_RUNTIME}/retried-responses-user.json"; then fail "a regular user was sent the provider diagnostics on /v1/responses"; fi
+if grep -q '"chunkIds"' "${TEMP_RUNTIME}/retried-responses-user.json"; then fail "/v1/responses: a regular user's reply carries recall chunk ids"; fi
 if grep -q '"identityPath"\|"userPath"' "${TEMP_RUNTIME}/retried-responses-user.json" || grep -qF "${RUNTIME_NAME}" "${TEMP_RUNTIME}/retried-responses-user.json"; then fail "/v1/responses: a regular user's reply names a path on the host"; fi
 for scoped in '{"input":"Try twice.","appId":"app1"}' '{"input":"Try twice.","userId":"u9"}'; do
   rm -f "${STUB_FLAGS}/failed-once"
