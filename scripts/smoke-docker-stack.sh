@@ -46,6 +46,18 @@ echo "ok: auth, chat completions and admin digest set; routing untouched"
 check "token file holds the token" '[[ "$(cat "${RT}/data/secrets/gateway-token")" == "${GW_TOKEN}" ]]'
 check "token file is 600" '[[ "$(mode "${RT}/data/secrets/gateway-token")" == 600 ]]'
 check "the runtime dir exists" '[[ -d "${RT}" ]]'
+# The sandbox's token (#218): generated once, 600, 64 hex; kept on the next start; not without the variable.
+SBX_TOKEN="${TMP_DIR}/sandbox/token"
+MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
+check "the sandbox token is generated: 64 hex characters" '[[ "$(cat "${SBX_TOKEN}")" =~ ^[0-9a-f]{64}$ ]]'
+check "the sandbox token file is 600" '[[ "$(mode "${SBX_TOKEN}")" == 600 ]]'
+first_sbx="$(cat "${SBX_TOKEN}")"
+MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
+check "a restart keeps the sandbox token" '[[ "$(cat "${SBX_TOKEN}")" == "${first_sbx}" ]]'
+printf 'short\n' >"${SBX_TOKEN}"
+MINDSTONE_SANDBOX_TOKEN_FILE="${SBX_TOKEN}" entry "${GW_TOKEN}" "${ADMIN_SHA}" >/dev/null
+check "a short sandbox token is replaced" '[[ "$(cat "${SBX_TOKEN}")" =~ ^[0-9a-f]{64}$ ]]'
+check "the sandbox token is not printed" '[[ "$(MINDSTONE_SANDBOX_TOKEN_FILE="${TMP_DIR}/sandbox2/token" entry "${GW_TOKEN}" "${ADMIN_SHA}" 2>&1)" != *"$(cat "${TMP_DIR}/sandbox2/token" 2>/dev/null || echo none)"* ]]'
 
 # An onboarded config keeps its routing and everything else on the next start.
 node -e '
@@ -366,7 +378,7 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   check "the gateway declares docker as its supervisor" 'grep -q "MINDSTONE_AGENT_SUPERVISOR: docker" <<<"${cfg}"'
   nets="$(docker compose --project-directory "${CFG_DIR}" -f "${ROOT}/deploy/docker/compose.yml" --profile ollama config --format json 2>/dev/null |
     node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(s);console.log(Object.entries(c.services).map(([k,v])=>k+":"+Object.keys(v.networks||{}).sort().join(",")).sort().join(" "))})')"
-  check "MongoDB and the search index share a network with the Console only (${nets})" '[[ "${nets}" == "console:app,db gateway:app meilisearch:db mongodb:db ollama:app" ]]'
+  check "MongoDB and the search index share a network with the Console only, and the sandbox one with the gateway only (${nets})" '[[ "${nets}" == "console:app,db gateway:app,sandbox meilisearch:db mongodb:db ollama:app sandbox:sandbox" ]]'
 fi
 
 echo "Docker stack smoke passed."

@@ -25,7 +25,7 @@ import {
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
-import { getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import type { MindStoneConfig } from "../config/types.js";
@@ -54,8 +54,12 @@ export type MindStoneDoctorEmbeddingProbe = {
 
 export type MindStoneDoctorOptions = {
   env?: NodeJS.ProcessEnv;
+  /** Running in a Docker container; defaults to whether /.dockerenv exists (#242). */
+  inContainer?: boolean;
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
   embeddingProbe?: MindStoneDoctorEmbeddingProbe;
+  /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
+  containerMarkerPath?: string;
 };
 
 function check(
@@ -341,15 +345,39 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   } else if (config?.routing?.defaultModel) {
     check(checks, "pass", "routing.model", "Default model is configured", config.routing.defaultModel);
   }
+  // Which agents a regular Console user may address by name (#137).
+  const nonOwnerAgents: unknown = config?.routing?.nonOwnerAgents;
+  if (nonOwnerAgents === undefined) {
+    check(checks, "info", "routing.nonOwnerAgents", "Regular users can address every agent", "narrow this with routing.nonOwnerAgents, a list of agent ids; the agent with the id \"default\" is always allowed");
+  } else if (!Array.isArray(nonOwnerAgents) || nonOwnerAgents.some((id) => typeof id !== "string")) {
+    check(checks, "fail", "routing.nonOwnerAgents", "routing.nonOwnerAgents is not a list of agent ids", "so regular users are limited to the agent with the id \"default\"");
+  } else {
+    const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
+    const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");
+    check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
+  }
 
-  const piSessionSafety = getPiSessionSafetyStatus({ config, piAgentDir: paths.piAgentDir, piSessionDir: paths.piSessionDir, homeDir: env.HOME });
+  const piSessionSafety = getPiSessionSafetyStatus({
+    config,
+    piAgentDir: paths.piAgentDir,
+    piSessionDir: paths.piSessionDir,
+    homeDir: env.HOME,
+    configuredAgentDir: env.PI_CODING_AGENT_DIR,
+    inContainer: options.inContainer ?? existsSync(options.containerMarkerPath ?? "/.dockerenv"),
+  });
   if (routingMode === "pi-session") {
+    // $HOME/.pi/agent is where a Pi install of the person's own keeps its keys and sessions, so the
+    // route must not use it. In the container image it is the stack's own directory (the image sets
+    // PI_CODING_AGENT_DIR to it and nothing else lives there), so there the check passes, and says why
+    // (#242). Status decides it (globalDirIsContainersOwn), so the Console's System Status page agrees.
     check(
       checks,
       piSessionSafety.usesGlobalPiAgentDir ? "fail" : "pass",
       "piSession.isolation",
       "Pi-session route does not use global Pi agent dir",
-      piSessionSafety.isolatedAgentDir,
+      piSessionSafety.globalDirIsContainersOwn
+        ? `${piSessionSafety.isolatedAgentDir} (in a container: this is the image's own agent directory, set by PI_CODING_AGENT_DIR, not a Pi install shared with a host)`
+        : piSessionSafety.isolatedAgentDir,
     );
     check(
       checks,
@@ -372,6 +400,100 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "Optional fallback-only compaction safeguard is configured",
       String(piSessionSafety.compaction.safeguardFallback),
     );
+    // Pi built-in tools per surface (#49). Gateway turns can carry outside text (a channel message,
+    // a fetched page), and the built-ins run unsandboxed as the gateway user.
+    const gatewayTools = piSessionSafety.builtinTools.gateway;
+    const localTools = piSessionSafety.builtinTools.local;
+    const externalChannels = configuredConnectorIds(config).filter((id) => id !== "loopback");
+    // Sandbox mode (#218): the owner's built-ins run in the sandbox container; other turns get none.
+    const sandboxOn = config?.sandbox?.enabled === true;
+    if (sandboxOn) {
+      const configured = config?.routing?.pi?.gatewayBuiltinTools;
+      const sandboxTools = configured === undefined ? [...PI_ENABLEABLE_BUILTIN_TOOL_NAMES] : enabledPiBuiltinTools(configured);
+      const url = env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080";
+      const tokenFile = env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+      let tokenProblem: string | undefined;
+      if (!tokenFile) tokenProblem = "no token file: MINDSTONE_SANDBOX_TOKEN_FILE is not set in the gateway's environment (the Docker stack sets it)";
+      else {
+        try {
+          if (readFileSync(tokenFile, "utf8").trim().length < 32) tokenProblem = `the token in ${tokenFile} is too short`;
+        } catch (error) {
+          tokenProblem = `${tokenFile} can't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`;
+        }
+      }
+      check(
+        checks,
+        tokenProblem ? "fail" : "pass",
+        "sandbox.token",
+        tokenProblem ? "Sandbox is on but its token can't be used: sandbox turns are refused" : "Sandbox token is readable",
+        tokenProblem ?? tokenFile,
+      );
+      check(
+        checks,
+        "info",
+        "sandbox.tools",
+        "Sandbox is on: the owner's gateway turns run these built-ins in the sandbox, other gateway turns get none",
+        `${sandboxTools.join(", ") || "none"} at ${url}`,
+      );
+    }
+    if (sandboxOn) {
+      check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway built-ins run in the sandbox only", "sandbox.enabled is true");
+    } else if (gatewayTools.length === 0) {
+      check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway turns have no Pi built-in tools", "routing.pi.gatewayBuiltinTools is empty");
+    } else if (externalChannels.length > 0) {
+      check(
+        checks,
+        "warn",
+        "piSession.gatewayBuiltinTools",
+        "Pi built-in tools are on for gateway turns while a channel is on",
+        `${gatewayTools.join(", ")} with ${externalChannels.join(", ")}: a channel message can use them, and they run unsandboxed as the gateway user`,
+      );
+    } else {
+      check(
+        checks,
+        "info",
+        "piSession.gatewayBuiltinTools",
+        "Pi built-in tools are on for gateway turns",
+        `${gatewayTools.join(", ")}: they run unsandboxed as the gateway user`,
+      );
+    }
+    if (localTools.length > 0 && gatewayTools.length === 0) {
+      // Before #49 this one setting also gave built-ins to the Console and to channels' toolSenders.
+      // A channel with toolSenders is the install that loses tools on update: a warning, with the fix.
+      const withToolSenders = externalChannels.filter((id) => connectorToolSenders(config, id).length > 0);
+      const keep = `set routing.pi.gatewayBuiltinTools to ${JSON.stringify(localTools)} to keep them on gateway turns (the Console, channels and their toolSenders)`;
+      check(
+        checks,
+        withToolSenders.length > 0 ? "warn" : "info",
+        "piSession.localBuiltinTools",
+        withToolSenders.length > 0
+          ? `toolSenders on ${withToolSenders.join(", ")} get no built-in tools: routing.pi.builtinTools is the terminal chat's only`
+          : "routing.pi.builtinTools applies to the terminal chat only",
+        `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools is empty. ${keep}`,
+      );
+    }
+    // Project resources: the terminal's opt-in only; gateway turns never load them (#49).
+    const workspaceRoot = config?.workspace?.root ?? paths.root;
+    const workspacePi = join(workspaceRoot, ".pi");
+    if (piSessionSafety.projectResourcesTrusted) {
+      check(
+        checks,
+        "info",
+        "piSession.projectResources",
+        "Pi resources in the workspace's .pi folder load for the terminal chat",
+        `routing.pi.trustProjectResources is true: a file written into ${workspacePi} changes what the terminal chat loads on its next turn; gateway turns never load them`,
+      );
+    } else if (existsSync(workspacePi)) {
+      check(
+        checks,
+        "info",
+        "piSession.projectResources",
+        "The workspace's .pi folder is not loaded",
+        `${workspacePi} exists; its Pi settings, extensions, skills and prompts are ignored unless routing.pi.trustProjectResources is true (terminal chat only)`,
+      );
+    } else {
+      check(checks, "pass", "piSession.projectResources", "Pi resources in the workspace's .pi folder are not loaded");
+    }
   } else {
     check(checks, "info", "piSession.safety", "Pi-session safety checks are inactive", `routing.mode=${routingMode}`);
   }

@@ -108,6 +108,20 @@ Memory needs an embedding model. With an Azure endpoint, an embedding deployment
 
 If you use MCP servers ([MCP.md](MCP.md)) and cap the gateway container's memory, leave it 2 GB or more: listing a server's tools holds the answer in memory while it is read. The stock compose file sets no limit.
 
-## 7. Data and backups
+## 7. Web search and other tools (MCP)
+
+The agent gets outside tools from MCP servers the admin adds. Nothing is set up on a fresh install. Only the owner's turns get these tools, which in the Console means a signed-in admin's chats; regular users' chats get none. The full guide is [MCP.md](MCP.md).
+
+Web search, with no key needed:
+1. Turn on **Advanced settings** on the settings page.
+2. Open **MCP servers** (`/mindstone/mcp`). Add a server named `exa` at `https://mcp.exa.ai/mcp`, and leave **Token (optional)** empty.
+3. Its tools are listed under it. Allow **web_search_exa** (and **web_fetch_exa** to read a page).
+4. In a new chat, ask something current. The agent searches and cites its sources.
+
+Exa's keyless use has a free rate limit. With your own Exa key, Exa expects an `x-api-key` header, which the MCP page doesn't set yet, so keyless is the supported path for now. Tavily (`https://mcp.tavily.com/mcp/`) accepts its key in the `Authorization` header, which is how the page's Token field sends it (as a bearer token).
+
+The server is reached from the gateway's host, so the host needs outbound HTTPS to it. Inside a network that blocks it, use an internal MCP server instead. Private addresses need `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` on the gateway; see MCP.md.
+
+## 8. Data and backups
 
 Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.
