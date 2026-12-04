@@ -37,7 +37,7 @@ Allowing a tool records its description and input schema, with a sha256 hash ove
 | A tool's pinned description | 1,024 characters |
 | A string inside a tool's input schema | 300 characters |
 | A tool's input schema | 256 KiB as the server sends it, and 4 MiB over all the tools of one listing; 16 KiB and 12 levels of nesting as recorded, with its references written out |
-| Listings in progress | one at a time; others wait |
+| Listings in progress | one at a time, held until its request is answered; eight may hold or wait, and one more is told to try again (HTTP 429) |
 | The arguments of one call | 500 values, 256 KiB |
 | One answer from a server | 8 MiB |
 
@@ -45,8 +45,8 @@ A tool's result is given to the agent between two marker lines, as content from 
 
 ### Known limits
 
-- **Memory while tools are listed.** A server's listing is held whole while it is read. Listings run one at a time, but each request then keeps its result while it prepares the answer, so many admins listing a hostile server's tools at the same moment can use gigabytes: 32 at once exhausted a 2 GB heap in testing, and 256 at once survived the default heap of about 4 GB. Until this is tightened, don't cap the gateway container's memory below about 4 GB.
-- **A server that never answers** delays other admins' listings by up to 12 seconds for each listing ahead of them; a listing whose admin has left still runs.
+- **Memory while tools are listed.** A server's listing is held whole while it is read, and its tools while the answer is put together. Only one request does that at a time, and a request whose admin has gone is skipped, so the most held at once is one listing (about 90 MB for the worst case we built) plus what is being read. This has been measured on a test machine, not on small containers: keep about 1 GB free for the gateway if you use MCP servers.
+- **A server that never answers** delays other admins' listings by up to 12 seconds for each listing ahead of them, and with eight holding or waiting the next is told to try again.
 - **Tools past a listing's 4 MiB of schema text**, and a schema nested too deeply to be written out, are listed as unusable with the per-tool size message, which is the wrong reason for them.
 - **Names and descriptions** are not counted in the 4 MiB; a listing of very long ones can hold about 160 MB while it is read.
 - **Lists of names** (`required`, `type`, `dependentRequired`) hold each name once and 1,000 at most, like `enum`.

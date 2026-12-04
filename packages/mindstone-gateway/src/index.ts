@@ -1421,6 +1421,12 @@ const runManager = new GatewayRunManager();
 
 /** The MCP tool listings in progress, as a queue of one (see the admin route's listLive). */
 let mcpListingQueue: Promise<void> = Promise.resolve();
+/** How many listing requests hold or wait for the queue. */
+let mcpListingsHeld = 0;
+/** The most listing requests that may hold or wait for the queue; one more is told to try again. */
+const MCP_MAX_LISTINGS_HELD = 8;
+/** A request keeps its place in the queue until its answer is sent, and never longer than this. */
+const MCP_LISTING_HOLD_MS = 60_000;
 
 function abortGatewayRuns(sessionKey: string, runId: unknown): { aborted: boolean; reason: string; runs: unknown[] } {
   const results = typeof runId === "string" && runId.trim()
@@ -3458,11 +3464,36 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         bearer = read.value;
       }
-      // One listing at a time: an answer is held whole while it is read, and a server decides how
-      // large it is and how long it takes to arrive, so several at once could use up the gateway's memory.
-      const list = (): Promise<McpTool[]> => mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      // One listing at a time, from the moment it is asked for until this request has been answered:
+      // an answer is held whole while it is read, and its tools while the reply is put together, and a
+      // server decides how large it is and how long it takes to arrive. Several at once could use up
+      // the gateway's memory. Only so many may wait; one more is told to try again.
+      if (mcpListingsHeld >= MCP_MAX_LISTINGS_HELD) {
+        refuse(429, { error: "too many tool listings are in progress; try again in a moment" }, { reason: "mcp_listings_busy", mcpServer: serverId });
+        return undefined;
+      }
+      mcpListingsHeld += 1;
+      const answered = new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, MCP_LISTING_HOLD_MS);
+        timer.unref?.();
+        const done = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (res.destroyed || res.writableEnded) done();
+        else res.once("close", done);
+      });
+      const list = (): Promise<McpTool[]> => {
+        // Whoever asked has gone while it waited: the server is not asked on their behalf.
+        if (res.destroyed) throw new McpRegistryError("the request was given up before its turn came", "abandoned", 408);
+        return mcpListTools({ url: address.toString(), ...(bearer ? { bearer } : {}) }, { timeoutMs: MCP_ADMIN_LIST_MS });
+      };
       const turn = mcpListingQueue.then(list, list);
-      mcpListingQueue = turn.then(() => undefined, () => undefined);
+      mcpListingQueue = turn
+        .then(() => answered, () => answered)
+        .then(() => {
+          mcpListingsHeld -= 1;
+        });
       return turn;
     };
     try {
