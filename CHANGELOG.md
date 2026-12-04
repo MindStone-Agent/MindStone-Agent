@@ -7,6 +7,16 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Added
+- **Files out: the agent can hand the user a file** (#219).
+  - **Two ways in:** the sandbox's new `share_file` tool streams a file (up to 50 MB) into a gateway file store. A file an allowed MCP tool returns as an embedded resource (`{type: "resource", resource: {uri, name, mimeType, blob}}`, 16 MiB at most, 3 a turn) is stored the same way. This is the deck builder's path.
+  - **What the model reads:** the gateway's own line, `stored <name>, <size>: /api/mindstone/files/<id>/<name>`, which it puts in its reply. It never sees the bytes. For an MCP tool the line is inside the outside-content frame. The `uri` is never fetched.
+  - **Downloads:** for now, signed-in Console admins only, through the Console's new `/api/mindstone/files/<id>/<name>` (mindstone-console companion PR) and the gateway's admin `GET /admin/files/<id>`. Always as an attachment, with a type from an allow-list by extension (anything else is `application/octet-stream` under a `.bin` name), nosniff, a sandbox CSP and no caching.
+  - **Names:** the last segment only, cleaned and cut to 120 characters. A server's declared type is never served.
+  - **Lifetime:** 24 hours by default (`files.ttlHours`), checked on read and pruned on write. There is a 2 GB total cap.
+  - **MCP answers:** a tools/call answer may now be up to 24 MiB. Over 8 MiB, answers are read one at a time across the gateway.
+  - **Record:** each file's meta keeps its source, session key and audience. Stores and downloads are audited (id, name, size, sha256).
+  - **Known limit:** a link in a channel reply points at the Console and doesn't work in the channel.
+  - Guide: `docs/operations/FILES.md`. New smoke: `scripts/smoke-files.sh`. `scripts/smoke-sandbox.sh` covers `share_file`.
 - **Sandboxed shell: the agent's bash, read, write and edit can run in a sandbox container** (#218). Off until an admin sets `sandbox.enabled: true` (advanced-settings permission). The owner's gateway turns then run Pi's built-ins (the names in `routing.pi.gatewayBuiltinTools`, all four when unset) in the stack's new `sandbox` service, never in the gateway. Every other gateway turn gets no built-in tools while it is on, and the terminal chat is unchanged.
   - **The container:** pinned image (`sandbox/Dockerfile`), uid 1000, read-only root, `cap_drop: ALL`, `no-new-privileges`, process, memory and CPU limits. It sits alone on an internal network with the gateway (no route out), and no service mounts the Docker socket. It mounts only a read-only token volume. `/workspace` (1 GB) and `/tmp` are in memory, counted against its memory limit, so a command can't fill the stack's disk. **Files last until the sandbox restarts.**
   - **The exec server** (`sandbox/server.mjs`, Node built-ins only) is token-authenticated. The token is generated once by the gateway's entrypoint. The address and token file come from the gateway's environment only (`MINDSTONE_SANDBOX_URL`, `MINDSTONE_SANDBOX_TOKEN_FILE`), never the config. Commands get a clean environment, nothing of the gateway's.
