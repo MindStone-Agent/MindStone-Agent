@@ -58,6 +58,8 @@ export type MindStoneDoctorOptions = {
   inContainer?: boolean;
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
   embeddingProbe?: MindStoneDoctorEmbeddingProbe;
+  /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
+  containerMarkerPath?: string;
 };
 
 function check(
@@ -350,17 +352,20 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     piSessionDir: paths.piSessionDir,
     homeDir: env.HOME,
     configuredAgentDir: env.PI_CODING_AGENT_DIR,
-    inContainer: options.inContainer,
+    inContainer: options.inContainer ?? existsSync(options.containerMarkerPath ?? "/.dockerenv"),
   });
   if (routingMode === "pi-session") {
-    // In the Docker stack $HOME/.pi/agent is the image's configured dir on the stack's own volume (#242).
+    // $HOME/.pi/agent is where a Pi install of the person's own keeps its keys and sessions, so the
+    // route must not use it. In the container image it is the stack's own directory (the image sets
+    // PI_CODING_AGENT_DIR to it and nothing else lives there), so there the check passes, and says why
+    // (#242). Status decides it (globalDirIsContainersOwn), so the Console's System Status page agrees.
     check(
       checks,
       piSessionSafety.usesGlobalPiAgentDir ? "fail" : "pass",
       "piSession.isolation",
       "Pi-session route does not use global Pi agent dir",
       piSessionSafety.globalDirIsContainersOwn
-        ? `${piSessionSafety.isolatedAgentDir}: $HOME/.pi/agent, but inside this container and the dir it is configured with (PI_CODING_AGENT_DIR); in the Docker stack that is the stack's own pi-agent volume`
+        ? `${piSessionSafety.isolatedAgentDir} (in a container: this is the image's own agent directory, set by PI_CODING_AGENT_DIR, not a Pi install shared with a host)`
         : piSessionSafety.isolatedAgentDir,
     );
     check(

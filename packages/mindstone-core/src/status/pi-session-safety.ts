@@ -20,6 +20,11 @@ export type PiSessionSafetyStatus = {
   active: boolean;
   isolatedAgentDir?: string;
   isolatedSessionDir?: string;
+  /**
+   * The agent dir is $HOME/.pi/agent, the one a plain Pi install shares. False when that dir is the
+   * container's own (globalDirIsContainersOwn): every reader (the doctor, status, the Console's System
+   * Status page) treats this as "not isolated".
+   */
   usesGlobalPiAgentDir: boolean;
   /**
    * The agent dir is $HOME/.pi/agent, but inside a container (/.dockerenv) and exactly the dir the
@@ -69,16 +74,17 @@ export function getPiSessionSafetyStatus(input: {
   const globalPiAgentDir = homeDir ? `${homeDir.replace(/\/$/, "")}/.pi/agent` : undefined;
   const isolatedAgentDir = input.config?.routing?.pi?.agentDir ?? input.piAgentDir;
   // Compared as resolved paths, so a trailing slash or a "." doesn't hide the global dir.
-  const usesGlobalPiAgentDir = Boolean(globalPiAgentDir && isolatedAgentDir && resolve(isolatedAgentDir) === resolve(globalPiAgentDir));
+  const isGlobalPath = Boolean(globalPiAgentDir && isolatedAgentDir && resolve(isolatedAgentDir) === resolve(globalPiAgentDir));
   const configuredAgentDir = "configuredAgentDir" in input ? input.configuredAgentDir : process.env.PI_CODING_AGENT_DIR;
   const inContainer = input.inContainer ?? existsSync("/.dockerenv");
+  const globalDirIsContainersOwn = isGlobalPath && inContainer && Boolean(configuredAgentDir) && resolve(isolatedAgentDir) === resolve(configuredAgentDir!);
   return {
     routingMode,
     active: routingMode === "pi-session",
     isolatedAgentDir,
     isolatedSessionDir: input.piSessionDir,
-    usesGlobalPiAgentDir,
-    globalDirIsContainersOwn: usesGlobalPiAgentDir && inContainer && Boolean(configuredAgentDir) && resolve(isolatedAgentDir) === resolve(configuredAgentDir!),
+    usesGlobalPiAgentDir: isGlobalPath && !globalDirIsContainersOwn,
+    globalDirIsContainersOwn,
     resumeCap: {
       enabled: configuredResumeCap?.enabled !== false,
       maxEntries: nonNegativeInt(configuredResumeCap?.maxEntries) ?? DEFAULT_PI_SESSION_RESUME_CAP_MAX_ENTRIES,
