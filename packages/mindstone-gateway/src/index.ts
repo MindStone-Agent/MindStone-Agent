@@ -3811,17 +3811,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
         return;
       }
-      // By value too: the credential in use, and what any configured credential file holds (one that
-      // another setting takes precedence over is still the gateway's).
-      const hostFileValues = hostCredentialFiles(loaded.config, configPath).map((file) => {
-        try {
-          return readFileSync(file, "utf-8").trim();
-        } catch {
-          return "";
-        }
-      });
-      if (isGatewayCredentialValue(value, loaded.config, configPath) || hostFileValues.some((held) => held.length > 0 && held === value)) {
+      if (holdsGatewayCredential(value, loaded.config, configPath)) {
         refuseHostCredential();
+        return;
+      }
+      // A sign-in token is not an API key: Pi would use it as a subscription's bearer token.
+      if (providerId === "anthropic" && value.includes("sk-ant-oat")) {
+        refuse(422, { error: "that is an Anthropic sign-in (OAuth) token, not an API key; sign in on the gateway host with mindstone auth login, or store an API key" }, { reason: "oauth_token", provider: providerId });
         return;
       }
       // A copy of a connector's token under another name is still that connector's token.
@@ -4382,7 +4378,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: `no stored secret named ${parsed.secret}; store it with POST /admin/secrets/${parsed.secret} first` }, { reason: "no_secret", provider: presetId });
         return;
       }
-      if (isGatewayCredentialValue(value, loaded.config, configPath)) {
+      if (holdsGatewayCredential(value, loaded.config, configPath)) {
         refuseHostCredential();
         return;
       }
@@ -5052,6 +5048,23 @@ function gatewayCredentialEnvNames(config: MindStoneConfig | undefined): string[
  * or password as the gateway resolves them, or the admin credential (by its
  * digest). Catches a credential copied into a secret or another variable.
  */
+/**
+ * Whether a value is one of the gateway's own credentials: the credential in
+ * use, or what any configured credential file holds (a file another setting
+ * takes precedence over is still the gateway's).
+ */
+function holdsGatewayCredential(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
+  if (isGatewayCredentialValue(value, config, configPath)) return true;
+  return hostCredentialFiles(config, configPath).some((file) => {
+    try {
+      const held = readFileSync(file, "utf-8").trim();
+      return held.length > 0 && held === value;
+    } catch {
+      return false;
+    }
+  });
+}
+
 function isGatewayCredentialValue(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
   const candidate = value.trim();
   if (!candidate) return false;
@@ -5695,7 +5708,9 @@ async function readAdminBody(req: IncomingMessage, res: ServerResponse): Promise
     if (body && typeof body === "object" && !Array.isArray(body)) return body as Record<string, unknown>;
     sendJson(res, 400, { ok: false, error: "the body must be a JSON object" });
   } catch (error) {
-    sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+    // Never the parser's own message: it quotes a piece of the body back.
+    const tooLarge = error instanceof Error && error.message === "request body too large";
+    sendJson(res, 400, { ok: false, error: tooLarge ? "request body too large" : "invalid JSON body" });
   }
   return undefined;
 }
