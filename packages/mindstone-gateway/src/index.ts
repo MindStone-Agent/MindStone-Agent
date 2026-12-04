@@ -393,19 +393,23 @@ export type ReplyStreamEvent =
   | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean };
 
 /**
- * The line a client is shown when the agent uses a tool. The name is the
- * tool's own, cut down to what a tool name may hold: it is shown as it is.
+ * The line a client is shown when the model calls a tool. It says what is
+ * known at that moment and no more: the name is the one the model called, which
+ * may be a tool the turn does not have, so the line says "Calling", and a
+ * call that comes back as an error (a refusal, a tool that is not there, a
+ * command that exits non-zero) says so without saying why. The name is cut
+ * down to the characters the gateway's own tool names use, 64 at most.
  */
 export function toolUseNote(name: string, phase: "start" | "end", failed = false): string {
-  const shown = name.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 80) || "a tool";
-  if (phase === "start") return `Using ${shown}\n`;
-  return failed ? `${shown} did not work\n` : "";
+  const shown = name.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "a tool";
+  if (phase === "start") return `Calling ${shown}\n`;
+  return failed ? `${shown} returned an error\n` : "";
 }
 
 /**
  * An OpenAI-style streamed chat completion written as the reply arrives
- * (#209). Nothing is sent until there is something to send, so a turn that
- * fails before its first text can still answer with a plain error status.
+ * (#209). Nothing is sent until there is text or a tool note to send, so a
+ * turn that fails before either can still answer with a plain error status.
  */
 export function openAiLiveStream(res: ServerResponse, input: { id: string; model: string }): {
   readonly started: boolean;

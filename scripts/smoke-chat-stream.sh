@@ -211,6 +211,9 @@ require("http").createServer((req, res) => {
       await say("Booked it.\n\n" + block + "\n\nAnd once more.\n\n" + block, 9, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return;
     }
     if (flag("plain")) { await say("  One plain answer, no tools.  ", 4, 25); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // A call of a tool that is no tool of the turn, under a name with characters no tool name has.
+    if (flag("bad-tool") && !afterTool) { res.write(chunk({ tool_calls: [{ index: 0, id: "call_9", type: "function", function: { name: "no such/tool <x>", arguments: "{}" } }] }, null)); res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return; }
+    if (flag("bad-tool")) { await say("That tool is not there.", 6, 10); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     if (!afterTool) {
       await say("Let me read the note first.\n", 5, 40);
       res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: process.env.WORK + "/note.txt" }) } }] }, null));
@@ -282,9 +285,9 @@ grep -q '"afterTool":true' "${STUB_LOG}" || fail "the stub never saw the tool re
 # The tool the agent used is named beside the reply, once, after the text written before the call and
 # before the answer; it is no part of the reply's text (checked above) nor of what is stored (below).
 check tool '
-if (r.notes.length !== 1 || r.notes[0].text !== "Using read\n") bad.push("the tool in use was not named once beside the reply: " + JSON.stringify(r.notes));
+if (r.notes.length !== 1 || r.notes[0].text !== "Calling read\n") bad.push("the tool in use was not named once beside the reply: " + JSON.stringify(r.notes));
 else if (!r.notes[0].after.includes("Let me read the note first.") || r.notes[0].after.includes("The note says")) bad.push("the tool was named at the wrong point of the reply: after " + JSON.stringify(r.notes[0].after));
-if (r.text.includes("Using read")) bad.push("the line about the tool is in the reply text");
+if (r.text.includes("Calling read")) bad.push("the line about the tool is in the reply text");
 ' || fail "the tool in use is named beside the reply"
 
 # What was shown is what is stored.
@@ -309,6 +312,7 @@ touch "${STUB_FLAGS}/plain"
 stream plain conv-stream-2 "Say something plain."
 check plain '
 if (r.text !== "One plain answer, no tools.") bad.push("the plain reply is " + JSON.stringify(r.text));
+if (r.notes.length) bad.push("a turn that called no tool named one: " + JSON.stringify(r.notes));
 if (r.chunks.length < 4) bad.push("only " + r.chunks.length + " chunks");
 if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
 ' || fail "a plain streamed turn"
@@ -329,6 +333,17 @@ curl -s --max-time 60 -o "${OUT}/json" -H 'Content-Type: application/json' -H 'x
 grep -q '"object": \?"chat.completion"' "${OUT}/json" || { cat "${OUT}/json"; fail "a request without stream was not answered as JSON"; }
 grep -q 'One plain answer, no tools.' "${OUT}/json" || { cat "${OUT}/json"; fail "the JSON answer has no reply"; }
 rm "${STUB_FLAGS}/plain"
+
+# A call of a tool the turn does not have, under a name no tool could have: the line carries the name
+# cut down to a tool name's characters, then says the call returned an error; neither is in the reply.
+touch "${STUB_FLAGS}/bad-tool"
+stream badtool conv-stream-badtool "Use a tool that is not there."
+check badtool '
+if (JSON.stringify(r.notes.map((n) => n.text)) !== JSON.stringify(["Calling nosuchtoolx\n", "nosuchtoolx returned an error\n"])) bad.push("a call of a tool that is not there was named as " + JSON.stringify(r.notes.map((n) => n.text)));
+if (r.notes.some((n) => n.after !== "")) bad.push("the lines about the call did not come before the reply");
+if (r.text !== "That tool is not there.") bad.push("the reply is " + JSON.stringify(r.text));
+' || fail "a call of a tool that is not there"
+rm "${STUB_FLAGS}/bad-tool"
 
 # A block written twice in one reply: one proposal when the turn was streamed (its reply holds a broken-off
 # call's text and its retry's), two when it was not, as before.
