@@ -30,7 +30,7 @@ HOST_OLLAMA_URL="http://host.docker.internal:11434/v1"
 STACK_OLLAMA_URL="http://ollama:11434/v1"
 # Everything the installer creates in the install folder, and nothing else:
 # the printed delete removes exactly these.
-CREATED_FILES=(compose.yml librechat.yaml console.env.example .env gateway.env console.env admin-password .admin-created "${MARKER}")
+CREATED_FILES=(compose.yml librechat.yaml console.env.example .env gateway.env console.env search.env admin-password .admin-created "${MARKER}")
 
 usage() {
   cat <<'USAGE'
@@ -291,7 +291,7 @@ print_delete_commands() {
   files="$(printf '%s ' "${CREATED_FILES[@]}")"
   cat <<MSG
 To delete the stack's data as well, which can't be undone:
-  docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data
+  docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
   cd "${INSTALL_DIR}" && rm -rf data && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)
@@ -637,14 +637,15 @@ MSG
 
   # -------------------------------------------------------------------------
   # Secrets: generated once, into 600 files, never printed. A re-run keeps them.
-  local gateway_env="${INSTALL_DIR}/gateway.env" console_env="${INSTALL_DIR}/console.env" created_console_env=0
+  local gateway_env="${INSTALL_DIR}/gateway.env" console_env="${INSTALL_DIR}/console.env" search_env="${INSTALL_DIR}/search.env" created_console_env=0
   umask 077
   if [[ ! -f "${console_env}" ]]; then
     cp "${INSTALL_DIR}/console.env.example" "${console_env}"
     created_console_env=1
   fi
   [[ -f "${gateway_env}" ]] || : >"${gateway_env}"
-  chmod 600 "${console_env}" "${gateway_env}"
+  [[ -f "${search_env}" ]] || : >"${search_env}"
+  chmod 600 "${console_env}" "${gateway_env}" "${search_env}"
 
   fill_if_empty() {
     # fill_if_empty FILE KEY BYTES: a new random value, only when KEY has none.
@@ -657,7 +658,13 @@ MSG
   fill_if_empty "${console_env}" JWT_SECRET 32
   fill_if_empty "${console_env}" JWT_REFRESH_SECRET 32
   fill_if_empty "${console_env}" MINDSTONE_ADMIN_TOKEN 32
+  fill_if_empty "${console_env}" MEILI_MASTER_KEY 32
   fill_if_empty "${gateway_env}" MINDSTONE_AGENT_GATEWAY_TOKEN 32
+  # The search index's key is the same in both files: console.env holds it.
+  local meili_key
+  meili_key="$(env_get "${console_env}" MEILI_MASTER_KEY)"
+  [[ "$(env_get "${search_env}" MEILI_MASTER_KEY)" == "${meili_key}" ]] || printf '%s' "${meili_key}" | env_set "${search_env}" MEILI_MASTER_KEY
+  meili_key=""
 
   # The gateway token is the same in both files: gateway.env holds it.
   local gateway_token
@@ -678,9 +685,9 @@ MSG
   umask 022
 
   local secret_count
-  secret_count="$(grep -cE '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN)=.+' "${console_env}" || true)"
-  [[ "${secret_count}" == "6" ]] || fail "console.env should have 6 secrets set; it has ${secret_count}."
-  log "Secrets are in ${console_env} and ${gateway_env} (mode 600)."
+  secret_count="$(grep -cE '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+' "${console_env}" || true)"
+  [[ "${secret_count}" == "7" ]] || fail "console.env should have 7 secrets set; it has ${secret_count}."
+  log "Secrets are in ${console_env}, ${gateway_env} and ${search_env} (mode 600)."
 
   # -------------------------------------------------------------------------
   # Build and start

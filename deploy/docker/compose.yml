@@ -82,6 +82,8 @@ services:
         condition: service_healthy
       mongodb:
         condition: service_started
+      meilisearch:
+        condition: service_started
     user: "${UID:-1000}:${GID:-1000}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -91,7 +93,12 @@ services:
       HOST: 0.0.0.0
       MONGO_URI: mongodb://mongodb:27017/MindStoneConsole
       MINDSTONE_GATEWAY_URL: http://gateway:19789/v1
-      NO_PROXY: localhost,127.0.0.1,mongodb,gateway,host.docker.internal
+      # Search of past chats, through the meilisearch service below. Its key,
+      # MEILI_MASTER_KEY, is in console.env (the installer puts the same one in search.env).
+      SEARCH: "true"
+      MEILI_HOST: http://meilisearch:7700
+      MEILI_NO_ANALYTICS: "true"
+      NO_PROXY: localhost,127.0.0.1,mongodb,meilisearch,gateway,host.docker.internal
     volumes:
       - ./console.env:/app/.env:ro
       - ./librechat.yaml:/app/librechat.yaml:ro
@@ -115,6 +122,19 @@ services:
       - ${MINDSTONE_MONGO_DATA:-./data/mongo}:/data/db
     command: mongod --noauth
 
+  # The Console's search of past chats. On the database network only, so only
+  # the Console reaches it; production mode, with the key from search.env.
+  meilisearch:
+    image: getmeili/meilisearch:v1.35.1
+    restart: unless-stopped
+    networks: [db]
+    env_file: search.env
+    environment:
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+    volumes:
+      - meili-data:/meili_data
+
   # Optional: Ollama in a container, for Linux hosts or a machine without Ollama.
   # install-stack.sh --with-ollama turns it on (COMPOSE_PROFILES=ollama and
   # OLLAMA_BASE_URL=http://ollama:11434/v1 in .env); --without-ollama turns it off.
@@ -136,7 +156,7 @@ services:
 
 networks:
   app:
-  # Internal: MongoDB has no route out, and only the Console is on it with it.
+  # Internal: MongoDB and the search index have no route out, and only the Console is on it with them.
   db:
     internal: true
 
@@ -145,6 +165,7 @@ volumes:
   pi-agent:
   pi-sessions:
   console-data:
+  meili-data:
   ollama-models:
   # Only with MINDSTONE_MONGO_DATA=mongo-data (install-stack.ps1); unused, and not created, otherwise.
   mongo-data:
