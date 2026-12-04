@@ -103,9 +103,10 @@ export type TurnsTakenBack = { kept: string[]; dropped: string[] };
  * - and, for an empty history, one of:
  *   - the new message is the conversation's first message again (the first
  *     reply regenerated);
- *   - the caller says this message is the conversation's first
- *     (`firstMessage`: the Console forwards the message's parent, and the
- *     first message has none), so it is the first message edited (#248).
+ *   - the caller says its requests always hold the whole conversation
+ *     (`firstMessage`: the Console's config sends `x-mindstone-history:
+ *     full`), so a request with no history is the first message, and with a
+ *     path already stored it is the first message edited (#248).
  *   Any other request with no history says nothing about the session: a
  *   caller may send only its newest message, or a summary in place of the
  *   history. The length of the stored path does not settle it either: a
