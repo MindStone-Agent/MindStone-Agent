@@ -223,7 +223,7 @@ import {
   trustConnectorContextForToolTurn,
   formatConnectorContextBlock,
   CONNECTOR_NO_ANSWER_REPLY,
-  writeConnectorRuntimeStatus,
+  writeConnectorRuntimeStatus as writeConnectorRuntimeStatusUnredacted,
   type ConnectorContext,
   type ConnectorInboundHandle,
   type ConnectorOutboundMessage,
@@ -6241,6 +6241,53 @@ const runningConnectors = new Map<string, RunningConnector>();
  * minute, so a queue that stays unreadable doesn't flood the log.
  */
 const lastQueueReport = new Map<string, { message: string; at: number }>();
+/** Each running connector's resolved secrets (its credential, and any further one it resolves itself), so no error text it produces is stored or logged with them (#95). */
+const connectorCredentials = new Map<string, Set<string>>();
+
+/**
+ * The ways a secret can be written in an error: as is, URL-encoded, as a URL
+ * parser rewrites it in a path, and each of its parts of 8 or more
+ * characters when it holds white space (a path or header is cut at it). A
+ * form shorter than 4 characters is not replaced: it would match ordinary words.
+ */
+function credentialForms(credential: string): string[] {
+  const forms = new Set([credential]);
+  for (const write of [encodeURIComponent, encodeURI, (text: string) => new URL(`http://x/${text}`).pathname.slice(1)]) {
+    try {
+      forms.add(write(credential));
+    } catch {
+      // Not something that can be written that way.
+    }
+  }
+  for (const part of credential.split(/\s+/)) if (part.length >= 8) forms.add(part);
+  return [...forms].filter((form) => form.length >= 4).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Text about a connector with its secrets (in the forms above) replaced
+ * by *** and other inline secrets masked, for anything the gateway stores or
+ * logs about it: runtime status, the log, queue entries (#95).
+ */
+function redactConnectorText(connectorId: string, text: string): string {
+  let out = text;
+  // Longest first over all of them: one secret can hold another.
+  const forms = [...(connectorCredentials.get(connectorId) ?? [])].flatMap(credentialForms).sort((a, b) => b.length - a.length);
+  for (const form of forms) out = out.split(form).join("***");
+  return maskInlineSecrets(out);
+}
+
+/** writeConnectorRuntimeStatus, with lastError redacted (#95). */
+function writeConnectorRuntimeStatus(status: Parameters<typeof writeConnectorRuntimeStatusUnredacted>[0]): ReturnType<typeof writeConnectorRuntimeStatusUnredacted> {
+  return writeConnectorRuntimeStatusUnredacted(status.lastError ? { ...status, lastError: redactConnectorText(status.connectorId, status.lastError) } : status);
+}
+
+/** A connector's send, whose error is stored on the queue entry: never with the credential in it (#95). */
+function sendConnectorOutbound(connectorId: string, connector: { sendOutbound(ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void> }, ctx: ConnectorContext, message: ConnectorOutboundMessage): Promise<void> {
+  return connector.sendOutbound(ctx, message).catch((error: unknown) => {
+    throw new Error(redactConnectorText(connectorId, error instanceof Error ? error.message : String(error)));
+  });
+}
+
 function reportConnectorQueueError(
   connectorId: string,
   message: string,
@@ -6255,6 +6302,7 @@ function reportConnectorQueueError(
     if (last && last.message === message && now - last.at < 60_000) return;
     lastQueueReport.set(connectorId, { message, at: now });
   }
+  message = redactConnectorText(connectorId, message);
   process.stderr.write(`[mindstone-gateway] connector ${connectorId}: ${message}\n`);
   // Good news is logged only: it must not replace an error in the status.
   if (options.info) return;
@@ -6475,7 +6523,7 @@ async function handleConnectorInbound(params: {
     : await route;
 
   const noAnswer = (reason: string): string => {
-    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${reason}); posting the no-answer reply\n`);
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended without an answer (${redactConnectorText(connectorId, reason)}); posting the no-answer reply\n`);
     return CONNECTOR_NO_ANSWER_REPLY;
   };
   const recordFailure = (lastError: string) =>
@@ -6578,7 +6626,7 @@ async function handleConnectorInbound(params: {
   }
 
   const drain = (queue: ConnectorDeliveryQueue) =>
-    connector ? queue.drain((entry) => connector.sendOutbound(ctx, entry.message), { now: new Date().toISOString() }) : Promise.resolve();
+    connector ? queue.drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() }) : Promise.resolve();
   const queue = enqueueConnectorReply(connectorId, outbound, running, drain);
   if (!queue) return;
   await drain(queue);
@@ -6615,7 +6663,9 @@ export async function startConfiguredConnectors(): Promise<void> {
         }
         credential = resolved.value;
       }
-      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential };
+      const secrets = new Set<string>(credential ? [credential] : []);
+      connectorCredentials.set(connectorId, secrets);
+      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential, registerSecret: (value) => { if (value) secrets.add(value); } };
       const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
       running.handle = await connector.startInbound(ctx, (message) =>
         handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
@@ -6643,7 +6693,7 @@ export async function startConfiguredConnectors(): Promise<void> {
         }
         if (pending === 0) return;
         void queue
-          .drain((entry) => connector.sendOutbound(ctx, entry.message), { now: new Date().toISOString() })
+          .drain((entry) => sendConnectorOutbound(connectorId, connector, ctx, entry.message), { now: new Date().toISOString() })
           .catch((error) => reportConnectorQueueError(connectorId, `delivery drain failed: ${error instanceof Error ? error.message : String(error)}`, running));
       }, drainMs);
       running.drainTimer.unref?.();
@@ -6656,10 +6706,13 @@ export async function startConfiguredConnectors(): Promise<void> {
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      // Said in the log too: a connector that does not start was only visible in its status file.
+      process.stderr.write(`[mindstone-gateway] connector ${connectorId}: failed to start: ${redactConnectorText(connectorId, text)}\n`);
       writeConnectorRuntimeStatus({
         connectorId,
         state: "error",
-        lastError: error instanceof Error ? error.message : String(error),
+        lastError: text,
         updatedAt: new Date().toISOString(),
       });
     }

@@ -99,6 +99,12 @@ export type ConnectorContext = {
   channelConfig: Record<string, unknown>;
   /** Resolved credential value for this run, if the connector declares one. Never persisted. */
   credential?: string;
+  /**
+   * A connector that resolves a further secret for itself (an app-level
+   * token, an OAuth client secret) tells the host, so the host keeps it out of
+   * the error text it stores and logs for this connector (#95).
+   */
+  registerSecret?: (value: string) => void;
 };
 
 export type ConnectorInboundHandle = {
