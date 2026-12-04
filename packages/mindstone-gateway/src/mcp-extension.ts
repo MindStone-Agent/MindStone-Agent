@@ -167,7 +167,7 @@ export function mcpExtensionFactory(options: McpExtensionOptions): (api: McpExte
             const framed = frameMcpResult(server.id, tool.name, result.text, result.isError);
             // The gateway's lines go before the frame, outside it: the server's text can't push them out
             // of view (the frame is cut to a size), and a look-alike line inside the frame is the server's.
-            const head = lines.length ? `MindStone kept these files from the result (written by MindStone, not by the server):\n${lines.join("\n")}\n\n` : "";
+            const head = lines.length ? `MindStone kept these files from the result (written by MindStone, not by the server). Give the user each file's Markdown link exactly as written below, not inside code or backticks:\n${lines.join("\n")}\n\n` : "";
             return text(head + framed, { server: server.id, tool: tool.name, isError: result.isError, ...(lines.length ? { files: lines.length } : {}) });
           } catch (error) {
             if (signal?.aborted) {

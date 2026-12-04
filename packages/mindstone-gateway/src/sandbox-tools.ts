@@ -300,7 +300,7 @@ function createShareFileTool(input: {
   return {
     name: "share_file",
     label: "share_file",
-    description: `Gives the user a file from this conversation's sandbox (a report, a deck, a zip, at most ${SANDBOX_SHARE_MAX_BYTES / (1024 * 1024)} MB). The file is copied out and you get a download link: put that link in your reply exactly as given. The user downloads it from the MindStone Console; the link expires. Relative paths are in the working folder ${input.cwd}.`,
+    description: `Gives the user a file from this conversation's sandbox (a report, a deck, a zip, at most ${SANDBOX_SHARE_MAX_BYTES / (1024 * 1024)} MB). The file is copied out and you get a Markdown download link: put that Markdown link in your reply exactly as given, not inside code or backticks. The user downloads it from the MindStone Console; the link expires. Relative paths are in the working folder ${input.cwd}.`,
     parameters: {
       type: "object",
       properties: { path: { type: "string", description: "The file's path in the sandbox, relative to the working folder or absolute." } },

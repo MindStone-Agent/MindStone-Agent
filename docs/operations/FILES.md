@@ -12,10 +12,10 @@ Nothing else writes to the store, and there is no upload route.
 The gateway, not the source, writes one line per file:
 
 ```
-stored quarterly-update.pptx, 1.2 MB: /api/mindstone/files/<id>/quarterly-update.pptx
+[quarterly-update.pptx](/api/mindstone/files/<id>/quarterly-update.pptx) (1.2 MB; downloaded from the MindStone Console; expires …)
 ```
 
-The model puts that link in its reply. The bytes never reach the model. For an MCP tool, the gateway's lines come first, under "MindStone kept these files from the result (written by MindStone, not by the server)", and the server's own text follows in the usual outside-content frame. So the server's text can't push the gateway's lines out of view (the frame is cut to a size), and a look-alike line inside the frame is the server's, not MindStone's.
+The model is told to copy that Markdown link into its reply as written, not inside code. A model that wraps a bare file path in inline code anyway still gets a clickable link: the Console turns an inline-code span that is exactly such a path into the same download link. The bytes never reach the model. For an MCP tool, the gateway's lines come first, under "MindStone kept these files from the result (written by MindStone, not by the server)", and the server's own text follows in the usual outside-content frame. So the server's text can't push the gateway's lines out of view (the frame is cut to a size), and a look-alike line inside the frame is the server's, not MindStone's.
 
 ## Downloading
 

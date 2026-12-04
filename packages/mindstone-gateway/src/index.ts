@@ -34,7 +34,7 @@ import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
-import { FILE_ID, contentDisposition, fileLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
+import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
 import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -741,7 +741,7 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
           maxBytes: MCP_MAX_FILE_BYTES,
         });
         storedId = meta.id;
-        const line = `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)} (the user downloads it from the MindStone Console; the link expires ${meta.expiresAt})`;
+        const line = `${fileMarkdownLink(meta)} (${formatSize(meta.size)}; downloaded from the MindStone Console; expires ${meta.expiresAt})`;
         auditStoredFile(paths, meta, { source: "mcp", server: from.server, tool: from.tool }, turn);
         return { ok: true, line };
       } catch (error) {
@@ -792,7 +792,7 @@ function sandboxShareFile(paths: MindStoneRuntimePaths, turn: GatewayTurnInfo): 
     });
     let line: string;
     try {
-      line = `stored ${meta.name}, ${formatSize(meta.size)}: ${fileLink(meta)}`;
+      line = `Stored. Put this Markdown link in your reply exactly as written, not inside code or backticks: ${fileMarkdownLink(meta)} (${formatSize(meta.size)}; the user downloads it from the MindStone Console; it expires ${meta.expiresAt})`;
     } catch (error) {
       removeStoredFile(paths.dataDir, meta.id);
       throw error;

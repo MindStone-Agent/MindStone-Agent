@@ -94,7 +94,19 @@ export function servedType(name: string): string {
 
 /** The link the gateway puts in the reply: the Console's download path, built from the id. */
 export function fileLink(meta: Pick<StoredFileMeta, "id" | "name">): string {
-  return `/api/mindstone/files/${meta.id}/${encodeURIComponent(meta.name)}`;
+  // ( ) ' * ! encoded too: a ")" in the name would end a Markdown link early.
+  const name = encodeURIComponent(meta.name).replace(/['()*!]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `/api/mindstone/files/${meta.id}/${name}`;
+}
+
+/**
+ * The link as Markdown, ready to copy into a reply (#219 UAT: a bare path ends up in inline code,
+ * which isn't clickable). The name is the link text, with Markdown's own characters escaped.
+ */
+export function fileMarkdownLink(meta: Pick<StoredFileMeta, "id" | "name">): string {
+  // Only what can end the link text or style it; a name never holds a newline or separator.
+  const text = meta.name.replace(/[\\`*_[\]<>]/g, (c) => `\\${c}`);
+  return `[${text}](${fileLink(meta)})`;
 }
 
 /** A Content-Disposition header for a download: attachment, with an ASCII fallback and the UTF-8 name. */

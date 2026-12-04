@@ -337,6 +337,7 @@ docker exec -u 1000 "${SANDBOX_ID}" sh -c "mkdir -p /workspace/share && printf '
 R="$(tool_result)"
 SHARED_ID="$(grep -oE '/api/mindstone/files/[0-9a-f]{32}/report\.md' <<<"${R}" | head -1 | cut -d/ -f5)"
 [[ -n "${SHARED_ID}" ]] || fail "share_file should answer with the gateway's line and link: ${R:0:400}"
+expect_in "Put this Markdown link in your reply exactly as written, not inside code or backticks: [report.md](/api/mindstone/files/${SHARED_ID}/report.md)" "${R}" "share_file gives a ready Markdown link"
 [[ "$(cat "${TEMP_RUNTIME}/mindstone/files/${SHARED_ID}/blob")" == "SHARED-REPORT-MARK" ]] || fail "the stored file isn't the sandbox's"
 grep -q '"kind": "sandbox"' "${TEMP_RUNTIME}/mindstone/files/${SHARED_ID}/meta.json" || fail "the stored file's source should be the sandbox"
 FILES_BEFORE="$(ls "${TEMP_RUNTIME}/mindstone/files" | wc -l | tr -d ' ')"
