@@ -84,6 +84,26 @@ if (s5 !== "Old start\n\nOlive branch") { fails++; console.log("FAIL diverging r
 // A retry shorter than the broken-off part it repeats is a part of its own.
 const sh = new ReplyStreamFilter(); let s6 = sh.push("The long first try"); sh.segmentBreak({ failed: true }); s6 += sh.push("The long"); sh.segmentBreak(); s6 += sh.finish(sh.raw);
 if (sh.raw !== "The long first try\n\nThe long" || s6 !== sh.raw) { fails++; console.log("FAIL short retry:", JSON.stringify([sh.raw, s6])); }
+// A retry that writes exactly the broken-off text again leaves it there once, however it is cut up and
+// whatever whitespace it ends on; and the same on the stored side, which sees trimmed whole messages.
+for (const pieces of [["The note says hello."], ["The note", " says hello.", "\n"], ["The note says hello.\n\n"]]) {
+  const eq = new ReplyStreamFilter(); let shownEq = eq.push("First."); eq.segmentBreak();
+  shownEq += eq.push("The note says hello."); eq.segmentBreak({ failed: true });
+  for (const piece of pieces) shownEq += eq.push(piece);
+  eq.segmentBreak(); shownEq += eq.finish(eq.raw);
+  if (eq.raw !== "First.\n\nThe note says hello." || shownEq !== eq.raw) { fails++; console.log("FAIL an identical retry:", JSON.stringify(pieces), JSON.stringify(eq.raw), JSON.stringify(shownEq)); }
+}
+// A retry cut off at whitespace is still a retry: the next one carries on from the first broken-off text.
+const tw = new ReplyStreamFilter(); let shownTw = tw.push("Hello world"); tw.segmentBreak({ failed: true });
+shownTw += tw.push("Hello"); shownTw += tw.push("\n"); tw.segmentBreak({ failed: true });
+shownTw += tw.push("Hello world. Done."); tw.segmentBreak(); shownTw += tw.finish(tw.raw);
+if (tw.raw !== "Hello world. Done." || shownTw !== tw.raw || tw.diverged) { fails++; console.log("FAIL a retry cut off at whitespace:", JSON.stringify(tw.raw), JSON.stringify(shownTw)); }
+// The same proposal block twice in one reply (a broken-off call and its reworded retry) is one proposal.
+const twiceBlock = "```mindstone-calendar-proposal\n{\"operation\":\"create\",\"resource\":\"event\",\"data\":{\"title\":\"Review\"}}\n```";
+const proposed = extractActionProposals("Booked it.\n\n" + twiceBlock + "\n\nAnything el\n\nDone, it is on the calendar.\n\n" + twiceBlock);
+if (proposed.mutations.length !== 1) { fails++; console.log("FAIL a block repeated in one reply is proposed", proposed.mutations.length, "times"); }
+const twoBlocks = extractActionProposals(twiceBlock + "\n\n" + twiceBlock.replace("Review", "Planning"));
+if (twoBlocks.mutations.length !== 2) { fails++; console.log("FAIL two different blocks are no longer two proposals:", twoBlocks.mutations.length); }
 // The stored reply is made by feeding whole messages through a filter: it must be the reply the live
 // text gave, whatever the chunks and whichever parts broke off, and what was shown must be its start.
 let replayFails = 0;
@@ -93,7 +113,13 @@ for (let n = 0; n < 3000; n++) {
     return { text, failed: rnd() < 0.35 };
   });
   // Some retries repeat the start of the part that broke off, as a model usually does.
-  for (let i = 1; i < messages.length; i++) if (messages[i - 1].failed && rnd() < 0.6) messages[i].text = messages[i - 1].text.trim() + pick(["", " and more.", "\n\nThen this."]);
+  for (let i = 1; i < messages.length; i++) {
+    if (!messages[i - 1].failed || rnd() >= 0.7) continue;
+    const before = messages[i - 1].text.trim();
+    // The whole text again, more after it, or only its start; with or without whitespace on the end.
+    const again = rnd() < 0.3 ? before.slice(0, Math.floor(rnd() * (before.length + 1))) : before;
+    messages[i].text = again + pick(["", "", " and more.", "\n\nThen this."]) + pick(["", "", "\n", " ", "\n\n"]);
+  }
   const live = new ReplyStreamFilter(); let shown = "", ok = true;
   const whole = new ReplyStreamFilter();
   for (const message of messages) {

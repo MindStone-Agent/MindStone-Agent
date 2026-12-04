@@ -711,6 +711,8 @@ export class ReplyStreamFilter {
   #repeat = "";
   /** How much of the retry has matched #repeat so far (and so was not added again). */
   #repeated = "";
+  /** Whitespace a retry ended a piece on while it was still matching #repeat. */
+  #heldSpace = "";
   #shown = "";
   /** Set by `finish` when what was shown is not the start of the stored reply. */
   diverged = false;
@@ -719,30 +721,42 @@ export class ReplyStreamFilter {
   push(delta: string): string {
     let text = delta;
     if (!this.#partHasText) {
-      if (!this.#repeated) text = text.replace(/^\s+/, "");
-      if (!text) return "";
       if (this.#repeat) {
-        // A retry of a part that failed: what it repeats is already there.
-        const expected = this.#repeat.slice(this.#repeated.length);
-        if (expected.startsWith(text)) {
-          this.#repeated += text;
+        // A retry of a part that broke off. What it repeats is already there, so it is compared
+        // with that text piece by piece and nothing is added while it matches. Whitespace at the
+        // end of a piece is held until more text shows whether it belongs: text that ends there is
+        // trimmed, as a finished message's text is.
+        let incoming = `${this.#heldSpace}${text}`;
+        this.#heldSpace = "";
+        if (!this.#repeated) incoming = incoming.replace(/^\s+/, "");
+        const body = incoming.replace(/\s+$/, "");
+        if (!body) {
+          if (this.#repeated) this.#heldSpace = incoming;
           return "";
         }
-        if (text.startsWith(expected)) {
-          // Past the repeated start: the rest carries on from where the failed part stopped.
-          text = text.slice(expected.length);
+        const expected = this.#repeat.slice(this.#repeated.length);
+        if (expected.startsWith(body)) {
+          this.#repeated += body;
+          this.#heldSpace = incoming.slice(body.length);
+          return "";
+        }
+        if (body.startsWith(expected)) {
+          // Past the repeated start: the rest carries on from where the broken-off part stopped.
+          const rest = incoming.slice(expected.length);
           this.#repeat = "";
           this.#repeated = "";
           this.#join = "";
           this.#partHasText = true;
-          if (!text) return "";
-          this.#raw += text;
+          this.#raw += rest;
           return this.#show(this.#candidate());
         }
         // The retry says something else: it is a part of its own, whole.
-        text = `${this.#repeated}${text}`;
+        text = `${this.#repeated}${incoming}`;
         this.#repeat = "";
         this.#repeated = "";
+      } else {
+        text = text.replace(/^\s+/, "");
+        if (!text) return "";
       }
       this.#partHasText = true;
       // A break is only written once text follows it.
@@ -760,19 +774,22 @@ export class ReplyStreamFilter {
    * the same part again.
    */
   segmentBreak(options: { failed?: boolean } = {}): void {
+    // Whitespace a retry ended on is not text.
+    this.#heldSpace = "";
     // A message with no text changes nothing: what a broken-off part is waiting to have repeated stays.
     if (!this.#partHasText && !this.#repeated) return;
-    // A retry that finished while still repeating the broken-off part is shorter than it: a part of its own.
-    if (this.#repeated && !options.failed) {
+    // A retry that finished having written only part of the broken-off text is a part of its own.
+    // One that wrote exactly that text again adds nothing: the text is already there, once.
+    if (this.#repeated && !options.failed && this.#repeated !== this.#repeat) {
       this.#raw += `${this.#join}${this.#repeated}`;
       this.#partHasText = true;
       this.#partStart = this.#raw.length - this.#repeated.length;
     }
     this.#raw = this.#raw.replace(/\s+$/, "");
     if (this.#settledChars > this.#raw.length) this.#resettle();
-    // A retry that broke off while still repeating added nothing new.
+    // A retry that broke off while still repeating added nothing new, and leaves the same text to be
+    // repeated by the next one.
     this.#repeated = "";
-    // A retry that failed while still repeating leaves the same text to be repeated by the next one.
     this.#repeat = options.failed ? (this.#partHasText ? this.#raw.slice(this.#partStart) : this.#repeat) : "";
     this.#partHasText = false;
     this.#join = "\n\n";
@@ -820,7 +837,10 @@ export class ReplyStreamFilter {
 
   /** What may be shown of the reply so far: no leading or trailing whitespace. */
   #candidate(): string {
-    const lines = this.#raw.slice(this.#settledChars).split("\n");
+    // Read as if the reply ended here: whitespace at the end is never shown, and is trimmed away if the
+    // part does end here, which can change what the last line is (a fence opener followed only by
+    // spaces is one, once they are gone).
+    const lines = this.#raw.replace(/\s+$/, "").slice(this.#settledChars).split("\n");
     // The last element is the line still being written.
     const complete = lines.length - 1;
     // The complete lines, read the way splitProposalBlocks reads them: a proposal fence opened after
@@ -920,9 +940,15 @@ export function extractActionProposals(replyText: string): ExtractedActionPropos
   let skillProposalError: string | undefined;
   let skill: SkillInstallPayload | undefined;
   const split = splitProposalBlocks(replyText);
+  // The same block twice in one reply is one proposal: a model call that broke off after writing a
+  // block leaves it in the reply, and its retry writes it again (#209).
+  const seenBlocks = new Set<string>();
   for (const { kind: fenceKind, body } of split.blocks) {
     // An empty block is noise, not a proposal: dropped without a word, as before.
     if (!body.trim()) continue;
+    const blockKey = `${fenceKind}\n${body.trim()}`;
+    if (seenBlocks.has(blockKey)) continue;
+    seenBlocks.add(blockKey);
     // Counted once each, whatever happens while reading it (#125 review).
     if (fenceKind === "persona") personaBlocks += 1;
     if (fenceKind === "skill") skillBlocks += 1;
