@@ -1187,7 +1187,8 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
       if (type === "message_end" && event.message?.role === "assistant") {
         const blocks: unknown[] = Array.isArray(event.message.content) ? event.message.content : [];
         capture.finalAssistantCall = { stopReason: summary.stopReason, toolCalls: blocks.filter((block) => (block as { type?: unknown } | null)?.type === "toolCall").length };
-        // A call that broke off may hold a half-written tool call that never runs; one that ended normally runs it.
+        // A call that broke off (error, aborted) may hold a half-written tool call and does not count. Any other
+        // call with a tool call counts, run or not (Pi fails a "length" call's tool calls without running them).
         if (capture.finalAssistantCall.toolCalls > 0 && summary.stopReason !== "error" && summary.stopReason !== "aborted") capture.toolCalled = true;
         const finished = textFromContent(event.message.content).trim();
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
