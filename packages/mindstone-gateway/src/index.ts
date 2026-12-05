@@ -1071,6 +1071,46 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
   return { object: "list", data: ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" })) };
 }
 
+/** A model's context size when neither Pi nor the config says (the gateway's own prompt budget default). */
+export const DEFAULT_MODEL_CONTEXT_TOKENS = 128_000;
+
+/**
+ * The model list with each model's context size (#284): `context_length`, and `pricing` at zero (an
+ * OpenAI-compatible client such as the Console builds its token budget from these two only when every
+ * model has both). Without it the Console guessed 32,000 tokens for a model it didn't know, trimmed and
+ * summarized long conversations to that, and could drop a large newest message altogether. For
+ * `mindstone/<agentId>` it is that agent's model's window as Pi knows it, else the agent's
+ * `contextWindowTokens`, else DEFAULT_MODEL_CONTEXT_TOKENS; a raw model id is looked up the same way.
+ */
+export async function openAiModelsWithContext(
+  config: MindStoneConfig | undefined,
+  audience: RouteAudience,
+  piWindows: () => Promise<Map<string, number>>,
+): Promise<unknown> {
+  const list = openAiModels(config, audience) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
+  let windows = new Map<string, number>();
+  try { windows = await piWindows(); } catch { windows = new Map(); }
+  for (const entry of list.data) {
+    const agentId = entry.id.startsWith("mindstone/") ? entry.id.slice("mindstone/".length) : undefined;
+    const knownAgent = agentId !== undefined && (agentId === "default" || Boolean(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, agentId)));
+    const modelId = knownAgent ? resolveAgentModelId({ config, agentId: agentId!, requested: undefined }) : entry.id;
+    const configured = knownAgent ? config?.agents?.[agentId!]?.contextWindowTokens : undefined;
+    const window = windows.get(modelId) ?? (typeof configured === "number" && configured > 0 ? configured : undefined) ?? DEFAULT_MODEL_CONTEXT_TOKENS;
+    entry.context_length = window;
+    entry.pricing = { prompt: "0", completion: "0" };
+  }
+  return list;
+}
+
+/** Pi's context window for each model it knows, by `provider/id`; empty without a Pi routing mode. */
+async function piModelContextWindows(config: MindStoneConfig | undefined): Promise<Map<string, number>> {
+  const mode = resolveRoutingMode(config);
+  if (mode !== "pi" && mode !== "pi-session") return new Map();
+  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+  const models = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).listModels();
+  return new Map(models.filter((model) => typeof model.contextWindowTokens === "number" && model.contextWindowTokens > 0).map((model) => [model.id, model.contextWindowTokens as number]));
+}
+
 /**
  * Conversation titles (#205). A client such as the Console asks for a title
  * with this model id. The gateway answers with one short completion from the
@@ -6336,7 +6376,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModels(loadedConfig.config, requestAudience(req)));
+    sendJson(res, 200, await openAiModelsWithContext(loadedConfig.config, requestAudience(req), () => piModelContextWindows(loadedConfig.config)));
     return;
   }
 

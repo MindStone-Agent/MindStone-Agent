@@ -41,7 +41,8 @@ MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
 import { upsertIsolatedProvider } from "./packages/mindstone-core/src/index.ts";
 const agentDir = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent`;
 for (const [id, url] of [["alpha", process.env.ALPHA_URL!], ["beta", process.env.BETA_URL!]]) {
-  const result = upsertIsolatedProvider(agentDir, id, { name: id, baseUrl: url, api: "openai-completions", apiKey: `${id}-synthetic-key`, models: [{ id: "stub-model" }] });
+  // alpha's model states its context window (#284 reads it back from /v1/models); beta's doesn't.
+  const result = upsertIsolatedProvider(agentDir, id, { name: id, baseUrl: url, api: "openai-completions", apiKey: `${id}-synthetic-key`, models: [id === "alpha" ? { id: "stub-model", contextWindow: 64000 } : { id: "stub-model" }] });
   if (!result.wrote) throw new Error(`registering ${id} failed: ${result.error ?? "unknown"}`);
 }
 TS
@@ -155,6 +156,26 @@ expect "$(chat user mindstone/research d2)" BETA-ANSWERED "with an empty list, a
 expect "$(chat admin mindstone/research d3)" ALPHA-ANSWERED "the owner is not limited by the list"
 [[ "$(models user)" != *'"mindstone/research"'* && "$(models user)" == *'"mindstone/default"'* ]] || { echo "a non-owner's model list should hold the default agent and not the research agent: $(models user)" >&2; exit 1; }
 [[ "$(models admin)" == *'"mindstone/research"'* && "$(models)" == *'"mindstone/research"'* ]] || { echo "the owner's model list should hold every agent" >&2; exit 1; }
+# #284: every listed model carries a context size and zero pricing, so the Console builds its budget from
+# them; an agent's size is its model's window as Pi knows it (alpha states 64,000).
+models admin | node -e '
+const list = JSON.parse(require("fs").readFileSync(0, "utf8")).data;
+const bad = list.filter((m) => !(Number.isInteger(m.context_length) && m.context_length > 0) || m.pricing?.prompt !== "0" || m.pricing?.completion !== "0");
+if (bad.length) { console.error("models without a context size or zero pricing: " + JSON.stringify(bad)); process.exit(1); }
+const research = list.find((m) => m.id === "mindstone/research");
+if (research?.context_length !== 64000) { console.error("mindstone/research should report its model'"'"'s window, 64000: " + JSON.stringify(research)); process.exit(1); }
+' || exit 1
+# Without a Pi window: the agent's own contextWindowTokens, else the gateway's default (128,000).
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" node --input-type=module -e '
+const { openAiModelsWithContext, DEFAULT_MODEL_CONTEXT_TOKENS } = await import(process.env.MINDSTONE_AGENT_ROOT + "/packages/mindstone-gateway/dist/index.js");
+const config = { routing: { mode: "mock", defaultModel: "mindstone/default" }, agents: { default: { id: "default" }, small: { id: "small", defaultModel: "x/y", contextWindowTokens: 50000 } } };
+const list = await openAiModelsWithContext(config, "owner", async () => new Map());
+const by = Object.fromEntries(list.data.map((m) => [m.id, m.context_length]));
+if (DEFAULT_MODEL_CONTEXT_TOKENS !== 128000) { console.error("the stated default should be 128000"); process.exit(1); }
+if (by["mindstone/small"] !== 50000 || by["mindstone/default"] !== 128000 || by["x/y"] !== 128000) { console.error("fallbacks: " + JSON.stringify(by)); process.exit(1); }
+const failing = await openAiModelsWithContext(config, "owner", async () => { throw new Error("no Pi"); });
+if (failing.data.some((m) => !(m.context_length > 0))) { console.error("a failing Pi lookup must still list sizes"); process.exit(1); }
+' || exit 1
 # The same on the other doors: a streamed chat, the Responses API; and by role: blank or unknown is a regular user, admin in any case is the owner.
 as_user() { curl -s -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H "x-mindstone-conversation-id: $1" -d "$2" "${BASE}$3"; }
 expect "$(as_user d2s '{"model":"mindstone/research","stream":true,"messages":[{"role":"user","content":"which model answers?"}]}' /v1/chat/completions)" BETA-ANSWERED "a streamed non-owner chat naming the research agent should get the default agent"
