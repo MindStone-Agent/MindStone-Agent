@@ -53,6 +53,12 @@ export type MindStoneMemoryConfig = {
   vectorStore?: "lancedb" | "sqlite-vec" | "memory";
   /** Embedding provider spec, e.g. ollama:nomic-embed-text or openai:text-embedding-3-small. */
   embeddingProvider?: string;
+  /**
+   * Setup's memory step was skipped (no embedding provider yet): recall finds
+   * memories by their words only. It counts only while no embedding provider
+   * is configured, and saving one through the admin API removes it.
+   */
+  skipped?: boolean;
   recall?: MemoryRecallConfig;
   files?: MindStoneFileMemoryConfig;
   /** Transcript backfill into the memory index (#62). */

@@ -127,7 +127,7 @@ The gateway, the web Console and its database, all in Docker. You need Docker wi
 curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | bash
 ```
 
-The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080`. Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. Memory is required: setup finishes only after an embedding test passes, and Ollama is the simplest source for it (see [A4](#a4-finish-setup-in-the-console), which also covers Ollama Cloud models). On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
+The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080`. Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. For memory, setup finishes after an embedding test passes, or when you choose **Skip memory for now** (recall then works by words only); Ollama is the simplest source for it (see [A4](#a4-finish-setup-in-the-console), which also covers Ollama Cloud models). On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
 
 Don't run it with `sudo`: on Linux, add your user to the `docker` group instead.
 
@@ -302,7 +302,7 @@ Tell the person where the password file is. They should sign in once, store the 
 
 #### A4. Finish setup in the Console
 
-Setup is done in the Console, in a browser: skip `mindstone onboard`, and don't set `routing` yourself. The person signs in at <http://localhost:3080>. Until setup is finished, an admin sees a **Set up MindStone** banner; the same setup is at <http://localhost:3080/mindstone/onboarding>. It chooses the model provider, the model and the persona, then sets up memory (an embedding model with a live check; with Ollama the Console can download it), optional chat connectors, and a short **About you** step. Its first step asks the person to type `enable advanced settings`.
+Setup is done in the Console, in a browser: skip `mindstone onboard`, and don't set `routing` yourself. The person signs in at <http://localhost:3080>. Until setup is finished, an admin sees a **Set up MindStone** banner; the same setup is at <http://localhost:3080/mindstone/onboarding>. It chooses the model provider, the model and the persona, then sets up memory (an embedding model with a live check; with Ollama the Console can download it; or **Skip memory for now**, so recall finds memories by their words until memory is set up in Settings), optional chat connectors, and a short **About you** step. Its first step asks the person to type `enable advanced settings`.
 
 Ollama on this machine is reached from the gateway container as `http://host.docker.internal:11434/v1`: the Ollama choice in setup is already filled in with it. To check the container reaches it:
 
@@ -317,12 +317,12 @@ cd ~/.mindstone-stack && docker compose exec gateway curl -s -o /dev/null -w '%{
 
 The `mindstone` CLI runs inside the gateway container as `docker compose exec gateway ./scripts/mindstone <command>`, for example `status`, `doctor` or `config`. Interactive commands (`onboard`, `auth login`) need `docker compose exec -it`.
 
-**Memory is a required step.** Setup is finished only once memory is set up: you choose an embedding source and model, press **Test**, and the test has to pass before you can go on. Until then the banner stays. The memory step offers:
+**The memory step.** Setup is finished once memory is set up (you choose an embedding source and model, press **Test**, and the test has to pass) or skipped: **Skip memory for now** finishes the step without an embedding model, and recall then finds memories and documents by their words only, until memory is set up from the Console's **Your setup** or Memory page. Until one of the two, the banner stays. The memory step offers:
 - **Ollama (local)**: the simplest. Ollama on this machine, or in the stack with `--with-ollama` (step A1). It suggests `nomic-embed-text` or `mxbai-embed-large`, and when the model is missing it offers **Download model**.
 - **OpenAI** or an **OpenAI-compatible endpoint**: these use the key and address set in the gateway's environment on the host (`OPENAI_API_KEY`, or `EMBEDDER_API_KEY` and `EMBEDDER_BASE_URL`), not a key typed in the page. In the Docker stack, add the line (for example `OPENAI_API_KEY=…`) to `~/.mindstone-stack/gateway.env` and run `cd ~/.mindstone-stack && docker compose up -d gateway`; a variable exported in your shell doesn't reach the container. Without Ollama on this machine, `--with-ollama` (step A1) is the simplest source for memory.
 - **Your Azure OpenAI endpoint** or **your enterprise gateway**, when one is registered as a model provider: it uses that endpoint's saved address and key, and you type the name of its embedding model or deployment.
 
-Ollama Cloud is not one of the memory choices, so an install that chats on Ollama Cloud still needs one of these for memory.
+Ollama Cloud is not one of the memory choices, so an install that chats on Ollama Cloud still needs one of these for memory, or skips it for now.
 
 **Using Ollama Cloud (for example `glm-5.3`).** There are two ways to reach an Ollama Cloud model from the stack:
 - **Through Ollama on this machine.** Sign Ollama in to your ollama.com account and pull the cloud model: `ollama signin`, then `ollama pull glm-5.3:cloud`. In setup, choose **Ollama (local)**: the gateway reaches the host's Ollama at `http://host.docker.internal:11434/v1` (above) and lists the models that Ollama lists. On Linux the host's Ollama must listen on the Docker bridge address first (see A0). This way the same Ollama can also serve the embedding model for memory. MindStone itself has not been tested against a signed-in Ollama's cloud models; the signing in and the `:cloud` names are Ollama's own.

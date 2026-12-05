@@ -25,6 +25,7 @@ import {
   maskConfig,
   maskInlineSecrets,
   mergeConfigPatch,
+  withoutMemorySkip,
   type AdminPermissions,
 } from "./admin-api.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
@@ -5248,7 +5249,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       let merged: unknown;
       const touched = { secrets: false };
       try {
-        merged = mergeConfigPatch(current[section], patch, section, false, 0, touched);
+        // Saving an embedding provider ends a skipped memory step.
+        merged = withoutMemorySkip(section, mergeConfigPatch(current[section], patch, section, false, 0, touched));
       } catch (error) {
         refuse(400, { error: error instanceof AdminPatchError ? error.message : "the patch could not be applied" }, { section, reason: "bad_patch" });
         return;
