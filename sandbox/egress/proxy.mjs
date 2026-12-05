@@ -28,7 +28,7 @@ export const HTTP_PORT = 80;
 const BLOCKED_V4 = new BlockList();
 for (const [network, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
-  ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16],
+  ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.31.196.0", 24], ["192.52.193.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["192.175.48.0", 24],
   ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ]) BLOCKED_V4.addSubnet(network, prefix, "ipv4");
 // NAT64 (64:ff9b::/96) embeds any IPv4 address, private ones too, so it is refused as a whole.
@@ -196,13 +196,34 @@ export function parseUpstream(raw) {
   return { host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 80) };
 }
 
-export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = (name) => lookup(`${name}.`, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address)), connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256, upstreamNames = false } = {}) {
+export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = (name) => lookup(`${name}.`, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address)), connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256, upstreamNames = false, revokeCheckMs = 2_000 } = {}) {
   const readAllowList = makeAllowListReader(allowFile);
   // Open requests of both kinds (tunnels and plain HTTP), counted from the moment one is taken on,
   // before any await, so a burst can't all pass the check while their lookups are pending.
   let open = 0;
   const take = () => { if (open >= maxConnections) return false; open += 1; return true; };
   const release = () => { open -= 1; };
+
+  // Connections now open to an allowed name, so a name taken off the list closes them too: every
+  // revokeCheckMs the list is read again (only if the file changed), and a tunnel or request whose
+  // name it no longer allows is closed, with a "revoked" line in the log.
+  const live = new Set();
+  const track = (kind, host, close) => {
+    const entry = { kind, host, close };
+    live.add(entry);
+    return () => live.delete(entry);
+  };
+  const sweeper = setInterval(() => {
+    if (live.size === 0) return;
+    const list = readAllowList();
+    for (const entry of [...live]) {
+      if (hostAllowed(entry.host, list)) continue;
+      live.delete(entry);
+      log({ kind: entry.kind, host: entry.host, decision: "revoked", reason: `${entry.host} was taken off the allow-list; the open connection was closed` });
+      entry.close();
+    }
+  }, revokeCheckMs);
+  sweeper.unref();
 
   // Where to connect for an allowed host. The name is always resolved here and refused if any of
   // its addresses is private or reserved, with or without an upstream proxy: an enterprise proxy
@@ -253,6 +274,8 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       res.writeHead(403, { "content-type": "text/plain" }).end(`Refused by the sandbox's egress proxy: ${routed.refused}\n`);
       return;
     }
+    const untrack = track("http", target.host, () => { outgoing.destroy(); res.destroy(); });
+    res.on("close", untrack);
     const headers = { ...req.headers };
     for (const name of ["proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "trailer", "upgrade"]) delete headers[name];
     headers.host = target.host;
@@ -303,6 +326,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     const routed = await route(target);
     if (routed.refused) { refuse("403 Forbidden", routed.refused, { host: target.host, port: target.port }); return; }
     if (client.destroyed) { log({ kind: "connect", host: target.host, port: target.port, decision: "failed", reason: "the sandbox closed the connection before it was opened" }); return; }
+    client.on("close", track("connect", target.host, () => { client.destroy(); remote?.destroy(); }));
 
     let up = head.length;
     let down = 0;
@@ -361,6 +385,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
   });
 
   server.on("clientError", (_error, socket) => socket.destroy());
+  server.on("close", () => clearInterval(sweeper));
   server.headersTimeout = 15_000;
   server.timeout = idleMs;
   server.requestTimeout = 60_000;

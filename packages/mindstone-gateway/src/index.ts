@@ -4189,6 +4189,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // embeds, which can take minutes, and must not hold up other writes.
         // Its key is taken under the lock, so no admin ingest of it overlaps.
         const approved = await withAdminWriteLock(async () => {
+          // The permission is read again under the lock, as the config PATCH reads it: one that
+          // expired (or was taken away) while this request waited for the lock refuses it.
+          const kindNow = store.get(approvalMatch[1]!)?.kind;
+          if ((kindNow === "skill_install" || kindNow === "sandbox_egress") && !readAdminPermissions(paths.dataDir).advancedSettings) {
+            return { needsAdvanced: kindNow } as const;
+          }
           const current = loadMindStoneConfig(configPath).config;
           const result = approveProposedAction(store, checkApprovable(store, approvalMatch[1]!), {
             decidedBy: `console:${userId}`,
@@ -4209,6 +4215,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           PRIVATE_KB_INGESTS.add(ingestKey);
           return { result, ingestKey, config: current };
         });
+        if ("needsAdvanced" in approved) {
+          refuse(403, {
+            error: approved.needsAdvanced === "skill_install" ? "installing a skill needs the advanced-settings permission" : "letting the sandbox reach a domain needs the advanced-settings permission",
+            code: "advanced",
+          }, { reason: "advanced", approvalId: approvalMatch[1], decision });
+          return;
+        }
         const { result } = approved;
         // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
         if (result.kind === "sandbox_egress" && result.outcome === "approved") {

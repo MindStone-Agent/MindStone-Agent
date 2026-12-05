@@ -50,7 +50,34 @@ export function egressCardSentence(host: string): string {
   let unicode = host;
   try { unicode = domainToUnicode(host) || host; } catch { unicode = host; }
   const shown = unicode !== host ? `${host} (shown in Unicode as ${JSON.stringify(unicode)})` : host;
-  return `Lets the sandbox connect to ${shown} over HTTP and HTTPS: only this exact host, not its subdomains.`;
+  const scripts = mixedScripts(unicode);
+  const warning = scripts ? ` Careful: one part of this name mixes ${scripts.join(" and ")} letters, as names made to look like other names do.` : "";
+  return `Lets the sandbox connect to ${shown} over HTTP and HTTPS: only this exact host, not its subdomains, in every owner conversation, until it is removed from sandbox.egress.allow in the config.${warning}`;
+}
+
+/** The writing systems a lookalike mixes (#308 review), checked per label: Latin with Cyrillic or Greek, say. */
+const CARD_SCRIPTS: Array<[string, RegExp]> = [
+  ["Latin", /\p{Script=Latin}/u], ["Cyrillic", /\p{Script=Cyrillic}/u], ["Greek", /\p{Script=Greek}/u],
+  ["Armenian", /\p{Script=Armenian}/u], ["Hebrew", /\p{Script=Hebrew}/u], ["Arabic", /\p{Script=Arabic}/u],
+  ["Cherokee", /\p{Script=Cherokee}/u], ["Georgian", /\p{Script=Georgian}/u], ["Han", /\p{Script=Han}/u],
+  ["Hiragana", /\p{Script=Hiragana}/u], ["Katakana", /\p{Script=Katakana}/u], ["Hangul", /\p{Script=Hangul}/u],
+  ["Thai", /\p{Script=Thai}/u], ["Devanagari", /\p{Script=Devanagari}/u],
+];
+
+/** The scripts mixed in the first label of a Unicode name whose letters come from more than one script, else undefined. */
+export function mixedScripts(unicodeName: string): string[] | undefined {
+  for (const label of unicodeName.split(".")) {
+    const found = new Set<string>();
+    for (const char of label) {
+      if (!/\p{L}/u.test(char)) continue;
+      const script = CARD_SCRIPTS.find(([, pattern]) => pattern.test(char))?.[0] ?? "other";
+      found.add(script);
+    }
+    // Japanese mixes Han and kana by design; that alone isn't a lookalike.
+    const japanese = [...found].every((script) => script === "Han" || script === "Hiragana" || script === "Katakana");
+    if (found.size > 1 && !japanese) return [...found];
+  }
+  return undefined;
 }
 
 /** One allow-list entry, normalised (`example.com` or `*.example.com`), or undefined when the proxy would drop it. */
