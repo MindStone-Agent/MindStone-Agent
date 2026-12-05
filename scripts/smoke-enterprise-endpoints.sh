@@ -221,6 +221,16 @@ require("http").createServer((req, res) => {
       res.end(JSON.stringify({ object: "list", data: input.map((_, index) => ({ object: "embedding", index, embedding: [0.1, 0.2, 0.3] })) }));
       return;
     }
+    // A model that finishes with no text (#303): empty, blank, reasoning only, or cut off at its token limit.
+    const silent = /^\/(empty|blank|think|cut)\/v1\/chat\/completions$/.exec(req.url);
+    if (silent) {
+      const delta = { empty: { content: "" }, blank: { content: "  \n " }, think: { reasoning_content: "thinking it over" }, cut: { content: "" } }[silent[1]];
+      sse(res, [
+        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] },
+        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: {}, finish_reason: silent[1] === "cut" ? "length" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } },
+      ]);
+      return;
+    }
     if (req.url === "/v1/models") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "corp-large" }] })); return; }
     if (req.url === "/v1/chat/completions") {
       sse(res, [
@@ -291,6 +301,14 @@ grep -q '"url":"/v1/models","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB
 expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing the gateway"
 [[ "$(jsonv "${BODY}" 'j.ok+" "+j.reply')" == "true ready" ]] || { echo "the gateway test: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"url":"/v1/chat/completions","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB-KEY-6610"' "${STUB_LOG}" || { echo "the chat should send the key and headers" >&2; exit 1; }
+# A model that answers with no text fails the Test, in the words a chat uses (#303, #260).
+for silent in empty:"the model returned no text" blank:"the model returned no text" think:"the model returned no text" cut:"the model returned no text (stop reason: length)"; do
+  path="${silent%%:*}" want="${silent#*:}"
+  expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${STUB}"'/'"${path}"'/v1","secret":"az.key","models":["corp-large"]}')" 200 "registering a gateway whose model returns no text (${path})"
+  expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing a model that returns no text (${path})"
+  grep -q "\"/${path}/v1/chat/completions\"" "${STUB_LOG}" || { echo "the ${path} test never reached the stub: $(cat "${STUB_LOG}")" >&2; exit 1; }
+  [[ "$(jsonv "${BODY}" 'j.ok+"|"+j.error+"|"+j.model+"|"+("reply" in j)')" == "false|${want}|enterprise-openai/corp-large|false" ]] || { echo "a model that returns no text (${path}) must fail the Test with \"${want}\": $(cat "${BODY}")" >&2; exit 1; }
+done
 # A chat or Test never follows a redirect to another origin with the key or headers (#126 review).
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${STUB}"'/hop/v1","secret":"az.key","models":["corp-large"],"headers":{"Ocp-Apim-Subscription-Key":{"secret":"sub.key"}}}')" 200 "registering a gateway that redirects its chats"
 expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing a gateway that redirects"
