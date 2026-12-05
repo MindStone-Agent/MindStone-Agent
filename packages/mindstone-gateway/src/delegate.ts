@@ -27,6 +27,8 @@ export type DelegationLimits = { maxConcurrent: number; maxPerTurn: number; time
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; details?: Record<string, unknown> };
 export type DelegateToolDefinition = {
+  /** The agents this turn's tool may name (the status line says "Asked …" only for one of them). */
+  delegateAgents: readonly string[];
   name: string;
   label: string;
   description: string;
@@ -52,39 +54,83 @@ export function delegationLimits(config: MindStoneConfig | undefined): Delegatio
   };
 }
 
-/** The configured agent ids: every entry in `agents`, and `default`, which always answers. */
+/**
+ * The configured agent ids, as the gateway reads them everywhere else: the keys of `agents` (an agent
+ * is addressed as `mindstone/<key>`), and `default`, which always answers.
+ */
 function configuredAgentIds(config: MindStoneConfig | undefined): string[] {
   const ids = new Set<string>(["default"]);
   for (const [key, value] of Object.entries(config?.agents ?? {})) {
-    const id = value && typeof value === "object" && typeof (value as { id?: unknown }).id === "string" ? (value as { id: string }).id : key;
-    if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) ids.add(id);
+    if (value && typeof value === "object" && /^[A-Za-z0-9_.-]{1,64}$/.test(key)) ids.add(key);
   }
   return [...ids].sort();
 }
 
-/** The agents a non-admin may address (routing.nonOwnerAgents): unset, every one; a list, those and `default`; anything else, `default`. */
-function nonOwnerMayAddress(config: MindStoneConfig | undefined, agentId: string): boolean {
-  if (agentId === "default") return true;
-  const allowed = config?.routing?.nonOwnerAgents as unknown;
-  if (allowed === undefined) return true;
-  return Array.isArray(allowed) && allowed.includes(agentId);
-}
-
 /**
  * The agents this turn may delegate to, or none. Off with `routing.pi.noExtensions`, outside the
- * `pi-session` route, and when `routing.delegation.enabled` is false. The owner may name every
- * configured agent (or `routing.delegation.agents`); a non-owner or tenant turn none unless
- * `routing.delegation.nonOwner` is true, and then only agents it may address.
+ * `pi-session` route, and when `routing.delegation.enabled` is false.
+ * - The owner may name every configured agent, or those in `routing.delegation.agents`.
+ * - A non-owner or tenant turn none unless `routing.delegation.nonOwner` is true. Then the agent the
+ *   turn runs as (self-delegation), and the agents in `routing.delegation.agents`, but only those it
+ *   may address (`mayAddress`, the gateway's own check for routing.nonOwnerAgents). A connector's
+ *   sender never chooses an agent, so a list is needed to reach any other.
  */
-export function delegateAgentsForTurn(config: MindStoneConfig | undefined, audience: DelegateAudience): string[] {
+export function delegateAgentsForTurn(
+  config: MindStoneConfig | undefined,
+  audience: DelegateAudience,
+  turnAgentId: string,
+  mayAddress: (config: MindStoneConfig | undefined, agentId: string, audience: DelegateAudience) => boolean,
+): string[] {
   const routing = config?.routing;
   if (routing?.mode !== "pi-session") return [];
   if (routing?.pi?.noExtensions) return [];
   const delegation = routing?.delegation;
   if (delegation?.enabled === false) return [];
   if (audience !== "owner" && delegation?.nonOwner !== true) return [];
-  const listed = Array.isArray(delegation?.agents) ? new Set(delegation.agents.filter((id): id is string => typeof id === "string")) : undefined;
-  return configuredAgentIds(config).filter((id) => (!listed || listed.has(id)) && (audience === "owner" || nonOwnerMayAddress(config, id)));
+  const listed = Array.isArray(delegation?.agents) && delegation.agents.every((id) => typeof id === "string") ? new Set(delegation.agents) : undefined;
+  const configured = configuredAgentIds(config);
+  if (audience === "owner") return configured.filter((id) => !listed || listed.has(id));
+  return configured.filter((id) => (id === turnAgentId || listed?.has(id) === true) && mayAddress(config, id, audience));
+}
+
+/**
+ * Children running at once across the whole gateway, whatever turn asked: `routing.delegation.maxConcurrentTotal`
+ * (default 8). A turn's own limit (`maxConcurrent`) applies within it.
+ */
+let gatewayChildren = 0;
+const gatewayWaiting: Array<() => void> = [];
+function gatewayChildLimit(config: MindStoneConfig | undefined): number {
+  return boundedInt(config?.routing?.delegation?.maxConcurrentTotal, 8, 1, 64);
+}
+function acquireGatewayChild(config: MindStoneConfig | undefined, signal?: AbortSignal): Promise<() => void> {
+  return new Promise((resolve, reject) => {
+    const take = (): void => {
+      signal?.removeEventListener("abort", give);
+      gatewayChildren += 1;
+      let released = false;
+      resolve(() => {
+        if (released) return;
+        released = true;
+        gatewayChildren -= 1;
+        const next = gatewayWaiting.shift();
+        if (next) next();
+      });
+    };
+    const give = (): void => {
+      const index = gatewayWaiting.indexOf(tryTake);
+      if (index >= 0) gatewayWaiting.splice(index, 1);
+      reject(new Error("stopped"));
+    };
+    // Re-read the limit each time a place frees, so a changed setting applies to the next child.
+    const tryTake = (): void => {
+      if (gatewayChildren < gatewayChildLimit(config)) take();
+      else gatewayWaiting.unshift(tryTake);
+    };
+    if (signal?.aborted) return reject(new Error("stopped"));
+    if (gatewayChildren < gatewayChildLimit(config)) return take();
+    gatewayWaiting.push(tryTake);
+    signal?.addEventListener("abort", give, { once: true });
+  });
 }
 
 /** A child's own session: inside its parent's key, so it keeps the parent's user and scope. */
@@ -169,6 +215,8 @@ export function createDelegateTool(input: {
   agents: string[];
   descriptions?: Record<string, string | undefined>;
   limits: DelegationLimits;
+  /** For the gateway-wide limit on children (routing.delegation.maxConcurrentTotal). */
+  config?: MindStoneConfig;
   runChild(agentId: string, task: string, signal: AbortSignal): Promise<DelegateChildOutcome>;
 }): DelegateToolDefinition {
   const acquire = semaphore(input.limits.maxConcurrent);
@@ -178,6 +226,7 @@ export function createDelegateTool(input: {
     return description ? `${id} (${oneLine(description, 160)})` : id;
   }).join("; ");
   return {
+    delegateAgents: [...input.agents],
     name: DELEGATE_TOOL_NAME,
     label: "Delegate",
     description: [
@@ -205,9 +254,12 @@ export function createDelegateTool(input: {
       if (started >= input.limits.maxPerTurn) return result(`No task was handed over: this turn has already delegated ${input.limits.maxPerTurn} tasks, the most one turn may.`, { ok: false, agent, reason: "turn_limit" });
       started += 1;
       let release: (() => void) | undefined;
+      let releaseGateway: (() => void) | undefined;
       try {
         release = await acquire(signal);
+        releaseGateway = await acquireGatewayChild(input.config, signal);
       } catch {
+        release?.();
         return result(`${agent} did not answer: the turn was stopped.`, { ok: false, agent, reason: "stopped" });
       }
       const child = new AbortController();
@@ -235,6 +287,7 @@ export function createDelegateTool(input: {
       } finally {
         clearTimeout(timer);
         signal?.removeEventListener("abort", stop);
+        releaseGateway();
         release();
       }
     },

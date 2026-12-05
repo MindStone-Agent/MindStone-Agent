@@ -130,14 +130,19 @@ export type MindStoneRoutingConfig = {
   delegation?: {
     /** Off when false. On by default for the owner's turns. */
     enabled?: boolean;
-    /** The agents that can be named. Unset: every configured agent (for a non-owner, within nonOwnerAgents). */
+    /** The agents the owner can name. Unset: every configured agent. For a non-owner turn, the agents besides its own it can name. */
     agents?: string[];
-    /** Non-owner and tenant turns may delegate too. Off unless true; they name only agents they may address. */
+    /**
+     * Non-owner and tenant turns may delegate too. Off unless true. Such a turn can name the agent it
+     * runs as and the agents in `agents`, only those it may address (routing.nonOwnerAgents).
+     */
     nonOwner?: boolean;
     /** Children running at once for one turn. Defaults to 4. */
     maxConcurrent?: number;
     /** Children one turn may start. Defaults to 8. */
     maxPerTurn?: number;
+    /** Children running at once across the whole gateway, whatever turn asked. Defaults to 8. */
+    maxConcurrentTotal?: number;
     /** How long one child may take, in seconds. Defaults to 300. */
     timeoutSeconds?: number;
   };

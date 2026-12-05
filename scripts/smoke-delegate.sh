@@ -13,6 +13,9 @@
 #      no more tools than its parent, and its session sits inside the non-owner's key.
 #   9. routing.pi.noExtensions removes the tool.
 #  10. Child sessions are never indexed for recall; the parent's turns are (control).
+#  11. A child answers with its parent's persona and never more skills; a parent whose persona failed
+#      to load gives its child none. The status line says "Asked" only for a real delegation.
+#  12. The gateway-wide limit on children holds across a turn's own limit.
 # Binds gateway port base+65 and an embedding stub on base+66; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +38,7 @@ echo "== Delegation smoke test =="
 npm run build:mindstone
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 export STUB_OPENAI_RECORD="${TEMP_RUNTIME}/stub.jsonl" STUB_OPENAI_HANG_MS=9000 STUB_OPENAI_CHILD_MS=1500
+export STUB_OPENAI_SENTINELS="The alpha-skill sentinel,The beta-skill sentinel,PERSONA-NARROW"
 : >"${STUB_OPENAI_RECORD}"
 node scripts/stub-openai-tool-turns.mjs >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
@@ -132,6 +136,12 @@ setDelegation({ maxConcurrent: 1 });
 reply = await chat("admin", "d3b", "P-FOUR");
 measured = overlap("C-SLOW");
 if (reply !== "P-FOUR-DONE" || measured.spans !== 4 || measured.most !== 1) fail(`3: with maxConcurrent 1, four delegations should run one at a time and all answer: ${reply} ${JSON.stringify(measured)}`);
+// 12. The gateway-wide limit applies within a turn's own.
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+setDelegation({ maxConcurrentTotal: 2 });
+reply = await chat("admin", "d3c", "P-FOUR");
+measured = overlap("C-SLOW");
+if (reply !== "P-FOUR-DONE" || measured.spans !== 4 || measured.most !== 2) fail(`12: with maxConcurrentTotal 2, at most two children should run at once: ${reply} ${JSON.stringify(measured)}`);
 setDelegation(undefined);
 
 // 4. A child's proposal records nothing.
@@ -175,7 +185,14 @@ if (locks.length) fail("7: a session lock is left: " + locks.join(", "));
 // 8. Non-owner turns.
 reply = await chat("user", "d8", "P-ONE");
 if (asked("P-ONE").at(-1).tools.includes("delegate")) fail("8: a non-owner turn was offered delegate with delegation.nonOwner unset");
+// With nonOwner and no agents listed, a non-owner turn can delegate only to the agent it runs as.
 setDelegation({ nonOwner: true });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+reply = await chat("user", "d8s", "P-SELF");
+if (!(parentToolMessages("P-SELF")[0] ?? "").includes("CHILD-ANSWER-OK")) fail("8: a non-owner turn should be able to delegate to its own agent");
+await chat("user", "d8n", "P-ONE");
+if (asked("C-ECHO please answer").length) fail("8: a non-owner turn reached another agent with no agents listed");
+setDelegation({ nonOwner: true, agents: ["helper"] });
 setConfig((c) => { c.routing.nonOwnerAgents = ["helper"]; });
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
 reply = await chat("user", "d8b", "P-ONE");
@@ -204,6 +221,33 @@ const db = new DatabaseSync(dbFile, { readOnly: true });
 const indexed = db.prepare("SELECT metadata_json, text FROM memory_chunks").all();
 if (!indexed.some((row) => String(row.text).includes("P-ONE-DONE"))) fail("10: control: the parent's turns were not indexed");
 if (indexed.some((row) => String(row.metadata_json).includes(":mindstone-delegate:") || String(row.text).includes("CHILD-ANSWER-OK"))) fail("10: a child session was indexed for recall");
+// 11. Persona and skills: a child never has more than its parent.
+const data = `${root}/mindstone`;
+const write = (file, text) => { fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true }); fs.writeFileSync(file, text); };
+for (const skill of ["alpha-skill", "beta-skill"]) { write(`${data}/skills/${skill}/skill.json`, JSON.stringify({ id: skill, label: skill, description: `The ${skill} sentinel.` })); write(`${data}/skills/${skill}/SKILL.md`, `# ${skill}\n\nbody\n`); }
+write(`${data}/personas/narrow/PERSONA.md`, "# narrow\n\nPersona sentinel PERSONA-NARROW.\n");
+write(`${data}/personas/narrow/skills.json`, JSON.stringify(["alpha-skill"]));
+setConfig((c) => { c.personas = { routes: [{ sourceSubstrate: "openai", personaId: "narrow" }] }; c.routing.pi.noSkills = false; });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+await chat("admin", "d11", "P-ONE");
+const narrowParent = asked("P-ONE")[0];
+const narrowChild = asked("C-ECHO please answer")[0];
+const has = (record, sentinel) => record?.sentinels?.includes(sentinel);
+if (!has(narrowParent, "PERSONA-NARROW") || !has(narrowParent, "The alpha-skill sentinel") || has(narrowParent, "The beta-skill sentinel")) fail("11: control: the parent should answer as narrow with alpha-skill only: " + JSON.stringify(narrowParent?.sentinels));
+if (!has(narrowChild, "PERSONA-NARROW") || has(narrowChild, "The beta-skill sentinel")) fail("11: the child should answer as its parent's persona and have no skill its parent lacked: " + JSON.stringify(narrowChild?.sentinels));
+// A persona that fails to load gives the parent no skills, and its child none either.
+setConfig((c) => { c.personas = { routes: [{ sourceSubstrate: "openai", personaId: "missing-persona" }] }; });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+await chat("admin", "d11b", "P-ONE");
+const failedChild = asked("C-ECHO please answer")[0];
+if (failedChild && (has(failedChild, "The alpha-skill sentinel") || has(failedChild, "The beta-skill sentinel"))) fail("11: a parent whose persona failed to load gave its child skills: " + JSON.stringify(failedChild.sentinels));
+setConfig((c) => { delete c.personas; c.routing.pi.noSkills = true; });
+// The status line says "Asked" only when someone was asked.
+const noTool = await chat("user", "d11c", "P-ONE", { stream: true });
+if (noTool.includes("Asked helper")) fail("11: a turn with no delegate tool showed an 'Asked' line");
+const badAgent = await chat("admin", "d11d", "P-BAD", { stream: true });
+if (badAgent.includes("Asked nope")) fail("11: a call naming no agent of this turn showed an 'Asked' line");
+
 console.log("delegation checks passed");
 JS
 echo "PASS: a turn delegates to a named agent and gets its reply framed as outside content; the stream says who was asked; children run at once up to the cap; a child's proposals record nothing; its reply can't close the frame; failures, timeouts and unknown agents come back as lines; self-delegation works; non-owner turns delegate only when allowed and never with more tools than the parent; noExtensions removes the tool; child sessions are never indexed for recall"

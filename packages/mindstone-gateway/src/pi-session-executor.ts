@@ -1509,6 +1509,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        // "Asked <agent>" only when this turn offers delegate and may name that agent; otherwise the call
+        // asks no one (#177 review), and the line says what any other call would.
+        if (summary.toolNote) {
+          const named = (event as { args?: { agent?: unknown } }).args?.agent;
+          const offered = turnTools.find((tool) => tool.name === DELEGATE_TOOL_NAME) as { delegateAgents?: readonly string[] } | undefined;
+          if (typeof named !== "string" || !offered?.delegateAgents?.includes(named.trim())) summary.toolNote = undefined;
+        }
         onEvent?.({ summary, textDelta: textDeltaFromAssistantStreamEvent(event.assistantMessageEvent) });
       });
       const abortSession = (): void => {

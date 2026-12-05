@@ -161,6 +161,7 @@ import {
   personaComponentsSummary,
   privateKnowledgebasesAllowed,
   resolveTurnComponents,
+  type MindStoneTurnComponents,
   personasDirFromConfig,
   referencedPersonaIds,
   personaProposalInstructions,
@@ -517,6 +518,31 @@ function isDelegateChildRun(metadata: Record<string, unknown> | undefined): bool
   return metadata?.[DELEGATE_CHILD_METADATA_KEY] === DELEGATE_CHILD_TOKEN;
 }
 
+/** A list narrowed by a ceiling: absent means everything, so the stricter of the two wins. */
+function narrowedList(own: string[] | undefined, ceiling: string[] | undefined): string[] | undefined {
+  if (ceiling === undefined) return own;
+  if (own === undefined) return [...ceiling];
+  const allowed = new Set(ceiling);
+  return own.filter((id) => allowed.has(id));
+}
+
+/** A child's components, never wider than its parent's (#177). Without bounds, as they were. */
+function boundTurnComponents(own: MindStoneTurnComponents, bounds: MindStoneTurnComponents | undefined): MindStoneTurnComponents {
+  if (!bounds) return own;
+  if (bounds.loadFailed) return { ...own, skills: [], globalKnowledgebases: [], privateKnowledgebases: undefined, loadFailed: true };
+  const skills = narrowedList(own.skills, bounds.skills);
+  const globalKnowledgebases = narrowedList(own.globalKnowledgebases, bounds.globalKnowledgebases);
+  const stepKnowledgebases = narrowedList(own.stepKnowledgebases, bounds.stepKnowledgebases);
+  const privateKnowledgebases = own.privateKnowledgebases && bounds.privateKnowledgebases?.personaId === own.privateKnowledgebases.personaId ? own.privateKnowledgebases : undefined;
+  return {
+    ...own,
+    ...(skills !== undefined ? { skills } : {}),
+    ...(globalKnowledgebases !== undefined ? { globalKnowledgebases } : {}),
+    ...(stepKnowledgebases !== undefined ? { stepKnowledgebases } : {}),
+    privateKnowledgebases,
+  };
+}
+
 /** A delegated agent's reply with its proposal blocks taken out, and nothing recorded (#177). */
 function stripChildProposals(text: string, content: unknown, repeatedBlocksOnce: boolean): { text: string; content: unknown; events: TranscriptEntry[]; proposals: never[]; dropped: boolean } {
   const extracted = extractActionProposals(text, { repeatedBlocksOnce });
@@ -547,6 +573,7 @@ async function runDelegateChild(input: {
     config: MindStoneConfig | undefined;
     configPath?: string;
     source?: TranscriptEntry["source"];
+    components: MindStoneTurnComponents;
   };
   agentId: string;
   task: string;
@@ -559,7 +586,8 @@ async function runDelegateChild(input: {
     agentId: input.agentId,
     role: "user",
     text: input.task,
-    source: gatewayTranscriptSource({ substrate: "delegate", channel: "delegate", chatType: "internal", senderId: parent.agentId }),
+    // The asking turn's source, so persona rules read the child as they read its parent.
+    source: parent.source ?? gatewayTranscriptSource({ substrate: "delegate", channel: "delegate", chatType: "internal", senderId: parent.agentId }),
     metadata: { delegatedBy: parent.agentId, parentRunId: parent.runId, ownerTurn: parent.audience === "owner", ...(parent.scope ? { scope: parent.scope } : {}) },
   });
   let childRunId: string | undefined;
@@ -578,6 +606,10 @@ async function runDelegateChild(input: {
       recallScope: parent.recallScope,
       config: parent.config,
       configPath: parent.configPath,
+      // The asking turn's persona answers the child (a persona that failed to load fails the child
+      // closed too), and the child's skills and knowledge bases are capped at its parent's.
+      ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}),
+      componentBounds: parent.components,
       metadata: { [DELEGATE_CHILD_METADATA_KEY]: DELEGATE_CHILD_TOKEN },
       onRunStarted: (id) => {
         childRunId = id;
@@ -2176,6 +2208,11 @@ async function runConfiguredRouteUncounted(input: {
   route?: { personaId?: string; workflowId?: string };
   /** The first-activation identity-formation prompt, for an owner's first turn (#102). */
   identityFormation?: MindStoneIdentityFormationPrompt;
+  /**
+   * A delegated child's ceiling (#177): the asking turn's skills and knowledge bases. The child's own
+   * are narrowed to them, never widened. Set only by the gateway, for a child.
+   */
+  componentBounds?: MindStoneTurnComponents;
 }): Promise<{
   routed: boolean;
   status: number;
@@ -2267,22 +2304,23 @@ async function runConfiguredRouteUncounted(input: {
           sourceSubstrate: source?.substrate,
         });
     // The answering persona's skills and knowledge bases (#125).
-    const turnComponents = resolveTurnComponents({
+    const turnComponents = boundTurnComponents(resolveTurnComponents({
       persona: personaResult.persona,
       failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
       decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
       privateAllowed: privateKnowledgebasesAllowed(input.audience),
-    });
+    }), input.componentBounds);
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
-    const delegateAgents = delegateChild ? [] : delegateAgentsForTurn(input.config, input.audience);
+    const delegateAgents = delegateChild ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
     const delegateTool = delegateAgents.length > 0
       ? createDelegateTool({
           agents: delegateAgents,
           descriptions: Object.fromEntries(delegateAgents.map((id) => [id, readAgentDescription(input.config?.agents?.[id]?.description).description])),
           limits: delegationLimits(input.config),
+          config: input.config,
           runChild: (agentId, task, signal) => runDelegateChild({
-            parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source },
+            parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents },
             agentId,
             task,
             signal,
