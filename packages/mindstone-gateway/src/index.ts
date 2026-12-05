@@ -627,6 +627,8 @@ async function runDelegateChild(input: {
     const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown };
     const text = typeof body.entry?.text === "string" ? body.entry.text : "";
     if (!routed.routed) outcome = { ok: false, reason: "no model route is set up" };
+    // A child whose model finished and wrote nothing is a failed turn since #302 (reason no_text): said plainly.
+    else if (routed.status !== 200 && modelReturnedNoText(routed.body)) outcome = { ok: false, reason: "it gave no answer" };
     else if (routed.status !== 200) outcome = { ok: false, reason: parent.audience === "owner" ? `its turn failed${modelCallFailed(routed.body) ? ` (${routingFailureMessage(routed.body, "owner").slice(0, 300)})` : ""}` : "its turn failed" };
     else if (!text.trim()) outcome = { ok: false, reason: body.delegateProposalsDropped === true ? "its reply was only proposed actions, which were not recorded" : "it gave no answer" };
     else outcome = { ok: true, text, proposalsDropped: body.delegateProposalsDropped === true };
