@@ -5,6 +5,19 @@ import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtim
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
 import type { ConnectorOutboundMessage } from "./connector.js";
 import { withFileLock } from "./file-lock.js";
+import {
+  extraNetworkBlocksNote,
+  extraPersonaBlocksNote,
+  extraSkillBlocksNote,
+  NETWORK_DROPPED_NOTE_START,
+  NETWORK_REFUSED_NOTE_START,
+  PERSONA_CAPPED_NOTE,
+  PERSONA_REFUSED_NOTE_START,
+  SKILL_CLASH_EXTRA_NOTE,
+  SKILL_CLASH_NOTE,
+  SKILL_REFUSED_NOTE_START,
+  stripGatewayNotes,
+} from "./gateway-notes.js";
 import { parsePersonaProposal, PERSONA_TEXT_INVISIBLE, STACKED_MARKS, type PersonaComponentCatalog, type PersonaProposalPayload } from "../persona/create.js";
 import { validateWorkflowDefinition, WORKFLOW_ID, type WorkflowDefinitionInput } from "../workflow/validate.js";
 import { builtinMindStoneSkills } from "../skills/artifacts.js";
@@ -841,7 +854,7 @@ export class ReplyStreamFilter {
       this.diverged = true;
       // What was shown isn't the start of the stored reply. The filter's own text is still shown to its end,
       // so a reply is never left cut off.
-      return this.#show(splitProposalBlocks(this.#raw).text.trim());
+      return this.#show(stripGatewayNotes(splitProposalBlocks(this.#raw).text.trim()).trim());
     }
     const rest = final.slice(this.#shown.length);
     this.#shown = final;
@@ -862,7 +875,8 @@ export class ReplyStreamFilter {
    * this.
    */
   get shownOfUnfinishedCalls(): string {
-    const finished = splitProposalBlocks(this.#raw.slice(0, this.#finishedChars)).text.trim();
+    // The runtime's notes are never shown (#307), so they are not in this either.
+    const finished = stripGatewayNotes(splitProposalBlocks(this.#raw.slice(0, this.#finishedChars)).text.trim()).trim();
     if (!this.#shown.startsWith(finished)) return "";
     return this.#shown.slice(finished.length).trim();
   }
@@ -955,7 +969,10 @@ export class ReplyStreamFilter {
       // A line that may yet open a fence is held whole; otherwise a tail that may yet open a proposal fence is.
       tail = /^ {0,3}(?:[`~]| *$)/.test(partial) ? "" : partial.replace(/[ \t]*`{1,3}[a-z-]{0,40}[ \t\r]*$/, "");
     }
-    return `${this.#settledText}${tail}`.trim();
+    // A note the runtime adds is never shown as the model writes it: the stored reply has the
+    // runtime's own notes only (#307). A last paragraph that may still become one is held until
+    // a blank line or the end of the reply decides it.
+    return stripGatewayNotes(`${this.#settledText}${tail}`.trim(), { holdOpenTail: !/\n[ \t\r]*\n\s*$/.test(this.#raw) }).trim();
   }
 }
 
@@ -1142,16 +1159,6 @@ export function stripActionProposalsDeep(value: unknown): unknown {
 }
 
 /**
- * The `approvalsNote` an owner's reply ends with, on a surface that isn't the
- * Console (#298): the Console's own line carries a link. In a terminal (CLI
- * chat, the TUI, the gateway's webchat), where the owner can run the CLI.
- */
-export const TERMINAL_APPROVALS_NOTE = "(Waiting for your approval: run `mindstone approvals list`, or open Approvals in the MindStone Console.)";
-
-/** The same on a connector (Telegram, Slack, email...), where the owner may be on a phone without the CLI. */
-export const CONNECTOR_APPROVALS_NOTE = "(Waiting for your approval: open Approvals in the MindStone Console.)";
-
-/**
  * The single shared proposal-discipline step (issues #21/#22), called by BOTH
  * assistant-reply finalization sites (core chat turn AND the Gateway's
  * configured-route path): extract proposal blocks from the reply, persist
@@ -1207,7 +1214,11 @@ export function applyActionProposalDiscipline(params: {
    */
   approvalsNote?: string;
 }): { text: string; content: unknown; events: TranscriptEntry[]; proposals: ProposedAction[] } {
-  const extracted = extractActionProposals(params.replyText, { repeatedBlocksOnce: params.repeatedBlocksOnce === true });
+  const proposed = extractActionProposals(params.replyText, { repeatedBlocksOnce: params.repeatedBlocksOnce === true });
+  // The notes below are the runtime's, said from this turn's state. A copy the model wrote itself
+  // (read from an earlier reply that ended with one) is taken out first, so the reply never says a
+  // proposal is waiting, or wasn't saved, when this turn didn't do that (#307).
+  const extracted = { ...proposed, text: stripGatewayNotes(proposed.text).trim() };
   // Sanitize content always: proposals may exist in content even when text
   // is already clean (diverging shapes), and a ~~~ or bare-fence block has
   // no "```mindstone-" to probe for (#105 review).
@@ -1268,19 +1279,17 @@ export function applyActionProposalDiscipline(params: {
   const extraBlocks = persona ? extracted.personaBlocksDropped ?? 0 : 0;
   const cappedNote = [
     capped
-      ? `(The persona proposal wasn't saved: too many persona proposals, or proposed skills, workflows or knowledge bases, are already waiting on the Approvals page. Approve or reject those first.)`
+      ? PERSONA_CAPPED_NOTE
       : refused
-        ? `(The persona proposal wasn't saved, and nothing was put up for approval: ${refused}.)`
+        ? `${PERSONA_REFUSED_NOTE_START}${refused}.)`
         : "",
-    extraBlocks > 0 ? `(Only one persona proposal per reply is put up for approval; ${extraBlocks} other persona block(s) in this reply were dropped.)` : "",
-    skillClash && params.allowSkill
-      ? `(The separate skill proposal wasn't saved: the persona brings a skill with the same id, on its own card.${(extracted.skillBlocksDropped ?? 0) > 0 ? ` The other skill block(s) in this reply weren't saved either: one skill proposal per reply is read.` : ""})`
-      : "",
-    params.allowSkill && extracted.skillProposalError ? `(The skill proposal wasn't saved, and nothing was put up for approval: ${extracted.skillProposalError}.)` : "",
-    params.allowSkill && !skillClash && (extracted.skillBlocksDropped ?? 0) > 0 ? `(Only one skill proposal per reply is put up for approval; ${extracted.skillBlocksDropped} other skill block(s) were dropped.)` : "",
-    egressDrop ? `(The network proposal wasn't saved: ${egressDrop}.)` : "",
-    params.allowNetwork && extracted.egressProposalError ? `(The network proposal wasn't saved, and nothing was put up for approval: ${extracted.egressProposalError}.)` : "",
-    params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? `(Only one network proposal per reply is put up for approval; ${extracted.egressBlocksDropped} other network block(s) were dropped.)` : "",
+    extraBlocks > 0 ? extraPersonaBlocksNote(extraBlocks) : "",
+    skillClash && params.allowSkill ? ((extracted.skillBlocksDropped ?? 0) > 0 ? SKILL_CLASH_EXTRA_NOTE : SKILL_CLASH_NOTE) : "",
+    params.allowSkill && extracted.skillProposalError ? `${SKILL_REFUSED_NOTE_START}${extracted.skillProposalError}.)` : "",
+    params.allowSkill && !skillClash && (extracted.skillBlocksDropped ?? 0) > 0 ? extraSkillBlocksNote(extracted.skillBlocksDropped!) : "",
+    egressDrop ? `${NETWORK_DROPPED_NOTE_START}${egressDrop}.)` : "",
+    params.allowNetwork && extracted.egressProposalError ? `${NETWORK_REFUSED_NOTE_START}${extracted.egressProposalError}.)` : "",
+    params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? extraNetworkBlocksNote(extracted.egressBlocksDropped!) : "",
   ].filter(Boolean).join("\n\n");
   // Every drop is in the transcript too, not only in the reply (#125 review).
   const drops: Array<{ reason: string; text: string }> = [

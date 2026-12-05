@@ -18,6 +18,7 @@ import type { MindStoneIdentity } from "../identity/index.js";
 import type { MindStoneChatMessage, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider } from "../provider/index.js";
 import type { MindStoneRoutePersonaContext, MindStoneRoutePersonaContextSummary } from "../persona/types.js";
 import type { TranscriptEntry } from "../transcript/index.js";
+import { stripGatewayNotes } from "../channels/gateway-notes.js";
 
 export type MindStoneHandoffReplay = {
   path: string;
@@ -133,6 +134,17 @@ export type MindStoneRouteResult = MindStoneRoutePlan & {
 
 function transcriptEntryToChatMessage(entry: TranscriptEntry): MindStoneChatMessage | undefined {
   if (entry.role !== "system" && entry.role !== "user" && entry.role !== "assistant" && entry.role !== "tool") return undefined;
+  // A stored reply ends with the runtime's notes (where to approve, why a proposal wasn't saved).
+  // They were said to the owner about that turn, not by the model: left in, the model reads them
+  // as its own words and writes them again (#307).
+  if (entry.role === "assistant") {
+    return {
+      role: entry.role,
+      text: entry.text === undefined ? entry.text : stripGatewayNotes(entry.text).trim(),
+      content: typeof entry.content === "string" ? stripGatewayNotes(entry.content).trim() : entry.content,
+      sourceEntryId: entry.id,
+    };
+  }
   return {
     role: entry.role,
     text: entry.text,

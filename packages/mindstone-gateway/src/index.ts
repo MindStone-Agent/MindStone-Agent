@@ -217,6 +217,7 @@ import {
   extractActionProposals,
   stripActionProposalsDeep,
   CONNECTOR_APPROVALS_NOTE,
+  CONSOLE_APPROVALS_NOTE,
   TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
@@ -492,8 +493,8 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
   };
 }
 
-/** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens. */
-const APPROVALS_NOTE = "(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)";
+/** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens (core owns the string, #307). */
+const APPROVALS_NOTE = CONSOLE_APPROVALS_NOTE;
 
 /**
  * The line an owner's reply ends with when the turn put something up for
