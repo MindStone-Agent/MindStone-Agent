@@ -38,7 +38,7 @@ echo "== Delegation smoke test =="
 npm run build:mindstone
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 export STUB_OPENAI_RECORD="${TEMP_RUNTIME}/stub.jsonl" STUB_OPENAI_HANG_MS=9000 STUB_OPENAI_CHILD_MS=1500
-export STUB_OPENAI_SENTINELS="The alpha-skill sentinel,The beta-skill sentinel,PERSONA-NARROW"
+export STUB_OPENAI_SENTINELS="The alpha-skill sentinel,The beta-skill sentinel,PERSONA-NARROW,It works in the same working folder as you"
 : >"${STUB_OPENAI_RECORD}"
 node scripts/stub-openai-tool-turns.mjs >"${TEMP_RUNTIME}/stub.json" &
 stub_pid=$!
@@ -99,6 +99,13 @@ let reply = await chat("admin", "d1", "P-ONE");
 if (reply !== "P-ONE-DONE") fail("1: the parent did not answer after delegating: " + reply);
 const [parentFirst] = asked("P-ONE");
 if (!parentFirst.tools.includes("delegate") || !parentFirst.tools.includes("read")) fail("1: the owner's turn should offer delegate and read: " + parentFirst.tools);
+// The owner has a file tool (read), so the delegate tool says the child shares its working folder (#304).
+if (!parentFirst.sentinels.includes("It works in the same working folder as you")) fail("1: an owner turn with file tools is not told the child shares its folder");
+// The session a child was delegated from: cut at the first marker; a key that starts with it, or has none, is itself.
+const { delegateParentSessionKey } = await import(`${process.cwd()}/packages/mindstone-gateway/dist/delegate.js`);
+for (const [key, expected] of [["p:x:mindstone-delegate:ab-helper", "p:x"], ["p:mindstone-delegate:a-h:mindstone-delegate:b-h", "p"], [":mindstone-delegate:a-h", ":mindstone-delegate:a-h"], ["plain:key", "plain:key"]]) {
+  if (delegateParentSessionKey(key) !== expected) fail(`1: delegateParentSessionKey(${key}) gave ${delegateParentSessionKey(key)}, not ${expected}`);
+}
 const child = asked("C-ECHO please answer")[0];
 if (!child) fail("1: the child was never asked");
 if (child.tools.includes("delegate")) fail("1: a child was offered the delegate tool");
@@ -209,6 +216,7 @@ const nonOwnerParent = asked("P-ONE")[0];
 const nonOwnerChild = asked("C-ECHO please answer")[0];
 if (!nonOwnerParent?.tools.includes("delegate")) fail("8: with delegation.nonOwner, a non-owner turn should offer delegate");
 if (nonOwnerParent.tools.includes("read")) fail("8: control: the non-owner parent should have no read tool");
+if (nonOwnerParent.sentinels.includes("It works in the same working folder as you")) fail("8: a non-owner turn with no file tools was told the child shares its folder");
 if (!nonOwnerChild || nonOwnerChild.tools.some((tool) => !nonOwnerParent.tools.includes(tool) && tool !== "delegate") || nonOwnerChild.tools.includes("read")) fail("8: a non-owner's child got tools its parent didn't have: " + nonOwnerChild?.tools);
 const nonOwnerChildEntry = transcripts().find((e) => e.sessionKey?.includes(":mindstone-delegate:") && e.sessionKey.includes("non-owner%3A"));
 if (!nonOwnerChildEntry) fail("8: the non-owner's child session is not inside the non-owner's key");
@@ -231,6 +239,14 @@ reply = await chat("admin", "d8a", "P-ONE");
 if (!asked("P-ONE")[0]) fail("8: control: the one-agent install's turn never reached the model: " + reply);
 if (asked("P-ONE")[0].tools.includes("delegate")) fail("8: a one-agent install (defaultAgentId aria) was offered delegate to an alias of itself");
 setConfig((c) => { c.routing.defaultAgentId = "default"; c.agents = savedAgents; });
+
+// An owner with no file tools (no sandbox, no built-ins) is not told about a shared folder.
+setConfig((c) => { c.routing.pi.gatewayBuiltinTools = []; });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+await chat("admin", "d8f", "P-ONE");
+if (!asked("P-ONE")[0]?.tools.includes("delegate")) fail("8: control: the owner with no file tools should still be offered delegate");
+if (asked("P-ONE")[0].sentinels.includes("It works in the same working folder as you")) fail("8: an owner turn with no file tools was told the child shares its folder");
+setConfig((c) => { c.routing.pi.gatewayBuiltinTools = ["read"]; });
 
 // 9. noExtensions.
 setConfig((c) => { c.routing.pi.noExtensions = true; });
