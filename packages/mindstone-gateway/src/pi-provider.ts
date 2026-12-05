@@ -2,6 +2,7 @@ import { chmodSync, existsSync, lstatSync, readFileSync, statSync } from "node:f
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
+import { PiSessionModelNoTextError } from "./pi-session-executor.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
 import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
@@ -254,6 +255,9 @@ function providerSecretRedactor(auth: { apiKey?: unknown; headers?: Record<strin
   return (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
 }
 
+/** The provider Test's output limit: room for a reasoning model to think before it answers (#303). */
+const TEST_MAX_TOKENS = 1024;
+
 export class PiMindStoneProvider implements MindStoneModelProvider {
   readonly id = "pi";
   readonly #projectRoot: string;
@@ -337,7 +341,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
 
   /**
    * One short completion against exactly this provider and model (never a
-   * fallback model), for the Console's live Test.
+   * fallback model), for the Console's live Test. A reply with no text is a
+   * failed Test, as it is a failed chat turn (#303).
    */
   async testModel(provider: string, modelId: string, timeoutMs: number): Promise<PiModelTestResult> {
     const { runtime, registry } = await this.#load();
@@ -359,7 +364,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         tools: [],
       }, {
         signal: controller.signal,
-        maxTokens: 64,
+        // Room for a reasoning model to think before it answers: its reasoning counts against this (#303 review).
+        maxTokens: TEST_MAX_TOKENS,
       });
       const latencyMs = Date.now() - started;
       const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
@@ -367,7 +373,21 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         const error = controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
         return { ok: false, model: id, error: redact(error), latencyMs };
       }
-      return { ok: true, model: id, reply: redact(textFromAssistantMessage(assistant).trim()).slice(0, 200), latencyMs };
+      const reply = textFromAssistantMessage(assistant).trim();
+      // A model that finished and wrote no text (an empty or blank reply, or
+      // reasoning only) gave no answer: the Test fails in chat's words (#260, #303). Two cases say
+      // more: a model that reasoned until the Test's token limit, and one that called a tool.
+      if (!reply) {
+        const content = (assistant as { content?: unknown } | undefined)?.content;
+        const reasoned = Array.isArray(content) && content.some((part) => (part as { type?: unknown } | null)?.type === "thinking");
+        const error = record.stopReason === "length" && reasoned
+          ? `the model was still reasoning when the test's ${TEST_MAX_TOKENS.toLocaleString("en-US")}-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own`
+          : record.stopReason === "toolUse"
+            ? "the model called a tool instead of answering"
+            : new PiSessionModelNoTextError(typeof record.stopReason === "string" ? record.stopReason : undefined).message;
+        return { ok: false, model: id, error, latencyMs };
+      }
+      return { ok: true, model: id, reply: redact(reply).slice(0, 200), latencyMs };
     } catch (error) {
       return { ok: false, model: id, error: controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : redact(error instanceof Error ? error.message : String(error)), latencyMs: Date.now() - started };
     } finally {
