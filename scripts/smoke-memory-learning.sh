@@ -121,6 +121,11 @@ for (const [label, text, check] of [
   else if (r.repairs.join(" ").includes("memory:x") || r.repairs.join(" ").includes("zz")) bad.push(`U1 ${label}: a repair names an id: ${r.repairs}`);
 }
 if (parseMemoryDecision(JSON.stringify(valid), allowed).repairs?.length) bad.push("U1 control: a valid decision was repaired");
+for (const sourceField of [{ source_message_ids: null }, {}]) {
+  const none = parseMemoryDecision(JSON.stringify({ keep: "none", importance: 0, used_memory_ids: [], helped: null, ...sourceField }), allowed);
+  if (!none.ok || !none.repairs.some((r) => /source_message_ids was missing/.test(r))) bad.push("U1 keep none with a missing or null source list should be a named repair: " + JSON.stringify(none));
+  if (parseMemoryDecision(JSON.stringify({ ...valid, ...sourceField, source_message_ids: sourceField.source_message_ids }), allowed).ok) bad.push("U1 a kept fact with a missing or null source list was accepted");
+}
 // Every kept kind must name the owner's message; none may name only the reply (#317 review round 3).
 const owned = { ...allowed, ownerMessageId: "u1" };
 for (const keep of ["fact", "preference", "decision", "correction", "lesson", "open_thread"]) {
@@ -315,16 +320,20 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
   process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
   let clock = 1_000_000;
+  let failNext = false;
   const timeouts = [];
   const q = new MemoryLearningQueue({
-    call: async (req) => { if (req.jsonSchema) timeouts.push(req.timeoutMs); return { text: JSON.stringify({ keep: "none", importance: 0, source_message_ids: [], used_memory_ids: [], helped: null }), model: req.model }; },
+    call: async (req) => { if (req.jsonSchema) timeouts.push(req.timeoutMs); if (failNext) { failNext = false; throw new Error("stub down"); } return { text: JSON.stringify({ keep: "none", importance: 0, source_message_ids: [], used_memory_ids: [], helped: null }), model: req.model }; },
     appendEvent: () => {}, indexWritten: () => {}, now: () => clock,
   });
   const turn = (n) => ({ config: { routing: { backgroundDecisionModel: "stub/d" } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "hi" }, assistantEntry: { id: "a" + n, role: "assistant", text: "hello" }, recalledMemoryIds: [] });
   q.enqueue(turn(1)); await q.idle();
   clock += 60_000; q.enqueue(turn(2)); await q.idle();
-  clock += 11 * 60_000; q.enqueue(turn(3)); await q.idle();
-  if (timeouts.join() !== "90000,20000,90000") bad.push("U12 cold, warm, cold-again timeouts: " + timeouts.join());
+  clock += 5 * 60_000; q.enqueue(turn(3)); await q.idle();
+  // A failure makes the next call cold, even soon after a success.
+  failNext = true; clock += 30_000; q.enqueue(turn(4)); await q.idle();
+  clock += 60_000; q.enqueue(turn(5)); await q.idle();
+  if (timeouts.join() !== "90000,20000,90000,20000,90000") bad.push("U12 cold, warm, cold after 5 idle minutes, warm, then cold after a failure: " + timeouts.join());
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }
 

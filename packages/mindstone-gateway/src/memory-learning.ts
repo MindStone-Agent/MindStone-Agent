@@ -42,11 +42,12 @@ import { PiMindStoneProvider } from "./pi-provider.js";
 export const LEARNING_DECISION_TIMEOUT_MS = 20_000;
 export const LEARNING_WRITER_TIMEOUT_MS = 30_000;
 /**
- * A model's first call, or its first after 10 idle minutes, may wait while a local model loads
- * (#317 UAT: a 26B Ollama model missed 20 s cold), so it gets this long instead.
+ * A model's first call, its first after a failure, and its first after 4 minutes without an answer
+ * (under Ollama's default 5-minute keep-alive) may wait while a local model loads (#317 UAT: a 26B
+ * Ollama model missed 20 s cold), so it gets this long instead.
  */
 export const LEARNING_COLD_TIMEOUT_MS = 90_000;
-export const LEARNING_WARM_FOR_MS = 10 * 60_000;
+export const LEARNING_WARM_FOR_MS = 4 * 60_000;
 /** Room for a small reasoning model to think before its JSON. */
 export const LEARNING_DECISION_MAX_TOKENS = 1024;
 export const LEARNING_WRITER_MAX_TOKENS = 1024;
@@ -238,6 +239,7 @@ export class MemoryLearningQueue {
       });
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
+      this.#lastAnswered.delete(decisionModel);
       const pause = this.#failed();
       console.warn(`[mindstone] the background decision model ${decisionModel} failed (${message}); decisions pause for ${Math.round(pause / 1000)} s`);
       this.#record(turn, "failed", { model: decisionModel, purpose: "memory_decision", durationMs: this.#now() - started, error: message, pausedForMs: pause });
@@ -280,6 +282,7 @@ export class MemoryLearningQueue {
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
       // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
+      this.#lastAnswered.delete(writer);
       const pause = this.#failed();
       console.warn(`[mindstone] the memory writer ${writer} failed (${message}); nothing was kept from this turn, and decisions pause for ${Math.round(pause / 1000)} s`);
       this.#record(turn, "writer_failed", { ...decisionCall, decision, writer: { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message }, pausedForMs: pause });

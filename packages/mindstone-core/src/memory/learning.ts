@@ -159,8 +159,8 @@ export type MemoryDecisionParse = { ok: true; decision: MemoryDecision; repairs:
 /**
  * Lenient to find, strict only where a write must be trusted. The first JSON object in the answer.
  * Refused (the caller keeps nothing): no object, an array, unparseable JSON, a `keep` outside the
- * allowed values, `source_message_ids` that isn't a list of strings, and a kept memory whose sources
- * don't name the owner's message. Repaired, and listed in `repairs` by name and count only: unknown
+ * allowed values, `source_message_ids` that is present but isn't a list of strings, and a kept memory whose sources
+ * don't name the owner's message. Repaired (a missing or null source list is [], so only `keep: none` passes), and listed in `repairs` by name and count only: unknown
  * source or memory ids are dropped, a bad or missing `used_memory_ids` is [], a bad `helped` is null,
  * a missing or non-number `importance` is 0.5 and one outside 0..1 is clamped, and fields the schema
  * doesn't have are ignored. One bad optional field no longer loses a clear fact (#317 UAT). The error
@@ -193,7 +193,12 @@ export function parseMemoryDecision(text: string, allowed: { messageIds: string[
     repairs.push("importance was outside 0 to 1; clamped");
     importance = Math.min(1, Math.max(0, importance));
   }
-  const sourceList = record.source_message_ids ?? [];
+  let sourceList = record.source_message_ids;
+  if (sourceList === undefined || sourceList === null) {
+    // Only a `keep: none` survives this: a kept memory with no sources is refused below.
+    repairs.push("source_message_ids was missing; [] used");
+    sourceList = [];
+  }
   if (!Array.isArray(sourceList) || !sourceList.every((item) => typeof item === "string")) return { ok: false, error: "source_message_ids is not a list of strings" };
   const sourcesAll = [...new Set(sourceList as string[])];
   const sources = sourcesAll.filter((id) => allowed.messageIds.includes(id));
