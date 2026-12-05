@@ -184,7 +184,8 @@ export async function prepareTurnImages(input: {
   const visionModel = input.request?.visionModel?.trim();
   // In the message's order: an image Pi can't use leaves a gap (undefined) that is dropped below.
   const native: Array<TurnImageContent | undefined> = [];
-  const hints: string[] = [];
+  // Pi's notes per image, joined in the images' order: they don't name their image, so their place is the link.
+  const hintsBySlot: string[][] = [];
   const notes = await Promise.all(requested.map(async (image): Promise<string> => {
     if (!image.ok) return imageNotReadNote(image.reason);
     const content: TurnImageContent = { type: "image", data: image.data, mimeType: image.mimeType };
@@ -194,7 +195,7 @@ export async function prepareTurnImages(input: {
       if (input.normalize) {
         const prepared = await input.normalize(content);
         native[slot] = prepared.image;
-        hints.push(...prepared.hints);
+        hintsBySlot[slot] = prepared.hints;
       }
       return IMAGE_ATTACHED_NOTE;
     }
@@ -211,6 +212,7 @@ export async function prepareTurnImages(input: {
     return IMAGE_NO_VISION_NOTE;
   }));
   const text = replaceImageNotes(input.text, notes, IMAGE_NOT_PASSED_NOTE);
+  const hints = hintsBySlot.flatMap((slotHints) => slotHints ?? []);
   // As a Pi session adds them: after the text (PI_IMAGE_HINT_PATTERN in the comparison).
   return { text: hints.length > 0 ? `${text}\n\n${hints.join("\n")}` : text, images: native.filter((image): image is TurnImageContent => image !== undefined) };
 }

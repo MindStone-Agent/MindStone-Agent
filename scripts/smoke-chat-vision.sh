@@ -231,6 +231,12 @@ await chat("v8b", [{ type: "text", text: "Stateless, a wide one." }, png(BIG)]);
 users = userMessages(seen.seer().at(-1));
 if (users.at(-1).images.length !== 1 || users.at(-1).images[0].includes(BIG.slice(0, 200))) fail("8: the pi route sent the image as it came, not resized");
 if (!users.at(-1).text.includes("[Image: original 2600x60")) fail("8: the pi route did not give the model Pi's note on the resize: " + users.at(-1).text.slice(0, 300));
+// Two resized images: Pi's notes follow the images' order (the larger, slower one first).
+const HUGE = pngOf(5000, 3000);
+await chat("v8c", [{ type: "text", text: "Two of them." }, png(HUGE), png(BIG)]);
+const twoText = userMessages(seen.seer().at(-1)).at(-1).text;
+const first = twoText.indexOf("[Image: original 5000x3000"), second = twoText.indexOf("[Image: original 2600x60");
+if (first < 0 || second < 0 || first > second) fail("8: Pi's notes are not in the images' order: " + twoText.slice(-400));
 
 // 7. The stateless pi route reads images the same way.
 config("seer/stub-model", "", "pi");
