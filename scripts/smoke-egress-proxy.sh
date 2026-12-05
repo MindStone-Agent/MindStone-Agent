@@ -113,8 +113,12 @@ reply = await connectVia(proxyPort, "unrouted.example:443");
 is("live: allowed and public, so it tries (and can't reach 11.0.0.1) → 502, not 403", reply.startsWith("HTTP/1.1 502"), true);
 let got = await getVia(proxyPort, "http://inside.example/simple/");
 is("live: plain HTTP to a loopback name → 403", got.status === 403 && got.body.includes("127.0.0.1"), true);
-got = await getVia(proxyPort, "http://example.com/");
+got = await getVia(proxyPort, "http://example.com/secret-path?token=SECRET-QUERY-77");
 is("live: plain HTTP not listed → 403", got.status === 403, true);
+is("live: the refusal says how to ask, and never echoes the path or query", got.body.includes("mindstone-network-proposal naming example.com") || got.body.includes("block naming example.com"), true);
+is("live: ... no path, no query", /secret-path|SECRET-QUERY/.test(got.body), false);
+reply = await connectVia(proxyPort, "127.0.0.1:443");
+is("live: an IP literal's refusal doesn't suggest proposing it", reply.includes("mindstone-network-proposal"), false);
 got = await getVia(proxyPort, "/healthz");
 is("live: health check counts the entries", got.status === 200 && JSON.parse(got.body).entries === 4, true);
 

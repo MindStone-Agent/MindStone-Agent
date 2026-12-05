@@ -8,6 +8,7 @@
 
 import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { domainToUnicode } from "node:url";
 import type { MindStoneConfig } from "../config/types.js";
 
 /** A host name as the proxy compares it, or undefined when it isn't a DNS name of two labels or more. */
@@ -24,6 +25,31 @@ export function normalEgressHost(raw: unknown): string | undefined {
   }
   if (/^\d+$/.test(labels[labels.length - 1]!)) return undefined;
   return host;
+}
+
+/**
+ * Names an agent can never propose for the sandbox (#220), even though they are DNS names: they
+ * name this machine or a local or internal network, never the public internet. The proxy refuses
+ * them anyway when they resolve to a private address; a proposal doesn't get as far as a card.
+ */
+const LOCAL_SUFFIXES = ["localhost", "local", "internal", "home.arpa", "lan", "intranet", "corp", "localdomain", "test", "invalid", "example", "onion"];
+
+/** Why an agent may not propose this normalised name, or undefined when it may. */
+export function egressProposalRefusal(host: string): string | undefined {
+  if (LOCAL_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) return `${host} names a local or internal network, which the sandbox is never allowed to reach`;
+  return undefined;
+}
+
+/**
+ * The one sentence an approval card says (#220): what approving does, with the name in ASCII
+ * (punycode) first, and its Unicode form beside it only when that differs, so a lookalike can't
+ * pass as the name it imitates. An approved name is matched exactly: its subdomains aren't included.
+ */
+export function egressCardSentence(host: string): string {
+  let unicode = host;
+  try { unicode = domainToUnicode(host) || host; } catch { unicode = host; }
+  const shown = unicode !== host ? `${host} (shown in Unicode as ${JSON.stringify(unicode)})` : host;
+  return `Lets the sandbox connect to ${shown} over HTTP and HTTPS: only this exact host, not its subdomains.`;
 }
 
 /** One allow-list entry, normalised (`example.com` or `*.example.com`), or undefined when the proxy would drop it. */

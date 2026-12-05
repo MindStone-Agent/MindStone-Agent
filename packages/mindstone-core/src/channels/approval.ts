@@ -8,7 +8,7 @@ import { withFileLock } from "./file-lock.js";
 import { parsePersonaProposal, PERSONA_TEXT_INVISIBLE, STACKED_MARKS, type PersonaComponentCatalog, type PersonaProposalPayload } from "../persona/create.js";
 import { validateWorkflowDefinition, WORKFLOW_ID, type WorkflowDefinitionInput } from "../workflow/validate.js";
 import { builtinMindStoneSkills } from "../skills/artifacts.js";
-import { normalEgressHost } from "../security/egress-allow.js";
+import { egressCardSentence, egressProposalRefusal, normalEgressHost } from "../security/egress-allow.js";
 
 /**
  * Durable proposed-action store (issue #21, designed to be absorbed by the
@@ -993,6 +993,8 @@ function parseEgressProposal(parsed: unknown): SandboxEgressPayload | string {
   if (raw.trim().startsWith("*")) return "only an exact domain name can be proposed, not a wildcard";
   const domain = normalEgressHost(raw);
   if (!domain) return "its domain isn't a domain name (an address, a single name or a name with other characters can't be proposed)";
+  const local = egressProposalRefusal(domain);
+  if (local) return local;
   const reason = typeof record.reason === "string" ? record.reason.trim() : "";
   if (!reason || reason.length > SANDBOX_EGRESS_PROPOSAL_LIMITS.reason || /[\r\n]/.test(reason) || PROPOSAL_UNSAFE_NAME.test(reason) || hasUnsafeText(reason)) {
     return `its reason must be one line of at most ${SANDBOX_EGRESS_PROPOSAL_LIMITS.reason} characters, with no hidden or direction characters`;
@@ -1373,7 +1375,9 @@ export function applyActionProposalDiscipline(params: {
           sessionKey: params.sessionKey,
           agentId: params.agentId,
           createdAt: new Date().toISOString(),
-          summary: `let the sandbox reach ${egress.domain}: ${egress.reason}`,
+          // The reason is the model's text: it is on the card's detail, labelled as the agent's, and
+          // never in the summary, which the list, the audit and the transcript events carry.
+          summary: egressCardSentence(egress.domain),
           egress,
         })]
       : []),
@@ -1398,7 +1402,7 @@ export function applyActionProposalDiscipline(params: {
           text: `approval proposed: ${proposal.kind} ${proposal.id} (${proposal.summary})`,
           source: params.source,
           runId: params.runId,
-          metadata: { event: "approval_proposed", approvalId: proposal.id, kind: proposal.kind, origin: params.origin },
+          metadata: { event: "approval_proposed", approvalId: proposal.id, kind: proposal.kind, origin: params.origin, ...(proposal.egress ? { domain: proposal.egress.domain } : {}) },
         }),
       )
     : [];

@@ -49,7 +49,7 @@ const one = (domain, reason = "install packages") => block(JSON.stringify({ doma
 let x = extractActionProposals(`I need it.\n${one(" PyPI.org. ")}`);
 is("1: normalised domain", x.egress, { domain: "pypi.org", reason: "install packages" });
 is("1: the block is taken out", x.text, "I need it.");
-for (const [label, domain] of [["wildcard", "*.pythonhosted.org"], ["address", "151.101.0.223"], ["IPv6", "[::1]"], ["single name", "localhost"], ["port", "pypi.org:443"], ["numeric last label", "a.123"], ["unicode", "é.com"], ["empty", ""]]) {
+for (const [label, domain] of [["a .local name", "printer.local"], ["an .internal name", "db.internal"], ["a home.arpa name", "nas.home.arpa"], ["a .localhost name", "app.localhost"], ["wildcard", "*.pythonhosted.org"], ["address", "151.101.0.223"], ["IPv6", "[::1]"], ["single name", "localhost"], ["port", "pypi.org:443"], ["numeric last label", "a.123"], ["unicode", "é.com"], ["empty", ""]]) {
   x = extractActionProposals(one(domain));
   is(`1: ${label} not proposed`, x.egress, undefined);
   if (!x.egressProposalError) failures.push(`1: ${label} has no reason given`);
@@ -65,12 +65,17 @@ is("1: one per reply, the first", [x.egress?.domain, x.egressBlocksDropped], ["p
 // 2. Recording it.
 const storePath = `${root}/egress-approvals.json`;
 const store = new ApprovalStore({ path: storePath });
-const discipline = (text, extra = {}) => applyActionProposalDiscipline({ replyText: text, origin: "smoke", agentId: "default", store, ...extra });
+const discipline = (text, extra = {}) => applyActionProposalDiscipline({ replyText: text, origin: "smoke", agentId: "default", sessionKey: "agent:default:smoke:egress", store, ...extra });
 let d = discipline(`Asking.\n${one("pypi.org")}`);
 is("2: not allowed: nothing recorded", d.proposals.length, 0);
 is("2: not allowed: the block is still taken out", d.text, "Asking.");
 d = discipline(`Asking.\n${one("pypi.org")}`, { allowNetwork: true, egressAllowed: () => [] });
 is("2: allowed: one sandbox_egress card", d.proposals.map((p) => [p.kind, p.egress?.domain]), [["sandbox_egress", "pypi.org"]]);
+is("2: the card says what approving does, and not the agent's reason", d.proposals[0].summary, "Lets the sandbox connect to pypi.org over HTTP and HTTPS: only this exact host, not its subdomains.");
+is("2: the proposed event names the domain, not the reason", [d.events.at(-1)?.metadata?.domain, d.events.at(-1)?.text.includes("install packages")], ["pypi.org", false]);
+const puny = discipline(one("xn--pyp-pma.org"), { allowNetwork: true, egressAllowed: () => [] });
+is("2: a punycode name is shown in ASCII first, its Unicode beside", puny.proposals[0]?.summary, 'Lets the sandbox connect to xn--pyp-pma.org (shown in Unicode as "pypì.org") over HTTP and HTTPS: only this exact host, not its subdomains.');
+store.decide(puny.proposals[0].id, { status: "rejected", decidedBy: "smoke", now: new Date().toISOString() });
 const first = d.proposals[0];
 d = discipline(one("pypi.org"), { allowNetwork: true, egressAllowed: () => [] });
 is("2: already waiting: dropped and said", [d.proposals.length, /already waiting/.test(d.text)], [0, true]);
@@ -96,6 +101,7 @@ const base = { gateway: { port: 1 }, sandbox: { enabled: true, commandTimeoutSec
 fs.writeFileSync(realConfig, JSON.stringify(base));
 fs.chmodSync(realConfig, 0o640);
 fs.symlinkSync(realConfig, linkConfig);
+const refusedCode = (fn) => { try { fn(); return "no error"; } catch (error) { return error instanceof ApprovalActionError ? error.code : String(error); } };
 const approve = (id, options = {}) => approveProposedAction(store, checkApprovable(store, id), { decidedBy: "smoke", memoryDir: `${root}/mem`, configPath: linkConfig, ...options });
 const r = approve(first.id);
 is("3: approved and added", [r.kind, r.domain, r.added], ["sandbox_egress", "pypi.org", true]);
@@ -105,8 +111,10 @@ is("3: the symlink is still a symlink", fs.lstatSync(linkConfig).isSymbolicLink(
 is("3: the mode is kept", (fs.statSync(realConfig).mode & 0o777).toString(8), "640");
 is("3: the card is approved", store.get(first.id)?.status, "approved");
 const again = store.propose({ kind: "sandbox_egress", connectorId: "smoke", agentId: "default", summary: "again", egress: { domain: "PYPI.ORG".toLowerCase(), reason: "again" } });
-is("3: a domain already there adds nothing", approve(again.id).added, false);
-const refusedCode = (fn) => { try { fn(); return "no error"; } catch (error) { return error instanceof ApprovalActionError ? error.code : String(error); } };
+is("3: a domain already allowed is refused at approve", refusedCode(() => approve(again.id)), "already_allowed");
+is("3: ... and stays pending", store.get(again.id)?.status, "pending");
+const local = store.propose({ kind: "sandbox_egress", connectorId: "smoke", agentId: "default", summary: "x", egress: { domain: "db.internal", reason: "hand-edited" } });
+is("3: a local name is refused at approve too", refusedCode(() => approve(local.id)), "unsafe_domain");
 const bad = store.propose({ kind: "sandbox_egress", connectorId: "smoke", agentId: "default", summary: "bad", egress: { domain: "10.0.0.1", reason: "hand-edited" } });
 is("3: a card whose domain isn't a domain name is refused", refusedCode(() => approve(bad.id)), "unsafe_domain");
 const noCfg = store.propose({ kind: "sandbox_egress", connectorId: "smoke", agentId: "default", summary: "x", egress: { domain: "x.org", reason: "x" } });
@@ -158,8 +166,26 @@ curl -s -o /dev/null "http://127.0.0.1:${GATEWAY_PORT}/health" || fail "the gate
 
 BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module <<'JS' || fail "gateway network-proposal checks (see above)"
 import fs from "node:fs";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+const { startProxy } = await import(`${process.cwd()}/sandbox/egress/proxy.mjs`);
 const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
+// The egress proxy on the allow-list file this gateway writes, with a stub DNS answering a public
+// address and a stub upstream standing in for the internet, so "passes" is observable offline.
+const upstreamSeen = [];
+const upstream = createServer();
+upstream.on("connect", (req, socket) => { upstreamSeen.push(req.url); socket.end("HTTP/1.1 200 Connection Established\r\n\r\n"); });
+await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+const proxy = await startProxy({ port: 0, host: "127.0.0.1", allowFile: process.env.MINDSTONE_EGRESS_ALLOW_FILE, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => ["151.101.0.223"] });
+const tunnel = (target) => new Promise((resolve) => {
+  const socket = connect(proxy.address().port, "127.0.0.1", () => socket.write(`CONNECT ${target} HTTP/1.1\r\nhost: ${target}\r\n\r\n`));
+  let data = "";
+  socket.on("data", (chunk) => { data += chunk; });
+  socket.on("close", () => resolve(data));
+  socket.on("error", () => resolve(data));
+  setTimeout(() => socket.destroy(), 3000);
+});
 const configPath = `${root}/mindstone/config.json`;
 const readConfig = () => JSON.parse(fs.readFileSync(configPath, "utf8"));
 const setConfig = (change) => { const c = readConfig(); change(c); fs.writeFileSync(configPath, JSON.stringify(c, null, 2)); };
@@ -203,6 +229,9 @@ reply = await chat("admin", "n3", "Q-NETWORK");
 if (reply.includes("mindstone-network-proposal") || egressCards().length !== 1) fail("4: an owner's turn with the sandbox off must record no card: " + reply);
 setConfig((c) => { c.sandbox.enabled = true; });
 
+let through = await tunnel("pypi.org:443");
+if (!through.startsWith("HTTP/1.1 403") || !through.includes("mindstone-network-proposal") || upstreamSeen.length) fail("4: a proposed domain must stay blocked until approved, and the refusal says how to ask: " + through);
+
 // 5. Approving from the Console.
 const detail = await admin("GET", `/admin/approvals/${card.id}`);
 if (detail.status !== 200 || detail.body.action?.egress?.domain !== "pypi.org" || !detail.body.action?.egress?.reason) fail("5: the card's detail should carry the domain and reason: " + JSON.stringify(detail));
@@ -220,6 +249,10 @@ const allowNow = JSON.parse(fs.readFileSync(process.env.MINDSTONE_EGRESS_ALLOW_F
 if (JSON.stringify(allowNow) !== JSON.stringify(["pypi.org"])) fail("5: the egress proxy's allow-list should have pypi.org at once: " + JSON.stringify(allowNow));
 if (JSON.stringify(readConfig().sandbox.egress.allow) !== JSON.stringify(["pypi.org"])) fail("5: the config should list pypi.org: " + JSON.stringify(readConfig().sandbox));
 if (egressCards()[0].status !== "approved") fail("5: the card should be approved");
+through = await tunnel("pypi.org:443");
+if (!through.startsWith("HTTP/1.1 200") || JSON.stringify(upstreamSeen) !== JSON.stringify(["pypi.org:443"])) fail("5: once approved, the proxy should let pypi.org through: " + through + " " + JSON.stringify(upstreamSeen));
+const audit = fs.readFileSync(`${root}/mindstone/admin/audit.jsonl`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.action === "approval_approved");
+if (audit.at(-1)?.domain !== "pypi.org" || audit.at(-1)?.userId !== "smoke-admin" || JSON.stringify(audit).includes("install the report")) fail("5: the audit should name the domain and who approved, never the reason: " + JSON.stringify(audit));
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
 await chat("admin", "n4", "Q-ECHO");
 const told = records().find((r) => r.trigger === "Q-ECHO");
@@ -234,6 +267,7 @@ if (!second) fail("5: a new card for pypi.org should be proposed once it was rem
 res = await admin("POST", `/admin/approvals/${second.id}/reject`, {});
 if (res.status !== 200) fail("5: the reject failed: " + JSON.stringify(res));
 if ((readConfig().sandbox.egress.allow ?? []).length !== 0) fail("5: a rejected card must not add the domain");
+proxy.close(); upstream.close();
 console.log("gateway network-proposal checks passed");
 JS
 echo "PASS: network proposals: read as one exact domain, recorded only for the owner's sandbox turns, approved into sandbox.egress.allow (advanced-settings permission, symlink and mode kept, undone if the decision fails) and handed to the egress proxy at once"

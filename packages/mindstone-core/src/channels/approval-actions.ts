@@ -11,7 +11,7 @@ import { isRealDirectory, personaKnowledgebasesDir } from "../persona/components
 import { loadMindStonePersona } from "../persona/load.js";
 import { builtinMindStoneSkills, discoverMindStoneSkills } from "../skills/artifacts.js";
 import { validateWorkflowDefinition, writeWorkflowDefinition, WorkflowWriteError } from "../workflow/validate.js";
-import { changeSandboxEgressDomain, normalEgressHost } from "../security/egress-allow.js";
+import { changeSandboxEgressDomain, egressProposalRefusal, normalEgressHost, sandboxEgressAllowList } from "../security/egress-allow.js";
 
 /**
  * Approving and rejecting proposed actions, shared by `mindstone approvals`
@@ -36,7 +36,7 @@ export class ApprovalActionError extends Error {
       | "no_persona_references" | "no_skills_dir" | "skill_exists" | "invalid_skill" | "install_failed"
       | "persona_pending" | "unknown_component" | "workflow_exists" | "workflow_referenced" | "invalid_workflow"
       | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing"
-      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed",
+      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed",
     readonly status: number,
     /** For callers outside this host (the Console): the same refusal without host paths or CLI hints. */
     readonly publicMessage: string = message,
@@ -216,6 +216,15 @@ export type ApproveResult =
  * than approved but never sent (#63). The entry is written at most once per
  * approval, even if two approves race (#77).
  */
+/** `sandbox.egress.allow` as the config file has it now, normalised; empty when the file can't be read (the write then refuses). */
+function loadEgressAllow(configPath: string): string[] {
+  try {
+    return sandboxEgressAllowList(JSON.parse(readFileSync(configPath, "utf8"))).allow;
+  } catch {
+    return [];
+  }
+}
+
 export function approveProposedAction(
   store: ApprovalStore,
   check: ApprovalCheck,
@@ -511,10 +520,16 @@ export function approveProposedAction(
   if (action.kind === "sandbox_egress" && action.egress) {
     // Checked again on approve, for a card written before the rules or edited by hand.
     const domain = normalEgressHost(action.egress.domain);
-    if (!domain || domain !== action.egress.domain) {
-      throw new ApprovalActionError(`${JSON.stringify(summaryText(action.egress.domain))} is not a domain name the sandbox can be allowed to reach; reject this proposal`, "unsafe_domain", 422);
+    const local = domain ? egressProposalRefusal(domain) : undefined;
+    if (!domain || domain !== action.egress.domain || local) {
+      throw new ApprovalActionError(`${local ?? `${JSON.stringify(summaryText(action.egress.domain))} is not a domain name the sandbox can be allowed to reach`}; reject this proposal`, "unsafe_domain", 422);
     }
     if (!options.configPath) throw new ApprovalActionError("approving a network proposal needs the config file", "no_config", 422);
+    // Already reachable (added since it was proposed, exactly or by a wildcard): nothing to approve.
+    const current = loadEgressAllow(options.configPath);
+    if (current.some((entry) => entry === domain || (entry.startsWith("*.") && domain.endsWith(entry.slice(1))))) {
+      throw new ApprovalActionError(`the sandbox can already reach ${domain} (sandbox.egress.allow lists it); reject this proposal`, "already_allowed", 409);
+    }
     // Written before the decision, and taken out again if the decision can't be recorded, so an
     // approval never exists without its domain and a refused one leaves nothing behind.
     let added: boolean;

@@ -117,7 +117,7 @@ export function judgeTarget(rawHost, port, kind, list) {
   if (port !== wantPort) return { refused: `port ${port} is not allowed (${kind === "connect" ? "HTTPS tunnels go to port 443" : "plain HTTP goes to port 80"})` };
   const host = normalHost(rawHost);
   if (!host) return { refused: `${String(rawHost).slice(0, 100)} is not a domain name (addresses and single names are never allowed)` };
-  if (!hostAllowed(host, list)) return { refused: `${host} is not on the sandbox's egress allow-list (sandbox.egress.allow); an addition goes through approvals` };
+  if (!hostAllowed(host, list)) return { refused: `${host} is not on the sandbox's egress allow-list. The owner can approve it: ask with a mindstone-network-proposal block naming ${host}` };
   return { host, port };
 }
 
