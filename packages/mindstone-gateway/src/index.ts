@@ -4170,18 +4170,6 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       });
       appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) });
     };
-    // Installing a skill changes what the agent is told on every turn, so it
-    // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    // Letting the sandbox reach a domain opens it to the internet there, so it needs the
-    // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
     try {
       if (decision === "approve") {
         // Under the admin write lock, like every config-adjacent write. A
@@ -4189,8 +4177,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // embeds, which can take minutes, and must not hold up other writes.
         // Its key is taken under the lock, so no admin ingest of it overlaps.
         const approved = await withAdminWriteLock(async () => {
-          // The permission is read again under the lock, as the config PATCH reads it: one that
-          // expired (or was taken away) while this request waited for the lock refuses it.
+          // Installing a skill changes what the agent is told on every turn (#104), and letting the
+          // sandbox reach a domain opens it to the internet there (#220): both need the
+          // advanced-settings permission, as their settings pages do. Read here, under the lock, as
+          // the config PATCH reads it, so one that expires while the request waits refuses it.
           const kindNow = store.get(approvalMatch[1]!)?.kind;
           if ((kindNow === "skill_install" || kindNow === "sandbox_egress") && !readAdminPermissions(paths.dataDir).advancedSettings) {
             return { needsAdvanced: kindNow } as const;
