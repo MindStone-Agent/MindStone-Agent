@@ -484,13 +484,15 @@ function modelReturnedNoText(body: unknown): boolean {
   return modelCallFailed(body) && (body as { reason?: unknown }).reason === MODEL_NO_TEXT_REASON;
 }
 
-/** True when a model's result carries nothing a reply could be made of: no text, and no content parts. */
-function resultIsEmpty(result: { text?: string; content?: unknown }): boolean {
-  if (typeof result.text === "string" && result.text.trim()) return false;
-  const content = result.content;
-  if (content === undefined || content === null) return true;
-  if (typeof content === "string") return !content.trim();
-  return Array.isArray(content) && content.length === 0;
+/** True when a model's result has no text a reply could be made of. (No provider returns `content`; a reply is its text.) */
+function resultIsEmpty(result: { text?: string }): boolean {
+  return !result.text?.trim();
+}
+
+/** The stop reason of a result whose `raw` is the model's message (the `pi` routing mode), when it gives one. */
+function resultStopReason(result: { raw?: unknown }): string | undefined {
+  const stopReason = (result.raw as { stopReason?: unknown } | null | undefined)?.stopReason;
+  return typeof stopReason === "string" ? stopReason : undefined;
 }
 
 /**
@@ -513,7 +515,8 @@ function routingFailureMessage(body: unknown, audience: RouteAudience): string {
 function failureBodyForAudience(body: unknown, audience: RouteAudience): Record<string, unknown> {
   const record = body as Record<string, unknown>;
   if (audience === "owner") return record;
-  const { entry: _entry, ...rest } = record;
+  // `reason` (no_text, #260) says what kind of failure it was: the owner's, like the failure's own text.
+  const { entry: _entry, reason: _reason, ...rest } = record;
   return { ...rest, error: routingFailureMessage(body, audience) };
 }
 
@@ -2226,9 +2229,9 @@ async function runConfiguredRouteUncounted(input: {
 
     // A model that finished and returned nothing gave no answer (#260): a failed turn, as when its call
     // failed (#147), so nothing empty is stored. The Pi session decides for itself (it knows a turn
-    // that ended on a tool call from one that ended on nothing); this is every other provider.
+    // that called a tool from one that called none); this is every other provider.
     // (A run that was stopped is not this: whatever it returns, its model was not left to finish.)
-    if (provider.id !== "pi-session" && !run.abortController.signal.aborted && resultIsEmpty(route.result)) throw new PiSessionModelNoTextError();
+    if (provider.id !== "pi-session" && !run.abortController.signal.aborted && resultIsEmpty(route.result)) throw new PiSessionModelNoTextError(resultStopReason(route.result));
 
     // The persona that should answer didn't load: said, as in a CLI chat,
     // and the turn ran with no skills and no KBs (#142 review).

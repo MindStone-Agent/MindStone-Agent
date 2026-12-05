@@ -201,7 +201,7 @@ require("http").createServer((req, res) => {
     let body = {}; try { body = JSON.parse(raw); } catch {}
     const messages = Array.isArray(body.messages) ? body.messages : [];
     const afterTool = messages.some((m) => m.role === "tool");
-    fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ stream: body.stream === true, afterTool, roles: messages.filter((m) => m.role === "user" || m.role === "assistant").map((m) => m.role) }) + "\n");
+    fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ stream: body.stream === true, afterTool, roles: messages.filter((m) => m.role === "user" || m.role === "assistant").map((m) => m.role), tools: messages.filter((m) => m.role === "tool").length }) + "\n");
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     if (flag("always-500")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN, sent Authorization: Bearer tokABC123def456GHI789" } })); return; }
     if (flag("fail-once") && !fs.existsSync(process.env.STUB_FLAGS + "/failed-once")) { fs.writeFileSync(process.env.STUB_FLAGS + "/failed-once", ""); res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN, sent Authorization: Bearer tokABC123def456GHI789" } })); return; }
@@ -212,6 +212,11 @@ require("http").createServer((req, res) => {
     // A call that ends normally with nothing a person could read: only whitespace, or only reasoning.
     if (flag("empty-space")) { res.write(chunk({ content: " \n  " }, null)); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     if (flag("empty-thinking")) { res.write(chunk({ reasoning_content: "THINKING-ONLY-SENTINEL, kept to itself." }, null)); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // A turn whose only output is a tool call: the first call is a read with no text, and the call after the tool result ends with nothing.
+    if (flag("tool-then-empty") && !afterTool) { res.write(chunk({ tool_calls: [{ index: 0, id: "call_7", type: "function", function: { name: "read", arguments: JSON.stringify({ path: process.env.WORK + "/note.txt" }) } }] }, null)); res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return; }
+    if (flag("tool-then-empty")) { res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // A call that says it ends on tool calls and carries none, and no text.
+    if (flag("toolfinish-empty")) { res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return; }
     // A reply that is a proposal block and nothing else.
     if (flag("proposal-only")) { await say(PROPOSAL, 9, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     if (flag("spaced")) {
@@ -545,6 +550,67 @@ if (r.text !== process.env.APPROVALS_NOTE) bad.push("a streamed reply that is on
 if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
 ' || fail "a streamed reply that is only a proposal block"
 rm "${STUB_FLAGS}/proposal-only"
+# A turn whose only output is a tool call is not a failed turn (#260): the model calls read with no text,
+# the tool runs, and the call after the tool result ends with nothing. That turn is an empty reply, as
+# before: 200, streamed or not, for the owner and for a regular user, with no failure event.
+# toolonly NAME ROLE MESSAGES: a turn without stream in the conversation conv-toolonly-NAME.
+toolonly() { curl -s -o "${TEMP_RUNTIME}/after-toolonly-$1.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H "x-mindstone-user-role: $2" -H "x-mindstone-user-id: smoke-$2" -H "x-mindstone-conversation-id: conv-toolonly-$1" -d "{\"model\":\"mindstone/default\",\"messages\":$3}" "${URL}/v1/chat/completions"; }
+touch "${STUB_FLAGS}/tool-then-empty"
+CALLS_BEFORE="$(wc -l <"${STUB_LOG}" | tr -d ' ')"
+[[ "$(toolonly admin admin '[{"role":"user","content":"Read the note."}]')" == "200" ]] || fail "a turn whose only output is a tool call was not answered 200: $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-admin.json")"
+[[ "$(reply_content toolonly-admin)" == "" ]] || fail "a turn whose only output is a tool call was not the empty reply it was before: $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-admin.json")"
+# Control: the tool ran, in two model calls (the read, then the call after its result).
+[[ "$(tail -n +"$((CALLS_BEFORE + 1))" "${STUB_LOG}" | grep -c '"afterTool":false')" == "1" && "$(tail -n +"$((CALLS_BEFORE + 1))" "${STUB_LOG}" | grep -c '"afterTool":true')" == "1" ]] || fail "control: the tool-only turn was not one read and one call after it: $(tail -n +"$((CALLS_BEFORE + 1))" "${STUB_LOG}")"
+[[ "$(toolonly user user '[{"role":"user","content":"Read the note."}]')" == "200" ]] || fail "a regular user's turn whose only output is a tool call was not answered 200: $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-user.json")"
+stream toolonly-stream conv-toolonly-stream "Read the note."
+check toolonly-stream '
+if (r.status !== 200 || !/text\/event-stream/.test(r.type)) bad.push("not a 200 event stream: " + r.status + " " + r.type);
+if (r.text.includes("did not answer") || r.text.includes("stopped here")) bad.push("a turn whose only output is a tool call was told it failed: " + JSON.stringify(r.text));
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+if (JSON.stringify(r.notes.map((n) => n.text)) !== JSON.stringify(["Calling read\n"])) bad.push("control: the read was not named beside the reply: " + JSON.stringify(r.notes));
+' || fail "a streamed turn whose only output is a tool call"
+# The next message carries on from that turn: the tool result is in what the model is sent, once, the
+# read is not run again, and nothing is taken back (the turn stood: no failure put it up for another go).
+rm "${STUB_FLAGS}/tool-then-empty"
+touch "${STUB_FLAGS}/plain"
+TAKEN_BACK="$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log" || true)"
+CALLS_BEFORE="$(wc -l <"${STUB_LOG}" | tr -d ' ')"
+[[ "$(toolonly admin admin '[{"role":"user","content":"Read the note."},{"role":"assistant","content":""},{"role":"user","content":"And now?"}]')" == "200" ]] || fail "the message after a turn whose only output is a tool call was not answered: $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-admin.json")"
+[[ "$(reply_content toolonly-admin)" == "One plain answer, no tools." ]] || fail "the message after a turn whose only output is a tool call did not get the model's answer: $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-admin.json")"
+[[ "$(tail -n +"$((CALLS_BEFORE + 1))" "${STUB_LOG}" | wc -l | tr -d ' ')" == "1" ]] || fail "the message after a turn whose only output is a tool call took more than one model call: $(tail -n +"$((CALLS_BEFORE + 1))" "${STUB_LOG}")"
+[[ "$(tail -n 1 "${STUB_LOG}")" == *'"tools":1'* ]] || fail "after a turn whose only output is a tool call the model was not sent its tool result once: $(tail -n 1 "${STUB_LOG}")"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log" || true)" == "${TAKEN_BACK}" ]] || fail "the message after a turn whose only output is a tool call took that turn back"
+rm "${STUB_FLAGS}/plain"
+# No failure event for any of them; each has its reply stored.
+TEMP_RUNTIME="${TEMP_RUNTIME}" node -e '
+const fs = require("fs"), path = require("path");
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+walk(process.env.TEMP_RUNTIME);
+let failed = 0, replies = 0;
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+  if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+  if (typeof e.sessionKey !== "string" || !/conv-toolonly-/.test(e.sessionKey)) continue;
+  if (e.role === "assistant") replies += 1;
+  if (e.role === "event" && e.metadata && e.metadata.event === "routing_failed") failed += 1;
+}
+if (failed) { console.error(failed + " failure events for the turns whose only output is a tool call"); process.exit(1); }
+if (replies !== 4) { console.error(replies + " replies stored for the 4 answered turns in the tool-only conversations"); process.exit(1); }
+' || fail "a turn whose only output is a tool call is recorded as a failure"
+# A call that says it ends on tool calls but carries none, and no text, is a turn with no tool call: the
+# failed turn, and the owner is told the stop reason, as for any call that did not end on a plain stop.
+touch "${STUB_FLAGS}/toolfinish-empty"
+[[ "$(toolonly finish admin '[{"role":"user","content":"Say nothing."}]')" == "500" ]] || fail "a call that ended on tool calls with none and no text was answered $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-finish.json"), not with an error status"
+[[ "$(error_message after-toolonly-finish)" == "${NO_TEXT} (stop reason: toolUse)" ]] || fail "the owner was not told the model returned no text, with its stop reason: $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-finish.json")"
+[[ "$(toolonly finish-user user '[{"role":"user","content":"Say nothing."}]')" == "500" ]] || fail "a regular user's call that ended on tool calls with none was not an error status"
+[[ "$(error_message after-toolonly-finish-user)" == "the model did not answer: its provider returned an error" ]] || fail "a regular user was told more than that the model did not answer: $(head -c 300 "${TEMP_RUNTIME}/after-toolonly-finish-user.json")"
+rm "${STUB_FLAGS}/toolfinish-empty"
+# A scoped run's failure body carries neither the failure's text nor its kind (reason); the owner's carries both.
+touch "${STUB_FLAGS}/empty-stop"
+curl -s -o "${TEMP_RUNTIME}/empty-tenant-reason.json" -X POST -H 'content-type: application/json' -d '{"input":"Say nothing.","tenantId":"acme","userId":"u4"}' "${URL}/agents/default/runs"
+if grep -q '"reason"' "${TEMP_RUNTIME}/empty-tenant-reason.json"; then fail "a tenant run's failure body carries the failure's reason: $(head -c 400 "${TEMP_RUNTIME}/empty-tenant-reason.json")"; fi
+curl -s -o "${TEMP_RUNTIME}/empty-owner-reason.json" -X POST -H 'content-type: application/json' -d '{"input":"Say nothing."}' "${URL}/agents/default/runs"
+grep -q '"reason": \?"no_text"' "${TEMP_RUNTIME}/empty-owner-reason.json" || fail "control: an owner run's failure body has no reason no_text: $(head -c 400 "${TEMP_RUNTIME}/empty-owner-reason.json")"
+rm "${STUB_FLAGS}/empty-stop"
 # A first attempt the provider failed and a retry that answered: the reply is a 200, and its provider
 # diagnostics (which hold what the provider said, and the session file's path) go to the owner only,
 # with credentials masked. A regular user and a scoped run get the reply without them.
@@ -611,4 +677,4 @@ STORED="$(stored)"
 [[ "${STORED}" == "${EXPECTED}" ]] || fail "after a retried model call the stored reply is not what was streamed (the broken-off text was kept?): $(printf '%s' "${STORED}" | head -c 400)"
 rm "${STUB_FLAGS}/break-once"
 
-echo "PASS: a streamed reply arrives as it is written; text before a tool call is shown and kept; a proposal block is never shown; what is shown is what is stored; whitespace at the ends is not shown; line breaks sent as their own deltas are kept; a failure part way keeps the text, says so, and stores the text; a retried model call is not shown twice, and one that says something else follows the broken-off text; a model that never answers says the reply stopped; a model that finishes with no text is a failed turn with nothing stored, and the conversation goes on; a reply that is only a proposal block is the Approvals line; without stream the answer is JSON"
+echo "PASS: a streamed reply arrives as it is written; text before a tool call is shown and kept; a proposal block is never shown; what is shown is what is stored; whitespace at the ends is not shown; line breaks sent as their own deltas are kept; a failure part way keeps the text, says so, and stores the text; a retried model call is not shown twice, and one that says something else follows the broken-off text; a model that never answers says the reply stopped; a model that finishes with no text is a failed turn with nothing stored, and the conversation goes on; a turn whose only output is a tool call is still an empty reply and the next message carries on from it; a call that ends on tool calls with none is a failed turn whose stop reason the owner is told; a scoped run is not sent the failure reason; a reply that is only a proposal block is the Approvals line; without stream the answer is JSON"
