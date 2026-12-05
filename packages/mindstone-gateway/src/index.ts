@@ -1630,6 +1630,8 @@ export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone 
 export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
+/** Parts that are neither the message's text nor an attachment: dropped (a refusal reads as its own text). */
+const DROPPED_PART_TYPES = new Set(["reasoning", "reasoning_text", "summary_text", "think", "thinking", "redacted_thinking"]);
 
 /** A content part's text: its own for a text part, else the note for what it is; undefined for nothing. */
 function partText(part: unknown): string | undefined {
@@ -1637,6 +1639,8 @@ function partText(part: unknown): string | undefined {
   if (typeof part !== "object" || part === null) return undefined;
   const record = part as Record<string, unknown>;
   if (TEXT_PART_TYPES.has(String(record.type))) return typeof record.text === "string" ? record.text : undefined;
+  if (record.type === "refusal") return typeof record.refusal === "string" ? record.refusal : undefined;
+  if (DROPPED_PART_TYPES.has(String(record.type))) return undefined;
   if (record.type === "image_url" || record.type === "input_image") return IMAGE_NOT_READ_NOTE;
   return typeof record.type === "string" ? ATTACHMENT_NOT_READ_NOTE : undefined;
 }
@@ -1648,23 +1652,25 @@ function partText(part: unknown): string | undefined {
  * toward the prompt window. Only text is kept, rather than a list of what to strip.
  */
 export function transcriptContentWithoutAttachmentData(content: unknown): unknown {
-  if (!Array.isArray(content)) return content;
-  return content.flatMap((part) => {
+  if (content === null || content === undefined || typeof content === "string") return content;
+  // A lone part (not valid OpenAI, but sent) is judged as a one-part list, so its data is never kept.
+  const parts = Array.isArray(content) ? content : [content];
+  return parts.flatMap((part): unknown[] => {
     if (typeof part === "string") return [part];
     if (typeof part !== "object" || part === null) return [];
-    if (TEXT_PART_TYPES.has(String((part as Record<string, unknown>).type))) return [part];
-    const note = partText(part);
-    return note === undefined ? [] : [{ type: "text", text: note }];
+    const record = part as Record<string, unknown>;
+    // A text part keeps only its type and text: any other field it carries is not stored.
+    if (TEXT_PART_TYPES.has(String(record.type))) return typeof record.text === "string" ? [{ type: record.type, text: record.text }] : [];
+    const text = partText(part);
+    return text === undefined ? [] : [{ type: "text", text }];
   });
 }
 
 function transcriptTextFromOpenAiContent(content: unknown): string | undefined {
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const parts = content.map(partText).filter((part): part is string => Boolean(part));
-    return parts.length > 0 ? parts.join("\n") : undefined;
-  }
-  return undefined;
+  if (content === null || content === undefined) return undefined;
+  const parts = (Array.isArray(content) ? content : [content]).map(partText).filter((part): part is string => Boolean(part));
+  return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
 /** Session key for one MindStone Console conversation (#38). */
