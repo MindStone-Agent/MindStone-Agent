@@ -137,11 +137,12 @@ reply = await chat("admin", "d3b", "P-FOUR");
 measured = overlap("C-SLOW");
 if (reply !== "P-FOUR-DONE" || measured.spans !== 4 || measured.most !== 1) fail(`3: with maxConcurrent 1, four delegations should run one at a time and all answer: ${reply} ${JSON.stringify(measured)}`);
 // 12. The gateway-wide limit applies within a turn's own.
+// Two turns at once, each allowed four: the limit is the gateway's, across them.
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
 setDelegation({ maxConcurrentTotal: 2 });
-reply = await chat("admin", "d3c", "P-FOUR");
+const [r12a, r12b] = await Promise.all([chat("admin", "d3c", "P-FOUR"), chat("admin", "d3d", "P-FOUR")]);
 measured = overlap("C-SLOW");
-if (reply !== "P-FOUR-DONE" || measured.spans !== 4 || measured.most !== 2) fail(`12: with maxConcurrentTotal 2, at most two children should run at once: ${reply} ${JSON.stringify(measured)}`);
+if (r12a !== "P-FOUR-DONE" || r12b !== "P-FOUR-DONE" || measured.spans !== 8 || measured.most !== 2) fail(`12: with maxConcurrentTotal 2, at most two children should run at once across two turns: ${r12a} ${r12b} ${JSON.stringify(measured)}`);
 setDelegation(undefined);
 
 // 4. A child's proposal records nothing.
@@ -240,7 +241,21 @@ setConfig((c) => { c.personas = { routes: [{ sourceSubstrate: "openai", personaI
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
 await chat("admin", "d11b", "P-ONE");
 const failedChild = asked("C-ECHO please answer")[0];
-if (failedChild && (has(failedChild, "The alpha-skill sentinel") || has(failedChild, "The beta-skill sentinel"))) fail("11: a parent whose persona failed to load gave its child skills: " + JSON.stringify(failedChild.sentinels));
+if (!failedChild) fail("11: control: the child of a parent whose persona failed to load was never asked");
+if (has(failedChild, "The alpha-skill sentinel") || has(failedChild, "The beta-skill sentinel")) fail("11: a parent whose persona failed to load gave its child skills: " + JSON.stringify(failedChild.sentinels));
+// A workflow step narrows the parent to alpha-skill; the child's task matches no step. The child keeps
+// exactly its parent's skills: it never works its own out again (which would give it both).
+write(`${data}/personas/wide/PERSONA.md`, "# wide\n\nPersona sentinel PERSONA-WIDE.\n");
+write(`${data}/personas/wide/skills.json`, JSON.stringify(["alpha-skill", "beta-skill"]));
+write(`${data}/workflows/narrowing/workflow.json`, JSON.stringify({ name: "Narrowing", version: "0.1.0", steps: [{ id: "only-alpha", kind: "route", when: { messagePrefix: "P-ONE" }, personaId: "wide", skills: ["alpha-skill"] }] }));
+setConfig((c) => { delete c.personas; c.workflows = { active: "narrowing" }; });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+await chat("admin", "d11e", "P-ONE");
+const stepParent = asked("P-ONE")[0];
+const stepChild = asked("C-ECHO please answer")[0];
+if (!has(stepParent, "The alpha-skill sentinel") || has(stepParent, "The beta-skill sentinel")) fail("11: control: the workflow step should narrow the parent to alpha-skill: " + JSON.stringify(stepParent?.sentinels));
+if (!stepChild || has(stepChild, "The beta-skill sentinel")) fail("11: the child got a skill its parent's workflow step had taken away: " + JSON.stringify(stepChild?.sentinels));
+setConfig((c) => { delete c.workflows; });
 setConfig((c) => { delete c.personas; c.routing.pi.noSkills = true; });
 // The status line says "Asked" only when someone was asked.
 const noTool = await chat("user", "d11c", "P-ONE", { stream: true });

@@ -87,10 +87,18 @@ export function delegateAgentsForTurn(
   const delegation = routing?.delegation;
   if (delegation?.enabled === false) return [];
   if (audience !== "owner" && delegation?.nonOwner !== true) return [];
-  const listed = Array.isArray(delegation?.agents) && delegation.agents.every((id) => typeof id === "string") ? new Set(delegation.agents) : undefined;
+  // A list that isn't a list of names allows only `default` (as routing.nonOwnerAgents does): it fails closed.
+  const rawAgents: unknown = delegation?.agents;
+  const listed = rawAgents === undefined
+    ? undefined
+    : new Set(Array.isArray(rawAgents) && rawAgents.every((id) => typeof id === "string") ? rawAgents as string[] : ["default"]);
   const configured = configuredAgentIds(config);
   if (audience === "owner") return configured.filter((id) => !listed || listed.has(id));
-  return configured.filter((id) => (id === turnAgentId || listed?.has(id) === true) && mayAddress(config, id, audience));
+  // The agent the turn runs as is always one it may hand a task to. Others: those listed, and for a
+  // Console user only those it may address. An App Engine (tenant) run isn't limited by
+  // routing.nonOwnerAgents (its agent is the one in its URL), only by the list.
+  const others = configured.filter((id) => id !== turnAgentId && listed?.has(id) === true && (audience === "tenant" || mayAddress(config, id, audience)));
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(turnAgentId) ? [turnAgentId, ...others] : others;
 }
 
 /**

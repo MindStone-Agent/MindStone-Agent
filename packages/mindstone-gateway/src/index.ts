@@ -518,31 +518,6 @@ function isDelegateChildRun(metadata: Record<string, unknown> | undefined): bool
   return metadata?.[DELEGATE_CHILD_METADATA_KEY] === DELEGATE_CHILD_TOKEN;
 }
 
-/** A list narrowed by a ceiling: absent means everything, so the stricter of the two wins. */
-function narrowedList(own: string[] | undefined, ceiling: string[] | undefined): string[] | undefined {
-  if (ceiling === undefined) return own;
-  if (own === undefined) return [...ceiling];
-  const allowed = new Set(ceiling);
-  return own.filter((id) => allowed.has(id));
-}
-
-/** A child's components, never wider than its parent's (#177). Without bounds, as they were. */
-function boundTurnComponents(own: MindStoneTurnComponents, bounds: MindStoneTurnComponents | undefined): MindStoneTurnComponents {
-  if (!bounds) return own;
-  if (bounds.loadFailed) return { ...own, skills: [], globalKnowledgebases: [], privateKnowledgebases: undefined, loadFailed: true };
-  const skills = narrowedList(own.skills, bounds.skills);
-  const globalKnowledgebases = narrowedList(own.globalKnowledgebases, bounds.globalKnowledgebases);
-  const stepKnowledgebases = narrowedList(own.stepKnowledgebases, bounds.stepKnowledgebases);
-  const privateKnowledgebases = own.privateKnowledgebases && bounds.privateKnowledgebases?.personaId === own.privateKnowledgebases.personaId ? own.privateKnowledgebases : undefined;
-  return {
-    ...own,
-    ...(skills !== undefined ? { skills } : {}),
-    ...(globalKnowledgebases !== undefined ? { globalKnowledgebases } : {}),
-    ...(stepKnowledgebases !== undefined ? { stepKnowledgebases } : {}),
-    privateKnowledgebases,
-  };
-}
-
 /** A delegated agent's reply with its proposal blocks taken out, and nothing recorded (#177). */
 function stripChildProposals(text: string, content: unknown, repeatedBlocksOnce: boolean): { text: string; content: unknown; events: TranscriptEntry[]; proposals: never[]; dropped: boolean } {
   const extracted = extractActionProposals(text, { repeatedBlocksOnce });
@@ -607,7 +582,7 @@ async function runDelegateChild(input: {
       config: parent.config,
       configPath: parent.configPath,
       // The asking turn's persona answers the child (a persona that failed to load fails the child
-      // closed too), and the child's skills and knowledge bases are capped at its parent's.
+      // closed too), and the child has exactly its parent's skills and knowledge bases.
       ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}),
       componentBounds: parent.components,
       metadata: { [DELEGATE_CHILD_METADATA_KEY]: DELEGATE_CHILD_TOKEN },
@@ -2209,8 +2184,8 @@ async function runConfiguredRouteUncounted(input: {
   /** The first-activation identity-formation prompt, for an owner's first turn (#102). */
   identityFormation?: MindStoneIdentityFormationPrompt;
   /**
-   * A delegated child's ceiling (#177): the asking turn's skills and knowledge bases. The child's own
-   * are narrowed to them, never widened. Set only by the gateway, for a child.
+   * A delegated child's components (#177): exactly the asking turn's skills and knowledge bases, used
+   * as they are. Set only by the gateway, for a child.
    */
   componentBounds?: MindStoneTurnComponents;
 }): Promise<{
@@ -2304,12 +2279,14 @@ async function runConfiguredRouteUncounted(input: {
           sourceSubstrate: source?.substrate,
         });
     // The answering persona's skills and knowledge bases (#125).
-    const turnComponents = boundTurnComponents(resolveTurnComponents({
+    // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
+    // step from the task's words, so nothing is worked out again for it.
+    const turnComponents = input.componentBounds ?? resolveTurnComponents({
       persona: personaResult.persona,
       failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
       decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
       privateAllowed: privateKnowledgebasesAllowed(input.audience),
-    }), input.componentBounds);
+    });
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
     const delegateAgents = delegateChild ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);

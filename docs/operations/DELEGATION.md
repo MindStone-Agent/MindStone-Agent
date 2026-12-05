@@ -23,7 +23,7 @@ A child that fails is a tool result too, never a failed turn: `<agent> did not a
 One turn of the named agent, run through the gateway's own route:
 
 - **Model and identity:** the named agent's (its `defaultModel`, else `routing.defaultModel`, and its own identity files).
-- **Persona:** the asking turn's. Personas come from routing rules, not from agents, so the child answers with the persona its parent answered with, and a persona that failed to load fails the child closed too. The child's skills and knowledge bases are capped at its parent's: it can have fewer, never more.
+- **Persona:** the asking turn's. Personas come from routing rules, not from agents, so the child answers with the persona its parent answered with, and a persona that failed to load fails the child closed too. The child has exactly its parent's skills and knowledge bases, as the parent's turn worked them out (its persona and workflow step); nothing is worked out again from the task's words.
 - **Audience, tools and scope:** exactly the parent turn's. A child of a Console user's turn is a Console user's turn; a child of a tenant run keeps that run's scope. It never has a tool, memory or recall its parent turn didn't have: there is no per-agent tool setting, so a child's tools are its parent's.
 - **No delegate tool:** a child can't delegate (depth 1).
 - **Its own session:** `<parent session key>:mindstone-delegate:<id>-<agent>`, inside the parent's key, so it keeps the parent's user and scope. Its transcript is kept and attributed to that agent.
@@ -37,7 +37,7 @@ One turn of the named agent, run through the gateway's own route:
 |---|---|---|
 | `enabled` | on | `false` turns delegation off. |
 | `agents` | every configured agent | The agents the owner can name (`default` is always configured). For a non-owner turn: the agents besides its own it can name. |
-| `nonOwner` | off | Non-owner and tenant turns may delegate too: to the agent the turn runs as, and to those in `agents`, only those they may address (`routing.nonOwnerAgents`). A connector's sender never picks an agent, so with no `agents` such a turn can only hand a task to its own agent. |
+| `nonOwner` | off | Non-owner and tenant turns may delegate too: always to the agent the turn runs as, and to those in `agents`. A Console user's turn names only agents it may address (`routing.nonOwnerAgents`); an App Engine run isn't limited by that list, as elsewhere. A connector's sender never picks an agent, so with no `agents` such a turn can only hand a task to its own agent. A value of `agents` that isn't a list of names allows only `default`. |
 | `maxConcurrent` | 4 | Children running at once for one turn (1 to 16). |
 | `maxConcurrentTotal` | 8 | Children running at once across the whole gateway, whatever turn asked (1 to 64). |
 | `maxPerTurn` | 8 | Children one turn may start (1 to 64). |
