@@ -155,6 +155,14 @@ expect "$(chat user mindstone/research d2)" BETA-ANSWERED "with an empty list, a
 expect "$(chat admin mindstone/research d3)" ALPHA-ANSWERED "the owner is not limited by the list"
 [[ "$(models user)" != *'"mindstone/research"'* && "$(models user)" == *'"mindstone/default"'* ]] || { echo "a non-owner's model list should hold the default agent and not the research agent: $(models user)" >&2; exit 1; }
 [[ "$(models admin)" == *'"mindstone/research"'* && "$(models)" == *'"mindstone/research"'* ]] || { echo "the owner's model list should hold every agent" >&2; exit 1; }
+# #284: every listed model carries the client context size (room to send; the gateway keeps the
+# conversation) and zero pricing, so the Console builds its budget from them instead of guessing 32,000.
+models admin | node -e '
+const list = JSON.parse(require("fs").readFileSync(0, "utf8")).data;
+const bad = list.filter((m) => m.context_length !== 1000000 || m.pricing?.prompt !== "0" || m.pricing?.completion !== "0");
+if (list.length < 2 || bad.length) { console.error("every model should list context_length 1000000 and zero pricing: " + JSON.stringify(list)); process.exit(1); }
+' || exit 1
+models user | node -e 'const l = JSON.parse(require("fs").readFileSync(0, "utf8")).data; if (!l.length || l.some((m) => m.context_length !== 1000000)) { console.error("a non-owner model list should carry context sizes too: " + JSON.stringify(l)); process.exit(1); }' || exit 1
 # The same on the other doors: a streamed chat, the Responses API; and by role: blank or unknown is a regular user, admin in any case is the owner.
 as_user() { curl -s -X POST -H "Authorization: Bearer model-selection-smoke-token" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H "x-mindstone-conversation-id: $1" -d "$2" "${BASE}$3"; }
 expect "$(as_user d2s '{"model":"mindstone/research","stream":true,"messages":[{"role":"user","content":"which model answers?"}]}' /v1/chat/completions)" BETA-ANSWERED "a streamed non-owner chat naming the research agent should get the default agent"

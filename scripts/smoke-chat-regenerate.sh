@@ -87,6 +87,11 @@ is("said to be the first message, with a history: the saying changes nothing", t
 is("said to be the first message, the whole conversation sent: nothing taken back", turnsTakenBack(stored, stored, [U("four")], { firstMessage: true }), undefined);
 is("said to be the first message, nothing stored", turnsTakenBack(undefined, [], [U("one")], { firstMessage: true }), undefined);
 is("said to be the first message, a history that is not the path's start", turnsTakenBack(stored, [U("other"), A("x")], [U("two, edited")], { firstMessage: true }), undefined);
+// #252: a caller that sends whole conversations trims long ones, so with no history even the first message's text proves nothing without the no-parent id.
+is("whole conversations, no history, the first message's text, not said to be the first", turnsTakenBack(stored, [], [U("one")], { wholeConversation: true }), undefined);
+is("whole conversations, no history, another message, not said to be the first", turnsTakenBack(stored, [], [U("four")], { wholeConversation: true }), undefined);
+is("whole conversations, no history, the first message's text, said to be the first (its reply regenerated)", turnsTakenBack(stored, [], [U("one")], { wholeConversation: true, firstMessage: true }), { kept: [], dropped: [h("one"), h("two"), h("three")] });
+is("whole conversations, with a history: the rule for a history is unchanged", turnsTakenBack(stored, stored.slice(0, 4), [U("three")], { wholeConversation: true }), { kept: [h("one"), h("two")], dropped: [h("three")] });
 is("a window trimmed to the last reply", turnsTakenBack(stored, [A("r3")], [U("four")]), undefined);
 is("a window trimmed to the last two turns", turnsTakenBack(stored, stored.slice(2), [U("four")]), undefined);
 is("the same user messages with a reply in other words", turnsTakenBack(stored, [U("one"), A("r1 reworded"), U("two"), A("r2")], [U("three")]), undefined);
@@ -263,7 +268,8 @@ async function turn(label, conversation, messages, options = {}) {
   const headers = { "content-type": "application/json", "x-mindstone-user-id": options.user ?? "smoke-admin", "x-mindstone-user-role": options.role ?? "admin" };
   if (conversation) headers["x-mindstone-conversation-id"] = conversation;
   if (options.history) headers["x-mindstone-history"] = options.history;
-  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
+  if (options.parent) headers["x-mindstone-parent-message-id"] = options.parent;
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: options.model ?? "mindstone/default", messages, ...(options.metadata ? { metadata: options.metadata } : {}) }), signal: options.signal ?? AbortSignal.timeout(120000) });
   const body = await response.json().catch(() => ({}));
   if (response.status !== 200 && !options.mayFail) fail(label + ": status " + response.status + " " + JSON.stringify(body).slice(0, 300));
   const saw = JSON.parse(fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").at(-1));
@@ -363,30 +369,184 @@ expect("an edited first message is added when the caller does not say it is the 
 // The Console says its requests always hold the whole conversation (x-mindstone-history: full), so its
 // request with no history is the first message edited (#248). Any other value says nothing.
 const FULL = "full";
+// The Console's parent for a conversation's first message (LibreChat's Constants.NO_PARENT), sent as
+// x-mindstone-parent-message-id from {{LIBRECHAT_BODY_USERPARENTMESSAGEID}}: the parent its client gave the user message (#252).
+const ROOT = "00000000-0000-0000-0000-000000000000";
+const FIRST = { history: FULL, parent: ROOT };
 const g1 = U("Name a metal.");
-t = await turn("first", "conv-g", [g1], { history: FULL });
+t = await turn("first", "conv-g", [g1], FIRST);
 // Any other value of the header says nothing: the message is added.
 for (const [n, other] of ["Full", "partial", "true"].entries()) {
   t = await turn("first", "conv-g2-" + n, [U("Name a gas.")], { history: other });
   const g2a = A(t.reply);
-  t = await turn("no history, a header that is not the word", "conv-g2-" + n, [U("Name a tree.")], { history: other });
+  // With the first message's parent too: the history header must still be the word.
+  t = await turn("no history, a header that is not the word", "conv-g2-" + n, [U("Name a tree.")], { history: other, parent: ROOT });
   expect("a header that is not \"full\" (" + other + ") leaves the message added", t.saw, [U("Name a gas."), g2a, U("Name a tree.")]);
 }
-t = await turn("edited first message, whole conversations", "conv-g", [U("Name a river.")], { history: FULL });
+t = await turn("edited first message, whole conversations", "conv-g", [U("Name a river.")], FIRST);
 expect("an edited first message of a one-turn conversation: the new message alone", t.saw, [U("Name a river.")]);
 // The path record followed it: regenerating that reply takes one turn back, not the old conversation.
-t = await turn("regenerate after an edited first message", "conv-g", [U("Name a river.")], { history: FULL });
+t = await turn("regenerate after an edited first message", "conv-g", [U("Name a river.")], FIRST);
 expect("a regenerate after an edited first message: the message alone", t.saw, [U("Name a river.")]);
 // The same in a longer conversation: every turn after the first goes with it.
 const hHeld = [];
 for (const text of ["Name a bird.", "And a fish."]) { hHeld.push(U(text)); t = await turn("conv-h setup", "conv-h", [...hHeld]); hHeld.push(A(t.reply)); }
-t = await turn("edited first message of two turns", "conv-h", [U("Name a mammal.")], { history: FULL });
+t = await turn("edited first message of two turns", "conv-h", [U("Name a mammal.")], FIRST);
 expect("an edited first message of a two-turn conversation: the new message alone", t.saw, [U("Name a mammal.")]);
 const h1a = A(t.reply);
 t = await turn("the turn after the edited first message", "conv-h", [U("Name a mammal."), h1a, U("And a reptile.")]);
 expect("after an edited first message the conversation goes on from it", t.saw, [U("Name a mammal."), h1a, U("And a reptile.")]);
 t = await turn("regenerate the turn after the edited first message", "conv-h", [U("Name a mammal."), h1a, U("And a reptile.")], { history: FULL });
 expect("the record followed the edited first message: a regenerate sees the turn once", t.saw, [U("Name a mammal."), h1a, U("And a reptile.")]);
+
+// #252: the Console trims a long conversation to its context budget, newest messages first. A large
+// newest message can leave it sending that message alone, with the whole-conversation header; its
+// parent is the previous reply, not the root. The session keeps every turn.
+{
+  const held = [];
+  for (let i = 1; i <= 6; i += 1) { held.push(U(`Turn ${i}: remember the number ${i * 7}.`)); const r = await turn("conv-trim252 setup", "conv-trim252", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const pasted = U("Here is a long document to summarise:\n" + "lorem ipsum dolor sit amet ".repeat(4000).trimEnd());
+  t = await turn("a long conversation trimmed to its newest message", "conv-trim252", [pasted], { history: FULL, parent: "msg-6-reply" });
+  expect("trimmed to the newest message (its parent the previous reply): the session keeps every turn", t.saw, [...held, pasted]);
+  held.push(pasted, A(t.reply));
+  // The same without the parent header (an older Console, or a Console path that has no parent to send:
+  // it sends the header empty) or with any other value: kept.
+  for (const [label, options] of [["no parent header", { history: FULL }], ["a value that is not an id", { history: FULL, parent: "{{LIBRECHAT_BODY_USERPARENTMESSAGEID}}" }], ["a look-alike of the root", { history: FULL, parent: ROOT.toUpperCase().replace(/0/g, "O") }]]) {
+    const next = U("And one more: " + label + ".");
+    t = await turn("trimmed, " + label, "conv-trim252", [next], options);
+    expect("trimmed to the newest message, " + label + ": the session keeps every turn", t.saw, [...held, next]);
+    held.push(next, A(t.reply));
+  }
+  // Once a trimmed window is what the gateway last answered, an edit of the first message (the root
+  // parent) is added, not taken back: the recorded path no longer matches the session's turns, and the
+  // session check refuses (known limit, as on main for any trimmed conversation). Nothing is lost.
+  const edited = U("Turn 1, edited: remember 99.");
+  t = await turn("edited first message after trimming", "conv-trim252", [edited], FIRST);
+  expect("an edited first message after a trimmed turn is added, never a wipe", t.saw, [...held, edited]);
+}
+
+// #252: the first message's own text, sent alone late in a conversation whose recorded path still starts
+// with it (a large first paste sent again, or a later message edited to it, and trimmed to itself). It is
+// the path's first message again, but its parent is a reply, or there is no parent header: a Console
+// that sends whole conversations says nothing by an empty history, so the session keeps every turn.
+for (const [label, options] of [["a reply as its parent", { history: FULL, parent: "msg-3-reply" }], ["no parent header", { history: FULL }]]) {
+  const conversation = "conv-first-again-" + label.replace(/ /g, "-");
+  const held = [];
+  for (let i = 1; i <= 3; i += 1) { held.push(U(i === 1 ? "A large first paste: " + "alpha beta gamma ".repeat(200).trimEnd() : `Turn ${i}.`)); const r = await turn(conversation + " setup", conversation, [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const again = U(held[0].content);
+  t = await turn("the first message's text alone, " + label, conversation, [again], options);
+  expect("the first message's text sent alone, " + label + ": the session keeps every turn", t.saw, [...held, again]);
+}
+// Control: the same text with the root parent (its reply regenerated) takes the turns back.
+{
+  const held = [];
+  for (let i = 1; i <= 3; i += 1) { held.push(U(i === 1 ? "First, to regenerate." : `Turn ${i}.`)); const r = await turn("conv-first-root setup", "conv-first-root", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  t = await turn("the first reply regenerated, the root parent", "conv-first-root", [U("First, to regenerate.")], FIRST);
+  expect("the first reply regenerated (the root parent): the first message alone", t.saw, [U("First, to regenerate.")]);
+}
+
+// Images (the Console sends them inline, every earlier one again with each turn, often over 1 MiB in
+// all). Until the gateway reads images, an image part reads as a fixed note: the turn is answered, the
+// model is told an image was there, and a regenerate of the image turn carries the same note.
+{
+  // The stub model doesn't read images and no vision model is set, so the model is told the image can't
+  // be seen (#228); the transcript stores the plain note.
+  const NOTE = "[An image was attached here, but the model answering can't see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or set a vision model in the Console: MindStone settings, the routing section, \"visionModel\", for example \"provider/model\".]";
+  const png = "data:image/png;base64," + Buffer.alloc(1_200_000, 7).toString("base64");
+  const withImage = (text) => ({ role: "user", content: [...(text ? [{ type: "text", text }] : []), { type: "image_url", image_url: { url: png, detail: "auto" } }] });
+  const sawAs = (text) => U(text ? text + "\n" + NOTE : NOTE);
+  const first = withImage("What is in this screenshot?");
+  t = await turn("a turn with a screenshot over 1 MiB", "conv-img", [first], { history: FULL, parent: ROOT });
+  if (t.status !== 200) fail("a turn with a large image was not answered: " + t.status);
+  expect("a turn with an image: the model is told an image was there", t.saw, [sawAs("What is in this screenshot?")]);
+  const held = [first, A(t.reply)];
+  const second = U("And what colour is it?");
+  t = await turn("the turn after an image (the image sent again)", "conv-img", [...held, second], { history: FULL, parent: "msg-img-1" });
+  expect("the turn after an image: the session goes on, nothing taken back", t.saw, [sawAs("What is in this screenshot?"), A(held[1].content), second]);
+  held.push(second, A(t.reply));
+  const onlyImage = withImage("");
+  t = await turn("a turn that is only an image", "conv-img", [...held, onlyImage], { history: FULL, parent: "msg-img-2" });
+  if (t.status !== 200) fail("a turn that is only an image was not answered: " + t.status);
+  if (t.saw.at(-1) !== "user:" + NOTE) fail("a turn that is only an image does not read as the note: " + JSON.stringify(t.saw.at(-1)).slice(0, 300));
+  // A regenerate of the image turn: the history up to its reply's parent, the same image again.
+  t = await turn("a regenerate of the image-only turn", "conv-img", [...held, onlyImage], { history: FULL, parent: "msg-img-2" });
+  expect("a regenerate of an image turn: taken back and sent again with its image's note, once", t.saw, [sawAs("What is in this screenshot?"), A(held[1].content), held[2], A(held[3].content), sawAs("")]);
+  // The Console with resendFiles off sends an earlier message again as its text alone, without the
+  // attachment. It still matches the conversation's path and the session, so a later regenerate is taken back.
+  {
+    const img = withImage("Look at this chart.");
+    t = await turn("resend off: an image turn", "conv-rf", [img], { history: FULL, parent: ROOT });
+    const a1 = A(t.reply);
+    const textOnly = U("Look at this chart.");
+    const q2 = U("Second question.");
+    t = await turn("resend off: the next turn, the image not sent again", "conv-rf", [textOnly, a1, q2], { history: FULL, parent: "rf-1" });
+    expect("resend off: the next turn adds, nothing taken back", t.saw, [sawAs("Look at this chart."), a1, q2]);
+    t = await turn("resend off: a regenerate after an image turn", "conv-rf", [textOnly, a1, q2], { history: FULL, parent: "rf-1" });
+    expect("resend off: a regenerate after an image turn is taken back and asked once", t.saw, [sawAs("Look at this chart."), a1, q2]);
+  }
+  // A text file: the Console puts its text in front of the message (resendFiles 'text' sends it again
+  // with every later turn). The message then reads the same each time, so a regenerate is taken back.
+  // Sent without that text, the message would not match the session copy and nothing would be taken back.
+  // This pins the gateway's half; whether the Console sends the text again is the Console's own tests.
+  {
+    const withText = U("FILE BODY: quarterly totals 1, 2, 3.\nSummarize this file.");
+    t = await turn("a text-file turn", "conv-tf", [withText], { history: FULL, parent: ROOT });
+    const a1 = A(t.reply);
+    const q2 = U("And the total?");
+    t = await turn("the turn after a text file, its text sent again", "conv-tf", [withText, a1, q2], { history: FULL, parent: "tf-1" });
+    expect("the turn after a text file: the session goes on, nothing taken back", t.saw, [withText, a1, q2]);
+    t = await turn("a regenerate after a text-file turn", "conv-tf", [withText, a1, q2], { history: FULL, parent: "tf-1" });
+    expect("a regenerate after a text-file turn is taken back and asked once", t.saw, [withText, a1, q2]);
+  }
+  // A file (the Console sends a PDF as a `file` part with its base64): the same as an image, with its own note.
+  const FILE_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+  const pdf = { type: "file", file: { filename: "report.pdf", file_data: "data:application/pdf;base64," + Buffer.alloc(1_100_000, 3).toString("base64") } };
+  const withPdf = { role: "user", content: [{ type: "text", text: "Summarise this PDF." }, pdf] };
+  t = await turn("a turn with a PDF", "conv-pdf", [withPdf], { history: FULL, parent: ROOT });
+  if (t.status !== 200 || t.saw.at(-1) !== "user:Summarise this PDF.\n" + FILE_NOTE) fail("a turn with a PDF: " + t.status + " " + JSON.stringify(t.saw.at(-1)).slice(0, 300));
+  const pdfOnly = { role: "user", content: [pdf] };
+  t = await turn("a turn that is only a PDF", "conv-pdf", [withPdf, A(t.reply), pdfOnly], { history: FULL, parent: "msg-pdf-1" });
+  if (t.status !== 200 || t.saw.at(-1) !== "user:" + FILE_NOTE) fail("a turn that is only a PDF does not read as the file note: " + JSON.stringify(t.saw.at(-1)).slice(0, 300));
+  // Over the limit: a readable 400.
+  const huge = "data:image/png;base64," + "A".repeat(33 * 1024 * 1024);
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-img-huge" }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: huge } }] }] }) }).catch((error) => fail("a request over 32 MiB got no answer (the connection was reset before the client could read the refusal): " + error.message));
+  const answer = await response.json().catch(() => ({}));
+  if (response.status !== 400 || answer.error?.code !== "request_too_large" || !/at most 32 MiB/.test(answer.error?.message ?? "")) fail("a request over 32 MiB: " + response.status + " " + JSON.stringify(answer).slice(0, 300));
+}
+
+// #275: the Console's summarization asks for a checkpoint with every turn but the newest, then its own
+// instruction. Sent with mindstone/summary, it is one model call that stores nothing and is never read
+// against the conversation's path: the next turn sees every turn, the newest included.
+{
+  const held = [];
+  for (let i = 1; i <= 4; i += 1) { held.push(U(`Fact ${i}: remember the number ${i * 11}.`)); const r = await turn("conv-sum275 setup", "conv-sum275", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const checkpoint = U("Hold on, before you continue I need you to write me a checkpoint of everything so far.");
+  const before = calls();
+  t = await turn("a summary request", "conv-sum275", [...held.slice(0, -2), checkpoint], { history: FULL, parent: "msg-3-reply", model: "mindstone/summary" });
+  if (calls() !== before + 1) fail("a summary request is not exactly one model call: " + (calls() - before));
+  if (!t.reply) fail("a summary request was answered with nothing");
+  const sent = JSON.stringify(t.saw);
+  if (!sent.includes("Fact 1: remember the number 11.") || !sent.includes("Fact 3: remember the number 33.")) fail("the summary call did not carry the conversation: " + sent.slice(0, 400));
+  if (sent.includes("Fact 4: remember the number 44.")) fail("the summary call carried a turn the client left out: " + sent.slice(0, 400));
+  if (sent.lastIndexOf("write me a checkpoint") < sent.lastIndexOf("Fact 3")) fail("the client's instruction is not the last thing the summary call carried");
+  // The same streamed (the Console's summarizer may stream): an SSE answer with the summary, and still nothing stored.
+  const streamed = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-sum275", "x-mindstone-history": FULL, "x-mindstone-parent-message-id": "msg-3-reply" }, body: JSON.stringify({ model: "mindstone/summary", stream: true, messages: [...held.slice(0, -2), checkpoint] }), signal: AbortSignal.timeout(120000) });
+  const sse = await streamed.text();
+  const pieces = sse.split("\n").filter((line) => line.startsWith("data: ") && line !== "data: [DONE]").map((line) => JSON.parse(line.slice(6)).choices?.[0]?.delta?.content ?? "").join("");
+  if (streamed.status !== 200 || !pieces || !sse.includes("data: [DONE]")) fail("a streamed summary request: status " + streamed.status + ", " + sse.slice(0, 300));
+  const next = U("Fact 5: remember the number 55.");
+  t = await turn("the turn after a summary", "conv-sum275", [...held, next], { history: FULL, parent: "msg-4-reply" });
+  expect("after a summary request, the next turn sees every turn, the newest included", t.saw, [...held, next]);
+}
+// Control: the same request as an ordinary chat reads as an edit of the newest turn and takes it back
+// (what #275 was). This is one of the rewinds counted at the end.
+{
+  const held = [];
+  for (let i = 1; i <= 4; i += 1) { held.push(U(`Note ${i}.`)); const r = await turn("conv-sum275c setup", "conv-sum275c", [...held], { history: FULL, parent: i === 1 ? ROOT : "msg-" + (i - 1) }); held.push(A(r.reply)); }
+  const checkpoint = U("Hold on, before you continue I need you to write me a checkpoint of everything so far.");
+  t = await turn("a summary request sent as a chat", "conv-sum275c", [...held.slice(0, -2), checkpoint], { history: FULL, parent: "msg-3-reply" });
+  expect("control: a summary request sent as an ordinary chat takes the newest turn back", t.saw, [...held.slice(0, -2), checkpoint]);
+}
 
 // --- What must never take a turn out of the model's context. Each starts from three answered turns.
 async function three(conversation, texts = ["one", "two", "three"], options = {}) {
@@ -612,8 +772,11 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
-[[ "${EVENTS}" == "22" ]] || fail "expected 22 rewinds in the transcripts (the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "22" ]] || fail "expected 22 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+# The transcript never holds an image's base64 (#278): image parts are stored as the note.
+grep -rlqF "[An image was attached here.]" "${TEMP_RUNTIME}" --include='*.jsonl' || fail "control: no transcript holds the image note, so the base64 check below reads nothing"
+if grep -rlqE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl'; then fail "a transcript holds an attachment's base64: $(grep -rlE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl' | head -1)"; fi
+[[ "${EVENTS}" == "27" ]] || fail "expected 27 rewinds in the transcripts (#252's root-parent control, #275's control, the image-turn regenerate, the resend-off regenerate and the text-file regenerate are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "27" ]] || fail "expected 27 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"

@@ -273,6 +273,23 @@ expect_in "SANDBOX-WRITE-MARK" "$(tool_result)" "read"
 [[ "$(sandbox_exec "cat '${FOUND}'")" == "SANDBOX-EDITED-MARK" ]] || fail "edit should change the file in the sandbox: $(sandbox_exec "cat '${FOUND}'")"
 echo "ok: write, read and edit work on the sandbox's files, in the conversation's own folder, and leave nothing on the gateway"
 
+# A delegated child (#177, #304) works in its parent conversation's folder: it reads the file the parent
+# wrote. Self-delegation is offered when routing.delegation.agents names the agent.
+set_delegation() { DELEGATION="$1" node -e 'const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json"; const c = JSON.parse(fs.readFileSync(p, "utf8")); if (process.env.DELEGATION) c.routing.delegation = JSON.parse(process.env.DELEGATION); else delete c.routing.delegation; fs.writeFileSync(p, JSON.stringify(c, null, 2));'; }
+set_delegation '{"agents":["default"]}'
+BEFORE_CHILD="$(wc -l <"${STUB_LOG}" | tr -d ' ')"
+[[ "$(turn files 'TOOL:delegate:{"agent":"default","task":"TOOL:read:{\"path\":\"notes/a.txt\"}"}' 90)" == 200 ]] || fail "the delegating turn"
+CHILD_READ="$(BEFORE="${BEFORE_CHILD}" node -e '
+  const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").slice(Number(process.env.BEFORE)).map((l) => JSON.parse(l));
+  const child = lines.filter((l) => !l.tools.includes("delegate") && l.messages.some((m) => m.role === "tool"));
+  const text = (m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+  process.stdout.write(child.map((l) => l.messages.filter((m) => m.role === "tool").map(text).join("\n")).join("\n"));
+' "${STUB_LOG}")"
+[[ -n "${CHILD_READ}" ]] || fail "control: the delegated child never ran its read tool"
+expect_in "SANDBOX-EDITED-MARK" "${CHILD_READ}" "a delegated child reading the file its parent wrote"
+set_delegation ''
+echo "ok: a delegated child works in its parent conversation's sandbox folder and reads the file the parent wrote"
+
 # Output: past the head's 800 lines nothing is lost when nothing is dropped; past ~40 KB the tail and a
 # note naming the full log come back, and the log holds everything.
 [[ "$(turn out1 'TOOL:bash:{"command":"seq 1 1000"}')" == 200 ]] || fail "the 1000-line turn"

@@ -1,4 +1,5 @@
 import { createMindStoneToolsStatementExtension } from "./pi-tools-statement-extension.js";
+import { comparableText } from "./console-conversation-path.js";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,7 +8,9 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
+import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
 import { assertSandboxTools, createSandboxToolDefinitions, sandboxToolNames, type PiSessionSandboxOptions, type PiToolDefinition, type PiToolFactories } from "./sandbox-tools.js";
 
@@ -264,6 +267,8 @@ export type PiSessionEventCallback = (payload: PiSessionEventCallbackPayload) =>
 
 export type PiSessionEventSummary = {
   type: string;
+  /** The status line for a tool call that has one (#177: "Asked <agent>: …" for delegate). */
+  toolNote?: string;
   messageRole?: string;
   messageTextChars?: number;
   assistantTextChars?: number;
@@ -306,6 +311,10 @@ type PiSessionEventCapture = {
    * falls back to an earlier message's text.
    */
   finalAssistantText?: string;
+  /** How the latest model call ended: its stop reason, and how many tool calls its message carried. Unset until a call has ended. */
+  finalAssistantCall?: { stopReason?: string; toolCalls: number };
+  /** True once any model call of this turn that ended normally carried a tool call, or any tool run of this turn ended. */
+  toolCalled?: boolean;
 };
 
 /** The part of Pi's Agent this file touches: its provider-payload hook, read on every run. */
@@ -848,7 +857,8 @@ export type PiSessionRewindRequest = {
 
 /** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
 export function piSessionUserTextHash(text: string): string {
-  return createHash("sha256").update(text.trim()).digest("hex");
+  // The same comparison as the conversation's path (#278): attachment notes don't count.
+  return createHash("sha256").update(comparableText(text)).digest("hex");
 }
 
 type PiSessionBranchEntry = { id?: unknown; parentId?: unknown; type?: unknown; message?: { role?: unknown; content?: unknown } };
@@ -1030,6 +1040,40 @@ export class PiSessionModelCallFailedError extends Error {
   }
 }
 
+/** What a failed turn says when its model finished a call and wrote nothing (#260). */
+export const PI_SESSION_NO_TEXT_DETAIL = "the model returned no text";
+
+/**
+ * A turn whose model finished and wrote nothing: no model call of the turn
+ * called a tool, and its last one ended normally with no text (#260). A failed
+ * turn like any other model call that never answered, with its own words in
+ * place of a provider's. The words carry the call's stop reason when it was
+ * not a plain stop ("length", say); the route tells only the owner the words.
+ */
+export class PiSessionModelNoTextError extends PiSessionModelCallFailedError {
+  constructor(stopReason?: string) {
+    super("");
+    this.message = stopReason && stopReason !== "stop" ? `${PI_SESSION_NO_TEXT_DETAIL} (stop reason: ${stopReason})` : PI_SESSION_NO_TEXT_DETAIL;
+    this.name = "PiSessionModelNoTextError";
+  }
+}
+
+/**
+ * True when no model call of the turn called a tool and no tool ran, and the
+ * last call ended normally: with no text in the turn, the model was asked and
+ * returned nothing. False when any tool was called in the turn (a turn whose
+ * only output is a tool call keeps its empty reply), when no model call ended
+ * at all (the text was taken before the model was asked), when the last call
+ * failed or was stopped, and when it was deferred (a deferred response comes
+ * back with no content yet: Pi's `createDeferredMessage` has `content: []`).
+ */
+export function piSessionFinishedWithoutToolCall(capture: Pick<PiSessionEventCapture, "finalAssistantCall" | "toolCalled">): boolean {
+  const last = capture.finalAssistantCall;
+  if (!last || capture.toolCalled) return false;
+  if (last.toolCalls > 0) return false;
+  return last.stopReason !== "error" && last.stopReason !== "aborted" && last.stopReason !== "deferred";
+}
+
 /**
  * The error the turn's last model call ended in, or undefined when it ended
  * any other way (text, a tool call, nothing at all). Retries are calls of
@@ -1100,6 +1144,7 @@ export function summarizePiSessionEvent(event: PiAgentEvent): PiSessionEventSumm
     toolName: stringValue(event.toolName) ?? assistantEvent.toolName,
     toolCallId: stringValue(event.toolCallId) ?? assistantEvent.toolCallId,
     toolArgsKeys: objectKeys(event.args) ?? assistantEvent.toolArgsKeys,
+    toolNote: type === "tool_execution_start" && stringValue(event.toolName) === DELEGATE_TOOL_NAME ? delegateToolNote(event.args) : undefined,
     toolResultTextChars: textCharsFromResult(event.result) ?? textCharsFromResult(event.partialResult),
     toolResultIsError: booleanValue(event.isError),
     compactionReason: type === "compaction_start" || type === "compaction_end" ? stringValue(event.reason) : undefined,
@@ -1144,9 +1189,15 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
       if (capture.events.length > limit) capture.events.splice(0, capture.events.length - limit);
       rememberAssistantText(event.message);
       if (type === "message_end" && event.message?.role === "assistant") {
+        const blocks: unknown[] = Array.isArray(event.message.content) ? event.message.content : [];
+        capture.finalAssistantCall = { stopReason: summary.stopReason, toolCalls: blocks.filter((block) => (block as { type?: unknown } | null)?.type === "toolCall").length };
+        // A call that broke off (error, aborted) may hold a half-written tool call and does not count. Any other
+        // call with a tool call counts, run or not (Pi fails a "length" call's tool calls without running them).
+        if (capture.finalAssistantCall.toolCalls > 0 && summary.stopReason !== "error" && summary.stopReason !== "aborted") capture.toolCalled = true;
         const finished = textFromContent(event.message.content).trim();
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
+      if (type === "tool_execution_end") capture.toolCalled = true;
       if (event.type === "agent_end") {
         rememberAssistantText([...(event.messages ?? [])].reverse().find((message) => message.role === "assistant"));
       }
@@ -1443,7 +1494,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   }
 
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {
-    const { modules, runtime } = await this.#load();
+    const { modules, runtime, registry } = await this.#load();
     const model = await this.#resolvePiModel(request.model.id);
     const sessionFile = piSessionFileForKey(this.#sessionDir, request.sessionKey);
     return withPiSessionFileLock(sessionFile, async () => {
@@ -1469,8 +1520,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // Sandbox mode: this turn's tools, in the conversation's folder in the sandbox. A token or URL
       // that is wrong refuses the turn here; nothing runs on the gateway instead.
       const sandboxTools: PiToolDefinition[] | undefined = this.#sandbox
-        ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: request.sessionKey })
+        // A delegated child works in its parent's folder (#304), so it sees the files the parent made.
+        ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: delegateParentSessionKey(request.sessionKey) })
         : undefined;
+      // Tools the gateway adds for this turn (#177: delegate), as a function in the metadata.
+      const turnToolsHolder = request.metadata?.[DELEGATE_TOOLS_METADATA_KEY];
+      const turnTools = typeof turnToolsHolder === "function" ? ((turnToolsHolder as () => PiToolDefinition[])() ?? []) : [];
       const { session, modelFallbackMessage } = await modules.createAgentSession({
         cwd: this.#cwd,
         agentDir: this.#agentDir,
@@ -1480,12 +1535,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         settingsManager,
         resourceLoader,
         excludeTools: this.#excludeTools,
-        ...(sandboxTools ? { customTools: sandboxTools } : {}),
+        ...(sandboxTools || turnTools.length > 0 ? { customTools: [...(sandboxTools ?? []), ...turnTools] } : {}),
         sessionStartEvent: { type: "session_start", reason: "startup" },
       });
       guardPiSessionProviderPayloads(session);
       try {
-        if (sandboxTools) assertSandboxTools(session as Parameters<typeof assertSandboxTools>[0], sandboxTools, PI_BUILTIN_TOOL_NAMES);
+        if (sandboxTools) assertSandboxTools(session as Parameters<typeof assertSandboxTools>[0], [...sandboxTools, ...turnTools], PI_BUILTIN_TOOL_NAMES);
         else assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#builtinTools);
       } catch (error) {
         session.dispose();
@@ -1499,6 +1554,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        // "Asked <agent>" only when this turn offers delegate and may name that agent; otherwise the call
+        // asks no one (#177 review), and the line says what any other call would.
+        if (summary.toolNote) {
+          const named = (event as { args?: { agent?: unknown } }).args?.agent;
+          const offered = turnTools.find((tool) => tool.name === DELEGATE_TOOL_NAME) as { delegateAgents?: readonly string[] } | undefined;
+          if (typeof named !== "string" || !offered?.delegateAgents?.includes(named.trim())) summary.toolNote = undefined;
+        }
         onEvent?.({ summary, textDelta: textDeltaFromAssistantStreamEvent(event.assistantMessageEvent) });
       });
       const abortSession = (): void => {
@@ -1508,11 +1570,22 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
       try {
         throwIfAborted(request.signal);
+        // The message's images (#228): given to a model that reads them, else described by the vision
+        // model, else a note that says they can't be seen and where a vision model is set.
+        const imagesRequest = turnImagesRequestFromMetadata(request.metadata);
+        const turn = await prepareTurnImages({
+          text: promptParts.promptText || request.transcriptEntries.at(-1)?.text || "",
+          request: imagesRequest,
+          modelReadsImages: modelReadsImages(model),
+          // The session prepares an image it is given; a vision model's call is prepared here the same way.
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(imagesRequest?.visionModel ? { processImage: await loadPiImageProcessor(this.#projectRoot) } : {}) }),
+        });
+        throwIfAborted(request.signal);
         modelAsked = true;
         // The text is what a person wrote in a chat client or a channel, never a command for the
         // runtime: a leading "/" must not run an extension's command, nor be replaced by a prompt
         // template or a skill of that name (#51).
-        await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc", expandPromptTemplates: false });
+        await session.prompt(turn.text, { source: "rpc", expandPromptTemplates: false, ...(turn.images.length > 0 ? { images: turn.images } : {}) });
         throwIfAborted(request.signal);
         const allText = request.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true ? piSessionAllText(capture) : undefined;
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
@@ -1524,6 +1597,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         if (!text.trim()) {
           const failed = piSessionFinalModelError(capture);
           if (failed !== undefined) throw new PiSessionModelCallFailedError(failed);
+          // The same when the turn called no tool and its last model call ended normally with no text
+          // (#260): the model gave no answer. Thinking alone is not an answer: it is not text. A turn
+          // that called a tool (its only output a tool call) keeps its empty reply, as before.
+          if (piSessionFinishedWithoutToolCall(capture)) throw new PiSessionModelNoTextError(capture.finalAssistantCall?.stopReason);
         }
         // Turns were taken back for this one. It stands only if it was answered: a reply with no text
         // (the model call failed) leaves the client holding the old reply, so the session goes back to it.

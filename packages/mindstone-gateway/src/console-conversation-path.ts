@@ -28,9 +28,41 @@ export type ConversationPathEntry = { role: "user" | "assistant"; hash: string }
 /** The most entries kept for one conversation; a longer one keeps its newest part and is then never matched from its start. */
 const MAX_PATH_ENTRIES = 4000;
 
-/** What stands for a message: a sha256 of its trimmed text. */
+/**
+ * What an attachment reads as in a message's stored text (#278, #228). They live here so the
+ * conversation's path and the session hash a message the same way.
+ *
+ * An image is stored as IMAGE_ATTACHED_NOTE. What the model is told about it is decided per turn
+ * (turn-images.ts): the image itself, a vision model's description, or why it can't be seen. Every
+ * form starts with "[An image was attached here" and holds no other bracket, so all compare alike.
+ * IMAGE_NOT_READ_NOTE is how transcripts written before #228 stored an image.
+ */
+export const IMAGE_ATTACHED_NOTE = "[An image was attached here.]";
+export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
+export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+/** Any form of the image note: the stored one, the one written before #228, and each one a turn sends. */
+export const IMAGE_NOTE_PATTERN = /\[An image was attached here[^[\]]*\]/g;
+/**
+ * What Pi adds to a user message's text when it is given images (agent-session `_normalizePromptImages`):
+ * `[Image: original WxH, displayed at …]` for an image it resized (over 2000 px a side, or too large),
+ * `[Image omitted: …]` for one it could not use. The session holds the message with them; the client
+ * never sent them.
+ */
+export const PI_IMAGE_HINT_PATTERN = /\[Image(?: omitted)?: [^[\]]*\]/g;
+
+/**
+ * A message's text as it is compared: without the attachment notes, trimmed. A client may send a
+ * message with its attachment once and without it later (the Console sends an earlier image turn
+ * as its text alone), and the session holds what the model was told about an image and Pi's own
+ * notes on the images it was given, so a message must compare the same either way.
+ */
+export function comparableText(text: string): string {
+  return text.replace(IMAGE_NOTE_PATTERN, "").replace(PI_IMAGE_HINT_PATTERN, "").split(ATTACHMENT_NOT_READ_NOTE).join("").trim();
+}
+
+/** What stands for a message: a sha256 of its comparable text (no attachment notes, trimmed). */
 export function conversationTextHash(text: string): string {
-  return createHash("sha256").update(text.trim()).digest("hex");
+  return createHash("sha256").update(comparableText(text)).digest("hex");
 }
 
 export function conversationPathFile(dataDir: string, sessionKey: string): string {
@@ -100,13 +132,16 @@ export type TurnsTakenBack = { kept: string[]; dropped: string[] };
  * - the request's history is the exact start of the stored path, replies
  *   included, ends on a reply (or is empty), and the path goes on from there
  *   with a user message;
- * - and, for an empty history, one of:
- *   - the new message is the conversation's first message again (the first
- *     reply regenerated);
- *   - the caller says its requests always hold the whole conversation
- *     (`firstMessage`: the Console's config sends `x-mindstone-history:
- *     full`), so a request with no history is the first message, and with a
- *     path already stored it is the first message edited (#248).
+ * - and, for an empty history:
+ *   - from a caller that says its requests always hold the whole
+ *     conversation (`wholeConversation`: the Console's config sends
+ *     `x-mindstone-history: full`), only when it also says the new message has
+ *     no parent (`firstMessage`): the first message sent again, edited (#248)
+ *     or its reply regenerated. Such a caller trims a long conversation to its
+ *     context budget, so a request with no history can be a large newest
+ *     message sent alone, whatever its text, even the first message's (#252);
+ *   - from any other caller, only when the new message is the conversation's
+ *     first message again (the first reply regenerated).
  *   Any other request with no history says nothing about the session: a
  *   caller may send only its newest message, or a summary in place of the
  *   history. The length of the stored path does not settle it either: a
@@ -123,7 +158,7 @@ export function turnsTakenBack(
   stored: readonly ConversationPathEntry[] | undefined,
   history: readonly ConversationPathEntry[] | undefined,
   newTurn: readonly ConversationPathEntry[] | undefined,
-  options: { firstMessage?: boolean } = {},
+  options: { wholeConversation?: boolean; firstMessage?: boolean } = {},
 ): TurnsTakenBack | undefined {
   if (!stored || !history || !newTurn || newTurn.length !== 1 || newTurn[0]!.role !== "user") return undefined;
   if (history.length >= stored.length) return undefined;
@@ -134,6 +169,9 @@ export function turnsTakenBack(
   const next = stored[history.length]!;
   if (next.role !== "user") return undefined;
   const users = (entries: readonly ConversationPathEntry[]) => entries.filter((entry) => entry.role === "user").map((entry) => entry.hash);
-  if (history.length === 0 && next.hash !== newTurn[0]!.hash && options.firstMessage !== true) return undefined;
+  if (history.length === 0 && options.firstMessage !== true) {
+    if (options.wholeConversation === true) return undefined;
+    if (next.hash !== newTurn[0]!.hash) return undefined;
+  }
   return { kept: users(history), dropped: users(stored.slice(history.length)) };
 }

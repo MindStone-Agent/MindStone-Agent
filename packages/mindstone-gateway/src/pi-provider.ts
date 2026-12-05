@@ -3,6 +3,8 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
+import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
+import { neutralizeProviderPayload } from "@mindstone-agent/core";
 
 type PiModel = {
   id: string;
@@ -11,6 +13,7 @@ type PiModel = {
   provider: string;
   contextWindow: number;
   maxTokens: number;
+  input?: string[];
 };
 
 const EMPTY_USAGE = {
@@ -88,7 +91,15 @@ function toModelInfo(model: PiModel): MindStoneModelInfo {
     name: model.name,
     contextWindowTokens: model.contextWindow,
     maxOutputTokens: model.maxTokens,
+    ...modelInput(model.input),
   };
+}
+
+/** Pi's `input` list, kept to the values it can hold; anything else leaves it out (#297). */
+function modelInput(input: unknown): { input?: Array<"text" | "image"> } {
+  if (!Array.isArray(input)) return {};
+  const known = input.filter((item): item is "text" | "image" => item === "text" || item === "image");
+  return known.length > 0 ? { input: [...new Set(known)] } : {};
 }
 
 function textFromAssistantMessage(message: unknown): string {
@@ -369,13 +380,17 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
    * session and nothing stored: a conversation title (#205). The model is
    * resolved as a chat's is (the named one, else the configured default).
    */
-  async completeBrief(input: { modelId?: string; system: string; user: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"] }> {
+  async completeBrief(input: { modelId?: string; system: string; user: string; maxTokens: number; timeoutMs: number; signal?: AbortSignal }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"] }> {
     const { runtime, registry } = await this.#load();
     const piModel = await this.#resolvePiModel(input.modelId);
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+    // The caller's own stop (its client went away) ends the call too.
+    const stop = () => controller.abort();
+    if (input.signal?.aborted) controller.abort();
+    input.signal?.addEventListener("abort", stop, { once: true });
     try {
       const assistant = await runtime.completeSimple(piModel, {
         systemPrompt: input.system,
@@ -389,6 +404,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       return { text: textFromAssistantMessage(assistant), model: `${piModel.provider}/${piModel.id}`, usage: usageFromAssistantMessage(assistant) };
     } finally {
       clearTimeout(timer);
+      input.signal?.removeEventListener("abort", stop);
     }
   }
 
@@ -408,8 +424,25 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const now = Date.now();
     const systemParts: string[] = [];
     const messages: unknown[] = [];
-    for (const message of request.messages) {
+    // The newest user message's images (#228): given to a model that reads them, else described by
+    // the vision model, else a note that says they can't be seen and where a vision model is set.
+    const lastUser = request.messages.map((message) => message.role).lastIndexOf("user");
+    const imagesRequest = turnImagesRequestFromMetadata(request.metadata);
+    // No session prepares images on this route, so they are prepared here as a session would (resized, Pi's notes).
+    const processImage = imagesRequest?.images.some((image) => image.ok) ? await loadPiImageProcessor(this.#projectRoot) : undefined;
+    for (const [index, message] of request.messages.entries()) {
       const text = message.text ?? (typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? ""));
+      if (index === lastUser) {
+        const turn = await prepareTurnImages({
+          text,
+          request: imagesRequest,
+          modelReadsImages: modelReadsImages(piModel),
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(processImage ? { processImage } : {}) }),
+          ...(processImage ? { normalize: piImageNormalizer(processImage, piModel) } : {}),
+        });
+        messages.push({ role: "user", content: turn.images.length > 0 ? [{ type: "text", text: turn.text }, ...turn.images] : turn.text, timestamp: now });
+        continue;
+      }
       if (message.role === "system") {
         if (text) systemParts.push(text);
       } else if (message.role === "assistant") {
@@ -431,6 +464,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
+      // A request that carries an image goes out with media-placeholder tokens neutralized, as on the
+      // session route (guardPiSessionProviderPayloads); one with no image is sent as it is.
+      onPayload: (payload: unknown) => neutralizeProviderPayload(payload),
     });
     // Pi reports provider failures as a message with stopReason "error" rather
     // than throwing. Passing that through as an empty reply hides the failure.

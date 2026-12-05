@@ -6,6 +6,8 @@ export type MindStoneModelInfo = {
   name?: string;
   contextWindowTokens?: number;
   maxOutputTokens?: number;
+  /** What the model takes, as Pi records it: `["text", "image"]` reads images (#297). */
+  input?: Array<"text" | "image">;
 };
 
 export type MindStoneProviderAuthStatus = {
