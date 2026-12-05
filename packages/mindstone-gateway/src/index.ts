@@ -31,8 +31,9 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
+import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { ATTACHMENT_NOT_READ_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -1659,12 +1660,13 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
 }
 
 /**
- * What an attachment in a message reads as until the gateway reads it (#228): a fixed note, one for
- * an image and one for any other file (a PDF the Console sends as a `file` part, audio). A turn that
- * is only an attachment is still a turn, the model can say it can't read it, and a message compares
- * the same with or without its attachment (see `comparableText`).
+ * What an attachment in a message reads as in its stored text: IMAGE_ATTACHED_NOTE for an image
+ * (what the model is told about it is decided per turn, #228: turn-images.ts) and
+ * ATTACHMENT_NOT_READ_NOTE for any other file (a PDF the Console sends as a `file` part, audio). A
+ * turn that is only an attachment is still a turn, and a message compares the same with or without
+ * its attachment (see `comparableText`). IMAGE_NOT_READ_NOTE is how images were stored before #228.
  */
-export { IMAGE_NOT_READ_NOTE, ATTACHMENT_NOT_READ_NOTE };
+export { IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, ATTACHMENT_NOT_READ_NOTE };
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
 /** Parts that are neither the message's text nor an attachment: dropped (a refusal reads as its own text). */
@@ -1678,7 +1680,7 @@ function partText(part: unknown): string | undefined {
   if (TEXT_PART_TYPES.has(String(record.type))) return typeof record.text === "string" ? record.text : undefined;
   if (record.type === "refusal") return typeof record.refusal === "string" ? record.refusal : undefined;
   if (DROPPED_PART_TYPES.has(String(record.type))) return undefined;
-  if (record.type === "image_url" || record.type === "input_image") return IMAGE_NOT_READ_NOTE;
+  if (record.type === "image_url" || record.type === "input_image") return IMAGE_ATTACHED_NOTE;
   return typeof record.type === "string" ? ATTACHMENT_NOT_READ_NOTE : undefined;
 }
 
@@ -4710,6 +4712,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     let models = parsed.models;
     let notChatModels: string[] = [];
+    // What Ollama says each model does with images (#228): with vision, registered with image input, so
+    // a turn's images reach it; answered without vision, text only. No answer: what was stored stays.
+    let visionModels = new Set<string>();
+    let textOnlyModels = new Set<string>();
     if (!models) {
       const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
       if (!probe.ok) {
@@ -4724,6 +4730,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
         models = chat.ids;
         notChatModels = chat.dropped;
+        visionModels = new Set(chat.vision);
+        textOnlyModels = new Set(chat.noVision);
       }
     }
     const registeredModels = models;
@@ -4739,7 +4747,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         baseUrl: parsed.baseUrl,
         api: preset.api,
         apiKey,
-        models: registeredModels.map((id) => ({ id })),
+        models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : textOnlyModels.has(id) ? { id, input: ["text"] as Array<"text" | "image"> } : { id })),
         // An earlier registration may have stored the models left out now; they go too.
       }, { removeModelIds: notChatModels });
       if (result.error) {
@@ -7308,6 +7316,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       });
     });
     const persistedEntries = [...keptSystemEntries, ...turnEntries];
+    // The newest user message's images go to the model route beside the request, never into the
+    // transcript (#228). The route decides what the model is told about each one.
+    const lastUserRecord = [...records.slice(newTurnStart)].reverse().find((record) => openAiRoleToTranscriptRole(record.role) === "user");
+    const turnImages = lastUserRecord ? turnImagesFromContent(lastUserRecord.content) : [];
     if (turnEntries.length === 0) {
       sendJson(res, 400, openAiError("the last message must be a user message", "invalid_request_error", "invalid_messages"));
       return;
@@ -7431,6 +7443,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           model,
           ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true, [PI_SESSION_STOPPED_REPLY_METADATA_KEY]: () => (clientGone ? { cutCallText: shown.shownOfUnfinishedCalls, anyShown: shown.shown.trim() !== "" } : undefined) } : {}),
           ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}),
+          ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
         },
         identityFormation,
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
