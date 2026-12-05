@@ -120,6 +120,32 @@ export type MindStoneRoutingConfig = {
    * an App Engine run, whose agent is the one in its URL (#137).
    */
   nonOwnerAgents?: string[];
+  /**
+   * Delegation (#177): on the `pi-session` route, a `delegate` tool lets the agent hand a task to
+   * another configured agent (or to itself, with a fresh context). The child runs one turn of that
+   * agent, with that agent's persona and model, and the same audience, tools and scope as the turn
+   * that asked; its reply comes back to the asking agent as outside content. A child can't delegate.
+   * Off with `routing.pi.noExtensions`.
+   */
+  delegation?: {
+    /** Off when false. On by default for the owner's turns. */
+    enabled?: boolean;
+    /** The agents the owner can name. Unset: every configured agent. For a non-owner turn, the agents besides its own it can name. */
+    agents?: string[];
+    /**
+     * Non-owner and tenant turns may delegate too. Off unless true. Such a turn can name the agent it
+     * runs as and the agents in `agents`, only those it may address (routing.nonOwnerAgents).
+     */
+    nonOwner?: boolean;
+    /** Children running at once for one turn. Defaults to 4. */
+    maxConcurrent?: number;
+    /** Children one turn may start. Defaults to 8. */
+    maxPerTurn?: number;
+    /** Children running at once across the whole gateway, whatever turn asked. Defaults to 8. */
+    maxConcurrentTotal?: number;
+    /** How long one child may take, in seconds. Defaults to 300. */
+    timeoutSeconds?: number;
+  };
   mock?: {
     responsePrefix?: string;
     /**

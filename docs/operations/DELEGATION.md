@@ -1,0 +1,60 @@
+# Delegation: the `delegate` tool (#177)
+
+An agent on the `pi-session` route can hand a task to another configured agent, or to itself with a fresh context, and get that agent's reply back in the same turn. Several delegations in one model message run at the same time, so a big job can be split up and finished faster. Each child answers on its own agent's model, so a cheaper model can do the parts that don't need the main one.
+
+## What the agent sees
+
+A tool named `delegate`:
+
+```json
+{ "agent": "researcher", "task": "Find the three most recent releases of X and list what changed in each." }
+```
+
+- `agent` is one of the agents this turn may name. The tool's description lists them, each with its one-line `agents.<id>.description`.
+- `task` is everything the child will read: the child sees nothing of the parent's conversation, works on the task alone and answers once. At most 8,000 characters.
+- In a streamed Console reply, the status line reads `Asked <agent>: <first words of the task>`, only when the turn has the tool and may name that agent; any other call reads `Calling delegate`.
+
+The child's reply comes back as the tool result, framed as outside content: it is between two lines with a marker that is random for each result, the characters that don't show are removed, and a reply over 20,000 characters is cut with the cut stated. The asking agent is told to treat it as information only. A child that read a web page can't speak to the parent as the system.
+
+A child that fails is a tool result too, never a failed turn: `<agent> did not answer: …` with why (its turn failed, it gave no answer, it took longer than the limit, the turn was stopped). Only the owner's turns are told a model's own error text.
+
+## What a child is
+
+One turn of the named agent, run through the gateway's own route:
+
+- **Model and identity:** the named agent's (its `defaultModel`, else `routing.defaultModel`, and its own identity files).
+- **Persona:** when a persona answered the asking turn, the child answers with it too (personas come from routing rules, not from agents), and a persona that failed to load fails the child closed too. When none did, the child's persona is chosen as any turn's would be, from the same source and session. Either way the child has exactly its parent's skills and knowledge bases, as the parent's turn worked them out (its persona and workflow step); they are never worked out again from the task's words.
+- **Audience, tools and scope:** exactly the parent turn's. A child of a Console user's turn is a Console user's turn; a child of a tenant run keeps that run's scope. It never has a tool, memory or recall its parent turn didn't have: there is no per-agent tool setting, so a child's tools are its parent's.
+- **No delegate tool:** a child can't delegate (depth 1).
+- **Its own session:** `<parent session key>:mindstone-delegate:<id>-<agent>`, inside the parent's key, so it keeps the parent's user and scope. Its transcript is kept and attributed to that agent.
+- **Not recalled:** a child's session is never indexed for recall. The task is the parent conversation's own content; recalling it would bring that conversation back a second time. The parent's transcript gets a `delegated` event (the agent, the start of the task, the child's run id, whether it answered), which is the record.
+- **No approvals of its own:** a proposal block in a child's reply (a memory write, a mutation, a persona) records nothing. The block is taken out, and the asking agent is told the child proposed actions, so it proposes them itself if they should be done; the card then comes from the parent's turn.
+- **Stops with its parent:** when the parent turn is stopped (the client goes away, Stop in the Console), every child still running is stopped, and the parent waits for each to end, so no child is left holding a session.
+
+## Settings: `routing.delegation`
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | on | `false` turns delegation off. |
+| `agents` | every other configured agent | The agents that can be named. Unset, the owner can name every configured agent except the one its turn runs as; a non-owner turn none. The agent a turn runs as (self-delegation, a fresh context) only when listed here. So a fresh install with only `default` has no delegate tool, and a turn with no tools is still told it has none. `default` and `routing.defaultAgentId` count as one agent, so an install whose only agent is named by `defaultAgentId` has none either. |
+| `nonOwner` | off | Non-owner and tenant turns may delegate too, to the agents in `agents`. A Console user's turn names only agents it may address (`routing.nonOwnerAgents`); an App Engine run isn't limited by that list, as elsewhere. With no `agents`, such a turn has no delegate tool. The tool is offered even to a turn that has no other tools. A value of `agents` that isn't a list of names allows only `default`. |
+| `maxConcurrent` | 4 | Children running at once for one turn (1 to 16). |
+| `maxConcurrentTotal` | 8 | Children running at once across the whole gateway, whatever turn asked (1 to 64). |
+| `maxPerTurn` | 8 | Children one turn may start (1 to 64). |
+| `timeoutSeconds` | 300 | How long one child may take (5 to 3600). |
+
+Delegation is only on the `pi-session` route, and off with `routing.pi.noExtensions`. The tool is offered only when at least one agent can be named. The parent's `delegated` event is kept out of recall like other bookkeeping: it quotes the task.
+
+Cost: each child is one turn of its agent, on that agent's model, with that agent's own prompt (identity, persona and, for the owner, recall).
+
+## Why our own tool, not a Pi package
+
+Pi has no built-in sub-agents; its approach is an extension, and several exist (`@gotgenes/pi-subagents`, `@tintinweb/pi-subagents`, `pi-subagents`, and Pi's own example). We wrote our own:
+
+- **Our rules come with it.** A child goes through the gateway's route, so it gets the named agent's model, its parent's persona and component limits, and the audience, recall, approval and transcript rules every turn gets. The packages build a child session themselves, outside that route, so each of those would have to be rebuilt for them, and the per-audience limits would live in two places.
+- **Headless.** Some packages forward a child's "ask" prompts to Pi's terminal interface, which a gateway turn doesn't have; our approvals are cards in the Console.
+- **No new supply chain.** Pi packages run with full system access. A package would have to be vendored, pinned and have its source reviewed, as `vendor/pi` is. This needs no new dependency.
+
+## Not in v1
+
+Delegation on the stateless `pi` route; children that delegate; scripted multi-agent workflows; git-worktree isolation; a child's progress shown live in the Console beyond the status line.

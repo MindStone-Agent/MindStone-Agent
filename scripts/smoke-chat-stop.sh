@@ -10,6 +10,8 @@
 #   - the stopped turn's question is still in the conversation the model is sent next, and so is
 #     the part of a streamed reply that had been shown; a request without stream had shown nothing
 #   - the shown part is in the gateway transcript as the turn's reply, marked as stopped
+#   - a turn stopped while a delegated child runs (#177) stops the child: its model call is cut short,
+#     no session lock is left, and the conversation answers the next message at once
 #   - a streamed turn stopped before the model wrote anything: the client was sent nothing, no reply
 #     is stored, the next message is answered, and the same question again takes the stopped turn back
 # A stub OpenAI-compatible provider on base+54 writes slowly; the gateway is on base+53. Synthetic text only.
@@ -80,6 +82,14 @@ require("http").createServer((req, res) => {
     let ctl = {}; try { ctl = JSON.parse(fs.readFileSync(process.env.STUB_CTL, "utf8")); } catch {}
     const toolTurn = asked.startsWith("tool") && ctl.tools === true;
     const afterTool = (Array.isArray(body.messages) ? body.messages : []).some((m) => m.role === "tool");
+    // {"delegate": true}: a question that starts with "delegate" calls the delegate tool (#177), handing
+    // "slow child" to the same agent; the model call of that child is then the slow 80 words.
+    const delegateTurn = asked.startsWith("delegate") && ctl.delegate === true;
+    if (delegateTurn && !afterTool) {
+      res.write(chunk({ tool_calls: [{ index: 0, id: "call_d1", type: "function", function: { name: "delegate", arguments: JSON.stringify({ agent: "default", task: "slow child" }) } }] }, null));
+      res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return;
+    }
+    if (delegateTurn) { res.write(chunk({ role: "assistant", content: "delegated reply" }, null)); finish(); return; }
     if (toolTurn && !afterTool) {
       res.write(chunk({ role: "assistant", content: "I will read `note.txt`" }, null));
       res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: process.env.WORK + "/note.txt" }) } }] }, null));
@@ -285,15 +295,42 @@ if (JSON.stringify(againEarly.seen) !== JSON.stringify(["user:hold two"])) fail(
 const full = await request("conv-full", [U("quick five")], { stream: true });
 const fullText = await full.text();
 if (!fullText.includes("quick reply to: quick five") || !fullText.trimEnd().endsWith("data: [DONE]")) fail("a streamed turn read to its end: " + JSON.stringify(fullText.slice(-200)));
+// --- A turn whose client goes away while a delegated child is running (#177): every child is stopped,
+// its model call cut short, and no child run is left holding a session; the conversation answers at once.
+const configFile = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
+// Self-delegation is offered only when routing.delegation.agents names the agent.
+const withExtensions = (on) => { const c = JSON.parse(fs.readFileSync(configFile, "utf8")); c.routing.pi.noExtensions = !on; if (on) c.routing.delegation = { agents: ["default"] }; else delete c.routing.delegation; fs.writeFileSync(configFile, JSON.stringify(c, null, 2)); };
+withExtensions(true);
+ctl({ delegate: true });
+const leave = new AbortController();
+const delegating = await request("conv-delegate", [U("delegate this")], { stream: true, signal: leave.signal });
+if (delegating.status !== 200) fail("a delegating turn: status " + delegating.status);
+await logged("the delegated child's model call", (l) => l.at === "start" && l.asked === "slow child");
+await sleep(400);
+leave.abort();
+await delegating.body?.cancel().catch(() => undefined);
+await logged("the delegated child's model call, cut short", (l) => l.at === "cut" && l.asked === "slow child", 4000);
+if (stubLog().some((l) => l.at === "done" && l.asked === "slow child")) fail("the delegated child's model call ran to its end after the client left");
+ctl({});
+const childFreed = Date.now();
+reply = await answer("the message after a stopped delegation", "conv-delegate", [U("delegate this"), U("after delegate")]);
+if (reply !== "quick reply to: after delegate" || Date.now() - childFreed > 4000) fail("the conversation was not free after a stopped delegation: " + JSON.stringify(reply));
+await sleep(300);
+const locks = [];
+const walkLocks = (dir) => { for (const entry of fs.readdirSync(dir, { withFileTypes: true })) { const path = dir + "/" + entry.name; if (entry.isDirectory()) walkLocks(path); else if (entry.name.endsWith(".lock")) locks.push(path); } };
+walkLocks(process.env.MINDSTONE_AGENT_RUNTIME_DIR);
+if (locks.length) fail("a session lock is left after a stopped delegation: " + locks.join(", "));
+withExtensions(false);
+
 const cuts = stubLog().filter((l) => l.at === "cut").map((l) => l.asked).sort();
-if (JSON.stringify(cuts) !== JSON.stringify(["hold one", "hold two", "slow eight", "slow four", "slow one", "slow two", "tool one"])) fail("model calls cut short: " + JSON.stringify(cuts));
+if (JSON.stringify(cuts) !== JSON.stringify(["hold one", "hold two", "slow child", "slow eight", "slow four", "slow one", "slow two", "tool one"])) fail("model calls cut short: " + JSON.stringify(cuts));
 if (stubLog().some((l) => l.asked === "slow seven")) fail("a request that was stopped while it waited still reached the model");
 console.log("stop checks passed");
 JS
 
 # Each stop is in the gateway log, and only those.
 STOPS="$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log" || true)"
-[[ "${STOPS}" == "9" ]] || fail "expected 9 stops in the gateway log, found ${STOPS}"
+[[ "${STOPS}" == "10" ]] || fail "expected 10 stops in the gateway log (one the delegating turn), found ${STOPS}"
 
 # A streamed turn stopped before any text leaves no reply in the gateway transcript, empty or otherwise:
 # the two conversations hold the two answers that came after, and a failure event for each stopped turn.

@@ -31,6 +31,7 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
+import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
@@ -160,6 +161,7 @@ import {
   personaComponentsSummary,
   privateKnowledgebasesAllowed,
   resolveTurnComponents,
+  type MindStoneTurnComponents,
   personasDirFromConfig,
   referencedPersonaIds,
   personaProposalInstructions,
@@ -210,6 +212,9 @@ import {
   getBuiltInMindStoneProfile,
   type MindStoneIdentityFormationPrompt,
   applyActionProposalDiscipline,
+  readAgentDescription,
+  extractActionProposals,
+  stripActionProposalsDeep,
   ReplyStreamFilter,
   configuredConnectorIds,
   connectorAccessPolicyFromChannelConfig,
@@ -411,7 +416,7 @@ export type ReplyStreamEvent =
   | { type: "text"; text: string }
   | { type: "break"; failed: boolean }
   /** The agent started running a tool, or the tool finished (`failed`: it ended in an error). */
-  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean };
+  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean; label?: string };
 
 /**
  * The line a client is shown when the model calls a tool. It says what is
@@ -421,9 +426,10 @@ export type ReplyStreamEvent =
  * command that exits non-zero) says so without saying why. The name is cut
  * down to the characters the gateway's own tool names use, 64 at most.
  */
-export function toolUseNote(name: string, phase: "start" | "end", failed = false): string {
+export function toolUseNote(name: string, phase: "start" | "end", failed = false, label?: string): string {
   const shown = name.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "a tool";
-  if (phase === "start") return `Calling ${shown}\n`;
+  // A delegate call says who was asked and for what (#177): "Asked <agent>: <first words of the task>".
+  if (phase === "start") return label ? `${label}\n` : `Calling ${shown}\n`;
   return failed ? `${shown} returned an error\n` : "";
 }
 
@@ -535,6 +541,118 @@ function failureBodyForAudience(body: unknown, audience: RouteAudience): Record<
   return { ...rest, error: routingFailureMessage(body, audience) };
 }
 
+/**
+ * Marks a delegated agent's run (#177). A symbol: a request's JSON metadata can't hold one, so no
+ * caller can mark its own turn a child, and metadata written as JSON leaves it out.
+ */
+const DELEGATE_CHILD_TOKEN = Symbol("mindstone-delegate-child");
+
+function isDelegateChildRun(metadata: Record<string, unknown> | undefined): boolean {
+  return metadata?.[DELEGATE_CHILD_METADATA_KEY] === DELEGATE_CHILD_TOKEN;
+}
+
+/** A delegated agent's reply with its proposal blocks taken out, and nothing recorded (#177). */
+function stripChildProposals(text: string, content: unknown, repeatedBlocksOnce: boolean): { text: string; content: unknown; events: TranscriptEntry[]; proposals: never[]; dropped: boolean } {
+  const extracted = extractActionProposals(text, { repeatedBlocksOnce });
+  return {
+    text: extracted.text,
+    content: content !== undefined ? stripActionProposalsDeep(content) : content,
+    events: [],
+    proposals: [],
+    dropped: extracted.text.trim() !== text.trim(),
+  };
+}
+
+/**
+ * One delegated turn (#177): the task is the child's user message in its own session (inside the
+ * parent's key), then the route runs it as the named agent with the parent turn's audience, tool
+ * permission and scope. Resolves only once the child's run has ended, so no child is left holding a
+ * session; the signal aborts it. The parent's transcript gets a `delegated` event, the record of it.
+ */
+async function runDelegateChild(input: {
+  parent: {
+    sessionKey: string;
+    agentId: string;
+    runId: string;
+    audience: RouteAudience;
+    toolsAllowed?: boolean;
+    scope?: Record<string, string>;
+    recallScope?: Record<string, string>;
+    config: MindStoneConfig | undefined;
+    configPath?: string;
+    source?: TranscriptEntry["source"];
+    components: MindStoneTurnComponents;
+  };
+  agentId: string;
+  task: string;
+  signal: AbortSignal;
+}): Promise<DelegateChildOutcome> {
+  const { parent } = input;
+  const childSessionKey = delegateChildSessionKey(parent.sessionKey, input.agentId);
+  appendTranscriptEntry({
+    sessionKey: childSessionKey,
+    agentId: input.agentId,
+    role: "user",
+    text: input.task,
+    // The asking turn's source, so persona rules read the child as they read its parent.
+    source: parent.source ?? gatewayTranscriptSource({ substrate: "delegate", channel: "delegate", chatType: "internal", senderId: parent.agentId }),
+    metadata: { delegatedBy: parent.agentId, parentRunId: parent.runId, ownerTurn: parent.audience === "owner", ...(parent.scope ? { scope: parent.scope } : {}) },
+  });
+  let childRunId: string | undefined;
+  const abort = (): void => {
+    if (childRunId) runManager.abort(childRunId);
+  };
+  input.signal.addEventListener("abort", abort, { once: true });
+  let outcome: DelegateChildOutcome;
+  try {
+    const routed = await runConfiguredRoute({
+      sessionKey: childSessionKey,
+      agentId: input.agentId,
+      audience: parent.audience,
+      toolsAllowed: parent.toolsAllowed,
+      scope: parent.scope,
+      recallScope: parent.recallScope,
+      config: parent.config,
+      configPath: parent.configPath,
+      // The asking turn's persona answers the child (a persona that failed to load fails the child
+      // closed too), and the child has exactly its parent's skills and knowledge bases.
+      ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}),
+      componentBounds: parent.components,
+      metadata: { [DELEGATE_CHILD_METADATA_KEY]: DELEGATE_CHILD_TOKEN },
+      onRunStarted: (id) => {
+        childRunId = id;
+        if (input.signal.aborted) runManager.abort(id);
+      },
+    });
+    const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown };
+    const text = typeof body.entry?.text === "string" ? body.entry.text : "";
+    if (!routed.routed) outcome = { ok: false, reason: "no model route is set up" };
+    // A child whose model finished and wrote nothing is a failed turn since #302 (reason no_text): said plainly.
+    else if (routed.status !== 200 && modelReturnedNoText(routed.body)) outcome = { ok: false, reason: "it gave no answer" };
+    else if (routed.status !== 200) outcome = { ok: false, reason: parent.audience === "owner" ? `its turn failed${modelCallFailed(routed.body) ? ` (${routingFailureMessage(routed.body, "owner").slice(0, 300)})` : ""}` : "its turn failed" };
+    else if (!text.trim()) outcome = { ok: false, reason: body.delegateProposalsDropped === true ? "its reply was only proposed actions, which were not recorded" : "it gave no answer" };
+    else outcome = { ok: true, text, proposalsDropped: body.delegateProposalsDropped === true };
+  } catch {
+    outcome = { ok: false, reason: "its turn failed" };
+  } finally {
+    input.signal.removeEventListener("abort", abort);
+  }
+  try {
+    appendTranscriptEntry({
+      sessionKey: parent.sessionKey,
+      agentId: parent.agentId,
+      role: "event",
+      text: `Delegated to ${input.agentId}: ${input.task.slice(0, 200)}${input.task.length > 200 ? "…" : ""} (${outcome.ok ? "answered" : input.signal.aborted ? "stopped" : "no answer"}).`,
+      source: parent.source,
+      runId: parent.runId,
+      metadata: { event: "delegated", agent: input.agentId, ...(childRunId ? { childRunId } : {}), answered: outcome.ok, ...(parent.scope ? { scope: parent.scope } : {}) },
+    });
+  } catch {
+    // The record is for whoever reads the transcript; the turn goes on without it.
+  }
+  return outcome;
+}
+
 /** What a streamed reply ends with when the turn fails after some of it was shown: the text stays, and this says it is not the whole answer. */
 const STREAM_STOPPED_NOTE = "[The reply stopped here: the turn failed before it was finished.]";
 
@@ -636,9 +754,9 @@ async function runGatewayRunner(input: {
       textInMessage = true;
       newBlock = false;
     } else if (event.type === "substrate_event") {
-      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown; toolName?: unknown; toolResultIsError?: unknown };
+      const substrate = event.event as { type?: unknown; messageRole?: unknown; assistantStreamEventType?: unknown; stopReason?: unknown; toolName?: unknown; toolResultIsError?: unknown; toolNote?: unknown };
       if ((substrate.type === "tool_execution_start" || substrate.type === "tool_execution_end") && typeof substrate.toolName === "string" && substrate.toolName) {
-        input.onReplyStream({ type: "tool", name: substrate.toolName, phase: substrate.type === "tool_execution_start" ? "start" : "end", failed: substrate.toolResultIsError === true });
+        input.onReplyStream({ type: "tool", name: substrate.toolName, phase: substrate.type === "tool_execution_start" ? "start" : "end", failed: substrate.toolResultIsError === true, ...(typeof substrate.toolNote === "string" ? { label: substrate.toolNote } : {}) });
       } else if (substrate.type === "message_end" && substrate.messageRole === "assistant") {
         textInMessage = false;
         newBlock = false;
@@ -2100,6 +2218,11 @@ async function runConfiguredRouteUncounted(input: {
   route?: { personaId?: string; workflowId?: string };
   /** The first-activation identity-formation prompt, for an owner's first turn (#102). */
   identityFormation?: MindStoneIdentityFormationPrompt;
+  /**
+   * A delegated child's components (#177): exactly the asking turn's skills and knowledge bases, used
+   * as they are. Set only by the gateway, for a child.
+   */
+  componentBounds?: MindStoneTurnComponents;
 }): Promise<{
   routed: boolean;
   status: number;
@@ -2191,12 +2314,31 @@ async function runConfiguredRouteUncounted(input: {
           sourceSubstrate: source?.substrate,
         });
     // The answering persona's skills and knowledge bases (#125).
-    const turnComponents = resolveTurnComponents({
+    // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
+    // step from the task's words, so nothing is worked out again for it.
+    const turnComponents = input.componentBounds ?? resolveTurnComponents({
       persona: personaResult.persona,
       failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
       decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
       privateAllowed: privateKnowledgebasesAllowed(input.audience),
     });
+    // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
+    const delegateChild = isDelegateChildRun(input.metadata);
+    const delegateAgents = delegateChild ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
+    const delegateTool = delegateAgents.length > 0
+      ? createDelegateTool({
+          agents: delegateAgents,
+          descriptions: Object.fromEntries(delegateAgents.map((id) => [id, readAgentDescription(input.config?.agents?.[id]?.description).description])),
+          limits: delegationLimits(input.config),
+          config: input.config,
+          runChild: (agentId, task, signal) => runDelegateChild({
+            parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents },
+            agentId,
+            task,
+            signal,
+          }),
+        })
+      : undefined;
     const { route, streamEvents } = await runGatewayRunner({
       runner,
       streamOptions,
@@ -2257,7 +2399,8 @@ async function runConfiguredRouteUncounted(input: {
         // Proposing a skill stays the owner's (allowSkill below).
         skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
         signal: run.abortController.signal,
-        metadata: input.metadata,
+        // The tool is a function in the metadata: the executor adds it; metadata written as JSON leaves it out.
+        metadata: delegateTool ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => [delegateTool] } : input.metadata,
         runContext: {
           runId: run.id,
           surface: source?.substrate ?? "gateway",
@@ -2447,7 +2590,9 @@ async function runConfiguredRouteUncounted(input: {
     // Action-proposal discipline (issues #21/#22) — same shared step as the
     // core chat turn: proposal blocks become pending ProposedActions + audit
     // events; the assistant entry gets the stripped text.
-    const proposalDiscipline = applyActionProposalDiscipline({
+    // A delegated agent's reply proposes nothing (#177): its blocks are taken out and nothing is
+    // recorded. The asking agent is told, and proposes them itself if they should be done.
+    const proposalDiscipline = delegateChild ? stripChildProposals(route.result.text, route.result.content, input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true) : applyActionProposalDiscipline({
       replyText: route.result.text,
       content: route.result.content,
       // A streamed turn's reply is every part the model wrote, a broken-off call's text and its retry's included.
@@ -2530,6 +2675,7 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
+        ...(delegateChild && "dropped" in proposalDiscipline && proposalDiscipline.dropped ? { delegateProposalsDropped: true } : {}),
         // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
         identityContext: input.audience === "owner" ? route.identityContext : withoutHostPaths(route.identityContext),
         personaContext: route.personaContext,
@@ -7496,7 +7642,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
               onReplyStream: (event: ReplyStreamEvent) => {
                 if (event.type === "tool") {
                   // Said beside the reply, not in it: what is stored and what is compared stay the reply alone.
-                  live.note(toolUseNote(event.name, event.phase, event.failed));
+                  live.note(toolUseNote(event.name, event.phase, event.failed, event.label));
                 } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
                   endedOnFailure = event.failed;

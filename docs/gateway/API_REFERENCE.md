@@ -333,6 +333,8 @@ Only images sent in the message are read: base64 `data:` URLs of type PNG, JPEG,
 
 Every form of the image note, Pi's notes on the images it was given, and the one stored before #228 (`[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]`), compares the same, so a message compares the same with or without its image and whatever its note says, and regenerate and edit of an image turn take the old turn back. Any other attachment (a `file` part such as the Console's PDFs, audio) reads as `[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]`. A `refusal` part reads as its own text, and reasoning parts (`reasoning`, `reasoning_text`, `summary_text`, `think`, `thinking`, `redacted_thinking`) are left out. The transcript keeps only text (a text part as just its type and text) and stores the notes in place of the rest, never an attachment's base64, also for content sent as a single part rather than a list (here and on `/v1/responses`). A message that is only an image or a file is still a turn.
 
+**Delegation (#177).** On the `pi-session` route the agent may have a `delegate` tool that hands a task to another configured agent and gets its reply in the same turn. With `stream: true`, a delegate call shows as `Asked <agent>: <first words of the task>` beside the reply, where other tool calls show `Calling <tool>`. Who may delegate, to whom, and the limits: `docs/operations/DELEGATION.md`.
+
 Required body fields:
 
 | Field | Notes |

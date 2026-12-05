@@ -552,6 +552,9 @@ const BOOKKEEPING_EVENTS = new Set([
   // A connector's quoted channel history (Synapse contextMessages): other
   // people's words, never the owner's memory.
   "connector_context",
+  // A delegation's record (#177): it quotes the task, which recalled would come back as a second copy
+  // of the conversation that wrote it.
+  "delegated",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */
@@ -568,6 +571,17 @@ function isBookkeepingEvent(entry: TranscriptEntry): boolean {
  */
 function entryIsNonOwner(entry: TranscriptEntry): boolean {
   return entry.metadata?.ownerTurn === false || Boolean(entry.sessionKey?.includes(":non-owner%3A"));
+}
+
+/**
+ * A delegated agent's session (#177): `<parent session key>:mindstone-delegate:<id>`. Its turns are
+ * never indexed for recall: the task is the parent conversation's own content, so recalling it would
+ * bring the parent's conversation back a second time. The parent's `delegated` event is the record.
+ */
+export const DELEGATE_SESSION_MARKER = ":mindstone-delegate:";
+
+export function isDelegateSessionKey(sessionKey: string | undefined): boolean {
+  return typeof sessionKey === "string" && sessionKey.includes(DELEGATE_SESSION_MARKER);
 }
 
 function transcriptDocuments(paths: MindStoneRuntimePaths, options: { includeNonOwner?: boolean; config?: MindStoneConfig; onlyFile?: string } = {}): MemoryDocument[] {
@@ -598,6 +612,7 @@ function transcriptDocuments(paths: MindStoneRuntimePaths, options: { includeNon
     let audience: "owner" | "non_owner" = "owner";
     let turnScope: Record<string, string> | undefined;
     for (const { entry, index } of entries) {
+      if (isDelegateSessionKey(entry.sessionKey)) continue;
       if (entry.role === "user") {
         audience = userTurnIsOwner(entry, options.config) ? "owner" : "non_owner";
         turnScope = recordScope(entry.metadata?.scope);
