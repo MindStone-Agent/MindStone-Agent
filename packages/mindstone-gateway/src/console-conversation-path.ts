@@ -29,19 +29,28 @@ export type ConversationPathEntry = { role: "user" | "assistant"; hash: string }
 const MAX_PATH_ENTRIES = 4000;
 
 /**
- * What an attachment reads as until the gateway reads it (#278, #228): an image, any other file.
- * They live here so the conversation's path and the session hash a message the same way.
+ * What an attachment reads as in a message's stored text (#278, #228). They live here so the
+ * conversation's path and the session hash a message the same way.
+ *
+ * An image is stored as IMAGE_ATTACHED_NOTE. What the model is told about it is decided per turn
+ * (turn-images.ts): the image itself, a vision model's description, or why it can't be seen. Every
+ * form starts with "[An image was attached here" and holds no other bracket, so all compare alike.
+ * IMAGE_NOT_READ_NOTE is how transcripts written before #228 stored an image.
  */
+export const IMAGE_ATTACHED_NOTE = "[An image was attached here.]";
 export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
 export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+/** Any form of the image note: the stored one, the one written before #228, and each one a turn sends. */
+export const IMAGE_NOTE_PATTERN = /\[An image was attached here[^[\]]*\]/g;
 
 /**
  * A message's text as it is compared: without the attachment notes, trimmed. A client may send a
- * message with its attachment once and without it later (the Console with resendFiles off resends
- * only the text), so a message must compare the same either way.
+ * message with its attachment once and without it later (the Console sends an earlier image turn
+ * as its text alone), and the session holds what the model was told about an image, so a message
+ * must compare the same either way.
  */
 export function comparableText(text: string): string {
-  return text.split(IMAGE_NOT_READ_NOTE).join("").split(ATTACHMENT_NOT_READ_NOTE).join("").trim();
+  return text.replace(IMAGE_NOTE_PATTERN, "").split(ATTACHMENT_NOT_READ_NOTE).join("").trim();
 }
 
 /** What stands for a message: a sha256 of its comparable text (no attachment notes, trimmed). */
