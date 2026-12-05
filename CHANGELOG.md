@@ -6,6 +6,21 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.2.0-beta] - 2026-12-05
+
+The second beta, and the first published as a GitHub release. Tested with **MindStone Console 0.1.0-beta** (the stack journey on this pair).
+
+**Highlights:**
+- **Install:** the whole stack in Docker with one command (`install-stack.sh`, and `install-stack.ps1` on Windows).
+- **Setup and settings:** the Console's guided setup, with every setup choice also on Settings.
+- **Model providers:** enterprise model endpoints (Azure OpenAI, Bedrock, Vertex) and hosted-provider API keys.
+- **Memory:** recall across chats, memory search in chats, and learning from the owner's conversations with undo.
+- **Personas and knowledge:** personas and their components proposed in chat and approved in the Console, and knowledge bases recalled by meaning.
+- **Skills:** built from chat or the Console, then installed, disabled, enabled and uninstalled.
+- **Sandbox and tools:** a sandboxed shell that reaches only domains the owner approves, MCP servers, delegation to other agents, images in chat, and files out.
+
+The full list follows.
+
 ### Fixed
 - **The Console's Test fails for a model that returns no text** (#303). `POST /admin/providers/<id>/test` answered `{ ok: true, reply: "" }` for a model whose completion had no text, so the Console's Test button showed success for a model that gave no answer. A reply that is empty, only whitespace, or only reasoning is now `{ ok: false, model, latencyMs, error }` with the words a chat uses for the same thing (#260): `the model returned no text`, with the stop reason after it when the call did not end on a plain stop (`the model returned no text (stop reason: length)`). The Test now allows 1,024 tokens (it was 64), so a reasoning model has room to answer; one that is still reasoning at that limit is told so (it may answer in chat, where the limit is the model's own), and a model that calls a tool instead of answering is told that. The status is still `200`, as for any failed Test, and the audit entry has `ok: false`. A reply with text is unchanged. Covered in `scripts/smoke-enterprise-endpoints.sh`. Guide: `docs/gateway/API_REFERENCE.md`.
 - **A reply no longer says a proposal is waiting when none was saved** (#307). A Console reply could end with both the Approvals line (#272) and "(The persona proposal wasn't saved: too many…)", with nothing recorded. The gateway adds the cap line first and the Approvals line only after a recorded proposal, so the Approvals line in that reply, which came before the cap line, was the model's: stored replies end with the line, and the model read them back (transcript recall in another chat, and the messages a non-Pi-session route builds from the transcript) and wrote it itself. Now the runtime's own notes (the Console, terminal and connector Approvals lines and the "wasn't saved" notes) are taken out of the model's text before the turn's notes are added: a paragraph that is exactly one of them, whitespace aside and outside a code block, goes; a sentence that only mentions approvals stays. A note whose middle is a reason the runtime words (an invalid persona, skill or network proposal, and a network proposal not needed or capped) is matched by its fixed start and the ".)" it ends with, which must be the first ".)" after the start (no reason the runtime writes has one), so a paragraph that goes on past it is the model's own text and is left whole. So a reply has the Approvals line only when the turn recorded a proposal, the cap line only when one was refused, and a turn with one of each (a capped persona and a recorded skill, say) ends with the cap line and then one cue, on the Console, the CLI and connectors alike. A streamed reply holds back a paragraph that could still be one of the notes until it is complete, so what is shown is still the start of what is stored. Stored replies are also indexed for recall, and rebuilt into a route's messages, without the notes. Replies already indexed keep the line until they are indexed again. On a streamed turn, text held while its paragraph starts with a whole note start is not shown if the last model call breaks off or the client stops during a tool call. A reply that is only a copied note, with nothing recorded, ends empty. Covered in `scripts/smoke-approval-notes.sh`. Guide: `docs/gateway/API_REFERENCE.md`.
@@ -339,5 +354,6 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.1.0-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.2.0-beta...HEAD
+[0.2.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.1.0-beta...v0.2.0-beta
 [0.1.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/releases/tag/v0.1.0-beta
