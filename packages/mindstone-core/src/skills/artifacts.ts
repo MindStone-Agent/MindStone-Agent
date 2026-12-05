@@ -287,10 +287,39 @@ export function skillOutlineMarkdown(artifact: MindStoneSkillArtifact): string {
   ].join("\n");
 }
 
+/** The next patch version of `x.y.z` (a pre-release or build suffix is dropped); anything else is kept as it is. */
+function nextPatchVersion(version: string): string {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+  return match ? `${match[1]}.${match[2]}.${Number(match[3]) + 1}` : version;
+}
+
+/**
+ * A from-scratch draft written over a skill of the same id is a new version of
+ * it (#287: the Console's Edit sends every field from scratch). It keeps the
+ * skill's `origin` and `createdAt`; over an installed skill its version is the
+ * installed one's next patch version, over a draft (and no installed skill)
+ * the draft's own version. A draft from a built-in, and a new id, are as
+ * composed.
+ */
+function keepSkillLineage(skillsDir: string, artifact: MindStoneSkillArtifact): MindStoneSkillArtifact {
+  const installed = loadMindStoneSkillArtifact(skillsDir, artifact.id, "installed");
+  const previous = installed.ok ? installed : loadMindStoneSkillArtifact(skillDraftsDir(skillsDir), artifact.id, "draft");
+  if (!previous.ok) return artifact;
+  const before = previous.skill.artifact;
+  const version = before.version ? (installed.ok ? nextPatchVersion(before.version) : before.version) : artifact.version;
+  return {
+    ...artifact,
+    ...(version ? { version } : {}),
+    ...(before.origin ? { origin: before.origin } : {}),
+    ...(before.createdAt ? { createdAt: before.createdAt } : {}),
+  };
+}
+
 export function buildMindStoneSkillDraft(input: BuildSkillDraftInput): BuildSkillDraftResult {
   const composed = composeMindStoneSkillDraft(input);
   if (!composed.ok) return composed;
-  const { artifact, skillMarkdown } = composed;
+  const { skillMarkdown } = composed;
+  const artifact = input.fromBuiltin ? composed.artifact : keepSkillLineage(input.skillsDir, composed.artifact);
   const draftDir = join(skillDraftsDir(input.skillsDir), artifact.id);
   if (existsSync(join(draftDir, "skill.json")) && !input.force) {
     return { ok: false, error: `Draft already exists at ${draftDir} (use --force to overwrite)` };

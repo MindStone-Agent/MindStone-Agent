@@ -121,14 +121,15 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
       );
     }
   } else if (disabled.length) {
-    lines.push(only ? "Every skill the active persona lists is disabled." : "Every installed skill is disabled.");
+    // `only` can come from the persona or from a workflow step that narrowed it: the words fit both.
+    lines.push(only ? "Every skill on this turn's skill list is disabled." : "Every installed skill is disabled.");
   } else {
     lines.push(only ? "The active persona has no installed skills." : "No skills are installed yet.");
   }
   if (disabled.length) {
     // Ids only: they are lowercase letters, digits and hyphens, never a skill's text.
     lines.push(
-      `${only ? "The active persona lists these skills, but an admin has disabled them" : "An admin has disabled these installed skills"}, so their instructions aren't loaded and you must not act on them: ${disabled.join(", ")}. If the owner asks for one, say that the skill is disabled and that an admin can enable it again on the Skills page.`,
+      `${only ? "This turn's skill list names these skills, but an admin has disabled them" : "An admin has disabled these installed skills"}, so their instructions aren't loaded and you must not act on them: ${disabled.join(", ")}. If the owner asks for one, say that the skill is disabled and that an admin can enable it again on the Skills page.`,
     );
   }
   lines.push(

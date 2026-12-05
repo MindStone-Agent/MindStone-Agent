@@ -149,7 +149,7 @@ for (const top of ["skills", "personas", "workflows", "config.json"]) if (fs.exi
 process.stdout.write(crypto.createHash("sha256").update(out.join("\n")).digest("hex") + " " + out.length);'
 }
 DISABLED_LINE="An admin has disabled these installed skills"
-PERSONA_DISABLED_LINE="The active persona lists these skills, but an admin has disabled them"
+PERSONA_DISABLED_LINE="This turn's skill list names these skills, but an admin has disabled them"
 
 # --- 0. Set up: three installed skills, a draft that was never installed.
 grant
@@ -356,5 +356,42 @@ chat fixed
 in_prompt fixed present "ALPHA-SENTINEL-287" "BETA-TWO-SENTINEL-287" "GAMMA-THREE-SENTINEL-287"
 no_host_path "${AUDIT}" "the admin audit"
 echo "broken list ok"
+
+# --- 10. An edit (a from-scratch draft over the same id) keeps the skill's lineage:
+#         its origin and createdAt, and over an installed skill the next patch version.
+expect "$(post /admin/skills/drafts '{"fromBuiltin":"qa"}')" 200 "drafting the built-in qa"
+expect "$(post /admin/skills/qa/install '{}')" 200 "installing qa"
+expect "$(get '/admin/skills/qa?source=installed')" 200 "reading the installed qa"
+cp "${BODY}" "${TEMP_RUNTIME}/qa-installed.json"
+expect "$(post /admin/skills/drafts '{"id":"qa","label":"QA edited","description":"Edited from the Console","instructions":"# QA\nEDITED-QA-287","force":true}')" 200 "editing qa as a draft"
+expect "$(get '/admin/skills/qa?source=draft')" 200 "reading the edited draft"
+cp "${BODY}" "${TEMP_RUNTIME}/qa-draft.json"
+node -e '
+const fs = require("fs");
+const inst = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).skill, draft = JSON.parse(fs.readFileSync(process.argv[2], "utf8")).skill;
+const [a, b, c] = inst.version.split(/[.+-]/).map(Number);
+const want = `${a}.${b}.${c + 1}`;
+if (draft.origin !== "builtin:qa" || inst.origin !== "builtin:qa" || draft.version !== want || draft.createdAt !== inst.createdAt || draft.label !== "QA edited") {
+  console.error("the edit should keep origin and createdAt and take the next patch version " + want + ": installed " + JSON.stringify({ v: inst.version, o: inst.origin, c: inst.createdAt }) + ", draft " + JSON.stringify({ v: draft.version, o: draft.origin, c: draft.createdAt, l: draft.label }));
+  process.exit(1);
+}' "${TEMP_RUNTIME}/qa-installed.json" "${TEMP_RUNTIME}/qa-draft.json"
+# Saving that draft again doesn't bump it twice: the version still comes from the installed skill.
+expect "$(post /admin/skills/drafts '{"id":"qa","label":"QA edited twice","description":"Edited again","force":true}')" 200 "editing the qa draft again"
+expect "$(get '/admin/skills/qa?source=draft')" 200 "reading the twice-edited draft"
+DRAFT_V="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).skill.version)' "${TEMP_RUNTIME}/qa-draft.json")"
+body_js "b.skill.version === \"${DRAFT_V}\" && b.skill.origin === \"builtin:qa\" && b.skill.label === \"QA edited twice\"" "a draft edited again keeps its version and origin"
+# A draft with no installed skill keeps the draft's own version and origin when edited.
+expect "$(post /admin/skills/drafts '{"fromBuiltin":"integration-builder","id":"ib-copy"}')" 200 "drafting a copy of the integration builder"
+expect "$(get '/admin/skills/ib-copy?source=draft')" 200 "reading the copy"
+IB_V="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).skill.version)' "${BODY}")"
+[[ "${IB_V}" != "0.1.0" ]] || fail "control: the built-in copy should not start at 0.1.0"
+expect "$(post /admin/skills/drafts '{"id":"ib-copy","label":"IB copy","description":"Edited copy","force":true}')" 200 "editing the draft-only copy"
+expect "$(get '/admin/skills/ib-copy?source=draft')" 200 "reading the edited copy"
+body_js "b.skill.version === \"${IB_V}\" && b.skill.origin === \"builtin:integration-builder\" && b.skill.label === \"IB copy\"" "an edited draft with no installed skill keeps its version and origin"
+# A new id from scratch is a new skill.
+expect "$(post /admin/skills/drafts '{"id":"brand-new","label":"Brand new","description":"New"}')" 200 "drafting a new id"
+expect "$(get '/admin/skills/brand-new?source=draft')" 200 "reading the new draft"
+body_js 'b.skill.version === "0.1.0" && b.skill.origin === "custom"' "a new id starts at 0.1.0, custom"
+echo "edit lineage ok"
 
 echo "PASS: a disabled skill stays installed, is out of every path to the agent and says so, and comes back only through an enable with advanced settings"
