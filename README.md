@@ -127,7 +127,7 @@ The gateway, the web Console and its database, all in Docker. You need Docker wi
 curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | bash
 ```
 
-The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080`. Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. Memory is required: setup finishes only after an embedding test passes, and Ollama is the simplest source for it (see [A4](#a4-finish-setup-in-the-console), which also covers Ollama Cloud models). On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
+The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080`. Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. For memory, setup finishes after an embedding test passes, or when you choose **Skip memory for now** (recall then works by words only); Ollama is the simplest source for it (see [A4](#a4-finish-setup-in-the-console), which also covers Ollama Cloud models). On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
 
 Don't run it with `sudo`: on Linux, add your user to the `docker` group instead.
 
