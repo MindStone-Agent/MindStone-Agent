@@ -72,13 +72,12 @@ whole-suite number.
 **In the Console, proven by the fresh-install journey on main (December 2026).** The journey (`e2e/mindstone-journey` in the Console repo) installs the whole stack from scratch and drives it through the browser only. As of 2026-12-05 it passes on main:
 - one-command install; guided setup in the browser (provider, model, persona, memory with a live embedding test, optional connector, About you); every setup choice can be changed later in MindStone settings;
 - MindStone settings opens on an **Overview** (where setup stands, your choices, what the agent knows about you); configuration, secrets and restart sit under **Advanced**, behind a one-hour advanced-settings permission;
-- chat with streaming, Stop, interrupt-and-send and a queued follow-up; automatic conversation titles;
 - **Skills page:** view, edit, install, disable and re-enable each skill; the agent can draft a skill in chat and send it to **Approvals**;
 - personas built in the Console or by the agent, approved in the Console;
 - **automatic recall on by default**, across chats; regular users never see the owner's memory or documents;
-- enterprise model endpoints from the Console with a live Test (journey-proven for Azure OpenAI in Microsoft Foundry; Amazon Bedrock and Google Vertex AI with keys, and OpenAI-compatible gateways, are available; Entra ID, IAM and workload identity sign-in are planned, #140).
+- enterprise model endpoints from the Console with a live Test (journey-proven for Azure OpenAI in Microsoft Foundry against a local stub of the Azure API, not a live tenant; Amazon Bedrock and Google Vertex AI with keys, and OpenAI-compatible gateways, are available; Entra ID, IAM and workload identity sign-in are planned, #140).
 
-**Checked in browser UAT, not yet in the journey:** memory search in chat (owner turns only): the agent can search its memory by words, by date ("what did we talk about last week?") and by kind (conversation, journal, memory), and read a memory document.
+**Checked in browser UAT, not yet in the journey:** chat with streaming, Stop, interrupt-and-send and a queued follow-up; automatic conversation titles; memory search in chat (owner turns only): the agent can search its memory by words, by date ("what did we talk about last week?") and by kind (conversation, journal, memory), and read a memory document.
 
 **Known limits on main** (fixes in progress, #317): memory search and auto-recall look only at the newest 5,000 indexed chunks, so older material can drop out of both; vectors are compared in JavaScript (sqlite-vec is not loaded yet); nothing writes journals or lessons yet. **Roadmap:** the learning loop (#317), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
 
