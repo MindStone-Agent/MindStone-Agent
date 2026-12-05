@@ -8012,6 +8012,15 @@ export function enqueueConnectorReply(
   return undefined;
 }
 
+/**
+ * A connector's send policy for this channel: the channel's own `sendPolicy`, else the connector's
+ * declared default (email: approval_required). One function for the read before a turn (whether its
+ * reply gets an approvals line, #298) and the read when the reply is sent or held, so they agree.
+ */
+function connectorSendPolicy(connectorId: string, channelConfig: Record<string, unknown> | undefined): ReturnType<typeof resolveConnectorSendPolicy> {
+  return resolveConnectorSendPolicy({ connectorDefault: getConnector(connectorId)?.defaultSendPolicy, channelConfig });
+}
+
 async function handleConnectorInbound(params: {
   connectorId: string;
   ctx: ConnectorContext;
@@ -8123,7 +8132,7 @@ async function handleConnectorInbound(params: {
     agentId,
     audience: ownerTurn ? "owner" : "non_owner",
     // Read again below, when the reply is sent or held (#298).
-    repliesHeldForApproval: resolveConnectorSendPolicy({ connectorDefault: connectorImpl?.defaultSendPolicy, channelConfig }) === "approval_required",
+    repliesHeldForApproval: connectorSendPolicy(connectorId, channelConfig) === "approval_required",
     toolsAllowed,
     connectorContext: contextBlock,
     config: loadedConfig.config,
@@ -8238,7 +8247,7 @@ async function handleConnectorInbound(params: {
   // Send policy (issue #21): approval_required diverts the reply into the
   // durable ProposedAction store — an explicit human approve enqueues it onto
   // the normal delivery queue; nothing sends without a decision.
-  const sendPolicy = resolveConnectorSendPolicy({ connectorDefault: connector?.defaultSendPolicy, channelConfig });
+  const sendPolicy = connectorSendPolicy(connectorId, channelConfig);
   if (sendPolicy === "approval_required") {
     const approvals = new ApprovalStore();
     const proposal = approvals.propose({
