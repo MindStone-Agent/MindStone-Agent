@@ -14,7 +14,8 @@
 //     LEARN-BADID     keep "fact" naming a source id the turn doesn't have
 //     LEARN-SLOW      keep "none" after STUB_LEARNING_SLOW_MS (default 4000)
 //     LEARN-REPLYONLY keep "fact" naming only the reply as its source (refused: a fact needs the owner's message)
-//     LEARN-LESSONREPLY keep "lesson" naming only the reply (allowed: a lesson can come from the reply)
+//     LEARN-LESSONREPLY keep "lesson" naming only the reply (refused: every kind needs the owner's message)
+//     LEARN-LESSON keep "lesson" naming the owner's message and the reply (kept)
 //     LEARN-FORMAT    HTTP 400 "response_format is not supported" when the request has a
 //                     response_format; without one, a valid keep "fact"
 //     anything else   keep "none"
@@ -104,6 +105,7 @@ const server = createServer((req, res) => {
       case "LEARN-BADID": return respond(res, parsed, decision("fact", { source_message_ids: ["not-a-turn-id"] }));
       case "LEARN-REPLYONLY": return respond(res, parsed, decision("fact", { source_message_ids: [replyId] }));
       case "LEARN-LESSONREPLY": return respond(res, parsed, decision("lesson", { source_message_ids: [replyId] }));
+      case "LEARN-LESSON": return respond(res, parsed, decision("lesson", { source_message_ids: [ownerId, replyId] }));
       case "LEARN-SLOW": return respond(res, parsed, decision("none"), SLOW_MS);
       case "LEARN-FORMAT":
         if (parsed.response_format) {

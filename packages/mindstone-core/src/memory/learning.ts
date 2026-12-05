@@ -153,8 +153,6 @@ function firstJsonObject(text: string): string | undefined {
   return undefined;
 }
 
-/** Kinds that may come from the reply alone. */
-const OWNER_SOURCED_EXEMPT: readonly string[] = ["lesson", "open_thread"];
 
 export type MemoryDecisionParse = { ok: true; decision: MemoryDecision } | { ok: false; error: string };
 
@@ -201,9 +199,9 @@ export function parseMemoryDecision(text: string, allowed: { messageIds: string[
   if (helped !== null && typeof helped !== "boolean") return { ok: false, error: "helped is not true, false or null" };
   if (keep !== "none" && sources.length === 0) return { ok: false, error: "a kept memory names no source message" };
   // What the owner holds (a fact, preference, decision or correction) must come from the owner's own
-  // message, not from the reply alone: a reply can repeat what someone else wrote. A lesson or an open
-  // thread can come from the reply.
-  if (allowed.ownerMessageId !== undefined && !OWNER_SOURCED_EXEMPT.includes(keep) && keep !== "none" && !sources.includes(allowed.ownerMessageId)) {
+  // message, not from the reply alone: a reply can repeat what someone else wrote (a tool's result,
+  // this turn's or an earlier one's, or a recalled passage). Every kind, lessons included (#317 review round 3).
+  if (allowed.ownerMessageId !== undefined && keep !== "none" && !sources.includes(allowed.ownerMessageId)) {
     return { ok: false, error: `a kept ${keep} doesn't name the owner's message as its source` };
   }
   return { ok: true, decision: { keep: keep as MemoryDecision["keep"], importance, source_message_ids: sources, used_memory_ids: used, helped } };
@@ -223,27 +221,25 @@ export const LEARNED_MEMORY_MAX_CHARS = 600;
 
 export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
   return [
-    "You write one short note for an assistant's long-term memory, from one chat turn between the owner and the assistant.",
+    "You write one short note for an assistant's long-term memory, from the owner's own message in one chat turn.",
     `The note records ${KIND_GUIDANCE[kind]}.`,
     LEARNED_LESSON_KINDS.includes(kind)
       ? 'Write it in the first person as the assistant ("I should ...").'
       : 'Write it in neutral third person about "the owner".',
-    "One to three plain sentences, under 400 characters. Only what the turn says; nothing invented.",
+    "One to three plain sentences, under 400 characters. Only what the owner's message says; nothing invented.",
+    "If the owner's message alone does not state it, answer with nothing at all.",
     "No passwords, keys, tokens or other secrets. No headings, lists, code, quotes of the whole turn, or front matter.",
     "Answer with the note only.",
   ].join("\n");
 }
 
-export function memoryWriterPrompt(turn: LearningTurnText, options: { ownerOnly?: boolean } = {}): string {
-  // A fact, preference, decision or correction is written from the owner's own words only: the reply can
-  // carry a tool result's text (an email, a web page), which is never the owner's (#317 review round 2).
-  if (options.ownerOnly) return ["Turn:", `[owner message id=${turn.user.id}]`, bounded(turn.user.text), "", "Write only from the owner's message above."].join("\n");
-  return turnBlock(turn);
-}
-
-/** Kinds that may come from the reply alone; every other kind must come from the owner's own message. */
-export function learnedKindNeedsOwnerWords(kind: string): boolean {
-  return !OWNER_SOURCED_EXEMPT.includes(kind);
+/**
+ * The writer's user message: the owner's own message only, never the reply. A reply can carry a tool's
+ * result (an email, a web page), this turn's or an earlier one's, which is never the owner's words
+ * (#317 review rounds 2 and 3).
+ */
+export function memoryWriterPrompt(turn: LearningTurnText): string {
+  return ["Turn:", `[owner message id=${turn.user.id}]`, bounded(turn.user.text), "", "Write only from the owner's message above."].join("\n");
 }
 
 /**
@@ -264,7 +260,8 @@ export function cleanLearnedMemoryText(text: string): string | undefined {
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!plain) return undefined;
+  // A writer told to answer with nothing when the owner's message doesn't state it may still say so in words.
+  if (!plain || /^[("'\[]*(?:nothing|none|n\/a|empty)[)"'\].!]*$/i.test(plain)) return undefined;
   const masked = redactSecrets(plain);
   if (masked.length <= LEARNED_MEMORY_MAX_CHARS) return masked;
   const cut = masked.slice(0, LEARNED_MEMORY_MAX_CHARS);

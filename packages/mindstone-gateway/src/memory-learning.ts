@@ -29,7 +29,6 @@ import {
   memoryDecisionPrompt,
   memoryLearningSettings,
   memoryWriterPrompt,
-  learnedKindNeedsOwnerWords,
   memoryWriterSystemPrompt,
   parseMemoryDecision,
   writeLearnedMemory,
@@ -72,8 +71,6 @@ export type LearningTurn = {
   /** The model the turn actually ran on (the route result's), when known: the writer when no background writer is set. */
   chatModel?: string;
   source?: TranscriptEntry["source"];
-  /** A tool ran in the turn: its result may be in the reply, so nothing is learned from the reply alone. */
-  toolRan?: boolean;
 };
 
 export type LearningDeps = {
@@ -104,11 +101,10 @@ export function learningSourceAllowed(source: { substrate?: string } | undefined
   return typeof source?.substrate === "string" && LEARNING_SUBSTRATES.has(source.substrate);
 }
 
-/** From a pi-session route result: whether a tool ran, and whether the turn rewound the conversation. */
-export function learningTurnSignals(raw: unknown): { toolRan: boolean; rewound: boolean } {
-  const pi = (raw as { piSession?: { eventCounts?: Record<string, number>; rewind?: unknown } } | undefined)?.piSession;
-  const counts = pi?.eventCounts ?? {};
-  return { toolRan: (counts.tool_execution_end ?? 0) > 0 || (counts.tool_execution_start ?? 0) > 0, rewound: pi?.rewind !== undefined };
+/** From a pi-session route result: whether the turn rewound the conversation (an edit or a regenerate that took turns back). */
+export function learningTurnSignals(raw: unknown): { rewound: boolean } {
+  const pi = (raw as { piSession?: { rewind?: unknown } } | undefined)?.piSession;
+  return { rewound: pi?.rewind !== undefined };
 }
 
 /**
@@ -248,13 +244,6 @@ export class MemoryLearningQueue {
       return;
     }
     const kind = decision.keep as LearnedMemoryKind;
-    const ownerOnly = learnedKindNeedsOwnerWords(kind);
-    if (!ownerOnly && turn.toolRan) {
-      // A lesson or open thread may come from the reply alone, and a tool's result can be in the reply.
-      this.#failures = 0;
-      this.#record(turn, "none", { ...decisionCall, decision, reason: "tool_ran" });
-      return;
-    }
     // The writer: the one set, else the model the turn actually ran on (the executor may have fallen
     // back from the configured one), else the decision model, which is known to answer.
     const writer = writerModel ?? turn.chatModel ?? decisionModel;
@@ -265,7 +254,7 @@ export class MemoryLearningQueue {
         config: turn.config,
         model: writer,
         system: memoryWriterSystemPrompt(kind),
-        user: memoryWriterPrompt(learningTurn, { ownerOnly }),
+        user: memoryWriterPrompt(learningTurn),
         maxTokens: LEARNING_WRITER_MAX_TOKENS,
         timeoutMs: LEARNING_WRITER_TIMEOUT_MS,
       });

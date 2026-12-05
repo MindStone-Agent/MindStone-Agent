@@ -2815,7 +2815,7 @@ async function runConfiguredRouteUncounted(input: {
       const signals = learningTurnSignals(route.result.raw);
       // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
       // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
-      if (userEntry && learningSourceAllowed(source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry)) {
+      if (userEntry && learningSourceAllowed(userEntry.source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry)) {
         memoryLearning.enqueue({
           config: input.config,
           sessionKey: input.sessionKey,
@@ -2827,7 +2827,6 @@ async function runConfiguredRouteUncounted(input: {
           // The model the executor actually ran on: it can differ from the configured one (#317 review).
           chatModel: route.result.model?.id,
           source,
-          toolRan: signals.toolRan,
         });
       }
     }
