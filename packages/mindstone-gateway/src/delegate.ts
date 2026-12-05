@@ -251,6 +251,8 @@ export function createDelegateTool(input: {
   limits: DelegationLimits;
   /** For the gateway-wide limit on children (routing.delegation.maxConcurrentTotal). */
   config?: MindStoneConfig;
+  /** The turn has a working folder the child shares (#304); the description says so only then. */
+  sharedFolder?: boolean;
   runChild(agentId: string, task: string, signal: AbortSignal): Promise<DelegateChildOutcome>;
 }): DelegateToolDefinition {
   const acquire = semaphore(input.limits.maxConcurrent);
@@ -266,7 +268,10 @@ export function createDelegateTool(input: {
     description: [
       "Hand a task to another agent, or to yourself with a fresh context, and get its reply.",
       "The agent works on the task alone, with only what you write in the task, and answers once; it cannot ask you questions or delegate further.",
-      "It can't see this conversation or files attached to it: put the text it needs in the task. It works in the same working folder as you, so it can use files you made there (name them in the task); when delegating in parallel, give each task its own file names, since they share the folder.",
+      "It can't see this conversation or files attached to it: put the text it needs in the task.",
+      ...(input.sharedFolder
+        ? ["It works in the same working folder as you, so it can use files you made there (name them in the task). Parallel tasks and your own tool calls in the same message share that folder: give each task its own file names."]
+        : []),
       "Write the whole task: what to do, what to return, and anything it needs to know.",
       `Several calls in one message run at the same time (at most ${input.limits.maxConcurrent} at once, ${input.limits.maxPerTurn} per turn).`,
       `Agents: ${listing}.`,
