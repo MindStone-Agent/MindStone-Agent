@@ -260,7 +260,7 @@ export function cleanLearnedMemoryText(text: string): string | undefined {
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
-  // A writer told to answer with nothing when the owner's message doesn't state it may still say so in words.
+  // A writer told to answer NONE may word it differently: the common short forms count as NONE too.
   if (!plain || /^[("'\[*_`\s]*(?:none|nothing|n\/a|empty|no note)(?: at all| to record)?[)"'\].!*_`\s]*$/i.test(plain)) return undefined;
   const masked = redactSecrets(plain);
   if (masked.length <= LEARNED_MEMORY_MAX_CHARS) return masked;
