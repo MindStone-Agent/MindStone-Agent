@@ -3,7 +3,7 @@
  * the authority: it checks every entry again and refuses what it can't use, so an entry this module
  * keeps and the proxy drops is refused, never let through. These rules match the proxy's
  * (sandbox/egress/proxy.mjs `normalHost`, `parseAllowList`); scripts/smoke-egress-proxy.sh checks
- * that both decide the same on a shared set of entries.
+ * that both decide the same on a shared set of entries, when the core build is present.
  */
 
 import type { MindStoneConfig } from "../config/types.js";

@@ -137,14 +137,16 @@ function log(fields) {
 }
 
 function makeAllowListReader(file) {
-  let cached = { mtimeMs: -1, size: -1, list: parseAllowList([]) };
+  // Keyed on inode too: the gateway replaces the file by rename, which always gives a new inode,
+  // so a same-size list written within the same mtime tick is still read.
+  let cached = { mtimeMs: -1, size: -1, ino: -1, list: parseAllowList([]) };
   return () => {
     let stats;
     try { stats = statSync(file); } catch {
-      if (cached.mtimeMs !== 0) { cached = { mtimeMs: 0, size: 0, list: parseAllowList([]) }; log({ event: "allow_list", entries: 0, note: "no allow-list file: everything is refused" }); }
+      if (cached.mtimeMs !== 0) { cached = { mtimeMs: 0, size: 0, ino: 0, list: parseAllowList([]) }; log({ event: "allow_list", entries: 0, note: "no allow-list file: everything is refused" }); }
       return cached.list;
     }
-    if (stats.mtimeMs === cached.mtimeMs && stats.size === cached.size) return cached.list;
+    if (stats.mtimeMs === cached.mtimeMs && stats.size === cached.size && stats.ino === cached.ino) return cached.list;
     let list = parseAllowList([]);
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8"));
@@ -153,7 +155,7 @@ function makeAllowListReader(file) {
     } catch (error) {
       log({ event: "allow_list", entries: 0, note: `the allow-list file could not be read (${error.message}): everything is refused` });
     }
-    cached = { mtimeMs: stats.mtimeMs, size: stats.size, list };
+    cached = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino, list };
     return list;
   };
 }
@@ -166,17 +168,25 @@ export function parseUpstream(raw) {
   return { host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 80) };
 }
 
-export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = (name) => lookup(name, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address)), connectTimeoutMs = 15_000, idleMs = 120_000, maxTunnels = 256 } = {}) {
+export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = (name) => lookup(name, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address)), connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256 } = {}) {
   const readAllowList = makeAllowListReader(allowFile);
-  let tunnels = 0;
+  // Open requests of both kinds (tunnels and plain HTTP), counted from the moment one is taken on,
+  // before any await, so a burst can't all pass the check while their lookups are pending.
+  let open = 0;
+  const take = () => { if (open >= maxConnections) return false; open += 1; return true; };
+  const release = () => { open -= 1; };
 
-  // Where to connect for an allowed host: the checked address, or the upstream proxy (which resolves it).
+  // Where to connect for an allowed host. The name is always resolved here and refused if any of
+  // its addresses is private or reserved, with or without an upstream proxy: an enterprise proxy
+  // usually reaches the internal network, so it is never trusted to refuse those itself. Without
+  // an upstream the proxy connects to the address it checked. Through one it sends the name (an
+  // enterprise proxy's own rules work on names), and the upstream proxy resolves it again.
   async function route(target) {
-    if (upstream) return { address: upstream.host, port: upstream.port, viaUpstream: true };
     let addresses;
     try { addresses = await resolve(target.host); } catch { addresses = []; }
     const judged = judgeAddresses(target.host, addresses);
     if (judged.refused) return judged;
+    if (upstream) return { address: upstream.host, port: upstream.port, viaUpstream: true };
     return { address: judged.address, port: target.port, viaUpstream: false };
   }
 
@@ -197,6 +207,14 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       res.writeHead(400, { "content-type": "text/plain" }).end("The sandbox's proxy forwards http:// URLs and tunnels HTTPS (CONNECT) only.\n");
       return;
     }
+    if (!take()) {
+      log({ kind: "http", decision: "refused", reason: "too many open connections" });
+      res.writeHead(503, { "content-type": "text/plain" }).end("Refused by the sandbox's egress proxy: too many open connections\n");
+      return;
+    }
+    let released = false;
+    const done = () => { if (!released) { released = true; release(); } };
+    res.on("close", done);
     const target = judgeTarget(url.hostname, Number(url.port || 80), "http", readAllowList());
     const routed = target.refused ? target : await route(target);
     if (routed.refused) {
@@ -212,6 +230,8 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       path: routed.viaUpstream ? `http://${target.host}${url.pathname}${url.search}` : `${url.pathname}${url.search}`,
       headers, setHost: false, timeout: connectTimeoutMs,
     });
+    // A sandbox that goes away mid-request takes the outgoing request with it.
+    res.on("close", () => outgoing.destroy());
     let down = 0;
     outgoing.on("response", (answer) => {
       res.writeHead(answer.statusCode ?? 502, answer.headers);
@@ -235,23 +255,33 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       client.end(`HTTP/1.1 ${status}\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nRefused by the sandbox's egress proxy: ${reason}\n`);
     };
     client.on("error", () => client.destroy());
-    if (tunnels >= maxTunnels) { refuse("503 Service Unavailable", "too many open tunnels"); return; }
+    if (!take()) { refuse("503 Service Unavailable", "too many open connections"); return; }
+    // The slot is given back once, when the client's socket closes, whatever stage it closed in:
+    // during the lookup, while connecting, or mid-tunnel. Idle sockets are closed from here too.
+    let released = false;
+    let remote;
+    client.on("close", () => {
+      if (!released) { released = true; release(); }
+      remote?.destroy();
+    });
+    client.setTimeout(idleMs, () => client.destroy());
     const match = /^([^:\s]+):(\d{1,5})$/.exec(req.url ?? "");
     if (!match) { refuse("400 Bad Request", "CONNECT needs host:port"); return; }
     const target = judgeTarget(match[1], Number(match[2]), "connect", readAllowList());
     if (target.refused) { refuse("403 Forbidden", target.refused, { host: match[1].slice(0, 253), port: Number(match[2]) }); return; }
     const routed = await route(target);
     if (routed.refused) { refuse("403 Forbidden", routed.refused, { host: target.host, port: target.port }); return; }
+    if (client.destroyed) { log({ kind: "connect", host: target.host, port: target.port, decision: "failed", reason: "the sandbox closed the connection before it was opened" }); return; }
 
-    tunnels += 1;
     let up = head.length;
     let down = 0;
     let settled = false;
     const server = netConnect({ host: routed.address, port: routed.port });
+    remote = server;
+    server.setTimeout(idleMs, () => server.destroy());
     const finish = (decision, reason) => {
       if (settled) return;
       settled = true;
-      tunnels -= 1;
       log({ kind: "connect", host: target.host, port: target.port, address: routed.viaUpstream ? undefined : routed.address, upstream: routed.viaUpstream || undefined, decision, reason, up, down, ms: Date.now() - started });
     };
     const timer = setTimeout(() => server.destroy(new Error("timed out connecting")), connectTimeoutMs);
@@ -261,13 +291,15 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       else client.destroy();
       finish("failed", error.message);
     });
+    let relaying = false;
+    server.on("close", () => { if (!relaying) finish("failed", "closed before the tunnel opened"); });
     const relay = () => {
+      relaying = true;
       if (head.length) server.write(head);
       client.on("data", (chunk) => { up += chunk.length; });
       server.on("data", (chunk) => { down += chunk.length; });
       client.pipe(server);
       server.pipe(client);
-      client.setTimeout(idleMs, () => { client.destroy(); server.destroy(); });
       client.on("close", () => { server.destroy(); finish("allowed"); });
       server.on("close", () => { client.destroy(); finish("allowed"); });
     };
@@ -299,6 +331,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
 
   server.on("clientError", (_error, socket) => socket.destroy());
   server.headersTimeout = 15_000;
+  server.timeout = idleMs;
   server.requestTimeout = 60_000;
   return new Promise((resolveStarted) => server.listen(port, host, () => resolveStarted(server)));
 }

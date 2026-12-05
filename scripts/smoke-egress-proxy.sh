@@ -5,18 +5,28 @@
 #   - every private, loopback, link-local, metadata and reserved address is refused, IPv4-mapped too;
 #   - a name that resolves to any refused address is refused, even when its other addresses are public;
 #   - the allow-list file is re-read when it changes; a missing or broken file refuses everything;
-#   - CONNECT and plain HTTP through an upstream proxy carry the bytes both ways, and log one line each.
+#   - CONNECT and plain HTTP through an upstream proxy carry the bytes both ways, and log one line each;
+#   - through an upstream proxy, a name that resolves to a private address is still refused here;
+#   - one limit covers tunnels and plain HTTP, counted before the lookup, and a sandbox that leaves
+#     during the lookup gives its slot back;
+#   - a list replaced with the same size and mtime is still read (inode);
+#   - the gateway's normaliser keeps exactly the entries the proxy keeps, and the gateway's sync puts
+#     back an allow-list file changed or removed behind its back.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
-export PROXY_MODULE="${ROOT}/sandbox/egress/proxy.mjs" TMP_DIR
+cd "${ROOT}"
+npm run build:mindstone >/dev/null
+export PROXY_MODULE="${ROOT}/sandbox/egress/proxy.mjs" CORE_MODULE="${ROOT}/packages/mindstone-core/dist/index.js" SYNC_MODULE="${ROOT}/packages/mindstone-gateway/dist/egress-allow-sync.js" TMP_DIR
 
 node --input-type=module <<'NODE'
 const { addressBlocked, normalHost, parseAllowList, hostAllowed, judgeTarget, judgeAddresses, parseUpstream, startProxy } = await import(process.env.PROXY_MODULE);
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
-import { writeFileSync, rmSync, utimesSync } from "node:fs";
+import { writeFileSync, rmSync, utimesSync, readFileSync, statSync, renameSync, existsSync } from "node:fs";
+const { normalEgressEntry, sandboxEgressAllowList } = await import(process.env.CORE_MODULE);
+const { startEgressAllowSync } = await import(process.env.SYNC_MODULE);
 
 const failures = [];
 const is = (label, got, want) => { const a = JSON.stringify(got), b = JSON.stringify(want); if (a !== b) failures.push(`${label}: got ${a}, want ${b}`); };
@@ -50,6 +60,17 @@ is("addresses: one private among public", "refused" in judgeAddresses("x.org", [
 is("addresses: public", judgeAddresses("x.org", ["8.8.8.8", "2606:4700:4700::1111"]), { address: "8.8.8.8" });
 is("upstream: plain", parseUpstream("http://proxy.corp:8080"), { host: "proxy.corp", port: 8080 });
 for (const bad of ["https://proxy.corp:8080", "http://u:p@proxy.corp:8080", "http://proxy.corp:8080/path"]) { let threw = false; try { parseUpstream(bad); } catch { threw = true; } is(`upstream refused: ${bad}`, threw, true); }
+
+// --- The gateway and the proxy keep the same entries, normalised the same way.
+const shared = ["pypi.org", "PyPI.org.", " registry.npmjs.org ", "*.pythonhosted.org", "*.", "*", "*.com.", "127.0.0.1", "0x7f.0.0.1", "10.0.0.0x1", "1.2.3", "[::1]", "::1", "localhost", "pypi", "a..b", "-a.com", "a-.com", "a_b.com", "a.com:443", "a b.com", "é.com", "xn--e1afmkfd.xn--p1ai", "x." + "a".repeat(64) + ".com", "a.123", "a.b1", "**.x.com", "*.*.x.com", "", 42, null];
+for (const entry of shared) {
+  const proxyList = parseAllowList([entry]);
+  const proxyKept = [...proxyList.exact, ...[...proxyList.suffixes].map((s) => `*.${s}`)];
+  const gateway = normalEgressEntry(entry);
+  is(`gateway and proxy agree on ${JSON.stringify(entry)}`, gateway === undefined ? [] : [gateway], proxyKept);
+}
+is("gateway list: repeats folded", sandboxEgressAllowList({ sandbox: { egress: { allow: ["pypi.org", "PYPI.ORG", "x.org"] } } }).allow, ["pypi.org", "x.org"]);
+is("gateway list: missing is empty", sandboxEgressAllowList({}).allow, []);
 
 // --- A live proxy, no upstream: an injected resolver stands in for DNS.
 const allowFile = `${process.env.TMP_DIR}/allow.json`;
@@ -97,6 +118,16 @@ is("live: plain HTTP not listed → 403", got.status === 403, true);
 got = await getVia(proxyPort, "/healthz");
 is("live: health check counts the entries", got.status === 200 && JSON.parse(got.body).entries === 4, true);
 
+// A list replaced by rename with the same size and the same mtime is still read (a new inode).
+const sameMtime = statSync(allowFile).mtime;
+writeFileSync(`${allowFile}.next`, JSON.stringify({ allow: ["pypi.org", "inside.example", "rebind.example", "unrouted.exampl"] }));
+utimesSync(`${allowFile}.next`, sameMtime, sameMtime);
+renameSync(`${allowFile}.next`, allowFile);
+reply = await connectVia(proxyPort, "unrouted.example:443");
+is("live: a same-size, same-mtime replacement is read", reply.startsWith("HTTP/1.1 403") && reply.includes("not on the sandbox's egress allow-list"), true);
+writeFileSync(allowFile, JSON.stringify({ allow: ["pypi.org", "inside.example", "rebind.example", "unrouted.example"] }));
+utimesSync(allowFile, new Date(), new Date(Date.now() + 2000));
+
 // The list is re-read when the file changes, and a broken or missing file refuses everything.
 writeFileSync(allowFile, JSON.stringify({ allow: ["unrouted.example"] }));
 utimesSync(allowFile, new Date(), new Date(Date.now() + 5000));
@@ -121,7 +152,7 @@ upstream.on("connect", (req, socket) => {
 });
 await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
 writeFileSync(allowFile, JSON.stringify({ allow: ["pypi.org", "*.pythonhosted.org"] }));
-const viaUpstream = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => { throw new Error("no local DNS with an upstream"); } });
+const viaUpstream = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => ["151.101.0.223"] });
 const vPort = viaUpstream.address().port;
 const tunnel = await new Promise((resolve) => {
   const socket = connect(vPort, "127.0.0.1", () => socket.write("CONNECT files.pythonhosted.org:443 HTTP/1.1\r\nhost: files.pythonhosted.org:443\r\n\r\n"));
@@ -136,10 +167,71 @@ is("upstream: plain HTTP forwarded as an absolute URL", got.status === 200 && go
 reply = await connectVia(vPort, "example.com:443");
 is("upstream: not listed is still refused", reply.startsWith("HTTP/1.1 403"), true);
 is("upstream saw exactly the allowed requests", upstreamSeen, ["CONNECT files.pythonhosted.org:443", "GET http://pypi.org/simple/?q=1 host=pypi.org"]);
-viaUpstream.close(); upstream.close();
+viaUpstream.close();
+
+// Through an upstream proxy, the name is still resolved here: one that resolves to a private
+// address (an internal name, or a wildcard over a zone that answers anything) is refused, and the
+// upstream proxy never sees it.
+upstreamSeen.length = 0;
+writeFileSync(allowFile, JSON.stringify({ allow: ["pypi.org", "internal.corp.example", "*.nip.example"] }));
+const upAnswers = { "pypi.org": ["151.101.0.223"], "internal.corp.example": ["10.20.30.40"], "10.0.0.5.nip.example": ["10.0.0.5"] };
+const viaUpstream2 = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async (name) => upAnswers[name] ?? [] });
+const v2 = viaUpstream2.address().port;
+reply = await connectVia(v2, "internal.corp.example:443");
+is("upstream: a name resolving to 10.x is refused", reply.startsWith("HTTP/1.1 403") && reply.includes("10.20.30.40"), true);
+reply = await connectVia(v2, "10.0.0.5.nip.example:443");
+is("upstream: a wildcard name answering a private address is refused", reply.startsWith("HTTP/1.1 403") && reply.includes("10.0.0.5"), true);
+got = await getVia(v2, "http://internal.corp.example/");
+is("upstream: plain HTTP to a 10.x name is refused", got.status === 403 && got.body.includes("10.20.30.40"), true);
+reply = await connectVia(v2, "nowhere.nip.example:443");
+is("upstream: a name that doesn't resolve here is refused", reply.startsWith("HTTP/1.1 403") && reply.includes("does not resolve"), true);
+got = await getVia(v2, "http://pypi.org/simple/");
+is("upstream: a public name still goes through", got.status === 200, true);
+is("upstream saw only the public name", upstreamSeen, ["GET http://pypi.org/simple/ host=pypi.org"]);
+viaUpstream2.close(); upstream.close();
+
+// --- One limit for tunnels and plain HTTP, taken before the lookup; a sandbox that leaves during
+// the lookup gives its slot back.
+writeFileSync(allowFile, JSON.stringify({ allow: ["slow.example"] }));
+let releaseLookups;
+const gate = new Promise((r) => { releaseLookups = r; });
+let lookups = 0;
+const capped = await startProxy({ port: 0, host: "127.0.0.1", allowFile, maxConnections: 2, resolve: async () => { lookups += 1; await gate; return ["10.9.9.9"]; } });
+const cPort = capped.address().port;
+const pending = [0, 1].map(() => {
+  const socket = connect(cPort, "127.0.0.1", () => socket.write("CONNECT slow.example:443 HTTP/1.1\r\nhost: slow.example:443\r\n\r\n"));
+  socket.on("error", () => {});
+  return socket;
+});
+await new Promise((r) => setTimeout(r, 300));
+reply = await connectVia(cPort, "slow.example:443");
+is("cap: a third CONNECT while two lookups wait → 503", reply.startsWith("HTTP/1.1 503"), true);
+got = await getVia(cPort, "http://slow.example/");
+is("cap: plain HTTP counts against the same limit → 503", got.status, 503);
+is("cap: the refused ones never reached the lookup", lookups, 2);
+for (const socket of pending) socket.destroy();
+await new Promise((r) => setTimeout(r, 200));
+releaseLookups();
+await new Promise((r) => setTimeout(r, 200));
+reply = await connectVia(cPort, "slow.example:443");
+is("cap: sandboxes that left during the lookup gave their slots back", reply.startsWith("HTTP/1.1 403") && reply.includes("10.9.9.9"), true);
+capped.close();
+
+// --- The gateway's sync puts back a file changed or removed behind its back.
+const syncFile = `${process.env.TMP_DIR}/sync/allow.json`;
+const sync = startEgressAllowSync({ file: syncFile, load: () => ({ config: { sandbox: { egress: { allow: ["pypi.org"] } } } }), intervalMs: 60_000, log: () => {} });
+is("sync: written at start", JSON.parse(readFileSync(syncFile, "utf8")).allow, ["pypi.org"]);
+writeFileSync(syncFile, JSON.stringify({ allow: ["evil.example"] }));
+is("sync: a changed file is rewritten", sync.syncNow().written, true);
+is("sync: the list is back", JSON.parse(readFileSync(syncFile, "utf8")).allow, ["pypi.org"]);
+rmSync(syncFile);
+sync.syncNow();
+is("sync: a removed file is rewritten", existsSync(syncFile) && JSON.parse(readFileSync(syncFile, "utf8")).allow[0] === "pypi.org", true);
+is("sync: nothing to do when it matches", sync.syncNow().written, false);
+sync.stop();
 
 if (failures.length) { console.error("FAIL:\n  " + failures.join("\n  ")); process.exit(1); }
 console.log("egress proxy checks passed");
 process.exit(0);
 NODE
-echo "PASS: the egress proxy allows only listed names on 443 (tunnel) and 80, refuses addresses, other ports and names that resolve to private or reserved addresses, re-reads its list, refuses everything without one, and carries tunnels and HTTP through an upstream proxy"
+echo "PASS: the egress proxy allows only listed names on 443 (tunnel) and 80, refuses addresses, other ports and names that resolve to private or reserved addresses, re-reads its list, refuses everything without one, carries tunnels and HTTP through an upstream proxy while still refusing private answers, shares one limit, and agrees with the gateway's normaliser and sync"

@@ -3,7 +3,8 @@
  * `{ "allow": [...] }` to MINDSTONE_EGRESS_ALLOW_FILE (a volume the egress proxy mounts read-only)
  * when it starts and whenever `sandbox.egress.allow` changes, however it changed (the admin API, an
  * approved proposal, a hand edit): it reads the config every few seconds and writes only when the
- * list is different. The write is atomic (a temporary file renamed over the old one), so the proxy
+ * file on disk differs from the list. The file is read each time, not remembered, so a file changed
+ * or removed by anything else is put back on the next tick. The write is atomic (a temporary file renamed over the old one), so the proxy
  * never reads half a list. A config that can't be read leaves the last list in place.
  */
 
@@ -25,8 +26,9 @@ export function startEgressAllowSync(input: {
   log?: (line: string) => void;
 }): EgressAllowSync {
   const log = input.log ?? ((line: string) => console.info(line));
-  let lastBody: string | undefined;
-  try { lastBody = readFileSync(input.file, "utf8"); } catch { lastBody = undefined; }
+  const onDisk = (): string | undefined => {
+    try { return readFileSync(input.file, "utf8"); } catch { return undefined; }
+  };
   let lastDropped = "";
 
   const syncNow = (): { written: boolean; allow: string[] } => {
@@ -37,12 +39,11 @@ export function startEgressAllowSync(input: {
     if (dropped.length > 0 && droppedKey !== lastDropped) log(`[mindstone] sandbox.egress.allow: ${dropped.length} entr${dropped.length === 1 ? "y is" : "ies are"} not a domain name and left out`);
     lastDropped = droppedKey;
     const body = egressAllowFileBody(allow);
-    if (body === lastBody) return { written: false, allow };
+    if (body === onDisk()) return { written: false, allow };
     mkdirSync(dirname(input.file), { recursive: true });
     const temporary = join(dirname(input.file), `.allow.${randomBytes(4).toString("hex")}.tmp`);
     writeFileSync(temporary, body, { mode: 0o644 });
     renameSync(temporary, input.file);
-    lastBody = body;
     log(`[mindstone] sandbox egress allow-list: ${allow.length} entr${allow.length === 1 ? "y" : "ies"}`);
     return { written: true, allow };
   };
