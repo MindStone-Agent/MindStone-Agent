@@ -65,7 +65,7 @@ Delegation is only on the `pi-session` route, and off with `routing.pi.noExtensi
 
 Cost: each child is one turn of its agent, on that agent's model, with that agent's own prompt (identity, persona and, for the owner, recall).
 
-Concurrency: a turn can run up to 4 children at once (`maxConcurrent`). A provider plan that allows fewer requests at once can refuse the extra ones; Ollama Cloud's free plan allowed one concurrent request when this was written (`OLLAMA_CLOUD_QWEN3.5.md`). A refused child comes back as `<agent> did not answer: …`. On such a plan, set `routing.delegation.maxConcurrent` to the plan's limit.
+Concurrency: a turn can run up to 4 children at once (`maxConcurrent`). A provider plan that allows fewer requests at once can make the extra ones wait or refuse them; Ollama Cloud's free plan allowed one concurrent request when this was written (`OLLAMA_CLOUD_QWEN3.5.md`). A child that is refused or runs past `timeoutSeconds` comes back as `<agent> did not answer: …`. On such a plan, set `routing.delegation.maxConcurrent` to the plan's limit.
 
 ## Why our own tool, not a Pi package
 

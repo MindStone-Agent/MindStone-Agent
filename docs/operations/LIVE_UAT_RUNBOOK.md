@@ -10,7 +10,7 @@ _Last updated: 2026-08-05. Items 1–5 cover the MVP marathon; the
 appendix accumulates wishlist-sprint additions._
 
 > **Items 1, 2 and 3 are DONE as of 2026-08-05.** All three were run against an
-> Ollama Cloud key (`ollama-cloud/deepseek-v4-pro:cloud`) on an aarch64 single-board computer (1 GB RAM),
+> Ollama Cloud key (`ollama-cloud/deepseek-v4-pro:cloud`) on a single-board computer (1 GB RAM),
 > aarch64 / Debian 11 / Node 24. None of them needed `openai-codex`; any
 > authenticated provider satisfies the prereq in section 0. Results and bounds:
 > [`LOCAL_MODELS.md`](LOCAL_MODELS.md). Items 4 and 5 still need a human.

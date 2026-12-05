@@ -6,7 +6,7 @@
 
 ## Goal
 
-MindStone-Agent must not share runtime state with your normal Pi install or any other Pi-based agent, or any other account-level Pi state.
+MindStone-Agent must not share runtime state with your normal Pi install any other Pi-based agent, or any other account-level Pi state.
 
 Do not run bare `pi` for this project. Use the project wrapper:
 

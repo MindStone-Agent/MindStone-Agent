@@ -2,7 +2,7 @@
 
 **Status:** Design draft, 2026-09-17. Bookmarked, not scheduled. No integration code has been written.
 **Decides:** #38 (candidate UI), and gives #15 (MindStone Console) its shape. Touches #24 (approvals) and #25 (observability). Assistant features after the beta (routines, agent-to-agent, sandboxes, self-setup with review, MCP) are in `ASSISTANT_SURFACES.md`.
-**Owner:** Product decision, 2026-09-17. Engineering design.
+**Owner:** the maintainers (product decision and engineering design), 2026-09-17.
 
 ## 1. Decision
 

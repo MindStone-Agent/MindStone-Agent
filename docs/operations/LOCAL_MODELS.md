@@ -77,7 +77,7 @@ registered enterprise endpoint.
 
 Plans limit how many requests run at once (one on the free plan as of September 2026, see
 `OLLAMA_CLOUD_QWEN3.5.md` at the repository root). Delegation can run several children at
-once, so on such a plan a child can be refused (`docs/operations/DELEGATION.md`).
+once, so on such a plan a child can wait behind the others, time out or be refused (`docs/operations/DELEGATION.md`).
 
 ### Live validation status (honest claim)
 
