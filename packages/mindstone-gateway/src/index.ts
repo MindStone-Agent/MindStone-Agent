@@ -337,6 +337,7 @@ import {
   PRIVATE_KB_LIMITS,
   KB_DOCUMENT_LIMITS,
   KbDocumentError,
+  KB_DOCUMENT_ID,
   listKbDocuments,
   removeKbDocument,
   storeKbDocument,
@@ -5792,7 +5793,13 @@ function sendKbDocumentList(res: ServerResponse, target: KbTarget, config: MindS
     }
     const sources = knowledgebaseSourcesAt(located.dir);
     const documents = listKbDocuments(located.dir);
-    const { parts, ...index } = kbIndexState(target, located.root, documents.length + sources.urls.length, kbEmbedder(config));
+    const { parts, pending, ...state } = kbIndexState(target, located.root, documents.length + sources.urls.length, kbEmbedder(config));
+    let index: Omit<ReturnType<typeof kbIndexState>, "parts" | "pending"> = state;
+    // Documents the index does not hold, with no run waiting or going (a restart before the run): one is queued here.
+    if (state.state === "error" && !located.readsOutside && kbIndexRunDue(target, pending, documents)) {
+      queueKbReindex(target, { fromList: true });
+      index = { state: "indexing", entryCount: state.entryCount, ...(state.indexedAt ? { indexedAt: state.indexedAt } : {}) };
+    }
     sendJson(res, 200, {
       ok: true,
       ...(target.kind === "shared" ? { exists: true } : {}),
@@ -5820,7 +5827,8 @@ function sendKbDocumentList(res: ServerResponse, target: KbTarget, config: MindS
  * after it, however many there were. A run takes one of the gateway's two
  * ingest slots, like the ingest route, and waits for one when both are taken.
  * The job's state is kept in memory only: after a restart the index state is
- * read from the KB's own files.
+ * read from the KB's own files, and the document list queues a run for
+ * uploaded documents the index does not hold (`kbIndexRunDue`).
  */
 type KbReindexJob = {
   timer?: NodeJS.Timeout;
@@ -5831,17 +5839,21 @@ type KbReindexJob = {
   error?: string;
   /** Why the last run left the KB without vectors (the embedder's fixed reason). */
   vectorsNote?: string;
+  /** When the last run failed, and when the document list last queued a run: it queues no other for `listRetryMs` after either. */
+  failedAt?: number;
+  listQueuedAt?: number;
 };
 const KB_REINDEX_JOBS = new Map<string, KbReindexJob>();
-const KB_REINDEX_TIMING = { quietMs: 1500, maxWaitMs: 10_000, slotPollMs: 250, slotWaitMs: 10 * 60_000 };
+const KB_REINDEX_TIMING = { quietMs: 1500, maxWaitMs: 10_000, slotPollMs: 250, slotWaitMs: 10 * 60_000, listRetryMs: 5 * 60_000 };
 
-function queueKbReindex(target: KbTarget): void {
+function queueKbReindex(target: KbTarget, options: { fromList?: boolean } = {}): void {
   const key = kbTargetKey(target);
   let job = KB_REINDEX_JOBS.get(key);
   if (!job) {
     job = { running: false, again: false };
     KB_REINDEX_JOBS.set(key, job);
   }
+  if (options.fromList) job.listQueuedAt = Date.now();
   if (job.running) {
     job.again = true;
     return;
@@ -5856,6 +5868,44 @@ function queueKbReindex(target: KbTarget): void {
   }, delay);
 }
 
+/**
+ * Whether the document list should queue an index run (#279): `pending` are
+ * the source paths the index does not hold as they are now. Only for uploaded
+ * documents (stored, or removed with their parts still in the index), in a
+ * private knowledge base and the shared one alike: pasted text, URL sources
+ * and files placed on the host wait for an ingest, or for the next upload or
+ * removal, as before. Never while a run is
+ * waiting or going, and not within `listRetryMs` of a run that failed or of
+ * the last run queued here, so a knowledge base that can't be indexed, or a
+ * document that makes no parts, is not indexed again by every poll.
+ */
+function kbIndexRunDue(target: KbTarget, pending: string[], documents: KbDocument[]): boolean {
+  if (pending.length === 0) return false;
+  const job = KB_REINDEX_JOBS.get(kbTargetKey(target));
+  if (job && (job.running || job.timer)) return false;
+  const last = Math.max(job?.failedAt ?? 0, job?.listQueuedAt ?? 0);
+  if (last > 0 && Date.now() - last < KB_REINDEX_TIMING.listRetryMs) return false;
+  const uploaded = new Set(documents.filter((document) => document.uploaded).map((document) => `${document.id}.md`));
+  const listed = new Set(documents.map((document) => (document.uploaded ? `${document.id}.md` : document.id)));
+  const generatedName = (path: string) => path.endsWith(".md") && KB_DOCUMENT_ID.test(path.slice(0, -3));
+  return pending.some((path) => uploaded.has(path) || (!listed.has(path) && generatedName(path)));
+}
+
+/** At gateway start: the agent's own documents are indexed if a stop came between an upload or a removal and its run. */
+function queueSharedDocumentsIndexAtStart(): void {
+  try {
+    const paths = runtimePathsFromEnv();
+    const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
+    const located = locateKbTarget(SHARED_DOCUMENTS_TARGET, config, paths);
+    if (!located || located.readsOutside) return;
+    const documents = listKbDocuments(located.dir);
+    const { pending } = kbIndexState(SHARED_DOCUMENTS_TARGET, located.root, documents.length + knowledgebaseSourcesAt(located.dir).urls.length, kbEmbedder(config));
+    if (kbIndexRunDue(SHARED_DOCUMENTS_TARGET, pending, documents)) queueKbReindex(SHARED_DOCUMENTS_TARGET);
+  } catch {
+    // A knowledge base that can't be read is reported by its list, as before.
+  }
+}
+
 async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> {
   const key = kbTargetKey(target);
   const { kbId } = target;
@@ -5866,7 +5916,11 @@ async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> 
   try {
     const waitUntil = Date.now() + KB_REINDEX_TIMING.slotWaitMs;
     while (PRIVATE_KB_INGESTS.has(key) || PRIVATE_KB_INGESTS.size >= MAX_PRIVATE_KB_INGESTS) {
-      if (Date.now() > waitUntil) throw new PersonaComposeError("Other knowledge bases were being indexed for too long. Ingest this one to index it.", "ingest_busy", 409);
+      if (Date.now() > waitUntil) {
+        // The shared knowledge base has no ingest route.
+        const how = target.kind === "private" ? "Ingest this one to index it." : "Add or remove a document to index this one again.";
+        throw new PersonaComposeError(`Other knowledge bases were being indexed for too long. ${how}`, "ingest_busy", 409);
+      }
       await new Promise<void>((resolve) => setTimeout(resolve, KB_REINDEX_TIMING.slotPollMs));
     }
     PRIVATE_KB_INGESTS.add(key);
@@ -5921,6 +5975,7 @@ async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> 
     // Only this module's own messages are shown: any other error may name a host path.
     const refusal = kbRefusal(error);
     job.error = refusal ? refusal.message : "Indexing failed. The gateway log has the reason.";
+    job.failedAt = Date.now();
     job.vectorsNote = undefined;
     if (!refusal) console.warn(`[mindstone] indexing knowledge base ${target.kind === "private" ? key : kbId} after an upload failed: ${error instanceof Error ? error.message : String(error)}`);
     try {
@@ -5961,19 +6016,22 @@ type PrivateKbIndexPartial = {
  * A knowledge base's index state for the Console (#279), private or the shared `documents`: `indexing` while a
  * background run is waiting or going; `error` with the reason in plain words
  * and no host path; otherwise `ready`. `error` covers a failed run, documents
- * the index doesn't hold yet (a restart before a run, a file changed on the
- * host), a KB past its limit of index entries (`partial` then says which
- * documents are not indexed whole, and how much of each is), and a KB
- * without usable vectors, which is still searched by words.
- * `parts` is the entries the index holds for each source path.
+ * the index doesn't hold yet (a file changed on the host, pasted text not
+ * ingested), and a KB past its limit of index entries (`partial` then says
+ * which documents are not indexed whole, and how much of each is). A KB whose
+ * documents are all indexed but without usable vectors (no embedding
+ * provider, or one that failed) is `ready`, with a `message` that says it is
+ * found by words only: nothing is wrong with the documents.
+ * `parts` is the entries the index holds for each source path, and `pending`
+ * the source paths the index does not hold as they are now (for
+ * `kbIndexRunDue`; neither is sent).
  */
-
 function kbIndexState(
   target: KbTarget,
   root: string,
   sourceCount: number,
   embedder: { id: string; model: string } | undefined,
-): { state: "indexing" | "ready" | "error"; message?: string; entryCount: number; indexedAt?: string; partial?: PrivateKbIndexPartial; parts: Map<string, number> } {
+): { state: "indexing" | "ready" | "error"; message?: string; entryCount: number; indexedAt?: string; partial?: PrivateKbIndexPartial; parts: Map<string, number>; pending: string[] } {
   const { kbId } = target;
   const job = KB_REINDEX_JOBS.get(kbTargetKey(target));
   let status: ReturnType<typeof mindStoneKbStatus> = { kbId, error: "missing" };
@@ -5983,17 +6041,20 @@ function kbIndexState(
     // A file under sources/ that can't be read (a dangling link): reported as a KB that can't be loaded.
   }
   const parts = new Map<string, number>("error" in status ? [] : status.sources.map((source) => [source.sourcePath, source.entryCount]));
+  // A document the index left out whole, for want of room, is reported as that, not as one still to index.
+  const leftOut = new Set(("error" in status ? [] : status.partial?.documents ?? []).filter((document) => document.indexedParts === 0).map((document) => document.sourcePath));
+  const pending = "error" in status
+    ? []
+    : status.sources.filter((source) => source.state !== "indexed" && !(source.state === "unindexed" && leftOut.has(source.sourcePath))).map((source) => source.sourcePath);
   const counts = "error" in status
-    ? { entryCount: 0, parts }
-    : { entryCount: status.entryCount, ...(status.ingestedAt ? { indexedAt: status.ingestedAt } : {}), parts };
+    ? { entryCount: 0, parts, pending }
+    : { entryCount: status.entryCount, ...(status.ingestedAt ? { indexedAt: status.ingestedAt } : {}), parts, pending };
   if (job && (job.running || job.timer)) return { state: "indexing", ...counts };
   if (job?.error) return { state: "error", message: job.error, ...counts };
   if ("error" in status) return { state: "error", message: "The knowledge base can't be loaded.", ...counts };
   // Nothing to index, and nothing indexed: there is nothing to wait for.
   if (sourceCount === 0 && !status.indexed) return { state: "ready", ...counts };
-  // A document the index left out whole, for want of room, is reported as that, not as one still to index.
-  const leftOut = new Set((status.partial?.documents ?? []).filter((document) => document.indexedParts === 0).map((document) => document.sourcePath));
-  if (!status.indexed || status.sources.some((source) => source.state !== "indexed" && !(source.state === "unindexed" && leftOut.has(source.sourcePath)))) {
+  if (!status.indexed || pending.length > 0) {
     // The shared knowledge base has no ingest route: its next upload or removal indexes it.
     const how = target.kind === "private" ? "Ingest this knowledge base to index it again." : "Adding or removing a document indexes it again.";
     return { state: "error", message: `Some documents are not in the index yet, or changed after it was made. ${how}`, ...counts };
@@ -6002,7 +6063,14 @@ function kbIndexState(
   if (status.vectors.state !== "ready") {
     const reason = job?.vectorsNote ?? status.vectors.reason;
     const why = !embedder || reason === "no embedder is configured" ? "no embedding provider is set up" : reason ?? "it has not been embedded";
-    vectorsMessage = `The documents are stored and can be found by matching words, but not by meaning: ${why}.`;
+    const reingest = "; re-ingest";
+    if (target.kind === "shared" && why.endsWith(reingest)) {
+      // The shared knowledge base has no ingest route: its next upload or removal embeds it.
+      const what = why === `not embedded yet${reingest}` ? "they are not embedded yet" : why.slice(0, -reingest.length);
+      vectorsMessage = `The documents are stored and can be found by matching words, but not by meaning: ${what}. Add or remove a document to embed them.`;
+    } else {
+      vectorsMessage = `The documents are stored and can be found by matching words, but not by meaning: ${why}.`;
+    }
   }
   if (status.partial) {
     const cut = status.partial.documents;
@@ -6011,7 +6079,7 @@ function kbIndexState(
     const more = cut.length > named.length ? `, and ${count(cut.length - named.length)} more` : "";
     return {
       state: "error",
-      message: `This knowledge base holds more text than its index can: the index holds at most ${count(status.partial.maxParts)} parts. Not indexed whole: ${named.join(", ")}${more}. The parts that are not indexed are not recalled. Remove a document, or move some to another knowledge base.${vectorsMessage ? ` ${vectorsMessage}` : ""}`,
+      message: `This knowledge base holds more text than its index can: the index holds at most ${count(status.partial.maxParts)} parts. Not indexed whole: ${named.join(", ")}${more}. The parts that are not indexed are not recalled. ${target.kind === "shared" ? "Remove a document, or merge its short sections so it makes fewer parts." : "Remove a document, or move some to another knowledge base."}${vectorsMessage ? ` ${vectorsMessage}` : ""}`,
       partial: {
         maxParts: status.partial.maxParts,
         documents: cut.map((document) => ({ id: document.sourcePath.replace(/\.md$/, ""), title: document.title, parts: document.parts, indexedParts: document.indexedParts })),
@@ -6019,7 +6087,8 @@ function kbIndexState(
       ...counts,
     };
   }
-  if (vectorsMessage) return { state: "error", message: vectorsMessage, ...counts };
+  // Indexed, and found by words: only matching by meaning is missing, which the message says.
+  if (vectorsMessage) return { state: "ready", message: vectorsMessage, ...counts };
   return { state: "ready", ...counts };
 }
 
@@ -7813,6 +7882,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  queueSharedDocumentsIndexAtStart();
   // Connector failures are isolated into per-connector runtime status; the
   // HTTP surface is up regardless.
   await startConfiguredConnectors().catch(() => undefined);

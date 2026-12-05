@@ -116,7 +116,11 @@ export function uploadedDocumentHeader(fileName: string, start: string): { title
     return undefined;
   }
   if (typeof title !== "string" || !title) return undefined;
-  return { title, type: match[2] as "md" | "txt", addedAt: match[3]!, headerBytes: Buffer.byteLength(match[0], "utf8"), headerChars: match[0].length };
+  // Cleaned as an uploaded file's name is: a header written by hand can't put control or
+  // bidirectional characters in the list or the prompt. One with no usable title is no header.
+  const cleaned = documentTitleFromFileName(title);
+  if (typeof cleaned === "string") return undefined;
+  return { title: cleaned.title, type: match[2] as "md" | "txt", addedAt: match[3]!, headerBytes: Buffer.byteLength(match[0], "utf8"), headerChars: match[0].length };
 }
 
 function readStart(path: string): string {
@@ -199,7 +203,8 @@ function newDocumentId(now: number): string {
 
 /**
  * Store one uploaded document in the KB at `kbDir`. The caller has checked
- * that the KB exists and who is asking. Refused, with a plain message: a name
+ * that the KB exists and who is asking. A byte order mark at the start of the
+ * text is not stored. Refused, with a plain message: a name
  * that is not a `.md` or `.txt` file's, text that is empty, too large, holds a
  * NUL or is not well-formed Unicode, a KB that is full, a title already in
  * the KB, and a `sources/` that is not a real folder inside the KB.
@@ -209,8 +214,9 @@ export function storeKbDocument(kbDir: string, input: { title: unknown; content:
   if (named === "invalid") throw new KbDocumentError(`title must be the file's name, ending in .md or .txt. ${ACCEPTED_TYPES_TEXT}`, "invalid_document", 400);
   if (named === "unsupported") throw new KbDocumentError(`${ACCEPTED_TYPES_TEXT} Other file types, PDF and Word among them, are not supported yet.`, "unsupported_type", 415);
   const { title, type } = named;
-  const content = input.content;
-  if (typeof content !== "string") throw new KbDocumentError("content must be the file's text", "invalid_document", 400);
+  if (typeof input.content !== "string") throw new KbDocumentError("content must be the file's text", "invalid_document", 400);
+  // A byte order mark at the start is not part of the text: left out before the size is counted.
+  const content = input.content.charCodeAt(0) === 0xfeff ? input.content.slice(1) : input.content;
   if (content.includes("\u0000") || /\p{Cs}/u.test(content)) {
     throw new KbDocumentError("This file is not plain text (it holds a NUL byte or text that is not valid Unicode), so it was not added.", "not_text", 400);
   }

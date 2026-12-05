@@ -18,6 +18,7 @@ import type {
 } from "./types.js";
 import { KB_CHUNK_LIMITS, splitDocumentIntoParts, type KbDocumentPart } from "./chunks.js";
 import { uploadedDocumentHeader } from "./documents.js";
+import { questionWords, wordMatchScore } from "./words.js";
 import {
   loadFolderSourceDocuments,
   loadUrlSourceDocument,
@@ -841,25 +842,24 @@ function withReembedState(
   return { ...status, reason, reembed };
 }
 
-function words(text: string): Set<string> {
-  return new Set(
-    text
-      .toLowerCase()
-      .split(/[^a-z0-9_+-]+/g)
-      .map((word) => word.trim())
-      .filter((word) => word.length >= 3),
-  );
-}
-
-function lexicalScore(query: string, text: string): number {
-  const queryWords = words(query);
-  if (queryWords.size === 0) return 0;
-  const textWords = words(text);
-  let matches = 0;
-  for (const word of queryWords) {
-    if (textWords.has(word)) matches += 1;
+/**
+ * Whether an index entry's document is gone (#279): a part of an uploaded
+ * document whose stored file is no longer under `sources/`. A removed
+ * document stops being recalled and searched at once, before the index is
+ * made again. Entries of other sources are never left out here.
+ */
+function uploadedDocumentGone(sourcesDir: string, entry: MindStoneKbIndexEntry, seen: Map<string, boolean>): boolean {
+  if (typeof entry.part !== "number") return false;
+  let gone = seen.get(entry.sourcePath);
+  if (gone === undefined) {
+    try {
+      gone = !lstatSync(join(sourcesDir, entry.sourcePath)).isFile();
+    } catch {
+      gone = true;
+    }
+    seen.set(entry.sourcePath, gone);
   }
-  return matches / queryWords.size;
+  return gone;
 }
 
 export type KbSearchResult =
@@ -873,8 +873,12 @@ export function searchMindStoneKnowledgebase(kbDir: string, kbId: string, query:
   const index = readMindStoneKbIndex(loaded.kb);
   if (!index) return { ok: false, kbId, error: `Knowledgebase "${kbId}" has no index — run: mindstone kb ingest ${kbId}` };
   const limit = options.limit ?? 8;
+  // The knowledge bases' own word rule, as a turn's recall uses (#279).
+  const asked = questionWords(query);
+  const gone = new Map<string, boolean>();
   const hits = index.entries
-    .map((entry) => ({ entry, score: lexicalScore(query, `${entry.sourceTitle ?? ""} ${entry.section ?? ""} ${entry.text}`) }))
+    .filter((entry) => !uploadedDocumentGone(loaded.kb.sourcesDir, entry, gone))
+    .map((entry) => ({ entry, score: wordMatchScore(asked, `${entry.sourceTitle ?? ""} ${entry.section ?? ""} ${entry.text}`) }))
     .filter((hit) => hit.score > 0)
     .sort((a, b) => b.score - a.score || a.entry.entryId.localeCompare(b.entry.entryId))
     .slice(0, limit);
@@ -958,6 +962,13 @@ export type KnowledgebaseRecall = {
    * by meaning never reads vectors.json (#125 §5 review).
    */
   vectors: () => Map<string, KnowledgebaseDocumentVectors>;
+  /**
+   * For a part of an uploaded document (#279), by recall document id: what a
+   * question's words are matched against. The document's title, the part's
+   * heading and its text, without the lines recall adds around it, so the
+   * "10" of "(part 3 of 10)" is not a word of the part.
+   */
+  partWordText?: Map<string, string>;
 };
 
 type VectorLoader = (into: Map<string, KnowledgebaseDocumentVectors>) => void;
@@ -1056,7 +1067,10 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
     const index = read.index;
     const forVectors: Array<{ id: string; entries: MindStoneKbIndexEntry[]; lines: string[]; header: string[]; footer: string[] }> = [];
     const bySource = new Map<string, MindStoneKbIndexEntry[]>();
+    const gone = new Map<string, boolean>();
     for (const entry of index.entries) {
+      // A removed document's parts are in the index until it is made again: never recalled meanwhile.
+      if (uploadedDocumentGone(loaded.kb.sourcesDir, entry, gone)) continue;
       const list = bySource.get(entry.sourcePath) ?? [];
       list.push(entry);
       bySource.set(entry.sourcePath, list);
@@ -1097,6 +1111,7 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
               ...(typeof entry.parts === "number" ? { parts: entry.parts } : {}),
             },
           });
+          (recall.partWordText ??= new Map()).set(id, `${title}\n${entry.section ?? ""}\n${entry.text}`);
           forVectors.push({ id, entries: [entry], lines: [line], header, footer });
         }
         continue;

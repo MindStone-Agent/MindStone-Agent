@@ -1,15 +1,22 @@
 import type { MindStoneConfig } from "../config/types.js";
 import type { MemoryEmbeddingProvider } from "../memory/embedding.js";
-import { KB_RECALL_QUOTA, LocalMemoryRecallProvider } from "../memory/recall.js";
+import { KB_RECALL_QUOTA } from "../memory/recall.js";
 import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider } from "../memory/types.js";
 import { discoverKnowledgebaseRecall, type KnowledgebaseRecall, type KnowledgebaseRecallOptions } from "./load.js";
 import { cosineSimilarity } from "./vectors.js";
+import { questionWords, wordMatchScore } from "./words.js";
+
+export { KB_STOP_WORDS, questionWords, wordMatchScore, type KbQuestionWord } from "./words.js";
 
 /** Sections a KB source found by meaning shows in the prompt. */
 export const KB_MEANING_SECTIONS = 5;
 
 export const KB_RECALL_DEFAULTS = {
-  /** Slots a turn keeps for KB sources ranked by meaning. */
+  /**
+   * Slots a turn keeps for KB sources ranked by meaning, and as many again
+   * for parts of uploaded documents that hold at least
+   * KB_WORD_MATCH_QUOTA_SCORE of the question's words.
+   */
   maxResults: 3,
   /** Least cosine similarity between the query and a KB entry for its source to be recalled. */
   minSimilarity: 0.5,
@@ -25,36 +32,12 @@ export const KB_PARTS_PER_DOCUMENT = { wordMatch: 3, meaning: 2 };
 /** Default for the hits a search returns, as memory recall's. */
 const DEFAULT_LIMIT = 8;
 
-/** The words of a question that count for word match: the same rule memory recall uses. */
-function questionWords(text: string): string[] {
-  return [...new Set(text.toLowerCase().split(/[^a-z0-9_+-]+/g).filter((word) => word.length >= 3))];
-}
-
-function isWordChar(code: number): boolean {
-  return (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95 || code === 43 || code === 45;
-}
-
 /**
- * The share of the question's words found in `text` as whole words: the same
- * score memory recall's word match gives, without building the set of every
- * word of the text. A KB at its limit holds thousands of parts, and each is
- * scored on every turn that recalls.
+ * Least share of a question's words a part of an uploaded document holds for
+ * it to be given a slot of its own (#279): chat transcripts that repeat the
+ * question's words score as high as the part that answers it.
  */
-export function wordMatchScore(words: string[], text: string): number {
-  if (words.length === 0) return 0;
-  const lowered = text.toLowerCase();
-  let matches = 0;
-  for (const word of words) {
-    for (let at = lowered.indexOf(word); at !== -1; at = lowered.indexOf(word, at + 1)) {
-      const end = at + word.length;
-      if ((at === 0 || !isWordChar(lowered.charCodeAt(at - 1))) && (end === lowered.length || !isWordChar(lowered.charCodeAt(end)))) {
-        matches += 1;
-        break;
-      }
-    }
-  }
-  return matches / words.length;
-}
+export const KB_WORD_MATCH_QUOTA_SCORE = 0.5;
 
 /** The document a part belongs to, for a recall document that is one part of an uploaded document. */
 function partSource(document: { metadata?: Record<string, unknown> }): string | undefined {
@@ -101,7 +84,7 @@ export function knowledgebaseRecallSettings(config: MindStoneConfig | undefined)
 
 /**
  * KB recall documents searched two ways. Every document is scored by word
- * match, as before. A document whose KB has vectors from the install's
+ * match, by the knowledge bases' own rule (`words.ts`). A document whose KB has vectors from the install's
  * embedder is also ranked by meaning: the query is embedded (once per turn,
  * through the shared embedder), each entry scored by cosine, and the best
  * `maxResults` sources at or above `minSimilarity` returned as quota hits.
@@ -109,23 +92,26 @@ export function knowledgebaseRecallSettings(config: MindStoneConfig | undefined)
  *
  * A part of an uploaded document (#279) is a document of its own here, with
  * the part's whole text. Parts are scored the same two ways, and a turn is
- * given at most KB_PARTS_PER_DOCUMENT of one uploaded document by each.
+ * given at most KB_PARTS_PER_DOCUMENT of one uploaded document by each. The
+ * best parts found by words are quota hits too, like sources found by
+ * meaning: without a slot of their own, earlier chats that repeat the
+ * question's words take every slot of the turn.
  */
 export class KnowledgebaseRecallProvider implements MemoryRecallProvider {
   readonly id = "knowledgebase";
   readonly #recall: KnowledgebaseRecall;
-  readonly #lexical: LocalMemoryRecallProvider;
-  /** Parts of uploaded documents, each with its place among the recall documents. */
-  readonly #parts: Array<{ document: MemoryDocument; ordinal: number }>;
+  /** Sources indexed by section, each with its place among them. */
+  readonly #sections: Array<{ document: MemoryDocument; ordinal: number }>;
+  /** Parts of uploaded documents, each with its place among the recall documents and the text its words are matched in. */
+  readonly #parts: Array<{ document: MemoryDocument; ordinal: number; wordText?: string }>;
   readonly #embedder?: MemoryEmbeddingProvider;
   readonly #maxResults: number;
   readonly #minSimilarity: number;
 
   constructor(recall: KnowledgebaseRecall, options: { embedder?: MemoryEmbeddingProvider; maxResults?: number; minSimilarity?: number } = {}) {
     this.#recall = recall;
-    // Sources indexed by section are searched as before; parts have their own search.
-    this.#lexical = new LocalMemoryRecallProvider(recall.documents.filter((document) => partSource(document) === undefined));
-    this.#parts = recall.documents.flatMap((document, ordinal) => (partSource(document) === undefined ? [] : [{ document, ordinal }]));
+    this.#sections = recall.documents.filter((document) => partSource(document) === undefined).map((document, ordinal) => ({ document, ordinal }));
+    this.#parts = recall.documents.flatMap((document, ordinal) => (partSource(document) === undefined ? [] : [{ document, ordinal, wordText: recall.partWordText?.get(document.id) }]));
     this.#embedder = options.embedder;
     this.#maxResults = options.maxResults ?? KB_RECALL_DEFAULTS.maxResults;
     this.#minSimilarity = options.minSimilarity ?? KB_RECALL_DEFAULTS.minSimilarity;
@@ -135,29 +121,45 @@ export class KnowledgebaseRecallProvider implements MemoryRecallProvider {
    * A source can come back twice, by meaning and by words (its own chunk ids):
    * the turn's selection keeps the meaning copy when it takes a slot, and the
    * word-match copy otherwise, so an exact term is never lost to a weak
-   * meaning score (#125 §5 review).
+   * meaning score (#125 §5 review). A part found both ways has its slot from
+   * the meaning copy: its word-match copy asks for none.
    */
   async search(query: MemoryQuery): Promise<MemoryHit[]> {
     const semantic = await this.#semanticSearch(query.text);
     // Word-match hits say so, as memory's do (#140, #151).
-    const lexical = this.#wordSearch(query).map((hit) => ({ ...hit, metadata: { ...(hit.metadata ?? {}), recallMode: "lexical" } }));
+    const lexical = this.#wordSearch(query, new Set(semantic.map((hit) => hit.id))).map((hit) => ({ ...hit, metadata: { ...(hit.metadata ?? {}), recallMode: "lexical" } }));
     return [...semantic, ...lexical];
   }
 
   /** Word match over the sources indexed by section and, a few a document, the parts of uploaded documents. */
-  #wordSearch(query: MemoryQuery): MemoryHit[] {
-    const bySection = this.#lexical.search(query);
-    if (this.#parts.length === 0) return bySection;
+  #wordSearch(query: MemoryQuery, foundByMeaning: Set<string>): MemoryHit[] {
     const words = questionWords(query.text);
+    if (words.length === 0) return [];
+    const limit = query.limit ?? DEFAULT_LIMIT;
     const byScore = (a: MemoryHit, b: MemoryHit) => b.score - a.score || a.id.localeCompare(b.id);
-    const scored: MemoryHit[] = [];
-    for (const { document, ordinal } of this.#parts) {
-      const score = wordMatchScore(words, document.text);
-      if (score > 0) scored.push({ ...document, chunkId: `${document.id}#0`, sourceId: document.id, ordinal, score });
-    }
+    const score = (from: Array<{ document: MemoryDocument; ordinal: number; wordText?: string }>) => {
+      const scored: MemoryHit[] = [];
+      for (const { document, ordinal, wordText } of from) {
+        const value = wordMatchScore(words, wordText ?? document.text);
+        if (value > 0) scored.push({ ...document, chunkId: `${document.id}#0`, sourceId: document.id, ordinal, score: value });
+      }
+      return scored;
+    };
+    const bySection = score(this.#sections).sort(byScore).slice(0, limit);
+    if (this.#parts.length === 0) return bySection;
     // Thousands of parts can match: ordered by code unit here, which is the order of a document's parts.
-    const parts = capPartsPerDocument(scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), KB_PARTS_PER_DOCUMENT.wordMatch);
-    return [...bySection, ...parts].sort(byScore).slice(0, query.limit ?? DEFAULT_LIMIT);
+    const parts = capPartsPerDocument(score(this.#parts).sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), KB_PARTS_PER_DOCUMENT.wordMatch);
+    // The best parts keep a slot each, as many as sources found by meaning do.
+    const reserved: MemoryHit[] = [];
+    const others: MemoryHit[] = [];
+    for (const part of parts) {
+      if (reserved.length < this.#maxResults && part.score >= KB_WORD_MATCH_QUOTA_SCORE && !foundByMeaning.has(part.id)) {
+        reserved.push({ ...part, metadata: { ...(part.metadata ?? {}), recallQuota: KB_RECALL_QUOTA } });
+      } else {
+        others.push(part);
+      }
+    }
+    return [...reserved, ...[...bySection, ...others].sort(byScore).slice(0, limit)];
   }
 
   async #semanticSearch(text: string): Promise<MemoryHit[]> {

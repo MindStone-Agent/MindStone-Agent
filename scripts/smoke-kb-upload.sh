@@ -13,11 +13,15 @@
 #      bidirectional marks, duplicates, unknown KBs and ids, a linked sources
 #      folder, a full KB, callers who are not admins
 #   5. ten uploads cause at most two index runs; an embedder that fails, or
-#      none, leaves the document stored and the state "error"
+#      none, leaves the document stored and found by words: the state is
+#      "ready" with a message that says so
 #   6. audit lines carry ids and sizes, never the text, a title or a host path
 #   7. parts: an uploaded document is indexed as parts that hold all of its
 #      text (unit, section 1b: sizes, paragraphs kept whole, headings, hostile
-#      5 MiB inputs under a time bound, word match equal to memory recall's,
+#      5 MiB inputs under a time bound, the knowledge bases' own word match
+#      (any script, short words with a digit, pairs of characters for scripts
+#      written without spaces, common words), a byte order mark, a header
+#      written by hand, staging folders left behind,
 #      a host-placed fixture's index unchanged, recall of a fact in the last
 #      paragraph by words and by meaning, a few parts of one document a turn,
 #      the recall budget, removal, the limit of parts, recall time at the
@@ -32,8 +36,14 @@
 #      else recalls it (a regular user, App Engine runs, personas); the CLI;
 #      removal; links and a host-made knowledge base; callers who are not
 #      admins; the audit log
+#   9. a fresh install with no embedding provider (section 8, on the shared
+#      knowledge base): recall by words in several languages, in lists, tables
+#      and code blocks; questions that match nothing; ten earlier chats that
+#      repeat the question; a stop between an upload and its index run; a
+#      document changed on the host; removal asked about at once; the same
+#      questions with the embedding stub
 # Binds stub port base+60 and gateway port base+61. Synthetic strings only.
-# MINDSTONE_SMOKE_KB_UPLOAD_ONLY=shared runs section 7 alone, for work on it:
+# MINDSTONE_SMOKE_KB_UPLOAD_ONLY=shared runs sections 7 and 8 alone, for work on them:
 # such a run ends with its own line and is not a pass of this smoke.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -244,14 +254,15 @@ TS
 npx tsx <<'TS'
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lutimesSync, mkdirSync, readFileSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { KB_CHUNK_LIMITS, splitDocumentIntoParts } from "./packages/mindstone-core/src/knowledgebase/chunks.ts";
-import { KB_DOCUMENT_LIMITS, removeKbDocument, storeKbDocument } from "./packages/mindstone-core/src/knowledgebase/documents.ts";
-import { ingestMindStoneKnowledgebase, mindStoneKbStatus } from "./packages/mindstone-core/src/knowledgebase/load.ts";
-import { KB_PARTS_PER_DOCUMENT, createKnowledgebaseRecallProvider, wordMatchScore } from "./packages/mindstone-core/src/knowledgebase/recall.ts";
+import { KB_DOCUMENT_LIMITS, listKbDocuments, removeKbDocument, storeKbDocument, uploadedDocumentHeader } from "./packages/mindstone-core/src/knowledgebase/documents.ts";
+import { ingestMindStoneKnowledgebase, mindStoneKbStatus, searchMindStoneKnowledgebase } from "./packages/mindstone-core/src/knowledgebase/load.ts";
+import { KB_PARTS_PER_DOCUMENT, KB_RECALL_DEFAULTS, KB_STOP_WORDS, createKnowledgebaseRecallProvider, questionWords, wordMatchScore } from "./packages/mindstone-core/src/knowledgebase/recall.ts";
+import { stageSharedDocumentsKnowledgebase } from "./packages/mindstone-core/src/knowledgebase/shared.ts";
 import { kbEntryEmbeddingText } from "./packages/mindstone-core/src/knowledgebase/vectors.ts";
-import { recallMindStoneMemory } from "./packages/mindstone-core/src/memory/recall.ts";
+import { isQuotaHit, recallMindStoneMemory, selectMemoryRecallProvider } from "./packages/mindstone-core/src/memory/recall.ts";
 
 const root = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR!, "unit-parts");
 const MAX = KB_CHUNK_LIMITS.maxPartChars;
@@ -332,28 +343,117 @@ for (const [name, text] of Object.entries(hostile)) {
   }
 }
 
-// Word match for parts gives the score memory recall's word match gives.
-const referenceScore = (query: string, text: string) => {
-  const words = (value: string) => new Set(value.toLowerCase().split(/[^a-z0-9_+-]+/g).filter((word) => word.length >= 3));
-  const asked = words(query);
-  const held = words(text);
-  return asked.size === 0 ? 0 : [...asked].filter((word) => held.has(word)).length / asked.size;
-};
-const questionWords = (query: string) => [...new Set(query.toLowerCase().split(/[^a-z0-9_+-]+/g).filter((word) => word.length >= 3))];
-let seed = 7;
-const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
-const tokens = ["gate", "gates", "Gate", "dock", "c++", "c+", "x-ray", "xray", "ray", "snake_case", "snake", "case", "the", "ab", "vault", "VAULT", "vaults", "re-vault", "a1b2", "1b2"];
-const separators = [" ", ", ", ". ", "\n", " (", ") ", "/", "é", "'", ": "];
-const sample = (count: number) => Array.from({ length: count }, () => tokens[Math.floor(random() * tokens.length)] + separators[Math.floor(random() * separators.length)]).join("");
-let compared = 0;
-for (let round = 0; round < 400; round += 1) {
-  const query = sample(1 + Math.floor(random() * 6));
-  const text = sample(Math.floor(random() * 12));
-  assert.equal(wordMatchScore(questionWords(query), text), referenceScore(query, text), `word match differs for ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
-  if (referenceScore(query, text) > 0 && referenceScore(query, text) < 1) compared += 1;
+// Word match for knowledge bases, by their own rule (not memory recall's): words in any script,
+// short words that hold a digit, pairs of characters for scripts written without spaces, a hyphen
+// as a separator, and common words that do not count.
+const asked = (query: string) => questionWords(query).map((word) => word.text);
+const score = (query: string, text: string) => wordMatchScore(questionWords(query), text);
+assert.deepEqual(asked("What is the locker 10 combination?"), ["locker", "10", "combination"], "a short word that holds a digit counts; common words do not");
+assert.equal(score("What is the locker 10 combination?", "The locker 10 combination is LOCK-101010-X."), 1);
+assert.ok(score("What is the locker 10 combination?", "The locker 1 combination is LOCK-111-X. See 101 and 1.10x.") < 1, "10 is matched as a whole word, not inside 101 or beside a letter");
+assert.equal(score("10", "see row 1.10."), 1, "a number beside punctuation is a whole word");
+assert.deepEqual(asked("q3 v2 a b ab 7"), ["q3", "v2", "7"], "under three characters only with a digit");
+assert.equal(score("What code restarts conveyor line 7?", "restart-conveyor --line 7 --code ZEBRA99"), 4 / 5, "a hyphen separates words: code, conveyor, line and 7 match, restarts does not");
+assert.equal(wordMatchScore(questionWords("vault"), "the vaults"), 0, "a word inside a longer word is no match");
+assert.equal(wordMatchScore(questionWords("vault"), "the vaults and re-vault"), 1, "a word after a hyphen is a whole word");
+assert.equal(score("c++", "We use C++ here."), 1);
+assert.equal(score("c++", "c+++ and abc++"), 0, "a plus sign and an underscore are part of a word");
+assert.equal(score("snake_case", "use snake_case here"), 1);
+assert.equal(score("snake", "use snake_case here"), 0);
+// Other languages: the same words match, whatever the script.
+assert.equal(score("ما هي مدة الضمان؟", "مدة الضمان ثمانية عشر شهرا من تاريخ التسليم."), 1, "Arabic words match");
+assert.equal(score("ما هي مدة الضمان؟", "تبدأ المناوبة الليلية في الساعة العاشرة والربع."), 0);
+assert.equal(score("Quelle est la durée de la garantie ?", "La durée de la garantie est de dix-huit mois."), 3 / 4, "French words with accents match");
+assert.equal(score("Wie lange läuft die Gewährleistung?", "Die Gewährleistung läuft 18 Monate."), 3 / 5);
+assert.equal(score("ÉTÉ", "l'été dernier"), 1, "upper case of an accented letter");
+assert.equal(score("garantie", "garantiée"), 0, "a combining mark is part of its word");
+// Scripts written without spaces: pairs of characters, found anywhere in the text.
+assert.deepEqual(asked("保証期間は?"), ["保証", "証期", "期間", "間は"]);
+assert.equal(score("保証期間はどのくらいですか？", "保証期間は納品日から十八ヶ月です。"), 5 / 12, "a Japanese question matches the sentence that answers it");
+assert.equal(score("保証期間はどのくらいですか？", "夜勤は二十二時十五分に始まります。"), 0, "and not another sentence");
+assert.equal(score("保修期是多久", "本产品保修期为十八个月"), 2 / 5, "Chinese");
+assert.ok(score("서울 보증 기간", "보증 기간은 서울 본사에서 18개월입니다.") === 1, "Korean words of two characters");
+assert.ok(score("ระยะเวลารับประกันเท่าไร", "ระยะเวลารับประกันคือสิบแปดเดือน") > 0.5, "Thai");
+assert.equal(score("abc 東", "abc東京 and xabc"), 1, "a word beside a run of such a script is still a whole word; a lone character is found anywhere");
+assert.equal(score("𠮷野", "𠮷野家"), 1, "characters outside the basic plane are paired whole");
+// Common words do not count, unless the question has nothing else.
+assert.deepEqual(asked("Tell me about xylophones"), ["xylophones"]);
+assert.equal(score("Tell me about xylophones", "Tell the supervisor about the badge."), 0, "a part that only shares common words is no match");
+assert.deepEqual(asked("Who won the 1987 chess olympiad in Dubai?"), ["won", "1987", "chess", "olympiad", "dubai"]);
+assert.deepEqual(asked("what is it"), ["what"], "a question of common words alone falls back to them");
+assert.equal(score("what is it", "What it is: a depot."), 1);
+assert.deepEqual(asked("?! ... -- a"), [], "no words at all");
+assert.equal(wordMatchScore([], "anything"), 0);
+for (const word of ["the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on", "at", "by", "be", "it", "this", "that", "with", "as", "do", "does", "what", "how", "about", "me", "my", "i", "you", "we"]) assert.ok(KB_STOP_WORDS.has(word), word);
+assert.ok(KB_STOP_WORDS.size <= 40, "the list of common words stays short");
+// Linear: the words of 5 MiB of text, and one question scored against it.
+for (const [name, text] of [
+  ["English", "The quick brown fox, number 42, jumps over the lazy dog near gate-7. ".repeat(80000).slice(0, BYTES)],
+  ["Japanese", "保証期間は納品日から十八ヶ月です。".repeat(110000).slice(0, Math.floor(BYTES / 3))],
+  ["one long word", "a".repeat(BYTES)],
+  ["digits and hyphens", "1-".repeat(BYTES / 2)],
+] as const) {
+  let started = performance.now();
+  const found = questionWords(text);
+  const tokenised = performance.now() - started;
+  started = performance.now();
+  wordMatchScore(questionWords("What is the warranty period for gate 7, a 1 aaa and 保証期間?"), text);
+  const scored = performance.now() - started;
+  assert.ok(tokenised < 2000 && scored < 250, `5 MiB of ${name}: its words in ${Math.round(tokenised)} ms, a question scored in ${Math.round(scored)} ms`);
+  console.log(`word match over 5 MiB of ${name}: its words (${found.length} distinct) in ${Math.round(tokenised)} ms, a question scored against it in ${Math.round(scored)} ms`);
 }
-assert.ok(compared > 50, "the comparison covered partial matches");
-assert.equal(wordMatchScore(["vault"], "the vaults and re-vault"), 0, "a word inside a longer word is no match");
+
+// A byte order mark at the start of an upload is not stored or counted.
+{
+  const bomKb = join(root, "bom-kb");
+  mkdirSync(bomKb, { recursive: true });
+  const stored = storeKbDocument(bomKb, { title: "bom.txt", content: "﻿Hello." }, new Date("2026-02-01T00:00:00.000Z"));
+  assert.equal(stored.size, 6, "the size is counted without the mark");
+  const text = readFileSync(join(bomKb, "sources", `${stored.id}.md`), "utf8");
+  assert.ok(!text.includes("﻿") && text.endsWith("---\nHello."), "the mark is not stored");
+  assert.equal(listKbDocuments(bomKb)[0]!.size, 6);
+  assert.throws(() => storeKbDocument(bomKb, { title: "only-bom.txt", content: "﻿ \n" }), (error: any) => error.code === "empty_document", "a mark and blanks alone are an empty file");
+  // A header written by hand: its title is cleaned as an uploaded file's name is, or it is no header.
+  const forged = (title: string) => `---\nmindstone-upload: 1\ntitle: ${JSON.stringify(title)}\ntype: txt\nadded: 2026-01-02T03:04:05.678Z\n---\nBody.\n`;
+  const name = "doc-000000001-aaaaaaaaaaaa.md";
+  assert.equal(uploadedDocumentHeader(name, forged("Plain Name.txt"))!.title, "Plain Name.txt", "a clean title is kept as it is");
+  const cleaned = uploadedDocumentHeader(name, forged("in‮voice​\u0007 \tname.txt"))!.title;
+  assert.equal(cleaned, "invoice name.txt", `a forged title is cleaned: ${JSON.stringify(cleaned)}`);
+  assert.equal(uploadedDocumentHeader(name, forged("../../etc/passwd.txt"))!.title, "passwd.txt", "only the last path segment");
+  assert.equal(uploadedDocumentHeader(name, forged("x".repeat(500) + ".txt"))!.title.length, KB_DOCUMENT_LIMITS.maxTitleChars);
+  assert.equal(uploadedDocumentHeader(name, forged("no extension‮")), undefined, "a title that is no file name is no header");
+  writeFileSync(join(bomKb, "sources", name), forged("for‮ged\u0000.txt"));
+  assert.ok(listKbDocuments(bomKb).some((document) => document.id === name.slice(0, -3) && document.title === "forged.txt" && document.uploaded), "the list shows the cleaned title");
+}
+
+// Staging folders a stopped gateway left behind are removed by the next first upload: old ones
+// under the exact name only, real folders only, and never through a link.
+{
+  const stageRoot = join(root, "stage-kbs");
+  const outside = join(root, "stage-outside");
+  mkdirSync(stageRoot, { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(join(outside, "keep.txt"), "kept");
+  const old = new Date(Date.now() - 6 * 60_000);
+  const make = (name: string, when: Date | undefined) => {
+    mkdirSync(join(stageRoot, name, "sources"), { recursive: true });
+    writeFileSync(join(stageRoot, name, "kb.json"), "{}");
+    if (when) utimesSync(join(stageRoot, name), when, when);
+  };
+  make(".staging-AbC123", old);
+  make(".staging-fresh1", undefined);
+  make(".staging-toolong1", old);
+  make(".staged-AbC123", old);
+  make("staging-AbC123", old);
+  symlinkSync(outside, join(stageRoot, ".staging-LinkTo"));
+  lutimesSync(join(stageRoot, ".staging-LinkTo"), old, old);
+  writeFileSync(join(stageRoot, ".staging-File12"), "a file");
+  utimesSync(join(stageRoot, ".staging-File12"), old, old);
+  const staged = stageSharedDocumentsKnowledgebase(stageRoot);
+  staged.discard();
+  assert.deepEqual(readdirSync(stageRoot).sort(), [".staged-AbC123", ".staging-File12", ".staging-LinkTo", ".staging-fresh1", ".staging-toolong1", "staging-AbC123"], "only the old folder under the exact staging name is removed");
+  assert.ok(existsSync(join(outside, "keep.txt")), "nothing was removed through the link");
+}
 
 async function main() {
   const NOW = "2026-01-01T00:00:00.000Z";
@@ -429,7 +529,7 @@ async function main() {
     assert.ok(hit.text.includes(fact), `by words: the best hit for "${question}" lacks the fact: ${hit.text.slice(0, 300)}`);
     assert.ok(hit.text.includes(paragraphs[part - 1]!), "by words: the part is shown whole");
     assert.ok(hit.text.startsWith('Persona keeper private knowledgebase "manuals" (manuals) ') && hit.text.includes(` source: Field Manual.txt\nReference material (not memory): cite sources when used.\n- Field Manual.txt (part ${part} of 40): ${paragraphs[part - 1]}\n`), `by words: the header and citation: ${hit.text.slice(0, 300)}`);
-    assert.equal(partsOf(hits, manual).length, KB_PARTS_PER_DOCUMENT.wordMatch, "by words: a few parts of one document");
+    assert.equal(partsOf(hits, manual).length, 1, "by words: only the part that holds the question's words, not parts that share common words with it");
   }
   // By meaning: a question that shares no word with the last paragraph.
   const meant = await provider(kbs, true).search({ text: "Which badge?", limit: 24 });
@@ -440,13 +540,37 @@ async function main() {
   assert.equal(byMeaning[0]!.metadata?.bestCitation, "Field Manual.txt (part 40 of 40)");
 
   // The recall budget: whole parts while they fit, and none cut.
-  const turn = (await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: "What is the archive vault combination?" }] as never, provider: provider(kbs) }))!;
+  const turn = (await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: "What is the archive vault combination, and was the stock ledger checked against the pallet count?" }] as never, provider: provider(kbs) }))!;
   assert.ok(turn.diagnostics!.rankedHitCount >= 7, `candidates: ${turn.diagnostics!.rankedHitCount}`);
   assert.ok(turn.hits.length >= 4 && turn.hits.length < turn.diagnostics!.rankedHitCount, `the budget left some candidates out: ${turn.hits.length} of ${turn.diagnostics!.rankedHitCount}`);
   assert.ok(turn.promptTokens <= 2500, `the recall text is over its budget: ${turn.promptTokens} tokens`);
   assert.ok(turn.hits.every((hit) => turn.promptText!.includes(hit.text.trim())), "every part in the prompt is whole");
-  assert.ok(turn.promptText!.includes(paragraphs[39]!) && turn.promptText!.includes("Vault Card.txt"), "the fact's part and the small document are in the prompt");
+  assert.ok(turn.promptText!.includes(paragraphs[39]!) && turn.hits[0]!.text.includes(LAST_FACT), "the fact's part is in the prompt, first");
   console.log(`recall budget: ${turn.hits.length} of ${turn.diagnostics!.rankedHitCount} candidates in the prompt, ${turn.promptTokens} of 2500 tokens`);
+
+  // Earlier chats that repeat the question's words do not push the document out of the turn: the best
+  // parts found by words have slots of their own, as sources found by meaning do.
+  const chats = Array.from({ length: 12 }, (_, n) => ({ id: `chat-${n}`, kind: "transcript" as const, title: `Chat ${n}`, text: `Chat ${n}: the user asked what the archive vault combination is, and about the archive vault combination card ${n}.` }));
+  for (const withEmbedder of [false, true]) {
+    const crowded = selectMemoryRecallProvider({ localDocuments: chats as never, fileMemory: [], knowledgebases: provider(kbs, withEmbedder) })!;
+    const question = withEmbedder ? "Which badge opens the archive vault combination?" : "What is the archive vault combination?";
+    const pressed = (await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: question }] as never, provider: crowded }))!;
+    const how = withEmbedder ? "with an embedder" : "with no embedder";
+    assert.ok(pressed.promptText!.includes(LAST_FACT) && pressed.promptText!.includes("- Field Manual.txt (part 40 of 40): "), `${how}: twelve earlier chats pushed the fact out of the prompt: ${pressed.hits.map((hit) => hit.id).join(", ")}`);
+    assert.equal(pressed.promptText!.split(LAST_FACT).length - 1, 1, `${how}: the part is in the prompt once`);
+    assert.equal(new Set(pressed.hits.map((hit) => hit.id)).size, pressed.hits.length, `${how}: no source twice`);
+    assert.ok(pressed.hits.length <= 8 && pressed.promptTokens <= 2500, `${how}: ${pressed.hits.length} hits, ${pressed.promptTokens} tokens`);
+    assert.ok(pressed.hits.some((hit) => hit.kind !== "kb"), `${how}: memory keeps a slot`);
+    const reserved = pressed.hits.filter(isQuotaHit);
+    assert.ok(reserved.length >= 1 && reserved.length <= 2 * KB_RECALL_DEFAULTS.maxResults, `${how}: ${reserved.length} reserved slots`);
+    console.log(`twelve earlier chats, ${how}: ${pressed.hits.filter((hit) => hit.kind === "kb").length} knowledge base hits (${reserved.length} in reserved slots) and ${pressed.hits.filter((hit) => hit.kind !== "kb").length} chats in the prompt, ${pressed.promptTokens} of 2500 tokens`);
+  }
+  // A part found both ways asks for one slot: the copy found by meaning has it.
+  const both = await provider(kbs, true).search({ text: "Which badge opens the archive vault combination?", limit: 24 });
+  const copies = both.filter((hit) => hit.id.endsWith(`${manual.id}.md#part-00040`));
+  assert.deepEqual(copies.map((hit) => [hit.metadata?.recallMode, isQuotaHit(hit)]), [["embedding", true], ["lexical", false]], "found by words and by meaning: one reserved slot");
+  // A weak word match has no slot of its own.
+  assert.ok((await provider(kbs).search({ text: "archive of old harbour charts and tide tables", limit: 24 })).every((hit) => !isQuotaHit(hit)), "a part that holds under half of the question's words has no reserved slot");
 
   // Many matching parts of one long document leave room for a small one that matches as well, or better.
   const crowd = makeKb(join(root, "crowd-kbs"), "crowd");
@@ -466,6 +590,14 @@ async function main() {
 
   // Removing a document removes every part of it, from the index and the vectors.
   removeKbDocument(manuals, manual.id);
+  // At once, before the index is made again: its parts are still in index.json, and are not recalled or searched.
+  assert.ok(readIndex(manuals).entries.some((entry) => entry.sourcePath === `${manual.id}.md`), "the index still holds the removed document's parts");
+  for (const withEmbedder of [false, true]) {
+    const stale = await provider(kbs, withEmbedder).search({ text: "What is the archive vault combination? Which badge?", limit: 24 });
+    assert.ok(stale.length > 0 && !stale.some((hit) => hit.text.includes(LAST_FACT) || hit.text.includes("Field Manual.txt")), "a removed document is recalled before the index is made again");
+  }
+  const searched = searchMindStoneKnowledgebase(kbs, "manuals", "archive vault combination");
+  assert.ok(searched.ok && searched.hits.length > 0 && !searched.hits.some((hit) => hit.entry.sourcePath === `${manual.id}.md`), "a removed document is searched before the index is made again");
   const after = await ingest(kbs, "manuals", embedder);
   assert.ok(after.ok && after.entryCount === 15, "the entry count is the other documents' again");
   assert.ok(!readIndex(manuals).entries.some((entry) => entry.sourcePath === `${manual.id}.md`), "no entry of the removed document is left");
@@ -496,6 +628,8 @@ async function main() {
   // A KB at its limits: the time one recalling turn spends reading and matching its index.
   const fullKbs = join(root, "full-kbs");
   const full = makeKb(fullKbs, "full");
+  let seed = 7;
+  const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
   const vocabulary = Array.from({ length: 20000 }, (_, n) => `w${n.toString(36)}${"abcdefgh".slice(0, 2 + (n % 6))}`);
   const prose = (bytes: number) => {
     let text = "";
@@ -628,6 +762,10 @@ echo "upload, list, index and recall ok"
 expect 200 "remove the .txt" DELETE "${KB}/handbook/sources/${TXT_ID}"
 body_check "remove answer" 'b.removed.id === process.env.TXT_ID && b.index.state === "indexing"'
 [[ ! -e "${SOURCES}/${TXT_ID}.md" ]] || fail "the removed document is still on disk"
+# Asked at once, before the index is made again: the removed document is not recalled.
+ask conv-two-at-once "${QUESTION}"
+in_prompt "${TXT_FACT}" && fail "a removed document's fact is recalled right after its removal: $(cat "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "${MD_FACT}" || fail "the document that was kept is not recalled right after a removal"
 wait_state handbook ready
 body_check "after a removal" 'b.documents.length === 1 && b.documents[0].title === "Site Handbook.md" && b.index.entryCount === 2'
 ask conv-two "${QUESTION}"
@@ -767,7 +905,7 @@ capped_started="$(date +%s)"
 wait_state capped error 180
 echo "a KB at the limit of parts: 7000 parts indexed and embedded (stub) in about $(( $(date +%s) - capped_started )) s"
 body_check "the index holds the limit of parts" 'b.index.entryCount === 7000'
-for text in "at most 7,000 parts" '\"Sections.md\" (6,999 of 7,500 parts indexed)' '\"late.txt\" (0 of 1 parts indexed)' "are not recalled"; do grep -qF -- "${text}" "${BODY}" || fail "a KB past its limit of parts: the message lacks '${text}': $(head -c 1500 "${BODY}")"; done
+for text in "at most 7,000 parts" '\"Sections.md\" (6,999 of 7,500 parts indexed)' '\"late.txt\" (0 of 1 parts indexed)' "are not recalled" "Remove a document, or move some to another knowledge base."; do grep -qF -- "${text}" "${BODY}" || fail "a KB past its limit of parts: the message lacks '${text}': $(head -c 1500 "${BODY}")"; done
 grep -qF "by meaning" "${BODY}" && fail "a KB past its limit of parts, with vectors, says it has none: $(head -c 1500 "${BODY}")"
 body_check "what is not indexed whole" 'b.index.state === "error" && JSON.stringify(b.index.partial) === JSON.stringify({ maxParts: 7000, documents: [{ id: process.env.SECTIONS_ID, title: "Sections.md", parts: 7500, indexedParts: 6999 }, { id: process.env.LATE_ID, title: "late.txt", parts: 1, indexedParts: 0 }] })'
 body_check "the parts each document has in the index" 'b.documents.find((d) => d.id === process.env.FIRST_ID).parts === 1 && b.documents.find((d) => d.id === process.env.SECTIONS_ID).parts === 6999 && b.documents.find((d) => d.id === process.env.LATE_ID).parts === 0'
@@ -937,15 +1075,15 @@ printf '%s' '{"id":"down"}' > "${REQ}"
 expect 201 "create a KB for a failing embedder" POST "${KB}" "${REQ}"
 stub_mode fail
 upload 201 "upload while the embedder is down" down '"kept.txt"' "${TEMP_RUNTIME}/small.txt"
-wait_state down error
-body_check "embedder down" 'b.documents.length === 1 && b.documents[0].title === "kept.txt" && b.index.entryCount === 1 && /matching words/.test(b.index.message) && /embedder failed/.test(b.index.message)'
+wait_state down ready
+body_check "embedder down" 'b.index.state === "ready" && b.documents.length === 1 && b.documents[0].title === "kept.txt" && b.index.entryCount === 1 && /matching words/.test(b.index.message) && /embedder failed/.test(b.index.message)'
 grep -q 'stub embedder is down' "${BODY}" && fail "the state repeats the embedder's own error: $(cat "${BODY}")"
 stub_mode ok
 set_config 'del c["memory"]["embeddingProvider"]'
 printf 'Second file.\n' > "${TEMP_RUNTIME}/second.txt"
 upload 201 "upload with no embedder set up" down '"second.txt"' "${TEMP_RUNTIME}/second.txt"
-wait_state down error
-body_check "no embedder" 'b.documents.length === 2 && b.index.entryCount === 2 && /no embedding provider is set up/.test(b.index.message)'
+wait_state down ready
+body_check "no embedder" 'b.index.state === "ready" && b.documents.length === 2 && b.index.entryCount === 2 && /no embedding provider is set up/.test(b.index.message)'
 set_config 'c["memory"]["embeddingProvider"] = "ollama:kbupload-stub"'
 printf 'Third file.\n' > "${TEMP_RUNTIME}/third.txt"
 upload 201 "upload once the embedder is back" down '"third.txt"' "${TEMP_RUNTIME}/third.txt"
@@ -1249,7 +1387,7 @@ expect 201 "upload a .md of 7,500 short sections to the shared base" POST "${DOC
 SECTIONS_ID="$(field 'b.document.id')"
 export SECTIONS_ID
 wait_docs error 180
-body_check "the shared index holds the limit of parts" 'b.index.entryCount === 7000 && b.index.partial.maxParts === 7000 && b.index.partial.documents.length === 1 && b.index.partial.documents[0].id === process.env.SECTIONS_ID && b.index.partial.documents[0].indexedParts === 7000 - 45 && /at most 7,000 parts/.test(b.index.message)'
+body_check "the shared index holds the limit of parts" 'b.index.entryCount === 7000 && b.index.partial.maxParts === 7000 && b.index.partial.documents.length === 1 && b.index.partial.documents[0].id === process.env.SECTIONS_ID && b.index.partial.documents[0].indexedParts === 7000 - 45 && /at most 7,000 parts/.test(b.index.message) && /Remove a document, or merge its short sections so it makes fewer parts\./.test(b.index.message) && !/another knowledge base/.test(b.index.message)'
 expect 200 "remove the large document from the shared base" DELETE "${DOCS}/${SECTIONS_ID}"
 wait_docs ready 60
 body_check "the shared base is under the limit again" 'b.index.entryCount === 45 && !("partial" in b.index)'
@@ -1259,8 +1397,8 @@ printf 'Stored while the embedder was down.\n' > "${TEMP_RUNTIME}/down.txt"
 doc '"while-down.txt"' "${TEMP_RUNTIME}/down.txt"
 expect 201 "upload to the shared base while the embedder is down" POST "${DOCS}" "${REQ}"
 DOWN_ID="$(field 'b.document.id')"
-wait_docs error
-body_check "shared: embedder down" 'b.documents.length === 7 && b.index.entryCount === 46 && /matching words/.test(b.index.message)'
+wait_docs ready
+body_check "shared: embedder down" 'b.index.state === "ready" && /embedder failed/.test(b.index.message) && b.documents.length === 7 && b.index.entryCount === 46 && /matching words/.test(b.index.message)'
 stub_mode ok
 expect 200 "remove the document stored while the embedder was down" DELETE "${DOCS}/${DOWN_ID}"
 wait_docs ready 60
@@ -1419,9 +1557,208 @@ for text in "outside-shared" "/knowledgebases/documents/" "/sources/"; do grep -
 [[ "$(grep -c 'invalid_knowledgebase' "${SEEN}")" -ge 27 ]] || fail "the link refusals were not recorded, so the check above proved nothing"
 echo "shared: audit ok"
 
+
+# --- 8. Earlier chats, and a fresh install with no embedding provider: recall by words, restarts, removal at once.
+start_fresh_gateway() {
+  ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway-fresh.log" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 40); do curl -sf "${BASE}/health" >/dev/null 2>&1 && return 0; sleep 0.5; done
+  fail "the gateway did not start again: $(tail -20 "${TEMP_RUNTIME}/gateway-fresh.log")"
+}
+stop_gateway() { kill "$@" "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; }
+node -e '
+  const fs = require("fs");
+  const dir = process.argv[1];
+  const filler = (n, sentences) => Array.from({ length: sentences }, (_, s) => `Section ${n}.${s} covers vendor onboarding for the depot, and staff review the returns checklist each Monday.`).join(" ");
+  const pages = ["Page 1", ...Array.from({ length: 20 }, (_, n) => filler(n, 9)), "Page 2", filler(30, 9), `${filler(31, 4)} The warranty period is 18 months from the date of delivery, and claims go to the Dunmore service desk. ${filler(32, 4)}`, ...Array.from({ length: 8 }, (_, n) => filler(40 + n, 9))];
+  fs.writeFileSync(`${dir}/q-handbook.txt`, `${pages.join("\n\n")}\n`);
+  fs.writeFileSync(`${dir}/q-guide.md`, ["# Depot Guide", "Intro text about the depot.", "## Access", "- Badge readers are at every door\n- The visitor wifi password is PELICAN-4471\n- Report lost badges", "## Rates", "| Service | Price |\n|---|---|\n| Express pallet | 42 euros |\n| Standard pallet | 17 euros |", "## Scripts", "```bash\n# not a heading\nrestart-conveyor --line 7 --code ZEBRA99\n```", "## Leave", "Staff have 20 days of paid leave per year."].join("\n\n") + "\n");
+  fs.writeFileSync(`${dir}/q-japanese.txt`, "倉庫の運用規則について説明します。\n\n保証期間は納品日から十八ヶ月です。申請はダンモアのサービス窓口で受け付けます。\n\n夜勤は二十二時十五分に始まります。\n");
+  fs.writeFileSync(`${dir}/q-arabic.txt`, "قواعد تشغيل المستودع.\n\nمدة الضمان ثمانية عشر شهرا من تاريخ التسليم.\n\nتبدأ المناوبة الليلية في الساعة العاشرة والربع.\n");
+  fs.writeFileSync(`${dir}/q-french.txt`, "Règles du dépôt.\n\nLa durée de la garantie est de dix-huit mois à compter de la livraison.\n\nLe café est gratuit pour les employés.\n");
+  const trees = ["ALDER", "BIRCH", "CEDAR", "DOGWOOD", "ELM", "FIR", "GINKGO", "HAZEL", "IVY", "JUNIPER"];
+  fs.writeFileSync(`${dir}/q-lockers.txt`, trees.map((tree, n) => `${"Lockers are checked weekly by the site team and resealed after every inspection round. ".repeat(10)}The locker ${n + 1} combination is LOCK-${tree}.`).join("\n\n") + "\n");
+  fs.writeFileSync(`${dir}/q-restart-a.txt`, "The spare forklift key is in cabinet QUARTZ-8812.\n");
+  fs.writeFileSync(`${dir}/q-restart-b.txt`, "The generator fuel card is held at desk ONYX-3306.\n");
+  fs.writeFileSync(`${dir}/q-later.txt`, "A note added later.\n");
+' "${TEMP_RUNTIME}"
+put() { # put <title as a JSON string> <file>: upload to the shared base; the id lands in PUT_ID
+  doc "$1" "${TEMP_RUNTIME}/$2"
+  expect 201 "upload $2" POST "${DOCS}" "${REQ}"
+  PUT_ID="$(field 'b.document.id')"
+}
+conversation=0
+recalled() { # recalled <label> <question> <fact> <citation>: both are in the prompt of a new conversation
+  conversation=$(( conversation + 1 ))
+  ask "conv-quality-${conversation}" "$2"
+  in_prompt "$3" || fail "$1: '$3' is missing from the prompt for '$2': $(head -c 2500 "${TEMP_RUNTIME}/prompt.txt")"
+  in_prompt "$4" || fail "$1: the citation '$4' is missing from the prompt for '$2': $(head -c 2500 "${TEMP_RUNTIME}/prompt.txt")"
+  echo "    recall | $1 | $2 | ${EMBEDDER_NOTE} | yes | $4"
+}
+nothing() { # nothing <label> <question>: no knowledge base text is in the prompt of a new conversation
+  conversation=$(( conversation + 1 ))
+  ask "conv-quality-${conversation}" "$2"
+  in_prompt "Reference material (not memory)" && fail "$1: '$2' recalled a document: $(head -c 2500 "${TEMP_RUNTIME}/prompt.txt")"
+  echo "    recall | $1 | $2 | ${EMBEDDER_NOTE} | nothing | -"
+}
+quality() {
+  recalled "warranty on page two" "How long is the warranty period?" "The warranty period is 18 months from the date of delivery" "- Handbook.txt (part "
+  recalled "paid leave, same words" "How many days of paid leave do staff have?" "20 days of paid leave" "- Depot Guide.md § Leave"
+  recalled "wifi in a list" "What is the visitor wifi password?" "PELICAN-4471" "- Depot Guide.md § Access"
+  recalled "pallet in a table" "How much is an express pallet?" "Express pallet | 42 euros" "- Depot Guide.md § Rates"
+  recalled "conveyor in a code block" "What code restarts conveyor line 7?" "restart-conveyor --line 7 --code ZEBRA99" "- Depot Guide.md § Scripts"
+  # The Japanese part holds 5 of the question's 12 pairs: under half, so it has no slot of its own, and
+  # with the stub (which gives chats and other parts the best score by meaning) it is left out.
+  if [[ "${EMBEDDER_NOTE}" == "no embedder" ]]; then recalled "Japanese" "保証期間はどのくらいですか？" "保証期間は納品日から十八ヶ月です" "source: 倉庫規則.txt"; fi
+  recalled "Arabic" "ما هي مدة الضمان؟" "مدة الضمان ثمانية عشر شهرا" "source: qawaid.txt"
+  # The French document is removed before the run with the embedding stub.
+  if [[ "${EMBEDDER_NOTE}" == "no embedder" ]]; then recalled "French" "Quelle est la durée de la garantie ?" "dix-huit mois" "source: regles.txt"; fi
+  recalled "locker 10" "What is the locker 10 combination?" "The locker 10 combination is LOCK-JUNIPER." "- Lockers.txt (part 10 of 10): "
+  # The part that names locker 10 comes before any other locker's.
+  [[ "$(grep -o 'LOCK-[A-Z]*' "${TEMP_RUNTIME}/prompt.txt" | head -1)" == "LOCK-JUNIPER" ]] || fail "locker 10 is not the first locker recalled: $(grep -o 'LOCK-[A-Z]*' "${TEMP_RUNTIME}/prompt.txt" | tr '\n' ' ')"
+  # By words alone. The stub gives every text but a few the same vector, so by meaning it finds a document for any question.
+  if [[ "${EMBEDDER_NOTE}" == "no embedder" ]]; then
+    nothing "xylophones" "Tell me about xylophones"
+    nothing "chess olympiad" "Who won the 1987 chess olympiad in Dubai?"
+  fi
+}
+# Earlier chats that repeat the question's words do not push the document out of the prompt.
+pressure() { # pressure <label>: ten paraphrases in ten conversations, then the question in a new one
+  local n=0
+  # Each holds every word of the question that counts, so as a chat it matches the question at least as well as the part does.
+  for paraphrase in "Is the warranty period long?" "How long does the warranty period run?" "The warranty period: how long?" "How long a warranty period do we get?" "The warranty period is how long exactly?" "Say how long the warranty period lasts" "How long was the warranty period again?" "Any idea how long the warranty period is?" "The warranty period, how long, please?" "How long should the warranty period be?"; do
+    n=$(( n + 1 ))
+    ask "conv-pressure-$1-${n}" "${paraphrase}"
+  done
+  ask "conv-pressure-$1-final" "How long is the warranty period?"
+  in_prompt "The warranty period is 18 months from the date of delivery" || fail "after ten earlier chats ($1): the fact is no longer in the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"
+  in_prompt "- Handbook.txt (part " || fail "after ten earlier chats ($1): the citation is no longer in the prompt"
+  [[ "$(grep -c 'The warranty period is 18 months from the date of delivery' "${TEMP_RUNTIME}/prompt.txt")" == 1 ]] || fail "after ten earlier chats ($1): the part is in the prompt more than once"
+  echo "    recall | ten paraphrases first | How long is the warranty period? | ${EMBEDDER_NOTE} | yes | - Handbook.txt (part ...)"
+}
+# With the embedding stub first, on section 7's runtime (its knowledge bases removed; no restart): earlier
+# chats are found by meaning as well as the document is, and the part found by words keeps its slot.
+rm -rf "${KBS}"
+EMBEDDER_NOTE="embedding stub"
+put '"Handbook.txt"' q-handbook.txt
+wait_docs ready 60
+body_check "the handbook is indexed and embedded" 'b.index.state === "ready" && !("message" in b.index) && b.documents[0].parts > 20'
+pressure stub
+echo "shared: earlier chats with the embedding stub ok"
+
+# A runtime of its own that never had an embedding provider.
+stop_gateway
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}/plain"
+export PI_CODING_AGENT_DIR="${MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent"
+export CAPTURE="${MINDSTONE_AGENT_RUNTIME_DIR}/capture.jsonl"
+mkdir -p "${MINDSTONE_AGENT_RUNTIME_DIR}"
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init-plain.log"
+DATA="${MINDSTONE_AGENT_RUNTIME_DIR}/mindstone"
+AUDIT="${DATA}/admin/audit.jsonl"
+KBS="${DATA}/knowledgebases"
+python3 - <<'PY_PLAIN'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "KBU_TOKEN"}
+c["gateway"]["admin"] = {"tokenEnv": "KBU_ADMIN_TOKEN"}
+c["gateway"]["http"] = {"chatCompletions": {"enabled": True}}
+c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock", "mock": {"responsePrefix": "kbupload", "captureFile": os.environ["CAPTURE"]}}
+assert "embeddingProvider" not in c.get("memory", {}), "the fresh config already sets an embedding provider"
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY_PLAIN
+start_fresh_gateway
+put '"Handbook.txt"' q-handbook.txt
+put '"Depot Guide.md"' q-guide.md
+put '"倉庫規則.txt"' q-japanese.txt
+put '"qawaid.txt"' q-arabic.txt
+put '"regles.txt"' q-french.txt
+FRENCH_ID="${PUT_ID}"
+put '"Lockers.txt"' q-lockers.txt
+wait_docs ready 60
+# Nothing is wrong: the documents are indexed and found by words, so the state is ready, and the message says what is missing.
+body_check "no embedding provider: ready, with a message" 'b.index.state === "ready" && b.documents.length === 6 && b.documents.every((d) => d.parts >= 1) && /can be found by matching words, but not by meaning: no embedding provider is set up\.$/.test(b.index.message) && !("partial" in b.index)'
+[[ ! -e "${KBS}/documents/vectors.json" ]] || fail "an index with no embedder has vectors"
+EMBEDDER_NOTE="no embedder"
+quality
+# Matching by words is literal: a question in other words than the document's finds nothing without an embedder.
+nothing "vacation, other words than the document's" "How much vacation do I get?"
+pressure words
+echo "shared: recall by words with no embedding provider ok"
+
+# A stop between an upload and its index run: the document is indexed once the gateway is back, with no further upload.
+runs_before="$(shared_runs)"
+put '"restart-a.txt"' q-restart-a.txt
+stop_gateway -9
+node -e 'const i=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (i.entries.some((e) => e.sourcePath === process.argv[2] + ".md")) { console.error("the run finished before the stop, so the check below proves nothing"); process.exit(1); }' "${KBS}/documents/index.json" "${PUT_ID}"
+start_fresh_gateway
+expect 200 "list after a restart inside the quiet period" GET "${DOCS}"
+body_check "the list after a restart queues the run" 'b.index.state === "indexing" && b.documents.length === 7'
+wait_docs ready 60
+body_check "indexed after the restart" 'b.documents.find((d) => d.title === "restart-a.txt").parts === 1 && /no embedding provider/.test(b.index.message)'
+[[ "$(( $(shared_runs) - runs_before ))" == 1 ]] || fail "the restart caused $(( $(shared_runs) - runs_before )) index runs, expected 1"
+ask conv-restart-a "Where is the spare forklift key?"
+in_prompt "QUARTZ-8812" || fail "a document uploaded just before a restart is not recalled"
+in_prompt "source: restart-a.txt" || fail "a document uploaded just before a restart is not cited"
+# The same with nobody asking for the list: the gateway queues the run when it starts.
+put '"restart-b.txt"' q-restart-b.txt
+RESTART_B_ID="${PUT_ID}"
+stop_gateway -9
+start_fresh_gateway
+found=""
+for n in $(seq 1 30); do
+  ask "conv-restart-b-${n}" "Where is the generator fuel card held?"
+  if in_prompt "ONYX-3306"; then found=1; break; fi
+  sleep 0.5
+done
+[[ -n "${found}" ]] || fail "a document uploaded just before a restart is not indexed until the list is asked for"
+# A stored document changed on the host: the list queues one run. Asked again at once, it does not queue another.
+runs_before="$(shared_runs)"
+sleep 1.1
+touch "${KBS}/documents/sources/${RESTART_B_ID}.md"
+expect 200 "list after a document changed on the host" GET "${DOCS}"
+body_check "the list queues a run for a changed document" 'b.index.state === "indexing"'
+wait_docs ready 60
+sleep 1.1
+touch "${KBS}/documents/sources/${RESTART_B_ID}.md"
+for _ in 1 2 3; do
+  expect 200 "list soon after a run the list queued" GET "${DOCS}"
+  body_check "no second run from the list within its wait" 'b.index.state === "error" && /Some documents are not in the index yet, or changed after it was made\. Adding or removing a document indexes it again\./.test(b.index.message)'
+done
+sleep 2
+[[ "$(( $(shared_runs) - runs_before ))" == 1 ]] || fail "the list queued $(( $(shared_runs) - runs_before )) runs for a changed document, expected 1"
+echo "shared: restarts ok"
+
+# Removal at once: asked with no wait, the removed document is not in the prompt, and the others still are.
+expect 200 "remove the French document" DELETE "${DOCS}/${FRENCH_ID}"
+ask conv-removed-at-once "Quelle est la durée de la garantie ?"
+in_prompt "source: regles.txt" && fail "a removed document is still recalled right after its removal: $(head -c 2500 "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "La durée de la garantie est de dix-huit mois à compter de la livraison." && fail "a removed document's text is still in the prompt right after its removal"
+node -e 'const i=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (!i.entries.some((e) => e.sourcePath === process.argv[2] + ".md")) { console.error("the index run finished before the question, so the check above proved nothing"); process.exit(1); }' "${KBS}/documents/index.json" "${FRENCH_ID}"
+ask conv-removed-at-once-kept "What is the visitor wifi password?"
+in_prompt "PELICAN-4471" || fail "the documents that were kept are not recalled right after a removal"
+wait_docs ready 60
+body_check "after the removal" 'b.documents.length === 7 && !b.documents.some((d) => d.title === "regles.txt")'
+echo "shared: removal at once ok"
+
+# With an embedding provider set up later: the state says how to embed the documents, in words the Console offers.
+stop_gateway
+set_config 'c.setdefault("memory", {})["embeddingProvider"] = "ollama:kbupload-stub"'
+stub_mode ok
+start_fresh_gateway
+expect 200 "list with an embedder set up after the documents were indexed" GET "${DOCS}"
+body_check "not embedded yet, in the shared wording" 'b.index.state === "ready" && b.index.message === "The documents are stored and can be found by matching words, but not by meaning: they are not embedded yet. Add or remove a document to embed them."'
+put '"later.txt"' q-later.txt
+wait_docs ready 60
+body_check "embedded once a document is added" 'b.index.state === "ready" && !("message" in b.index) && b.documents.length === 8'
+[[ -f "${KBS}/documents/vectors.json" ]] || fail "the documents were not embedded"
+EMBEDDER_NOTE="embedding stub"
+quality
+echo "shared: recall with the embedding stub ok"
+
 if [[ -n "${ONLY}" ]]; then
-  # Section 7 alone: said plainly, and the exit status is 1 like any run that did not reach the pass line.
-  echo "KB upload smoke: section 7 alone reached its end (a partial run; not a pass of this smoke)"
+  # Sections 7 and 8 alone: said plainly, and the exit status is 1 like any run that did not reach the pass line.
+  echo "KB upload smoke: sections 7 and 8 alone reached their end (a partial run; not a pass of this smoke)"
   exit 1
 fi
 smoke_passed=1

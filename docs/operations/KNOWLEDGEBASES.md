@@ -39,8 +39,10 @@ meaning (#125 §5, see "Embedded vectors" below).
 mindstone kb search <id> "<query>" [--limit N] [--json]
 ```
 
-Lexical scoring over indexed entries (same word-overlap scorer family as local
-memory recall); each hit carries its citation and summary.
+Scoring by words over indexed entries, by the knowledge bases' own word rule
+(see "Matching by words" under "Uploading documents" below; memory recall
+keeps its own); each hit carries its citation and summary. Parts of an
+uploaded document that has been removed are left out at once.
 
 ## Auto Recall participation
 
@@ -188,7 +190,9 @@ alike.
   for each, the best KB source and the best memory hit always go in, even past the budget (by up to one KB
   source, about 650 tokens at 5 sections); other KB sources take up to half
   of what is left, memory and word-match hits fill the rest in their order,
-  and a KB source left out gets any budget memory didn't use.
+  and a KB source left out gets any budget memory didn't use. Parts of
+  uploaded documents found by words can hold slots of the same kind (#279,
+  "What recall shows" below): up to `knowledgebases.recall.maxResults` more.
 - **Word match still runs** for every KB source, so an exact term (an error
   code, a part number) is found as before. A source found both ways is shown
   once, as its meaning copy when that takes a quota slot.
@@ -244,14 +248,18 @@ documents are still placed on the host.
   is used as a file name or a path. The file is created exclusively. A
   `.txt` file is stored as markdown like any other. The file starts with a
   short header the gateway writes (`mindstone-upload: 1`, the title, the
-  type, the time), and the text follows exactly as it was sent. A `sources`
+  type, the time), and the text follows as it was sent, without a byte
+  order mark at its start (the size is counted without it). A `sources`
   folder that is a link, or that is not a folder inside the KB, is refused
   (`422`), like any other link in a private KB.
 - **The title.** The file's name is kept as the document's title: the last
   part of a path only, on one line, with zero-width and bidirectional
   formatting characters removed and control characters turned into spaces,
   at most 120 characters with the extension kept. Citations and recall text show this title, never the
-  generated name. A second document with a title already in the KB (compared
+  generated name. A title read back from a stored header is cleaned the same
+  way, so a header edited on the host cannot put such characters in the list
+  or the prompt; a header whose title is not a `.md` or `.txt` file name is
+  not taken as an upload's header. A second document with a title already in the KB (compared
   without case) is refused (`409` `document_exists`); remove the first to
   replace it.
 - **Indexing.** After an upload or a removal the gateway indexes the KB
@@ -271,25 +279,42 @@ documents are still placed on the host.
   it is not indexed), `index` and `limits`. `index.entryCount` is the number
   of index entries: one for each part of an uploaded document, one for each
   section of any other source. `index.state` is `indexing` while a run
-  is waiting or going, `ready`, or `error` with `message` in plain words and
+  is waiting or going, `ready`, or `error`, with `message` in plain words and
   no host path. `error` covers a failed run, documents the index does not
-  hold yet, a KB past its limit of entries (below), and a KB with no usable
-  vectors: with no embedding provider set
-  up, or one that failed, the documents are stored and found by matching
-  words, and the message says so. Files that were put under `sources/`
+  hold as they are now (pasted text not ingested yet, a file changed on the
+  host), and a KB past its limit of entries (below). A KB whose documents
+  are all indexed but which has no usable vectors is `ready` with a
+  `message`: with no embedding provider set up, or one that is set up and
+  failed, the documents are stored and found by matching words, nothing is
+  wrong with them, and the message says that matching by meaning is missing
+  and why. So `message` can come with `ready` as well as with `error`.
+  Files that were put under `sources/`
   another way (on the host, or as pasted text) are listed with
   `uploaded: false`, their path as title and their last change as `addedAt`.
-  A pending run is kept in memory only: after a gateway restart before it
-  ran, the state is `error` until the KB is indexed again, by the ingest
-  route or by the next upload or removal. The older `sources.text` list in
+  A pending run is kept in memory only. After a gateway restart before it
+  ran, the list finds the uploaded documents the index does not hold (or
+  holds from before a change, or still holds after a removal), queues the
+  run and answers `indexing`; nothing more has to be uploaded. The list
+  does this for uploaded documents only: pasted text, URL sources and files
+  placed on the host wait for the ingest route, or the next upload or
+  removal, as before. It queues at most one such run in five minutes for a
+  KB, and none within five minutes of a run that failed, so a KB that
+  cannot be indexed is not indexed again by every poll: the state stays
+  `error` with the reason until the next upload, removal, ingest, or that
+  wait. Until someone asks for the list of a private KB after a restart,
+  its pending document is not indexed. The older `sources.text` list in
   the same answer names every markdown file directly under `sources/`, so it
   shows an uploaded document by its generated id.
 - **Removing.** `DELETE /admin/personas/<id>/knowledgebases/<kb>/sources/<document id>`
   removes a document this route stored, and the KB is indexed again. A file
   that was not uploaded is refused (`409` `not_uploaded`): remove it on the
-  host. When the last document goes and the KB has no URL sources, its
-  `index.json` and `vectors.json` are removed too, so nothing of it is
-  recalled.
+  host. A removed document stops being recalled and searched at once: its
+  parts stay in `index.json` until the background run has made the index
+  again (seconds, longer when both ingest slots are busy), and recall and
+  `kb search` leave out the parts of an uploaded document whose stored file
+  is gone. When the last document goes and the KB has no URL sources, its
+  `index.json` and `vectors.json` are removed by that run too. What a
+  removal does not take back is under "Not covered" below.
 - **Who may call.** The admin API's usual gate: the service token, the admin
   credential and the admin role, with the user id on writes. No
   advanced-settings permission is needed, as for pasted text. Each upload
@@ -310,6 +335,23 @@ documents are still placed on the host.
   and is embedded whole. The document's own front matter and first heading
   are part of its text, not removed. Files placed on the host, pasted text
   and URL sources are indexed by `##` section exactly as before.
+- **Matching by words.** The rule for knowledge bases, for the question and
+  the text alike (memory and chat recall keep their own). Text is
+  lower-cased without regard to the host's locale and split on anything that
+  is not a letter, a combining mark, a number, `_` or `+`, in any script; a
+  hyphen separates words. A word counts when it has 3 characters or more, or
+  holds a digit (`10`, `7`, `q3`). A run of Chinese, Japanese, Korean, Thai,
+  Lao, Khmer or Burmese writing counts as its pairs of neighbouring
+  characters, found anywhere in the text. A short list of common English
+  words (the, of, is, what, how, about, who, tell and the like) does not
+  count, unless the question has no other word. A part's score is the share
+  of the question's words it holds, in its title, its heading and its text;
+  the `(part 3 of 12)` of its citation is not counted. Matching is literal:
+  the same word, not another form of it ("restarts" does not find
+  "restart") and not a synonym ("vacation" does not find "paid leave"
+  unless other words match). Sources indexed by section (files placed on
+  the host, pasted text, URLs) are matched by the same rule, over the text
+  recall shows for them; their index entries are unchanged.
 - **What recall shows.** Every part is matched against the question, by
   words and, when the KB has vectors, by meaning. A part that is recalled is
   put in the prompt whole, under the same two header lines as any KB source
@@ -319,7 +361,15 @@ documents are still placed on the host.
   So a fact anywhere in a long document can be recalled, and the model reads
   the passage that holds it. A turn is given at most 3 parts of one document
   found by words and 2 found by meaning, so a long document with many
-  matching parts leaves room for other documents. Recalled parts share the
+  matching parts leaves room for other documents. The best parts found by
+  words, those that hold at least half of the question's words, have slots
+  of their own in the turn, as sources found by meaning do: up to
+  `knowledgebases.recall.maxResults` (3) of them, beside up to as many found
+  by meaning, while memory keeps at least one slot when it has a hit.
+  Without that, earlier chats that repeated the question's words took every
+  slot and the document was left out. A part found both ways takes one
+  slot. A part that holds under half of the question's words competes with
+  memory and chats on its score. Recalled parts share the
   turn's recall budget with memory (`memory.recall.maxPromptTokens`, 2,500
   tokens unless set): a part goes in whole or not at all, so with the
   default budget a turn holds about five parts of the largest size, fewer
@@ -340,13 +390,21 @@ documents are still placed on the host.
 - **Embedding time.** The background run after an upload or a removal gives
   the embedding pass 600 seconds (the ingest route and `kb ingest` keep
   their 120). A KB at the limit is 7,000 entries, 875 requests of 8: an
-  embedder that cannot do that in the time leaves the KB without vectors,
-  the state is `error`, and the message says the documents are found by
+  embedder that cannot do that in the time leaves the KB without vectors:
+  the state is `ready`, and the message says the documents are found by
   matching words only. After a switch of embedding model, the gateway's own
   re-embed takes a KB of at most 512 entries; a larger one is found by
   words until it is ingested again, and the state says so.
-- **Not covered.** A fact that needs two passages far apart is recalled only
-  if both parts are recalled. A sentence longer than 1,500 characters is cut
+- **Not covered.** Matching by words is literal: the same words, not
+  synonyms and not other forms of a word. A question in another language
+  than the document finds it by words only when the words themselves match;
+  the common-word list is English only, and Japanese or Chinese questions
+  match by pairs of characters, which is coarser than words. An embedding
+  provider adds matching by meaning. Parts compete for the turn's recall
+  budget: a turn holds a few parts, not a whole long document. An earlier
+  answer that quoted a document stays in the chat history, and can be
+  recalled from there after the document is removed. A fact that needs two
+  passages far apart is recalled only if both parts are recalled. A sentence longer than 1,500 characters is cut
   mid-sentence. Tables and lists are split like any text, between lines when
   they are longer than a part. `mindstone kb search` prints the first 400
   characters of a part's first paragraph, not the part. The index is a file
@@ -378,7 +436,9 @@ and its name is "Documents". The Console's Documents page uses it.
   first upload makes the knowledge bases folder if it is missing, writes a
   `kb.json` (`id` `documents`, `name` `Documents`, `version` `1`) and an
   empty `sources/` in a staging folder beside its place, stores the document
-  there and then moves the folder into place. A first upload that is refused
+  there and then moves the folder into place. Staging folders older than
+  five minutes, left by a gateway that stopped in between, are removed then
+  (real folders under the exact staging name only, never through a link). A first upload that is refused
   (another file type, too large, empty) leaves no knowledge base behind. The
   folder is made for the gateway's own user only (mode `0700`), as a private
   knowledge base's folder is.
@@ -440,10 +500,16 @@ and its name is "Documents". The Console's Documents page uses it.
   the folder's name is the id). An upload is also refused with `422` when the
   `kb.json` declares external sources: a knowledge base that reads folders or
   URLs is indexed on the host with `mindstone kb ingest documents`.
-- **The index state.** As for a private knowledge base. There is no ingest
-  route for this one: when the state says some documents are not in the index
-  (a restart before a pending run, a file changed on the host), the next
-  upload or removal indexes it, and so does `mindstone kb ingest documents`.
+- **The index state.** As for a private knowledge base, `ready` with a
+  message when only matching by meaning is missing. There is no ingest
+  route for this one, so its messages name what the Console offers: "Add or
+  remove a document" to index or embed it again, and for a knowledge base
+  past its limit of parts "Remove a document, or merge its short sections so
+  it makes fewer parts." After a restart before a pending run, the gateway
+  queues the run for uploaded documents when it starts, and the list does
+  the same when it is asked. For a file placed or changed on the host that
+  was not uploaded, the next upload or removal indexes it, and so does
+  `mindstone kb ingest documents`.
 - **The CLI.** `mindstone kb list`, `status`, `search` and `ingest` work on
   it as on any shared knowledge base. `mindstone kb search documents "<query>"`
   prints, for a part, its citation and the first 400 characters of the part's
@@ -452,7 +518,7 @@ and its name is "Documents". The Console's Documents page uses it.
   filled on the host, and these routes do not touch them. Creating a shared
   knowledge base under another id. Pasted text and URL sources here.
 
-Checked in section 7 of `scripts/smoke-kb-upload.sh`.
+Checked in sections 7 and 8 of `scripts/smoke-kb-upload.sh`.
 
 ## External sources (#23)
 

@@ -117,6 +117,36 @@ export function locateSharedDocumentsKnowledgebase(kbRoot: string): SharedDocume
   return { root: kbRoot, dir, readsOutside: parseExternalSources(catalog.externalSources).length > 0 };
 }
 
+/** A staging folder's name, as `mkdtemp` makes it, and how old one is before it counts as left behind. */
+const STAGING_NAME = /^\.staging-[A-Za-z0-9]{6}$/;
+const STAGING_STALE_MS = 5 * 60_000;
+
+/**
+ * Staging folders a stopped gateway left in the knowledge bases folder:
+ * removed when older than STAGING_STALE_MS. Only real folders under the exact
+ * staging name; a link is never followed or removed. The caller holds the
+ * admin write lock, and a first upload takes far less than that long.
+ */
+function removeStaleStagingFolders(kbRoot: string, now = Date.now()): void {
+  let names: string[];
+  try {
+    names = readdirSync(kbRoot);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!STAGING_NAME.test(name)) continue;
+    const path = join(kbRoot, name);
+    try {
+      const stats = lstatSync(path);
+      if (stats.isSymbolicLink() || !stats.isDirectory() || now - stats.mtimeMs < STAGING_STALE_MS) continue;
+      rmSync(path, { recursive: true, force: true });
+    } catch {
+      // Gone already, or not ours to remove: left as it is.
+    }
+  }
+}
+
 /**
  * A new `documents` knowledge base, made beside its place first: a `kb.json`
  * and an empty `sources/` in a staging folder (a dot folder, which nothing
@@ -135,6 +165,7 @@ export function stageSharedDocumentsKnowledgebase(kbRoot: string): { dir: string
     // As the folders beside it are made (personas, workflows): with the process's own mode.
     madeRoot = mkdirSync(kbRoot, { recursive: true }) !== undefined;
     if (!statSync(kbRoot).isDirectory()) throw failed();
+    removeStaleStagingFolders(kbRoot);
     staging = mkdtempSync(join(kbRoot, ".staging-"));
   } catch {
     throw failed();
