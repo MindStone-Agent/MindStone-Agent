@@ -36,7 +36,7 @@ One turn of the named agent, run through the gateway's own route:
 | Setting | Default | Meaning |
 |---|---|---|
 | `enabled` | on | `false` turns delegation off. |
-| `agents` | every other configured agent | The agents that can be named. Unset, the owner can name every configured agent except the one its turn runs as; a non-owner turn none. The agent a turn runs as (self-delegation, a fresh context) only when listed here. So a fresh install with only `default` has no delegate tool, and a turn with no tools is still told it has none. |
+| `agents` | every other configured agent | The agents that can be named. Unset, the owner can name every configured agent except the one its turn runs as; a non-owner turn none. The agent a turn runs as (self-delegation, a fresh context) only when listed here. So a fresh install with only `default` has no delegate tool, and a turn with no tools is still told it has none. `default` and `routing.defaultAgentId` count as one agent, so an install whose only agent is named by `defaultAgentId` has none either. |
 | `nonOwner` | off | Non-owner and tenant turns may delegate too, to the agents in `agents`. A Console user's turn names only agents it may address (`routing.nonOwnerAgents`); an App Engine run isn't limited by that list, as elsewhere. With no `agents`, such a turn has no delegate tool. The tool is offered even to a turn that has no other tools. A value of `agents` that isn't a list of names allows only `default`. |
 | `maxConcurrent` | 4 | Children running at once for one turn (1 to 16). |
 | `maxConcurrentTotal` | 8 | Children running at once across the whole gateway, whatever turn asked (1 to 64). |

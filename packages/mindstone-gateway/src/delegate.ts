@@ -55,13 +55,23 @@ export function delegationLimits(config: MindStoneConfig | undefined): Delegatio
 }
 
 /**
+ * One id for the agent that answers by default: `default` and `routing.defaultAgentId` name the same
+ * agent (a Console turn runs as `default`, a connector turn as routing.defaultAgentId), so both read as
+ * routing.defaultAgentId when it is set. Otherwise one agent would be offered an alias of itself.
+ */
+function canonicalAgentId(config: MindStoneConfig | undefined, id: string): string {
+  const configuredDefault = config?.routing?.defaultAgentId;
+  return id === "default" && typeof configuredDefault === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(configuredDefault) ? configuredDefault : id;
+}
+
+/**
  * The configured agent ids, as the gateway reads them everywhere else: the keys of `agents` (an agent
- * is addressed as `mindstone/<key>`), and `default`, which always answers.
+ * is addressed as `mindstone/<key>`), and the agent that answers by default (see canonicalAgentId).
  */
 function configuredAgentIds(config: MindStoneConfig | undefined): string[] {
-  const ids = new Set<string>(["default"]);
+  const ids = new Set<string>([canonicalAgentId(config, "default")]);
   for (const [key, value] of Object.entries(config?.agents ?? {})) {
-    if (value && typeof value === "object" && /^[A-Za-z0-9_.-]{1,64}$/.test(key)) ids.add(key);
+    if (value && typeof value === "object" && /^[A-Za-z0-9_.-]{1,64}$/.test(key)) ids.add(canonicalAgentId(config, key));
   }
   return [...ids].sort();
 }
@@ -92,8 +102,9 @@ export function delegateAgentsForTurn(
   const rawAgents: unknown = delegation?.agents;
   const listed = rawAgents === undefined
     ? undefined
-    : new Set(Array.isArray(rawAgents) && rawAgents.every((id) => typeof id === "string") ? rawAgents as string[] : ["default"]);
+    : new Set((Array.isArray(rawAgents) && rawAgents.every((id) => typeof id === "string") ? rawAgents as string[] : ["default"]).map((id) => canonicalAgentId(config, id)));
   const configured = configuredAgentIds(config);
+  turnAgentId = canonicalAgentId(config, turnAgentId);
   // The agent the turn runs as is offered only when `agents` names it: a fresh install with one agent
   // has no delegate tool, so a turn with no tools stays one (#290's no-tools statement).
   const self = listed?.has(turnAgentId) === true && /^[A-Za-z0-9_.-]{1,64}$/.test(turnAgentId) ? [turnAgentId] : [];

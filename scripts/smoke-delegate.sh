@@ -187,6 +187,11 @@ if (locks.length) fail("7: a session lock is left: " + locks.join(", "));
 // 8. Non-owner turns.
 reply = await chat("user", "d8", "P-ONE");
 if (asked("P-ONE").at(-1).tools.includes("delegate")) fail("8: a non-owner turn was offered delegate with delegation.nonOwner unset");
+// With agents listed but nonOwner unset, a non-owner turn still has no delegate tool: the gate, not the list.
+setDelegation({ agents: ["helper"] });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+await chat("user", "d8g", "P-ONE");
+if (asked("P-ONE")[0]?.tools.includes("delegate")) fail("8: a non-owner turn was offered delegate with nonOwner unset (agents listed)");
 // With nonOwner and no agents listed, a non-owner turn has no one to hand a task to: no tool.
 setDelegation({ nonOwner: true });
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
@@ -217,6 +222,15 @@ reply = await chat("admin", "d8m", "P-ONE");
 if (reply !== "P-ONE-DONE" || !asked("P-ONE")[0]?.tools.includes("delegate")) fail("8: control: with a malformed delegation.agents the parent should still run and offer delegate (to default): " + reply);
 if (asked("C-ECHO please answer").length) fail("8: a malformed delegation.agents let the owner reach helper");
 setDelegation(undefined);
+
+// One agent named by routing.defaultAgentId: `default` is the same agent, so there is no one else to ask.
+const savedAgents = JSON.parse(fs.readFileSync(configPath, "utf8")).agents;
+setConfig((c) => { c.routing.defaultAgentId = "aria"; c.agents = { aria: { id: "aria", defaultModel: "stub/m1" } }; });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+reply = await chat("admin", "d8a", "P-ONE");
+if (!asked("P-ONE")[0]) fail("8: control: the one-agent install's turn never reached the model: " + reply);
+if (asked("P-ONE")[0].tools.includes("delegate")) fail("8: a one-agent install (defaultAgentId aria) was offered delegate to an alias of itself");
+setConfig((c) => { c.routing.defaultAgentId = "default"; c.agents = savedAgents; });
 
 // 9. noExtensions.
 setConfig((c) => { c.routing.pi.noExtensions = true; });
