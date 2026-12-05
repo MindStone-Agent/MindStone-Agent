@@ -39,14 +39,16 @@ import {
 } from "@mindstone-agent/core";
 import { PiMindStoneProvider } from "./pi-provider.js";
 
-export const LEARNING_DECISION_TIMEOUT_MS = 20_000;
-export const LEARNING_WRITER_TIMEOUT_MS = 30_000;
+// Warm timeouts: off the reply path and one turn at a time, so a slow local model (#317 UAT: a loaded
+// 26B Ollama model took over 20 s for one decision) gets room rather than losing the turn.
+export const LEARNING_DECISION_TIMEOUT_MS = 60_000;
+export const LEARNING_WRITER_TIMEOUT_MS = 60_000;
 /**
  * A model's first call, its first after a failure, and its first after 4 minutes without an answer
  * (under Ollama's default 5-minute keep-alive) may wait while a local model loads (#317 UAT: a 26B
  * Ollama model missed 20 s cold), so it gets this long instead.
  */
-export const LEARNING_COLD_TIMEOUT_MS = 90_000;
+export const LEARNING_COLD_TIMEOUT_MS = 120_000;
 export const LEARNING_WARM_FOR_MS = 4 * 60_000;
 /** Room for a small reasoning model to think before its JSON. */
 export const LEARNING_DECISION_MAX_TOKENS = 1024;
