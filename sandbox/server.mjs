@@ -44,9 +44,14 @@ const EXIT_GRACE_MS = 200;
 // it: curl, git, pip and npm read these. It is the only way out (the sandbox's network is internal),
 // and it lets through only the names on sandbox.egress.allow.
 const EGRESS_PROXY = /^http:\/\/[a-z0-9.-]+:\d{1,5}$/.test(process.env.MINDSTONE_SANDBOX_EGRESS_PROXY ?? "") ? process.env.MINDSTONE_SANDBOX_EGRESS_PROXY : undefined;
+// Installs (#309) go under the workspace: pip's user site (~/.local; pip falls back to it, as the
+// system site is read-only, and Debian's "externally managed" refusal is lifted for that reason) and
+// npm's global prefix. Their bin folders come first on PATH so an installed program runs by name.
 const COMMAND_ENV = {
-  PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+  PATH: `${WORKSPACE}/.local/bin:${WORKSPACE}/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
   HOME: WORKSPACE,
+  PIP_BREAK_SYSTEM_PACKAGES: "1",
+  NPM_CONFIG_PREFIX: `${WORKSPACE}/.npm-global`,
   LANG: "C.UTF-8",
   TERM: "dumb",
   TMPDIR: "/tmp",
