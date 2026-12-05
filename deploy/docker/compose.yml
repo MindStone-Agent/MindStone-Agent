@@ -122,7 +122,8 @@ services:
   # containers, the host, cloud metadata). Empty list, nothing gets out. One JSON line per decision on
   # its log (docker compose logs egress). It sits on the internal `sandbox` network, where the sandbox
   # reaches it, and on `outbound`, which has a route out; the sandbox is never on `outbound`. An
-  # enterprise proxy to go through: MINDSTONE_EGRESS_UPSTREAM=http://host:port in .env.
+  # enterprise proxy to go through: MINDSTONE_EGRESS_UPSTREAM=http://host:port in .env. Names are
+  # still resolved here and refused on a private answer before they are handed to it.
   egress:
     build:
       context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
