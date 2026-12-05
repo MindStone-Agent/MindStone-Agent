@@ -1787,7 +1787,8 @@ for (const r of of("Q-PI-PLAIN")) {
   assert(!r.sentinels.includes("TEAL-OWNER-PROFILE") && !r.sentinels.includes("INDIGO-SKILL-BODY"), "a plain non-owner turn got owner context or skills");
 }
 for (const r of of("Q-PI-OWNER")) {
-  assert(JSON.stringify(r.tools) === JSON.stringify(["read"]), "the owner's channel turn was not offered the read tool");
+  // The owner's turn also has the memory tools (#120); a tool sender's turn above has read only.
+  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["mindstone_memory_read", "mindstone_memory_search", "read"]), "the owner's channel turn was not offered the read tool and the memory tools");
   assert(r.sentinels.includes("TEAL-OWNER-PROFILE") && r.sentinels.includes("INDIGO-SKILL-BODY"), "the owner's channel turn is missing USER.md or the skill");
 }
 console.log("pi-session tool and context assertions passed");

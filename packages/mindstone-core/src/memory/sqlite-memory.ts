@@ -11,8 +11,9 @@ import type { TranscriptEntry } from "../transcript/index.js";
 import { stripGatewayNotes } from "../channels/gateway-notes.js";
 import { createMemoryEmbeddingProvider, embeddingFailureCause, memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "./embedding.js";
 import { discoverFileMemoryDocuments } from "./file-memory.js";
+import { memoryRecordDateMs, memoryRecordInRange, type MemoryDatable } from "./record-date.js";
 import { redactSecrets } from "./redact.js";
-import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider } from "./types.js";
+import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider, MemorySearchFilter } from "./types.js";
 
 export type SqliteMemoryBackfillOptions = {
   config?: MindStoneConfig;
@@ -187,7 +188,12 @@ type StoredChunk = {
   embedding_json?: string;
   embedding_spec?: string;
   metadata_json?: string;
+  /** The source's stored date: selected only for a memory search tool query (#120). */
+  source_timestamp?: string | null;
 };
+
+/** The recall search window: at most this many candidate chunks are read per search (#106 review). */
+export const MEMORY_RECALL_WINDOW_ROWS = 5000;
 
 const DEFAULT_CHUNK_CHARS = 2400;
 const DEFAULT_OVERLAP_CHARS = 240;
@@ -1275,6 +1281,11 @@ function excludesOwnerTranscripts(query: MemoryQuery): boolean {
   return query.excludeOwnerTranscripts === true || isScopedQuery(query.scope);
 }
 
+/** An index row in the shape the dating rule reads. */
+function datableRow(row: StoredChunk): MemoryDatable {
+  return { kind: row.kind, path: row.path, metadata: { sourceTimestamp: row.source_timestamp ?? undefined } };
+}
+
 export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
   readonly id = "sqlite";
   readonly #databasePath: string;
@@ -1287,6 +1298,8 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
 
   async search(query: MemoryQuery): Promise<MemoryHit[]> {
     if (!existsSync(this.#databasePath)) return [];
+    // The memory search tool with no query text (#120): every chunk that passes its filters, newest first.
+    if (query.search?.browse) return this.#browse(query);
     if (this.#embeddingProvider) {
       try {
         const embeddingHits = await this.#embeddingSearch(query);
@@ -1321,7 +1334,9 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
    * without one (not embedded yet, or embedded by another model), found by
    * their words (#140); false: every chunk.
    */
-  #rows(embedded: boolean | "pending", scope: Record<string, string> | undefined, excludeOwnerTranscripts = false, spec?: string): StoredChunk[] {
+  #rows(embedded: boolean | "pending", scope: Record<string, string> | undefined, excludeOwnerTranscripts = false, spec?: string, search?: MemorySearchFilter): StoredChunk[] {
+    // The memory search tool's kinds (#120): none matches nothing.
+    if (search?.kinds && search.kinds.length === 0) return [];
     const db = openDatabase(this.#databasePath);
     initializeSchema(db);
     const scopeClauses = RECALL_SCOPE_DIMENSIONS.map(
@@ -1340,17 +1355,42 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
       ...scopeClauses,
       ...(scoped ? ["NOT (source_id LIKE 'transcript:%' AND (metadata_json IS NULL OR json_extract(metadata_json, '$.scope') IS NULL))"] : []),
     ];
+    // The memory search tool's filters (#120), inside the same window: kinds, and the source's stored
+    // date. A source with no stored date (a memory file) stays a candidate; the tool dates it itself.
+    const searchParams: string[] = [];
+    if (search?.kinds) {
+      where.push(`kind IN (${search.kinds.map(() => "?").join(", ")})`);
+      searchParams.push(...search.kinds);
+    }
+    const dateBounds = [
+      ...(search?.since ? [["julianday(timestamp) >= julianday(?)", search.since]] : []),
+      ...(search?.until ? [["julianday(timestamp) < julianday(?)", search.until]] : []),
+    ] as Array<[string, string]>;
+    if (dateBounds.length) {
+      where.push(`source_id IN (SELECT id FROM memory_sources WHERE timestamp IS NULL OR (${dateBounds.map(([clause]) => clause).join(" AND ")}))`);
+      searchParams.push(...dateBounds.map(([, value]) => value));
+    }
     const rows = db.prepare(`
-      SELECT chunk_id, source_id, kind, path, title, ordinal, text, token_estimate, embedding_json, metadata_json
+      SELECT chunk_id, source_id, kind, path, title, ordinal, text, token_estimate, embedding_json, metadata_json${search ? ",\n        (SELECT timestamp FROM memory_sources WHERE memory_sources.id = memory_chunks.source_id) AS source_timestamp" : ""}
       FROM memory_chunks
       WHERE ${where.join(" AND ")}
       ORDER BY CASE WHEN source_id LIKE 'transcript:%' THEN 1 ELSE 0 END, updated_at DESC
-      LIMIT 5000
+      LIMIT ${MEMORY_RECALL_WINDOW_ROWS}
     `).all(
       ...(embedded === false ? [] : [spec ?? ""]),
       ...RECALL_SCOPE_DIMENSIONS.map((dim) => scope?.[dim] ?? null),
+      ...searchParams,
     ) as StoredChunk[];
+    // A search that filled the window may have missed older chunks: the tool says so (#120).
+    // Reported apart from the rows, since the date rule below may drop every one of them.
+    if (search?.report && rows.length >= MEMORY_RECALL_WINDOW_ROWS) search.report.windowFull = true;
     db.close();
+    // A row with no stored date (a journal, a memory file) passed the SQL date test; it is dated here by
+    // the one rule the tool shows (record-date.ts), before any cut (#120).
+    if (search && (search.since || search.until)) {
+      const range = { since: search.since, until: search.until, timeZone: search.timeZone ?? "UTC" };
+      return rows.filter((row) => row.source_timestamp != null || memoryRecordInRange(datableRow(row), range));
+    }
     return rows;
   }
 
@@ -1375,7 +1415,7 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
     const [queryEmbedding] = await this.#embeddingProvider.embedTexts([query.text]);
     if (!queryEmbedding) return [];
     const limit = query.limit ?? 8;
-    return this.#rows(true, query.scope, excludesOwnerTranscripts(query), memoryEmbeddingSpec(this.#embeddingProvider))
+    return this.#rows(true, query.scope, excludesOwnerTranscripts(query), memoryEmbeddingSpec(this.#embeddingProvider), query.search)
       .filter((row) => this.#inScope(row, query))
       .map((row) => {
         const embedding = parseEmbedding(row.embedding_json);
@@ -1394,6 +1434,7 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
       query.scope,
       excludesOwnerTranscripts(query),
       this.#embeddingProvider ? memoryEmbeddingSpec(this.#embeddingProvider) : undefined,
+      query.search,
     )
       .filter((row) => this.#inScope(row, query))
       .map((row) => this.#hitFromRow(row, lexicalScore(query.text, row.text), "lexical"))
@@ -1402,8 +1443,26 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
       .slice(0, limit);
   }
 
-  #hitFromRow(row: StoredChunk, score: number, recallMode: "embedding" | "lexical"): MemoryHit {
+  /** Every chunk that passes the search tool's filters, newest stored date first (#120). */
+  #browse(query: MemoryQuery): MemoryHit[] {
+    const limit = query.limit ?? 8;
+    // Sorted by the date the tool shows (record-date.ts), so an undated journal or memory file isn't cut as the oldest.
+    const timeZone = query.search?.timeZone ?? "UTC";
+    const at = (hit: MemoryHit) => memoryRecordDateMs(hit, timeZone);
+    return this.#rows(false, query.scope, excludesOwnerTranscripts(query), undefined, query.search ?? { browse: true })
+      .filter((row) => this.#inScope(row, query))
+      .map((row) => this.#hitFromRow(row, 1, "browse"))
+      .sort((a, b) => at(b) - at(a) || a.chunkId.localeCompare(b.chunkId))
+      .slice(0, limit);
+  }
+
+  #hitFromRow(row: StoredChunk, score: number, recallMode: "embedding" | "lexical" | "browse"): MemoryHit {
     const metadata = row.metadata_json ? JSON.parse(row.metadata_json) as Record<string, unknown> : undefined;
+    // Only a memory search tool query selects the source's date (#120). It goes in the metadata, not in
+    // `timestamp`, which SCRI ranking reads for recency: auto-recall's ranking is unchanged.
+    const searchFields = row.source_timestamp !== undefined
+      ? { sourceTimestamp: row.source_timestamp ?? undefined }
+      : {};
     return {
       id: row.source_id,
       chunkId: row.chunk_id,
@@ -1413,7 +1472,7 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
       title: row.title,
       ordinal: row.ordinal,
       text: row.text,
-      metadata: { ...(metadata ?? {}), tokenEstimate: row.token_estimate, recallMode },
+      metadata: { ...(metadata ?? {}), tokenEstimate: row.token_estimate, recallMode, ...searchFields },
       score,
       distance: recallMode === "embedding" ? 1 - score : undefined,
     };

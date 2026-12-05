@@ -21,6 +21,8 @@
 //   C-FAIL: HTTP 400   C-EMPTY: an empty answer   C-HANG: waits STUB_OPENAI_HANG_MS before "CHILD-LATE"
 //   Network proposals (#220): Q-NETWORK asks for PyPI.org with a mindstone-network-proposal block;
 //   Q-NETWORK-WILD asks for a wildcard (never proposed); Q-NETWORK-NPM asks for registry.npmjs.org
+//   Memory tools (#120): "M-CALL <tool> <json arguments>" calls that tool with those arguments, then answers
+//   "M-CALL-DONE" (a turn without the tool gets Pi's tool error back, and answers the same)
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -51,6 +53,11 @@ function plan(messages) {
   const toolResults = messages.slice(lastUser + 1).filter((message) => message?.role === "tool").length;
   const call = (n) => ({ id: `call_${n}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: "README.md" }) } });
   const delegateCall = (n, agent, task) => ({ id: `call_d${n}`, type: "function", function: { name: "delegate", arguments: JSON.stringify({ agent, task }) } });
+  const memoryCall = /^M-CALL (\S+) (\{[\s\S]*\})$/.exec(userText.trim());
+  if (memoryCall) {
+    if (toolResults === 0) return { content: "", toolCalls: [{ id: "call_m1", type: "function", function: { name: memoryCall[1], arguments: memoryCall[2] } }] };
+    return { content: "M-CALL-DONE" };
+  }
   const parents = {
     "P-ONE": [["helper", "C-ECHO please answer"]],
     "P-FOUR": [["helper", "C-SLOW one"], ["helper", "C-SLOW two"], ["helper", "C-SLOW three"], ["helper", "C-SLOW four"]],

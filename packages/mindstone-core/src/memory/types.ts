@@ -34,6 +34,30 @@ export type MemoryQuery = {
    * its scope holds (#106 review).
    */
   excludeOwnerTranscripts?: boolean;
+  /** On-demand search filters (#120, the memory search tool). Auto-recall never sets them. */
+  search?: MemorySearchFilter;
+};
+
+/**
+ * What the memory search tool narrows a search to (#120). A provider applies
+ * what it can before ranking; the tool checks every hit again afterwards.
+ */
+export type MemorySearchFilter = {
+  /** Only these record kinds. An empty list matches nothing. */
+  kinds?: readonly MemoryKind[];
+  /** ISO instants: records dated (record-date.ts: stored date, else journal file name, else file change) at or after `since` and before `until`. */
+  since?: string;
+  until?: string;
+  /** No query text: every record that passes the filters is a candidate, newest first. */
+  browse?: boolean;
+  /** The zone a journal's file-name date is read in (record-date.ts); default UTC. */
+  timeZone?: string;
+  /**
+   * Filled in by a provider: `windowFull` when the search read a full candidate window (the sqlite
+   * index's 5,000 rows), whichever rows then survive its filters. The same object reaches every
+   * provider of a combined search, so the signal carries through.
+   */
+  report?: { windowFull?: boolean };
 };
 
 export type MemoryRecallConfig = {

@@ -197,6 +197,7 @@ if (!r.system.includes("working inside MindStone-Agent")) bad.push("the turn doe
 '
 sent ADMIN-TURN-MARK "${OWNER_CHECKS}"'
 if (!r.tools.includes("read")) bad.push("control: the owner turn was not given the read tool: " + r.tools.join(","));
+if (!r.tools.includes("mindstone_memory_search") || !r.system.includes("mindstone_memory_search")) bad.push("the owner turn was not given, or not told about, the memory search tool (#120): " + r.tools.join(","));
 if (!r.system.includes("<cwd>")) bad.push("a turn with tools lost its working directory");
 ' || fail "what an owner's turn tells the model"
 
@@ -209,14 +210,18 @@ if (!r.tools.some((name) => name.startsWith("mindstone_memory"))) bad.push("cont
 ' || fail "what an owner's turn with the adapter tells the model"
 set_pi additionalExtensionPaths '[]'
 
-# An owner with no tools switched on is told so, as the owner.
+# An owner with no tools switched on is told so, as the owner. The memory tools (#120) and delegate are
+# off with routing.pi.noExtensions, so that is set here too.
 set_pi gatewayBuiltinTools '[]'
+set_pi noExtensions 'true'
 [[ "$(turn admin smoke-admin conv-tools-owner-none 'OWNER-NONE-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with no tools was not answered"; }
 sent OWNER-NONE-MARK '
 if (r.tools.length) bad.push("control: tools were sent: " + r.tools.join(","));
 if (!r.system.includes("You have no tools in this conversation") || !r.system.includes("This conversation is the owner")) bad.push("an owner with no tools is not told so as the owner");
 if (r.system.includes("they can ask an administrator")) bad.push("an owner with no tools is told to ask an administrator");
 ' || fail "what an owner's turn with no tools tells the model"
+
+set_pi noExtensions 'false'
 
 # Delegation (#177): with only the default agent there is no delegate tool (the turn above has none). With
 # a second agent configured, the owner's turn is offered delegate, and is told so in the same statement.
@@ -228,7 +233,7 @@ c.setdefault("agents", {})["helper"] = {"id": "helper", "defaultModel": "stub/m1
 p.write_text(json.dumps(c, indent=2) + "\n")'
 [[ "$(turn admin smoke-admin conv-tools-delegate 'DELEGATE-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with a second agent was not answered"; }
 sent DELEGATE-TURN-MARK "${OWNER_CHECKS}"'
-if (JSON.stringify(r.tools) !== JSON.stringify(["delegate"])) bad.push("with a second agent and no other tools, the owner should be offered only delegate: " + r.tools.join(","));
+if (JSON.stringify([...r.tools].sort()) !== JSON.stringify(["delegate", "mindstone_memory_read", "mindstone_memory_search"])) bad.push("with a second agent and no built-in tools, the owner should be offered delegate and the memory tools (#120) only: " + r.tools.join(","));
 ' || fail "what an owner's turn with a second agent tells the model"
 
 echo "PASS: delegate is offered only when there is another agent to hand a task to; a turn with no tools is told so (a regular user is pointed to an administrator, an owner to the Console, with no setting names; neither brings up its tools unasked), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"

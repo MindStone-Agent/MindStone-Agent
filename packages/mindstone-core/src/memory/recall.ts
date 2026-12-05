@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 import { rankMemoryHitsWithScri } from "./scri-ranking.js";
 import { logRecallUsage } from "./recall-usage.js";
+import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
 
 export type MemoryRecallInput = {
   agentId: string;
@@ -82,6 +83,27 @@ export class LocalMemoryRecallProvider implements MemoryRecallProvider {
 
   search(query: MemoryQuery): MemoryHit[] {
     const limit = query.limit ?? DEFAULT_MAX_RESULTS;
+    const filter = query.search;
+    if (filter) {
+      // The memory search tool (#120): kinds and dates first; with no query text, newest first.
+      // One dating rule (record-date.ts) for the filter, the order and what the tool shows.
+      const timeZone = filter.timeZone ?? "UTC";
+      const dated = (document: MemoryDocument) => memoryRecordInRange(document, { since: filter.since, until: filter.until, timeZone });
+      const candidates = this.#documents
+        .map((document, index) => ({ document, index }))
+        .filter(({ document }) => (!filter.kinds || filter.kinds.includes(document.kind)) && dated(document));
+      if (filter.browse) {
+        return candidates
+          .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: 1 }))
+          .sort((a, b) => memoryRecordDateMs(b, timeZone) - memoryRecordDateMs(a, timeZone) || a.id.localeCompare(b.id))
+          .slice(0, limit);
+      }
+      return candidates
+        .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: lexicalScore(query.text, document.text) }))
+        .filter((hit) => hit.score > 0)
+        .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+        .slice(0, limit);
+    }
     return this.#documents
       .map((document, index) => ({ ...chunkFromDocument(document, index), score: lexicalScore(query.text, document.text) }))
       .filter((hit) => hit.score > 0)
@@ -148,6 +170,13 @@ export class CombinedMemoryRecallProvider implements MemoryRecallProvider {
     const limit = query.limit ?? DEFAULT_MAX_RESULTS;
     const results = (await Promise.all(this.#providers.map((provider) => provider.search(query)))).flat();
     const byScore = (a: MemoryHit, b: MemoryHit) => b.score - a.score || a.chunkId.localeCompare(b.chunkId);
+    // The memory search tool's listing (#120): every score is the same, so the cut is by stored date,
+    // newest first; by score it would fall by chunk id and could drop the newest records.
+    if (query.search?.browse) {
+      const timeZone = query.search.timeZone ?? "UTC";
+      const byDate = (a: MemoryHit, b: MemoryHit) => memoryRecordDateMs(b, timeZone) - memoryRecordDateMs(a, timeZone) || a.chunkId.localeCompare(b.chunkId);
+      return results.sort(byDate).slice(0, limit);
+    }
     // Quota hits first: when a source's two copies carry the same text, the
     // repeat check keeps the first one it sees.
     return [

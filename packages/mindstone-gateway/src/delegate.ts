@@ -12,7 +12,7 @@ import { randomBytes } from "node:crypto";
 import { DELEGATE_SESSION_MARKER, seenOutsideText, type MindStoneConfig } from "@mindstone-agent/core";
 
 export const DELEGATE_TOOL_NAME = "delegate";
-/** Route metadata: a function that returns this turn's delegate tool (a function, so metadata written as JSON never carries it). */
+/** Route metadata: a function that returns the tools the gateway adds to this turn, delegate and the memory tools (#120) (a function, so metadata written as JSON never carries it). */
 export const DELEGATE_TOOLS_METADATA_KEY = "mindstoneDelegateTools";
 /** Route metadata on a child's run: proposals in its reply are not recorded, and it gets no delegate tool. */
 export const DELEGATE_CHILD_METADATA_KEY = "mindstoneDelegateChild";
