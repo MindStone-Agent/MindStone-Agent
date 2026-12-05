@@ -5,6 +5,7 @@ import {
   type MindStonePiCompactionConfig,
   type ResolvedSlidingWindowContextPolicy,
 } from "@mindstone-agent/core";
+import { withoutEarlierUserImages } from "./turn-images.js";
 
 export type MindStonePiExtensionApi = {
   on(event: "context", handler: MindStonePiContextHandler): void;
@@ -248,6 +249,16 @@ export function createMindStoneContextPruningExtension(
   };
 }
 
+/** Earlier user messages' images are replaced by a note before each model call (#228; turn-images.ts). */
+export function createMindStoneEarlierImagesExtension(): MindStonePiExtensionFactory {
+  return (api: MindStonePiExtensionApi): void => {
+    api.on("context", (event) => {
+      const messages = withoutEarlierUserImages(event.messages);
+      return messages ? { messages } : undefined;
+    });
+  };
+}
+
 export function createMindStoneCompactionSafeguardExtension(
   compaction?: MindStonePiCompactionConfig,
 ): MindStonePiExtensionFactory | undefined {
@@ -289,6 +300,7 @@ export function buildMindStonePiExtensionFactories(
 ): MindStonePiExtensionFactory[] {
   if (options.noExtensions) return [];
   return [
+    createMindStoneEarlierImagesExtension(),
     createMindStoneContextPruningExtension(options.contextManagement),
     createMindStoneCompactionSafeguardExtension(options.compaction),
   ].filter((factory): factory is MindStonePiExtensionFactory => Boolean(factory));

@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
+import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
 import { assertSandboxTools, createSandboxToolDefinitions, sandboxToolNames, type PiSessionSandboxOptions, type PiToolDefinition, type PiToolFactories } from "./sandbox-tools.js";
 
@@ -1445,7 +1446,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
   }
 
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {
-    const { modules, runtime } = await this.#load();
+    const { modules, runtime, registry } = await this.#load();
     const model = await this.#resolvePiModel(request.model.id);
     const sessionFile = piSessionFileForKey(this.#sessionDir, request.sessionKey);
     return withPiSessionFileLock(sessionFile, async () => {
@@ -1510,11 +1511,22 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
       try {
         throwIfAborted(request.signal);
+        // The message's images (#228): given to a model that reads them, else described by the vision
+        // model, else a note that says they can't be seen and where a vision model is set.
+        const imagesRequest = turnImagesRequestFromMetadata(request.metadata);
+        const turn = await prepareTurnImages({
+          text: promptParts.promptText || request.transcriptEntries.at(-1)?.text || "",
+          request: imagesRequest,
+          modelReadsImages: modelReadsImages(model),
+          // The session prepares an image it is given; a vision model's call is prepared here the same way.
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(imagesRequest?.visionModel ? { processImage: await loadPiImageProcessor(this.#projectRoot) } : {}) }),
+        });
+        throwIfAborted(request.signal);
         modelAsked = true;
         // The text is what a person wrote in a chat client or a channel, never a command for the
         // runtime: a leading "/" must not run an extension's command, nor be replaced by a prompt
         // template or a skill of that name (#51).
-        await session.prompt(promptParts.promptText || request.transcriptEntries.at(-1)?.text || "", { source: "rpc", expandPromptTemplates: false });
+        await session.prompt(turn.text, { source: "rpc", expandPromptTemplates: false, ...(turn.images.length > 0 ? { images: turn.images } : {}) });
         throwIfAborted(request.signal);
         const allText = request.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true ? piSessionAllText(capture) : undefined;
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {

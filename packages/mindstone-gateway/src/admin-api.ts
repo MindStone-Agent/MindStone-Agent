@@ -451,6 +451,9 @@ const narrows = (removable: boolean): Check => (value, previous) => {
 const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "routing.mode", value: oneOf("placeholder", "mock", "pi", "pi-session") },
   { pattern: "routing.defaultModel", value: isShortText },
+  // Which model describes images for a model that can't see them (#228). Like defaultModel, it
+  // names a model already set up; it sends each turn's images to that model's provider.
+  { pattern: "routing.visionModel", value: isShortText },
   { pattern: "routing.defaultAgentId", value: isId },
   { pattern: "routing.mock.responsePrefix", value: isShortText },
   { pattern: "agents.*.id", value: isId },
