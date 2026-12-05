@@ -541,7 +541,9 @@ export function approveProposedAction(
     try {
       decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
     } catch (error) {
-      if (added) {
+      // Taken out again only if this card didn't end up approved anyway: another approve of the same
+      // card (the CLI and the Console at once) that recorded its decision relies on the domain.
+      if (added && store.get(action.id)?.status !== "approved") {
         try {
           changeSandboxEgressDomain(options.configPath, domain, "remove");
         } catch (undoError) {

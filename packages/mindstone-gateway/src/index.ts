@@ -2628,7 +2628,7 @@ async function runConfiguredRouteUncounted(input: {
       allowPersona: input.audience === "owner" && !input.scope,
       allowSkill: input.audience === "owner",
       // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
-      allowNetwork: input.audience === "owner" && input.config?.sandbox?.enabled === true,
+      allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true,
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
       // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.

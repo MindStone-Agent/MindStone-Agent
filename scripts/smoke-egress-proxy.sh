@@ -21,11 +21,11 @@ npm run build:mindstone
 export PROXY_MODULE="${ROOT}/sandbox/egress/proxy.mjs" CORE_MODULE="${ROOT}/packages/mindstone-core/dist/index.js" SYNC_MODULE="${ROOT}/packages/mindstone-gateway/dist/egress-allow-sync.js" TMP_DIR
 
 node --input-type=module <<'NODE'
-const { addressBlocked, normalHost, parseAllowList, hostAllowed, judgeTarget, judgeAddresses, parseUpstream, startProxy } = await import(process.env.PROXY_MODULE);
+const { addressBlocked, normalHost, parseAllowList, hostAllowed, judgeTarget, judgeAddresses, parseUpstream, startProxy, proposable } = await import(process.env.PROXY_MODULE);
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
 import { writeFileSync, rmSync, utimesSync, readFileSync, statSync, renameSync, existsSync } from "node:fs";
-const { normalEgressEntry, sandboxEgressAllowList } = await import(process.env.CORE_MODULE);
+const { normalEgressEntry, sandboxEgressAllowList, egressProposalRefusal } = await import(process.env.CORE_MODULE);
 const { startEgressAllowSync } = await import(process.env.SYNC_MODULE);
 
 const failures = [];
@@ -69,6 +69,12 @@ for (const entry of shared) {
   const gateway = normalEgressEntry(entry);
   is(`gateway and proxy agree on ${JSON.stringify(entry)}`, gateway === undefined ? [] : [gateway], proxyKept);
 }
+// ... and agree on which names an agent may propose.
+for (const name of ["pypi.org", "foo.local", "a.b.internal", "x.localhost", "nas.home.arpa", "x.home", "1.0.0.127.in-addr.arpa", "kubernetes.default.svc", "app.private", "x.lan", "x.corp", "x.test", "x.example", "x.onion", "x.invalid", "x.intranet", "x.localdomain", "localhost.com", "internal.example.com", "homeland.org"]) {
+  is(`gateway and proxy agree on proposing ${name}`, egressProposalRefusal(name) === undefined, proposable(name));
+}
+is("proposable: a public name", proposable("internal.example.com"), true);
+is("not proposable: an .internal name", proposable("metadata.google.internal"), false);
 is("gateway list: repeats folded", sandboxEgressAllowList({ sandbox: { egress: { allow: ["pypi.org", "PYPI.ORG", "x.org"] } } }).allow, ["pypi.org", "x.org"]);
 is("gateway list: missing is empty", sandboxEgressAllowList({}).allow, []);
 
@@ -119,6 +125,8 @@ is("live: the refusal says how to ask, and never echoes the path or query", got.
 is("live: ... no path, no query", /secret-path|SECRET-QUERY/.test(got.body), false);
 reply = await connectVia(proxyPort, "127.0.0.1:443");
 is("live: an IP literal's refusal doesn't suggest proposing it", reply.includes("mindstone-network-proposal"), false);
+reply = await connectVia(proxyPort, "metadata.google.internal:443");
+is("live: a local name's refusal doesn't suggest proposing it", [reply.startsWith("HTTP/1.1 403"), reply.includes("mindstone-network-proposal"), reply.includes("local or internal network")], [true, false, true]);
 got = await getVia(proxyPort, "/healthz");
 is("live: health check counts the entries", got.status === 200 && JSON.parse(got.body).entries === 4, true);
 
@@ -174,7 +182,7 @@ got = await getVia(vPort, "http://pypi.org/simple/?q=1");
 is("upstream: plain HTTP forwarded as an absolute URL", got.status === 200 && got.body === "hello from upstream http", true);
 reply = await connectVia(vPort, "example.com:443");
 is("upstream: not listed is still refused", reply.startsWith("HTTP/1.1 403"), true);
-is("upstream saw exactly the allowed requests", upstreamSeen, ["CONNECT files.pythonhosted.org:443", "GET http://pypi.org/simple/?q=1 host=pypi.org"]);
+is("upstream is asked for the checked address, never the name (Host keeps the name)", upstreamSeen, ["CONNECT 151.101.0.223:443", "GET http://151.101.0.223/simple/?q=1 host=pypi.org"]);
 viaUpstream.close();
 
 // Through an upstream proxy, the name is still resolved here: one that resolves to a private
@@ -195,8 +203,34 @@ reply = await connectVia(v2, "nowhere.nip.example:443");
 is("upstream: a name that doesn't resolve here is refused", reply.startsWith("HTTP/1.1 403") && reply.includes("does not resolve"), true);
 got = await getVia(v2, "http://pypi.org/simple/");
 is("upstream: a public name still goes through", got.status === 200, true);
-is("upstream saw only the public name", upstreamSeen, ["GET http://pypi.org/simple/ host=pypi.org"]);
-viaUpstream2.close(); upstream.close();
+is("upstream saw only the public name, as its checked address", upstreamSeen, ["GET http://151.101.0.223/simple/ host=pypi.org"]);
+viaUpstream2.close();
+
+// Rebinding through an upstream: the first answer is public, every later one private. The proxy
+// looks up once and asks the upstream for the address it checked, so the private answer is never used.
+upstreamSeen.length = 0;
+writeFileSync(allowFile, JSON.stringify({ allow: ["rebind.attacker.org"] }));
+let lookupsMade = 0;
+const rebinding = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => (lookupsMade++ === 0 ? ["93.184.216.34"] : ["10.0.0.5"]) });
+reply = await connectVia(rebinding.address().port, "rebind.attacker.org:443");
+is("rebinding via upstream: the tunnel goes to the checked address", [reply.startsWith("HTTP/1.1 200"), upstreamSeen, lookupsMade], [true, ["CONNECT 93.184.216.34:443"], 1]);
+rebinding.close();
+// IPv6: in brackets.
+upstreamSeen.length = 0;
+const v6 = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => ["2606:4700:4700::1111"] });
+reply = await connectVia(v6.address().port, "rebind.attacker.org:443");
+is("upstream: an IPv6 address in brackets", upstreamSeen, ["CONNECT [2606:4700:4700::1111]:443"]);
+v6.close();
+// With upstreamNames (an upstream that filters by name), it gets the name, still after the check here.
+upstreamSeen.length = 0;
+writeFileSync(allowFile, JSON.stringify({ allow: ["pypi.org", "inner.corp-names.org"] }));
+const named = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, upstreamNames: true, resolve: async (name) => (name === "pypi.org" ? ["151.101.0.223"] : ["10.1.1.1"]) });
+reply = await connectVia(named.address().port, "pypi.org:443");
+got = await getVia(named.address().port, "http://pypi.org/x");
+reply = await connectVia(named.address().port, "inner.corp-names.org:443");
+is("upstreamNames: the name goes upstream, and a private answer is still refused here", [upstreamSeen, reply.startsWith("HTTP/1.1 403")], [["CONNECT pypi.org:443", "GET http://pypi.org/x host=pypi.org"], true]);
+named.close();
+upstream.close();
 
 // --- One limit for tunnels and plain HTTP, taken before the lookup; a sandbox that leaves during
 // the lookup gives its slot back.

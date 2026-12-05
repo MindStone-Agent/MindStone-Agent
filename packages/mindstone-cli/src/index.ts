@@ -1804,14 +1804,14 @@ async function runPersonaCommand(argv: string[]): Promise<void> {
 // event. #24 grows a UI + wider action taxonomy on this same surface.
 // ---------------------------------------------------------------------------
 
-function appendApprovalAuditEvent(action: { id: string; kind: string; connectorId: string; sessionKey?: string; agentId?: string }, decision: string, detail: string): void {
+function appendApprovalAuditEvent(action: { id: string; kind: string; connectorId: string; sessionKey?: string; agentId?: string; egress?: { domain: string } }, decision: string, detail: string): void {
   const fallbackSessionKey = () => resolveDefaultSessionKey(loadMindStoneConfig(resolveConfigPath()).config, action.agentId ?? "default");
   appendTranscriptEntry({
     sessionKey: action.sessionKey ?? fallbackSessionKey(),
     agentId: action.agentId ?? "default",
     role: "event",
-    text: `approval ${decision}: ${action.kind} ${action.id} — ${detail}`,
-    metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision, connector: action.connectorId },
+    text: `approval ${decision}: ${action.kind} ${action.id} — ${detail} (by ${process.env.USER ?? "cli"} on the gateway host)`,
+    metadata: { event: "approval_decided", approvalId: action.id, kind: action.kind, decision, connector: action.connectorId, decidedBy: process.env.USER ?? "cli", ...(action.egress ? { domain: action.egress.domain } : {}) },
   });
 }
 

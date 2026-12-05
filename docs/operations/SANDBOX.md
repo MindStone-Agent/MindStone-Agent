@@ -57,7 +57,8 @@ The sandbox reaches a domain only once the owner has approved it (#220). Out of 
 - A refusal names the domain and how to ask for it; it never repeats the request's path or query.
 - At most 256 open connections, tunnels and plain HTTP together. Idle connections close after 2 minutes.
 - One JSON line per decision on its log: `docker compose logs egress`.
-- **Behind an enterprise proxy**, set `MINDSTONE_EGRESS_UPSTREAM=http://host:port` in the stack's `.env`. The egress proxy still resolves each name and refuses private answers before it hands the name to the enterprise proxy, which then resolves it again for itself. The enterprise proxy's own rules apply on top.
+- **Behind an enterprise proxy**, set `MINDSTONE_EGRESS_UPSTREAM=http://host:port` in the stack's `.env`. The egress proxy still resolves each name and refuses private answers. It then asks the enterprise proxy for the **address** it checked (`CONNECT 151.101.0.223:443`; for plain HTTP the address in the request line and the name in `Host`), so a name whose answer changes can't reach the office network through it. An enterprise proxy that only allows names will refuse addresses. For one like that, set `MINDSTONE_EGRESS_UPSTREAM_NAMES=1` as well: it then gets the name and resolves it again itself. That second lookup is outside this proxy's check, so the enterprise proxy must refuse internal addresses itself.
+- Names are looked up as given, never with the host's DNS search domain appended.
 
 The list reaches the proxy as a file: the gateway writes `{ "allow": [...] }` to the `egress-config` volume when it starts and whenever the config's list changes, and puts it back if anything else changes it. The proxy mounts it read-only and the sandbox doesn't mount it. A missing, empty or unreadable file lets nothing through.
 
@@ -96,6 +97,8 @@ To wipe every conversation's files: `docker compose restart sandbox`.
 
 - **The egress proxy carries HTTP and HTTPS only.** `git` over SSH, other ports and raw TCP don't go out. Package managers and `git clone https://...` work through it.
 - **A name the proxy lets through can still carry data out** in what is sent to it, as any allowed site can. Approve only domains the work needs.
+- **"Only this exact host" is the name the sandbox asks the proxy for.** The proxy doesn't read the TLS handshake. On a CDN that still allows domain fronting, one approved name there can reach other sites on the same CDN.
+- **An approval on the gateway host** (`mindstone approvals approve`) writes the config atomically, but not under the gateway's own write lock. A Console settings save at the same moment can write back the config as it was before the approval. The card then says approved but the domain is missing (nothing extra gets out). Check `sandbox.egress.allow` and approve again.
 - **Files don't survive a restart of the sandbox.** A persistent, size-limited workspace needs a volume with a quota on the host. That's a follow-up; an unlimited volume would let one command fill the stack's disk.
 - **One sandbox per install, shared across the owner's conversations.** Per-conversation containers need something that can create containers. That will be a separate broker, never the gateway (#223, with the Azure Container Apps and AKS backends).
 - **Native installs** have no sandbox service. `MINDSTONE_SANDBOX_URL` and `MINDSTONE_SANDBOX_TOKEN_FILE` in the gateway's environment can point at a sandbox container you run yourself, but the stack is the supported setup. The address must be plain `http` to a host on a network the gateway's machine is attached to, other than its default route (`http://127.0.0.1:8080` for one on the same machine; `localhost` works too).

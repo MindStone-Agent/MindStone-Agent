@@ -82,6 +82,18 @@ export function normalHost(raw) {
 }
 
 /**
+ * Names an agent can't propose (#220): they name this machine or a local or internal network. The
+ * same list as core's security/egress-allow.ts `egressProposalRefusal`; scripts/smoke-egress-proxy.sh
+ * checks both decide the same. A refusal for one of these doesn't suggest proposing it.
+ */
+export const LOCAL_SUFFIXES = ["localhost", "local", "internal", "home.arpa", "lan", "intranet", "corp", "localdomain", "test", "invalid", "example", "onion", "home", "arpa", "svc", "private"];
+
+/** Whether an agent may propose this normalised name. */
+export function proposable(host) {
+  return !LOCAL_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+
+/**
  * The allow-list's entries, normalised: `example.com` (that name only) or `*.example.com` (any name
  * under it, not the name itself). Anything else is dropped and reported.
  */
@@ -117,7 +129,11 @@ export function judgeTarget(rawHost, port, kind, list) {
   if (port !== wantPort) return { refused: `port ${port} is not allowed (${kind === "connect" ? "HTTPS tunnels go to port 443" : "plain HTTP goes to port 80"})` };
   const host = normalHost(rawHost);
   if (!host) return { refused: `${String(rawHost).slice(0, 100)} is not a domain name (addresses and single names are never allowed)` };
-  if (!hostAllowed(host, list)) return { refused: `${host} is not on the sandbox's egress allow-list. The owner can approve it: ask with a mindstone-network-proposal block naming ${host}` };
+  if (!hostAllowed(host, list)) {
+    return { refused: proposable(host)
+      ? `${host} is not on the sandbox's egress allow-list. The owner can approve it: ask with a mindstone-network-proposal block naming ${host}`
+      : `${host} is not on the sandbox's egress allow-list, and names a local or internal network, which the sandbox is never allowed to reach` };
+  }
   return { host, port };
 }
 
@@ -160,6 +176,11 @@ function makeAllowListReader(file) {
   };
 }
 
+/** An address as it goes in a URL or a CONNECT line: IPv6 in brackets. */
+function addressInUrl(address) {
+  return isIP(address) === 6 ? `[${address}]` : address;
+}
+
 /** `http://host:port` → { host, port } of an upstream proxy (an enterprise's), set by the admin in the environment only. */
 export function parseUpstream(raw) {
   if (!raw) return undefined;
@@ -168,7 +189,7 @@ export function parseUpstream(raw) {
   return { host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 80) };
 }
 
-export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = (name) => lookup(name, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address)), connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256 } = {}) {
+export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = (name) => lookup(`${name}.`, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address)), connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256, upstreamNames = false } = {}) {
   const readAllowList = makeAllowListReader(allowFile);
   // Open requests of both kinds (tunnels and plain HTTP), counted from the moment one is taken on,
   // before any await, so a burst can't all pass the check while their lookups are pending.
@@ -178,16 +199,19 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
 
   // Where to connect for an allowed host. The name is always resolved here and refused if any of
   // its addresses is private or reserved, with or without an upstream proxy: an enterprise proxy
-  // usually reaches the internal network, so it is never trusted to refuse those itself. Without
-  // an upstream the proxy connects to the address it checked. Through one it sends the name (an
-  // enterprise proxy's own rules work on names), and the upstream proxy resolves it again.
+  // usually reaches the internal network, so it is never trusted to refuse those itself. The
+  // connection goes to the address checked here, so an answer that changes between lookups can't
+  // move it: directly, or through the upstream proxy as `CONNECT <address>:443` (plain HTTP: the
+  // address in the request line, the name in Host). Only with upstreamNames (the admin's
+  // MINDSTONE_EGRESS_UPSTREAM_NAMES=1, for an upstream that filters by name) does the upstream get
+  // the name; it then resolves it again itself, and refusing internal answers is its job too.
   async function route(target) {
     let addresses;
     try { addresses = await resolve(target.host); } catch { addresses = []; }
     const judged = judgeAddresses(target.host, addresses);
     if (judged.refused) return judged;
-    if (upstream) return { address: upstream.host, port: upstream.port, viaUpstream: true };
-    return { address: judged.address, port: target.port, viaUpstream: false };
+    if (upstream) return { address: upstream.host, port: upstream.port, viaUpstream: true, checked: judged.address, upstreamTarget: upstreamNames ? target.host : addressInUrl(judged.address) };
+    return { address: judged.address, port: target.port, viaUpstream: false, checked: judged.address };
   }
 
   const server = createServer(async (req, res) => {
@@ -227,7 +251,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     headers.host = target.host;
     const outgoing = httpRequest({
       host: routed.address, port: routed.port, method: req.method,
-      path: routed.viaUpstream ? `http://${target.host}${url.pathname}${url.search}` : `${url.pathname}${url.search}`,
+      path: routed.viaUpstream ? `http://${routed.upstreamTarget}${url.pathname}${url.search}` : `${url.pathname}${url.search}`,
       headers, setHost: false, timeout: connectTimeoutMs,
     });
     // A sandbox that goes away mid-request takes the outgoing request with it.
@@ -237,7 +261,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
       res.writeHead(answer.statusCode ?? 502, answer.headers);
       answer.on("data", (chunk) => { down += chunk.length; });
       answer.pipe(res);
-      answer.on("end", () => log({ kind: "http", host: target.host, port: target.port, address: routed.viaUpstream ? undefined : routed.address, upstream: routed.viaUpstream || undefined, decision: "allowed", status: answer.statusCode, down, ms: Date.now() - started }));
+      answer.on("end", () => log({ kind: "http", host: target.host, port: target.port, address: routed.checked, upstream: routed.viaUpstream || undefined, decision: "allowed", status: answer.statusCode, down, ms: Date.now() - started }));
     });
     outgoing.on("timeout", () => outgoing.destroy(new Error("timed out")));
     outgoing.on("error", (error) => {
@@ -282,7 +306,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     const finish = (decision, reason) => {
       if (settled) return;
       settled = true;
-      log({ kind: "connect", host: target.host, port: target.port, address: routed.viaUpstream ? undefined : routed.address, upstream: routed.viaUpstream || undefined, decision, reason, up, down, ms: Date.now() - started });
+      log({ kind: "connect", host: target.host, port: target.port, address: routed.checked, upstream: routed.viaUpstream || undefined, decision, reason, up, down, ms: Date.now() - started });
     };
     const timer = setTimeout(() => server.destroy(new Error("timed out connecting")), connectTimeoutMs);
     server.on("error", (error) => {
@@ -311,7 +335,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
         return;
       }
       // Through the enterprise proxy: ask it for the tunnel, and hand its answer to the sandbox.
-      server.write(`CONNECT ${target.host}:${target.port} HTTP/1.1\r\nhost: ${target.host}:${target.port}\r\n\r\n`);
+      server.write(`CONNECT ${routed.upstreamTarget}:${target.port} HTTP/1.1\r\nhost: ${routed.upstreamTarget}:${target.port}\r\n\r\n`);
       let reply = Buffer.alloc(0);
       const onData = (chunk) => {
         reply = Buffer.concat([reply, chunk]);
@@ -340,6 +364,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const upstream = parseUpstream(process.env.MINDSTONE_EGRESS_UPSTREAM ?? "");
   const allowFile = process.env.EGRESS_ALLOW_FILE ?? "/run/mindstone-egress/allow.json";
   const port = Number(process.env.EGRESS_PORT ?? 3128);
-  await startProxy({ port, allowFile, upstream });
-  log({ event: "started", port, allowFile, upstream: upstream ? `${upstream.host}:${upstream.port}` : undefined });
+  const upstreamNames = process.env.MINDSTONE_EGRESS_UPSTREAM_NAMES === "1";
+  await startProxy({ port, allowFile, upstream, upstreamNames });
+  log({ event: "started", port, allowFile, upstream: upstream ? `${upstream.host}:${upstream.port}` : undefined, upstreamNames: upstream ? upstreamNames : undefined });
 }

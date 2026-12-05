@@ -129,6 +129,12 @@ class RefusingStore extends ApprovalStore { decide() { throw new ApprovalActionE
 const refusing = new RefusingStore({ path: storePath });
 is("3: a decision that can't be recorded is refused", refusedCode(() => approveProposedAction(refusing, checkApprovable(refusing, noCfg.id), { decidedBy: "smoke", memoryDir: `${root}/mem`, configPath: linkConfig })), "changed");
 is("3: ... and the domain is taken out again", JSON.parse(fs.readFileSync(realConfig, "utf8")).sandbox.egress.allow, ["registry.npmjs.org"]);
+// The same card approved by another approve at once (the CLI and the Console): this one's decision
+// loses, but the card is approved, and that approval relies on the domain, so it stays.
+class LosingStore extends ApprovalStore { decide(id, decision) { super.decide(id, decision); throw new ApprovalActionError("already approved by the other approve", "already_decided", 409); } }
+const losing = new LosingStore({ path: storePath });
+is("3: an approve that lost to the same card's other approve is refused", refusedCode(() => approveProposedAction(losing, checkApprovable(losing, noCfg.id), { decidedBy: "smoke", memoryDir: `${root}/mem`, configPath: linkConfig })), "already_decided");
+is("3: ... and the domain stays, as the card is approved", JSON.parse(fs.readFileSync(realConfig, "utf8")).sandbox.egress.allow, ["registry.npmjs.org", "x.org"]);
 
 if (failures.length) { console.error("FAIL:\n  " + failures.join("\n  ")); process.exit(1); }
 console.log("core network-proposal checks passed");
@@ -225,6 +231,13 @@ if (egressCards().length !== 1 || !reply.includes("wasn't saved")) fail("4: a wi
 // A domain nothing has asked for yet, so only the turn's own rule can stop it.
 reply = await chat("user", "n2", "Q-NETWORK-NPM");
 if (reply.includes("mindstone-network-proposal") || reply.includes("wasn't saved") || egressCards().length !== 1) fail("4: a member's turn must record no card, show no block and say nothing about it: " + reply);
+// An App Engine run: an owner run with a scope, and a tenant's. Neither proposes.
+for (const [label, extra] of [["an owner run with a scope", {}], ["a tenant run", { appId: "smoke-app" }]]) {
+  const run = await fetch(`${process.env.BASE}/agents/default/runs`, { method: "POST", headers: { authorization: `Bearer ${process.env.EGRESS_SMOKE_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ input: "Q-NETWORK-NPM", ...extra }) });
+  const text = await run.text();
+  if (run.status !== 200 || !text.includes("NETWORK-NPM-ASKED")) fail(`4: ${label} didn't answer: ${run.status} ${text.slice(0, 300)}`);
+  if (text.includes("mindstone-network-proposal") || text.includes("wasn't saved") || egressCards().length !== 1) fail(`4: ${label} must record no card and show no block: ${text.slice(0, 300)}`);
+}
 setConfig((c) => { c.sandbox.enabled = false; });
 reply = await chat("admin", "n3", "Q-NETWORK-NPM");
 if (reply.includes("mindstone-network-proposal") || reply.includes("wasn't saved") || egressCards().length !== 1) fail("4: an owner's turn with the sandbox off must record no card: " + reply);
@@ -251,7 +264,7 @@ if (JSON.stringify(allowNow) !== JSON.stringify(["pypi.org"])) fail("5: the egre
 if (JSON.stringify(readConfig().sandbox.egress.allow) !== JSON.stringify(["pypi.org"])) fail("5: the config should list pypi.org: " + JSON.stringify(readConfig().sandbox));
 if (egressCards()[0].status !== "approved") fail("5: the card should be approved");
 through = await tunnel("pypi.org:443");
-if (!through.startsWith("HTTP/1.1 200") || JSON.stringify(upstreamSeen) !== JSON.stringify(["pypi.org:443"])) fail("5: once approved, the proxy should let pypi.org through: " + through + " " + JSON.stringify(upstreamSeen));
+if (!through.startsWith("HTTP/1.1 200") || JSON.stringify(upstreamSeen) !== JSON.stringify(["151.101.0.223:443"])) fail("5: once approved, the proxy should let pypi.org through: " + through + " " + JSON.stringify(upstreamSeen));
 const audit = fs.readFileSync(`${root}/mindstone/admin/audit.jsonl`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.action === "approval_approved");
 if (audit.at(-1)?.domain !== "pypi.org" || audit.at(-1)?.userId !== "smoke-admin" || JSON.stringify(audit).includes("install the report")) fail("5: the audit should name the domain and who approved, never the reason: " + JSON.stringify(audit));
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
