@@ -403,7 +403,7 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
     const paths = runtimePathsFromEnv();
     const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
     if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
-    const result = rebuildSqliteMemoryIndex({ config: loaded.config, paths });
+    const result = await rebuildSqliteMemoryIndex({ config: loaded.config, paths });
     const embeddingResult = argv.includes("--embed") ? await backfillSqliteMemoryEmbeddings({ config: loaded.config, paths }) : undefined;
     if (json) {
       printJson({ rebuild: result, embedding: embeddingResult });

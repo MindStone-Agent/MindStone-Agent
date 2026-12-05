@@ -320,7 +320,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       // Every memory file and transcript indexed (#317): counts per kind, never a path or a name.
       const coverage = sqliteMemoryIndexCoverage({ config, paths });
       if (coverage.error) {
-        check(checks, "warn", "memory.sqlite.coverage", "Every memory file and transcript is indexed", `could not be checked: ${coverage.error}`);
+        // Generic: the error can name a private file or folder (#317 review), and this check reports counts only.
+        check(checks, "warn", "memory.sqlite.coverage", "Every memory file and transcript is indexed", "could not be checked: the memory index or the memory files and transcripts could not be read");
       } else {
         const gaps = coverage.memoryFiles.notIndexed + coverage.memoryFiles.changed + coverage.transcripts.notIndexed + coverage.transcripts.changed + coverage.searchIndex.missing + coverage.searchIndex.orphaned;
         check(

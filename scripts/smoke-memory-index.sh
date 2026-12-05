@@ -12,8 +12,18 @@
 #       deleted memory file's source goes; a missing transcript folder is refused when transcripts are held.
 #   I4. The doctor counts a memory file that isn't indexed, as a count (no name, no text), and passes once
 #       it is indexed.
-#   I5. The same top hits without sqlite-vec (vectors compared in JS) and without FTS5 (every row read);
-#       sqlite-vec is loaded here.
+#   I5. JS fallback: the same top hits without sqlite-vec (vectors compared in JS) and without FTS5 (every
+#       row read); sqlite-vec is loaded here.
+#   I6. The word index's candidates come in lexicalScore's order (a longer word starting with a query word
+#       isn't a match), so thirty such chunks can't take the fact's slots; the same hits as scoring every row.
+#   I7. A query of 600 distinct words (over SQLite's 500 compound terms) is found through recall and the tool.
+#   I8. A search never throws: an unreadable store gives no hits through the provider, recall and the tool.
+#   I9. A tenant query: 40 owner transcripts holding more of the words don't take the tenant fact's 8 slots.
+#   I10. A source dated "now" is indexed (as undated) and found; it doesn't fail the index write.
+#   I11. maintain merges the word index: a deleted memory file's words leave the file (control first).
+#   I12. Extension loading is off on every connection the index opens.
+#   I13. A rebuild in batches: writes with the gateway's 500 ms lock wait all get in while it runs.
+#   I4 also: a coverage check that can't read the transcripts says so without a path or system error.
 #   Gateway (mock model, stub embedder):
 #   G1. autoRecall false with an embedder: a turn is embedded after the reply, not before it (the embedder
 #       takes 3 s; the reply doesn't), and found by vector search.
@@ -76,6 +86,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   backfillSqliteMemoryIndex, backfillSqliteMemoryEmbeddings, rebuildSqliteMemoryIndex, sqliteMemoryIndexCoverage, getSqliteMemoryIndexStats,
   runtimePathsFromEnv, sqliteMemoryDatabasePath, SqliteMemoryRecallProvider, recallMindStoneMemory, runMemorySearch,
+  indexSqliteMemorySources, maintainSqliteMemoryIndex, MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
 } from "./packages/mindstone-core/dist/index.js";
 const { provider: embedder } = await import(path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "embed.mjs"));
 const bad = [];
@@ -187,7 +198,7 @@ const before3 = await snapshot();
 if (!before3.words || !before3.meaning || before3.embedded === 0) bad.push("I3 control: the sample queries found nothing: " + JSON.stringify(before3));
 // Damage the index: words and search rows gone, a stray source added.
 { const db = new DatabaseSync(db3path); db.exec("INSERT INTO memory_fts (memory_fts) VALUES ('delete-all'); DELETE FROM memory_search; INSERT INTO memory_sources (id, kind, content_hash, updated_at) VALUES ('memory:stray.md', 'custom', 'x', '2026-01-01');"); db.close(); }
-const rebuilt3 = rebuildSqliteMemoryIndex({ paths: paths3, config });
+const rebuilt3 = await rebuildSqliteMemoryIndex({ paths: paths3, config });
 const after3 = await snapshot();
 for (const key of Object.keys(before3)) if (before3[key] !== after3[key]) bad.push(`I3 rebuild changed ${key}: ${before3[key]} -> ${after3[key]}`);
 if (rebuilt3.sourcesRemoved !== 1 || q3("SELECT count(*) AS n FROM memory_sources WHERE id = 'memory:stray.md'")[0].n !== 0) bad.push("I3 rebuild kept a source no file produces: " + JSON.stringify(rebuilt3));
@@ -197,7 +208,7 @@ const copy3 = tmp("rebuild-copy");
 fs.cpSync(root3, copy3, { recursive: true });
 const pathsCopy = pathsAt(copy3);
 fs.rmSync(path.dirname(sqliteMemoryDatabasePath(pathsCopy)), { recursive: true, force: true });
-rebuildSqliteMemoryIndex({ paths: pathsCopy, config });
+await rebuildSqliteMemoryIndex({ paths: pathsCopy, config });
 let perKindCopy = "no database";
 let wordsCopy = "no database";
 if (fs.existsSync(sqliteMemoryDatabasePath(pathsCopy))) {
@@ -210,17 +221,18 @@ if (perKindCopy !== before3.perKind || wordsCopy !== before3.words) bad.push(`I3
 fs.rmSync(copy3, { recursive: true, force: true });
 // A memory file deleted on disk: its source goes with the rebuild.
 fs.rmSync(path.join(paths3.memoryDir, "gone_note.md"));
-rebuildSqliteMemoryIndex({ paths: paths3, config });
+await rebuildSqliteMemoryIndex({ paths: paths3, config });
 if (q3("SELECT count(*) AS n FROM memory_sources WHERE path LIKE '%gone_note.md'")[0].n !== 0) bad.push("I3 a deleted memory file's source survived the rebuild");
 // A missing transcript folder while transcripts are held: refused, nothing changed.
 fs.renameSync(paths3.transcriptDir, `${paths3.transcriptDir}.away`);
 const held3 = q3("SELECT count(*) AS n FROM memory_sources WHERE id LIKE 'transcript:%'")[0].n;
 let refused3 = false;
-try { rebuildSqliteMemoryIndex({ paths: paths3, config }); } catch (error) { refused3 = /transcript folder is missing/.test(String(error)); }
+try { await rebuildSqliteMemoryIndex({ paths: paths3, config }); } catch (error) { refused3 = /transcript folder is missing/.test(String(error)); }
 if (!refused3 || q3("SELECT count(*) AS n FROM memory_sources WHERE id LIKE 'transcript:%'")[0].n !== held3) bad.push("I3 a rebuild with the transcript folder missing was not refused");
 fs.renameSync(`${paths3.transcriptDir}.away`, paths3.transcriptDir);
 
-// I5. Without sqlite-vec, and without FTS5: the same top hits (each in a process of its own, as the setting is read per process).
+// I5. JS fallback: without sqlite-vec (vectors compared in JS), and without FTS5 (every row read), the same top hits
+// (each in a process of its own, as the setting is read per process).
 if (getSqliteMemoryIndexStats(paths3).vectorBackend !== "sqlite-vec") bad.push("I5 sqlite-vec is not loaded: " + JSON.stringify(getSqliteMemoryIndexStats(paths3).sqliteVec));
 const hitsInChild = (env) => execFileSync(process.execPath, ["--input-type=module", "-e", `
   import { SqliteMemoryRecallProvider } from "./packages/mindstone-core/dist/index.js";
@@ -235,7 +247,175 @@ const noVec = JSON.parse(hitsInChild({ MINDSTONE_SQLITE_VEC_EXTENSION: "off" }))
 const noFts = JSON.parse(hitsInChild({ MINDSTONE_MEMORY_FTS: "off" }));
 if (!withBoth.meaning || noVec.meaning !== withBoth.meaning) bad.push(`I5 vector hits differ without sqlite-vec: ${noVec.meaning} vs ${withBoth.meaning}`);
 if (!withBoth.words || noFts.words !== withBoth.words) bad.push(`I5 word hits differ without FTS5: ${noFts.words} vs ${withBoth.words}`);
+if (noVec.meaning === withBoth.meaning && noFts.words === withBoth.words) console.log("js fallback ok: the same vector hits without sqlite-vec, the same word hits without FTS5");
 fs.rmSync(root3, { recursive: true, force: true });
+
+// A search in a process of its own (settings read per process), for any store.
+const searchInChild = (databasePath, text, limit, env = {}) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+  import { SqliteMemoryRecallProvider } from "./packages/mindstone-core/dist/index.js";
+  const hits = await new SqliteMemoryRecallProvider({ databasePath: ${JSON.stringify("__DB__")} }).search({ text: ${JSON.stringify("__TEXT__")}, limit: ${"__LIMIT__"} });
+  console.log(hits.map((h) => h.chunkId).join(","));
+`.replace("__DB__", databasePath.replace(/\\/g, "\\\\")).replace("__TEXT__", text).replace("__LIMIT__", String(limit))], { env: { ...process.env, ...env }, encoding: "utf8" }).trim();
+
+// I6. The word index's candidates come in lexicalScore's order: a chunk counts the query's own words, never a
+// longer word that starts with one ("ledgerman" is not "ledger"). Thirty such chunks can't take the fact's slots.
+const root6 = tmp("order");
+const paths6 = pathsAt(root6);
+fs.mkdirSync(paths6.transcriptDir, { recursive: true });
+const lines6 = [entry("a", "zz the kestrel FACT-ONE", "2026-11-01T10:00:00.000Z")];
+for (let i = 0; i < 30; i += 1) lines6.push(entry(`o${i}`, `kesington ledgerman harborview ${i}`, "2026-11-01T10:00:00.000Z"));
+// I7's chunk: the first 200 of a 600-word query, so its score (1/3) passes recall's threshold.
+const long7 = Array.from({ length: 600 }, (_, i) => `lw${i.toString(36)}q`);
+lines6.push(entry("long", `LONGFACT ${long7.slice(0, 200).join(" ")}`, "2026-11-01T10:00:00.000Z"));
+fs.writeFileSync(path.join(paths6.transcriptDir, "order.jsonl"), lines6.join("\n") + "\n");
+backfillSqliteMemoryIndex({ paths: paths6, config });
+const db6 = sqliteMemoryDatabasePath(paths6);
+const sqlite6 = new SqliteMemoryRecallProvider({ databasePath: db6 });
+const order6 = await sqlite6.search({ text: "kestrel ledger harbor", limit: 8 });
+if (!order6.some((h) => h.text.includes("FACT-ONE"))) bad.push("I6 chunks holding longer words that start with the query's took the fact's slots: " + JSON.stringify(order6.map((h) => h.text.slice(0, 30))));
+const viaFts6 = searchInChild(db6, "kestrel ledger harbor", 8);
+const fullScan6 = searchInChild(db6, "kestrel ledger harbor", 8, { MINDSTONE_MEMORY_FTS: "off" });
+if (!viaFts6 || viaFts6 !== fullScan6) bad.push(`I6 the word index's top hits differ from scoring every row: ${viaFts6} vs ${fullScan6}`);
+
+// I7. A query of 600 distinct words (more than SQLite's 500 terms in one compound SELECT): found through recall and the tool.
+const longQuery = `what is the LONGFACT ${long7.join(" ")}`;
+let recall7;
+try {
+  recall7 = await recallMindStoneMemory({ agentId: "default", entries: [{ id: "q", sessionKey: "s", agentId: "default", role: "user", text: longQuery, timestamp: new Date().toISOString() }], provider: sqlite6 });
+} catch (error) { bad.push("I7 recall threw on a 600-word query: " + String(error)); }
+if (!recall7?.hits.some((h) => h.text.includes("LONGFACT"))) bad.push("I7 recall did not find the fact for a 600-word query: " + JSON.stringify(recall7?.hits.map((h) => h.text.slice(0, 30))));
+const tool7 = (await runMemorySearch({ query: longQuery }, { provider: () => sqlite6, documents: () => [], timeZone: "UTC", now: () => new Date("2026-12-01T00:00:00Z") })).content[0].text;
+if (!tool7.includes("LONGFACT")) bad.push("I7 the search tool did not find the fact for a 600-word query: " + tool7.slice(0, 300));
+fs.rmSync(root6, { recursive: true, force: true });
+
+// I8. A search never throws: a store that isn't a database answers with no hits, through recall and the tool.
+const root8 = tmp("broken");
+const db8 = sqliteMemoryDatabasePath(pathsAt(root8));
+fs.mkdirSync(path.dirname(db8), { recursive: true });
+fs.writeFileSync(db8, "this is not a sqlite database, just text, long enough to be read as a header and refused");
+const broken8 = new SqliteMemoryRecallProvider({ databasePath: db8 });
+try {
+  const hits8 = await broken8.search({ text: "anything at all", limit: 5 });
+  if (hits8.length !== 0) bad.push("I8 an unreadable store returned hits");
+  const recall8 = await recallMindStoneMemory({ agentId: "default", entries: [{ id: "q", sessionKey: "s", agentId: "default", role: "user", text: "anything at all", timestamp: new Date().toISOString() }], provider: broken8 });
+  if (recall8?.hits?.length) bad.push("I8 recall over an unreadable store returned hits");
+  const tool8 = (await runMemorySearch({ query: "anything" }, { provider: () => broken8, documents: () => [], timeZone: "UTC" })).content[0].text;
+  if (!tool8.includes("No results")) bad.push("I8 the tool over an unreadable store: " + tool8.slice(0, 200));
+} catch (error) { bad.push("I8 a search over an unreadable store threw: " + String(error).slice(0, 200)); }
+fs.rmSync(root8, { recursive: true, force: true });
+
+// I9. A tenant query: the owner's unscoped transcripts are left out before ranking, so 40 of them that hold more of
+// the query's words can't take the 8 slots from the tenant's own fact.
+const root9 = tmp("tenant");
+const paths9 = pathsAt(root9);
+fs.mkdirSync(paths9.transcriptDir, { recursive: true });
+const lines9 = Array.from({ length: 40 }, (_, i) => entry(`own${i}`, `kestrel ledger harbor owner chat ${i}`, "2026-11-01T10:00:00.000Z"));
+lines9.push(JSON.stringify({ id: "ten", sessionKey: "app:app1:tenant:A:default", agentId: "default", role: "user", text: "kestrel TENANTFACT", timestamp: "2026-11-01T10:00:00.000Z", source, metadata: { scope: { appId: "app1", tenantId: "A" } } }));
+fs.writeFileSync(path.join(paths9.transcriptDir, "tenant.jsonl"), lines9.join("\n") + "\n");
+backfillSqliteMemoryIndex({ paths: paths9, config });
+const tenant9 = await new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths9) }).search({ text: "kestrel ledger harbor", limit: 8, scope: { appId: "app1", tenantId: "A" } });
+if (!tenant9.some((h) => h.text.includes("TENANTFACT"))) bad.push("I9 the tenant's fact lost its slots to the owner's transcripts: " + JSON.stringify(tenant9.map((h) => h.text.slice(0, 30))));
+if (tenant9.some((h) => h.text.includes("owner chat"))) bad.push("I9 a tenant query returned the owner's transcripts");
+fs.rmSync(root9, { recursive: true, force: true });
+
+// I10. A source date that isn't a date ("now") is stored as none: the index write doesn't fail, and the entry is found.
+const root10 = tmp("now");
+const paths10 = pathsAt(root10);
+fs.mkdirSync(paths10.transcriptDir, { recursive: true });
+fs.writeFileSync(path.join(paths10.transcriptDir, "now.jsonl"), [entry("n1", "NOWDATE the walnut gate", "now"), entry("n2", "a dated entry about the walnut", "2026-11-01T10:00:00.000Z")].join("\n") + "\n");
+try {
+  backfillSqliteMemoryIndex({ paths: paths10, config });
+  const now10 = await new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths10) }).search({ text: "walnut gate", limit: 5, search: {} });
+  const hit10 = now10.find((h) => h.text.includes("NOWDATE"));
+  if (!hit10) bad.push("I10 an entry dated 'now' was not found");
+  else if (hit10.metadata?.sourceTimestamp !== undefined) bad.push("I10 'now' was stored as a date: " + hit10.metadata.sourceTimestamp);
+} catch (error) { bad.push("I10 indexing an entry dated 'now' failed: " + String(error).slice(0, 200)); }
+fs.rmSync(root10, { recursive: true, force: true });
+
+// I11. maintain merges the word index before VACUUM: a deleted memory file's words leave the file.
+const root11 = tmp("optimize");
+const paths11 = pathsAt(root11);
+fs.mkdirSync(paths11.memoryDir, { recursive: true });
+fs.mkdirSync(paths11.transcriptDir, { recursive: true });
+// A word no other word shares a first letter with: FTS5 stores a term after the one before it minus their common prefix.
+fs.writeFileSync(path.join(paths11.memoryDir, "erase_me.md"), "# Gone\n\nQZXERASED a note that will be deleted\n");
+fs.writeFileSync(path.join(paths11.transcriptDir, "keep.jsonl"), Array.from({ length: 50 }, (_, i) => entry(`k${i}`, `keep note ${i} about the river`, "2026-11-01T10:00:00.000Z")).join("\n") + "\n");
+backfillSqliteMemoryIndex({ paths: paths11, config });
+const db11 = sqliteMemoryDatabasePath(paths11);
+const wordInFile = () => { const db = new DatabaseSync(db11); try { return db.prepare("SELECT count(*) AS n FROM memory_fts_data WHERE instr(block, CAST(? AS BLOB)) > 0").get("qzxerased").n; } finally { db.close(); } };
+fs.rmSync(path.join(paths11.memoryDir, "erase_me.md"));
+maintainSqliteMemoryIndex({ paths: paths11, optimize: false, vacuum: false });
+if (wordInFile() === 0) bad.push("I11 control: the deleted note's word should still be in the index before it is merged");
+maintainSqliteMemoryIndex({ paths: paths11 });
+if (wordInFile() !== 0) bad.push("I11 after maintain, a deleted memory file's words are still in the word index");
+fs.rmSync(root11, { recursive: true, force: true });
+
+// I12. Extension loading is off on every connection the index opens, a vector search's included after its load.
+{
+  const root12 = tmp("ext");
+  const paths12 = pathsAt(root12);
+  fs.mkdirSync(paths12.transcriptDir, { recursive: true });
+  fs.writeFileSync(path.join(paths12.transcriptDir, "e.jsonl"), entry("e1", "EXTPROBE the copper key", "2026-11-01T10:00:00.000Z") + "\n");
+  backfillSqliteMemoryIndex({ paths: paths12, config });
+  await backfillSqliteMemoryEmbeddings({ paths: paths12, provider: embedder });
+  // A connection made with allowExtension can load until it turns loading off; one never seen turning it off can load.
+  const seen = new Set();
+  const state = new Map();
+  const { exec, enableLoadExtension } = DatabaseSync.prototype;
+  DatabaseSync.prototype.exec = function (sql) { seen.add(this); if (!state.has(this)) state.set(this, true); return exec.call(this, sql); };
+  DatabaseSync.prototype.enableLoadExtension = function (on) { seen.add(this); state.set(this, Boolean(on)); return enableLoadExtension.call(this, on); };
+  try {
+    await new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths12) }).search({ text: "copper key", limit: 3 });
+    await new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths12), embeddingProvider: embedder }).search({ text: "copper key", limit: 3 });
+  } finally {
+    DatabaseSync.prototype.exec = exec;
+    DatabaseSync.prototype.enableLoadExtension = enableLoadExtension;
+  }
+  if (seen.size < 2) bad.push("I12 control: the searches opened " + seen.size + " connections");
+  const able = [...state.values()].filter(Boolean).length;
+  if (able) bad.push(`I12 ${able} of ${seen.size} connections were left able to load extensions`);
+  fs.rmSync(root12, { recursive: true, force: true });
+}
+
+// I13. A rebuild in batches: a write with the gateway's short lock wait (500 ms) gets in while a rebuild runs
+// in another process, every time, and the rebuilt index is complete.
+{
+  const root13 = tmp("batches");
+  const paths13 = pathsAt(root13);
+  fs.mkdirSync(paths13.transcriptDir, { recursive: true });
+  fs.writeFileSync(path.join(paths13.transcriptDir, "big.jsonl"), Array.from({ length: 15000 }, (_, i) => entry(`b${i}`, `batch row ${i} about the slate harbor and the tide`, new Date(Date.UTC(2026, 9, 1) + i * 60_000).toISOString())).join("\n") + "\n");
+  backfillSqliteMemoryIndex({ paths: paths13, config });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { rebuildSqliteMemoryIndex, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js";
+    const paths = runtimePathsFromEnv({ ...process.env, MINDSTONE_AGENT_RUNTIME_DIR: ${JSON.stringify(root13)} });
+    console.log("rebuilding");
+    await rebuildSqliteMemoryIndex({ paths, config: { memory: { vectorStore: "sqlite-vec" } } });
+    console.log("rebuilt");
+  `], { stdio: ["ignore", "pipe", "inherit"] });
+  let out13 = "";
+  child.stdout.on("data", (chunk) => { out13 += chunk; });
+  const exited13 = new Promise((resolve) => child.on("exit", resolve));
+  let done13 = false;
+  exited13.then(() => { done13 = true; });
+  while (!out13.includes("rebuilding") && !done13) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 400));
+  let attempts = 0;
+  let failures = 0;
+  let lastError = "";
+  while (!out13.includes("rebuilt") && !done13) {
+    attempts += 1;
+    try { indexSqliteMemorySources({ paths: paths13, config, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS }); } catch (error) { failures += 1; lastError = String(error).slice(0, 120); }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  await exited13;
+  if (attempts < 3) bad.push(`I13 control: only ${attempts} writes were tried while the rebuild ran`);
+  if (failures) bad.push(`I13 ${failures} of ${attempts} writes with a 500 ms lock wait failed while a rebuild ran (${lastError})`);
+  const db13 = new DatabaseSync(sqliteMemoryDatabasePath(paths13));
+  const c13 = db13.prepare("SELECT (SELECT count(*) FROM memory_chunks) AS c, (SELECT count(*) FROM memory_search) AS s").get();
+  db13.close();
+  if (c13.c !== 15000 || c13.s !== 15000) bad.push("I13 the batched rebuild left an incomplete index: " + JSON.stringify(c13));
+  fs.rmSync(root13, { recursive: true, force: true });
+}
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
@@ -266,6 +446,15 @@ if (/private_salary|98765|DOCTOR-PROBE/.test(detail)) bad.push("I4 the doctor na
 backfillSqliteMemoryIndex({ paths, config: { memory: { vectorStore: "sqlite-vec" } } });
 if (coverage()?.severity !== "pass") bad.push("I4 once indexed, the check should pass: " + JSON.stringify(coverage()));
 fs.rmSync(path.join(paths.memoryDir, "private_salary_review.md"));
+// A check that can't read the transcripts says so in a fixed sentence: the error would name the folder.
+fs.mkdirSync(paths.transcriptDir, { recursive: true });
+fs.writeFileSync(path.join(paths.transcriptDir, "t.jsonl"), "{}\n");
+fs.chmodSync(paths.transcriptDir, 0o000);
+let unreadable;
+try { unreadable = JSON.stringify(coverage()); } finally { fs.chmodSync(paths.transcriptDir, 0o700); }
+if (!unreadable.includes("could not be checked")) bad.push("I4 control: an unreadable transcript folder should make the check fail: " + unreadable);
+if (unreadable.includes(process.env.MINDSTONE_AGENT_RUNTIME_DIR) || /EACCES|scandir|permission denied/i.test(unreadable)) bad.push("I4 the doctor's coverage error names a path or the system error: " + unreadable);
+fs.rmSync(path.join(paths.transcriptDir, "t.jsonl"));
 fs.rmSync(path.join(paths.memoryDir, "indexed_note.md"));
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("doctor ok");

@@ -183,6 +183,7 @@ import {
   KB_REEMBED_LIMITS,
   indexSqliteMemoryTurn,
   indexSqliteMemorySources,
+  MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
   memoryEmbeddingSpec,
@@ -1503,7 +1504,8 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
     .then(async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
-      const indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0 });
+      // A short lock wait: the update runs on the gateway's thread, and a rebuild's batch is shorter (#317 review).
+      const indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
       if (indexed.chunksRejected > 0) {
         console.warn(`[mindstone] the embedding model refused ${indexed.chunksRejected} memory chunks in this turn's index update; they are found by their words until embedded, and after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart one is skipped, and tried again a day later (see mindstone memory status) (#170)`);
       }
@@ -1528,7 +1530,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
 function indexMemoryNow(config: MindStoneConfig | undefined): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
   try {
-    indexSqliteMemorySources({ config });
+    indexSqliteMemorySources({ config, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
   } catch (error) {
     console.warn(`[mindstone] indexing a memory file failed; the next turn's update indexes it: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1565,6 +1567,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
     const result = await reembedSqliteMemoryOtherModel({
       config,
       provider,
+      busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
       beforeBatch: async () => {
         await waitWhileTurnsRun(() => turnsInFlight.values());
         const current = loadGatewayConfig().config;

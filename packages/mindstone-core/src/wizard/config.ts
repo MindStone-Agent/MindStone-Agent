@@ -1413,7 +1413,7 @@ async function chooseEmbeddingProvider(prompter: MindStonePrompter, current?: st
 async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {
   const memory = config.memory ?? {};
   const autoRecall = await prompter.confirm({
-    message: "Enable automatic memory recall in prompt assembly?",
+    message: "Enable automatic memory recall in prompt assembly? (Either way, each turn is indexed and, with an embedding provider, embedded: its text goes to that provider.)",
     initialValue: memory.autoRecall ?? true,
   });
   const vectorStore = await prompter.select<"lancedb" | "sqlite-vec" | "memory">({
