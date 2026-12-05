@@ -39,7 +39,10 @@
 #   9. a fresh install with no embedding provider (section 8, on the shared
 #      knowledge base): recall by words in several languages, in lists, tables
 #      and code blocks; questions that match nothing; ten earlier chats that
-#      repeat the question; a stop between an upload and its index run; a
+#      repeat the question; a part that holds a third of the question's
+#      words after eight earlier chats; a run that fails for a reason the
+#      state does not show, and the retry its message names (for a private
+#      knowledge base in section 5); a stop between an upload and its index run; a
 #      document changed on the host; removal asked about at once; the same
 #      questions with the embedding stub
 # Binds stub port base+60 and gateway port base+61. Synthetic strings only.
@@ -259,7 +262,8 @@ import { dirname, join } from "node:path";
 import { KB_CHUNK_LIMITS, splitDocumentIntoParts } from "./packages/mindstone-core/src/knowledgebase/chunks.ts";
 import { KB_DOCUMENT_LIMITS, listKbDocuments, removeKbDocument, storeKbDocument, uploadedDocumentHeader } from "./packages/mindstone-core/src/knowledgebase/documents.ts";
 import { ingestMindStoneKnowledgebase, mindStoneKbStatus, searchMindStoneKnowledgebase } from "./packages/mindstone-core/src/knowledgebase/load.ts";
-import { KB_PARTS_PER_DOCUMENT, KB_RECALL_DEFAULTS, KB_STOP_WORDS, createKnowledgebaseRecallProvider, questionWords, wordMatchScore } from "./packages/mindstone-core/src/knowledgebase/recall.ts";
+import { KB_OTHER_FORM_WEIGHT, KB_PARTS_PER_DOCUMENT, KB_QUESTION_LIMITS, KB_RECALL_DEFAULTS, KB_RESERVED_SLOTS, KB_STOP_WORDS, KB_WORD_MATCH_BEST_PART_SCORE, KB_WORD_MATCH_QUOTA_SCORE, createKnowledgebaseRecallProvider, questionHasOwnWords, questionWords, wordMatchScore } from "./packages/mindstone-core/src/knowledgebase/recall.ts";
+import { KB_SCAN_LIMITS } from "./packages/mindstone-core/src/knowledgebase/words.ts";
 import { stageSharedDocumentsKnowledgebase } from "./packages/mindstone-core/src/knowledgebase/shared.ts";
 import { kbEntryEmbeddingText } from "./packages/mindstone-core/src/knowledgebase/vectors.ts";
 import { isQuotaHit, recallMindStoneMemory, selectMemoryRecallProvider } from "./packages/mindstone-core/src/memory/recall.ts";
@@ -353,9 +357,35 @@ assert.equal(score("What is the locker 10 combination?", "The locker 10 combinat
 assert.ok(score("What is the locker 10 combination?", "The locker 1 combination is LOCK-111-X. See 101 and 1.10x.") < 1, "10 is matched as a whole word, not inside 101 or beside a letter");
 assert.equal(score("10", "see row 1.10."), 1, "a number beside punctuation is a whole word");
 assert.deepEqual(asked("q3 v2 a b ab 7"), ["q3", "v2", "7"], "under three characters only with a digit");
-assert.equal(score("What code restarts conveyor line 7?", "restart-conveyor --line 7 --code ZEBRA99"), 4 / 5, "a hyphen separates words: code, conveyor, line and 7 match, restarts does not");
-assert.equal(wordMatchScore(questionWords("vault"), "the vaults"), 0, "a word inside a longer word is no match");
-assert.equal(wordMatchScore(questionWords("vault"), "the vaults and re-vault"), 1, "a word after a hyphen is a whole word");
+assert.equal(score("What code restarts conveyor line 7?", "restart-conveyor --line 7 --code ZEBRA99"), 4.5 / 5, "a hyphen separates words: code, conveyor, line and 7 match, and restarts is found as restart, for half");
+assert.equal(wordMatchScore(questionWords("vault"), "the vaulted room"), 0, "a word inside a longer word is no match");
+assert.equal(wordMatchScore(questionWords("vault"), "the vaults and re-vault"), 1, "a word after a hyphen is a whole word, and the word as asked counts whole wherever it comes");
+// Plural and singular: a word of four or more ASCII letters that is not found as asked is looked for
+// in its other form, and counts half. Nothing else is folded.
+assert.equal(KB_OTHER_FORM_WEIGHT, 0.5);
+assert.equal(score("password", "Passwords are changed every 90 days."), 0.5, "a singular finds its plural, for half");
+assert.equal(score("orders", "The minimum order is 12 units."), 0.5, "a plural finds its singular, for half");
+assert.equal(score("policy boxes", "Two policies and one box."), 0.5, "y and ies, and es after x");
+assert.equal(score("class dishes", "The classes share a dish."), 0.5, "es after ss and sh");
+assert.equal(score("password orders", "Passwords and order forms."), 0.5);
+assert.equal(score("password orders", "The password for orders."), 1, "the words as asked count whole");
+assert.equal(score("day", "three days"), 0, "a word under four letters is matched as asked only");
+assert.equal(score("café", "deux cafés"), 0, "and so is a word with other letters than a to z");
+assert.equal(score("v2s", "v2"), 0);
+assert.equal(score("report", "reporting and reported"), 0, "no other endings");
+assert.equal(score("what is it", "whats"), 0, "common words are matched as asked only");
+// A long question: the first 48 distinct words and the first 96 distinct pairs count, in the order asked;
+// a word over 64 characters does not.
+assert.deepEqual([KB_QUESTION_LIMITS.words, KB_QUESTION_LIMITS.pairs, KB_QUESTION_LIMITS.wordChars], [48, 96, 64]);
+{
+  const many = Array.from({ length: 200 }, (_, n) => `item${n}`);
+  assert.deepEqual(asked(`${many.join(" ")} ${many.join(" ")}`), many.slice(0, 48), "the first 48 distinct words, in the order asked");
+  assert.deepEqual(asked(`the what ${many.slice(0, 50).join(" the ")}`), many.slice(0, 48), "common words do not use up the count");
+  const han = Array.from({ length: 300 }, (_, n) => String.fromCodePoint(0x4e00 + n));
+  assert.deepEqual(asked(han.join("")), Array.from({ length: 96 }, (_, n) => han[n]! + han[n + 1]!), "the first 96 distinct pairs");
+  assert.deepEqual(asked(`${many.join(" ")} ${han.join("")}`).length, 48 + 96, "words and pairs are counted apart");
+  assert.deepEqual(asked(`${"x".repeat(65)} ${"y".repeat(64)} z9`), ["y".repeat(64), "z9"], "a word over 64 characters is not counted");
+}
 assert.equal(score("c++", "We use C++ here."), 1);
 assert.equal(score("c++", "c+++ and abc++"), 0, "a plus sign and an underscore are part of a word");
 assert.equal(score("snake_case", "use snake_case here"), 1);
@@ -382,6 +412,8 @@ assert.equal(score("Tell me about xylophones", "Tell the supervisor about the ba
 assert.deepEqual(asked("Who won the 1987 chess olympiad in Dubai?"), ["won", "1987", "chess", "olympiad", "dubai"]);
 assert.deepEqual(asked("what is it"), ["what"], "a question of common words alone falls back to them");
 assert.equal(score("what is it", "What it is: a depot."), 1);
+assert.equal(questionHasOwnWords(questionWords("what is it")), false, "such a question has no word of its own");
+assert.ok(questionHasOwnWords(questionWords("what is a depot")) && questionHasOwnWords(questionWords("保証")) && !questionHasOwnWords(questionWords("?!")));
 assert.deepEqual(asked("?! ... -- a"), [], "no words at all");
 assert.equal(wordMatchScore([], "anything"), 0);
 for (const word of ["the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on", "at", "by", "be", "it", "this", "that", "with", "as", "do", "does", "what", "how", "about", "me", "my", "i", "you", "we"]) assert.ok(KB_STOP_WORDS.has(word), word);
@@ -401,6 +433,54 @@ for (const [name, text] of [
   const scored = performance.now() - started;
   assert.ok(tokenised < 2000 && scored < 250, `5 MiB of ${name}: its words in ${Math.round(tokenised)} ms, a question scored in ${Math.round(scored)} ms`);
   console.log(`word match over 5 MiB of ${name}: its words (${found.length} distinct) in ${Math.round(tokenised)} ms, a question scored against it in ${Math.round(scored)} ms`);
+}
+
+// A knowledge base at its limits (4,700 parts of 1,500 characters) scored for one question: a long pasted
+// question costs about what a short one does. The bound is generous (these take tens of milliseconds, the
+// slowest about 150): it fails when the count of words is not capped (seconds) or when a place that is no
+// whole word is passed one character at a time (seconds, for text made of runs of one letter).
+{
+  let seed = 12345;
+  const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const pick = (count: number, from: string | string[]) => Array.from({ length: count }, () => from[Math.floor(random() * from.length)]!).join("");
+  const hanChars = Array.from({ length: 3000 }, (_, n) => String.fromCodePoint(0x4e00 + n));
+  const vocabulary = Array.from({ length: 5000 }, () => pick(3 + Math.floor(random() * 7), "abcdefghijklmnopqrstuvwxyz"));
+  const latinParts = Array.from({ length: 4700 }, () => {
+    let text = "";
+    while (text.length < 1480) text += `${vocabulary[Math.floor(random() * vocabulary.length)]} `;
+    return text.slice(0, 1500);
+  });
+  const hanParts = Array.from({ length: 4700 }, () => pick(1500, hanChars));
+  const runParts = Array.from({ length: 4700 }, () => "a".repeat(1500));
+  const shortRunParts = Array.from({ length: 4700 }, () => `${"a".repeat(64)} `.repeat(23));
+  const cases: Array<[string, string, string[], number]> = [
+    ["a question of 8 words", vocabulary.slice(100, 108).join(" "), latinParts, 8],
+    ["a pasted question of 2,000 words that are in the documents", Array.from({ length: 2000 }, () => vocabulary[Math.floor(random() * vocabulary.length)]).join(" "), latinParts, 48],
+    ["a pasted question of 2,000 words that are in no document", Array.from({ length: 2000 }, () => `${pick(8, "abcdefghijklmnopqrstuvwxyz")}q`).join(" "), latinParts, 48],
+    ["a pasted question of 10,000 Chinese characters", pick(10000, hanChars), hanParts, 96],
+    ["700 words of 3 to 702 a's against parts of 1,500 a's", Array.from({ length: 700 }, (_, n) => "a".repeat(3 + n)).join(" "), runParts, 48],
+    ["the same against parts of runs of 64 a's", Array.from({ length: 700 }, (_, n) => "a".repeat(3 + n)).join(" "), shortRunParts, 48],
+  ];
+  for (const [name, question, parts, counted] of cases) {
+    const words = questionWords(question);
+    assert.equal(words.length, counted, `${name}: ${words.length} words counted`);
+    const started = performance.now();
+    let matched = 0;
+    for (const part of parts) if (wordMatchScore(words, part) > 0) matched += 1;
+    const took = performance.now() - started;
+    assert.ok(took < 1000, `${name}, scored against 4,700 parts, took ${Math.round(took)} ms`);
+    console.log(`word match at the limits, ${name}: ${words.length} counted, ${matched} of 4,700 parts matched, ${Math.round(took)} ms`);
+  }
+  // Text made of long runs is scored from its own words instead of scanned: the same scores either way.
+  const questions = ["What is the password rotation policy for orders?", vocabulary.slice(0, 40).join(" "), "aaa aaaa item7 q3 c++ snake_case 保証期間 day days", "What code restarts conveyor line 7?"];
+  const texts = [...latinParts.slice(0, 300), ...shortRunParts.slice(0, 2), "Passwords and the password policies; an order, orders. q3 c++ c+++ snake_case snake 保証期間は day", "restart-conveyor --line 7 --code ZEBRA99", "aaa aaaas xaaa aaaa+ item7s item7 Item7"];
+  const scanned = questions.map((question) => texts.map((text) => wordMatchScore(questionWords(question), text)));
+  const keptLimit = KB_SCAN_LIMITS.wastedSteps;
+  KB_SCAN_LIMITS.wastedSteps = -1;
+  const fromWords = questions.map((question) => texts.map((text) => wordMatchScore(questionWords(question), text)));
+  KB_SCAN_LIMITS.wastedSteps = keptLimit;
+  assert.deepEqual(fromWords, scanned, "a text scored from its own words has the score it has when scanned");
+  assert.ok(scanned.flat().some((value) => value > 0 && value < 1) && scanned.flat().some((value) => value === 0));
 }
 
 // A byte order mark at the start of an upload is not stored or counted.
@@ -562,7 +642,7 @@ async function main() {
     assert.ok(pressed.hits.length <= 8 && pressed.promptTokens <= 2500, `${how}: ${pressed.hits.length} hits, ${pressed.promptTokens} tokens`);
     assert.ok(pressed.hits.some((hit) => hit.kind !== "kb"), `${how}: memory keeps a slot`);
     const reserved = pressed.hits.filter(isQuotaHit);
-    assert.ok(reserved.length >= 1 && reserved.length <= 2 * KB_RECALL_DEFAULTS.maxResults, `${how}: ${reserved.length} reserved slots`);
+    assert.ok(reserved.length >= 1 && reserved.length <= KB_RESERVED_SLOTS, `${how}: ${reserved.length} reserved slots`);
     console.log(`twelve earlier chats, ${how}: ${pressed.hits.filter((hit) => hit.kind === "kb").length} knowledge base hits (${reserved.length} in reserved slots) and ${pressed.hits.filter((hit) => hit.kind !== "kb").length} chats in the prompt, ${pressed.promptTokens} of 2500 tokens`);
   }
   // A part found both ways asks for one slot: the copy found by meaning has it.
@@ -570,7 +650,62 @@ async function main() {
   const copies = both.filter((hit) => hit.id.endsWith(`${manual.id}.md#part-00040`));
   assert.deepEqual(copies.map((hit) => [hit.metadata?.recallMode, isQuotaHit(hit)]), [["embedding", true], ["lexical", false]], "found by words and by meaning: one reserved slot");
   // A weak word match has no slot of its own.
-  assert.ok((await provider(kbs).search({ text: "archive of old harbour charts and tide tables", limit: 24 })).every((hit) => !isQuotaHit(hit)), "a part that holds under half of the question's words has no reserved slot");
+  const weak = await provider(kbs).search({ text: "archive of old harbour charts and tide tables", limit: 24 });
+  assert.ok(weak.length > 0 && weak.every((hit) => !isQuotaHit(hit) && hit.score < KB_WORD_MATCH_BEST_PART_SCORE), "a part that holds under a quarter of the question's words has no reserved slot");
+
+  // The part most likely to answer has a slot of its own from a quarter of the question's words: here it
+  // holds one of three ("bonus"), and eight earlier chats hold all three.
+  assert.deepEqual([KB_WORD_MATCH_QUOTA_SCORE, KB_WORD_MATCH_BEST_PART_SCORE, KB_RESERVED_SLOTS, KB_RECALL_DEFAULTS.maxResults], [0.5, 0.25, 4, 3]);
+  const staffKbs = join(root, "staff-kbs");
+  const staff = makeKb(staffKbs, "staff");
+  const note = (n: number) => Array.from({ length: 11 }, (_, s) => `Note ${n}.${s} says what the day team does when the yard gate sticks, and who signs the visitor sheet at the desk.`).join(" ");
+  const BONUS_FACT = "An employee who refers a successful hire is paid a bonus of $750.";
+  const zebra = Array.from({ length: 9 }, (_, s) => `Line ${s} of the zebra crossing rota names the marshal on duty and the hour the crossing is repainted.`).join(" ");
+  storeKbDocument(staff, { title: "Staff Notes.txt", content: [...Array.from({ length: 5 }, (_, n) => note(n)), `${note(5).slice(0, 700)} ${BONUS_FACT}`, ...Array.from({ length: 4 }, (_, n) => `${note(6 + n).slice(0, 900)} The shift ledger is kept in the office.`), zebra, note(11)].join("\n\n") }, new Date("2026-02-01T00:00:00.000Z"));
+  assert.ok((await ingest(staffKbs, "staff", embedder)).ok);
+  const bonus = await provider(staffKbs).search({ text: "How much is the referral bonus?", limit: 24 });
+  assert.ok(bonus.length === 1 && bonus[0]!.text.includes(BONUS_FACT) && Math.abs(bonus[0]!.score - 1 / 3) < 1e-9, `the bonus part holds one word of three: ${JSON.stringify(bonus.map((hit) => [hit.id, hit.score]))}`);
+  assert.ok(isQuotaHit(bonus[0]!), "the best part found by words has a slot of its own from a quarter of the question's words");
+  const bonusChats = Array.from({ length: 8 }, (_, n) => ({ id: `bonus-chat-${n}`, kind: "transcript" as const, title: `Chat ${n}`, text: `Chat ${n}: the user asked how much the referral bonus is (asked ${n + 1} times now).` }));
+  const bonusTurn = (await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: "How much is the referral bonus?" }] as never, provider: selectMemoryRecallProvider({ localDocuments: bonusChats as never, fileMemory: [], knowledgebases: provider(staffKbs) })! }))!;
+  assert.ok(bonusTurn.promptText!.includes(BONUS_FACT), `eight earlier chats pushed a part that holds a third of the question's words out of the prompt: ${bonusTurn.hits.map((hit) => hit.id).join(", ")}`);
+  assert.equal(bonusTurn.hits.filter((hit) => hit.kind !== "kb").length, 7, "the chats keep the other slots");
+  // Only that one part: a second part under half has no slot.
+  const ledger = await provider(staffKbs).search({ text: "Which ledger mentions the zebra crossing rota today?", limit: 24 });
+  assert.equal(ledger.filter(isQuotaHit).length, 1, `one slot for the best part under half: ${JSON.stringify(ledger.map((hit) => [hit.id, hit.score, isQuotaHit(hit)]))}`);
+  // A question of common words alone reserves nothing: every part that holds "what" would be a best part.
+  const common = await provider(staffKbs).search({ text: "what is it", limit: 24 });
+  assert.ok(common.length === KB_PARTS_PER_DOCUMENT.wordMatch && common.every((hit) => hit.score === 1), `"what is it" matches the parts that hold "what": ${JSON.stringify(common.map((hit) => [hit.id, hit.score]))}`);
+  assert.deepEqual(common.filter(isQuotaHit), [], '"what is it" has no reserved slot');
+  // Parts that match equally well: the one whose words fewer parts hold comes first. Four parts hold
+  // "ledger" and come first in the document; one later part holds "zebra", and each holds one word of five.
+  const tied = await provider(staffKbs).search({ text: "Which ledger lists the zebra feeding times?", limit: 24 });
+  assert.ok(tied.length === KB_PARTS_PER_DOCUMENT.wordMatch && tied.every((hit) => Math.abs(hit.score - 1 / 5) < 1e-9), `ledger and zebra parts tie: ${JSON.stringify(tied.map((hit) => [hit.id, hit.score]))}`);
+  assert.ok(tied[0]!.text.includes("zebra crossing rota") && !tied[0]!.text.includes("ledger"), `on a tie the part with the rarer word comes first, not the first in the document: ${tied.map((hit) => hit.id).join(", ")}`);
+  assert.ok(tied.slice(1).every((hit) => hit.text.includes("shift ledger")) && tied[1]!.id < tied[2]!.id, "then the order of the document");
+
+  // With an embedding provider, knowledge bases hold at most 4 slots of their own in a turn of 8: three
+  // memories that hold all five of the question's words stay in the prompt beside sixty parts that hold
+  // three of them, each of which earns a slot. (A part with no slot of its own still competes by rank.)
+  {
+    const memories = Array.from({ length: 3 }, (_, n) => ({ id: `memory-${n}`, kind: "memory" as const, title: `Memory ${n}`, text: `Memory ${n}: the harbor crane inspection has booking slot ${n + 1} with the port office.` }));
+    const logKbs = join(root, "log-kbs");
+    const log = makeKb(logKbs, "log");
+    storeKbDocument(log, { title: "Crane Log.txt", content: Array.from({ length: 30 }, (_, n) => `Harbor crane inspection ${n}. ${filler(300 + n, 12)}`).join("\n\n") }, new Date("2026-02-01T00:00:00.000Z"));
+    storeKbDocument(log, { title: "Crane Sheet.txt", content: Array.from({ length: 30 }, (_, n) => `Harbor crane inspection sheet ${n}. ${filler(400 + n, 12)}`).join("\n\n") }, new Date("2026-02-01T00:00:01.000Z"));
+    assert.ok((await ingest(logKbs, "log", embedder)).ok);
+    const found = await provider(logKbs, true).search({ text: "harbor crane inspection booking slot", limit: 24 });
+    const byMeaningSlots = found.filter((hit) => isQuotaHit(hit) && hit.metadata?.recallMode === "embedding").length;
+    const byWordSlots = found.filter((hit) => isQuotaHit(hit) && hit.metadata?.recallMode === "lexical").length;
+    const shared = (await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: "harbor crane inspection booking slot" }] as never, provider: selectMemoryRecallProvider({ localDocuments: memories as never, fileMemory: [], knowledgebases: provider(logKbs, true) })! }))!;
+    const kept = shared.hits.filter((hit) => hit.kind !== "kb").length;
+    assert.ok(kept >= 3, `many matching parts left ${kept} of 3 memories in the prompt: ${shared.hits.map((hit) => hit.id).join(", ")}`);
+    assert.ok(shared.hits.filter(isQuotaHit).length <= KB_RESERVED_SLOTS && shared.hits.some(isQuotaHit));
+    assert.deepEqual([byMeaningSlots, byWordSlots], [3, 1], "three slots by meaning leave one for a part found by words");
+    console.log(`three memories and sixty matching parts, with an embedder: ${shared.hits.filter((hit) => hit.kind === "kb").length} knowledge base hits (${shared.hits.filter(isQuotaHit).length} in reserved slots) and ${kept} memories in the prompt`);
+    // With no embedder, parts found by words hold at most the three slots they held before.
+    assert.equal((await provider(logKbs).search({ text: "harbor crane inspection", limit: 24 })).filter(isQuotaHit).length, KB_RECALL_DEFAULTS.maxResults);
+  }
 
   // Many matching parts of one long document leave room for a small one that matches as well, or better.
   const crowd = makeKb(join(root, "crowd-kbs"), "crowd");
@@ -1088,6 +1223,19 @@ set_config 'c["memory"]["embeddingProvider"] = "ollama:kbupload-stub"'
 printf 'Third file.\n' > "${TEMP_RUNTIME}/third.txt"
 upload 201 "upload once the embedder is back" down '"third.txt"' "${TEMP_RUNTIME}/third.txt"
 wait_state down ready
+# A run that fails for a reason the state does not show (here the audit file cannot be written once the
+# index is made): the message names the ingest route, and an ingest clears it.
+printf 'Fourth file.\n' > "${TEMP_RUNTIME}/fourth.txt"
+upload 201 "upload before a run that fails" down '"fourth.txt"' "${TEMP_RUNTIME}/fourth.txt"
+mv "${DATA}/admin/audit.jsonl" "${DATA}/admin/audit.kept" && mkdir "${DATA}/admin/audit.jsonl"
+wait_state down error
+rmdir "${DATA}/admin/audit.jsonl" && mv "${DATA}/admin/audit.kept" "${DATA}/admin/audit.jsonl"
+body_check "a failed run on a private knowledge base says how to try again" 'b.index.message === "Indexing failed. Ingest again; if it keeps failing, the gateway log has the reason."'
+grep -q 'indexing knowledge base .* after an upload failed' "${TEMP_RUNTIME}/gateway.log" || fail "the gateway log does not have the reason for the failed run"
+printf '{}' > "${REQ}"
+expect 200 "ingest after a failed run" POST "${KB}/down/ingest" "${REQ}"
+expect 200 "list after the ingest that follows a failed run" GET "${KB}/down/sources"
+body_check "the ingest cleared the failed run" 'b.index.state === "ready" && b.documents.length === 4 && b.index.entryCount === 4'
 echo "index runs and embedder failures ok"
 
 # --- 6. Audit: ids and sizes; never the text, a title or a host path. No answer names a host path.
@@ -1581,6 +1729,10 @@ node -e '
   fs.writeFileSync(`${dir}/q-restart-a.txt`, "The spare forklift key is in cabinet QUARTZ-8812.\n");
   fs.writeFileSync(`${dir}/q-restart-b.txt`, "The generator fuel card is held at desk ONYX-3306.\n");
   fs.writeFileSync(`${dir}/q-later.txt`, "A note added later.\n");
+  const note = (n) => Array.from({ length: 11 }, (_, s) => `Note ${n}.${s} says which team opens the yard gate, and who signs the visitor sheet at the desk.`).join(" ");
+  fs.writeFileSync(`${dir}/q-staff.txt`, [note(0), note(1), `${note(2).slice(0, 700)} An employee who refers a successful hire is paid a bonus of $750.`, note(3), note(4)].join("\n\n") + "\n");
+  fs.writeFileSync(`${dir}/q-fail-a.txt`, "The pallet wrap is stored in bay CORAL-1175.\n");
+  fs.writeFileSync(`${dir}/q-fail-b.txt`, "The dock radio is charged at point AMBER-2290.\n");
 ' "${TEMP_RUNTIME}"
 put() { # put <title as a JSON string> <file>: upload to the shared base; the id lands in PUT_ID
   doc "$1" "${TEMP_RUNTIME}/$2"
@@ -1607,9 +1759,9 @@ quality() {
   recalled "wifi in a list" "What is the visitor wifi password?" "PELICAN-4471" "- Depot Guide.md § Access"
   recalled "pallet in a table" "How much is an express pallet?" "Express pallet | 42 euros" "- Depot Guide.md § Rates"
   recalled "conveyor in a code block" "What code restarts conveyor line 7?" "restart-conveyor --line 7 --code ZEBRA99" "- Depot Guide.md § Scripts"
-  # The Japanese part holds 5 of the question's 12 pairs: under half, so it has no slot of its own, and
-  # with the stub (which gives chats and other parts the best score by meaning) it is left out.
-  if [[ "${EMBEDDER_NOTE}" == "no embedder" ]]; then recalled "Japanese" "保証期間はどのくらいですか？" "保証期間は納品日から十八ヶ月です" "source: 倉庫規則.txt"; fi
+  # The Japanese part holds 5 of the question's 12 pairs: under half, and the best part found by words, so
+  # it has a slot of its own, with the stub too (which gives chats and other parts the best score by meaning).
+  recalled "Japanese" "保証期間はどのくらいですか？" "保証期間は納品日から十八ヶ月です" "source: 倉庫規則.txt"
   recalled "Arabic" "ما هي مدة الضمان؟" "مدة الضمان ثمانية عشر شهرا" "source: qawaid.txt"
   # The French document is removed before the run with the embedding stub.
   if [[ "${EMBEDDER_NOTE}" == "no embedder" ]]; then recalled "French" "Quelle est la durée de la garantie ?" "dix-huit mois" "source: regles.txt"; fi
@@ -1684,7 +1836,45 @@ quality
 # Matching by words is literal: a question in other words than the document's finds nothing without an embedder.
 nothing "vacation, other words than the document's" "How much vacation do I get?"
 pressure words
+# A part that holds under half of the question's words: the best one has a slot of its own from a quarter
+# of them. Here it holds one of three ("bonus"), and eight earlier chats hold "referral" and "bonus".
+put '"Staff Notes.txt"' q-staff.txt
+STAFF_ID="${PUT_ID}"
+wait_docs ready 60
+for n in 1 2 3 4 5 6 7 8; do ask "conv-bonus-${n}" "what is the referral bonus"; done
+ask conv-bonus-final "How much is the referral bonus?"
+in_prompt 'An employee who refers a successful hire is paid a bonus of $750.' || fail "after eight earlier chats: the part that holds a third of the question's words is not in the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "- Staff Notes.txt (part 3 of 5): " || fail "after eight earlier chats: the citation of the part is not in the prompt"
+echo "    recall | eight chats first, a part with a third of the words | How much is the referral bonus? | ${EMBEDDER_NOTE} | yes | - Staff Notes.txt (part 3 of 5)"
+expect 200 "remove the staff notes" DELETE "${DOCS}/${STAFF_ID}"
+wait_docs ready 60
 echo "shared: recall by words with no embedding provider ok"
+
+# A run that fails for a reason the state does not show (here the audit file cannot be written once the
+# index is made): the message says how to try again, and the next upload runs at once, inside the five
+# minutes in which the document list queues no run of its own.
+runs_before="$(shared_runs)"
+put '"fail-a.txt"' q-fail-a.txt
+FAIL_A_ID="${PUT_ID}"
+mv "${AUDIT}" "${AUDIT}.kept" && mkdir "${AUDIT}"
+wait_docs error 30
+rmdir "${AUDIT}" && mv "${AUDIT}.kept" "${AUDIT}"
+body_check "a failed run says how to try again" 'b.index.state === "error" && b.index.message === "Indexing failed. Add or remove a document to try again; if it keeps failing, the gateway log has the reason."'
+grep -q 'indexing knowledge base documents after an upload failed' "${TEMP_RUNTIME}/gateway-fresh.log" || fail "the gateway log does not have the reason for the failed run"
+expect 200 "list again after a failed run" GET "${DOCS}"
+body_check "the list queues no run of its own after a failed one" 'b.index.state === "error" && /^Indexing failed\. Add or remove a document to try again/.test(b.index.message)'
+put '"fail-b.txt"' q-fail-b.txt
+FAIL_B_ID="${PUT_ID}"
+wait_docs ready 60
+body_check "the upload after a failed run indexed both documents" 'b.documents.length === 8 && b.documents.find((d) => d.title === "fail-a.txt").parts === 1 && b.documents.find((d) => d.title === "fail-b.txt").parts === 1 && /no embedding provider/.test(b.index.message)'
+[[ "$(( $(shared_runs) - runs_before ))" == 1 ]] || fail "the upload after a failed run caused $(( $(shared_runs) - runs_before )) recorded index runs, expected 1"
+ask conv-after-failed-run "Where is the dock radio charged?"
+in_prompt "AMBER-2290" || fail "a document uploaded after a failed run is not recalled"
+expect 200 "remove the first document of the failed run" DELETE "${DOCS}/${FAIL_A_ID}"
+expect 200 "remove the second document of the failed run" DELETE "${DOCS}/${FAIL_B_ID}"
+wait_docs ready 60
+body_check "back to six documents" 'b.documents.length === 6'
+echo "shared: a failed run and its retry ok"
 
 # A stop between an upload and its index run: the document is indexed once the gateway is back, with no further upload.
 runs_before="$(shared_runs)"

@@ -6129,7 +6129,7 @@ async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> 
   } catch (error) {
     // Only this module's own messages are shown: any other error may name a host path.
     const refusal = kbRefusal(error);
-    job.error = refusal ? refusal.message : "Indexing failed. The gateway log has the reason.";
+    job.error = refusal ? refusal.message : kbIndexFailedMessage(target);
     job.failedAt = Date.now();
     job.vectorsNote = undefined;
     if (!refusal) console.warn(`[mindstone] indexing knowledge base ${target.kind === "private" ? key : kbId} after an upload failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -6145,6 +6145,18 @@ async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> 
       queueKbReindex(target);
     }
   }
+}
+
+/**
+ * What the state says after a run failed for a reason that is not shown (it
+ * may name a host path): how to try again. An upload or a removal queues a
+ * run at once, whatever the document list's own wait; the ingest route of a
+ * private knowledge base runs one.
+ */
+function kbIndexFailedMessage(target: KbTarget): string {
+  return target.kind === "private"
+    ? "Indexing failed. Ingest again; if it keeps failing, the gateway log has the reason."
+    : "Indexing failed. Add or remove a document to try again; if it keeps failing, the gateway log has the reason.";
 }
 
 /** An ingest error for the Console: no host path, and for the shared knowledge base not the private one's wording. */

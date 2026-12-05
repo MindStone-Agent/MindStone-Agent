@@ -192,7 +192,8 @@ alike.
   of what is left, memory and word-match hits fill the rest in their order,
   and a KB source left out gets any budget memory didn't use. Parts of
   uploaded documents found by words can hold slots of the same kind (#279,
-  "What recall shows" below): up to `knowledgebases.recall.maxResults` more.
+  "What recall shows" below): with the default settings at most 4 for
+  knowledge bases in all, found by meaning and by words together.
 - **Word match still runs** for every KB source, so an exact term (an error
   code, a part number) is found as before. A source found both ways is shown
   once, as its meaning copy when that takes a quota slot.
@@ -301,7 +302,13 @@ documents are still placed on the host.
   KB, and none within five minutes of a run that failed, so a KB that
   cannot be indexed is not indexed again by every poll: the state stays
   `error` with the reason until the next upload, removal, ingest, or that
-  wait. Until someone asks for the list of a private KB after a restart,
+  wait. An upload or a removal always queues a run, inside those five
+  minutes too. When a run fails for a reason that is not shown (it may name
+  a path on the host), the message says how to try again and where the
+  reason is: "Indexing failed. Ingest again; if it keeps failing, the
+  gateway log has the reason." for a persona's KB, and "Indexing failed.
+  Add or remove a document to try again; if it keeps failing, the gateway
+  log has the reason." for the agent's own documents. Until someone asks for the list of a private KB after a restart,
   its pending document is not indexed. The older `sources.text` list in
   the same answer names every markdown file directly under `sources/`, so it
   shows an uploaded document by its generated id.
@@ -344,12 +351,24 @@ documents are still placed on the host.
   Lao, Khmer or Burmese writing counts as its pairs of neighbouring
   characters, found anywhere in the text. A short list of common English
   words (the, of, is, what, how, about, who, tell and the like) does not
-  count, unless the question has no other word. A part's score is the share
-  of the question's words it holds, in its title, its heading and its text;
-  the `(part 3 of 12)` of its citation is not counted. Matching is literal:
-  the same word, not another form of it ("restarts" does not find
-  "restart") and not a synonym ("vacation" does not find "paid leave"
-  unless other words match). Sources indexed by section (files placed on
+  count, unless the question has no other word. A question counts its
+  first 48 distinct words and its first 96 distinct pairs, in the order
+  asked, and no word longer than 64 characters: what comes after is not
+  matched, so a long pasted question costs a turn about what a short one
+  does (scoring a KB at its limits for one question took about 30 to 200
+  milliseconds in the smoke's unit checks, on one development machine). A part's score is the share
+  of the question's counted words it holds, in its title, its heading and its text;
+  the `(part 3 of 12)` of its citation is not counted. Matching is literal,
+  the same word and not a synonym ("vacation" does not find "paid leave"
+  unless other words match), with one exception for plurals: a counted word
+  of four or more letters, a to z only, that is not found as asked is
+  looked for in its simple plural or singular form (a trailing `s`; `es`
+  after s, x, z, ch or sh; `y` and `ies`), and found that way it counts as
+  half a word. So "password" finds "Passwords" and "orders" finds "order",
+  for half; "restarts" finds "restart" the same way. No other form is
+  tried: "report" does not find "reporting", and a word of three letters,
+  one with a digit, or one in another alphabet is matched as asked only.
+  Sources indexed by section (files placed on
   the host, pasted text, URLs) are matched by the same rule, over the text
   recall shows for them; their index entries are unchanged.
 - **What recall shows.** Every part is matched against the question, by
@@ -361,15 +380,31 @@ documents are still placed on the host.
   So a fact anywhere in a long document can be recalled, and the model reads
   the passage that holds it. A turn is given at most 3 parts of one document
   found by words and 2 found by meaning, so a long document with many
-  matching parts leaves room for other documents. The best parts found by
-  words, those that hold at least half of the question's words, have slots
-  of their own in the turn, as sources found by meaning do: up to
-  `knowledgebases.recall.maxResults` (3) of them, beside up to as many found
-  by meaning, while memory keeps at least one slot when it has a hit.
-  Without that, earlier chats that repeated the question's words took every
-  slot and the document was left out. A part found both ways takes one
-  slot. A part that holds under half of the question's words competes with
-  memory and chats on its score. Recalled parts share the
+  matching parts leaves room for other documents. Parts that match equally
+  well are ordered by how rare the words they hold are among the parts
+  searched that turn (a part that holds a word few parts hold comes before
+  one that holds a word many do), then by their place in the document. Some
+  parts found by words have slots of their own in the turn, as sources
+  found by meaning do: the parts that hold at least half of the question's
+  words, and the one part ranked first when it holds at least a quarter of
+  them. Without a slot, earlier chats that repeated the question's words
+  took every slot and the document was left out. A question made of common
+  words alone ("what is it") gives no part a slot: every part that holds
+  "what" would have one. With the default settings, knowledge bases hold at
+  most 4 slots of their own in a turn, found by meaning and by words
+  together: those found by meaning come first (up to
+  `knowledgebases.recall.maxResults`, 3 by default), and parts found by
+  words take what is left of the 4, at least one when a part earns it and
+  never more than `knowledgebases.recall.maxResults`. So with no embedding
+  provider up to 3 parts have slots, and with one, memory and earlier chats
+  keep at least half of a turn of 8. The 4 is fixed: it does not follow
+  `memory.recall.maxResults`, and with `knowledgebases.recall.maxResults`
+  set to 4 or more, sources found by meaning can hold that many and one
+  part found by words is added. A part found both ways takes one
+  slot. A part with no slot of its own (it holds under half of the
+  question's words and is not the first, or the 4 are taken) competes with
+  memory and chats on its score: it can still be recalled, and it can be
+  left out when chat history matches the question better. Recalled parts share the
   turn's recall budget with memory (`memory.recall.maxPromptTokens`, 2,500
   tokens unless set): a part goes in whole or not at all, so with the
   default budget a turn holds about five parts of the largest size, fewer
@@ -396,7 +431,8 @@ documents are still placed on the host.
   re-embed takes a KB of at most 512 entries; a larger one is found by
   words until it is ingested again, and the state says so.
 - **Not covered.** Matching by words is literal: the same words, not
-  synonyms and not other forms of a word. A question in another language
+  synonyms and, apart from the simple plural rule above, not other forms of
+  a word ("counted" does not find "count"). A question in another language
   than the document finds it by words only when the words themselves match;
   the common-word list is English only, and Japanese or Chinese questions
   match by pairs of characters, which is coarser than words. An embedding
