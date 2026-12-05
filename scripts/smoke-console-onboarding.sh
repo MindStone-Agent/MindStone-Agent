@@ -306,6 +306,18 @@ responses admin smoke-admin responses-admin
 code="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST -H "Authorization: Bearer ${ONB_TOKEN}" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' \
   -d '{"model":"mindstone/default","user":"smoke-admin","input":"anon via responses"}' "${BASE}/v1/responses")"
 [[ "${code}" == 400 ]] || { echo "a non-owner responses turn with no user id should be refused, got ${code}" >&2; exit 1; }
+# An install set up before #289 keeps its old-format scaffold (onboarding never rewrites it):
+# formation still starts on it.
+rm -f "${DATA}/identity-formation/default.json"
+cat > "${DATA}/agents/default/IDENTITY.md" <<'OLD'
+# MindStone Agent Identity Pending
+
+This identity scaffold was created by the MindStone Console's setup on 2026-12-03T22:27:24.184Z.
+
+The agent has not yet established a durable name, voice, or self-description. On first activation, it should read the user context, understand the requested purpose, and collaboratively form its own identity rather than pretending a complete identity already exists.
+OLD
+chat admin conv-old-format old-format
+[[ -f "${DATA}/identity-formation/default.json" ]] || { echo "an old-format scaffold should still start identity formation" >&2; exit 1; }
 # An agent that already has a real identity isn't sent back to formation.
 rm -f "${DATA}/identity-formation/default.json"
 printf '# Wren\n\nAn established identity the owner approved.\n' > "${DATA}/agents/default/IDENTITY.md"
@@ -345,14 +357,17 @@ if (prompt("demoted").includes("onb: Hi, I just set you up.")) fail("the same us
 if (prompt("responses-user").includes("SYNTH-CONTEXT-102")) fail("a Console user got the owner's USER.md through /v1/responses");
 if (prompt("responses-user").includes("onb: Hi, I just set you up.")) fail("a Console user reached the owner's session through /v1/responses");
 if (!prompt("responses-admin").includes("SYNTH-CONTEXT-102")) fail("control: a Console admin through /v1/responses is the owner");
+if (!prompt("old-format").includes(FORMATION)) fail("an install's old-format scaffold didn't start identity formation");
 if (prompt("established").includes(FORMATION)) fail("an agent with an established identity was sent back to identity formation");
 if (prompt("established-default").includes(FORMATION)) fail("an established identity at the default path was sent back to identity formation");
-// The event is recorded once, in the first conversation's transcript.
+// The event is recorded once per formation: in the first conversation's transcript, and in the
+// old-format case's, which ran after the marker was cleared.
 const dir = `${process.env.TR}/mindstone/transcripts`;
 const events = readdirSync(dir).filter((f) => f.endsWith(".jsonl"))
-  .flatMap((f) => readFileSync(`${dir}/${f}`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)))
-  .filter((e) => e.metadata?.event === "identity_formation_prompted");
-if (events.length !== 1) fail(`identity_formation_prompted should be recorded once, got ${events.length}`);
+  .map((f) => readFileSync(`${dir}/${f}`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)))
+  .map((entries) => entries.filter((e) => e.metadata?.event === "identity_formation_prompted").length)
+  .filter((count) => count > 0);
+if (events.length !== 2 || events.some((count) => count !== 1)) fail(`identity_formation_prompted should be recorded once in each of two transcripts, got ${JSON.stringify(events)}`);
 NODE
 
 echo "Console onboarding smoke test passed."
