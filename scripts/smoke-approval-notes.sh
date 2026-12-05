@@ -268,6 +268,8 @@ for (let n = 0; n < 1000; n += 1) {
   if (filter.diverged || shown !== stored) { bad += 1; if (bad === 1) console.error("first: " + JSON.stringify({ parts, size, shown, stored }).slice(0, 600)); }
 }
 if (bad) { console.error(bad + " of 1000 fuzzed streamed replies showed what was not stored"); process.exit(1); }
+// Text after the first closing of a refusal note is shown at once, not held to the end of the paragraph.
+{ const filter = new core.ReplyStreamFilter(); const shownNow = filter.push("Done.\n\n" + core.NETWORK_DROPPED_NOTE_START + "x.) more"); if (!shownNow.includes(" more")) { console.error("text after a refusal note was held: " + JSON.stringify(shownNow)); process.exit(1); } }
 ' || fail "the fuzzed stream filter showed what was not stored"
 
 echo "approval-notes smoke passed"
