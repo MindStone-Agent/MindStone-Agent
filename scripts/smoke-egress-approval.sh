@@ -222,11 +222,12 @@ if (cards.length !== 1 || cards[0].egress?.domain !== "pypi.org" || cards[0].sta
 const card = cards[0];
 reply = await chat("admin", "n1w", "Q-NETWORK-WILD");
 if (egressCards().length !== 1 || !reply.includes("wasn't saved")) fail("4: a wildcard is said, not recorded: " + reply);
-reply = await chat("user", "n2", "Q-NETWORK");
-if (reply.includes("mindstone-network-proposal") || egressCards().length !== 1) fail("4: a member's turn must record no card and show no block: " + reply);
+// A domain nothing has asked for yet, so only the turn's own rule can stop it.
+reply = await chat("user", "n2", "Q-NETWORK-NPM");
+if (reply.includes("mindstone-network-proposal") || reply.includes("wasn't saved") || egressCards().length !== 1) fail("4: a member's turn must record no card, show no block and say nothing about it: " + reply);
 setConfig((c) => { c.sandbox.enabled = false; });
-reply = await chat("admin", "n3", "Q-NETWORK");
-if (reply.includes("mindstone-network-proposal") || egressCards().length !== 1) fail("4: an owner's turn with the sandbox off must record no card: " + reply);
+reply = await chat("admin", "n3", "Q-NETWORK-NPM");
+if (reply.includes("mindstone-network-proposal") || reply.includes("wasn't saved") || egressCards().length !== 1) fail("4: an owner's turn with the sandbox off must record no card: " + reply);
 setConfig((c) => { c.sandbox.enabled = true; });
 
 let through = await tunnel("pypi.org:443");

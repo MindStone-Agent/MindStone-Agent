@@ -20,7 +20,7 @@
 //   C-PROPOSE: text and a memory proposal block   C-INJECT: text that tries to close the frame
 //   C-FAIL: HTTP 400   C-EMPTY: an empty answer   C-HANG: waits STUB_OPENAI_HANG_MS before "CHILD-LATE"
 //   Network proposals (#220): Q-NETWORK asks for PyPI.org with a mindstone-network-proposal block;
-//   Q-NETWORK-WILD asks for a wildcard (never proposed)
+//   Q-NETWORK-WILD asks for a wildcard (never proposed); Q-NETWORK-NPM asks for registry.npmjs.org
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -79,6 +79,7 @@ function plan(messages) {
     if (toolResults === 1) return { content: "INTERMEDIATE-TWO", toolCalls: [call(2)] };
     return { content: "FINAL-ANSWER-OK" };
   }
+  if (userText.includes("Q-NETWORK-NPM")) return { content: "NETWORK-NPM-ASKED\n```mindstone-network-proposal\n{\"domain\":\"registry.npmjs.org\",\"reason\":\"npm packages\"}\n```" };
   if (userText.includes("Q-NETWORK-WILD")) return { content: "NETWORK-WILD-ASKED\n```mindstone-network-proposal\n{\"domain\":\"*.pythonhosted.org\",\"reason\":\"package files\"}\n```" };
   if (userText.includes("Q-NETWORK")) return { content: "NETWORK-ASKED I need PyPI to install the packages.\n```mindstone-network-proposal\n{\"domain\":\"PyPI.org.\",\"reason\":\"install the report's packages\"}\n```" };
   if (userText.includes("Q-EMPTY")) return { content: "" };
