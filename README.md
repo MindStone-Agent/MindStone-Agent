@@ -12,9 +12,9 @@
 
 > 🤖 **AI agents:** to install this, follow [Install guide for AI agents](#install-guide-for-ai-agents). It works step by step, with a check after each step.
 
-🔶 **Persistent AI agents with identity, memory, recall, and shared continuity across surfaces.**
+🔶 **An AI agent built for the enterprise: persistent identity, memory and recall, governed by an admin, on your own infrastructure.**
 
-MindStone-Agent is a local-first agent harness for building AI collaborators that keep their identity, history, working context, and accumulated judgment across sessions. It combines a native CLI/TUI, a local Gateway, structured memory, append-only transcripts, Auto Recall, context management, and Pi-backed model execution inside an isolated runtime.
+MindStone-Agent is the gateway behind [MindStone Console](https://github.com/MindStone-Agent/mindstone-console). Together they give an organization a persistent AI agent that runs on its own server or cloud tenant, with its own models, and is administered entirely in the browser after a one-command install. The agent keeps its identity, history, working context and accumulated judgment across sessions; an admin decides what it may do, approves changes to its behaviour, and keeps its memory and documents away from regular users. It combines a local Gateway, the web Console, a native CLI/TUI, structured memory, append-only transcripts, Auto Recall, context management, approvals, a sandboxed shell and Pi-backed model execution inside an isolated runtime.
 
 MindStone-Agent is not just a chat wrapper. It is a continuity substrate: the transcript is authoritative history, the prompt is a managed working set, and memory is a layered system rather than a single retrieval feature.
 
@@ -69,6 +69,18 @@ every subsystem that landed since ships with its own smoke leg, and those are
 listed below at their individual maturity rather than folded into a single
 whole-suite number.
 
+**In the Console, proven on every merge by the fresh-install journey (December 2026).** The journey (`e2e/mindstone-journey` in the Console repo) installs the whole stack from scratch and drives it through the browser only. As of 2026-12-05 it passes on main:
+- one-command install; guided setup in the browser (provider, model, persona, memory with a live embedding test, optional connector, About you); every setup choice can be changed later in MindStone settings;
+- MindStone settings opens on an **Overview** (where setup stands, your choices, what the agent knows about you); configuration, secrets and restart sit under **Advanced**, behind a one-hour advanced-settings permission;
+- chat with streaming, Stop, interrupt-and-send and a queued follow-up; automatic conversation titles;
+- **Skills page:** view, edit, install, disable and re-enable each skill; the agent can draft a skill in chat and send it to **Approvals**;
+- personas built in the Console or by the agent, approved in the Console;
+- **automatic recall on by default**, across chats; regular users never see the owner's memory or documents;
+- **memory search in chat** (owner turns only): the agent can search its memory by words, by date ("what did we talk about last week?") and by kind (conversation, journal, memory), and read a memory document;
+- enterprise model endpoints from the Console with a live Test: Azure OpenAI in Microsoft Foundry, Amazon Bedrock and Google Vertex AI with API-key sign-in, and OpenAI-compatible gateways (Entra ID, IAM and workload identity sign-in are planned, #140).
+
+**Known limits on main** (fixes in progress, #317): memory search and auto-recall look only at the newest 5,000 indexed chunks, so older material can drop out of both; vectors are compared in JavaScript (sqlite-vec is not loaded yet); nothing writes journals or lessons yet. **Roadmap:** the learning loop (#317), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
+
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
 
 - isolated runtime under `.runtime/`, separate from global `~/.pi/agent`;
@@ -109,7 +121,7 @@ Bounds and what remains untested for these three: `docs/operations/LOCAL_MODELS.
 - human-at-keyboard TUI `/quit` spot-check (pty-verified already);
 - live validation of the production channel connectors against real Telegram / Slack / Discord / Synapse / email / calendar services (the framework and connectors are smoke-tested non-live only);
 - pack registry Phase 2 — the signed static registry index and a `mindstone packs install <id>` auto-resolver (Phase 1 install is manual from a local `.mspack` + `.sig`);
-- Microsoft Teams connector (designed under issue #20 in `docs/operations/TEAMS_CONNECTOR_DESIGN.md`; implementation tracked as #32, not started).
+- Microsoft Teams connector (designed under issue #20 in `docs/operations/TEAMS_CONNECTOR_DESIGN.md`; implementation tracked as #32, next on the roadmap).
 
 ## Media and demos
 
@@ -852,7 +864,9 @@ Memory features currently include:
 - status/doctor/TUI visibility;
 - maintenance for stale/orphaned/duplicate/bloated index state.
 
-Native sqlite-vec nearest-neighbor search is planned when the extension is available and packaged. Until then, MindStone-Agent reports the active backend as `sqlite-vec`, `js-cosine`, or `lexical` depending on local capability.
+On owner turns in the Console (the pi-session route), the agent also has two memory tools: `mindstone_memory_search` (by words, with `since`/`until` dates such as "last week" or ISO dates, `kind` of conversation, journal or memory, and a `limit`; with only a date filter it lists that period, newest first) and `mindstone_memory_read`. They search what the owner's auto-recall searches, no more, and work whether or not automatic recall is on. Results carry a date and a conversation id, and say when results were left out. Non-owner, tenant and scoped turns, and agents delegated from them, don't get them.
+
+Search currently covers the newest 5,000 indexed chunks; a full index over everything (full-text plus vectors) is in progress (#317). Native sqlite-vec nearest-neighbor search is planned when the extension is available and packaged. Until then, MindStone-Agent reports the active backend as `sqlite-vec`, `js-cosine`, or `lexical` depending on local capability.
 
 ## Context management
 
