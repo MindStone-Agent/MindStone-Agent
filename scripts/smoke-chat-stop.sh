@@ -10,6 +10,8 @@
 #   - the stopped turn's question is still in the conversation the model is sent next, and so is
 #     the part of a streamed reply that had been shown; a request without stream had shown nothing
 #   - the shown part is in the gateway transcript as the turn's reply, marked as stopped
+#   - a streamed turn stopped before the model wrote anything: the client was sent nothing, no reply
+#     is stored, the next message is answered, and the same question again takes the stopped turn back
 # A stub OpenAI-compatible provider on base+54 writes slowly; the gateway is on base+53. Synthetic text only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,6 +86,10 @@ require("http").createServer((req, res) => {
       res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return;
     }
     if (toolTurn && ctl.wait === true) { const held = setTimeout(finish, 8000); res.on("close", () => clearTimeout(held)); return; }
+    // A question that starts with "hold" gets no word for eight seconds, when the control file says {"hold": true}.
+    if (asked.startsWith("hold") && ctl.hold === true) { let ended = false; const held = setTimeout(() => { ended = true; finish(); }, 8000); res.on("close", () => { if (ended) return; clearTimeout(held); log({ at: "cut", asked, words: 0 }); }); return; }
+    // A question that starts with "empty" gets no text, and the call ends on its length.
+    if (asked.startsWith("empty")) { res.write(chunk({ role: "assistant", content: "" }, null)); res.write(chunk({}, "length")); res.end("data: [DONE]\n\n"); log({ at: "done", asked }); return; }
     if (!asked.startsWith("slow") && !toolTurn) { res.write(chunk({ role: "assistant", content: "quick reply to: " + asked }, null)); finish(); return; }
     let words = 0, over = false;
     const timer = setInterval(() => {
@@ -243,27 +249,133 @@ reply = await answer("the message after it", "conv-regen-tool", [U("first"), A(r
 const afterRegen = stubLog().find((l) => l.at === "start" && l.asked === "after");
 if (JSON.stringify(afterRegen?.seen) !== JSON.stringify(["user:first", "assistant:" + r1, "user:tool two", "assistant:I will read `note.txt`", "user:after"])) fail("after a streamed regenerate stopped past its first message the model was sent " + JSON.stringify(afterRegen?.seen) + " (the old reply was " + JSON.stringify(r2) + ")");
 
+// --- A streamed turn stopped before the model has written anything (Stop pressed before the first
+// token). The gateway has sent nothing by then, not even the response's status line, so the client's
+// request ends with the client's own abort and no frame. No reply is stored for the turn, and the
+// question stays in the conversation, once.
+async function stoppedBeforeText(conversation, messages, asked) {
+  ctl({ hold: true });
+  const early = new AbortController();
+  let answeredAt;
+  const ended = request(conversation, messages, { stream: true, signal: early.signal }).then((response) => { answeredAt = response.status; return response.text().then(() => "read to its end", () => "cut after its start"); }, () => "gone before any answer");
+  await logged("a turn stopped before any text", (l) => l.at === "start" && l.asked === asked);
+  await sleep(400);
+  if (answeredAt !== undefined) fail("control: a streamed turn was answered (" + answeredAt + ") before the model wrote anything");
+  early.abort();
+  const how = await ended;
+  if (how !== "gone before any answer") fail("a streamed turn stopped before any text: the client's request was " + how);
+  const cutEarly = await logged("the model call of a turn stopped before any text", (l) => l.at === "cut" && l.asked === asked);
+  if (cutEarly.line.words !== 0) fail("control: the model had written " + cutEarly.line.words + " words before the stop");
+  ctl({});
+  await sleep(300);
+}
+await stoppedBeforeText("conv-early", [U("hold one")], "hold one");
+reply = await answer("the message after a turn stopped before any text", "conv-early", [U("hold one"), U("next early")]);
+if (reply !== "quick reply to: next early") fail("the message after a turn stopped before any text was answered with " + JSON.stringify(reply));
+const nextEarly = stubLog().find((l) => l.at === "start" && l.asked === "next early");
+if (JSON.stringify(nextEarly.seen) !== JSON.stringify(["user:hold one", "user:next early"])) fail("after a turn stopped before any text the model was sent " + JSON.stringify(nextEarly.seen));
+// The same question again (a regenerate): the stopped turn is taken back, and the model is sent the question once.
+await stoppedBeforeText("conv-early-2", [U("hold two")], "hold two");
+reply = await answer("a regenerate after a turn stopped before any text", "conv-early-2", [U("hold two")]);
+if (reply !== "quick reply to: hold two") fail("a regenerate after a turn stopped before any text was answered with " + JSON.stringify(reply));
+const againEarly = stubLog().filter((l) => l.at === "start" && l.asked === "hold two").at(-1);
+if (JSON.stringify(againEarly.seen) !== JSON.stringify(["user:hold two"])) fail("a regenerate after a turn stopped before any text sent the model " + JSON.stringify(againEarly.seen));
+
 // A streamed turn read to its end is not a stop.
 const full = await request("conv-full", [U("quick five")], { stream: true });
 const fullText = await full.text();
 if (!fullText.includes("quick reply to: quick five") || !fullText.trimEnd().endsWith("data: [DONE]")) fail("a streamed turn read to its end: " + JSON.stringify(fullText.slice(-200)));
 const cuts = stubLog().filter((l) => l.at === "cut").map((l) => l.asked).sort();
-if (JSON.stringify(cuts) !== JSON.stringify(["slow eight", "slow four", "slow one", "slow two", "tool one"])) fail("model calls cut short: " + JSON.stringify(cuts));
+if (JSON.stringify(cuts) !== JSON.stringify(["hold one", "hold two", "slow eight", "slow four", "slow one", "slow two", "tool one"])) fail("model calls cut short: " + JSON.stringify(cuts));
 if (stubLog().some((l) => l.asked === "slow seven")) fail("a request that was stopped while it waited still reached the model");
 console.log("stop checks passed");
 JS
 
 # Each stop is in the gateway log, and only those.
 STOPS="$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log" || true)"
-[[ "${STOPS}" == "7" ]] || fail "expected 7 stops in the gateway log, found ${STOPS}"
+[[ "${STOPS}" == "9" ]] || fail "expected 9 stops in the gateway log, found ${STOPS}"
 
+# A streamed turn stopped before any text leaves no reply in the gateway transcript, empty or otherwise:
+# the two conversations hold the two answers that came after, and a failure event for each stopped turn.
+TEMP_RUNTIME="${TEMP_RUNTIME}" node -e '
+const fs = require("fs"), path = require("path");
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+walk(process.env.TEMP_RUNTIME + "/mindstone");
+const replies = []; let failed = 0;
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+  if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+  if (typeof e.sessionKey !== "string" || !/conv-early/.test(e.sessionKey)) continue;
+  if (e.role === "assistant") replies.push(String(e.text));
+  if (e.role === "event" && e.metadata && e.metadata.event === "routing_failed") failed += 1;
+}
+if (JSON.stringify(replies.sort()) !== JSON.stringify(["quick reply to: hold two", "quick reply to: next early"])) { console.error("the replies stored for the conversations stopped before any text: " + JSON.stringify(replies)); process.exit(1); }
+if (failed !== 2) { console.error(failed + " failure events for the 2 turns stopped before any text"); process.exit(1); }
+' || fail "a streamed turn stopped before any text left a reply in the transcript"
 # The part of a streamed reply that was shown is in the transcript as that turn's reply, marked as
 # stopped: one for each streamed turn that was stopped after text (slow one, slow four, slow eight, and
 # the two tool turns). The tool turn stopped in its second call holds both of its parts there.
 KEPT="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h '"stopped": \?true' {} + 2>/dev/null | grep -c '"role": \?"assistant"' || true)"
 [[ "${KEPT}" == "5" ]] || fail "expected 5 stopped replies in the transcripts, found ${KEPT}"
 find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h '"stopped": \?true' {} + | grep -q 'I will read `note.txt`\\n\\nword1' || fail "the transcript's stopped reply of the tool turn does not hold both parts"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "1" ]] || fail "expected one turn taken back (the stopped streamed regenerate that stands), found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "2" ]] || fail "expected two turns taken back (the stopped streamed regenerate that stands, and the regenerate after a turn stopped before any text), found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 grep -q 'could not be kept in the session' "${TEMP_RUNTIME}/gateway.log" && fail "a stopped reply could not be kept in the session"
 
-echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question and the shown part of the reply still in it, a turn in another conversation and another request on the same conversation are untouched, and a turn read to its end is not a stop"
+# The `pi` routing mode (#260): a stopped turn is not a model that returned no text. The gateway is
+# started again in that mode. A turn without stream whose client goes away while the model has written
+# nothing is stopped and not recorded as a no-text failure; a turn whose model ends with no text is one
+# (the control: the check is live in this mode), and the owner is told its stop reason.
+kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; gateway_pid=""
+python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c["routing"]["mode"] = "pi"
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway-pi.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -sf "${URL}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+URL="${URL}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node --input-type=module <<'JS' || fail "the pi routing mode (see above)"
+import fs from "node:fs";
+const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
+const stubLog = () => fs.readFileSync(process.env.STUB_LOG, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const request = (conversation, text, signal) => fetch(process.env.URL + "/v1/chat/completions", {
+  method: "POST",
+  headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": conversation },
+  body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: text }] }),
+  signal: signal ?? AbortSignal.timeout(60000),
+});
+fs.writeFileSync(process.env.STUB_CTL, JSON.stringify({ hold: true }));
+const early = new AbortController();
+const ended = request("conv-pi-stop", "hold pi", early.signal).then(() => "answered", () => "gone");
+for (let i = 0; !stubLog().some((l) => l.at === "start" && l.asked === "hold pi"); i++) { if (i > 120) fail("the pi-mode turn never reached the model"); await sleep(50); }
+await sleep(400);
+early.abort();
+if (await ended !== "gone") fail("control: the pi-mode turn was answered before it was stopped");
+for (let i = 0; !stubLog().some((l) => l.at === "cut" && l.asked === "hold pi"); i++) { if (i > 120) fail("the pi-mode turn's model call was not cut short"); await sleep(50); }
+fs.writeFileSync(process.env.STUB_CTL, "{}");
+await sleep(500);
+// The control: a model that ends with no text, on a "length" stop.
+const empty = await request("conv-pi-empty", "empty pi");
+const body = await empty.json();
+if (empty.status !== 500 || body.error?.message !== "the model returned no text (stop reason: length)") fail("control: a pi-mode model that ended with no text was answered " + empty.status + " " + JSON.stringify(body).slice(0, 300));
+console.log("pi-mode checks passed");
+JS
+grep -q 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway-pi.log" || fail "control: the pi-mode stop is not in the gateway log"
+TEMP_RUNTIME="${TEMP_RUNTIME}" node -e '
+const fs = require("fs"), path = require("path");
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+walk(process.env.TEMP_RUNTIME + "/mindstone");
+const noText = { "conv-pi-stop": 0, "conv-pi-empty": 0 };
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+  if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+  const conversation = Object.keys(noText).find((key) => typeof e.sessionKey === "string" && e.sessionKey.includes(key));
+  if (conversation && e.role === "event" && e.metadata?.event === "routing_failed" && /^the model returned no text/.test(String(e.text))) noText[conversation] += 1;
+}
+if (noText["conv-pi-stop"] !== 0) { console.error("a stopped pi-mode turn was recorded as a model that returned no text"); process.exit(1); }
+if (noText["conv-pi-empty"] !== 1) { console.error("control: " + noText["conv-pi-empty"] + " no-text failures recorded for the pi-mode turn whose model ended with no text"); process.exit(1); }
+' || fail "a stopped pi-mode turn"
+if grep -q 'failed (pi/[^)]*): the model returned no text (stop reason: aborted)' "${TEMP_RUNTIME}/gateway-pi.log"; then fail "the gateway log has the stopped pi-mode turn as a model that returned no text"; fi
+
+echo "PASS: a chat turn whose client goes away is stopped (streamed or not): its model call is cut short, the conversation answers the next message at once with the stopped question and the shown part of the reply still in it, a turn in another conversation and another request on the same conversation are untouched, a streamed turn stopped before any text is sent nothing and stores no reply, a turn read to its end is not a stop, and in the pi routing mode a stopped turn is not a model that returned no text"
