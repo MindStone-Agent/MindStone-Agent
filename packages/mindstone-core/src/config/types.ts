@@ -105,6 +105,13 @@ export type MindStoneRoutingConfig = {
   defaultAgentId?: string;
   defaultModel?: string;
   /**
+   * A model that reads images, named as provider/model (#228). When the model answering a turn
+   * can't see images, each image in the turn's newest message is described by this model, and the
+   * description is what the answering model is told. Unset: the answering model is told the image
+   * can't be seen, and where to set this. A model that reads images itself never uses it.
+   */
+  visionModel?: string;
+  /**
    * The agents a regular (non-admin) Console user may address by name
    * (`mindstone/<agentId>`). Unset: every configured agent. A list: those
    * agents, and always the agent with the id `default`; a request for any

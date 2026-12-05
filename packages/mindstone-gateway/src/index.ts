@@ -31,8 +31,9 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
+import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -1091,6 +1092,34 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
 }
 
 /**
+ * How much of a conversation a client may send per request, in its own token count (#284). The
+ * gateway keeps the whole conversation in its session and compacts it there; from each request it
+ * takes only the new turn. So a client's context budget for a MindStone model is room to send, not
+ * the model's window. It has to be large because a client's estimate can be far above the model's
+ * count: the Console counts any text over 4 KB at one token per byte (a 145,000-character paste is
+ * 145,000 "tokens", about 36,000 real ones), and with a budget near the model's window it summarizes
+ * the conversation and drops that message. The request body is still capped at 32 MiB; a single
+ * message too large for the model fails at the model, with its error shown.
+ */
+export const CLIENT_CONTEXT_TOKENS = 1_000_000;
+
+/**
+ * The model list with each model's context size (#284): `context_length` (CLIENT_CONTEXT_TOKENS for
+ * every model, see above) and `pricing` at zero. An OpenAI-compatible client such as the Console
+ * builds its token budget from these two only when every model has both; without them the Console
+ * guessed 32,000 tokens.
+ */
+export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience): unknown {
+  const list = openAiModels(config, audience) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
+  for (const entry of list.data) {
+    entry.context_length = CLIENT_CONTEXT_TOKENS;
+    entry.pricing = { prompt: "0", completion: "0" };
+  }
+  return list;
+}
+
+
+/**
  * Conversation titles (#205). A client such as the Console asks for a title
  * with this model id. The gateway answers with one short completion from the
  * routing model and stores nothing: no transcript entry, no identity
@@ -1636,17 +1665,13 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
 }
 
 /**
- * What an image in a message reads as until the gateway reads images (#228): a fixed note, so a turn
- * that is only an image is still a turn, the model can say it can't see it, and the same message
- * reads the same every time it is sent again (the Console resends earlier images with every turn).
+ * What an attachment in a message reads as in its stored text: IMAGE_ATTACHED_NOTE for an image
+ * (what the model is told about it is decided per turn, #228: turn-images.ts) and
+ * ATTACHMENT_NOT_READ_NOTE for any other file (a PDF the Console sends as a `file` part, audio). A
+ * turn that is only an attachment is still a turn, and a message compares the same with or without
+ * its attachment (see `comparableText`). IMAGE_NOT_READ_NOTE is how images were stored before #228.
  */
-export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
-
-/**
- * What any other attachment reads as (a file such as a PDF, audio): the same idea as the image note.
- * The Console sends a PDF as a `file` part holding its base64.
- */
-export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+export { IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, ATTACHMENT_NOT_READ_NOTE };
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
 /** Parts that are neither the message's text nor an attachment: dropped (a refusal reads as its own text). */
@@ -1660,7 +1685,7 @@ function partText(part: unknown): string | undefined {
   if (TEXT_PART_TYPES.has(String(record.type))) return typeof record.text === "string" ? record.text : undefined;
   if (record.type === "refusal") return typeof record.refusal === "string" ? record.refusal : undefined;
   if (DROPPED_PART_TYPES.has(String(record.type))) return undefined;
-  if (record.type === "image_url" || record.type === "input_image") return IMAGE_NOT_READ_NOTE;
+  if (record.type === "image_url" || record.type === "input_image") return IMAGE_ATTACHED_NOTE;
   return typeof record.type === "string" ? ATTACHMENT_NOT_READ_NOTE : undefined;
 }
 
@@ -4623,6 +4648,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     let models = parsed.models;
     let notChatModels: string[] = [];
+    // What Ollama says each model does with images (#228): with vision, registered with image input, so
+    // a turn's images reach it; answered without vision, text only. No answer: what was stored stays.
+    let visionModels = new Set<string>();
+    let textOnlyModels = new Set<string>();
     if (!models) {
       const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
       if (!probe.ok) {
@@ -4637,6 +4666,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
         models = chat.ids;
         notChatModels = chat.dropped;
+        visionModels = new Set(chat.vision);
+        textOnlyModels = new Set(chat.noVision);
       }
     }
     const registeredModels = models;
@@ -4652,7 +4683,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         baseUrl: parsed.baseUrl,
         api: preset.api,
         apiKey,
-        models: registeredModels.map((id) => ({ id })),
+        models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : textOnlyModels.has(id) ? { id, input: ["text"] as Array<"text" | "image"> } : { id })),
         // An earlier registration may have stored the models left out now; they go too.
       }, { removeModelIds: notChatModels });
       if (result.error) {
@@ -6415,7 +6446,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModels(loadedConfig.config, requestAudience(req)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req)));
     return;
   }
 
@@ -6739,6 +6770,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       });
     });
     const persistedEntries = [...keptSystemEntries, ...turnEntries];
+    // The newest user message's images go to the model route beside the request, never into the
+    // transcript (#228). The route decides what the model is told about each one.
+    const lastUserRecord = [...records.slice(newTurnStart)].reverse().find((record) => openAiRoleToTranscriptRole(record.role) === "user");
+    const turnImages = lastUserRecord ? turnImagesFromContent(lastUserRecord.content) : [];
     if (turnEntries.length === 0) {
       sendJson(res, 400, openAiError("the last message must be a user message", "invalid_request_error", "invalid_messages"));
       return;
@@ -6862,6 +6897,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           model,
           ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true, [PI_SESSION_STOPPED_REPLY_METADATA_KEY]: () => (clientGone ? { cutCallText: shown.shownOfUnfinishedCalls, anyShown: shown.shown.trim() !== "" } : undefined) } : {}),
           ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}),
+          ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
         },
         identityFormation,
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
