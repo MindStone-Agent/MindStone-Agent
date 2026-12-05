@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import type { MemoryDocument, MemoryKind } from "./types.js";
@@ -96,11 +96,26 @@ function kindFromFrontmatter(value: string | undefined, fallback: MemoryKind): M
   return allowed.includes(normalized) ? normalized : fallback;
 }
 
+/**
+ * A memory file the agent learned from the owner's conversations (#317 phase 2) carries
+ * `learned: true` in its frontmatter, or lies under `<memoryDir>/learned/` (either is enough), and
+ * its id starts `learned:` in place of `memory:`. It holds
+ * what was said in the owner's own chats, so it follows the owner's chat transcripts' audience
+ * rule: a run that may not see those (a tenant's, a scoped one) doesn't get it either.
+ */
+export const LEARNED_MEMORY_ID_PREFIX = "learned:";
+
+export function isLearnedMemoryId(id: string | undefined): boolean {
+  return typeof id === "string" && id.startsWith(LEARNED_MEMORY_ID_PREFIX);
+}
+
 function readMarkdownDocument(params: {
   path: string;
   root: string;
   fallbackKind: MemoryKind;
   idPrefix: string;
+  /** The learned folder (`<memoryDir>/learned/`): any file under it is learned, whatever its frontmatter says. */
+  learnedDir?: string;
 }): MemoryDocument | undefined {
   if (!existsSync(params.path) || !statSync(params.path).isFile()) return undefined;
   const raw = readFileSync(params.path, "utf-8");
@@ -108,8 +123,10 @@ function readMarkdownDocument(params: {
   if (!parsed.body.trim()) return undefined;
   const relativePath = relative(params.root, params.path) || params.path;
   const title = parsed.frontmatter.description || firstMarkdownTitle(parsed.body) || parsed.frontmatter.name || relativePath;
+  const underLearned = params.learnedDir !== undefined && params.path.startsWith(params.learnedDir);
+  const learned = params.idPrefix === "memory" && (parsed.frontmatter.learned === "true" || underLearned);
   return {
-    id: `${params.idPrefix}:${relativePath}`,
+    id: learned ? `${LEARNED_MEMORY_ID_PREFIX}${relativePath}` : `${params.idPrefix}:${relativePath}`,
     kind: kindFromFrontmatter(parsed.frontmatter.type, params.fallbackKind),
     text: parsed.body,
     path: params.path,
@@ -126,6 +143,7 @@ function readMarkdownDocument(params: {
       hits: parsed.frontmatter.hits,
       prevented: parsed.frontmatter.prevented,
       last_applied: parsed.frontmatter.last_applied,
+      ...(learned ? { learned: "true", learnedKind: parsed.frontmatter.kind } : {}),
     },
   };
 }
@@ -145,6 +163,19 @@ function walkMarkdownFiles(dir: string): string[] {
     if (stats.isFile() && name.toLowerCase().endsWith(".md")) output.push(path);
   }
   return output;
+}
+
+/**
+ * The memory files' folder discovery walks, and whether it walks it at all (`memory.files.enabled`
+ * and `includeMemoryFiles`): a writer that wants its file found writes under this (#317 phase 2).
+ */
+export function fileMemoryDirectory(options: FileMemoryDiscoveryOptions = {}): { dir: string; discovered: boolean } {
+  const paths = options.paths ?? runtimePathsFromEnv();
+  const filesConfig = options.config?.memory?.files ?? {};
+  return {
+    dir: resolveConfiguredPath(paths.memoryDir, paths.dataDir, filesConfig.memoryDir),
+    discovered: filesConfig.enabled !== false && (filesConfig.includeMemoryFiles ?? true),
+  };
 }
 
 export function discoverFileMemoryDocuments(options: FileMemoryDiscoveryOptions = {}): MemoryDocument[] {
@@ -172,7 +203,7 @@ export function discoverFileMemoryDocuments(options: FileMemoryDiscoveryOptions 
   if (includeMemoryFiles) {
     push(readMarkdownDocument({ path: indexPath, root: paths.dataDir, fallbackKind: "index", idPrefix: "memory" }));
     for (const path of walkMarkdownFiles(memoryDir)) {
-      push(readMarkdownDocument({ path, root: paths.dataDir, fallbackKind: path === indexPath ? "index" : "custom", idPrefix: "memory" }));
+      push(readMarkdownDocument({ path, root: paths.dataDir, fallbackKind: path === indexPath ? "index" : "custom", idPrefix: "memory", learnedDir: join(memoryDir, "learned") + sep }));
     }
   }
 

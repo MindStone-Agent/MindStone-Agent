@@ -230,6 +230,14 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
     issues.push("routing.mode must be placeholder, mock, pi, or pi-session");
   }
 
+  // The background models (#317 phase 2): a provider/model name on one line, or unset.
+  for (const key of ["backgroundDecisionModel", "backgroundWriterModel"] as const) {
+    const value: unknown = config.routing?.[key];
+    if (value !== undefined && (typeof value !== "string" || !/^[^/\s]+\/\S+$/.test(value) || value.length > 200)) {
+      issues.push(`routing.${key} must be a model named as provider/model (one line, at most 200 characters)`);
+    }
+  }
+
   const context = resolveContextManagementPolicy(config.contextManagement);
   if (context.mode === "sliding_window" && context.floorPercent >= context.ceilingPercent) {
     issues.push("contextManagement.floorPercent must be lower than ceilingPercent");

@@ -33,6 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
+import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -48,6 +49,7 @@ import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
 export { PiMindStoneProvider } from "./pi-provider.js";
+export { probeLearningDecisionModel } from "./memory-learning.js";
 export {
   buildMindStonePiExtensionFactories,
   createMindStoneCompactionSafeguardExtension,
@@ -183,6 +185,11 @@ import {
   KB_REEMBED_LIMITS,
   indexSqliteMemoryTurn,
   indexSqliteMemorySources,
+  listLearnedMemories,
+  undoLearnedMemory,
+  restoreLearnedMemory,
+  isLearnedMemoryFileId,
+  LEARNED_LIST_MAX_LIMIT,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
@@ -1554,6 +1561,32 @@ function indexMemoryNow(config: MindStoneConfig | undefined): void {
 }
 
 /**
+ * A learned memory just undone (#317 phase 2) leaves the recall index at once, through the same
+ * entry point that indexed it. Throws: the undo is taken back when this fails.
+ */
+function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[]): void {
+  if (config?.memory?.vectorStore !== "sqlite-vec") return;
+  const result = indexSqliteMemorySources({ config, removedFiles: files, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+  // Nothing removed means the index still holds it under some other id: a failure, not an undo.
+  if (result.sourcesRemoved === 0) throw new Error("the index held no source for the undone memory");
+}
+
+/**
+ * Learning from the owner's turns (#317 phase 2, memory-learning.ts): after the reply, one queue for
+ * the gateway. The background models are called by exact name; the learned file is indexed at once.
+ */
+const memoryLearning = new MemoryLearningQueue({
+  call: async (input) => {
+    const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+    return new PiMindStoneProvider({ agentDir }).completeExact(input);
+  },
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  indexWritten: (config) => indexMemoryNow(config),
+});
+
+/**
  * After a switch of embedding model, a turn's index update is followed by a
  * run that embeds up to MEMORY_REEMBED_PER_TURN of another model's chunks
  * again, off the update the next turn waits for (#157): a few a request, and
@@ -2776,6 +2809,27 @@ async function runConfiguredRouteUncounted(input: {
     runManager.complete(run.id);
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
+    // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
+    if (memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild })) {
+      const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
+      const signals = learningTurnSignals(route.result.raw);
+      // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
+      // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
+      if (userEntry && learningSourceAllowed(userEntry.source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry)) {
+        memoryLearning.enqueue({
+          config: input.config,
+          sessionKey: input.sessionKey,
+          agentId: input.agentId,
+          runId: run.id,
+          userEntry,
+          assistantEntry,
+          recalledMemoryIds: route.memoryRecall?.hits.map((hit) => hit.id) ?? [],
+          // The model the executor actually ran on: it can differ from the configured one (#317 review).
+          chatModel: route.result.model?.id,
+          source,
+        });
+      }
+    }
 
     return {
       routed: true,
@@ -3205,6 +3259,24 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
     return;
   }
+  if (req.method === "GET" && url.pathname === "/admin/memory/learned") {
+    // "What I learned" (#317 phase 2): memories learned from the owner's chats and still in memory,
+    // newest first. ?limit= (1 to 100, default 20) and ?before=<the previous page's last id>.
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const limitParam = url.searchParams.get("limit");
+    const before = url.searchParams.get("before") ?? undefined;
+    const limit = limitParam === null ? undefined : Number(limitParam);
+    if ((limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > LEARNED_LIST_MAX_LIMIT)) || (before !== undefined && !isLearnedMemoryFileId(before))) {
+      sendJson(res, 400, { ok: false, error: `limit is a whole number from 1 to ${LEARNED_LIST_MAX_LIMIT}; before is a learned memory id` });
+      return;
+    }
+    const page = listLearnedMemories({ config: gateConfig.config, paths, limit, before });
+    sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}) });
+    return;
+  }
   // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for
   // now (the admin credential, and the Console's admin role). Expired or unknown ids are 404.
   const fileMatch = /^\/admin\/files\/([^/]+)$/.exec(url.pathname);
@@ -3317,7 +3389,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const timedOut = `timed out after ${DOCTOR_PROBE_MS / 1000} s`;
     // The stack addresses are checked here, without waiting on the doctor's child process.
     const stackAddressChecks = Promise.all(stackAddressDoctorHosts().map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)] as const));
-    const [providerDiscovery, embeddingProbe] = await Promise.all([
+    const [providerDiscovery, embeddingProbe, learningProbe] = await Promise.all([
       withTimeout(
         (async () => {
           try {
@@ -3334,9 +3406,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       gateConfig.config?.memory?.embeddingProvider
         ? withTimeout(probeMemoryEmbeddingProvider(gateConfig.config), DOCTOR_PROBE_MS, { providerId: String(gateConfig.config.memory.embeddingProvider), model: "", baseUrl: "", error: timedOut })
         : Promise.resolve(undefined),
+      // The background decision model (#317 phase 2), capped like the others.
+      withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, stackAddressResults });
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -5196,6 +5270,47 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // As USER.md above: indexed now when the scaffold lies where memory files are found (#317).
       indexMemoryNow(next);
       sendJson(res, 200, { ok: true, identity: scaffold.identityCreated ? "created" : "kept", user: scaffold.userCreated ? "created" : "kept" });
+    });
+    return;
+  }
+
+  const learnedUndo = /^\/admin\/memory\/learned\/([^/]+)\/undo$/.exec(url.pathname);
+  if (req.method === "POST" && learnedUndo) {
+    // Undo a learned memory (#317 phase 2): out of memory and out of recall at once, the file kept
+    // under learned/.undone/. Removing is free: no advanced permission. Only a learned memory's id,
+    // which names its file exactly (no path in it), is accepted.
+    let id = "";
+    try {
+      id = decodeURIComponent(learnedUndo[1]!);
+    } catch {
+      // Not a valid id: refused below.
+    }
+    if (!isLearnedMemoryFileId(id)) {
+      refuse(400, { error: "not a learned memory id" }, { reason: "invalid", target: "memory_learned", id: learnedUndo[1]!.slice(0, 80) });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      const loaded = loadMindStoneConfig(configPath);
+      if (loaded.error) {
+        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+        return;
+      }
+      const undo = undoLearnedMemory({ config: loaded.config, paths, id });
+      if (!undo.ok) {
+        refuse(undo.status, { error: undo.error }, { reason: undo.status === 404 ? "not_found" : "already_undone", target: "memory_learned", id });
+        return;
+      }
+      try {
+        unindexMemoryFiles(loaded.config, [undo.file]);
+      } catch (error) {
+        // Still recallable: the undo is taken back whole, so the list and recall agree.
+        restoreLearnedMemory(undo);
+        console.warn(`[mindstone] undoing a learned memory failed at the index: ${error instanceof Error ? error.message : String(error)}`);
+        refuse(503, { error: "the memory index couldn't be updated; nothing was undone, try again" }, { reason: "index_failed", target: "memory_learned", id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "memory_learned_undone", id, kind: undo.kind });
+      sendJson(res, 200, { ok: true, id, undone: true });
     });
     return;
   }

@@ -61,6 +61,21 @@ export type MindStoneMemoryConfig = {
   skipped?: boolean;
   recall?: MemoryRecallConfig;
   files?: MindStoneFileMemoryConfig;
+  /**
+   * Learning from conversations (#317 phase 2). After the owner's own unscoped pi-session turns,
+   * `routing.backgroundDecisionModel` decides whether the turn holds a fact, preference, decision,
+   * correction, lesson or open thread worth keeping; if so, the writer writes it as a memory file
+   * under `<memoryDir>/learned/YYYY/MM/`, indexed at once, listed by GET /admin/memory/learned and
+   * undone by POST /admin/memory/learned/<id>/undo. Nothing that changes behaviour (a rule, skill,
+   * persona or workflow) is ever written this way.
+   */
+  learning?: {
+    /**
+     * Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel`
+     * is set: choosing that model is the opt-in, and this switch turns it off without losing it.
+     */
+    enabled?: boolean;
+  };
   /** Transcript backfill into the memory index (#62). */
   transcripts?: {
     /**
@@ -117,6 +132,19 @@ export type MindStoneRoutingConfig = {
    * can't be seen, and where to set this. A model that reads images itself never uses it.
    */
   visionModel?: string;
+  /**
+   * The "Background decision model" (#317 phase 2), named as provider/model: after each of the
+   * owner's own unscoped pi-session turns it decides, in structured output only (a JSON object,
+   * never prose), whether the turn holds something to remember. Unset: no decision runs, so
+   * learning is off whatever `memory.learning.enabled` says. A small local model is the intended
+   * choice: most turns cost one short structured call.
+   */
+  backgroundDecisionModel?: string;
+  /**
+   * The "Background writer" (#317 phase 2), named as provider/model: writes a learned memory's text
+   * when the decision model keeps something. Unset: the model that answered the turn writes it.
+   */
+  backgroundWriterModel?: string;
   /**
    * The agents a regular (non-admin) Console user may address by name
    * (`mindstone/<agentId>`). Unset: every configured agent. A list: those

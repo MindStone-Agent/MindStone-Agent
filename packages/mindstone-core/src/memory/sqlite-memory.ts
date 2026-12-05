@@ -11,7 +11,7 @@ import { connectorOwnerSenders, isOwnerDirectMessage } from "../channels/session
 import type { TranscriptEntry } from "../transcript/index.js";
 import { stripGatewayNotes } from "../channels/gateway-notes.js";
 import { createMemoryEmbeddingProvider, embeddingFailureCause, memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "./embedding.js";
-import { discoverFileMemoryDocuments } from "./file-memory.js";
+import { discoverFileMemoryDocuments, isLearnedMemoryId } from "./file-memory.js";
 import { memoryRecordDateMs, memoryRecordInRange, type MemoryDatable } from "./record-date.js";
 import { redactSecrets } from "./redact.js";
 import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider, MemorySearchFilter } from "./types.js";
@@ -860,6 +860,9 @@ const BOOKKEEPING_EVENTS = new Set([
   // A delegation's record (#177): it quotes the task, which recalled would come back as a second copy
   // of the conversation that wrote it.
   "delegated",
+  // Learning from the turn (#317 phase 2): the decision's record is about the turn, not said in it;
+  // a learned memory is recalled from its own file.
+  "memory_decision",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */
@@ -1305,7 +1308,7 @@ export type SqliteMemoryTurnIndexResult = {
  * rule as the backfill applies: turns that weren't the owner's are left out
  * unless `memory.transcripts.includeNonOwner` is set.
  */
-export type SqliteMemorySourcesIndexResult = { databasePath: string; sourcesIndexed: number };
+export type SqliteMemorySourcesIndexResult = { databasePath: string; sourcesIndexed: number; sourcesRemoved: number };
 
 /**
  * The one entry point for indexing what was just written to memory (#317): memory files that are
@@ -1320,6 +1323,12 @@ export function indexSqliteMemorySources(options: {
   config?: MindStoneConfig;
   paths?: MindStoneRuntimePaths;
   transcriptFile?: string;
+  /**
+   * Memory files just removed from where discovery looks (a learned memory undone, #317 phase 2):
+   * their sources leave the index in the same transaction, so recall stops finding them as this
+   * returns. Only a path that no longer exists is removed, and never a transcript's source.
+   */
+  removedFiles?: string[];
   /** How long to wait for the lock (default 5 s); the gateway passes MEMORY_GATEWAY_BUSY_TIMEOUT_MS. */
   busyTimeoutMs?: number;
 }): SqliteMemorySourcesIndexResult {
@@ -1337,6 +1346,7 @@ export function indexSqliteMemorySources(options: {
   ];
   const db = openDatabase(databasePath, { busyTimeoutMs: options.busyTimeoutMs });
   let sourcesIndexed = 0;
+  let sourcesRemoved = 0;
   try {
     initializeSchema(db);
     const existingHash = db.prepare("SELECT content_hash FROM memory_sources WHERE id = ?");
@@ -1344,6 +1354,22 @@ export function indexSqliteMemorySources(options: {
     // then writes fails at once if another connection wrote in between (SQLITE_BUSY_SNAPSHOT, #317).
     db.exec("BEGIN IMMEDIATE");
     try {
+      const gone = (options.removedFiles ?? []).map((file) => resolve(file)).filter((file) => !existsSync(file));
+      if (gone.length > 0) {
+        // By the id discovery gave it (learned: or memory: and its path from the data folder), and by
+        // the path it was stored with, so a path written another way still finds it.
+        const removedIds = db.prepare("SELECT id FROM memory_sources WHERE (id = ? OR id = ? OR path = ?) AND id NOT LIKE 'transcript:%'");
+        const deleteChunks = db.prepare("DELETE FROM memory_chunks WHERE source_id = ?");
+        const deleteSource = db.prepare("DELETE FROM memory_sources WHERE id = ?");
+        for (const file of gone) {
+          const fromData = relative(paths.dataDir, file);
+          for (const row of removedIds.all(`learned:${fromData}`, `memory:${fromData}`, file) as Array<{ id: string }>) {
+            deleteChunks.run(row.id);
+            deleteSource.run(row.id);
+            sourcesRemoved += 1;
+          }
+        }
+      }
       for (const document of documents) {
         const row = existingHash.get(document.id) as { content_hash?: string } | undefined;
         if (row?.content_hash === hashText(document.text)) continue;
@@ -1358,7 +1384,7 @@ export function indexSqliteMemorySources(options: {
   } finally {
     db.close();
   }
-  return { databasePath, sourcesIndexed };
+  return { databasePath, sourcesIndexed, sourcesRemoved };
 }
 
 export async function indexSqliteMemoryTurn(options: {
@@ -1805,7 +1831,7 @@ function isScopedQuery(scope: Record<string, string> | undefined): boolean {
   return Boolean(scope && (["appId", "tenantId", "userId"] as const).some((dim) => typeof scope[dim] === "string" && scope[dim] !== ""));
 }
 
-/** The owner's unscoped chat transcripts stay out of this query: a scoped query, or one that says so. */
+/** The owner's unscoped chat transcripts (and what was learned from them) stay out of this query: a scoped query, or one that says so. */
 function excludesOwnerTranscripts(query: MemoryQuery): boolean {
   return query.excludeOwnerTranscripts === true || isScopedQuery(query.scope);
 }
@@ -1828,7 +1854,8 @@ function searchFilters(query: MemoryQuery, part?: "dated" | "undated"): { where:
     params.push(query.scope?.[dim] ?? null);
   }
   // A scoped query (a tenant's App Engine run) never gets the owner's unscoped chat transcripts (#106 review, pending #71).
-  if (excludesOwnerTranscripts(query)) where.push("NOT (s.source_id LIKE 'transcript:%' AND s.scope_json IS NULL)");
+  // A learned memory (#317 phase 2) is what the owner's chats said: it follows their rule.
+  if (excludesOwnerTranscripts(query)) where.push("NOT ((s.source_id LIKE 'transcript:%' OR s.source_id LIKE 'learned:%') AND s.scope_json IS NULL)");
   const search = query.search;
   if (search?.kinds) {
     where.push(`s.kind IN (${search.kinds.map(() => "?").join(", ")})`);
@@ -1982,7 +2009,7 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
    * recall) means no scoped chunk is a candidate.
    */
   #inScope(row: StoredChunk, query: MemoryQuery): boolean {
-    if (!row.metadata_json || !row.metadata_json.includes('"scope"')) return !(excludesOwnerTranscripts(query) && row.source_id.startsWith("transcript:"));
+    if (!row.metadata_json || !row.metadata_json.includes('"scope"')) return !(excludesOwnerTranscripts(query) && (row.source_id.startsWith("transcript:") || isLearnedMemoryId(row.source_id)));
     try {
       const metadata = JSON.parse(row.metadata_json) as Record<string, unknown>;
       return scopeMatchesRecallFilter(metadata.scope as Record<string, unknown> | undefined, query.scope);
