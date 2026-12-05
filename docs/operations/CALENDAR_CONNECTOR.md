@@ -84,7 +84,7 @@ against `scripts/stub-gcal-server.mjs`. Calls: events list
 
 Meeting prep/post-summary and follow-up tracking are **model work over the
 pull surface**, not connector code — the connector stays pure transport.
-Their quality is validated in Clint's live UAT, not smokes (no-live-LLM rule).
+Their quality is validated in the maintainer's live UAT, not smokes (no-live-LLM rule).
 
 ## 4. Remaining targets — the implementation plan (AC1's second fork)
 
@@ -123,7 +123,7 @@ proposal** → pending `connector_mutation` (visible reply stripped) → approve
 nothing patched; injected failure → retried to delivery; bad refresh token →
 visible error state while `/health` stays 200; secret-leak sweep.
 
-**Not claimed:** live Google Calendar (runbook leg for Clint), any follow-on
+**Not claimed:** live Google Calendar (runbook leg for the maintainer), any follow-on
 target in §4 (plan only), scheduled digests (#29), recurring-event editing,
 attendee invitations/notifications semantics, task resources (`resource:
 "task"` validation intentionally rejects until a task provider ships).

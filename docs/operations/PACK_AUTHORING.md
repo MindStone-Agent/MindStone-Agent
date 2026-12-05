@@ -282,7 +282,7 @@ never touches user data; `--purge` drops the payload tombstone too.
 
   "safety": {
     "reviewStatus": "reviewed",          // "reviewed" | "unreviewed" | "revoked"
-    "reviewedBy": "aegis",
+    "reviewedBy": "security-review",
     "reviewedAt": "2026-07-14T00:00:00Z",
     "promptSurfacesRule": 1,             // MUST be 1 (unknown rule → refused)
     "promptSurfaces": [],                // leave [] and use --derive-surfaces; the build fills it

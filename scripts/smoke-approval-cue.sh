@@ -49,7 +49,7 @@ p = root / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-c["channels"] = {"loopback": {"enabled": True, "allowedSenders": ["clint", "alice"], "ownerSenders": ["clint"], "pollMs": 100}}
+c["channels"] = {"loopback": {"enabled": True, "allowedSenders": ["owner", "alice"], "ownerSenders": ["owner"], "pollMs": 100}}
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "gatewayBuiltinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
@@ -166,12 +166,12 @@ process.stdout.write(sent.text);' "${SPOOL}/outbox.jsonl" >"${OUT}/conn-$1.txt" 
 }
 skill_reply conn-skill
 BEFORE="$(proposals)"
-connector_turn c-skill clint
+connector_turn c-skill owner
 [[ "$(proposals)" -gt "${BEFORE}" ]] || fail "control: the connector owner turn's proposal block recorded nothing"
 [[ "$(stored "${CONNECTOR_NOTE}")" == "${SAID}"$'\n\n'"${CONNECTOR_NOTE}" ]] || fail "a connector owner turn with a proposal did not end with the connector line alone: $(stored "${CONNECTOR_NOTE}" | head -c 400)"
 [[ "$(cat "${OUT}/conn-c-skill.txt")" == "$(stored "${CONNECTOR_NOTE}")" ]] || fail "what was sent differs from the stored connector reply: $(head -c 400 "${OUT}/conn-c-skill.txt")"
 printf '%s' "${PLAIN}" >"${REPLY_FILE}"
-connector_turn c-plain clint
+connector_turn c-plain owner
 [[ "$(cat "${OUT}/conn-c-plain.txt")" == "${PLAIN}" ]] || fail "a connector owner turn with no proposal was changed: $(head -c 400 "${OUT}/conn-c-plain.txt")"
 printf '%s\n\n```mindstone-memory-proposal\n{"path":"notes/chat-check.md","content":"Chat check means reply all systems nominal."}\n```' "${SAID}" >"${REPLY_FILE}"
 BEFORE="$(proposals)"
@@ -198,7 +198,7 @@ if grep -qF "Waiting for your approval" "${OUT}/cli-refused.txt"; then fail "a t
 
 # 3f. A connector owner reply that is only a proposal block posts the connector line alone.
 printf '```mindstone-skill-proposal\n{"id":"conn-only","label":"Chat check","description":"Replies all systems nominal","instructions":"When the owner says chat check, reply: all systems nominal."}\n```' >"${REPLY_FILE}"
-connector_turn c-only clint
+connector_turn c-only owner
 [[ "$(cat "${OUT}/conn-c-only.txt")" == "${CONNECTOR_NOTE}" ]] || fail "a connector owner reply that was only a proposal block did not post the connector line alone: $(head -c 400 "${OUT}/conn-c-only.txt")"
 
 # 3g. A connector whose sends wait for approval (sendPolicy approval_required, email's default):
@@ -224,7 +224,7 @@ for _ in $(seq 1 60); do [[ "${SPOOL}/status.json" -nt "${RESTART_MARK}" ]] && g
 # held_turn ID: one owner DM; waits until the turn has recorded its skill card.
 held_turn() {
   local before; before="$(kinds skill_install)"
-  printf '{"messageId":"%s","text":"Create a chat check skill.","senderId":"clint","chatId":"dm-clint","chatType":"direct"}\n' "$1" >>"${SPOOL}/inbox.jsonl"
+  printf '{"messageId":"%s","text":"Create a chat check skill.","senderId":"owner","chatId":"dm-owner","chatType":"direct"}\n' "$1" >>"${SPOOL}/inbox.jsonl"
   for _ in $(seq 1 120); do [[ "$(kinds skill_install)" -gt "${before}" ]] && break; sleep 0.25; done
   [[ "$(kinds skill_install)" -gt "${before}" ]] || fail "control: the held connector turn $1 recorded no skill card"
   sleep 2

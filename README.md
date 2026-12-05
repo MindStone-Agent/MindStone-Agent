@@ -86,7 +86,8 @@ whole-suite number.
 - content system — persona overlays (`mindstone persona`), skills plus the Skill/Integration Builder (`mindstone skill`), extractive knowledgebases (`mindstone kb`), and the deterministic workflow router; every artifact sits *below* the core `IDENTITY.md`/`USER.md` and never overrides identity, user boundaries, or safety (`smoke:persona`, `smoke:skill`, `smoke:kb`, `smoke:kb-sources`, `smoke:workflow`);
 - content packs — Phase 1 signed local pack lifecycle: `build` / `inspect` / `install` / `verify` / `remove` / `status` / `keygen` / `trust-add`, ed25519-signed `.mspack` bundles with a shipped-publisher trust seed, an extraction guard (path traversal refused), a prompt-surface integrity gate, and a knowledgebase whitelist (`smoke:packs` — green **2026-07-14**);
 - channel connector framework v1 — a deterministic loopback reference connector, a persistent delivery queue with retry/dead-letter, fail-closed allowlist/pairing, and the approval framework (send policies + fenced action proposals); Telegram / Slack / Discord / Synapse / email / calendar connectors implemented against the shared contract (`smoke:connector`, `smoke:telegram`, `smoke:slack`, `smoke:discord`, `smoke:synapse`, `smoke:email`, `smoke:calendar`);
-- App Engine / Agent Mesh v1 scaffold — in-process `runMindStone()` runtime and logically-isolated multi-agent mode (`smoke:app-engine`).
+- App Engine / Agent Mesh v1 scaffold — in-process `runMindStone()` runtime and logically-isolated multi-agent mode (`smoke:app-engine`);
+- the newest features, each with its own smoke, non-live: the sandboxed shell and its owner-approved network access (`scripts/smoke-sandbox.sh`, `smoke:egress-proxy`, `smoke:egress-approval`), files the agent hands the user (`scripts/smoke-files.sh`), MCP tools and the deck service (`smoke:mcp`, `smoke:decks`), delegation (`scripts/smoke-delegate.sh`), images in a chat turn (`scripts/smoke-chat-vision.sh`), and document upload into knowledge bases (`smoke:kb-upload`).
 
 **Live-validated (2026-07-01):**
 
@@ -126,7 +127,7 @@ The gateway, the web Console and its database, all in Docker. You need Docker wi
 curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | bash
 ```
 
-The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080`. Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
+The installer asks for the Console admin's email, name and password (the password isn't shown), builds and starts the stack, and ends with `Open http://localhost:3080`. Sign in there: the **Set up MindStone** banner walks you through the model, the persona and memory. Memory is required: setup finishes only after an embedding test passes, and Ollama is the simplest source for it (see [A4](#a4-finish-setup-in-the-console), which also covers Ollama Cloud models). On macOS, Ollama on this machine is used as it is, for chat and for embeddings. On Linux, Ollama on the host has to listen on the Docker bridge address, or add `--with-ollama` to run it in the stack (see path A0 below).
 
 Don't run it with `sudo`: on Linux, add your user to the `docker` group instead.
 
@@ -174,6 +175,16 @@ For an unlinked checkout, use:
 ```bash
 ./node_modules/.bin/mindstone status
 ```
+
+## What to try after setup
+
+These are in the Console, signed in as an admin, from the **MindStone** section of the left sidebar. Changes marked "advanced" need advanced settings turned on first (MindStone settings, **Advanced settings**; it lasts one hour).
+
+- **Documents.** On the **Documents** page, add a `.md` or `.txt` file. The agent then recalls it in chat and cites it by its file name. A persona can have documents of its own, added on the **Personas** page. See [docs/operations/KNOWLEDGEBASES.md](docs/operations/KNOWLEDGEBASES.md).
+- **Images.** Attach a screenshot in a chat and ask about it. The image is read by the answering model when that model is recorded as reading images (the Console's Ollama setup records this for a local Ollama model that Ollama says has vision), or else described by the **Vision model** chosen on the **Models** page. Models set up through Ollama Cloud are not recorded as reading images, so with one of them, choose a vision model. With neither, the agent is told it can't see the image and where a vision model is set.
+- **The sandbox and network approvals.** Turn on the sandboxed shell (advanced): in MindStone settings, choose the config section `sandbox` and save `{ "enabled": true }`. The agent's shell and file tools then run in the stack's `sandbox` container, which reaches no network until you approve a domain. When a task needs one (a package index, say), the agent asks, and you approve or reject the card on the **Approvals** page. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md); files the agent hands you are in [docs/operations/FILES.md](docs/operations/FILES.md).
+- **MCP tools.** On the **MCP servers** page (advanced), add an MCP server by its https address and allow its tools one at a time. See [docs/operations/MCP.md](docs/operations/MCP.md). The optional deck service adds a PowerPoint builder this way: [docs/operations/DECKS.md](docs/operations/DECKS.md).
+- **Delegation.** A fresh install has one agent, `default`, so there is no `delegate` tool yet. Add a second agent to turn it on: see "Trying it on a fresh install" in [docs/operations/DELEGATION.md](docs/operations/DELEGATION.md).
 
 ## Install guide for AI agents
 
@@ -251,7 +262,7 @@ What it does:
 cd ~/.mindstone-stack && docker compose ps --format '{{.Service}} {{.Status}}'
 ```
 
-It lists `gateway` as `Up … (healthy)`, and `console` and `mongodb` as `Up`.
+It lists `gateway` as `Up … (healthy)`, and `console`, `mongodb`, `meilisearch`, `sandbox` and `egress` as `Up`. With `--with-ollama`, `ollama` is listed too.
 
 #### A2. Check the secrets and the gateway
 
@@ -305,6 +316,19 @@ cd ~/.mindstone-stack && docker compose exec gateway curl -s -o /dev/null -w '%{
 - once setup is finished, the banner is gone, `routing.mode` shows `pi-session`, and a chat message gets a real answer; the doctor still ends with `Result: ok`, and its `piSession.isolation` line passes with a note: the agent dir is `/home/node/.pi/agent`, but in the container that is the stack's own `pi-agent` volume (#242).
 
 The `mindstone` CLI runs inside the gateway container as `docker compose exec gateway ./scripts/mindstone <command>`, for example `status`, `doctor` or `config`. Interactive commands (`onboard`, `auth login`) need `docker compose exec -it`.
+
+**Memory is a required step.** Setup is finished only once memory is set up: you choose an embedding source and model, press **Test**, and the test has to pass before you can go on. Until then the banner stays. The memory step offers:
+- **Ollama (local)**: the simplest. Ollama on this machine, or in the stack with `--with-ollama` (step A1). It suggests `nomic-embed-text` or `mxbai-embed-large`, and when the model is missing it offers **Download model**.
+- **OpenAI** or an **OpenAI-compatible endpoint**: these use the key and address set in the gateway's environment on the host (`OPENAI_API_KEY`, or `EMBEDDER_API_KEY` and `EMBEDDER_BASE_URL`), not a key typed in the page.
+- **Your Azure OpenAI endpoint** or **your enterprise gateway**, when one is registered as a model provider: it uses that endpoint's saved address and key, and you type the name of its embedding model or deployment.
+
+Ollama Cloud is not one of the memory choices, so an install that chats on Ollama Cloud still needs one of these for memory.
+
+**Using Ollama Cloud (for example `glm-5.3`).** There are two ways to reach an Ollama Cloud model from the stack:
+- **Through Ollama on this machine.** Sign Ollama in to your ollama.com account and pull the cloud model: `ollama signin`, then `ollama pull glm-5.3:cloud`. In setup, choose **Ollama (local)**: the gateway reaches the host's Ollama at `http://host.docker.internal:11434/v1` (above) and lists the models that Ollama lists. On Linux the host's Ollama must listen on the Docker bridge address first (see A0). This way the same Ollama can also serve the embedding model for memory. MindStone itself has not been tested against a signed-in Ollama's cloud models; the signing in and the `:cloud` names are Ollama's own.
+- **Directly, with an API key.** Create a key at <https://ollama.com/settings/keys>. In setup, choose **Ollama Cloud**, then **Paste an API key** (the gateway stores it as a secret and never shows it again), or name an environment variable on the gateway that holds it (its name must end in `_API_KEY`). The gateway lists the models from `https://ollama.com/v1/models` and shows them under the names that list uses, which have no `:cloud` suffix: pick `glm-5.3`, not `glm-5.3:cloud`.
+
+Ollama Cloud plans limit how many requests run at once (one on the free plan when this was written; see `OLLAMA_CLOUD_QWEN3.5.md`). A request over the limit can be refused, which matters for delegation, where several agents can ask at the same time.
 
 #### A5. Update, restart, stop and uninstall
 
@@ -911,7 +935,7 @@ Pi's built-in tools (`read`, `bash`, `edit`, `write`) are off unless named, and 
 
 - `routing.pi.builtinTools`: the terminal chat only (`mindstone chat`, the TUI).
 - `routing.pi.gatewayBuiltinTools`: every turn the gateway runs (the Console, WebChat, the OpenAI-compatible API, every channel). A channel message can reach these turns, and the tools run unsandboxed as the gateway user, so `mindstone doctor` warns when they are on while a channel is on.
-- `sandbox.enabled`: `true` runs the owner's gateway built-ins in the Docker stack's sandbox container (no network, no secrets, read-only root) instead of the gateway; other gateway turns then get none. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md).
+- `sandbox.enabled`: `true` runs the owner's gateway built-ins in the Docker stack's sandbox container (no secrets, read-only root, and network only to the domains the owner approves, none by default) instead of the gateway; other gateway turns then get none. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md).
 - `files.ttlHours`: how long a file the agent hands the user (from the sandbox's `share_file` or an MCP tool) can be downloaded from the Console; 24 by default. See [docs/operations/FILES.md](docs/operations/FILES.md).
 - `routing.pi.trustProjectResources`: `true` loads Pi resources from the workspace's own `.pi` folder (settings, packages, extensions, skills, prompts, `SYSTEM.md`) in the terminal chat. Off by default, and gateway turns never load them. Context files (`AGENTS.md`, `CLAUDE.md`) are a separate switch, `routing.pi.noContextFiles`: they load unless it is set, so with `write` enabled a turn can still change what later turns are told.
 
@@ -1028,7 +1052,7 @@ See `docs/operations/CONNECTORS.md`, `EMAIL_CONNECTOR.md`, and
 
 ### The whole stack
 
-`deploy/docker/compose.yml` runs MindStone in Docker: the gateway, the MindStone Console and MongoDB. `install-stack.sh` (or `install-stack.ps1` on Windows) downloads it, generates the secrets and starts it ([Install everything (Docker)](#install-everything-docker); the steps with checks are path A of the [install guide](#install-guide-for-ai-agents)).
+`deploy/docker/compose.yml` runs MindStone in Docker: the gateway, its sandbox and the sandbox's egress proxy, the MindStone Console, MongoDB and the Console's search index. `install-stack.sh` (or `install-stack.ps1` on Windows) downloads it, generates the secrets and starts it ([Install everything (Docker)](#install-everything-docker); the steps with checks are path A of the [install guide](#install-guide-for-ai-agents)).
 
 | Service | What it is | Reached at |
 |---|---|---|
@@ -1036,14 +1060,16 @@ See `docs/operations/CONNECTORS.md`, `EMAIL_CONNECTOR.md`, and
 | `console` | The MindStone Console, built from [mindstone-console](https://github.com/MindStone-Agent/mindstone-console) at `CONSOLE_REF`, with its `mindstone/librechat.yaml`. Sign-up from the page is off; the installer creates the admin. | `127.0.0.1:${CONSOLE_PORT:-3080}` |
 | `mongodb` | `mongo:8.0.20`, the Console's database. | the stack's network only |
 | `meilisearch` | `getmeili/meilisearch:v1.35.1`, the index behind the Console's search of past chats (production mode, key in `search.env`). | the database network only |
+| `sandbox` | Built from `sandbox/Dockerfile`. The sandboxed shell: where the agent's `bash`, `read`, `write` and `edit` run when `sandbox.enabled` is true (off by default). No secrets, read-only root, no capabilities, limits on memory, CPU and processes; `/workspace` and `/tmp` are in memory. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md). | the gateway only, on the internal `sandbox` network |
+| `egress` | Built from `sandbox/egress/Dockerfile`. The sandbox's only way out: an HTTP and HTTPS proxy that lets through only the domains in `sandbox.egress.allow` (empty by default, filled by the owner's approvals). | the sandbox, on the `sandbox` network |
 | `ollama` | Optional (Compose profile `ollama`, or `install-stack.sh --with-ollama`): Ollama in a container, for Linux or a machine without Ollama. Pull models with `docker compose exec ollama ollama pull <model>`, or let the Console download the embedding model. | the stack's network only |
 
 What it keeps, and where (in the install folder, `~/.mindstone-stack` by default):
 - **Secrets:** `gateway.env` (the gateway token and the admin credential's sha256), `console.env` (the Console's secrets, the gateway token, the admin credential and the search key) and `search.env` (the search key), all mode 600. The gateway's entrypoint writes the token to `secrets/gateway-token` (600) in its runtime and doesn't pass the variable on to the agent's processes.
 - **Settings:** `.env` holds the refs, ports, project name and UID/GID, and no secrets. Compose reads it, so plain `docker compose` commands in the folder use the same settings, unless your shell exports `COMPOSE_*`, `OLLAMA_BASE_URL` or a port variable: an exported variable overrides `.env`, so unset it first.
-- **Data:** the Docker volumes (the project is `mindstone-stack` unless `MINDSTONE_PROJECT` says otherwise) `<project>_gateway-runtime` (config, memory, transcripts), `<project>_pi-agent` and `<project>_pi-sessions` (Pi's isolated state), `<project>_console-data` and `<project>_meili-data` (the search index, rebuilt from the database if lost); the Console's database, uploads, chat images and logs are in `data/`. With `install-stack.ps1` the database is in the volume `<project>_mongo-data` instead (`MINDSTONE_MONGO_DATA` and `MINDSTONE_MONGO_USER` in `.env`), and `data/` holds the uploads, chat images and logs.
+- **Data:** the Docker volumes (the project is `mindstone-stack` unless `MINDSTONE_PROJECT` says otherwise) `<project>_gateway-runtime` (config, memory, transcripts), `<project>_pi-agent` and `<project>_pi-sessions` (Pi's isolated state), `<project>_sandbox-token` (the sandbox's token) and `<project>_egress-config` (the egress allow-list), `<project>_console-data` and `<project>_meili-data` (the search index, rebuilt from the database if lost), and `<project>_ollama-models` with `--with-ollama`; the Console's database, uploads, chat images and logs are in `data/`. With `install-stack.ps1` the database is in the volume `<project>_mongo-data` instead (`MINDSTONE_MONGO_DATA` and `MINDSTONE_MONGO_USER` in `.env`), and `data/` holds the uploads, chat images and logs.
 
-Networks: the gateway, the Console and the optional Ollama share the `app` network; MongoDB is on an internal `db` network with the Console only, so the gateway and Ollama can't reach it.
+Networks: the gateway, the Console and the optional Ollama share the `app` network; MongoDB and the search index are on an internal `db` network with the Console only, so the gateway and Ollama can't reach them. The gateway, the sandbox and the egress proxy share the internal `sandbox` network, which has no route out; only the egress proxy is also on `outbound`, which has one.
 
 Ollama: the gateway reaches Ollama on the host as `http://host.docker.internal:11434/v1` (`OLLAMA_BASE_URL` in `.env`, set with `--ollama-url`), for chat models and for memory embeddings. A server root such as `http://host:11434` is read as `http://host:11434/v1`.
 
@@ -1101,7 +1127,7 @@ recall/identity path (canon ruling 2026-07-07; full definition and evidence
 chain: `mindstone-for-claude-code#62`, tracked here as #35):
 
 1. Before critical work is declared done, an **independent agent context**
-   (separate agent or subagent — on this repo, the Slate-as-QA protocol) runs
+   (separate agent or subagent, an independent reviewer) runs
    adversarial verification with a **refute-don't-confirm** brief. Findings are
    ranked and CONFIRMED with file:line + a concrete failure scenario;
    "nothing real found" is a valid outcome.
@@ -1162,6 +1188,9 @@ Current operational docs:
 - [Personas](docs/operations/PERSONAS.md) · [Skills](docs/operations/SKILLS.md) · [Knowledgebases](docs/operations/KNOWLEDGEBASES.md) · [Workflows](docs/operations/WORKFLOWS.md)
 - [Pack Authoring Guide](docs/operations/PACK_AUTHORING.md)
 - [Channel Connectors](docs/operations/CONNECTORS.md) · [Email](docs/operations/EMAIL_CONNECTOR.md) · [Calendar](docs/operations/CALENDAR_CONNECTOR.md) · [Teams (design)](docs/operations/TEAMS_CONNECTOR_DESIGN.md)
+- [Sandboxed shell and network approvals](docs/operations/SANDBOX.md) · [Files out](docs/operations/FILES.md)
+- [MCP servers](docs/operations/MCP.md) · [The deck service](docs/operations/DECKS.md)
+- [Delegation](docs/operations/DELEGATION.md)
 - [App Engine & Agent Mesh](docs/operations/APP_ENGINE.md)
 - [Live UAT Runbook](docs/operations/LIVE_UAT_RUNBOOK.md)
 - [Upstream Pi Strategy](docs/upstream/PI_BASE_STRATEGY.md)

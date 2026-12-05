@@ -142,7 +142,7 @@ last = seen.plain().at(-1);
 if (seen.plain().length !== plainBefore + 1) fail("2: expected one request to the answering model");
 users = userMessages(last);
 if (users.at(-1).images.length > 0) fail("2: a model that can't see images was sent one");
-for (const words of ["no vision model is set", "MindStone settings, the routing section", "visionModel"]) {
+for (const words of ["no vision model is set", "the Console's Models page", "Vision model", "routing.visionModel"]) {
   if (!users.at(-1).text.includes(words)) fail(`2: the note does not say "${words}": ${users.at(-1).text.slice(0, 400)}`);
 }
 
