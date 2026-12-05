@@ -216,6 +216,8 @@ import {
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
+  CONNECTOR_APPROVALS_NOTE,
+  TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
   connectorAccessPolicyFromChannelConfig,
@@ -492,6 +494,23 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
 
 /** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens. */
 const APPROVALS_NOTE = "(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)";
+
+/**
+ * The line an owner's reply ends with when the turn put something up for
+ * approval, by surface (#298): the Console's has a link it opens; a connector's
+ * (the owner may be on a phone) and the gateway's webchat's say where without
+ * one. An App Engine run is an app's call, not a chat, and a scoped run or
+ * anyone else's turn isn't the owner's: none.
+ */
+function approvalsNoteFor(source: { substrate?: string } | undefined, audience: RouteAudience, scope: Record<string, string> | undefined): string | undefined {
+  const substrate = source?.substrate;
+  // The Console's surface keeps its own line, whoever the turn is (#272).
+  if (substrate === "openai") return APPROVALS_NOTE;
+  if (audience !== "owner" || scope) return undefined;
+  if (substrate?.startsWith("connector:")) return CONNECTOR_APPROVALS_NOTE;
+  if (substrate === "gateway-rpc" || substrate === "gateway-rest") return TERMINAL_APPROVALS_NOTE;
+  return undefined;
+}
 
 /** The `code` of a failed route whose model never answered (PiSessionModelCallFailedError). */
 const MODEL_CALL_FAILED_CODE = "model_call_failed";
@@ -2636,8 +2655,8 @@ async function runConfiguredRouteUncounted(input: {
       allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE),
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
-      // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.
-      approvalsNote: source?.substrate === "openai" ? APPROVALS_NOTE : undefined,
+      // Where to decide a recorded proposal, said by the surface (#272, #298).
+      approvalsNote: approvalsNoteFor(source, input.audience, input.scope),
     });
 
     // Which of the answering persona's components were in play (#125). A

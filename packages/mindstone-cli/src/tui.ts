@@ -7,6 +7,7 @@ import {
   readTranscriptEntries,
   resolveMindStoneChatModel,
   runMindStoneChatTurn,
+  TERMINAL_APPROVALS_NOTE,
   runtimePathsFromEnv,
   type AgentRunner,
   type AgentRunStreamEvent,
@@ -523,6 +524,8 @@ async function sendTuiTurn(params: {
     },
     metadata,
     onRunnerStreamEvent: params.onRunnerStreamEvent,
+    // The owner's terminal: a recorded proposal ends the reply with where to decide it (#298).
+    approvalsNote: TERMINAL_APPROVALS_NOTE,
   });
 }
 

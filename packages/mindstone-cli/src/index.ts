@@ -67,6 +67,7 @@ import {
   resolveDefaultSessionKey,
   resolveMindStoneChatModel,
   runMindStoneChatTurn,
+  TERMINAL_APPROVALS_NOTE,
   runMindStoneConfigWizard,
   runMindStoneOnboardingWizard,
   runtimePathsFromEnv,
@@ -596,6 +597,8 @@ async function runOneChatTurn(params: {
       senderId: "local",
     },
     metadata,
+    // The owner's terminal: a recorded proposal ends the reply with where to decide it (#298).
+    approvalsNote: TERMINAL_APPROVALS_NOTE,
   });
 }
 

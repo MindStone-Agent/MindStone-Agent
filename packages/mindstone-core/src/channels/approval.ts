@@ -1142,6 +1142,16 @@ export function stripActionProposalsDeep(value: unknown): unknown {
 }
 
 /**
+ * The `approvalsNote` an owner's reply ends with, on a surface that isn't the
+ * Console (#298): the Console's own line carries a link. In a terminal (CLI
+ * chat, the TUI, the gateway's webchat), where the owner can run the CLI.
+ */
+export const TERMINAL_APPROVALS_NOTE = "(Waiting for your approval: run `mindstone approvals list`, or open Approvals in the MindStone Console.)";
+
+/** The same on a connector (Telegram, Slack, email...), where the owner may be on a phone without the CLI. */
+export const CONNECTOR_APPROVALS_NOTE = "(Waiting for your approval: open Approvals in the MindStone Console.)";
+
+/**
  * The single shared proposal-discipline step (issues #21/#22), called by BOTH
  * assistant-reply finalization sites (core chat turn AND the Gateway's
  * configured-route path): extract proposal blocks from the reply, persist
@@ -1191,7 +1201,9 @@ export function applyActionProposalDiscipline(params: {
    * A line the reply ends with when this turn put something up for approval:
    * where to decide it. Said by the caller's surface, not left to the model,
    * so it is there whatever the model wrote, and only when a proposal was
-   * recorded. A surface that can't open the link leaves it out.
+   * recorded. A surface that can't open the link says it without one
+   * (`TERMINAL_APPROVALS_NOTE`, `CONNECTOR_APPROVALS_NOTE`). Off the Console,
+   * only on the owner's turns: the caller leaves it out for anyone else.
    */
   approvalsNote?: string;
 }): { text: string; content: unknown; events: TranscriptEntry[]; proposals: ProposedAction[] } {
