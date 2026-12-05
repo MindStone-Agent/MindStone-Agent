@@ -1645,16 +1645,12 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
 }
 
 /**
- * What an image in a message reads as until the gateway reads images (#228): a fixed note, so a turn
- * that is only an image is still a turn, the model can say it can't see it, and the same message
- * reads the same every time it is sent again (the Console resends earlier images with every turn).
+ * What an attachment in a message reads as until the gateway reads it (#228): a fixed note, one for
+ * an image and one for any other file (a PDF the Console sends as a `file` part, audio). A turn that
+ * is only an attachment is still a turn, the model can say it can't read it, and a message compares
+ * the same with or without its attachment (see `comparableText`).
  */
 export { IMAGE_NOT_READ_NOTE, ATTACHMENT_NOT_READ_NOTE };
-
-/**
- * What any other attachment reads as (a file such as a PDF, audio): the same idea as the image note.
- * The Console sends a PDF as a `file` part holding its base64.
- */
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
 /** Parts that are neither the message's text nor an attachment: dropped (a refusal reads as its own text). */
