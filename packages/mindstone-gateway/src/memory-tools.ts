@@ -4,7 +4,7 @@
  * adapter registers the same two), added to a turn the way the delegate tool
  * is: as SDK tools in the turn's metadata, never as a Pi extension.
  *
- * Owner only. A non-owner turn (a Console user, another person on a channel,
+ * Off with `routing.pi.noExtensions`, as delegate is. Owner only. A non-owner turn (a Console user, another person on a channel,
  * a connector's toolSenders) and a tenant run get none; so does any scoped
  * run (an App Engine run, whatever its scope), and so does a delegated child
  * of any of those, since a child runs with its parent's audience and scope.
@@ -35,6 +35,8 @@ export function memoryToolsForTurn(input: {
 }): MemoryToolDefinition[] {
   const { config } = input;
   if (config?.routing?.mode !== "pi-session") return [];
+  // A no-extensions install gets no tools the gateway adds, as with delegate.
+  if (config?.routing?.pi?.noExtensions) return [];
   if (input.audience !== "owner" || input.scope !== undefined) return [];
   const memory = config?.memory;
   const sqlite = memory?.vectorStore === "sqlite-vec";

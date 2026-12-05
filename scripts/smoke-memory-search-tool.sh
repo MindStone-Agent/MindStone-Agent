@@ -48,6 +48,7 @@ import path from "node:path";
 import {
   resolveMemoryDateRange, runMemorySearch, MEMORY_SEARCH_MAX_OUTPUT_CHARS,
   SqliteMemoryRecallProvider, backfillSqliteMemoryIndex, runtimePathsFromEnv, sqliteMemoryDatabasePath, transcriptPathForSession,
+  selectMemoryRecallProvider,
 } from "./packages/mindstone-core/dist/index.js";
 import { memoryToolsForTurn } from "./packages/mindstone-gateway/dist/memory-tools.js";
 const bad = [];
@@ -138,6 +139,25 @@ const plain = await sqlite.search({ text: "WINDOW-ROW", limit: 5 });
 if (plain.some((h) => "sourceTimestamp" in (h.metadata ?? {}) || "candidateWindowFull" in (h.metadata ?? {}))) bad.push("U3 an auto-recall query got search-tool fields");
 fs.rmSync(root3, { recursive: true, force: true });
 
+// U5. A listing over sqlite and a local document together, past the 200 candidates: the newest comes first.
+const root5 = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "mst-browse-"));
+const paths5 = runtimePathsFromEnv({ ...process.env, MINDSTONE_AGENT_RUNTIME_DIR: root5 });
+fs.mkdirSync(paths5.transcriptDir, { recursive: true });
+const at5 = (i) => new Date(Date.UTC(2026, 10, 21, 0, 0, 0) + i * 60_000).toISOString();
+// Ids run with dates, so a cut by chunk id would drop the newest.
+const line5 = (i) => JSON.stringify({ id: `b${String(i).padStart(3, "0")}`, sessionKey: "agent:console:console:admin:conv-browse", agentId: "default", role: "user", text: `BROWSE-ROW ${i}`, timestamp: at5(i), source: { substrate: "openai", channel: "openai-chat-completions", chatType: "internal" } });
+fs.writeFileSync(path.join(paths5.transcriptDir, "browse.jsonl"), Array.from({ length: 250 }, (_, i) => line5(i)).join("\n") + "\n");
+backfillSqliteMemoryIndex({ paths: paths5, config: { memory: { vectorStore: "sqlite-vec" } } });
+const combined = selectMemoryRecallProvider({
+  sqlite: new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths5) }),
+  localDocuments: [{ id: "local:note", kind: "doc", text: "BROWSE local note", timestamp: "2026-11-21T00:30:00.000Z" }],
+  fileMemory: [],
+});
+text = (await runMemorySearch({ since: "2026-11-20" }, { provider: () => combined, documents: () => [], timeZone: "UTC", now: () => now })).content[0].text;
+const firstResult = /\n1\. [^\n]*\n\s+([^\n]*)/.exec(text)?.[1] ?? "";
+if (firstResult.trim() !== "BROWSE-ROW 249") bad.push("U5 the newest record is not first in a listing over sqlite and a local document: " + text.slice(0, 600));
+fs.rmSync(root5, { recursive: true, force: true });
+
 // U4. Who gets the tools.
 const cfg = { routing: { mode: "pi-session" }, memory: { vectorStore: "sqlite-vec" } };
 const names = (input) => memoryToolsForTurn({ config: cfg, agentId: "default", ...input }).map((t) => t.name).sort().join(",");
@@ -146,6 +166,7 @@ for (const [label, input] of [["non-owner", { audience: "non_owner" }], ["tenant
   if (names(input)) bad.push(`U4 ${label} got memory tools: ${names(input)}`);
 }
 if (memoryToolsForTurn({ config: { ...cfg, routing: { mode: "pi" } }, audience: "owner", agentId: "default" }).length) bad.push("U4 another routing mode got memory tools");
+if (memoryToolsForTurn({ config: { ...cfg, routing: { mode: "pi-session", pi: { noExtensions: true } } }, audience: "owner", agentId: "default" }).length) bad.push("U4 routing.pi.noExtensions still gave the owner memory tools");
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
@@ -263,6 +284,11 @@ out = await owner({ query: "ORCHID-7781", kind: "lesson" });
 if (!out.includes("no lesson records") || /bluebird|marigold/.test(out)) bad.push("G3 kind lesson is not a clear empty result: " + out);
 out = await owner({ id: "orchid_fact.md" }, "mindstone_memory_read");
 if (!out.includes("marigold") || out.includes("FAKEMEMKEY")) bad.push("G3 read did not return the file masked: " + out);
+// Read opens only discovered memory documents: never a real file outside them, by absolute or ../ path.
+for (const [id, leak] of [[configPath, /"routing"|pi-session/], ["/etc/hosts", /localhost/], ["../mindstone/config.json", /"routing"|pi-session/], ["../../../../../../etc/hosts", /localhost/]]) {
+  out = await owner({ id }, "mindstone_memory_read");
+  if (!out.includes("No MindStone memory document matched") || leak.test(out)) bad.push(`G3 read of ${id} was not refused, or leaked the file: ` + out.slice(0, 300));
+}
 
 // G4.
 out = await owner({ kind: "conversation", since: "10 days ago", until: "10 days ago" });

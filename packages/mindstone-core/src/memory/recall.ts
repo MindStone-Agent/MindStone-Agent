@@ -72,6 +72,12 @@ function chunkFromDocument(document: MemoryDocument, ordinal: number): MemoryHit
   };
 }
 
+/** A hit's stored date in ms (the sqlite index's source date, else the document's own), 0 when it has none. */
+export function memoryHitStoredDateMs(hit: MemoryHit): number {
+  const stored = typeof hit.metadata?.sourceTimestamp === "string" ? hit.metadata.sourceTimestamp : hit.timestamp;
+  return (stored ? Date.parse(stored) : Number.NaN) || 0;
+}
+
 export class LocalMemoryRecallProvider implements MemoryRecallProvider {
   readonly id = "local";
   readonly #documents: MemoryDocument[];
@@ -99,7 +105,7 @@ export class LocalMemoryRecallProvider implements MemoryRecallProvider {
       if (filter.browse) {
         return candidates
           .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: 1 }))
-          .sort((a, b) => (Date.parse(b.timestamp ?? "") || 0) - (Date.parse(a.timestamp ?? "") || 0) || a.id.localeCompare(b.id))
+          .sort((a, b) => memoryHitStoredDateMs(b) - memoryHitStoredDateMs(a) || a.id.localeCompare(b.id))
           .slice(0, limit);
       }
       return candidates
@@ -174,6 +180,12 @@ export class CombinedMemoryRecallProvider implements MemoryRecallProvider {
     const limit = query.limit ?? DEFAULT_MAX_RESULTS;
     const results = (await Promise.all(this.#providers.map((provider) => provider.search(query)))).flat();
     const byScore = (a: MemoryHit, b: MemoryHit) => b.score - a.score || a.chunkId.localeCompare(b.chunkId);
+    // The memory search tool's listing (#120): every score is the same, so the cut is by stored date,
+    // newest first; by score it would fall by chunk id and could drop the newest records.
+    if (query.search?.browse) {
+      const byDate = (a: MemoryHit, b: MemoryHit) => memoryHitStoredDateMs(b) - memoryHitStoredDateMs(a) || a.chunkId.localeCompare(b.chunkId);
+      return results.sort(byDate).slice(0, limit);
+    }
     // Quota hits first: when a source's two copies carry the same text, the
     // repeat check keeps the first one it sees.
     return [
