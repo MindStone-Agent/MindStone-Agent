@@ -9,6 +9,7 @@
 #   5. Every form of the image note compares the same; the transcript holds no image data.
 #   6. A regenerate after an image turn, and of the image turn, is taken back, for a model that reads
 #      images and for a described image.
+#   7. The stateless pi route reads images the same way.
 # Binds gateway port base+37; stubs pick free ports. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,10 +79,10 @@ const png = (data = PNG) => ({ type: "image_url", image_url: { url: `data:image/
 const bodies = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
 const seen = { seer: () => bodies(process.env.SEER_BODIES), plain: () => bodies(process.env.PLAIN_BODIES) };
 // The same as the shell's config(): the gateway reads its config on every turn.
-const config = (defaultModel, visionModel = "") => {
+const config = (defaultModel, visionModel = "", mode = "pi-session") => {
   const p = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
   const c = JSON.parse(fs.readFileSync(p, "utf8"));
-  c.routing = { ...c.routing, defaultModel };
+  c.routing = { ...c.routing, mode, defaultModel };
   if (visionModel) c.routing.visionModel = visionModel;
   else delete c.routing.visionModel;
   fs.writeFileSync(p, JSON.stringify(c, null, 2));
@@ -200,6 +201,16 @@ for (const [label, defaultModel, visionModel] of [["a model that reads images", 
   if (sent.filter((m) => m.text.includes("What is in this one?")).length !== 1) fail(`6: ${label}: the image turn is in the model's request more than once`);
   if (sent.some((m) => m.text.includes("And the second question?"))) fail(`6: ${label}: the taken-back turn is still in the model's request`);
 }
+
+// 7. The stateless pi route reads images the same way.
+config("seer/stub-model", "", "pi");
+await chat("v7a", [{ type: "text", text: "Stateless, what is this?" }, png()]);
+users = userMessages(seen.seer().at(-1));
+if (users.at(-1).images.length !== 1 || !users.at(-1).text.includes("Stateless, what is this?")) fail("7: the pi route did not give a model that reads images the image: " + JSON.stringify(users.at(-1)).slice(0, 300));
+config("plain/stub-model", "seer/stub-model", "pi");
+await chat("v7b", [{ type: "text", text: "Stateless, and this?" }, png()]);
+users = userMessages(seen.plain().at(-1));
+if (users.at(-1).images.length > 0 || !users.at(-1).text.includes("described it: SEER-SAW")) fail("7: the pi route did not pass the vision model's description: " + users.at(-1).text.slice(0, 300));
 
 // 5. Every note form compares the same as the stored one; the transcript holds no image data.
 const { conversationTextHash } = await import(`${process.cwd()}/packages/mindstone-gateway/dist/console-conversation-path.js`);
