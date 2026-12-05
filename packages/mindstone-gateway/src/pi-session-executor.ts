@@ -1,4 +1,5 @@
 import { createMindStoneToolsStatementExtension } from "./pi-tools-statement-extension.js";
+import { comparableText } from "./console-conversation-path.js";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -848,7 +849,8 @@ export type PiSessionRewindRequest = {
 
 /** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
 export function piSessionUserTextHash(text: string): string {
-  return createHash("sha256").update(text.trim()).digest("hex");
+  // The same comparison as the conversation's path (#278): attachment notes don't count.
+  return createHash("sha256").update(comparableText(text)).digest("hex");
 }
 
 type PiSessionBranchEntry = { id?: unknown; parentId?: unknown; type?: unknown; message?: { role?: unknown; content?: unknown } };

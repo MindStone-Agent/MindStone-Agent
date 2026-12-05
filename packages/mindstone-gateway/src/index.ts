@@ -32,7 +32,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PiSessionModelCallFailedError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -1086,6 +1086,34 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
 }
 
 /**
+ * How much of a conversation a client may send per request, in its own token count (#284). The
+ * gateway keeps the whole conversation in its session and compacts it there; from each request it
+ * takes only the new turn. So a client's context budget for a MindStone model is room to send, not
+ * the model's window. It has to be large because a client's estimate can be far above the model's
+ * count: the Console counts any text over 4 KB at one token per byte (a 145,000-character paste is
+ * 145,000 "tokens", about 36,000 real ones), and with a budget near the model's window it summarizes
+ * the conversation and drops that message. The request body is still capped at 32 MiB; a single
+ * message too large for the model fails at the model, with its error shown.
+ */
+export const CLIENT_CONTEXT_TOKENS = 1_000_000;
+
+/**
+ * The model list with each model's context size (#284): `context_length` (CLIENT_CONTEXT_TOKENS for
+ * every model, see above) and `pricing` at zero. An OpenAI-compatible client such as the Console
+ * builds its token budget from these two only when every model has both; without them the Console
+ * guessed 32,000 tokens.
+ */
+export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience): unknown {
+  const list = openAiModels(config, audience) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
+  for (const entry of list.data) {
+    entry.context_length = CLIENT_CONTEXT_TOKENS;
+    entry.pricing = { prompt: "0", completion: "0" };
+  }
+  return list;
+}
+
+
+/**
  * Conversation titles (#205). A client such as the Console asks for a title
  * with this model id. The gateway answers with one short completion from the
  * routing model and stores nothing: no transcript entry, no identity
@@ -1631,17 +1659,12 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
 }
 
 /**
- * What an image in a message reads as until the gateway reads images (#228): a fixed note, so a turn
- * that is only an image is still a turn, the model can say it can't see it, and the same message
- * reads the same every time it is sent again (the Console resends earlier images with every turn).
+ * What an attachment in a message reads as until the gateway reads it (#228): a fixed note, one for
+ * an image and one for any other file (a PDF the Console sends as a `file` part, audio). A turn that
+ * is only an attachment is still a turn, the model can say it can't read it, and a message compares
+ * the same with or without its attachment (see `comparableText`).
  */
-export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
-
-/**
- * What any other attachment reads as (a file such as a PDF, audio): the same idea as the image note.
- * The Console sends a PDF as a `file` part holding its base64.
- */
-export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+export { IMAGE_NOT_READ_NOTE, ATTACHMENT_NOT_READ_NOTE };
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
 /** Parts that are neither the message's text nor an attachment: dropped (a refusal reads as its own text). */
@@ -6961,7 +6984,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, openAiModels(loadedConfig.config, requestAudience(req)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req)));
     return;
   }
 

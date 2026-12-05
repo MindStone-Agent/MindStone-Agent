@@ -28,9 +28,25 @@ export type ConversationPathEntry = { role: "user" | "assistant"; hash: string }
 /** The most entries kept for one conversation; a longer one keeps its newest part and is then never matched from its start. */
 const MAX_PATH_ENTRIES = 4000;
 
-/** What stands for a message: a sha256 of its trimmed text. */
+/**
+ * What an attachment reads as until the gateway reads it (#278, #228): an image, any other file.
+ * They live here so the conversation's path and the session hash a message the same way.
+ */
+export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
+export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+
+/**
+ * A message's text as it is compared: without the attachment notes, trimmed. A client may send a
+ * message with its attachment once and without it later (the Console with resendFiles off resends
+ * only the text), so a message must compare the same either way.
+ */
+export function comparableText(text: string): string {
+  return text.split(IMAGE_NOT_READ_NOTE).join("").split(ATTACHMENT_NOT_READ_NOTE).join("").trim();
+}
+
+/** What stands for a message: a sha256 of its comparable text (no attachment notes, trimmed). */
 export function conversationTextHash(text: string): string {
-  return createHash("sha256").update(text.trim()).digest("hex");
+  return createHash("sha256").update(comparableText(text)).digest("hex");
 }
 
 export function conversationPathFile(dataDir: string, sessionKey: string): string {
