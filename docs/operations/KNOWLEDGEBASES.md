@@ -23,6 +23,8 @@ meaning (#125 §5, see "Embedded vectors" below).
   Every entry preserves source metadata and a citation:
   `{ entryId, sourceId, sourcePath, sourceTitle, section, citation, summary, text, sourceMtimeMs }`
   where `citation` reads like `guides/segmentation.md § Firewall placement`.
+  A document uploaded through the admin API is indexed another way, as parts
+  that hold all of its text: see "Uploaded documents" below.
 - `mindstone kb status [id] [--json]` reports per-source state via mtime:
   `indexed` / `stale` (edited after ingest) / `unindexed` (new source) /
   `missing` (indexed but the file is gone). Re-run ingest to reconcile.
@@ -37,8 +39,10 @@ meaning (#125 §5, see "Embedded vectors" below).
 mindstone kb search <id> "<query>" [--limit N] [--json]
 ```
 
-Lexical scoring over indexed entries (same word-overlap scorer family as local
-memory recall); each hit carries its citation and summary.
+Scoring by words over indexed entries, by the knowledge bases' own word rule
+(see "Matching by words" under "Uploading documents" below; memory recall
+keeps its own); each hit carries its citation and summary. Parts of an
+uploaded document that has been removed are left out at once.
 
 ## Auto Recall participation
 
@@ -46,7 +50,10 @@ When a KB is indexed, each source contributes one **summary + pointer**
 document (memory kind `kb`) to the automatic recall used by
 chat and Gateway routes — the document carries the per-section citations and
 points at `mindstone kb search <id>` for full content. Full section bodies are
-never injected via Auto Recall.
+never injected via Auto Recall. The exception is a document uploaded through
+the admin API (#279): each of its parts is a recall document of its own, and a
+part that is recalled is put in the prompt whole (see "Uploaded documents"
+below).
 
 - Uses the same switch as the rest of automatic recall, `memory.autoRecall`, which is on unless set to `false` (#106). With `memory.vectorStore: "sqlite-vec"`, knowledge-base documents are searched next to the recall index.
 - Opt out with `knowledgebases: { recall: { enabled: false } }`.
@@ -183,7 +190,10 @@ alike.
   for each, the best KB source and the best memory hit always go in, even past the budget (by up to one KB
   source, about 650 tokens at 5 sections); other KB sources take up to half
   of what is left, memory and word-match hits fill the rest in their order,
-  and a KB source left out gets any budget memory didn't use.
+  and a KB source left out gets any budget memory didn't use. Parts of
+  uploaded documents found by words can hold slots of the same kind (#279,
+  "What recall shows" below): with the default settings at most 4 for
+  knowledge bases in all, found by meaning and by words together.
 - **Word match still runs** for every KB source, so an exact term (an error
   code, a part number) is found as before. A source found both ways is shown
   once, as its meaning copy when that takes a quota slot.
@@ -202,6 +212,359 @@ alike.
   advanced-settings permission.
 - A private KB's `vectors.json` must not be a link, like its other files.
 - `mindstone kb search` is still word match.
+
+## Uploaded documents (#279)
+
+An admin can add a document to a persona's private knowledge base through the
+admin API, without touching the host. The Console's page for it is a separate
+change in the Console's repository. One shared knowledge base, `documents`,
+takes uploads the same way: see "The agent's own documents" below. Every other
+shared collection under `<dataDir>/knowledgebases/` is not covered: its
+documents are still placed on the host.
+
+- **What is accepted.** One document a request, as JSON:
+  `{ "kind": "document", "title": "<the file's name>", "content": "<its text>" }`
+  to `POST /admin/personas/<id>/knowledgebases/<kb>/sources`. The name must
+  end in `.md` or `.txt` (in any case); any other name is refused with `415`
+  and a message that names the two types. The gateway does not inspect the
+  text beyond refusing a NUL character and text that is not valid UTF-8
+  (`400` `not_text`), and an empty file (`400` `empty_document`).
+- **Limits.** 5 MiB of text a document (`413` `too_large`), in a request of
+  at most 12 MiB (`413` `request_too_large`, refused from the declared length
+  or while the body is read, so the rest is never kept). A KB holds at most
+  200 documents (`409` `too_many_documents`) and 5 MiB of them
+  (`409` `knowledgebase_full`), so one document of the largest size fills a
+  KB; every markdown file under `sources/` counts, however it got there. A
+  part of an uploaded document is at most 1,500 characters (`maxPartChars`),
+  and uploaded documents are indexed while the KB's index holds fewer than
+  7,000 entries (`maxParts`). The same
+  limits come back from the list route as `limits`, so a page can state
+  them. The per-KB limits exist because `index.json` holds the text of every
+  part and each turn that recalls reads it and matches every part against
+  the question: on the development machine that took about 90 ms for a KB
+  of 5 MiB (4,700 parts), measured in the smoke. The earlier limit of
+  20 MiB a KB is lowered to 5 MiB for that reason.
+- **How it is stored.** In the KB's `sources/` as
+  `doc-<time>-<random>.md`, a name the gateway makes; no part of the request
+  is used as a file name or a path. The file is created exclusively. A
+  `.txt` file is stored as markdown like any other. The file starts with a
+  short header the gateway writes (`mindstone-upload: 1`, the title, the
+  type, the time), and the text follows as it was sent, without a byte
+  order mark at its start (the size is counted without it). A `sources`
+  folder that is a link, or that is not a folder inside the KB, is refused
+  (`422`), like any other link in a private KB.
+- **The title.** The file's name is kept as the document's title: the last
+  part of a path only, on one line, with zero-width and bidirectional
+  formatting characters removed and control characters turned into spaces,
+  at most 120 characters with the extension kept. Citations and recall text show this title, never the
+  generated name. A title read back from a stored header is cleaned the same
+  way, so a header edited on the host cannot put such characters in the list
+  or the prompt; a header whose title is not a `.md` or `.txt` file name is
+  not taken as an upload's header. A second document with a title already in the KB (compared
+  without case) is refused (`409` `document_exists`); remove the first to
+  replace it.
+- **Indexing.** After an upload or a removal the gateway indexes the KB
+  again in the background, the same ingest the ingest route runs, embedding
+  included. It waits until nothing has changed for 1.5 seconds (10 seconds
+  at most after the first change), and changes that arrive while a run is
+  going share one more run after it. A run takes one of the gateway's two
+  ingest slots, so the ingest route answers `409` `ingest_running` for that
+  KB meanwhile. If the KB has URL sources, the run fetches them under the
+  ingest route's rules, and needs the advanced-settings permission to be
+  granted at that moment; without it the documents are stored and the state
+  says why.
+- **The list and the index state.**
+  `GET /admin/personas/<id>/knowledgebases/<kb>/sources` returns `documents`
+  (`id`, `title`, `size` in bytes of the document's own text, `addedAt`,
+  `uploaded`, and `parts`, the index entries the document has now: 0 while
+  it is not indexed), `index` and `limits`. `index.entryCount` is the number
+  of index entries: one for each part of an uploaded document, one for each
+  section of any other source. `index.state` is `indexing` while a run
+  is waiting or going, `ready`, or `error`, with `message` in plain words and
+  no host path. `error` covers a failed run, documents the index does not
+  hold as they are now (pasted text not ingested yet, a file changed on the
+  host), and a KB past its limit of entries (below). A KB whose documents
+  are all indexed but which has no usable vectors is `ready` with a
+  `message`: with no embedding provider set up, or one that is set up and
+  failed, the documents are stored and found by matching words, nothing is
+  wrong with them, and the message says that matching by meaning is missing
+  and why. So `message` can come with `ready` as well as with `error`.
+  Files that were put under `sources/`
+  another way (on the host, or as pasted text) are listed with
+  `uploaded: false`, their path as title and their last change as `addedAt`.
+  A pending run is kept in memory only. After a gateway restart before it
+  ran, the list finds the uploaded documents the index does not hold (or
+  holds from before a change, or still holds after a removal), queues the
+  run and answers `indexing`; nothing more has to be uploaded. The list
+  does this for uploaded documents only: pasted text, URL sources and files
+  placed on the host wait for the ingest route, or the next upload or
+  removal, as before. It queues at most one such run in five minutes for a
+  KB, and none within five minutes of a run that failed, so a KB that
+  cannot be indexed is not indexed again by every poll: the state stays
+  `error` with the reason until the next upload, removal, ingest, or that
+  wait. An upload or a removal always queues a run, inside those five
+  minutes too. When a run fails for a reason that is not shown (it may name
+  a path on the host), the message says how to try again and where the
+  reason is: "Indexing failed. Ingest again; if it keeps failing, the
+  gateway log has the reason." for a persona's KB, and "Indexing failed.
+  Add or remove a document to try again; if it keeps failing, the gateway
+  log has the reason." for the agent's own documents. Until someone asks for the list of a private KB after a restart,
+  its pending document is not indexed. The older `sources.text` list in
+  the same answer names every markdown file directly under `sources/`, so it
+  shows an uploaded document by its generated id.
+- **Removing.** `DELETE /admin/personas/<id>/knowledgebases/<kb>/sources/<document id>`
+  removes a document this route stored, and the KB is indexed again. A file
+  that was not uploaded is refused (`409` `not_uploaded`): remove it on the
+  host. A removed document stops being recalled and searched at once: its
+  parts stay in `index.json` until the background run has made the index
+  again (seconds, longer when both ingest slots are busy), and recall and
+  `kb search` leave out the parts of an uploaded document whose stored file
+  is gone. When the last document goes and the KB has no URL sources, its
+  `index.json` and `vectors.json` are removed by that run too. What a
+  removal does not take back is under "Not covered" below.
+- **Who may call.** The admin API's usual gate: the service token, the admin
+  credential and the admin role, with the user id on writes. No
+  advanced-settings permission is needed, as for pasted text. Each upload
+  and removal is audited with the document id and its size, and each
+  background run with its entry count; the audit log never holds the text,
+  the title or a host path.
+- **How a document is indexed.** As parts: passages that follow one another
+  and together hold all of the document's text. Paragraphs (text between
+  blank lines) are kept whole and gathered into a part while they fit in
+  1,500 characters. A paragraph longer than that is cut after a sentence or
+  a line break, else after a word, else at 1,500 characters. In a `.md`
+  document a heading line (`#` to `######`, outside a fenced code block)
+  starts a new part and stays its first line, and every part records the
+  nearest heading above it; a `#` heading that is the document's first
+  heading is taken as its title and is not recorded as a part's heading. A
+  `.txt` document has no headings. Parts do not overlap. Each part is one
+  index entry with `part` and `parts` (its place and the document's count),
+  and is embedded whole. The document's own front matter and first heading
+  are part of its text, not removed. Files placed on the host, pasted text
+  and URL sources are indexed by `##` section exactly as before.
+- **Matching by words.** The rule for knowledge bases, for the question and
+  the text alike (memory and chat recall keep their own). Text is
+  lower-cased without regard to the host's locale and split on anything that
+  is not a letter, a combining mark, a number, `_` or `+`, in any script; a
+  hyphen separates words. A word counts when it has 3 characters or more, or
+  holds a digit (`10`, `7`, `q3`). A run of Chinese, Japanese, Korean, Thai,
+  Lao, Khmer or Burmese writing counts as its pairs of neighbouring
+  characters, found anywhere in the text. A short list of common English
+  words (the, of, is, what, how, about, who, tell, can, have, would and the like) does not
+  count, unless the question has no other word. A question counts at most
+  48 distinct words and 96 distinct pairs, and no word longer than 64
+  characters. Of a question with more, its first 24 distinct words and its
+  last 24 are kept (its first 48 pairs and its last 48), so a question asked
+  after a long pasted note, or before one, is still matched; what is between
+  them is not matched. Scoring a knowledge base at its limits for one
+  question took about 40 milliseconds for a short question and up to about
+  200 milliseconds for one at the cap, in the smoke's unit checks, on one
+  development machine. A part's score is the share
+  of the question's counted words it holds, in its title, its heading and its text;
+  the `(part 3 of 12)` of its citation is not counted. Matching is literal,
+  the same word and not a synonym ("vacation" does not find "paid leave"
+  unless other words match), with one exception for plurals: a counted word
+  of four or more letters, a to z only, that is not found as asked is
+  looked for in its simple plural or singular form (a trailing `s`; `es`
+  after s, x, z, ch or sh; `y` and `ies`), and found that way it counts as
+  half a word. So "password" finds "Passwords" and "orders" finds "order",
+  for half; "restarts" finds "restart" the same way. No other form is
+  tried: "report" does not find "reporting", and a word of three letters,
+  one with a digit, or one in another alphabet is matched as asked only.
+  Sources indexed by section (files placed on
+  the host, pasted text, URLs) are matched by the same rule, over the text
+  recall shows for them; their index entries are unchanged.
+- **What recall shows.** Every part is matched against the question, by
+  words and, when the KB has vectors, by meaning. A part that is recalled is
+  put in the prompt whole, under the same two header lines as any KB source
+  (the first ends in `source: <title>`), as `- <citation>: <the part's text>`. The
+  citation is the title, then ` § <heading>` when the part is under a
+  heading, then ` (part 3 of 12)` when the document has more than one part.
+  So a fact anywhere in a long document can be recalled, and the model reads
+  the passage that holds it. A turn is given at most 3 parts of one document
+  found by words and 2 found by meaning, so a long document with many
+  matching parts leaves room for other documents. Parts that match equally
+  well are ordered by how rare the words they hold are among the parts
+  searched that turn (a part that holds a word few parts hold comes before
+  one that holds a word many do), then by their place in the document. Some
+  parts found by words have slots of their own in the turn, as sources
+  found by meaning do: the parts that hold at least half of the question's
+  words, and the one part ranked first when it holds at least a quarter of
+  them. Without a slot, earlier chats that repeated the question's words
+  took every slot and the document was left out. A question made of common
+  words alone ("what is it") gives no part a slot: every part that holds
+  "what" would have one. With the default settings, knowledge bases hold at
+  most 4 slots of their own in a turn, found by meaning and by words
+  together: those found by meaning come first (up to
+  `knowledgebases.recall.maxResults`, 3 by default), and parts found by
+  words take what is left of the 4, at least one when a part earns it and
+  never more than `knowledgebases.recall.maxResults`. So with no embedding
+  provider up to 3 parts have slots. The 4 caps the slots knowledge bases
+  hold of their own, not their share of the turn: parts without a slot that
+  outscore memory can still take more. The 4 is fixed: it does not follow
+  `memory.recall.maxResults`, and with `knowledgebases.recall.maxResults`
+  set to 4 or more, sources found by meaning can hold that many and one
+  part found by words is added. A part found both ways takes one
+  slot. A part with no slot of its own (it holds under half of the
+  question's words and is not the first, or the 4 are taken) competes with
+  memory and chats on its score: it can still be recalled, and it can be
+  left out when chat history matches the question better. Recalled parts share the
+  turn's recall budget with memory (`memory.recall.maxPromptTokens`, 2,500
+  tokens unless set): a part goes in whole or not at all, so with the
+  default budget a turn holds about five parts of the largest size, fewer
+  when memory is recalled too.
+- **A KB past its limit of entries.** One document of 5 MiB without
+  headings makes fewer than 7,000 parts (prose made about 4,700 in the
+  smoke), so the limit is reached by documents with many short sections
+  under headings, by many documents that alternate very short and very long
+  paragraphs, or beside host-placed files with many sections. Then entries
+  of host-placed files and URL sources are all kept and count toward the
+  limit, uploaded documents are indexed oldest first while there is room,
+  and the rest is not indexed. Nothing is left out without a word: `index.state` is
+  `error`, `index.message` names the documents that are not indexed whole
+  and how many parts of each are (`"Sections.md" (6,999 of 7,500 parts
+  indexed)`), and `index.partial` holds the same as data. The parts that are
+  not indexed are not recalled. Removing a document, or moving some to
+  another KB, clears it.
+- **Embedding time.** The background run after an upload or a removal gives
+  the embedding pass 600 seconds (the ingest route and `kb ingest` keep
+  their 120). A KB at the limit is 7,000 entries, 875 requests of 8: an
+  embedder that cannot do that in the time leaves the KB without vectors:
+  the state is `ready`, and the message says the documents are found by
+  matching words only. After a switch of embedding model, the gateway's own
+  re-embed takes a KB of at most 512 entries; a larger one is found by
+  words until it is ingested again, and the state says so.
+- **Not covered.** Matching by words is literal: the same words, not
+  synonyms and, apart from the simple plural rule above, not other forms of
+  a word ("counted" does not find "count"). A question the documents do not
+  answer can still be given one part when it shares an uncommon word with a
+  document, and the plural rule can match unrelated words for half ("news"
+  finds "new", "goods" finds "good"). A document made of long runs of one
+  character, or of rare Chinese, Japanese or Korean characters, can make a
+  question at the cap take up to about 3 seconds on a knowledge base at its
+  limits. A question in another language
+  than the document finds it by words only when the words themselves match;
+  the common-word list is English only, and Japanese or Chinese questions
+  match by pairs of characters, which is coarser than words. An embedding
+  provider adds matching by meaning. Parts compete for the turn's recall
+  budget: a turn holds a few parts, not a whole long document. An earlier
+  answer that quoted a document stays in the chat history, and can be
+  recalled from there after the document is removed. A fact that needs two
+  passages far apart is recalled only if both parts are recalled. A sentence longer than 1,500 characters is cut
+  mid-sentence. Tables and lists are split like any text, between lines when
+  they are longer than a part. `mindstone kb search` prints the first 400
+  characters of a part's first paragraph, not the part. The index is a file
+  read on each recalling turn, which is what keeps a KB at 5 MiB. PDF and
+  Word files. Pasting text as a document (the
+  older `{ "kind": "text" }` source, 60,000 characters under a name the
+  caller picks, is unchanged and is not indexed until an ingest; its limit
+  of 100 sources a KB counts uploaded documents too). Shared
+  collections other than `documents`. Removing files that were not uploaded.
+  There are no CLI commands for uploads.
+
+Checked in `scripts/smoke-kb-upload.sh` (`npm run smoke:kb-upload`).
+
+## The agent's own documents (#279)
+
+The same upload also fills one shared knowledge base, so an owner can give
+the agent a document without making a persona first. Its id is `documents`
+and its name is "Documents". The Console's Documents page uses it.
+
+- **What it is.** An ordinary shared knowledge base: the folder `documents`
+  in the knowledge bases folder (`knowledgebases.dir`, by default
+  `<dataDir>/knowledgebases`), with a `kb.json`, a `sources/` folder and the
+  generated `index.json` and `vectors.json`. Nothing about it is special on
+  disk, so the knowledge base list, recall and `mindstone kb` treat it like
+  any other shared one.
+- **How it is made.** By the first upload that is accepted. There is no
+  route that creates it empty, and the list route never creates anything:
+  before the first upload it answers `exists: false` with no documents. The
+  first upload makes the knowledge bases folder if it is missing, writes a
+  `kb.json` (`id` `documents`, `name` `Documents`, `version` `1`) and an
+  empty `sources/` in a staging folder beside its place, stores the document
+  there and then moves the folder into place. Staging folders older than
+  five minutes, left by a gateway that stopped in between, are removed then
+  (real folders under the exact staging name only, never through a link). A first upload that is refused
+  (another file type, too large, empty) leaves no knowledge base behind. The
+  folder is made for the gateway's own user only (mode `0700`), as a private
+  knowledge base's folder is.
+- **The routes.** `GET /admin/knowledgebases/documents/sources`,
+  `POST /admin/knowledgebases/documents/sources` with
+  `{ "kind": "document", "title", "content" }`, and
+  `DELETE /admin/knowledgebases/documents/sources/<document id>`. They answer
+  as the private routes above do, with the same refusals, limits, index
+  states, parts and background indexing, because they run the same code. The
+  list also says `exists`. Only `kind: "document"` is taken: pasted text and
+  URL sources are refused (`400` `unsupported_kind`). Only the id `documents`
+  is served: the same paths under any other id are a `404`.
+- **Who may call.** The same gate as the private routes: the service token,
+  the admin credential and the admin role, with the user id on writes, and no
+  advanced-settings permission. The audit log names these actions
+  `kb_document_added`, `kb_document_removed`, `kb_reindexed` and
+  `kb_reindex_failed`, with the knowledge base and no persona, and never the
+  text, the title or a host path.
+- **Who recalls it.** Whoever recalls shared knowledge bases; the upload
+  routes change nothing about that.
+  - The owner's turns with no persona active: yes, from the first turn after
+    the index is ready. Shared knowledge bases are found on disk each turn,
+    so no restart and no config change is needed, and
+    `knowledgebases.recall.enabled` is on unless the config turns it off.
+  - A regular Console user's chat: no. Only the owner's turns and App Engine
+    runs recall anything.
+  - Conversations the agent answers for apps run through it
+    (`POST /agents/<id>/runs`): yes. A shared knowledge base carries no
+    scope, so a run with an app, tenant or user scope is given these
+    documents under every `memoryScope` except `none`, as it is given any
+    other shared knowledge base. Do not upload here what such an app's users
+    must not read.
+  - A persona that lists knowledge bases is given only the ones it lists, so
+    it recalls these documents only if its list names `documents`. A persona
+    that lists none is given every shared knowledge base, this one included.
+  - With `knowledgebases.recall.enabled` set to `false`, or `memory.autoRecall`
+    set to `false`, nothing is recalled.
+- **Limits.** The same as a private knowledge base: 5 MiB of text a
+  document, 200 documents and 5 MiB in all, 7,000 index entries.
+- **Removing.** A document that was uploaded is removed by its id. When the
+  last one goes, the index and vectors are removed and the empty knowledge
+  base stays: the list then says `exists: true` with no documents.
+- **Its own files only.** Documents are written only when `documents` is a
+  real folder, named exactly `documents`, really inside the knowledge bases
+  folder, and neither it, its `kb.json`, its `index.json`, `vectors.json`,
+  `reembed.json` or `sources` folder, nor anything under `sources/`, is a
+  link. Otherwise all three routes answer `422` `invalid_knowledgebase` with
+  a plain message and no host path, and nothing is written. The background
+  index applies the same rule and writes the index whole before moving it
+  into place. Recall and `mindstone kb` read a shared knowledge base without
+  that rule, as before: they do not need it for what these routes write.
+- **A `documents` knowledge base made on the host.** If the folder is there
+  already with its own `kb.json` and files, uploads go into it when it passes
+  the checks above. Its `kb.json` is left as it is, so its name is the one
+  the host gave it. Files placed by hand are listed with `uploaded: false`,
+  are indexed with the uploaded ones, and can't be removed here (`409`
+  `not_uploaded`). Refused with `422`: a `kb.json` that can't be read, and
+  one whose `id` is not `documents` (a `kb.json` with no `id` is fine, since
+  the folder's name is the id). An upload is also refused with `422` when the
+  `kb.json` declares external sources: a knowledge base that reads folders or
+  URLs is indexed on the host with `mindstone kb ingest documents`.
+- **The index state.** As for a private knowledge base, `ready` with a
+  message when only matching by meaning is missing. There is no ingest
+  route for this one, so its messages name what the Console offers: "Add or
+  remove a document" to index or embed it again, and for a knowledge base
+  past its limit of parts "Remove a document, or merge its short sections so
+  it makes fewer parts." After a restart before a pending run, the gateway
+  queues the run for uploaded documents when it starts, and the list does
+  the same when it is asked. For a file placed or changed on the host that
+  was not uploaded, the next upload or removal indexes it, and so does
+  `mindstone kb ingest documents`.
+- **The CLI.** `mindstone kb list`, `status`, `search` and `ingest` work on
+  it as on any shared knowledge base. `mindstone kb search documents "<query>"`
+  prints, for a part, its citation and the first 400 characters of the part's
+  first paragraph; `--json` holds the part's whole text.
+- **Not covered.** Any other shared knowledge base: those are still made and
+  filled on the host, and these routes do not touch them. Creating a shared
+  knowledge base under another id. Pasted text and URL sources here.
+
+Checked in sections 7 and 8 of `scripts/smoke-kb-upload.sh`.
 
 ## External sources (#23)
 
