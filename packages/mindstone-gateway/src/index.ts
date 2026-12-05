@@ -1497,7 +1497,7 @@ function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, a
 let recallIndexTail: Promise<void> = Promise.resolve();
 let recallIndexFailedAt = 0;
 
-/** Waits before retrying a turn update that found the index locked (a rebuild running): seconds. */
+/** Waits before retrying a turn update that found the index locked (a rebuild running), in milliseconds (1, 3 and 10 s). */
 const RECALL_INDEX_BUSY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
 const isDatabaseBusy = (error: unknown) => /database is locked|SQLITE_BUSY/i.test(error instanceof Error ? error.message : String(error));
 
