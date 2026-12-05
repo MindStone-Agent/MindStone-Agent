@@ -158,6 +158,15 @@ function acquireGatewayChild(config: MindStoneConfig | undefined, signal?: Abort
   });
 }
 
+/**
+ * The session a child was delegated from (#304): its key up to the delegate marker, or the key itself.
+ * A child's sandbox tools work in this session's folder, so the child sees the files its parent made.
+ */
+export function delegateParentSessionKey(sessionKey: string): string {
+  const at = sessionKey.indexOf(DELEGATE_SESSION_MARKER);
+  return at > 0 ? sessionKey.slice(0, at) : sessionKey;
+}
+
 /** A child's own session: inside its parent's key, so it keeps the parent's user and scope. */
 export function delegateChildSessionKey(parentSessionKey: string, agentId: string, id = randomBytes(6).toString("hex")): string {
   return `${parentSessionKey}${DELEGATE_SESSION_MARKER}${id}-${agentId}`;
@@ -257,6 +266,7 @@ export function createDelegateTool(input: {
     description: [
       "Hand a task to another agent, or to yourself with a fresh context, and get its reply.",
       "The agent works on the task alone, with only what you write in the task, and answers once; it cannot ask you questions or delegate further.",
+      "It can't see this conversation or files attached to it: put the text it needs in the task. It works in the same working folder as you, so it can use files you made there (name them in the task); when delegating in parallel, give each task its own file names, since they share the folder.",
       "Write the whole task: what to do, what to return, and anything it needs to know.",
       `Several calls in one message run at the same time (at most ${input.limits.maxConcurrent} at once, ${input.limits.maxPerTurn} per turn).`,
       `Agents: ${listing}.`,

@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
-import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateToolNote } from "./delegate.js";
+import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
@@ -1520,7 +1520,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // Sandbox mode: this turn's tools, in the conversation's folder in the sandbox. A token or URL
       // that is wrong refuses the turn here; nothing runs on the gateway instead.
       const sandboxTools: PiToolDefinition[] | undefined = this.#sandbox
-        ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: request.sessionKey })
+        // A delegated child works in its parent's folder (#304), so it sees the files the parent made.
+        ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: delegateParentSessionKey(request.sessionKey) })
         : undefined;
       // Tools the gateway adds for this turn (#177: delegate), as a function in the metadata.
       const turnToolsHolder = request.metadata?.[DELEGATE_TOOLS_METADATA_KEY];
