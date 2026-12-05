@@ -15,6 +15,8 @@
 #   5. Approving from the Console needs the advanced-settings permission; then the config and the
 #      allow-list file the egress proxy reads have the domain at once, and the next turn is told.
 #      A rejected card changes nothing. The card's detail carries the domain and reason.
+#   6. The CLI on the gateway host approves the same way, audits the domain and who approved, and the
+#      gateway's sync hands it to the proxy.
 # Binds gateway port base+62; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -281,6 +283,19 @@ if (!second) fail("5: a new card for pypi.org should be proposed once it was rem
 res = await admin("POST", `/admin/approvals/${second.id}/reject`, {});
 if (res.status !== 200) fail("5: the reject failed: " + JSON.stringify(res));
 if ((readConfig().sandbox.egress.allow ?? []).length !== 0) fail("5: a rejected card must not add the domain");
+// The CLI on the gateway host approves the same way: the config, then the allow-list (by the sync).
+await chat("admin", "n6", "Q-NETWORK-NPM");
+const npmCard = egressCards().find((c) => c.status === "pending" && c.egress?.domain === "registry.npmjs.org");
+if (!npmCard) fail("6: no pending card for registry.npmjs.org");
+const { execFileSync } = await import("node:child_process");
+const cliOut = execFileSync(process.execPath, [`${process.cwd()}/packages/mindstone-cli/dist/index.js`, "approvals", "approve", npmCard.id, "--yes"], { env: { ...process.env, USER: "smoke-host" }, encoding: "utf8" });
+if (!cliOut.includes("the sandbox may now reach registry.npmjs.org")) fail("6: the CLI approve didn't say what it did: " + cliOut);
+if (!readConfig().sandbox.egress.allow.includes("registry.npmjs.org")) fail("6: the CLI approve didn't add the domain to the config: " + JSON.stringify(readConfig().sandbox));
+const decided = fs.readdirSync(`${root}/mindstone/transcripts`).flatMap((n) => fs.readFileSync(`${root}/mindstone/transcripts/${n}`, "utf8").trim().split("\n").map((l) => JSON.parse(l))).filter((e) => e.metadata?.event === "approval_decided" && e.metadata?.approvalId === npmCard.id);
+if (decided.length !== 1 || decided[0].metadata.domain !== "registry.npmjs.org" || decided[0].metadata.decidedBy !== "smoke-host" || decided[0].text.includes("npm packages")) fail("6: the CLI's audit event should name the domain and who approved, never the reason: " + JSON.stringify(decided));
+let synced = false;
+for (let i = 0; i < 20 && !synced; i += 1) { await new Promise((r) => setTimeout(r, 300)); synced = JSON.parse(fs.readFileSync(process.env.MINDSTONE_EGRESS_ALLOW_FILE, "utf8")).allow.includes("registry.npmjs.org"); }
+if (!synced) fail("6: the gateway's sync didn't hand the CLI's approval to the proxy within 6 s");
 proxy.close(); upstream.close();
 console.log("gateway network-proposal checks passed");
 JS
