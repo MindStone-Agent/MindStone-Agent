@@ -70,7 +70,12 @@ export function memoryRecordDate(record: MemoryDatable, timeZone: string): Memor
   if (Number.isFinite(storedAt)) return { at: storedAt, source: "stored" };
   if (record.kind === "journal" && record.path) {
     const named = /(\d{4})-(\d{2})-(\d{2})/.exec(basename(record.path));
-    if (named) return { at: zoneDayStart(Number(named[1]), Number(named[2]), Number(named[3]), timeZone), source: "journal file name" };
+    const [year, month, day] = named ? [Number(named[1]), Number(named[2]), Number(named[3])] : [0, 0, 0];
+    // Only a real calendar date (2026-02-30 doesn't roll over to March); otherwise the file's change.
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (named && check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day) {
+      return { at: zoneDayStart(year, month, day, timeZone), source: "journal file name" };
+    }
   }
   if (record.path) {
     try {

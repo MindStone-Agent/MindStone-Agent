@@ -48,7 +48,7 @@ import path from "node:path";
 import {
   resolveMemoryDateRange, runMemorySearch, MEMORY_SEARCH_MAX_OUTPUT_CHARS,
   SqliteMemoryRecallProvider, backfillSqliteMemoryIndex, runtimePathsFromEnv, sqliteMemoryDatabasePath, transcriptPathForSession,
-  selectMemoryRecallProvider,
+  selectMemoryRecallProvider, memoryRecordDate,
 } from "./packages/mindstone-core/dist/index.js";
 import { memoryToolsForTurn } from "./packages/mindstone-gateway/dist/memory-tools.js";
 const bad = [];
@@ -90,7 +90,9 @@ for (const phrase of ["next week", "2026-02-30", "soon"]) {
 // U2. A provider that ignores every filter: the tool must apply them itself.
 const hit = (id, kind, text, extra = {}) => ({ id, chunkId: `${id}#0`, sourceId: id, ordinal: 0, kind, text, score: 0.9, ...extra });
 const fake = (hits) => ({ id: "fake", search: () => hits });
-const run = (params, hits) => runMemorySearch(params, { provider: () => fake(hits), documents: () => [], timeZone: "UTC", now: () => now }).then((r) => r.content[0].text);
+const run = (params, hits, windowFull = false) => runMemorySearch(params, { provider: () => windowFull ? fakeFull(hits) : fake(hits), documents: () => [], timeZone: "UTC", now: () => now }).then((r) => r.content[0].text);
+// A provider that reports a full window through the query, as the sqlite index does.
+const fakeFull = (hits) => ({ id: "fake", search: (q) => { if (q.search?.report) q.search.report.windowFull = true; return hits; } });
 const convo = (id, at, text, scope) => hit(id, "transcript", text, { metadata: { sessionKey: "agent:console:console:admin:conv-" + id, role: "user", sourceTimestamp: at, ...(scope ? { scope } : {}) } });
 const hits = [
   convo("lastweek", "2026-11-25T12:00:00Z", "U2-FACT from last week"),
@@ -115,7 +117,7 @@ if (/left out/.test(text)) bad.push("U2 a left-out line with nothing left out: "
 const big = Array.from({ length: 30 }, (_, i) => convo(`b${i}`, "2026-12-01T12:00:00Z", `U2-BIG ${i} ` + "words ".repeat(120)));
 text = await run({ query: "U2-BIG", limit: 20 }, big);
 if (!/more results? left out to keep this under 8000 characters/.test(text) || text.length > MEMORY_SEARCH_MAX_OUTPUT_CHARS) bad.push(`U2 the size budget (${text.length} chars): ` + text.slice(-300));
-text = await run({ query: "U2-FACT" }, hits.map((h) => ({ ...h, metadata: { ...h.metadata, candidateWindowFull: true } })));
+text = await run({ query: "U2-FACT" }, hits, true);
 if (!text.includes("search window")) bad.push("U2 a search that filled the window does not say so");
 text = await run({ query: "U2-FACT" }, hits);
 if (text.includes("search window")) bad.push("U2 the window line without the window filled");
@@ -130,13 +132,17 @@ const line = (i) => JSON.stringify({ id: `w${i}`, sessionKey: "agent:console:con
 fs.writeFileSync(path.join(paths3.transcriptDir, "window.jsonl"), Array.from({ length: 5001 }, (_, i) => line(i)).join("\n") + "\n");
 backfillSqliteMemoryIndex({ paths: paths3, config: { memory: { vectorStore: "sqlite-vec" } } });
 const sqlite = new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths3) });
-const filled = await sqlite.search({ text: "WINDOW-ROW", limit: 5, search: { kinds: ["transcript"] } });
-if (!filled.length || !filled.every((h) => h.metadata?.candidateWindowFull === true)) bad.push("U3 a search that filled the 5,000-row window is not marked");
+const report3 = {};
+const filled = await sqlite.search({ text: "WINDOW-ROW", limit: 5, search: { kinds: ["transcript"], report: report3 } });
+if (!filled.length || report3.windowFull !== true) bad.push("U3 a search that filled the 5,000-row window is not reported");
+const report3b = {};
+await sqlite.search({ text: "WINDOW-ROW", limit: 5, search: { kinds: ["journal"], report: report3b } });
+if (report3b.windowFull) bad.push("U3 a search that did not fill the window was reported full");
 if (filled.some((h) => h.metadata?.sourceTimestamp !== "2026-11-25T12:00:00.000Z")) bad.push("U3 hits lack their stored date");
 const narrow = await sqlite.search({ text: "WINDOW-ROW", limit: 5, search: { kinds: ["transcript"], since: "2026-12-01T00:00:00.000Z" } });
 if (narrow.length) bad.push("U3 the date filter let older rows through");
 const plain = await sqlite.search({ text: "WINDOW-ROW", limit: 5 });
-if (plain.some((h) => "sourceTimestamp" in (h.metadata ?? {}) || "candidateWindowFull" in (h.metadata ?? {}))) bad.push("U3 an auto-recall query got search-tool fields");
+if (plain.some((h) => "sourceTimestamp" in (h.metadata ?? {}))) bad.push("U3 an auto-recall query got search-tool fields");
 fs.rmSync(root3, { recursive: true, force: true });
 
 // U5. A listing over sqlite and a local document together, past the 200 candidates: the newest comes first.
@@ -195,6 +201,35 @@ for (const [label, provider] of Object.entries(providers6)) {
 const direct6 = await sqlite6().search({ text: "", limit: 10, search: { browse: true, since: "2026-11-09T00:00:00.000Z", until: "2026-11-11T00:00:00.000Z", timeZone: "UTC" } });
 if (direct6.some((h) => h.kind === "journal") || !direct6.some((h) => String(h.path).endsWith("probe_note.md")) || direct6.some((h) => h.kind === "transcript")) bad.push("U6 the sqlite provider did not date undated rows by the shared rule before its cut: " + direct6.map((h) => h.path ?? h.id).join(", "));
 fs.rmSync(root6, { recursive: true, force: true });
+
+// U7. The window line follows the window, not the rows that survive: more than 5,000 undated memory files
+// changed before the range (all dropped by the date rule) and one transcript in it.
+const root7 = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "mst-undated-"));
+const paths7 = runtimePathsFromEnv({ ...process.env, MINDSTONE_AGENT_RUNTIME_DIR: root7 });
+fs.mkdirSync(paths7.memoryDir, { recursive: true });
+const old7 = new Date("2026-11-10T12:00:00Z");
+for (let i = 0; i < 5005; i += 1) {
+  const file = path.join(paths7.memoryDir, `note_${String(i).padStart(4, "0")}.md`);
+  fs.writeFileSync(file, `# Note ${i}\n\nUNDATED-PROBE ${i}\n`);
+  fs.utimesSync(file, old7, old7);
+}
+fs.mkdirSync(paths7.transcriptDir, { recursive: true });
+fs.writeFileSync(path.join(paths7.transcriptDir, "t.jsonl"), JSON.stringify({ id: "u1", sessionKey: "agent:console:console:admin:conv-undated", agentId: "default", role: "user", text: "UNDATED-PROBE in range", timestamp: "2026-11-21T12:00:00.000Z", source: { substrate: "openai", channel: "openai-chat-completions", chatType: "internal" } }) + "\n");
+backfillSqliteMemoryIndex({ paths: paths7, config: { memory: { vectorStore: "sqlite-vec" } } });
+text = (await runMemorySearch({ since: "2026-11-20" }, { provider: () => new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths7) }), documents: () => [], timeZone: "UTC", now: () => now })).content[0].text;
+if (!text.includes("search window")) bad.push("U7 a full window of undated rows, all dropped by the date rule, gave no window line: " + text.slice(0, 400));
+fs.rmSync(root7, { recursive: true, force: true });
+
+// U8. A journal name that is no calendar date doesn't roll over: the file's change date is used.
+for (const name of ["2026-02-30.md", "2026-13-01.md"]) {
+  const date8 = memoryRecordDate({ kind: "journal", path: path.join(process.env.TMPDIR || os.tmpdir(), name) }, "UTC");
+  if (date8?.source === "journal file name") bad.push(`U8 ${name} was read as a file-name date: ${new Date(date8.at).toISOString()}`);
+}
+const real8 = path.join(process.env.TMPDIR || os.tmpdir(), "mst-2026-02-28.md");
+fs.writeFileSync(real8, "x");
+const ok8 = memoryRecordDate({ kind: "journal", path: real8 }, "UTC");
+if (ok8?.source !== "journal file name" || new Date(ok8.at).toISOString() !== "2026-02-28T00:00:00.000Z") bad.push("U8 control: a real file-name date was not read: " + JSON.stringify(ok8));
+fs.rmSync(real8, { force: true });
 
 // U4. Who gets the tools.
 const cfg = { routing: { mode: "pi-session" }, memory: { vectorStore: "sqlite-vec" } };

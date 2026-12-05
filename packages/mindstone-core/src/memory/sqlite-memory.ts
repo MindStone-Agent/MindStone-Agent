@@ -1382,7 +1382,8 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
       ...searchParams,
     ) as StoredChunk[];
     // A search that filled the window may have missed older chunks: the tool says so (#120).
-    if (search && rows.length >= MEMORY_RECALL_WINDOW_ROWS) for (const row of rows) (row as StoredChunk & { windowFull?: boolean }).windowFull = true;
+    // Reported apart from the rows, since the date rule below may drop every one of them.
+    if (search?.report && rows.length >= MEMORY_RECALL_WINDOW_ROWS) search.report.windowFull = true;
     db.close();
     // A row with no stored date (a journal, a memory file) passed the SQL date test; it is dated here by
     // the one rule the tool shows (record-date.ts), before any cut (#120).
@@ -1460,7 +1461,7 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
     // Only a memory search tool query selects the source's date (#120). It goes in the metadata, not in
     // `timestamp`, which SCRI ranking reads for recency: auto-recall's ranking is unchanged.
     const searchFields = row.source_timestamp !== undefined
-      ? { sourceTimestamp: row.source_timestamp ?? undefined, ...((row as StoredChunk & { windowFull?: boolean }).windowFull ? { candidateWindowFull: true } : {}) }
+      ? { sourceTimestamp: row.source_timestamp ?? undefined }
       : {};
     return {
       id: row.source_id,

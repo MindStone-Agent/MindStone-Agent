@@ -270,6 +270,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
     return textResult([...header, "", "No MindStone memory provider is available. Run memory backfill or add memory files first."].join("\n"), { ...details, hits: 0, shown: 0, provider: undefined });
   }
   const kinds = kind ? MEMORY_SEARCH_KIND_MAP[kind] : undefined;
+  const report: { windowFull?: boolean } = {};
   const raw = await provider.search({
     text: query,
     limit: MEMORY_SEARCH_CANDIDATES,
@@ -280,6 +281,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
       ...(until !== undefined ? { until: new Date(until).toISOString() } : {}),
       ...(query ? {} : { browse: true }),
       timeZone,
+      report,
     },
   });
   // Every hit is checked again here: a provider may not apply the filters (or apply only some).
@@ -320,7 +322,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
   const shown = sections.length;
   const leftOut = matched.length - shown;
   const atLeast = raw.length >= MEMORY_SEARCH_CANDIDATES;
-  const windowFull = raw.some((hit) => hit.metadata?.candidateWindowFull === true);
+  const windowFull = report.windowFull === true;
   const lines = [
     ...header,
     `Provider: ${provider.id}`,

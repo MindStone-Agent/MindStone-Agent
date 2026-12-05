@@ -52,6 +52,12 @@ export type MemorySearchFilter = {
   browse?: boolean;
   /** The zone a journal's file-name date is read in (record-date.ts); default UTC. */
   timeZone?: string;
+  /**
+   * Filled in by a provider: `windowFull` when the search read a full candidate window (the sqlite
+   * index's 5,000 rows), whichever rows then survive its filters. The same object reaches every
+   * provider of a combined search, so the signal carries through.
+   */
+  report?: { windowFull?: boolean };
 };
 
 export type MemoryRecallConfig = {
