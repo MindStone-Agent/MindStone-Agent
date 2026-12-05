@@ -1360,7 +1360,17 @@ MEMDIR="${TEMP_RUNTIME}/mindstone/memory"
 MV_OUTSIDE="${TEMP_RUNTIME}/mv-outside"
 MV_DB="${TEMP_RUNTIME}/mindstone/vectors/memory.sqlite"
 AUDIT="${TEMP_RUNTIME}/mindstone/admin/audit.jsonl"
-get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
+get() { curl -s --max-time 20 -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
+# For a read that must not hold the gateway: 2 s, and "000" when it took longer.
+mv_fast() { curl -s --max-time 2 -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1" || true; }
+mv_code() { curl -s --max-time 20 -o /dev/null -w '%{http_code}' "$@"; }
+# Every request in this section has a time limit, so a route that holds the gateway fails its case
+# instead of hanging the smoke. The tool's name is put together here so this line is not counted.
+MV_TOOL="cu""rl"
+if awk '/^# 9c\. /{on=1} /^# 10\. /{on=0} on' "${BASH_SOURCE[0]}" | grep -n "${MV_TOOL} " | grep -v -e '--max-time'; then echo "a request in the memory viewer section has no --max-time" >&2; exit 1; fi
+[[ "$(awk '/^# 9c\. /{on=1} /^# 10\. /{on=0} on' "${BASH_SOURCE[0]}" | grep -c "${MV_TOOL} ")" -ge 6 ]] || { echo "control: the time limit check found no requests to check" >&2; exit 1; }
+# The list is a scan of the folder kept for 5 s: a list that must see a change waits for the next scan.
+mv_next_scan() { sleep 5.5; }
 # Every body of these routes goes through this: no host path, nothing from outside the memory folder,
 # nothing from the recall index, no unmasked secret.
 MV_NEVER='MV-OUTSIDE-SENTINEL\|MV-HARD-SENTINEL\|MV-TRANSCRIPT-SENTINEL\|MV-TENANT-SENTINEL\|MVSECRET'
@@ -1408,13 +1418,47 @@ const at = (rel, seconds) => { const t = Date.now() / 1000 + seconds; fs.utimesS
 const w = (rel, text, seconds) => { const p = path.join(dir, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); at(rel, seconds); };
 w("mv-new.md", "# Newest\n", 3600);
 at("mv-notes.md", -100); at("mv-titled.md", -200); at("mv-plain.md", -300); at("mv-sub/deep.md", -400);
+const CUT = 256 * 1024, READ = CUT + 8 * 1024;
 // The 256 KiB cut falls inside a two-byte character.
-w("mv-big.md", "x" + "é".repeat(150000), -500);
+w("mv-big.md", "é ".repeat(100000), -500);
 // A secret that starts 10 bytes before the cut.
-w("mv-cut.md", "a".repeat(256 * 1024 - 11) + " sk" + "-MVSECRETcut000011112222333344 " + "b".repeat(20000), -600);
+w("mv-cut.md", "a".repeat(CUT - 11) + " sk" + "-MVSECRETcut000011112222333344 " + "b".repeat(20000), -600);
 w("mv-huge.md", "# Huge\nMV-HUGE-SENTINEL\n" + "h".repeat(5 * 1024 * 1024), -700);
 w("mv-empty.md", "", -800);
 w("mv-dir.md/inner.md", "# Inner\n", -900);
+// Long runs made of the first characters of a pattern, each exactly as long as one read takes in.
+w("mv-sk-run.md", ("sk" + "-").repeat(READ / 3), -910);
+w("mv-eyj-run.md", ("ey" + "J-").repeat(READ / 4), -920);
+// A key with "_" and "-" in its body, the other key shapes, and the inline forms.
+w("mv-keys.md", [
+  "anthropic sk" + "-ant-api03-Qx7_MVSECRET-TAIL-MORE_11 end",
+  "stripe sk" + "_live_MVSECRETstripe0123456789 and rk" + "_live_MVSECRETrestricted012345",
+  "gitlab glp" + "at-MVSECRETgitlab0123456789",
+  "npm np" + "m_MVSECRETnpm0123456789abcdefghijklmnopq",
+  "aws AS" + "IAMVSECRET12345678",
+  "password=MVSECRETpw-1",
+  "Authorization: Bearer MVSECRETbearer1234567890",
+  "db postgres://mvuser:MVSECRETdbpass@db.example.test/x",
+  "api_key: MVSECRETyaml12345",
+  "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nMVSECRETPGPBODY\n-----END PGP " + "PRIVATE KEY BLOCK-----",
+  "MV-KEYS-AFTER",
+  "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nMVSECRETOPENBODY\nwith no end line",
+].join("\n") + "\n", -930);
+// A key id cut short by the end of what one read takes in. The key block before it is masked, so the
+// text gets shorter and the cut-off key id would be inside the cap.
+{
+  const head = "# Shrinks\n-----BEGIN RSA " + "PRIVATE KEY-----\n" + "MVSECRETPEM ".repeat(750) + "\n-----END RSA " + "PRIVATE KEY-----\n";
+  const fill = READ - 19 - head.length;
+  w("mv-readend.md", head + "b ".repeat(Math.floor(fill / 2)) + (fill % 2 ? " " : "") + "AK" + "IAMVSECRET87654321 after\n", -940);
+}
+// A long token that starts just before the cap and runs past what one read takes in.
+w("mv-jwt.md", "a ".repeat((CUT - 120) / 2) + "ey" + "JhbGciOiJSUzI1NiJ9MVSECRETJWTHEAD." + "ey" + "JMVSECRETJWTBODY" + "p".repeat(12000) + ".MVSECRETsignature tail\n", -950);
+// The only secret lies after the text that is returned.
+w("mv-beyond.md", "c ".repeat((CUT + 100) / 2) + "AK" + "IAMVSECRET11112222 tail\n", -960);
+// Not UTF-8: each invalid byte is read as a three-byte replacement character, so the text is over the cap though the file is not.
+fs.writeFileSync(path.join(dir, "mv-invalid.md"), Buffer.from((String.fromCharCode(0xe9).repeat(3) + " ").repeat(40000), "latin1")); at("mv-invalid.md", -970);
+// A name with a zero-width character in it: counted, never listed.
+w("mv-zero" + String.fromCharCode(0x200b) + "width.md", "# Zero width\n", -980);
 for (let i = 1; i <= 205; i += 1) w("mv-bulk/b" + String(i).padStart(3, "0") + ".md", "# Bulk " + i + "\n", -1000000 - i);
 fs.writeFileSync(path.join(outside, "secret.md"), "# Outside\nMV-OUTSIDE-SENTINEL\n");
 fs.writeFileSync(path.join(outside, "hard.md"), "# Hard\nMV-HARD-SENTINEL\n");
@@ -1425,13 +1469,14 @@ fs.linkSync(path.join(outside, "hard.md"), path.join(dir, "mv-hard.md"));'
 mkfifo "${MEMDIR}/mv-fifo.md"
 # Controls: what must not come back is really there to be read.
 grep -q 'MV-OUTSIDE-SENTINEL' "${MEMDIR}/mv-link-out.md" && grep -q 'MV-OUTSIDE-SENTINEL' "${MEMDIR}/mv-linkdir/secret.md" && grep -q 'MV-HARD-SENTINEL' "${MEMDIR}/mv-hard.md" || { echo "control: the outside files are not reachable through the links" >&2; exit 1; }
-[[ "$(grep -c 'MVSECRET' "${MEMDIR}/mv-notes.md")" == 4 ]] && grep -q 'MVSECRET' "${MEMDIR}/mv-titled.md" && grep -q 'MVSECRETcut' "${MEMDIR}/mv-cut.md" || { echo "control: the seeded secrets are not in the memory files" >&2; exit 1; }
+[[ "$(wc -c <"${MEMDIR}/mv-sk-run.md" | tr -d ' ')" == 270336 && "$(wc -c <"${MEMDIR}/mv-eyj-run.md" | tr -d ' ')" == 270336 ]] || { echo "control: the long runs are not exactly what one read takes in" >&2; exit 1; }
+[[ "$(grep -c 'MVSECRET' "${MEMDIR}/mv-notes.md")" == 4 ]] && grep -q 'MVSECRET' "${MEMDIR}/mv-titled.md" && grep -q 'MVSECRETcut' "${MEMDIR}/mv-cut.md" && [[ "$(grep -c 'MVSECRET' "${MEMDIR}/mv-keys.md")" == 11 ]] && grep -q 'MVSECRETJWTHEAD' "${MEMDIR}/mv-jwt.md" && grep -q 'IAMVSECRET87654321' "${MEMDIR}/mv-readend.md" && grep -q 'IAMVSECRET11112222' "${MEMDIR}/mv-beyond.md" || { echo "control: the seeded secrets are not in the memory files" >&2; exit 1; }
 
 # The list: newest first, 200 at most, ids relative to the memory folder, sizes, titles (masked), what recall indexed.
 expect "$(mv_get /admin/memory/entries)" 200 "listing memory entries"
 MV_COUNTS="${MV_COUNTS}" body_json '
 const by = Object.fromEntries(b.entries.map((e) => [e.id, e]));
-ok(b.ok === true && b.entries.length === 200 && b.limit === 200 && b.offset === 0 && b.truncated === true && b.nextOffset === 200 && b.total >= 215, "the first page should hold 200 entries and say there are more");
+ok(b.ok === true && b.entries.length === 200 && b.limit === 200 && b.offset === 0 && b.truncated === true && b.nextOffset === 200 && b.total >= 222 && !("scanLimited" in b), "the first page should hold 200 entries and say there are more");
 ok(b.entries[0].id === "mv-new.md" && b.entries[0].title === "Newest" && b.entries[0].size === 9, "the newest file should be first, with its heading and size");
 ok(b.entries.every((e, i) => i === 0 || Date.parse(b.entries[i - 1].modifiedAt) >= Date.parse(e.modifiedAt)), "entries should be newest first");
 const mine = b.entries.map((e) => e.id).filter((id) => /^mv-(notes|titled|plain|sub\/deep|big|cut|huge|empty|dir\.md\/inner)/.test(id));
@@ -1439,13 +1484,13 @@ ok(JSON.stringify(mine) === JSON.stringify(["mv-notes.md", "mv-titled.md", "mv-p
 ok(by["mv-notes.md"].title === "Viewer notes" && by["mv-notes.md"].indexed === true && by["mv-new.md"].indexed === false, "a file recall indexed should say so, and one made later should not");
 ok(by["mv-titled.md"].title === "Deploy key [redacted secret] for staging", "a secret in a title should be masked, got " + by["mv-titled.md"].title);
 ok(by["mv-sub/deep.md"].title === "deep-name" && !("title" in by["mv-plain.md"]) && by["mv-empty.md"].size === 0, "titles: the frontmatter name, none without a heading");
-ok(by["mv-huge.md"].tooLarge === true && by["mv-huge.md"].title === "Huge" && by["mv-huge.md"].size === 5 * 1024 * 1024 + 24 && !("tooLarge" in by["mv-big.md"]) && by["mv-big.md"].size === 300001, "a file over 5 MiB should be listed as too large");
-ok(!b.entries.some((e) => /mv-(link|hard|fifo)/.test(e.id)), "links, a hard link and a FIFO must not be listed");
+ok(by["mv-huge.md"].tooLarge === true && by["mv-huge.md"].title === "Huge" && by["mv-huge.md"].size === 5 * 1024 * 1024 + 24 && !("tooLarge" in by["mv-big.md"]) && by["mv-big.md"].size === 300000, "a file over 5 MiB should be listed as too large");
+ok(!b.entries.some((e) => /mv-(link|hard|fifo|zero)/.test(e.id)), "links, a hard link, a FIFO and a name with a zero-width character must not be listed");
 const allowed = new Set(["id", "title", "size", "modifiedAt", "indexed", "tooLarge"]);
 ok(b.entries.every((e) => Object.keys(e).every((k) => allowed.has(k)) && !e.id.startsWith("/") && !e.id.includes("..")), "an entry has only its listed fields and a relative id");
 const [transcripts, scoped] = process.env.MV_COUNTS.split(" ").map(Number);
 ok(transcripts >= 2 && scoped >= 1 && b.notShown.transcriptChunks === transcripts && b.notShown.scopedChunks === scoped, "transcript and scoped chunks should be counted (" + process.env.MV_COUNTS + "), got " + JSON.stringify(b.notShown));
-ok(b.notShown.links === 3 && b.notShown.other === 2, "three links, and a hard link and a FIFO, should be counted as not shown, got " + JSON.stringify(b.notShown));'
+ok(b.notShown.links === 3 && b.notShown.other === 3, "three links, and a hard link, a FIFO and a name with a zero-width character, should be counted as not shown, got " + JSON.stringify(b.notShown));'
 cp "${BODY}" "${TEMP_RUNTIME}/mv-page1.json"
 expect "$(mv_get '/admin/memory/entries?offset=200')" 200 "the second page of memory entries"
 PAGE1="${TEMP_RUNTIME}/mv-page1.json" body_json '
@@ -1455,13 +1500,27 @@ ok(b.offset === 200 && b.truncated === false && !("nextOffset" in b) && b.entrie
 ok([...ids].filter((id) => id.startsWith("mv-bulk/")).length === 205, "all 205 bulk files should be on the two pages");'
 # q: a substring of the id or the title, any case; not a search of the text.
 expect "$(mv_get '/admin/memory/entries?q=mv-')" 200 "filtering memory entries by id"
-body_json 'ok(b.total === 215 && b.entries.length === 200 && b.truncated === true, "q=mv- should match the 215 seeded files")'
+body_json 'ok(b.total === 222 && b.entries.length === 200 && b.truncated === true, "q=mv- should match the 222 seeded files, got " + b.total)'
 expect "$(mv_get '/admin/memory/entries?q=viewer%20NOTES')" 200 "filtering memory entries by title"
 body_json 'ok(b.total === 1 && b.entries[0].id === "mv-notes.md" && b.truncated === false, "q should match a title whatever its case")'
 expect "$(mv_get '/admin/memory/entries?q=SUB%2Fdeep')" 200 "filtering memory entries by a nested id"
 body_json 'ok(b.total === 1 && b.entries[0].id === "mv-sub/deep.md", "q should match a nested id")'
 expect "$(mv_get '/admin/memory/entries?q=MV-INSIDE-SENTINEL')" 200 "filtering memory entries by their text"
 body_json 'ok(b.total === 0 && b.entries.length === 0, "q must not search the text")'
+# q is matched against the masked title: a secret in a title is not found by asking for it.
+expect "$(mv_get '/admin/memory/entries?q=FOR%20staging')" 200 "filtering memory entries by a masked title"
+body_json 'ok(b.total === 1 && b.entries[0].id === "mv-titled.md", "control: q should match the words of a title that holds a secret")'
+for q in 'MVSECRETtitle0000' 'sk-mvsecrettitle0000111122223333'; do
+  expect "$(mv_get "/admin/memory/entries?q=${q}")" 200 "filtering memory entries by a secret in a title"
+  body_json 'ok(b.total === 0 && b.entries.length === 0, "q must not match a title as it was before masking")'
+done
+# What is not shown is the same whatever q is: q never reaches the recall index.
+for q in 'MV-TENANT-SENTINEL' 'mv-tenant' 'mv-no-such-entry-zz'; do
+  expect "$(mv_get "/admin/memory/entries?q=${q}")" 200 "filtering memory entries by ${q}"
+  PAGE1="${TEMP_RUNTIME}/mv-page1.json" body_json '
+const all = JSON.parse(require("fs").readFileSync(process.env.PAGE1, "utf8")).notShown;
+ok(all.scopedChunks >= 1 && b.total === 0 && JSON.stringify(b.notShown) === JSON.stringify(all), "notShown should be what the list with no q gave, " + JSON.stringify(all))'
+done
 for bad in 'offset=-1' 'offset=1.5' 'offset=abc' 'offset=' 'offset=1e2' 'offset=1234567' "q=$(printf 'q%.0s' $(seq 1 201))"; do
   expect "$(mv_get "/admin/memory/entries?${bad}")" 400 "listing memory entries with ${bad:0:20}"
 done
@@ -1483,9 +1542,35 @@ expect "$(mv_get /admin/memory/entries/mv-empty.md)" 200 "reading an empty entry
 body_json 'ok(b.content === "" && b.entry.size === 0 && b.truncated === false && b.redacted === false, "an empty entry is empty text")'
 # The cap: 256 KiB at most, cut between characters; a secret across the cut is masked whole.
 expect "$(mv_get /admin/memory/entries/mv-big.md)" 200 "reading an entry over the cap"
-body_json 'ok(b.truncated === true && b.entry.size === 300001 && Buffer.byteLength(b.content) === 262143 && !b.content.includes("�") && b.content.endsWith("é"), "the text should be cut to the cap on a character boundary, got " + Buffer.byteLength(b.content) + " bytes")'
+body_json 'ok(b.truncated === true && b.redacted === false && b.entry.size === 300000 && Buffer.byteLength(b.content) === 262143 && !b.content.includes("�") && b.content.endsWith("é "), "the text should be cut to the cap on a character boundary, got " + Buffer.byteLength(b.content) + " bytes")'
 expect "$(mv_get /admin/memory/entries/mv-cut.md)" 200 "reading an entry with a secret across the cap"
-body_json 'ok(b.truncated === true && b.redacted === true && Buffer.byteLength(b.content) <= 262144 && b.content.endsWith("a [redacted ") && !b.content.includes("sk-MV"), "a secret across the cut must not come back in part: ..." + b.content.slice(-30))'
+body_json 'ok(b.truncated === true && Buffer.byteLength(b.content) === 262134 && b.content.endsWith("aaa ") && !b.content.includes("sk-MV") && !b.content.includes("[redacted"), "a secret across the cut must not come back in part, nor half a marker: ..." + b.content.slice(-30));
+ok(b.redacted === false, "nothing in the returned text was masked, so it is not marked masked")'
+# Masking never holds the gateway: a run of 264 KiB made of a pattern's first characters is read within 2 s.
+expect "$(mv_fast /admin/memory/entries/mv-sk-run.md)" 200 "reading 264 KiB of sk- within 2 s"
+body_json 'ok(b.content === "[redacted secret]" && b.redacted === true && b.truncated === false, "a run of sk- is one masked key")'
+expect "$(mv_fast /admin/memory/entries/mv-eyj-run.md)" 200 "reading 264 KiB of eyJ- within 2 s"
+body_json 'ok(b.content === "" && b.truncated === true && b.redacted === false && b.entry.size === 270336, "text over the cap with no whitespace in it is not returned")'
+test "$(mv_code "${BASE}/health")" = "200" || { echo "the gateway did not answer /health after the long runs" >&2; exit 1; }
+# Other shapes: a key with _ and - in its body is masked whole, and the inline forms the logs mask are masked here.
+expect "$(mv_get /admin/memory/entries/mv-keys.md)" 200 "reading keys in other shapes"
+body_json '
+ok(b.redacted === true && b.truncated === false && b.content.includes("anthropic [redacted secret] end\n") && !/TAIL|MORE_11|Qx7/.test(b.content), "a key with _ and - in its body should be masked whole: " + b.content.slice(0, 60));
+ok(b.content.includes("stripe [redacted secret] and [redacted secret]\n") && b.content.includes("gitlab [redacted secret]\n") && b.content.includes("npm [redacted secret]\n") && b.content.includes("aws [redacted secret]\n"), "Stripe, GitLab, npm and temporary AWS key shapes should be masked: " + b.content.slice(0, 200));
+ok(b.content.includes("password=***\n") && b.content.includes("Authorization: Bearer ***\n") && b.content.includes("db postgres://***@db.example.test/x\n") && b.content.includes("api_key: ***\n"), "inline credentials should be masked: " + b.content.slice(100, 300));
+ok(b.content.includes("[redacted secret]\nMV-KEYS-AFTER\n[redacted secret]") && b.content.endsWith("MV-KEYS-AFTER\n[redacted secret]"), "a PGP block is masked, and a block with no end line to the end of the text: " + b.content.slice(-80))'
+# A secret cut short by the end of what one read takes in, and a long one that starts before the cap:
+# the run the read stopped in is dropped, so no part of it comes back (mv_get checks every body).
+expect "$(mv_get /admin/memory/entries/mv-readend.md)" 200 "reading an entry with a key id cut short by the read"
+body_json 'ok(b.truncated === true && b.redacted === true && b.content.startsWith("# Shrinks\n[redacted secret]\nb b ") && b.content.endsWith("b b ") && Buffer.byteLength(b.content) < 262144 && !b.content.includes("AKIA"), "a key id cut short by the read must not come back: ..." + b.content.slice(-30))'
+expect "$(mv_get /admin/memory/entries/mv-jwt.md)" 200 "reading an entry with a long token across the cap"
+body_json 'ok(b.truncated === true && b.redacted === false && b.content.endsWith("a a ") && Buffer.byteLength(b.content) === 262024 && !b.content.includes("eyJ"), "a long token across the cap must not come back in part: ..." + b.content.slice(-30))'
+# redacted is about the text that is returned: a secret after it does not count.
+expect "$(mv_get /admin/memory/entries/mv-beyond.md)" 200 "reading an entry whose only secret is after the cap"
+body_json 'ok(b.truncated === true && b.redacted === false && Buffer.byteLength(b.content) === 262144 && b.content.endsWith("c c "), "a secret after the returned text must not mark it masked")'
+# Not UTF-8: the text is larger than the file, and still never more than the cap.
+expect "$(mv_get /admin/memory/entries/mv-invalid.md)" 200 "reading an entry that is not UTF-8"
+body_json 'ok(b.entry.size === 160000 && b.truncated === true && Buffer.byteLength(b.content) <= b.maxBytes && Buffer.byteLength(b.content) > 250000 && b.content.endsWith(" "), "text that is not UTF-8 is cut to the cap like any other, got " + Buffer.byteLength(b.content) + " bytes")'
 expect "$(mv_get /admin/memory/entries/mv-huge.md)" 200 "reading an entry over the read limit"
 body_json 'ok(b.tooLarge === true && b.entry.tooLarge === true && b.maxBytes === 5 * 1024 * 1024 && !("content" in b) && !("title" in b.entry) && b.entry.size === 5 * 1024 * 1024 + 24, "an entry over 5 MiB is not read")'
 grep -q 'MV-HUGE-SENTINEL' "${BODY}" && { echo "an entry over the read limit was read" >&2; exit 1; }
@@ -1495,13 +1580,14 @@ grep -q 'MV-HUGE-SENTINEL' "${BODY}" && { echo "an entry over the read limit was
 MV_OUT_ID="$(node -e 'console.log(encodeURIComponent(process.argv[1]))' "${MV_OUTSIDE}/secret.md")"
 for bad in '..%2F..%2Fmv-outside%2Fsecret.md' '..%2Fmv-outside%2Fsecret.md' 'mv-sub%2F..%2F..%2Fmv-outside%2Fsecret.md' "${MV_OUT_ID}" '%2Fetc%2Fmvecho.md' \
   'mv-sub%5Cdeep.md' '..%5Cmv-outside%5Csecret.md' 'mv-notes.md%00' 'mv-notes%00.md' '%00' 'mv-sub%2F%2Fdeep.md' 'mv-sub%2Fdeep.md%2F' '%2Fmv-notes.md' \
-  '.mvecho.md' 'mv-sub%2F.mvecho.md' 'node_modules%2Fmvecho.md' 'mv-notes.txt' 'mv-sub' 'mv-notes.md%0A' '%ZZ' '' "$(printf 'm%.0s' $(seq 1 520)).md"; do
+  '.mvecho.md' 'mv-sub%2F.mvecho.md' 'node_modules%2Fmvecho.md' 'mv-notes.txt' 'mv-sub' 'mv-notes.md%0A' '%ZZ' '' "$(printf 'm%.0s' $(seq 1 520)).md" \
+  'mv-zero%E2%80%8Bwidth.md' 'mv-sub%E2%80%8B%2Fdeep.md' 'mvecho%C2%85.md' 'mvecho%C2%9F.md' 'mvecho%E2%80%A8.md' 'mvecho%E2%80%A9.md' 'mvecho%E2%80%8F.md' 'mvecho%E2%80%AE.md' 'mvecho%E2%81%A0.md' 'mvecho%E2%81%A9.md' 'mvecho%EF%BB%BF.md'; do
   expect "$(mv_get "/admin/memory/entries/${bad}")" 400 "reading the memory entry id ${bad:0:40}"
   grep -qi 'mvecho\|mv-notes\|mv-outside\|deep' "${BODY}" && { echo "a refused id was sent back: $(cat "${BODY}")" >&2; exit 1; }
 done
 # Dot segments the URL parser folds away never reach the route: whatever answers, it is not a file.
 for bad in '%2e%2e/%2e%2e/config.json' '%2e%2e/mv-outside/secret.md' '../mv-outside/secret.md'; do
-  got="$(curl -s --path-as-is -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/memory/entries/${bad}")"
+  got="$(curl -s --max-time 20 --path-as-is -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/memory/entries/${bad}")"
   [[ "${got}" == 400 || "${got}" == 404 ]] || { echo "reading ${bad}: expected 400 or 404, got ${got}" >&2; exit 1; }
   no_host_path "reading ${bad}"; grep -q "${MV_NEVER}\|SENTINEL" "${BODY}" && { echo "reading ${bad} returned a file: $(head -c 300 "${BODY}")" >&2; exit 1; }
 done
@@ -1509,9 +1595,38 @@ for gone in mv-link-out.md mv-linkdir/secret.md mv-link-in.md mv-hard.md mv-dir.
   expect "$(mv_get "/admin/memory/entries/${gone}")" 404 "reading ${gone}"
   grep -q 'MV-INSIDE-SENTINEL\|mv-' "${BODY}" && { echo "reading ${gone} returned text or its id: $(cat "${BODY}")" >&2; exit 1; }
 done
+# A volume that ignores case (macOS by default): an id in another spelling names the same file there, and it is
+# still not an entry, so the node_modules rule and the audit can't be passed by under another spelling.
+: >"${TEMP_RUNTIME}/MvCaseProbe"
+if [[ -e "${TEMP_RUNTIME}/mvcaseprobe" ]]; then
+  mkdir -p "${MEMDIR}/mv-nm/node_modules" && printf '# In node_modules\nMV-OUTSIDE-SENTINEL\n' >"${MEMDIR}/mv-nm/node_modules/pkg.md"
+  grep -q 'MV-OUTSIDE-SENTINEL' "${MEMDIR}/mv-nm/NODE_MODULES/pkg.md" && grep -q 'MV-INSIDE-SENTINEL' "${MEMDIR}/MV-NOTES.md" || { echo "control: the files are not reachable under another case" >&2; exit 1; }
+  for alias in MV-NOTES.md mv-notes.MD Mv-Notes.md MV-SUB/deep.md mv-sub/DEEP.md mv-nm/NODE_MODULES/pkg.md mv-nm/Node_Modules/pkg.md; do
+    expect "$(mv_get "/admin/memory/entries/${alias}")" 404 "reading ${alias}, another case of a name"
+    grep -qi 'MV-INSIDE-SENTINEL\|mv-notes\|deep\|modules' "${BODY}" && { echo "reading ${alias} returned text or its id: $(cat "${BODY}")" >&2; exit 1; }
+  done
+  grep -q '"entry":"MV-\|"entry":"mv-notes.MD"\|"entry":"Mv-\|DEEP\|"entry":"mv-nm' "${AUDIT}" && { echo "a read under another case of a name was audited as a read" >&2; exit 1; }
+  rm -rf "${MEMDIR}/mv-nm"
+  echo "  (this volume ignores case: ids in another case are refused)"
+else
+  echo "  (this volume keeps case apart: the cases for ids in another case are skipped)"
+fi
+rm -f "${TEMP_RUNTIME}/MvCaseProbe"
+# The same for Unicode form: a name stored composed, asked for decomposed.
+if MV_DIR="${TEMP_RUNTIME}" node -e 'const fs = require("fs"), path = require("path"); const e = String.fromCharCode(0xe9), d = "e" + String.fromCharCode(0x301); fs.writeFileSync(path.join(process.env.MV_DIR, "mv-form-" + e), ""); const same = fs.existsSync(path.join(process.env.MV_DIR, "mv-form-" + d)); fs.rmSync(path.join(process.env.MV_DIR, "mv-form-" + e)); process.exit(same ? 0 : 1)'; then
+  MEMDIR="${MEMDIR}" node -e 'const fs = require("fs"), path = require("path"); fs.writeFileSync(path.join(process.env.MEMDIR, "mv-caf" + String.fromCharCode(0xe9) + ".md"), "# Composed\nMV-FORM-SENTINEL\n")'
+  expect "$(mv_get /admin/memory/entries/mv-caf%C3%A9.md)" 200 "reading a name in the form it is stored in"
+  grep -q 'MV-FORM-SENTINEL' "${BODY}" || { echo "control: the composed name should be read" >&2; exit 1; }
+  expect "$(mv_get /admin/memory/entries/mv-cafe%CC%81.md)" 404 "reading a name in another Unicode form"
+  grep -q 'MV-FORM-SENTINEL\|mv-caf' "${BODY}" && { echo "a name in another Unicode form returned text or its id: $(cat "${BODY}")" >&2; exit 1; }
+  rm -f "${MEMDIR}"/mv-caf*.md
+  echo "  (this volume ignores Unicode form: ids in another form are refused)"
+else
+  echo "  (this volume keeps Unicode forms apart: that case is skipped)"
+fi
 # Read-only: no other method on these routes does anything.
 for method in POST PATCH DELETE PUT; do
-  got="$(curl -s -o "${BODY}" -w '%{http_code}' -X "${method}" "${ADMIN[@]}" -d '{"content":"x"}' "${BASE}/admin/memory/entries/mv-plain.md")"
+  got="$(curl -s --max-time 20 -o "${BODY}" -w '%{http_code}' -X "${method}" "${ADMIN[@]}" -d '{"content":"x"}' "${BASE}/admin/memory/entries/mv-plain.md")"
   [[ "${got}" == 404 ]] || { echo "${method} on a memory entry: expected 404, got ${got}" >&2; exit 1; }
 done
 [[ "$(cat "${MEMDIR}/mv-plain.md")" == "Just text, no heading." ]] || { echo "a write method changed a memory file" >&2; exit 1; }
@@ -1520,26 +1635,33 @@ done
 # service token, which is not enough, whatever role or tenant it claims.
 for route in /admin/memory/entries /admin/memory/entries/mv-notes.md; do
   for other in /admin/status "${route}"; do
-    test "$(code "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} without the service token must be 401" >&2; exit 1; }
-    test "$(code "${AUTH[@]}" -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} with the service token alone must be 401" >&2; exit 1; }
-    test "$(code "${AUTH[@]}" -H 'x-mindstone-admin-token: wrong-admin-token' -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} with a wrong admin token must be 401" >&2; exit 1; }
-    test "$(code "${AUTH[@]}" "${ADMIN_TOK[@]}" "${BASE}${other}")" = "403" || { echo "${other} without a role must be 403" >&2; exit 1; }
-    test "$(code "${AUTH[@]}" "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: user' "${BASE}${other}")" = "403" || { echo "${other} as role user must be 403" >&2; exit 1; }
+    test "$(mv_code "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} without the service token must be 401" >&2; exit 1; }
+    test "$(mv_code "${AUTH[@]}" -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} with the service token alone must be 401" >&2; exit 1; }
+    test "$(mv_code "${AUTH[@]}" -H 'x-mindstone-admin-token: wrong-admin-token' -H 'x-mindstone-user-role: admin' "${BASE}${other}")" = "401" || { echo "${other} with a wrong admin token must be 401" >&2; exit 1; }
+    test "$(mv_code "${AUTH[@]}" "${ADMIN_TOK[@]}" "${BASE}${other}")" = "403" || { echo "${other} without a role must be 403" >&2; exit 1; }
+    test "$(mv_code "${AUTH[@]}" "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: user' "${BASE}${other}")" = "403" || { echo "${other} as role user must be 403" >&2; exit 1; }
   done
-  got="$(curl -s -o "${BODY}" -w '%{http_code}' "${AUTH[@]}" -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: mv-tenant-user' -H 'x-mindstone-tenant-id: mv-tenant' "${BASE}${route}")"
+  got="$(curl -s --max-time 20 -o "${BODY}" -w '%{http_code}' "${AUTH[@]}" -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: mv-tenant-user' -H 'x-mindstone-tenant-id: mv-tenant' "${BASE}${route}")"
   [[ "${got}" == 401 ]] || { echo "${route} for a non-owner caller: expected 401, got ${got}" >&2; exit 1; }
   grep -q 'MV-INSIDE-SENTINEL\|mv-notes' "${BODY}" && { echo "${route} gave a non-owner caller memory data" >&2; exit 1; }
 done
 # Control: that service token is a working credential for what a chat caller may use.
-got="$(code "${AUTH[@]}" "${BASE}/status")"
-[[ "${got}" == 200 || "${got}" == 503 ]] && test "$(code "${BASE}/status")" = "401" || { echo "control: the service token should be what opens /status (got ${got})" >&2; exit 1; }
+got="$(mv_code "${AUTH[@]}" "${BASE}/status")"
+[[ "${got}" == 200 || "${got}" == 503 ]] && test "$(mv_code "${BASE}/status")" = "401" || { echo "control: the service token should be what opens /status (got ${got})" >&2; exit 1; }
 
 # The audit: who listed how many and who read which entry and how much, never text or a title.
-grep -q '"userId":"smoke-admin","action":"memory_entries_listed","entries":200,"total":215' "${AUDIT}" || { echo "listing memory entries was not audited as a count" >&2; exit 1; }
+grep -q '"userId":"smoke-admin","action":"memory_entries_listed","entries":200,"total":222' "${AUDIT}" || { echo "listing memory entries was not audited as a count" >&2; exit 1; }
 grep -q '"userId":"smoke-admin","action":"memory_entry_read","entry":"mv-notes.md","size":[0-9]*,"returnedBytes":[0-9]*' "${AUDIT}" || { echo "reading a memory entry was not audited with its id and size" >&2; tail -3 "${AUDIT}" >&2; exit 1; }
-grep -q '"action":"memory_entry_read","entry":"mv-big.md","size":300001,"returnedBytes":262143' "${AUDIT}" && grep -q '"action":"memory_entry_read","entry":"mv-huge.md","size":5242904,"returnedBytes":0,"tooLarge":true}' "${AUDIT}" || { echo "capped and too-large reads were not audited with what was returned" >&2; exit 1; }
+grep -q '"action":"memory_entry_read","entry":"mv-big.md","size":300000,"returnedBytes":262143' "${AUDIT}" && grep -q '"action":"memory_entry_read","entry":"mv-huge.md","size":5242904,"returnedBytes":0,"tooLarge":true}' "${AUDIT}" || { echo "capped and too-large reads were not audited with what was returned" >&2; exit 1; }
 grep -q 'MV-INSIDE-SENTINEL\|MV-AFTER-SENTINEL\|MV-DEEP-SENTINEL\|MVSECRET\|Viewer notes\|Just text\|redacted secret' "${AUDIT}" && { echo "memory text reached the audit log" >&2; exit 1; }
 grep -q '"entry":"mv-link-out.md"\|"entry":"mv-nope.md"' "${AUDIT}" && { echo "a refused read was audited as a read" >&2; exit 1; }
+# The audit's numbers are true: what was returned is never more than the cap, also for the entry that is not UTF-8.
+MV_RETURNED="$(grep -o '"entry":"mv-invalid.md","size":160000,"returnedBytes":[0-9]*' "${AUDIT}" | tail -1 | grep -o '[0-9]*$' || true)"
+[[ -n "${MV_RETURNED}" && "${MV_RETURNED}" -gt 250000 && "${MV_RETURNED}" -le 262144 ]] || { echo "the read of the entry that is not UTF-8 should be audited with what was returned, at most the cap: got '${MV_RETURNED}'" >&2; exit 1; }
+if grep -o '"action":"memory_entry_read".*"returnedBytes":[0-9]*' "${AUDIT}" | grep -o '[0-9]*$' | awk '$1 > 262144 { over = 1 } END { exit over ? 0 : 1 }'; then echo "a read was audited as returning more than the cap" >&2; exit 1; fi
+# No host path in the audit's memory lines: an id is relative, and the folder is never named.
+[[ "$(grep -c '"action":"memory_entr' "${AUDIT}")" -ge 20 ]] || { echo "control: the audit should hold this section's lists and reads" >&2; exit 1; }
+if grep '"action":"memory_entr' "${AUDIT}" | grep -q "${RUNTIME_BASE}"; then echo "a memory line of the audit log holds a host path" >&2; exit 1; fi
 if [[ "$(id -u)" != 0 ]]; then
   # A read that can't be audited is not served.
   chmod 400 "${AUDIT}"
@@ -1549,18 +1671,28 @@ if [[ "$(id -u)" != 0 ]]; then
   chmod 600 "${AUDIT}"
   # A memory folder that can't be read: refused, in words, with no path.
   chmod 000 "${MEMDIR}"
+  mv_next_scan
   expect "$(mv_get /admin/memory/entries)" 503 "listing an unreadable memory folder"
   grep -q "the memory folder can't be read" "${BODY}" || { chmod 700 "${MEMDIR}"; echo "an unreadable memory folder should be named as the problem: $(cat "${BODY}")" >&2; exit 1; }
   expect "$(mv_get /admin/memory/entries/mv-notes.md)" 503 "reading from an unreadable memory folder"
   chmod 700 "${MEMDIR}"
 fi
-# No memory folder: an empty list, and no entry to read.
+# No memory folder: an empty list, and no entry to read. (No wait where the last scan failed: a failed scan is not kept.)
+[[ "$(id -u)" != 0 ]] || mv_next_scan
 mv "${MEMDIR}" "${MEMDIR}.away"
 expect "$(mv_get /admin/memory/entries)" 200 "listing with no memory folder"
 body_json 'ok(b.ok === true && b.entries.length === 0 && b.total === 0 && b.truncated === false && b.notShown.links === 0, "no memory folder is an empty list")'
 expect "$(mv_get /admin/memory/entries/mv-notes.md)" 404 "reading with no memory folder"
 mv "${MEMDIR}.away" "${MEMDIR}"
 expect "$(mv_get /admin/memory/entries/mv-notes.md)" 200 "reading again once the folder is back"
+# The scan's bound: it looks at 20,000 .md names at most, and the list says when there were more.
+MEMDIR="${MEMDIR}" node -e '
+const fs = require("fs"), path = require("path");
+for (let i = 0; i < 20001; i += 1) { const dir = path.join(process.env.MEMDIR, "mv-many", "d" + (i % 100)); if (i < 100) fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "f" + i + ".md"), "# Many " + i + "\n"); }'
+mv_next_scan
+expect "$(mv_get /admin/memory/entries)" 200 "listing more files than one scan looks at"
+body_json 'ok(b.scanLimited === true && b.total <= 20000 && b.total >= 19990 && b.entries.length === 200 && b.truncated === true, "a scan that stopped at its bound should say so, got total " + b.total + " scanLimited " + b.scanLimited)'
+test "$(mv_code "${BASE}/health")" = "200" || { echo "the gateway did not answer /health after the large scan" >&2; exit 1; }
 rm -rf "${MEMDIR}"/mv-* "${MV_OUTSIDE}" "${TEMP_RUNTIME}/mv-page1.json"
 MV_DB="${MV_DB}" node --no-warnings -e 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.env.MV_DB); db.exec("DELETE FROM memory_chunks WHERE chunk_id LIKE \x27mv-chunk-%\x27; DELETE FROM memory_sources WHERE id LIKE \x27transcript:mv.jsonl:%\x27"); db.close();'
 echo "memory viewer assertions passed"

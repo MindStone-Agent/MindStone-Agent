@@ -1111,31 +1111,32 @@ export type SqliteMemoryViewerCounts = {
   indexedPaths: Set<string>;
   /** Chunks made from chat transcripts. */
   transcriptChunks: number;
-  /** Chunks that carry an app, tenant or user scope. */
-  scopedChunks: number;
+  /** Chunks that carry an app, tenant or user scope. Left out on an index too large to count them quickly. */
+  scopedChunks?: number;
 };
 
 /**
- * What a memory viewer may say about the recall index without showing any of
- * its text: which files have a source, and how many transcript and scoped
- * chunks it holds. Opened read-only, and nothing is created. Undefined when
- * there is no index or it can't be read.
+ * Counting scoped chunks reads every chunk row, on the caller's thread: about
+ * 0.2 s for a million rows already in the file cache on the machine this was
+ * measured on, and more from a cold disk. Above this many chunks the count is
+ * not taken.
  */
-export function readSqliteMemoryViewerCounts(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): SqliteMemoryViewerCounts | undefined {
+export const MEMORY_VIEWER_SCOPED_COUNT_MAX_CHUNKS = 200_000;
+/** Above this many chunks the viewer asks the index nothing. */
+export const MEMORY_VIEWER_MAX_CHUNKS = 2_000_000;
+
+/** Opens the recall index read-only for the viewer, or nothing when it is missing, unreadable or too large. */
+function withMemoryViewerDatabase<T>(paths: MindStoneRuntimePaths, read: (db: DatabaseSync, chunks: number) => T): T | undefined {
   const databasePath = sqliteMemoryDatabasePath(paths);
   if (!existsSync(databasePath)) return undefined;
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(databasePath, { readOnly: true });
-    const sources = db.prepare("SELECT path FROM memory_sources WHERE path IS NOT NULL AND id NOT LIKE 'transcript:%'").all() as Array<{ path: string }>;
-    const transcripts = db.prepare("SELECT count(*) AS count FROM memory_chunks WHERE source_id LIKE 'transcript:%'").get() as { count: number };
-    const scoped = db.prepare("SELECT count(*) AS count FROM memory_chunks WHERE metadata_json IS NOT NULL AND json_extract(metadata_json, '$.scope') IS NOT NULL").get() as { count: number };
-    return {
-      // Normalised, so a doubled slash in a configured folder doesn't hide a match.
-      indexedPaths: new Set(sources.map((row) => join(row.path))),
-      transcriptChunks: Number(transcripts.count ?? 0),
-      scopedChunks: Number(scoped.count ?? 0),
-    };
+    // The highest row id, read from the end of the table: never less than the number of chunks.
+    const top = db.prepare("SELECT max(rowid) AS top FROM memory_chunks").get() as { top: number | null };
+    const chunks = Number(top.top ?? 0);
+    if (chunks > MEMORY_VIEWER_MAX_CHUNKS) return undefined;
+    return read(db, chunks);
   } catch {
     return undefined;
   } finally {
@@ -1145,6 +1146,42 @@ export function readSqliteMemoryViewerCounts(paths: MindStoneRuntimePaths = runt
       // Never opened, or already closed.
     }
   }
+}
+
+/**
+ * What a memory viewer may say about the recall index without showing any of
+ * its text: which files have a source, and how many transcript and scoped
+ * chunks it holds. Opened read-only. The database file is never created;
+ * SQLite may create its -shm and -wal files beside a WAL database. Undefined
+ * when there is no index, it can't be read, or it holds more than
+ * MEMORY_VIEWER_MAX_CHUNKS chunks. Three scans on the caller's thread: a
+ * caller on an event loop keeps the answer for a while.
+ */
+export function readSqliteMemoryViewerCounts(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): SqliteMemoryViewerCounts | undefined {
+  return withMemoryViewerDatabase(paths, (db, chunks) => {
+    const sources = db.prepare("SELECT path FROM memory_sources WHERE path IS NOT NULL AND id NOT LIKE 'transcript:%'").all() as Array<{ path: string }>;
+    // A range, so the index on source_id answers it (";" is the character after ":").
+    const transcripts = db.prepare("SELECT count(*) AS count FROM memory_chunks WHERE source_id >= 'transcript:' AND source_id < 'transcript;'").get() as { count: number };
+    const scoped = chunks > MEMORY_VIEWER_SCOPED_COUNT_MAX_CHUNKS
+      ? undefined
+      : db.prepare("SELECT count(*) AS count FROM memory_chunks WHERE metadata_json IS NOT NULL AND json_extract(metadata_json, '$.scope') IS NOT NULL").get() as { count: number };
+    return {
+      // Normalised, so a doubled slash in a configured folder doesn't hide a match.
+      indexedPaths: new Set(sources.map((row) => join(row.path))),
+      transcriptChunks: Number(transcripts.count ?? 0),
+      ...(scoped ? { scopedChunks: Number(scoped.count ?? 0) } : {}),
+    };
+  });
+}
+
+/**
+ * Whether the recall index holds a source for one file, by the path file
+ * memory indexed it under. One lookup, for a caller that asks about one file.
+ * Undefined when readSqliteMemoryViewerCounts would be.
+ */
+export function sqliteMemorySourceIndexed(path: string, paths: MindStoneRuntimePaths = runtimePathsFromEnv()): boolean | undefined {
+  return withMemoryViewerDatabase(paths, (db) =>
+    db.prepare("SELECT 1 AS found FROM memory_sources WHERE path IN (?, ?) AND id NOT LIKE 'transcript:%' LIMIT 1").get(path, join(path)) !== undefined);
 }
 
 function staleSourceIds(db: DatabaseSync): string[] {

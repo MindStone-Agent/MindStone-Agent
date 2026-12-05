@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendFileSync, chmodSync, constants as fsConstants, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, openSync, closeSync, fsyncSync, readSync, fstatSync } from "node:fs";
+import { opendir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative as relativePath, resolve as resolvePath, sep } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
@@ -186,7 +187,11 @@ import {
   discoverFileMemoryDocuments,
   parseMarkdown,
   redactSecrets,
+  REDACTED_SECRET,
   readSqliteMemoryViewerCounts,
+  sqliteMemoryDatabasePath,
+  sqliteMemorySourceIndexed,
+  type SqliteMemoryViewerCounts,
   createKnowledgebaseRecallProvider,
   recallScopeForMemoryScope,
   scopeFromRequest,
@@ -3149,31 +3154,26 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const memoryDir = adminMemoryDir(gateConfig.config, paths);
-    const found = listMemoryEntryFiles(memoryDir);
+    // One scan of the folder at a time, kept a few seconds: ids, sizes, times and masked titles.
+    const found = await listMemoryEntryFiles(memoryDir);
     if (!found.ok) {
       sendJson(res, 503, { ok: false, error: MEMORY_DIR_UNREADABLE });
       return;
     }
-    const index = readSqliteMemoryViewerCounts(paths);
-    const describe = (file: MemoryEntryFile) => {
-      const title = file.size > 0 ? readMemoryEntryTitle(join(found.root, ...file.id.split("/"))) : undefined;
-      return {
-        id: file.id,
-        ...(title !== undefined ? { title } : {}),
-        size: file.size,
-        modifiedAt: new Date(file.mtimeMs).toISOString(),
-        ...(index ? { indexed: index.indexedPaths.has(join(memoryDir, ...file.id.split("/"))) } : {}),
-        ...(file.size > MEMORY_ENTRY_READ_LIMIT ? { tooLarge: true } : {}),
-      };
-    };
+    const index = memoryViewerIndexCounts(paths);
     const offset = Number(offsetText);
     const needle = q.trim().toLowerCase();
-    // Titles are read for the page only, unless the filter needs every title.
-    const matching = needle
-      ? found.files.map(describe).filter((entry) => entry.id.toLowerCase().includes(needle) || (entry.title ?? "").toLowerCase().includes(needle))
-      : undefined;
-    const total = matching ? matching.length : found.files.length;
-    const entries = matching ? matching.slice(offset, offset + MEMORY_ENTRY_LIST_MAX) : found.files.slice(offset, offset + MEMORY_ENTRY_LIST_MAX).map(describe);
+    // q is matched against what the scan kept: the id and the masked title.
+    const matching = needle ? found.files.filter((file) => file.idLower.includes(needle) || file.titleLower.includes(needle)) : found.files;
+    const total = matching.length;
+    const entries = matching.slice(offset, offset + MEMORY_ENTRY_LIST_MAX).map((file) => ({
+      id: file.id,
+      ...(file.title !== undefined ? { title: file.title } : {}),
+      size: file.size,
+      modifiedAt: new Date(file.mtimeMs).toISOString(),
+      ...(index ? { indexed: index.indexedPaths.has(join(memoryDir, ...file.id.split("/"))) } : {}),
+      ...(file.size > MEMORY_ENTRY_READ_LIMIT ? { tooLarge: true } : {}),
+    }));
     const truncated = offset + entries.length < total;
     // A count only: who asked and how many were listed, never a title or the text.
     appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "memory_entries_listed", entries: entries.length, total });
@@ -3185,18 +3185,19 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       limit: MEMORY_ENTRY_LIST_MAX,
       truncated,
       ...(truncated ? { nextOffset: offset + entries.length } : {}),
+      ...(found.scanLimited ? { scanLimited: true } : {}),
       notShown: {
         links: found.links,
         other: found.other,
-        ...(index ? { transcriptChunks: index.transcriptChunks, scopedChunks: index.scopedChunks } : {}),
+        ...(index ? { transcriptChunks: index.transcriptChunks, ...(index.scopedChunks !== undefined ? { scopedChunks: index.scopedChunks } : {}) } : {}),
       },
     });
     return;
   }
   if (req.method === "GET" && url.pathname.startsWith("/admin/memory/entries/")) {
     // One memory file's text, by the id the list gave: under the memory folder
-    // with no link at any step, capped, and with recognisable secrets masked
-    // the way the recall index masks them. The id is never sent back as given.
+    // with no link at any step and in its exact spelling on disk, capped, and
+    // with recognisable secrets masked. The id is never sent back as given.
     let id: string;
     try {
       id = decodeURIComponent(url.pathname.slice("/admin/memory/entries/".length));
@@ -3214,14 +3215,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, read.status, { ok: false, error: read.status === 503 ? MEMORY_DIR_UNREADABLE : "no such memory entry" });
       return;
     }
-    const index = readSqliteMemoryViewerCounts(paths);
+    // One lookup for this file, not the list's counts.
+    const indexed = sqliteMemorySourceIndexed(join(memoryDir, ...id.split("/")), paths);
     const title = read.head ? memoryEntryTitle(read.head, read.head.length >= read.size) : undefined;
     const entry = {
       id,
       ...(title !== undefined ? { title } : {}),
       size: read.size,
       modifiedAt: new Date(read.mtimeMs).toISOString(),
-      ...(index ? { indexed: index.indexedPaths.has(join(memoryDir, ...id.split("/"))) } : {}),
+      ...(indexed !== undefined ? { indexed } : {}),
     };
     if (!read.head) {
       appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "memory_entry_read", entry: id, size: read.size, returnedBytes: 0, tooLarge: true });
@@ -5964,9 +5966,20 @@ const MEMORY_ENTRY_READ_LIMIT = 5 * 1024 * 1024;
 const MEMORY_ENTRY_TITLE_BYTES = 4 * 1024;
 const MEMORY_ENTRY_REDACT_OVERLAP = 8 * 1024;
 const MEMORY_ENTRY_QUERY_MAX = 200;
+/** One scan looks at no more than this many .md names, and no more than this many names of any kind. */
+const MEMORY_SCAN_MAX_FILES = 20_000;
+const MEMORY_SCAN_MAX_NAMES = 200_000;
+/** How long a finished scan answers the list, and how long the index counts do. */
+const MEMORY_SCAN_CACHE_MS = 5_000;
+const MEMORY_INDEX_COUNTS_CACHE_MS = 30_000;
+/** A scan gives the event loop back after this many files, or this long, whichever is first. */
+const MEMORY_SCAN_SLICE_FILES = 100;
+const MEMORY_SCAN_SLICE_MS = 20;
 const MEMORY_DIR_UNREADABLE = "the memory folder can't be read; fix it on the gateway host";
 
-type MemoryEntryFile = { id: string; size: number; mtimeMs: number };
+/** What a scan keeps of one memory file. The title is already masked; no text is kept. */
+type MemoryEntryFile = { id: string; title?: string; size: number; mtimeMs: number; idLower: string; titleLower: string };
+type MemoryEntryScan = { ok: true; files: MemoryEntryFile[]; links: number; other: number; scanLimited: boolean };
 
 /** The memory folder the agent's file memory is read from (core's discoverFileMemoryDocuments resolves it the same way). */
 function adminMemoryDir(config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): string {
@@ -5975,66 +5988,145 @@ function adminMemoryDir(config: MindStoneConfig | undefined, paths: MindStoneRun
   return isAbsolute(configured) ? configured : resolvePath(paths.dataDir, configured);
 }
 
+// C0 and C1 controls, backslash, line and paragraph separators, zero-width and bidi characters.
+const MEMORY_ENTRY_ID_REFUSED = /[\u0000-\u001f\u007f-\u009f\\\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+
 /**
  * A memory entry id: a path relative to the memory folder with "/" between
  * names, ending in .md. No empty name (so no leading or doubled slash), no
- * name starting with a dot (so no "." or ".."), no control character, NUL or
- * backslash. The list only gives ids that pass, and the read route takes
- * nothing else.
+ * name starting with a dot (so no "." or ".."), no control character (C0 or
+ * C1), NUL, backslash, line or paragraph separator, and no zero-width or
+ * bidi character, which would make one id look like another. The list only
+ * gives ids that pass, and the read route takes nothing else.
  */
 function memoryEntryIdOk(id: string): boolean {
   if (id.length === 0 || id.length > 512 || !/\.md$/i.test(id)) return false;
-  return id.split("/").every((name) => name !== "" && !name.startsWith(".") && name !== "node_modules" && !/[\u0000-\u001f\u007f\\]/.test(name));
+  return id.split("/").every((name) => name !== "" && !name.startsWith(".") && name !== "node_modules" && !MEMORY_ENTRY_ID_REFUSED.test(name));
+}
+
+let memoryEntryScanKept: { memoryDir: string; at: number; scan: MemoryEntryScan } | undefined;
+let memoryEntryScanRunning: { memoryDir: string; scan: Promise<MemoryEntryScan | { ok: false }> } | undefined;
+
+/**
+ * The memory folder's scan for the list. A finished scan answers for
+ * MEMORY_SCAN_CACHE_MS, and requests that arrive while one is running wait
+ * for that one, so the folder is walked by one scan at a time whatever the
+ * number of requests. A scan that fails is not kept.
+ */
+function listMemoryEntryFiles(memoryDir: string): Promise<MemoryEntryScan | { ok: false }> {
+  const kept = memoryEntryScanKept;
+  if (kept && kept.memoryDir === memoryDir && performance.now() - kept.at < MEMORY_SCAN_CACHE_MS) return Promise.resolve(kept.scan);
+  if (memoryEntryScanRunning?.memoryDir === memoryDir) return memoryEntryScanRunning.scan;
+  const scan = scanMemoryEntryFiles(memoryDir)
+    .catch((): { ok: false } => ({ ok: false }))
+    .then((result) => {
+      memoryEntryScanKept = result.ok ? { memoryDir, at: performance.now(), scan: result } : undefined;
+      if (memoryEntryScanRunning?.scan === scan) memoryEntryScanRunning = undefined;
+      return result;
+    });
+  memoryEntryScanRunning = { memoryDir, scan };
+  return scan;
 }
 
 /**
- * The .md files under the memory folder, newest first, found the way file
- * memory finds them (dot names and node_modules skipped) except that a link
- * is counted and never followed. A missing folder is an empty list.
+ * The .md files under the memory folder, newest first, each with its masked
+ * title. Dot names and node_modules are skipped, as file memory skips them;
+ * unlike file memory, a link is counted and never followed. A missing folder
+ * is an empty list. Folders are read with asynchronous calls and the files in
+ * short slices, so the event loop is never held for the whole walk; the walk
+ * stops at MEMORY_SCAN_MAX_FILES .md names (or MEMORY_SCAN_MAX_NAMES names of
+ * any kind) and says so.
  */
-function listMemoryEntryFiles(memoryDir: string): { ok: true; root: string; files: MemoryEntryFile[]; links: number; other: number } | { ok: false } {
+async function scanMemoryEntryFiles(memoryDir: string): Promise<MemoryEntryScan | { ok: false }> {
   let root: string;
   try {
-    root = realpathSync(memoryDir);
+    // The spelling on disk, so ids are the names as the folder holds them.
+    root = realpathSync.native(memoryDir);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { ok: true, root: memoryDir, files: [], links: 0, other: 0 } : { ok: false };
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { ok: true, files: [], links: 0, other: 0, scanLimited: false } : { ok: false };
   }
   const files: MemoryEntryFile[] = [];
   let links = 0;
   let other = 0;
-  const walk = (dir: string, prefix: string): void => {
-    for (const item of readdirSync(dir, { withFileTypes: true })) {
-      const name = item.name;
-      if (name.startsWith(".")) continue;
-      const id = `${prefix}${name}`;
-      if (item.isSymbolicLink()) {
-        links += 1;
-      } else if (item.isDirectory()) {
-        if (name === "node_modules") continue;
-        try {
-          walk(join(dir, name), `${id}/`);
-        } catch {
-          // A folder that can't be read: counted, the rest is still listed.
-          other += 1;
+  let names = 0;
+  let examined = 0;
+  let scanLimited = false;
+  let sliceStart = performance.now();
+  let sliceFiles = 0;
+  const pending: Array<{ dir: string; prefix: string }> = [{ dir: root, prefix: "" }];
+  while (pending.length > 0 && !scanLimited) {
+    const { dir, prefix } = pending.pop()!;
+    try {
+      const handle = await opendir(dir);
+      try {
+        for (;;) {
+          const item = await handle.read();
+          if (!item) break;
+          names += 1;
+          if (names > MEMORY_SCAN_MAX_NAMES) {
+            scanLimited = true;
+            break;
+          }
+          const name = item.name;
+          if (name.startsWith(".")) continue;
+          const id = `${prefix}${name}`;
+          if (item.isSymbolicLink()) {
+            links += 1;
+          } else if (item.isDirectory()) {
+            if (name !== "node_modules") pending.push({ dir: join(dir, name), prefix: `${id}/` });
+          } else if (name.toLowerCase().endsWith(".md")) {
+            if (examined >= MEMORY_SCAN_MAX_FILES) {
+              scanLimited = true;
+              break;
+            }
+            examined += 1;
+            const found = examineMemoryEntryFile(join(dir, name), id);
+            if (found === "other") other += 1;
+            else if (found) files.push(found);
+            sliceFiles += 1;
+            if (sliceFiles >= MEMORY_SCAN_SLICE_FILES || performance.now() - sliceStart >= MEMORY_SCAN_SLICE_MS) {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              sliceStart = performance.now();
+              sliceFiles = 0;
+            }
+          }
         }
-      } else if (name.toLowerCase().endsWith(".md")) {
-        try {
-          const stat = lstatSync(join(dir, name));
-          if (stat.isFile() && stat.nlink === 1 && memoryEntryIdOk(id)) files.push({ id, size: stat.size, mtimeMs: stat.mtimeMs });
-          else other += 1;
-        } catch {
-          // Removed meanwhile: not listed.
-        }
+      } finally {
+        await handle.close().catch(() => undefined);
       }
+    } catch {
+      // The memory folder itself can't be read: no list. A folder inside it: counted, the rest is still listed.
+      if (dir === root) return { ok: false };
+      other += 1;
     }
-  };
-  try {
-    walk(root, "");
-  } catch {
-    return { ok: false };
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { ok: true, root, files, links, other };
+  return { ok: true, files, links, other, scanLimited };
+}
+
+/** One .md name of a scan: a regular file with one name and a usable id, with its masked title; "other" when it is not; nothing when it is gone. */
+function examineMemoryEntryFile(path: string, id: string): MemoryEntryFile | "other" | undefined {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.nlink !== 1 || !memoryEntryIdOk(id)) return "other";
+    const title = stat.size > 0 ? readMemoryEntryTitle(path) : undefined;
+    return { id, ...(title !== undefined ? { title } : {}), size: stat.size, mtimeMs: stat.mtimeMs, idLower: id.toLowerCase(), titleLower: (title ?? "").toLowerCase() };
+  } catch {
+    // Removed meanwhile: not listed.
+    return undefined;
+  }
+}
+
+let memoryViewerIndexKept: { databasePath: string; at: number; counts: SqliteMemoryViewerCounts | undefined } | undefined;
+
+/** The recall index's counts for the list, read at most once in MEMORY_INDEX_COUNTS_CACHE_MS (they are scans of the index). */
+function memoryViewerIndexCounts(paths: MindStoneRuntimePaths): SqliteMemoryViewerCounts | undefined {
+  const databasePath = sqliteMemoryDatabasePath(paths);
+  const kept = memoryViewerIndexKept;
+  if (kept && kept.databasePath === databasePath && performance.now() - kept.at < MEMORY_INDEX_COUNTS_CACHE_MS) return kept.counts;
+  const counts = readSqliteMemoryViewerCounts(paths);
+  memoryViewerIndexKept = { databasePath, at: performance.now(), counts };
+  return counts;
 }
 
 /**
@@ -6042,21 +6134,24 @@ function listMemoryEntryFiles(memoryDir: string): { ok: true; root: string; file
  * the redaction overlap, or nothing for a file over the read limit. The
  * entry's path is under the memory folder's real path, and its real path must
  * be that same path, so a link at any step is refused, wherever it points.
+ * The real path is the operating system's, which gives each name as the
+ * folder holds it: on a volume that ignores case or Unicode form, an id in
+ * another spelling is not the same path and is refused.
  * Then a regular file with one name, opened without following a link.
  */
 function readMemoryEntry(memoryDir: string, id: string): { ok: true; size: number; mtimeMs: number; head?: Buffer } | { ok: false; status: 404 | 503 } {
   let root: string;
   try {
-    root = realpathSync(memoryDir);
+    root = realpathSync.native(memoryDir);
   } catch (error) {
     return { ok: false, status: (error as NodeJS.ErrnoException).code === "ENOENT" ? 404 : 503 };
   }
   const target = join(root, ...id.split("/"));
   let fd: number | undefined;
   try {
-    // Under the memory folder by name, and the same path once every link is followed.
+    // Under the memory folder by name, and the same path once every link is followed and every name is spelled as on disk.
     if (!target.startsWith(`${root}${sep}`)) return { ok: false, status: 404 };
-    if (realpathSync(target) !== target) return { ok: false, status: 404 };
+    if (realpathSync.native(target) !== target) return { ok: false, status: 404 };
     // O_NONBLOCK: a FIFO put there meanwhile can't hold the event loop.
     fd = openSync(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     const stat = fstatSync(fd);
@@ -6106,6 +6201,27 @@ function utf8Prefix(buffer: Buffer, max: number): Buffer {
 }
 
 /**
+ * Memory text with recognisable secrets masked: the recall index's redactor
+ * (key shapes), then the masking the logs get (`password=…`, `api_key: …`,
+ * header lines, Bearer credentials, credentials in URLs). In that order, so a
+ * key block is masked whole before a line of it can be read as `name: value`.
+ * Both are linear in the length of the text.
+ */
+function maskMemoryText(text: string): string {
+  // The second pass can take the first word of the first pass's marker as a value; what it leaves is tidied.
+  return maskInlineSecrets(redactSecrets(text)).replaceAll(`***${REDACTED_SECRET.slice(REDACTED_SECRET.indexOf(" "))}`, "***");
+}
+
+const WHITESPACE = /\s/;
+
+/** Text without its last run of characters that are not whitespace: back to just after the last whitespace, or nothing. */
+function dropTrailingRun(text: string): string {
+  let end = text.length;
+  while (end > 0 && !WHITESPACE.test(text[end - 1]!)) end -= 1;
+  return text.slice(0, end);
+}
+
+/**
  * A memory file's title from its first bytes, as file memory picks it: the
  * frontmatter description, else the first "# " heading, else the frontmatter
  * name. Masked like the text, and at most 200 characters.
@@ -6117,24 +6233,48 @@ function memoryEntryTitle(head: Buffer, whole: boolean): string | undefined {
   const parsed = parseMarkdown(text);
   const heading = parsed.body.split("\n").map((line) => line.trim()).find((line) => line.startsWith("# "))?.replace(/^#\s+/, "").trim();
   const title = parsed.frontmatter.description || heading || parsed.frontmatter.name;
-  return title ? [...redactSecrets(title)].slice(0, 200).join("") : undefined;
+  return title ? [...maskMemoryText(title)].slice(0, 200).join("") : undefined;
 }
 
 /**
- * The text shown for one memory entry: masked with the recall index's
- * redactor, then cut to the content cap on a character boundary. Masking runs
- * before the cut, over a little more than the cap, so a secret that crosses
- * the cut is not returned in part.
+ * The text shown for one memory entry. Nothing that may be a secret cut short
+ * is returned:
+ *  - when the file holds more than was read, the last run of characters with
+ *    no whitespace in it is dropped from what was read (the read may have
+ *    stopped inside a secret);
+ *  - then the text is masked;
+ *  - then, if it is over the content cap, it is cut to the cap on a character
+ *    boundary, and unless the cut falls on whitespace the last run with no
+ *    whitespace is dropped again, with a mask marker the cut went through.
+ * So a file with no whitespace that is over the cap comes back as empty text
+ * with `truncated`. `truncated` says the text returned is not the whole
+ * file's text once decoded and masked; `redacted` says masking changed the
+ * text that is returned.
  */
 function memoryEntryContent(head: Buffer, size: number): { content: string; truncated: boolean; redacted: boolean } {
-  // More in the file than was read: the last character read may be cut.
-  const raw = (head.length < size ? utf8Prefix(head, head.length - 1) : head).toString("utf-8");
-  const masked = redactSecrets(raw);
+  const more = head.length < size;
+  // More in the file than was read: the last character read may be cut too.
+  const decoded = (more ? utf8Prefix(head, head.length - 1) : head).toString("utf-8");
+  const raw = more ? dropTrailingRun(decoded) : decoded;
+  const masked = maskMemoryText(raw);
   const bytes = Buffer.from(masked, "utf-8");
+  let content = masked;
+  if (bytes.length > MEMORY_ENTRY_CONTENT_MAX) {
+    const cut = utf8Prefix(bytes, MEMORY_ENTRY_CONTENT_MAX).toString("utf-8");
+    const onWhitespace = cut.length === 0 || WHITESPACE.test(cut[cut.length - 1]!) || (masked.startsWith(cut) && WHITESPACE.test(masked[cut.length] ?? ""));
+    content = onWhitespace ? cut : dropTrailingRun(cut);
+    // A marker the cut went through ("[redacted" and a space) is not a secret, and not the file's text either.
+    for (;;) {
+      const at = content.lastIndexOf(REDACTED_SECRET[0]!);
+      if (at === -1 || content.length - at >= REDACTED_SECRET.length || !REDACTED_SECRET.startsWith(content.slice(at))) break;
+      content = dropTrailingRun(content.slice(0, at));
+    }
+  }
   return {
-    content: utf8Prefix(bytes, MEMORY_ENTRY_CONTENT_MAX).toString("utf-8"),
-    truncated: head.length < size || bytes.length > MEMORY_ENTRY_CONTENT_MAX,
-    redacted: masked !== raw,
+    content,
+    truncated: more || bytes.length > MEMORY_ENTRY_CONTENT_MAX,
+    // Unmasked text is returned as a prefix of the file's text; anything else was changed by masking.
+    redacted: !raw.startsWith(content),
   };
 }
 
