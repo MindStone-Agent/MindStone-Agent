@@ -287,8 +287,19 @@ CHILD_READ="$(BEFORE="${BEFORE_CHILD}" node -e '
 ' "${STUB_LOG}")"
 [[ -n "${CHILD_READ}" ]] || fail "control: the delegated child never ran its read tool"
 expect_in "SANDBOX-EDITED-MARK" "${CHILD_READ}" "a delegated child reading the file its parent wrote"
+# A file the child shares is the parent conversation's: stored and audited under the parent's key.
+[[ "$(turn files 'TOOL:delegate:{"agent":"default","task":"TOOL:share_file:{\"path\":\"notes/a.txt\"}"}' 90)" == 200 ]] || fail "the delegated share turn"
+AUDIT_KEY="$(node -e '
+  const fs = require("fs"); const path = require("path"); const files = [];
+  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name === "audit.jsonl") files.push(p); } };
+  walk(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone");
+  const rows = files.flatMap((f) => fs.readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))).filter((r) => r.action === "file_stored" && r.name && r.name.endsWith("a.txt"));
+  process.stdout.write(rows.length ? String(rows.at(-1).sessionKey) : "");
+')"
+[[ -n "${AUDIT_KEY}" ]] || fail "control: the child's share_file wrote no file_stored audit line"
+[[ "${AUDIT_KEY}" != *":mindstone-delegate:"* ]] || fail "a file a child shared was audited under the child's key: ${AUDIT_KEY}"
 set_delegation ''
-echo "ok: a delegated child works in its parent conversation's sandbox folder and reads the file the parent wrote"
+echo "ok: a delegated child works in its parent conversation's sandbox folder, reads the file the parent wrote, and shares it as the parent conversation's"
 
 # Output: past the head's 800 lines nothing is lost when nothing is dropped; past ~40 KB the tail and a
 # note naming the full log come back, and the log holds everything.

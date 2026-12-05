@@ -31,7 +31,7 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome } from "./delegate.js";
+import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
@@ -542,6 +542,19 @@ function failureBodyForAudience(body: unknown, audience: RouteAudience): Record<
 }
 
 /**
+ * Whether this turn has file tools, so a delegated child shares a working folder with it (#304): the
+ * owner's sandbox tools, or built-in file tools (routing.pi.gatewayBuiltinTools) for the owner or a
+ * tool sender when the sandbox is off (in sandbox mode only the owner has any).
+ */
+function turnHasFileTools(config: MindStoneConfig | undefined, audience: RouteAudience, toolsAllowed: boolean): boolean {
+  const sandboxOn = config?.sandbox?.enabled === true;
+  const builtins: unknown = config?.routing?.pi?.gatewayBuiltinTools;
+  const hasBuiltins = Array.isArray(builtins) && builtins.some((name) => name === "read" || name === "write" || name === "edit" || name === "bash");
+  if (audience === "owner") return sandboxOn || hasBuiltins;
+  return toolsAllowed && !sandboxOn && hasBuiltins;
+}
+
+/**
  * Marks a delegated agent's run (#177). A symbol: a request's JSON metadata can't hold one, so no
  * caller can mark its own turn a child, and metadata written as JSON leaves it out.
  */
@@ -998,7 +1011,9 @@ export function mcpOwnerExtension(paths: MindStoneRuntimePaths, turn?: GatewayTu
  * A missing token file refuses the turn later.
  */
 /** The sandbox's share_file (#219): streams a sandbox file into the store, up to 50 MB. */
-function sandboxShareFile(paths: MindStoneRuntimePaths, turn: GatewayTurnInfo): NonNullable<PiSessionSandboxOptions["shareFile"]> {
+function sandboxShareFile(paths: MindStoneRuntimePaths, sharedBy: GatewayTurnInfo): NonNullable<PiSessionSandboxOptions["shareFile"]> {
+  // A delegated child shares from its parent's folder (#304), so the file is the parent conversation's.
+  const turn: GatewayTurnInfo = { ...sharedBy, ...(sharedBy.sessionKey ? { sessionKey: delegateParentSessionKey(sharedBy.sessionKey) } : {}) };
   return async ({ path, stream }) => {
     const meta = await storeFileStream({
       dataDir: paths.dataDir,
@@ -2333,7 +2348,7 @@ async function runConfiguredRouteUncounted(input: {
           config: input.config,
           // A working folder the child shares (#304): the owner's (sandbox or built-in tools), or a tool
           // sender's built-in tools when the sandbox is off (in sandbox mode only the owner has file tools).
-          sharedFolder: input.audience === "owner" || (toolsAllowed && input.config?.sandbox?.enabled !== true),
+          sharedFolder: turnHasFileTools(input.config, input.audience, toolsAllowed),
           runChild: (agentId, task, signal) => runDelegateChild({
             parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents },
             agentId,
