@@ -7,7 +7,10 @@
 #     proposal end with the terminal line; with no proposal, nothing is added
 #   - a connector owner turn (loopback) ends with the connector line, in the stored reply and in
 #     what was sent; with no proposal, nothing; a non-owner connector turn whose memory proposal is
-#     recorded gets no line
+#     recorded gets no line; a reply that is only a proposal block posts the line alone
+#   - RPC chat.send gets the terminal line; a turn whose only proposal was refused gets none
+#   - a connector whose sends wait for approval (approval_required) adds no line: a proposal-only
+#     reply makes its proposal card and no send card, and a held draft is the reply alone
 # A stub OpenAI-compatible provider on base+63 answers Pi with the text in a control file; the
 # gateway is on base+62. Synthetic text only.
 set -euo pipefail
@@ -175,5 +178,66 @@ BEFORE="$(proposals)"
 connector_turn c-guest alice
 [[ "$(proposals)" -gt "${BEFORE}" ]] || fail "control: the non-owner's memory proposal recorded nothing, so this case proves nothing"
 [[ "$(cat "${OUT}/conn-c-guest.txt")" == "${SAID}" ]] || fail "a non-owner connector turn got an approvals line: $(head -c 400 "${OUT}/conn-c-guest.txt")"
+
+# 3d. The gateway's RPC chat.send is the same terminal surface.
+skill_reply rpc-skill
+URL="${URL}" node --input-type=module -e '
+const response = await fetch(process.env.URL + "/rpc", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "1", method: "chat.send", params: { message: "Create a chat check skill.", sessionKey: "agent:default:rpc-skill" } }), signal: AbortSignal.timeout(60000) });
+const body = await response.json();
+if (response.status !== 200 || !body.ok) { console.error("status " + response.status + " " + JSON.stringify(body).slice(0, 300)); process.exit(1); }
+process.stdout.write(body.result.entry.text);' >"${OUT}/rpc-skill.txt" || fail "the RPC chat.send turn was not answered"
+[[ "$(cat "${OUT}/rpc-skill.txt")" == "${SAID}"$'\n\n'"${TERMINAL_NOTE}" ]] || fail "an RPC chat.send turn with a proposal did not end with the terminal line alone: $(head -c 400 "${OUT}/rpc-skill.txt")"
+
+# 3e. A turn whose only proposal was refused says why and gets no line.
+printf '%s\n\n```mindstone-skill-proposal\n{"id":"Not A Valid Id","label":"x"}\n```' "${SAID}" >"${REPLY_FILE}"
+BEFORE="$(proposals)"
+cli_turn refused "Create a chat check skill."
+[[ "$(proposals)" == "${BEFORE}" ]] || fail "control: the refused skill block was recorded"
+grep -qF "The skill proposal wasn't saved" "${OUT}/cli-refused.txt" || fail "control: the refused block was not said as refused: $(head -c 400 "${OUT}/cli-refused.txt")"
+if grep -qF "Waiting for your approval" "${OUT}/cli-refused.txt"; then fail "a turn whose only proposal was refused got an approvals line: $(head -c 400 "${OUT}/cli-refused.txt")"; fi
+
+# 3f. A connector owner reply that is only a proposal block posts the connector line alone.
+printf '```mindstone-skill-proposal\n{"id":"conn-only","label":"Chat check","description":"Replies all systems nominal","instructions":"When the owner says chat check, reply: all systems nominal."}\n```' >"${REPLY_FILE}"
+connector_turn c-only clint
+[[ "$(cat "${OUT}/conn-c-only.txt")" == "${CONNECTOR_NOTE}" ]] || fail "a connector owner reply that was only a proposal block did not post the connector line alone: $(head -c 400 "${OUT}/conn-c-only.txt")"
+
+# 3g. A connector whose sends wait for approval (sendPolicy approval_required, email's default):
+# no line. A reply that is only a proposal block makes its proposal card and no send card; a reply
+# with text is held as a draft without the line.
+kinds() { node -e '
+const fs = require("fs"); const p = process.argv[1];
+const actions = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8")).actions : [];
+process.stdout.write(String(actions.filter((a) => a.kind === process.argv[2]).length));' "${TEMP_RUNTIME}/mindstone/approvals/actions.json" "$1"; }
+kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true
+python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c["channels"]["loopback"]["sendPolicy"] = "approval_required"
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+RESTART_MARK="${TEMP_RUNTIME}/restart.mark"; touch "${RESTART_MARK}"; sleep 1
+./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 60); do [[ "${SPOOL}/status.json" -nt "${RESTART_MARK}" ]] && grep -qs '"startedAt"' "${SPOOL}/status.json" && break; sleep 0.25; done
+[[ "${SPOOL}/status.json" -nt "${RESTART_MARK}" ]] || fail "the loopback connector did not restart"
+# held_turn ID: one owner DM; waits until the turn has recorded its skill card.
+held_turn() {
+  local before; before="$(kinds skill_install)"
+  printf '{"messageId":"%s","text":"Create a chat check skill.","senderId":"clint","chatId":"dm-clint","chatType":"direct"}\n' "$1" >>"${SPOOL}/inbox.jsonl"
+  for _ in $(seq 1 120); do [[ "$(kinds skill_install)" -gt "${before}" ]] && break; sleep 0.25; done
+  [[ "$(kinds skill_install)" -gt "${before}" ]] || fail "control: the held connector turn $1 recorded no skill card"
+  sleep 2
+}
+printf '```mindstone-skill-proposal\n{"id":"held-only","label":"Chat check","description":"Replies all systems nominal","instructions":"When the owner says chat check, reply: all systems nominal."}\n```' >"${REPLY_FILE}"
+SENDS="$(kinds connector_send)"
+held_turn h-only
+[[ "$(kinds connector_send)" == "${SENDS}" ]] || fail "a proposal-only reply on an approval_required connector made a send card: $(node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).actions.filter((x) => x.kind === "connector_send").at(-1); process.stdout.write(JSON.stringify(a?.send ?? {}).slice(0, 300))' "${TEMP_RUNTIME}/mindstone/approvals/actions.json")"
+if grep -qs '"inReplyToMessageId":"h-only"' "${SPOOL}/outbox.jsonl"; then fail "a proposal-only reply on an approval_required connector was sent"; fi
+skill_reply held-text
+held_turn h-text
+[[ "$(kinds connector_send)" == "$((SENDS + 1))" ]] || fail "control: the reply with text on an approval_required connector was not held as one draft"
+HELD="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).actions.filter((x) => x.kind === "connector_send").at(-1).send.text)' "${TEMP_RUNTIME}/mindstone/approvals/actions.json")"
+[[ "${HELD}" == "${SAID}" ]] || fail "a draft held on an approval_required connector carries more than the reply: ${HELD:0:300}"
 
 echo "approval-cue smoke passed"
