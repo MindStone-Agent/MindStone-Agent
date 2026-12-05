@@ -1071,45 +1071,33 @@ function openAiModels(config: MindStoneConfig | undefined, audience: RouteAudien
   return { object: "list", data: ids.map((id) => ({ id, object: "model", created: 0, owned_by: "mindstone-agent" })) };
 }
 
-/** A model's context size when neither Pi nor the config says (the gateway's own prompt budget default). */
-export const DEFAULT_MODEL_CONTEXT_TOKENS = 128_000;
+/**
+ * How much of a conversation a client may send per request, in its own token count (#284). The
+ * gateway keeps the whole conversation in its session and compacts it there; from each request it
+ * takes only the new turn. So a client's context budget for a MindStone model is room to send, not
+ * the model's window. It has to be large because a client's estimate can be far above the model's
+ * count: the Console counts any text over 4 KB at one token per byte (a 145,000-character paste is
+ * 145,000 "tokens", about 36,000 real ones), and with a budget near the model's window it summarizes
+ * the conversation and drops that message. The request body is still capped at 32 MiB; a single
+ * message too large for the model fails at the model, with its error shown.
+ */
+export const CLIENT_CONTEXT_TOKENS = 1_000_000;
 
 /**
- * The model list with each model's context size (#284): `context_length`, and `pricing` at zero (an
- * OpenAI-compatible client such as the Console builds its token budget from these two only when every
- * model has both). Without it the Console guessed 32,000 tokens for a model it didn't know, trimmed and
- * summarized long conversations to that, and could drop a large newest message altogether. For
- * `mindstone/<agentId>` it is that agent's model's window as Pi knows it, else the agent's
- * `contextWindowTokens`, else DEFAULT_MODEL_CONTEXT_TOKENS; a raw model id is looked up the same way.
+ * The model list with each model's context size (#284): `context_length` (CLIENT_CONTEXT_TOKENS for
+ * every model, see above) and `pricing` at zero. An OpenAI-compatible client such as the Console
+ * builds its token budget from these two only when every model has both; without them the Console
+ * guessed 32,000 tokens.
  */
-export async function openAiModelsWithContext(
-  config: MindStoneConfig | undefined,
-  audience: RouteAudience,
-  piWindows: () => Promise<Map<string, number>>,
-): Promise<unknown> {
+export function openAiModelsWithContext(config: MindStoneConfig | undefined, audience: RouteAudience): unknown {
   const list = openAiModels(config, audience) as { object: string; data: Array<Record<string, unknown> & { id: string }> };
-  let windows = new Map<string, number>();
-  try { windows = await piWindows(); } catch { windows = new Map(); }
   for (const entry of list.data) {
-    const agentId = entry.id.startsWith("mindstone/") ? entry.id.slice("mindstone/".length) : undefined;
-    const knownAgent = agentId !== undefined && (agentId === "default" || Boolean(config?.agents && Object.prototype.hasOwnProperty.call(config.agents, agentId)));
-    const modelId = knownAgent ? resolveAgentModelId({ config, agentId: agentId!, requested: undefined }) : entry.id;
-    const configured = knownAgent ? config?.agents?.[agentId!]?.contextWindowTokens : undefined;
-    const window = windows.get(modelId) ?? (typeof configured === "number" && configured > 0 ? configured : undefined) ?? DEFAULT_MODEL_CONTEXT_TOKENS;
-    entry.context_length = window;
+    entry.context_length = CLIENT_CONTEXT_TOKENS;
     entry.pricing = { prompt: "0", completion: "0" };
   }
   return list;
 }
 
-/** Pi's context window for each model it knows, by `provider/id`; empty without a Pi routing mode. */
-async function piModelContextWindows(config: MindStoneConfig | undefined): Promise<Map<string, number>> {
-  const mode = resolveRoutingMode(config);
-  if (mode !== "pi" && mode !== "pi-session") return new Map();
-  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
-  const models = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).listModels();
-  return new Map(models.filter((model) => typeof model.contextWindowTokens === "number" && model.contextWindowTokens > 0).map((model) => [model.id, model.contextWindowTokens as number]));
-}
 
 /**
  * Conversation titles (#205). A client such as the Console asks for a title
@@ -6376,7 +6364,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 404, openAiError("OpenAI-compatible HTTP surfaces are disabled", "disabled", "disabled"));
       return;
     }
-    sendJson(res, 200, await openAiModelsWithContext(loadedConfig.config, requestAudience(req), () => piModelContextWindows(loadedConfig.config)));
+    sendJson(res, 200, openAiModelsWithContext(loadedConfig.config, requestAudience(req)));
     return;
   }
 
