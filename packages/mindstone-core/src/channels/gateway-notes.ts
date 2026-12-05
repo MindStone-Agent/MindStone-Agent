@@ -65,12 +65,18 @@ const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_
  * The notes whose reason is free text: the fixed start, then anything, then
  * the ".)" every one of them ends with, within the one paragraph. The reason
  * can't be matched exactly (it names ids, domains, limits), but the start is
- * the runtime's own wording and nothing a model would write by chance.
+ * the runtime's own wording and nothing a model would write by chance. No
+ * reason the runtime writes has ".)" in it, so the first ".)" after the start
+ * closes the note: a paragraph that goes on past it is the model's own text,
+ * and is left whole.
  */
 const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START];
 
-/** Every note's fixed start: a paragraph still being written that could become one of these is held (`holdOpenTail`). */
-const NOTE_STARTS = [...EXACT_NOTES, ...COUNT_TEMPLATES.map((template) => template.start), ...REASON_NOTE_STARTS];
+/** True when the first ".)" after a reason note's start is where the text ends, or there is none yet. */
+function firstCloseAtEnd(text: string, start: string): boolean {
+  const at = text.indexOf(".)", start.length);
+  return at === -1 || at === text.length - 2;
+}
 
 /** Whitespace only: runs of spaces and line breaks are one space, none at either end. */
 function normalized(text: string): string {
@@ -83,14 +89,15 @@ export function isGatewayNote(paragraph: string): boolean {
   if (!text.startsWith("(") || !text.endsWith(")")) return false;
   if (EXACT_NOTES.includes(text)) return true;
   if (COUNT_TEMPLATES.some((template) => template.pattern.test(text))) return true;
-  return REASON_NOTE_STARTS.some((start) => text.length > start.length + 2 && text.startsWith(start) && text.endsWith(".)"));
+  return REASON_NOTE_STARTS.some((start) => text.length > start.length + 2 && text.startsWith(start) && text.endsWith(".)") && firstCloseAtEnd(text, start));
 }
 
 /** True when a paragraph still being written may yet turn out to be one of the notes. */
 function mayBecomeGatewayNote(paragraph: string): boolean {
   const text = normalized(paragraph);
   if (!text.startsWith("(")) return false;
-  return NOTE_STARTS.some((start) => start.startsWith(text) || text.startsWith(start));
+  if (REASON_NOTE_STARTS.some((start) => start.startsWith(text) || (text.startsWith(start) && firstCloseAtEnd(text, start)))) return true;
+  return [...EXACT_NOTES, ...COUNT_TEMPLATES.map((template) => template.start)].some((start) => start.startsWith(text) || text.startsWith(start));
 }
 
 /**

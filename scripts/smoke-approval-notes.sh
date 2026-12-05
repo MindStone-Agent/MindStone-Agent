@@ -7,6 +7,10 @@
 #   - a copied Approvals line, or a copied cap line, with nothing proposed: no note at all
 #   - a sentence close to the line but not the line, and the line quoted in a code block, stay
 #   - a copied line in the middle of a streamed reply goes, and the text after it stays
+#   - a refusal note is closed by its first ".)": the model's text after it in the same paragraph
+#     stays; a copied refusal note with its reason, and a copied note split over two lines, go
+#   - every streamed case runs with 7- and 1-character chunks, and what was shown is the stored
+#     reply (the gateway logs no divergence); a fixed-seed fuzz of the stream filter (1000 replies)
 #   - mixed turn (persona capped, skill recorded): the cap line, then one cue, on the Console
 #     (streamed and not), the CLI and a connector owner turn (stored and sent)
 #   - the notes stay out of what reaches the model later: transcript recall indexing, and the
@@ -57,8 +61,10 @@ c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
-# The stub provider: streams whatever the control file holds, a few characters at a time.
-STUB_PORT="${STUB_PORT}" REPLY_FILE="${REPLY_FILE}" node -e '
+# The stub provider: streams whatever the control file holds, CHUNK_FILE's number of characters at a time.
+CHUNK_FILE="${TEMP_RUNTIME}/chunk.txt"
+echo 7 >"${CHUNK_FILE}"
+STUB_PORT="${STUB_PORT}" REPLY_FILE="${REPLY_FILE}" CHUNK_FILE="${CHUNK_FILE}" node -e '
 const fs = require("fs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 require("http").createServer((req, res) => {
@@ -68,7 +74,8 @@ require("http").createServer((req, res) => {
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(chunk({ role: "assistant", content: "" }, null));
-    for (let i = 0; i < text.length; i += 7) { res.write(chunk({ content: text.slice(i, i + 7) }, null)); await sleep(2); }
+    const size = Number(fs.readFileSync(process.env.CHUNK_FILE, "utf8")) || 7;
+    for (let i = 0; i < text.length; i += size) { res.write(chunk({ content: text.slice(i, i + size) }, null)); await sleep(size === 1 ? 0 : 2); }
     res.write(chunk({}, "stop"));
     res.end("data: [DONE]\n\n");
   });
@@ -90,8 +97,13 @@ const fs = require("fs"); const p = process.argv[1];
 const actions = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8")).actions : [];
 process.stdout.write(String(actions.filter((a) => a.kind === process.argv[2]).length));' "${TEMP_RUNTIME}/mindstone/approvals/actions.json" "$1"; }
 
-# turn NAME STREAM: one Console (chat completions) owner turn; the reply text goes to ${OUT}/NAME.txt.
+# turn NAME MODE: one Console (chat completions) owner turn; the reply text goes to ${OUT}/NAME.txt.
+# MODE is json, stream (7-character chunks) or stream1 (1-character chunks). A streamed turn must
+# show what is stored: the gateway logs a line when the two differ.
 turn() {
+  local mode="$2" diverged_before
+  if [[ "${mode}" == stream1 ]]; then echo 1 >"${CHUNK_FILE}"; mode=stream; else echo 7 >"${CHUNK_FILE}"; fi
+  diverged_before="$(grep -c "the streamed reply and the stored reply differ" "${TEMP_RUNTIME}/gateway.log" || true)"
   URL="${URL}" node --input-type=module -e '
 import fs from "node:fs";
 const [file, stream, conversation] = process.argv.slice(1);
@@ -101,7 +113,8 @@ let text = "";
 if (stream === "stream") {
   for (const block of (await response.text()).split("\n\n")) { const data = block.replace(/^data: /, ""); if (!data || data === "[DONE]") continue; text += JSON.parse(data).choices[0].delta.content ?? ""; }
 } else text = (await response.json()).choices[0].message.content;
-fs.writeFileSync(file, text);' "${OUT}/$1.txt" "$2" "conv-$1" || fail "turn $1 was not answered"
+fs.writeFileSync(file, text);' "${OUT}/$1.txt" "${mode}" "conv-$1" || fail "turn $1 was not answered"
+  [[ "$(grep -c "the streamed reply and the stored reply differ" "${TEMP_RUNTIME}/gateway.log" || true)" == "${diverged_before}" ]] || fail "turn $1 ($2): what was shown is not the stored reply: $(grep "the streamed reply and the stored reply differ" "${TEMP_RUNTIME}/gateway.log" | tail -1)"
 }
 # stored TEXT: the last stored assistant reply that carries TEXT.
 stored() {
@@ -131,7 +144,7 @@ done
 [[ "$(kinds persona_create)" == "3" ]] || fail "control: the persona cap was not filled ($(kinds persona_create) persona cards)"
 
 # 1. Persona capped, the model copied the Approvals line: the cap line, no Approvals line.
-for mode in stream json; do
+for mode in stream stream1 json; do
   { printf '%s\n\n' "${SAID}"; persona_block "capped-${mode}"; printf '\n\n%s' "${APPROVALS_NOTE}"; } >"${REPLY_FILE}"
   turn "capped-${mode}" "${mode}"
   [[ "$(kinds persona_create)" == "3" ]] || fail "control: the capped persona (${mode}) was recorded"
@@ -140,7 +153,7 @@ for mode in stream json; do
 done
 
 # 2. Nothing proposed: a copied Approvals line, or a copied cap line, is taken out.
-for mode in stream json; do
+for mode in stream stream1 json; do
   printf '%s\n\n%s' "${PLAIN}" "${APPROVALS_NOTE}" >"${REPLY_FILE}"
   turn "copied-${mode}" "${mode}"
   expect "copied-${mode}" "${PLAIN}" "a copied Approvals line with nothing proposed (${mode}) was kept"
@@ -151,7 +164,7 @@ done
 
 # 3. Close to the line but not the line, and the line quoted in a code block: left as written.
 NEAR="${PLAIN}"$'\n\n'"Waiting for your approval on the Approvals page."$'\n\n'"(Waiting for your approval on the Approvals page.)"$'\n\n```\n'"${APPROVALS_NOTE}"$'\n```'
-for mode in stream json; do
+for mode in stream stream1 json; do
   printf '%s' "${NEAR}" >"${REPLY_FILE}"
   turn "near-${mode}" "${mode}"
   expect "near-${mode}" "${NEAR}" "a sentence close to the line, or the line in a code block, was changed (${mode})"
@@ -159,11 +172,31 @@ done
 
 # 4. A copied line in the middle of a streamed reply: it goes, the text after it stays.
 printf 'First part.\n\n%s\n\nSecond part.' "${APPROVALS_NOTE}" >"${REPLY_FILE}"
-turn middle stream
-expect middle "First part."$'\n\n'"Second part." "a copied line in the middle of a streamed reply was not taken out cleanly"
+for mode in stream stream1; do
+  printf 'First part.\n\n%s\n\nSecond part.' "${APPROVALS_NOTE}" >"${REPLY_FILE}"
+  turn "middle-${mode}" "${mode}"
+  expect "middle-${mode}" "First part."$'\n\n'"Second part." "a copied line in the middle of a streamed reply (${mode}) was not taken out cleanly"
+done
+
+# 4b. A refusal note ends at its first ".)": the model's text after it stays, whole.
+KEEP="I checked the logs."$'\n\n'"(The network proposal wasn't saved: the sandbox can already reach pypi.org.) So you do not need to approve anything; run pip install requests again and it will work (I tested it.)"
+for mode in stream stream1 json; do
+  printf '%s' "${KEEP}" >"${REPLY_FILE}"
+  turn "keep-${mode}" "${mode}"
+  expect "keep-${mode}" "${KEEP}" "a paragraph that goes on past a refusal note's first \".)\" lost text (${mode})"
+done
+# 4c. A copied refusal note with its reason, and a copied note split over two lines: they go.
+for mode in stream stream1 json; do
+  printf 'Done.\n\n%s' "(The network proposal wasn't saved: the sandbox can already reach pypi.org.)" >"${REPLY_FILE}"
+  turn "reason-${mode}" "${mode}"
+  expect "reason-${mode}" "Done." "a copied refusal note with its reason (${mode}) was kept"
+  printf 'Done.\n\n(Waiting for your approval\non the [Approvals](/mindstone/approvals) page.)' >"${REPLY_FILE}"
+  turn "split-${mode}" "${mode}"
+  expect "split-${mode}" "Done." "a copied note split over two lines (${mode}) was kept"
+done
 
 # 5. Mixed turn: persona capped, skill recorded, the Approvals line copied too. The cap line, then one cue.
-for mode in stream json; do
+for mode in stream stream1 json; do
   { printf '%s\n\n' "${SAID}"; persona_block "mixed-${mode}"; printf '\n\n'; skill_block "mixed-${mode}"; printf '\n\n%s' "${APPROVALS_NOTE}"; } >"${REPLY_FILE}"
   BEFORE="$(kinds skill_install)"
   turn "mixed-${mode}" "${mode}"
@@ -208,5 +241,33 @@ const assistant = plan.messages.find((m) => m.role === "assistant");
 if (!assistant || assistant.text !== said || assistant.content !== said) { console.error("a route message from the transcript carries a runtime note: " + JSON.stringify(assistant).slice(0, 400)); process.exit(1); }
 if (!plan.messages.some((m) => m.role === "user" && m.text === "And another?")) { console.error("control: the route lost the user turn"); process.exit(1); }
 ' "${SAID}" "${APPROVALS_NOTE}" "${TERMINAL_NOTE}" "${CAP_NOTE}" "${CONNECTOR_NOTE}" || fail "the notes reach the model later"
+
+# 7. The stream filter, fuzzed (fixed seed, 1000 replies of notes, near-misses, fences and plain text,
+# in parts, some broken off, fed in 1- to 6-character chunks): what is shown is the stored reply.
+node --input-type=module -e '
+const core = await import("./packages/mindstone-core/dist/index.js");
+let seed = 307;
+const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+const pick = (list) => list[Math.floor(rnd() * list.length)];
+const notes = [core.CONSOLE_APPROVALS_NOTE, core.TERMINAL_APPROVALS_NOTE, core.CONNECTOR_APPROVALS_NOTE, core.PERSONA_CAPPED_NOTE, core.SKILL_CLASH_NOTE, core.extraSkillBlocksNote(2), core.PERSONA_REFUSED_NOTE_START + "bad id (x).)", core.NETWORK_DROPPED_NOTE_START + "already allowed.)"];
+const paragraphs = [...notes, "Hello there.", "(a) item\n(b) item", "(The file is big.)", "(Waiting for your approval", "(The persona proposal wasn" + String.fromCharCode(39) + "t saved", "```\ncode " + notes[0] + "\n```", "```js\nx\n```", "~~~\n(T\n~~~", "(", "(Only one persona proposal per reply", notes[0] + " extra", "Text\n" + notes[1], notes[7] + " And more (really.)", "  " + notes[2], notes[3].replace(/ /g, "\n"), notes[0].replace(/ /g, "\n")];
+const separators = ["\n\n", "\n", "\r\n\r\n", "\n\n\n", " "];
+let bad = 0;
+for (let n = 0; n < 1000; n += 1) {
+  const parts = [];
+  const count = 1 + Math.floor(rnd() * 3);
+  for (let p = 0; p < count; p += 1) {
+    let text = ""; const k = 1 + Math.floor(rnd() * 4);
+    for (let i = 0; i < k; i += 1) text += (i ? pick(separators) : "") + pick(paragraphs);
+    parts.push({ text: (rnd() < 0.2 ? "  " : "") + text + (rnd() < 0.3 ? "\n" : ""), failed: rnd() < 0.15 && p < count - 1 });
+  }
+  const filter = new core.ReplyStreamFilter(); let shown = ""; const size = 1 + Math.floor(rnd() * 6);
+  for (const part of parts) { for (let i = 0; i < part.text.length; i += size) shown += filter.push(part.text.slice(i, i + size)); filter.segmentBreak({ failed: part.failed }); }
+  const stored = core.stripGatewayNotes(core.extractActionProposals(filter.raw, { repeatedBlocksOnce: true }).text).trim();
+  shown += filter.finish(stored);
+  if (filter.diverged || shown !== stored) { bad += 1; if (bad === 1) console.error("first: " + JSON.stringify({ parts, size, shown, stored }).slice(0, 600)); }
+}
+if (bad) { console.error(bad + " of 1000 fuzzed streamed replies showed what was not stored"); process.exit(1); }
+' || fail "the fuzzed stream filter showed what was not stored"
 
 echo "approval-notes smoke passed"
