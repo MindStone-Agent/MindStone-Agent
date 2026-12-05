@@ -485,6 +485,7 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
   // A text file: the Console puts its text in front of the message (resendFiles 'text' sends it again
   // with every later turn). The message then reads the same each time, so a regenerate is taken back.
   // Sent without that text, the message would not match the session copy and nothing would be taken back.
+  // This pins the gateway's half; whether the Console sends the text again is the Console's own tests.
   {
     const withText = U("FILE BODY: quarterly totals 1, 2, 3.\nSummarize this file.");
     t = await turn("a text-file turn", "conv-tf", [withText], { history: FULL, parent: ROOT });
