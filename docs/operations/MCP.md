@@ -2,6 +2,8 @@
 
 The agent can use tools from [Model Context Protocol](https://modelcontextprotocol.io) servers that an admin adds. Nothing is set up by default: a fresh install has no servers and no tools, and a tool is usable only after an admin allows that one tool.
 
+In the Console: **MindStone**, **MCP servers**. Anyone with admin access can see the page; adding or removing a server, listing a server's tools, and allowing or removing a tool need advanced settings turned on first (MindStone settings, **Advanced settings**).
+
 ## What it does
 
 - **An admin adds a server** by its https address, with an optional bearer token kept as a stored secret.

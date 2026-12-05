@@ -3,7 +3,7 @@
 **Status:** Design draft, 2026-09-23. Proposals for discussion; nothing here is scheduled.
 **Part of:** the MindStone Console design (`CONSOLE_DESIGN.md`, #15, #38). Most of what follows is harness work in the gateway and core; the Console is where a person sees and controls it.
 **Touches:** #29 (scheduler), #41 (clean-room review session), #24 (approvals), #28 (pack registry), #39 (Synapse).
-**Owner:** Product direction by Clint, 2026-09-23. Research and engineering design by Cairn.
+**Owner:** the maintainers (product direction, research and engineering design), 2026-09-23.
 
 ## 1. Why this document exists
 

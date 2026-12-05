@@ -110,7 +110,7 @@ export function imageDescribeFailedNote(visionModel: string, why: string): strin
 }
 
 export const IMAGE_NO_VISION_NOTE =
-  '[An image was attached here, but the model answering can\'t see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or set a vision model in the Console: MindStone settings, the routing section, "visionModel", for example "provider/model".]';
+  '[An image was attached here, but the model answering can\'t see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or choose a vision model on the Console\'s Models page (MindStone, Models, "Vision model"; the setting is routing.visionModel).]';
 
 /** For an image note with no image beside it: the request carried none (another route, an older client). */
 export const IMAGE_NOT_PASSED_NOTE = imageNotReadNote("this request did not pass the image itself to the model");

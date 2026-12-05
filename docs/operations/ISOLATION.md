@@ -6,7 +6,7 @@
 
 ## Goal
 
-MindStone-Agent must not share runtime state with Clint's normal Pi install, Slate/MS4PI, or any other account-level Pi state.
+MindStone-Agent must not share runtime state with your normal Pi install, any other Pi-based agent, or any other account-level Pi state.
 
 Do not run bare `pi` for this project. Use the project wrapper:
 
