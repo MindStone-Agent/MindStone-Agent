@@ -227,7 +227,7 @@ export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
       ? 'Write it in the first person as the assistant ("I should ...").'
       : 'Write it in neutral third person about "the owner".',
     "One to three plain sentences, under 400 characters. Only what the owner's message says; nothing invented.",
-    "If the owner's message alone does not state it, answer with nothing at all.",
+    "If the owner's message alone does not state it, answer with exactly NONE.",
     "No passwords, keys, tokens or other secrets. No headings, lists, code, quotes of the whole turn, or front matter.",
     "Answer with the note only.",
   ].join("\n");
@@ -261,7 +261,7 @@ export function cleanLearnedMemoryText(text: string): string | undefined {
     .replace(/\s+/g, " ")
     .trim();
   // A writer told to answer with nothing when the owner's message doesn't state it may still say so in words.
-  if (!plain || /^[("'\[]*(?:nothing|none|n\/a|empty)[)"'\].!]*$/i.test(plain)) return undefined;
+  if (!plain || /^[("'\[*_`\s]*(?:none|nothing|n\/a|empty|no note)(?: at all| to record)?[)"'\].!*_`\s]*$/i.test(plain)) return undefined;
   const masked = redactSecrets(plain);
   if (masked.length <= LEARNED_MEMORY_MAX_CHARS) return masked;
   const cut = masked.slice(0, LEARNED_MEMORY_MAX_CHARS);
