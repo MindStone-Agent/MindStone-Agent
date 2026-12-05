@@ -314,7 +314,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   }
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }
-// U12. A model's first call, and its first after 10 idle minutes, gets the 90 s cold timeout; a warm one 20 s.
+// U12. A model's first call, its first after a failure, and its first after 4 minutes without an answer get the 90 s cold timeout; a warm one 20 s.
 {
   const root = tmp("u12");
   const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
