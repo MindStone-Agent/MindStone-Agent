@@ -33,7 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
-import { MemoryLearningQueue, learningTurnHasOutsideText, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
+import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -2812,8 +2812,10 @@ async function runConfiguredRouteUncounted(input: {
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
     if (memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild })) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
-      // Someone else's words as the owner's message (an email's thread, a channel's quoted history): not learned from.
-      if (userEntry && !learningTurnHasOutsideText(entries, userEntry)) {
+      const signals = learningTurnSignals(route.result.raw);
+      // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
+      // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
+      if (userEntry && learningSourceAllowed(source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry)) {
         memoryLearning.enqueue({
           config: input.config,
           sessionKey: input.sessionKey,
@@ -2825,6 +2827,7 @@ async function runConfiguredRouteUncounted(input: {
           // The model the executor actually ran on: it can differ from the configured one (#317 review).
           chatModel: route.result.model?.id,
           source,
+          toolRan: signals.toolRan,
         });
       }
     }

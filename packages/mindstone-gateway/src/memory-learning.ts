@@ -29,6 +29,7 @@ import {
   memoryDecisionPrompt,
   memoryLearningSettings,
   memoryWriterPrompt,
+  learnedKindNeedsOwnerWords,
   memoryWriterSystemPrompt,
   parseMemoryDecision,
   writeLearnedMemory,
@@ -71,6 +72,8 @@ export type LearningTurn = {
   /** The model the turn actually ran on (the route result's), when known: the writer when no background writer is set. */
   chatModel?: string;
   source?: TranscriptEntry["source"];
+  /** A tool ran in the turn: its result may be in the reply, so nothing is learned from the reply alone. */
+  toolRan?: boolean;
 };
 
 export type LearningDeps = {
@@ -88,6 +91,24 @@ export type LearningDeps = {
  */
 export function memoryLearningEligible(input: { mode: string; audience: string; scope?: Record<string, string>; delegateChild: boolean }): boolean {
   return input.mode === "pi-session" && input.audience === "owner" && !input.scope && !input.delegateChild;
+}
+
+/**
+ * Where a turn may be learned from: the Console and the gateway's own chat APIs (OpenAI-compatible,
+ * REST, RPC). A connector turn (Telegram, Slack, Discord, email, Synapse) is not: a forward, a quote or
+ * an envelope can carry someone else's words as the owner's message, and not every adapter can tell
+ * (#317 review round 2). An allowlist, so a new adapter is not learned from until it is added here.
+ */
+const LEARNING_SUBSTRATES: ReadonlySet<string> = new Set(["openai", "gateway-rest", "gateway-rpc"]);
+export function learningSourceAllowed(source: { substrate?: string } | undefined): boolean {
+  return typeof source?.substrate === "string" && LEARNING_SUBSTRATES.has(source.substrate);
+}
+
+/** From a pi-session route result: whether a tool ran, and whether the turn rewound the conversation. */
+export function learningTurnSignals(raw: unknown): { toolRan: boolean; rewound: boolean } {
+  const pi = (raw as { piSession?: { eventCounts?: Record<string, number>; rewind?: unknown } } | undefined)?.piSession;
+  const counts = pi?.eventCounts ?? {};
+  return { toolRan: (counts.tool_execution_end ?? 0) > 0 || (counts.tool_execution_start ?? 0) > 0, rewound: pi?.rewind !== undefined };
 }
 
 /**
@@ -227,6 +248,13 @@ export class MemoryLearningQueue {
       return;
     }
     const kind = decision.keep as LearnedMemoryKind;
+    const ownerOnly = learnedKindNeedsOwnerWords(kind);
+    if (!ownerOnly && turn.toolRan) {
+      // A lesson or open thread may come from the reply alone, and a tool's result can be in the reply.
+      this.#failures = 0;
+      this.#record(turn, "none", { ...decisionCall, decision, reason: "tool_ran" });
+      return;
+    }
     // The writer: the one set, else the model the turn actually ran on (the executor may have fallen
     // back from the configured one), else the decision model, which is known to answer.
     const writer = writerModel ?? turn.chatModel ?? decisionModel;
@@ -237,7 +265,7 @@ export class MemoryLearningQueue {
         config: turn.config,
         model: writer,
         system: memoryWriterSystemPrompt(kind),
-        user: memoryWriterPrompt(learningTurn),
+        user: memoryWriterPrompt(learningTurn, { ownerOnly }),
         maxTokens: LEARNING_WRITER_MAX_TOKENS,
         timeoutMs: LEARNING_WRITER_TIMEOUT_MS,
       });

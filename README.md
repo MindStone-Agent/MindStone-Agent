@@ -79,7 +79,7 @@ whole-suite number.
 
 **Checked in browser UAT, not yet in the journey:** chat with streaming, Stop, interrupt-and-send and a queued follow-up; automatic conversation titles; memory search in chat (owner turns only): the agent can search its memory by words, by date ("what did we talk about last week?") and by kind (conversation, journal, memory), and read a memory document.
 
-**Known limits on main** (#317): nothing writes journals or lessons yet. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the learning loop (#317), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
+**Known limits on main** (#317): nothing writes journals yet. Facts, preferences and lessons are learned from the owner's Console and API chats only once a background decision model is set (`routing.backgroundDecisionModel`); connector chats are not learned from. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the rest of the learning loop (#317: working note, nightly journal, weighting), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
 
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
 

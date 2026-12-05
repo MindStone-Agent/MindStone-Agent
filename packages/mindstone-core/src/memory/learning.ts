@@ -234,8 +234,16 @@ export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
   ].join("\n");
 }
 
-export function memoryWriterPrompt(turn: LearningTurnText): string {
+export function memoryWriterPrompt(turn: LearningTurnText, options: { ownerOnly?: boolean } = {}): string {
+  // A fact, preference, decision or correction is written from the owner's own words only: the reply can
+  // carry a tool result's text (an email, a web page), which is never the owner's (#317 review round 2).
+  if (options.ownerOnly) return ["Turn:", `[owner message id=${turn.user.id}]`, bounded(turn.user.text), "", "Write only from the owner's message above."].join("\n");
   return turnBlock(turn);
+}
+
+/** Kinds that may come from the reply alone; every other kind must come from the owner's own message. */
+export function learnedKindNeedsOwnerWords(kind: string): boolean {
+  return !OWNER_SOURCED_EXEMPT.includes(kind);
 }
 
 /**
