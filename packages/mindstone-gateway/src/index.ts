@@ -182,6 +182,7 @@ import {
   KB_EMBED_LIMITS,
   KB_REEMBED_LIMITS,
   indexSqliteMemoryTurn,
+  indexSqliteMemorySources,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
   memoryEmbeddingSpec,
@@ -1485,18 +1486,22 @@ function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, a
  * at a time, so a new chat can recall what an earlier one said without a
  * manual backfill. A failed update is logged and retried with the next turn,
  * since unembedded chunks are picked up then.
- * - Only while automatic recall is on: with it off, chats aren't indexed or
- *   sent to the embedder (#106 review). `mindstone memory backfill` indexes
- *   earlier chats on request.
+ * - On every install whose vector store is the sqlite index, whatever
+ *   autoRecall says (#317): with recall off, a turn is still indexed and,
+ *   with an embedder configured, embedded, so the memory search tool finds
+ *   it. With no embedder (memory skipped), its words are indexed only.
+ * - After the reply, never ahead of it: the update starts on a later tick.
+ * - Without a session key, memory files only (a memory file the gateway wrote, indexMemoryNow).
  */
 let recallIndexTail: Promise<void> = Promise.resolve();
 let recallIndexFailedAt = 0;
 
-function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey: string): void {
-  if (config?.memory?.vectorStore !== "sqlite-vec" || !isAutoRecallEnabled(config)) return;
-  const transcriptFile = transcriptPathForSession(sessionKey);
+function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: string): void {
+  if (config?.memory?.vectorStore !== "sqlite-vec") return;
+  const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey);
   recallIndexTail = recallIndexTail
     .then(async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
       const indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0 });
       if (indexed.chunksRejected > 0) {
@@ -1512,6 +1517,25 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey: strin
 }
 
 /**
+ * A memory file the gateway just wrote (an approved memory write, the identity
+ * scaffold, USER.md through the admin API) is found by its words as soon as
+ * this returns (#317); its vector follows on the index queue. One entry point
+ * (core's indexSqliteMemorySources) for every writer. A file edited on disk
+ * outside the gateway is indexed by the next turn's update, and `mindstone
+ * doctor` counts what isn't (`mindstone memory rebuild` builds it all again).
+ * Never fails the write it follows: a failure is logged.
+ */
+function indexMemoryNow(config: MindStoneConfig | undefined): void {
+  if (config?.memory?.vectorStore !== "sqlite-vec") return;
+  try {
+    indexSqliteMemorySources({ config });
+  } catch (error) {
+    console.warn(`[mindstone] indexing a memory file failed; the next turn's update indexes it: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  queueRecallIndex(config);
+}
+
+/**
  * After a switch of embedding model, a turn's index update is followed by a
  * run that embeds up to MEMORY_REEMBED_PER_TURN of another model's chunks
  * again, off the update the next turn waits for (#157): a few a request, and
@@ -1520,8 +1544,8 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey: strin
  * that ends while one runs starts none); on a gateway that is always
  * answering, a run waits for a gap. Before each request (after any wait for
  * turns) the config is read again, and the run stops if the embedder (its
- * model, address or key), the vector store or automatic recall changed
- * meanwhile, and chunks removed or rewritten meanwhile aren't sent (#157 review). A failed run is logged and left for
+ * model, address or key) or the vector store changed meanwhile (automatic
+ * recall no longer counts: memory is embedded with it off too, #317), and chunks removed or rewritten meanwhile aren't sent (#157 review). A failed run is logged and left for
  * a minute (the chunks keep word match meanwhile).
  */
 let memoryReembedRunning = false;
@@ -1546,7 +1570,6 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
         const current = loadGatewayConfig().config;
         if (
           current?.memory?.vectorStore !== "sqlite-vec"
-          || !isAutoRecallEnabled(current)
           || JSON.stringify(resolveMemoryEmbeddingProviderConfig(current) ?? null) !== embedderAtStart
         ) {
           throw new MemoryReembedStopped();
@@ -3651,6 +3674,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const mode = file.exists ? statSync(file.path).mode & 0o777 : 0o600;
       writeFileAtomic(file.path, markdown, mode);
       appendAdminAudit(paths.dataDir, { userId, action: "user_md_replaced", bytes: Buffer.byteLength(markdown, "utf-8") });
+      // Indexed now when it lies where memory files are found (#317); identity files elsewhere are read every turn instead.
+      indexMemoryNow(loaded.config);
       sendJson(res, 200, { ok: true, bytes: Buffer.byteLength(markdown, "utf-8"), etag: userMarkdownEtag(Buffer.from(markdown, "utf-8")) });
     });
     return;
@@ -4297,6 +4322,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           return { result, ingestKey, config: current };
         });
         const { result } = approved;
+        // An approved memory file is searchable now, not at the next turn (#317).
+        if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config);
         // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
         if (result.kind === "sandbox_egress" && result.outcome === "approved") {
           try {
@@ -5147,6 +5174,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const configTarget = realConfigPath(configPath);
       writeFileAtomic(configTarget, `${JSON.stringify(next, null, 2)}\n`, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "onboarding_completed", identityCreated: scaffold.identityCreated, userCreated: scaffold.userCreated });
+      // As USER.md above: indexed now when the scaffold lies where memory files are found (#317).
+      indexMemoryNow(next);
       sendJson(res, 200, { ok: true, identity: scaffold.identityCreated ? "created" : "kept", user: scaffold.userCreated ? "created" : "kept" });
     });
     return;

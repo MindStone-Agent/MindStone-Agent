@@ -315,7 +315,7 @@ Implemented in MindStone-Agent first pass:
 - Ollama-style local embedding config, e.g. `memory.embeddingProvider = "ollama:nomic-embed-text"`
 - `EMBEDDER_BASE_URL`, `EMBEDDER_API_KEY`, `EMBEDDER_MODEL`, and related env hooks
 - `mindstone memory backfill --embed` stores embeddings in SQLite chunk rows
-- embedding-backed recall over embedded SQLite chunks using cosine similarity in JS
+- embedding-backed recall over embedded SQLite chunks (cosine similarity; sqlite-vec's `vec_distance_cosine` when it is loaded, see "The search index (#317)")
 - `mindstone doctor` runs a sample embedding probe when an embedding provider is configured
 - smoke test proves embedding recall can retrieve a chunk with no lexical overlap
 - first-pass SCRI ranking layer with provider score, memory kind/source priority, critical/evergreen boosts, usage boosts, recency/half-life boosts, and score diagnostics
@@ -325,11 +325,67 @@ Implemented in MindStone-Agent first pass:
 - sqlite-vec capability probe with explicit fallback status
 - `mindstone memory status` reports `sqlite-vec`, `js-cosine`, or `lexical` as the active vector backend
 - `mindstone doctor` reports when sqlite-vec native search is unavailable and which fallback is in use
+- index search over every chunk (FTS5 words, sqlite-vec vectors), indexing on every turn and memory write, `mindstone memory rebuild` and the doctor's coverage check (#317, below)
 
 Still pending:
 
-- package/install actual sqlite-vec extension-backed nearest-neighbor search
 - deeper embedding setup UX for provider-specific endpoint/env validation
 - tuning SCRI weights against real traces
 - richer source-specific salience policies
 - checkpoint/dream-cycle automation for journal writing and memory index updates
+
+## The search index (#317)
+
+Memory files and transcripts are the permanent record; `memory.sqlite` is an index of them, rebuilt from them at any time. Until #317 a search read the newest 5,000 chunks and ranked those, so an older fact in a large store was never found. Now every search runs over every chunk.
+
+### Tables
+
+- `memory_sources` and `memory_chunks` are unchanged: the text, its metadata, and the vector as JSON with the model that made it (`embedding_spec`, #140).
+- `memory_search` holds one narrow row per chunk: what search filters and ranks by. That is the kind, the scope (`metadata.scope` as JSON), the source's stored date, and the vector as float32 with its model. Its `id` is an `INTEGER PRIMARY KEY`, so VACUUM (which `mindstone memory maintain` runs) never renumbers it. `memory_chunks` has a text primary key, and its rowid can change on VACUUM.
+- `memory_fts` is an FTS5 table keyed by `memory_search.id`. It is **contentless** (`content=''`, `contentless_delete=1`), so the text isn't stored a second time, and it indexes each chunk's words as recall counts them (`words()`: lowercased, split on anything but `a-z0-9_+-`, three letters or more) with a tokenizer that splits only between them. A chunk's FTS matches are therefore exactly the query words it holds, so the count of matched words orders chunks as `lexicalScore` does. External content (`content=memory_chunks`) was not used because it would key on `memory_chunks`' rowid.
+- Triggers keep it in line with `memory_chunks` however a row changes: re-indexing, the backfill's prune, maintenance, a source's cascade, an older version, or a hand edit. A chunk deleted, or its text, metadata, kind or source changed, loses its search row and words. A changed vector or model updates the row's model, and a vector changed outside the embedder's path also drops the float32 copy. A source's date is copied to its rows. The triggers are plain SQL, so they also fire for an older version writing to the store. Rows are added in JS (`addSearchRow`, called from `indexDocument`, the one path every write takes), because the words and the float32 vector are made there.
+
+### Search
+
+- **Words.** One FTS5 `MATCH` per distinct query word, counted per chunk, joined to `memory_search` for the filters, best first, at most `limit` read. Those rows are then scored with `lexicalScore` as before. Ties at the cut are broken by chunk id in byte order; the old window broke them by locale order among the 5,000 rows it read.
+- **Meaning.** Rows with a vector from the query's model, filtered, ordered by `vec_distance_cosine` on the float32 copy, `limit + 8` read, then scored from the stored JSON vector with `cosineSimilarity` as before, so the scores don't change. Without sqlite-vec the same rows are compared in JS over the float32 copy.
+- **Listing** (the search tool with no query). Rows with a stored date, newest first through an index on `julianday(source_ts)`, plus every row without one.
+- **Filters before ranking** (#62, #120): scope (each scope dimension a chunk carries must equal the query's), no owner transcripts for a scoped query, the tool's kinds, and the stored date. Memory files and journals have no stored date; they are dated in code by the one rule in `record-date.ts` (a journal's file-name date in the query's time zone, else the file's last change). Those rows are ranked apart, all of them, and dated before the cut, so a row the rule puts out of range takes no slot. There are few of them. The date is not filled in at index time because a journal's date depends on the query's time zone and a file's last change can move without a re-index.
+- No window, and so no window line. The tool still says "at least" when its 200 candidates were all used.
+
+### Why not a vec0 table
+
+sqlite-vec's `vec0` virtual table runs KNN and filters afterwards. That would let one tenant's volume or another kind crowd a query's own rows out of the top k, which the filter-before-rank rule (#62) exists to prevent. vec0 also caps k at 4,096 and fixes the dimensions per table. An exact filtered scan with `vec_distance_cosine` over a float32 blob measured 39 ms at 50,000 x 768 against 31 ms for vec0 KNN, so the index uses the scan. sqlite-vec 0.1.x KNN is itself a brute-force scan; an ANN index would change this trade.
+
+### sqlite-vec
+
+`sqlite-vec` (0.1.9) is an optional dependency of core. It is loaded from the package's build for the platform; `MINDSTONE_SQLITE_VEC_EXTENSION` names another build, and `off` turns it off. Before #317 the extension was never loaded, because `node:sqlite` refuses extensions unless the connection allows them (`allowExtension`), so `mindstone memory status` always said `js-cosine`. A connection loads it on its first vector search and turns extension loading off again straight after.
+
+### FTS5
+
+Node bundles SQLite with FTS5 (checked on Node 24.16, SQLite 3.53.0, which the Docker image's `node:24` also bundles). Without it the tables are made without `memory_fts`, and a word search reads and scores every row that passes the filters: no window, slower, the same results. `MINDSTONE_MEMORY_FTS=off` takes that path on purpose, for tests and timing.
+
+### Migration
+
+On every open, the search index is checked against `memory_chunks`: two counts, plus a count over a partial index of rows whose float32 copy a trigger dropped. That takes a few milliseconds at 50,000 chunks. A store from before #317, or one with chunks added by an older version or by hand, gets a search row for every chunk without one, 1,000 chunks per transaction in rowid order, and rows whose chunk is gone are dropped. A row whose float32 copy was dropped gets it again from the chunk's JSON. It is idempotent, and safe to interrupt: what was committed stays, and the next open goes on. If another process holds the lock past `busy_timeout`, the search runs on what is there and a later open finishes it.
+
+### Writes
+
+`indexSqliteMemorySources` is the one entry point for indexing what was just written: memory files that are new or changed (by content hash), and, given one, a transcript file. It works synchronously and indexes words only, so what it indexes is found by word search as soon as it returns. Vectors follow from `backfillSqliteMemoryEmbeddings`.
+
+- After each reply the gateway queues an update: the turn's transcript and changed memory files, then the turn's own chunks embedded if an embedder is configured. It runs on every install whose vector store is `sqlite-vec`, whatever `autoRecall` says, starts on a later tick so it never holds up the reply, and keeps the refusal tracking and per-run limits of #170. With no embedder (memory skipped) only the words are indexed.
+- After the gateway writes a memory file (an approved memory write, USER.md through the admin API, the setup scaffold), it indexes it at once, then queues the vector. IDENTITY.md and USER.md are only in the index when they sit where memory files are discovered; by default they don't, since identity is read into every turn anyway. `mindstone approvals approve` indexes an approved memory file too.
+- Later lesson and journal writers call `indexSqliteMemorySources` the same way.
+- A memory file edited on disk outside the gateway is indexed by the next turn's update, which looks at every memory file. A transcript other than the turn's own is indexed by `mindstone memory rebuild` or `mindstone memory backfill`. `mindstone doctor` counts what isn't indexed.
+
+### Rebuild
+
+`mindstone memory rebuild` runs in one transaction rather than building a new file and swapping it in, because a running gateway holds connections and a WAL on the old file. Readers see the old index until the commit, and a writer waits for it. Every source is indexed again, `memory_search` and `memory_fts` are built anew, and sources nothing produces any more are removed. A vector is kept when the same source has a chunk with the same text, with the model that made it; another model's vector is embedded again by the paced re-embed (#157). Nothing is sent to an embedder unless `--embed` is given. It refuses, and changes nothing, when the transcript folder is missing or empty while the index holds transcripts.
+
+### Doctor
+
+`memory.sqlite.coverage` compares what discovery and the transcripts produce (the same rules as the backfill) with `memory_sources` by content hash. It reports memory files and transcript entries not indexed or changed since, plus chunks missing from `memory_search` and rows left over. Counts only: never a path, a name or any text.
+
+### Measured
+
+`node scripts/bench-memory-index.mjs [--core <dist/index.js>] [--build-core <dist/index.js>]` builds a synthetic store (default 50,000 chunks, 768 dimensions, a deterministic embedder, no network) and times a keyword search, a vector search, a filtered listing and auto-recall end to end, with whether each found the oldest row. `--core` points it at another checkout's build for a before/after comparison, and `--build-core` builds the store with one checkout and queries it with another, which times the migration.
