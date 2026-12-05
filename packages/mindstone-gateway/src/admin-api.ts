@@ -313,13 +313,16 @@ export function maskConfig(value: unknown, key = "", parentIsSecretMap = false):
   return value;
 }
 
-export type OnboardingStep = { done: boolean; detail: string };
+/** `skipped` (memory only): setup's memory step was skipped, so recall is by words only. */
+export type OnboardingStep = { done: boolean; detail: string; skipped?: true };
 
 /**
  * What the Console's onboarding flow still needs. Onboarded means a model
  * provider is chosen, a persona exists, memory has a vector store and an
- * embedding provider, and setup has written the identity scaffold (#102:
- * memory is required). Connectors are reported but optional.
+ * embedding provider (or the memory step was skipped: memory.skipped, which
+ * counts only while no embedding provider is configured), and setup has
+ * written the identity scaffold (#102: memory is required). Connectors are
+ * reported but optional.
  */
 export function onboardingSteps(config: MindStoneConfig | undefined): {
   onboarded: boolean;
@@ -344,9 +347,13 @@ export function onboardingSteps(config: MindStoneConfig | undefined): {
     // The environment's MINDSTONE_EMBEDDING_PROVIDER counts, as the embedder reads it.
     resolveMemoryEmbeddingProviderConfig(config) ? undefined : "no embedding provider",
   ].filter((item): item is string => Boolean(item));
-  const memory: OnboardingStep = missingMemory.length === 0
-    ? { done: true, detail: `vector store ${config!.memory!.vectorStore}, embeddings ${config?.memory?.embeddingProvider ?? "from the environment"}, autoRecall ${config!.memory!.autoRecall !== false ? "on" : "off"}` }
-    : { done: false, detail: `memory isn't set up: ${missingMemory.join(" and ")}` };
+  // A skip stops counting once an embedding provider is configured (here or in the environment).
+  const memorySkipped = config?.memory?.skipped === true && !resolveMemoryEmbeddingProviderConfig(config);
+  const memory: OnboardingStep = memorySkipped
+    ? { done: true, detail: "memory skipped: recall finds memories by their words", skipped: true }
+    : missingMemory.length === 0
+      ? { done: true, detail: `vector store ${config!.memory!.vectorStore}, embeddings ${config?.memory?.embeddingProvider ?? "from the environment"}, autoRecall ${config!.memory!.autoRecall !== false ? "on" : "off"}` }
+      : { done: false, detail: `memory isn't set up: ${missingMemory.join(" and ")}` };
   // The persona step writes onboarding.profile; only finishing setup (or
   // `mindstone onboard`) writes onboarding.identity with the scaffold.
   const identity: OnboardingStep = config?.onboarding?.identity
@@ -471,6 +478,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // does a change that leaves it on, since absent means on.
   { pattern: "memory.autoRecall", value: autoRecallOffOrUnchanged },
   { pattern: "memory.vectorStore", value: oneOf("lancedb", "sqlite-vec", "memory") },
+  // Skipping setup's memory step (or undoing the skip) sends nothing anywhere:
+  // recall keeps to word match until an embedding provider is saved.
+  { pattern: "memory.skipped", value: isBool },
   { pattern: "memory.recall.maxResults", value: inRange(1, 100) },
   { pattern: "memory.recall.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "memory.recall.minScore", value: inRange(0, 1) },
@@ -571,6 +581,21 @@ export function changedPaths(before: unknown, after: unknown, prefix = ""): stri
     );
   }
   return JSON.stringify(before) === JSON.stringify(after) ? [] : [prefix];
+}
+
+/**
+ * A memory patch that leaves an embedding provider set also ends a skipped
+ * memory step: the merged section without `skipped`. Anything else is returned
+ * as it is.
+ */
+export function withoutMemorySkip(section: string, merged: unknown): unknown {
+  if (section !== "memory" || !merged || typeof merged !== "object" || Array.isArray(merged)) return merged;
+  const memory = merged as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(memory, "skipped")) return merged;
+  if (typeof memory.embeddingProvider !== "string" || memory.embeddingProvider.trim() === "") return merged;
+  const rest = { ...memory };
+  delete rest.skipped;
+  return rest;
 }
 
 /** A masked secret as GET /admin/config returns it: `{ set: boolean }` and nothing else. */
