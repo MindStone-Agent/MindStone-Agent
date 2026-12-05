@@ -391,6 +391,15 @@ assert.deepEqual([KB_QUESTION_LIMITS.words, KB_QUESTION_LIMITS.pairs, KB_QUESTIO
   assert.deepEqual(asked(`${pasted}. What is the locker 10 combination?`).slice(-3), ["locker", "10", "combination"], "the question's own words come last and are counted");
   assert.equal(score(`${pasted}. What is the locker 10 combination?`, "The locker 10 combination is LOCK-101010-X."), 3 / 48, "a question asked after 70 words of a pasted note still matches");
   assert.equal(score(`What is the locker 10 combination? ${pasted}`, "The locker 10 combination is LOCK-101010-X."), 3 / 48, "and so does one asked before it");
+  // 49 distinct words: the first 24 and the last 24, never 49.
+  const fortyNine = Array.from({ length: 49 }, (_, n) => `item${n + 10}`);
+  assert.deepEqual(asked(fortyNine.join(" ")), [...fortyNine.slice(0, 24), ...fortyNine.slice(25)], "of 49 distinct words, the first 24 and the last 24");
+  // A word asked again moves to the end of the last 24.
+  const extra = Array.from({ length: 20 }, (_, n) => `extra${n + 10}`).join(" ");
+  assert.ok(asked(`${pasted} filler50 ${extra} locker?`).includes("filler50"), "a word asked again, late, is among the last 24");
+  // A token of millions of characters is read without overflowing the stack.
+  assert.doesNotThrow(() => questionWords(`${pasted} \u4e2d${"a".repeat(6_000_000)}`), "a very long token is read");
+  assert.doesNotThrow(() => questionWords(`${pasted} ${"\u4e2d".repeat(6_000_000)}`), "a very long run of Chinese is read");
   // A word of the question that the note also holds, past its first 24 words, is counted where it is last asked.
   assert.ok(asked(`${pasted} filler40 locker?`).slice(-2).join(" ") === "filler40 locker" && !asked(`${pasted} filler40 locker?`).includes("filler25"), "the last 24 are the last asked, not the last first asked");
   assert.deepEqual(asked(`${many.join(" ")} ${han.join("")}`).length, 48 + 96, "words and pairs are counted apart");
@@ -442,7 +451,10 @@ assert.ok(questionHasOwnWords(questionWords("what is a depot")) && questionHasOw
 assert.deepEqual(asked("?! ... -- a"), [], "no words at all");
 assert.equal(wordMatchScore([], "anything"), 0);
 for (const word of ["the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on", "at", "by", "be", "it", "this", "that", "with", "as", "do", "does", "what", "how", "about", "me", "my", "i", "you", "we"]) assert.ok(KB_STOP_WORDS.has(word), word);
-for (const word of ["can", "was", "were", "has", "have", "had", "will", "would", "should", "could", "not", "any", "all", "your", "our", "from", "there"]) assert.ok(KB_STOP_WORDS.has(word), word);
+for (const word of ["can", "was", "were", "has", "have", "had", "would", "should", "could", "any", "your", "our", "from", "there"]) assert.ok(KB_STOP_WORDS.has(word), word);
+// Words a handbook question turns on are not common words: "not covered", "all-hands", "a will".
+for (const word of ["not", "all", "will"]) assert.ok(!KB_STOP_WORDS.has(word), `${word} counts`);
+assert.ok(asked("When is the next all-hands meeting?").includes("all"), "all-hands keeps its all");
 assert.deepEqual(asked("Can you say whether there were any deliveries from our depot?"), ["say", "whether", "deliveries", "depot"], "auxiliaries and the like do not count");
 assert.ok(KB_STOP_WORDS.size <= 56, "the list of common words stays short");
 // Linear: the words of 5 MiB of text, and one question scored against it.

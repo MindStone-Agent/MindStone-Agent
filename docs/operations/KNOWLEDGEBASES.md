@@ -401,8 +401,7 @@ documents are still placed on the host.
   never more than `knowledgebases.recall.maxResults`. So with no embedding
   provider up to 3 parts have slots. The 4 caps the slots knowledge bases
   hold of their own, not their share of the turn: parts without a slot that
-  outscore memory can still take more (7 of a turn's 8 in one measured
-  case). The 4 is fixed: it does not follow
+  outscore memory can still take more. The 4 is fixed: it does not follow
   `memory.recall.maxResults`, and with `knowledgebases.recall.maxResults`
   set to 4 or more, sources found by meaning can hold that many and one
   part found by words is added. A part found both ways takes one

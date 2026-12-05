@@ -33,7 +33,7 @@
 export const KB_STOP_WORDS: ReadonlySet<string> = new Set([
   "the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on", "at", "by", "be", "it", "this", "that", "with", "as",
   "do", "does", "what", "how", "about", "me", "my", "i", "you", "we", "who", "which", "when", "where", "why", "tell",
-  "can", "was", "were", "has", "have", "had", "will", "would", "should", "could", "not", "any", "all", "your", "our", "from", "there",
+  "can", "was", "were", "has", "have", "had", "would", "should", "could", "any", "your", "our", "from", "there",
 ]);
 
 const SEPARATORS = /[^\p{L}\p{M}\p{N}_+]+/u;
@@ -53,6 +53,25 @@ const WORD_CHAR = /[\p{L}\p{M}\p{N}]/u;
  * than `wordChars` characters is not counted either.
  */
 export const KB_QUESTION_LIMITS = { words: 48, pairs: 96, wordChars: 64 };
+
+/** Code units of one token that `RUNS` reads at a time: a longer run overflows the regular expression's stack. */
+const RUN_SLICE = 65_536;
+
+/**
+ * The runs of one token, read in slices of `RUN_SLICE` code units (never
+ * splitting a surrogate pair). A run longer than a slice is cut where the
+ * slice ends: a word that long is not counted anyway, and a run of
+ * Chinese, Japanese, Korean or Thai writing loses one pair at the cut.
+ */
+function* runsOf(token: string): Generator<string> {
+  for (let at = 0; at < token.length; ) {
+    let end = Math.min(at + RUN_SLICE, token.length);
+    const last = token.charCodeAt(end - 1);
+    if (end < token.length && last >= 0xd800 && last <= 0xdbff) end += 1;
+    yield* token.slice(at, end).match(RUNS) ?? [];
+    at = end;
+  }
+}
 
 /**
  * The distinct items a question counts, of at most `limit`. Up to `limit`
@@ -163,7 +182,7 @@ export function questionWords(text: string): KbQuestionWord[] {
       addWord(token);
       continue;
     }
-    for (const run of token.match(RUNS) ?? []) {
+    for (const run of runsOf(token)) {
       if (!UNSPACED.test(run)) {
         addWord(run);
         continue;
