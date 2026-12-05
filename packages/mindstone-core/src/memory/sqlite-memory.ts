@@ -8,6 +8,7 @@ import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtim
 import { SCOPE_DIMENSIONS as RECALL_SCOPE_DIMENSIONS, scopeMatchesRecallFilter } from "../app-engine/types.js";
 import { connectorOwnerSenders, isOwnerDirectMessage } from "../channels/session.js";
 import type { TranscriptEntry } from "../transcript/index.js";
+import { stripGatewayNotes } from "../channels/gateway-notes.js";
 import { createMemoryEmbeddingProvider, embeddingFailureCause, memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "./embedding.js";
 import { discoverFileMemoryDocuments } from "./file-memory.js";
 import { redactSecrets } from "./redact.js";
@@ -627,7 +628,10 @@ function transcriptDocuments(paths: MindStoneRuntimePaths, options: { includeNon
       // recalling them would feed recall back into itself (#106). Tool
       // activity and other events stay recallable.
       if (entry.role === "event" && isBookkeepingEvent(entry)) continue;
-      const text = entry.text?.trim() ? redactSecrets(entry.text.trim()) : undefined;
+      // A reply's runtime notes (where to approve, why a proposal wasn't saved) are about that turn,
+      // not something said in it: recalled into another chat, the model copies them (#307).
+      const said = entry.role === "assistant" && entry.text ? stripGatewayNotes(entry.text) : entry.text;
+      const text = said?.trim() ? redactSecrets(said.trim()) : undefined;
       if (!text) continue;
       const sourceParts = [entry.source?.substrate, entry.source?.channel, entry.source?.chatType].filter(Boolean).join("/");
       docs.push({
