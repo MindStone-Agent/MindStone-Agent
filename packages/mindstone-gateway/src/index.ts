@@ -4146,8 +4146,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
 
   if (req.method === "POST" && approvalMatch && approvalMatch[2]) {
     // Approve or reject a proposed action (#84), with the same guards as
-    // `mindstone approvals` (core's approval actions). No advanced-settings
-    // gate: approving is the normal path for an approval_required connector.
+    // `mindstone approvals` (core's approval actions). A send or a mutation needs no
+    // advanced-settings permission (approving is the normal path for an approval_required
+    // connector); a skill or a network domain does, checked under the lock below.
     const decision = approvalMatch[2] as "approve" | "reject";
     const body = await readAdminBody(req, res);
     if (!body) return;
@@ -4170,18 +4171,6 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       });
       appendAdminAudit(paths.dataDir, { userId, action: `approval_${decided}`, approvalId: action.id, kind: action.kind, connector: action.connectorId, ...(action.egress ? { domain: action.egress.domain } : {}) });
     };
-    // Installing a skill changes what the agent is told on every turn, so it
-    // needs the advanced-settings permission, as installing from the Skills page does (#104).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "skill_install" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
-    // Letting the sandbox reach a domain opens it to the internet there, so it needs the
-    // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
-    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
-      refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
-      return;
-    }
     try {
       if (decision === "approve") {
         // Under the admin write lock, like every config-adjacent write. A
@@ -4189,6 +4178,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // embeds, which can take minutes, and must not hold up other writes.
         // Its key is taken under the lock, so no admin ingest of it overlaps.
         const approved = await withAdminWriteLock(async () => {
+          // Installing a skill changes what the agent is told on every turn (#104), and letting the
+          // sandbox reach a domain opens it to the internet there (#220): both need the
+          // advanced-settings permission, as their settings pages do. Read here, under the lock, as
+          // the config PATCH reads it, so one that expires while the request waits refuses it.
+          const kindNow = store.get(approvalMatch[1]!)?.kind;
+          if ((kindNow === "skill_install" || kindNow === "sandbox_egress") && !readAdminPermissions(paths.dataDir).advancedSettings) {
+            return { needsAdvanced: kindNow } as const;
+          }
           const current = loadMindStoneConfig(configPath).config;
           const result = approveProposedAction(store, checkApprovable(store, approvalMatch[1]!), {
             decidedBy: `console:${userId}`,
@@ -4209,6 +4206,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           PRIVATE_KB_INGESTS.add(ingestKey);
           return { result, ingestKey, config: current };
         });
+        if ("needsAdvanced" in approved) {
+          refuse(403, {
+            error: approved.needsAdvanced === "skill_install" ? "installing a skill needs the advanced-settings permission" : "letting the sandbox reach a domain needs the advanced-settings permission",
+            code: "advanced",
+          }, { reason: "advanced", approvalId: approvalMatch[1], decision });
+          return;
+        }
         const { result } = approved;
         // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
         if (result.kind === "sandbox_egress" && result.outcome === "approved") {
