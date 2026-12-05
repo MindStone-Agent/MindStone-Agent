@@ -59,9 +59,10 @@ const RUN_SLICE = 65_536;
 
 /**
  * The runs of one token, read in slices of `RUN_SLICE` code units (never
- * splitting a surrogate pair). A run longer than a slice is cut where the
- * slice ends: a word that long is not counted anyway, and a run of
- * Chinese, Japanese, Korean or Thai writing loses one pair at the cut.
+ * splitting a surrogate pair). A run that crosses a cut is split there: a
+ * Latin word may count as its two pieces, and a run of Chinese, Japanese,
+ * Korean or Thai writing loses one pair. Only a token over a slice long,
+ * with no separator in it, reaches a cut.
  */
 function* runsOf(token: string): Generator<string> {
   for (let at = 0; at < token.length; ) {
