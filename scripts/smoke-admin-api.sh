@@ -270,6 +270,10 @@ has contextManagement.keepRecentTokens 30000 || { echo "the changed keepRecentTo
 expect "$(patch contextManagement '{"sessionToken":"sk-smoke-NOT-A-REAL-KEY-0001"}')" 400 "a string under a token key"
 grep -q 'store secrets with POST' "${BODY}" || { echo "a string under a token key should be refused as a secret: $(cat "${BODY}")" >&2; exit 1; }
 grep -q 'sk-smoke-NOT-A-REAL-KEY-0001' "${CONFIG}" && { echo "a string under a token key was written" >&2; exit 1; }
+# A first number under a PIN- or password-like name is still a secret.
+expect "$(patch channels '{"telegram":{"pin":1234}}')" 400 "a first number under a pin key"
+grep -q 'store secrets with POST' "${BODY}" || { echo "a number under a pin key should be refused as a secret: $(cat "${BODY}")" >&2; exit 1; }
+expect "$(patch channels '{"telegram":{"password":5678}}')" 400 "a first number under a password key"
 expect "$(patch contextManagement '{"mode":"sliding_window","keepRecentTokens":null}')" 200 "putting the context policy back"
 # An agent's description: display text a client can show under the agent's
 # name. Free without the permission, one line of 1 to 160 characters, no
@@ -759,6 +763,11 @@ node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 # and nothing for a model registered without an answer (Pi would fill in text only).
 curl -s -o "${BODY}" "${ADMIN[@]}" "${BASE}/admin/models"
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const m=Object.fromEntries(b.models.map((x)=>[x.id,x])); if(JSON.stringify(m["ollama/fake-chat"]?.input)!==JSON.stringify(["text","image"]))process.exit(1); if(!m["ollama/fake-large"]||"input" in m["ollama/fake-large"])process.exit(2)' "${BODY}" || { echo "GET /admin/models should give a model that reads images input [text,image] and leave input out for one with no answer: $(head -c 800 "${BODY}")" >&2; exit 1; }
+# A Pi built-in keeps Pi's own answer, also when models.json only overrides its provider's settings.
+node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.readFileSync(f,"utf8")); c.providers.anthropic={baseUrl:"https://api.anthropic.com"}; fs.writeFileSync(f, JSON.stringify(c,null,2))' "${MODELS_JSON}"
+curl -s -o "${BODY}" "${ADMIN[@]}" "${BASE}/admin/models"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const a=b.models.filter((x)=>x.provider==="anthropic"); if(a.length===0)process.exit(1); if(!a.some((x)=>x.input?.includes("image")))process.exit(2)' "${BODY}" || { echo "a Pi built-in anthropic model that reads images should have input with image, with a settings-only models.json entry: $(head -c 800 "${BODY}")" >&2; exit 1; }
+node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.readFileSync(f,"utf8")); delete c.providers.anthropic; fs.writeFileSync(f, JSON.stringify(c,null,2))' "${MODELS_JSON}"
 
 [[ "$(grep -c '"url":"/ollama/api/show"' "${FAKE_LOG}")" == "4" ]] || { echo "each listed model should be asked about once: $(cat "${FAKE_LOG}")" >&2; exit 1; }
 grep '"url":"/ollama/api/show"' "${FAKE_LOG}" | grep -vq '"auth":null' && { echo "a key was sent with the /api/show lookup: $(cat "${FAKE_LOG}")" >&2; exit 1; }
