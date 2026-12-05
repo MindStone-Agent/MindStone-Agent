@@ -201,7 +201,7 @@ require("http").createServer((req, res) => {
     let body = {}; try { body = JSON.parse(raw); } catch {}
     const messages = Array.isArray(body.messages) ? body.messages : [];
     const afterTool = messages.some((m) => m.role === "tool");
-    fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ stream: body.stream === true, afterTool }) + "\n");
+    fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ stream: body.stream === true, afterTool, roles: messages.filter((m) => m.role === "user" || m.role === "assistant").map((m) => m.role) }) + "\n");
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     if (flag("always-500")) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN, sent Authorization: Bearer tokABC123def456GHI789" } })); return; }
     if (flag("fail-once") && !fs.existsSync(process.env.STUB_FLAGS + "/failed-once")) { fs.writeFileSync(process.env.STUB_FLAGS + "/failed-once", ""); res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "PROVIDER-DOWN, sent Authorization: Bearer tokABC123def456GHI789" } })); return; }
@@ -209,6 +209,11 @@ require("http").createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(chunk({ role: "assistant", content: "" }, null));
     const say = async (text, size, ms) => { for (let i = 0; i < text.length; i += size) { res.write(chunk({ content: text.slice(i, i + size) }, null)); await sleep(ms); } };
+    // A call that ends normally with nothing a person could read: only whitespace, or only reasoning.
+    if (flag("empty-space")) { res.write(chunk({ content: " \n  " }, null)); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    if (flag("empty-thinking")) { res.write(chunk({ reasoning_content: "THINKING-ONLY-SENTINEL, kept to itself." }, null)); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // A reply that is a proposal block and nothing else.
+    if (flag("proposal-only")) { await say(PROPOSAL, 9, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     if (flag("spaced")) {
       // Line breaks and spaces as deltas of their own, as some providers send them.
       for (const delta of ["Hello", ",", " world", ".", "\n\n", "Second", " ", "paragraph", ".", "\n\n", "1", ".", " first", "\n", "2", ".", " second"]) { res.write(chunk({ content: delta }, null)); await sleep(10); }
@@ -456,10 +461,90 @@ if (empty.length) { console.error("an empty assistant reply was stored for " + e
 if (failed !== 6) { console.error(failed + " of the 6 failed chat turns are recorded as failures"); process.exit(1); }
 ' || fail "a turn whose model never answered is stored as a failure"
 rm "${STUB_FLAGS}/always-500"
-# A model that stops without writing anything did not fail: that is still a 200 (control for the above).
+# A model that finishes and writes nothing gave no answer either (#260): the same failed turn, with its
+# own words for the owner ("the model returned no text") and the same generic line for anyone else.
+# Nothing: no content at all (empty-stop), only whitespace (empty-space), only reasoning (empty-thinking).
+NO_TEXT='the model returned no text'
+# empty_plain ROLE NAME [PATH]: a turn without stream, in the conversation conv-empty-NAME.
+empty_plain() { curl -s -o "${TEMP_RUNTIME}/empty-$2.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H "x-mindstone-user-role: $1" -H "x-mindstone-user-id: smoke-$1" -H "x-mindstone-conversation-id: conv-empty-$2" -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Say nothing."}],"input":"Say nothing."}' "${URL}${3:-/v1/chat/completions}"; }
+# error_message FILE: the message of an OpenAI-style error body.
+error_message() { node -e 'let b = {}; try { b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch {} process.stdout.write(String((b.error && b.error.message) ?? b.error ?? ""));' "${TEMP_RUNTIME}/$1.json"; }
+for kind in stop space thinking; do
+  touch "${STUB_FLAGS}/empty-${kind}"
+  [[ "$(empty_plain admin "${kind}-admin")" == "500" ]] || fail "a model that finished with no text (${kind}) was answered $(head -c 300 "${TEMP_RUNTIME}/empty-${kind}-admin.json"), not with an error status"
+  [[ "$(error_message "empty-${kind}-admin")" == "${NO_TEXT}" ]] || fail "the owner was not told the model returned no text (${kind}): $(head -c 300 "${TEMP_RUNTIME}/empty-${kind}-admin.json")"
+  stream "empty-${kind}" "conv-empty-${kind}-stream" "Say nothing."
+  check "empty-${kind}" '
+if (r.status !== 200 || !/text\/event-stream/.test(r.type)) bad.push("not a 200 event stream: " + r.status + " " + r.type);
+if (r.text !== "[The model did not answer: the model returned no text]") bad.push("the owner was not told the model returned no text: " + JSON.stringify(r.text));
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a streamed turn whose model finished with no text (${kind})"
+  rm "${STUB_FLAGS}/empty-${kind}"
+done
+# Control: the reasoning the stub sent was read as the model's thinking, so that case was a call with thinking and no text.
+grep -rq 'THINKING-ONLY-SENTINEL' "${TEMP_RUNTIME}" --include='*.jsonl' || fail "control: the stub's reasoning is in no session file, so the reasoning-only case was a plain empty call"
+if grep -q 'THINKING-ONLY-SENTINEL' "${OUT}/empty-thinking.json" "${TEMP_RUNTIME}/empty-thinking-admin.json"; then fail "the model's reasoning was sent as the reply"; fi
 touch "${STUB_FLAGS}/empty-stop"
-[[ "$(curl -s -o "${TEMP_RUNTIME}/empty-stop.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-conversation-id: conv-empty-stop' -d '{"model":"mindstone/default","messages":[{"role":"user","content":"Say nothing."}]}' "${URL}/v1/chat/completions")" == "200" ]] || fail "a model that stopped without text was treated as a failed model call: $(head -c 300 "${TEMP_RUNTIME}/empty-stop.json")"
+# A regular user is told only that the model did not answer; so is a scoped run. The same on /v1/responses.
+[[ "$(empty_plain user stop-user)" == "500" ]] || fail "a regular user's turn whose model returned no text was not an error status"
+[[ "$(error_message empty-stop-user)" == "the model did not answer: its provider returned an error" ]] || fail "a regular user was not told just that the model did not answer: $(head -c 300 "${TEMP_RUNTIME}/empty-stop-user.json")"
+[[ "$(empty_plain admin stop-admin-resp /v1/responses)" == "500" ]] || fail "/v1/responses: a model that returned no text was not an error status: $(head -c 300 "${TEMP_RUNTIME}/empty-stop-admin-resp.json")"
+[[ "$(error_message empty-stop-admin-resp)" == "${NO_TEXT}" ]] || fail "/v1/responses: the owner was not told the model returned no text: $(head -c 300 "${TEMP_RUNTIME}/empty-stop-admin-resp.json")"
+[[ "$(empty_plain user stop-user-resp /v1/responses)" == "500" ]] || fail "/v1/responses: a regular user's turn whose model returned no text was not an error status"
+[[ "$(error_message empty-stop-user-resp)" == "the model did not answer: its provider returned an error" ]] || fail "/v1/responses: a regular user was not told just that the model did not answer: $(head -c 300 "${TEMP_RUNTIME}/empty-stop-user-resp.json")"
+STREAM_ROLE=user stream empty-stop-user conv-empty-stop-stream-user "Say nothing."
+check empty-stop-user '
+if (r.text !== "[The model did not answer: its provider returned an error]") bad.push("a regular user was not told just that the model did not answer: " + JSON.stringify(r.text));
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a streamed turn whose model finished with no text, for a regular user"
+[[ "$(curl -s -o "${TEMP_RUNTIME}/empty-tenant.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"input":"Say nothing.","tenantId":"acme","userId":"u3"}' "${URL}/agents/default/runs")" == "500" ]] || fail "a tenant run whose model returned no text was not an error status: $(head -c 300 "${TEMP_RUNTIME}/empty-tenant.json")"
+[[ "$(error_message empty-tenant)" == "the model did not answer: its provider returned an error" ]] || fail "a tenant run was not told just that the model did not answer: $(head -c 300 "${TEMP_RUNTIME}/empty-tenant.json")"
+if grep -q "${NO_TEXT}"'\|"entry"' "${TEMP_RUNTIME}/empty-tenant.json"; then fail "a tenant run was sent the failure's own text or its entry: $(head -c 400 "${TEMP_RUNTIME}/empty-tenant.json")"; fi
+curl -s -o "${TEMP_RUNTIME}/empty-ownerrun.json" -X POST -H 'content-type: application/json' -d '{"input":"Say nothing."}' "${URL}/agents/default/runs"
+[[ "$(error_message empty-ownerrun)" == "${NO_TEXT}" ]] || fail "an owner run was not told the model returned no text: $(head -c 300 "${TEMP_RUNTIME}/empty-ownerrun.json")"
 rm "${STUB_FLAGS}/empty-stop"
+# Nothing is stored as a reply for any of them: each chat turn is a failure event, and there is no assistant entry at all.
+TEMP_RUNTIME="${TEMP_RUNTIME}" node -e '
+const fs = require("fs"), path = require("path");
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+walk(process.env.TEMP_RUNTIME);
+let failed = 0; const replies = [];
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+  if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+  if (typeof e.sessionKey !== "string" || !/conv-empty-/.test(e.sessionKey)) continue;
+  if (e.role === "assistant") replies.push(e.sessionKey);
+  if (e.role === "event" && e.metadata && e.metadata.event === "routing_failed" && e.text === "the model returned no text") failed += 1;
+}
+if (replies.length) { console.error("an assistant reply was stored for " + replies.join(", ")); process.exit(1); }
+if (failed !== 10) { console.error(failed + " of the 10 chat turns whose model returned no text are recorded as failures"); process.exit(1); }
+' || fail "a turn whose model returned no text is stored as a failure"
+[[ "$(grep -c "\[route\] run .* failed .*: ${NO_TEXT}" "${TEMP_RUNTIME}/gateway.log")" == "12" ]] || fail "the gateway log does not have a line for each of the 12 turns whose model returned no text"
+# The conversation goes on: its next message is answered, with the unanswered question still in what
+# the model is sent, once, and no reply of the model's between the two.
+touch "${STUB_FLAGS}/plain"
+# reply_content NAME: the reply's text in ${TEMP_RUNTIME}/after-NAME.json.
+reply_content() { node -e 'let b = {}; try { b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch {} process.stdout.write(String(b.choices?.[0]?.message?.content ?? ""));' "${TEMP_RUNTIME}/after-$1.json"; }
+after_empty() { curl -s -o "${TEMP_RUNTIME}/after-$1.json" -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H "x-mindstone-conversation-id: conv-empty-$2" -d "$3" "${URL}/v1/chat/completions"; }
+[[ "$(after_empty next stop-admin '{"model":"mindstone/default","messages":[{"role":"user","content":"Say nothing."},{"role":"user","content":"And now?"}]}')" == "200" ]] || fail "the message after a turn whose model returned no text was not answered: $(head -c 300 "${TEMP_RUNTIME}/after-next.json")"
+[[ "$(reply_content next)" == "One plain answer, no tools." ]] || fail "the message after a turn whose model returned no text did not get the model's answer: $(head -c 300 "${TEMP_RUNTIME}/after-next.json")"
+[[ "$(tail -n 1 "${STUB_LOG}")" == *'"roles":["user","user"]'* ]] || fail "after a turn whose model returned no text the model was sent $(tail -n 1 "${STUB_LOG}")"
+# Regenerate: the same question again is answered, and the unanswered turn is taken back, so the model is sent the question once.
+TAKEN_BACK="$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log" || true)"
+[[ "$(after_empty regen space-admin '{"model":"mindstone/default","messages":[{"role":"user","content":"Say nothing."}]}')" == "200" ]] || fail "a regenerate after a turn whose model returned no text was not answered: $(head -c 300 "${TEMP_RUNTIME}/after-regen.json")"
+[[ "$(reply_content regen)" == "One plain answer, no tools." ]] || fail "a regenerate after a turn whose model returned no text did not get the model's answer"
+[[ "$(tail -n 1 "${STUB_LOG}")" == *'"roles":["user"]'* ]] || fail "a regenerate after a turn whose model returned no text sent the model $(tail -n 1 "${STUB_LOG}")"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log" || true)" == "$((TAKEN_BACK + 1))" ]] || fail "a regenerate after a turn whose model returned no text did not take the unanswered turn back"
+rm "${STUB_FLAGS}/plain"
+# A reply that is only a proposal block is not an empty reply: it is the gateway's Approvals line, streamed or not.
+touch "${STUB_FLAGS}/proposal-only"
+[[ "$(after_empty proposal proposal '{"model":"mindstone/default","messages":[{"role":"user","content":"Remember this."}]}')" == "200" ]] || fail "a reply that is only a proposal block was not answered: $(head -c 300 "${TEMP_RUNTIME}/after-proposal.json")"
+[[ "$(reply_content proposal)" == "${APPROVALS_NOTE}" ]] || fail "a reply that is only a proposal block is not the Approvals line: $(head -c 300 "${TEMP_RUNTIME}/after-proposal.json")"
+stream proposal-only conv-empty-proposal-stream "Remember this."
+APPROVALS_NOTE="${APPROVALS_NOTE}" check proposal-only '
+if (r.text !== process.env.APPROVALS_NOTE) bad.push("a streamed reply that is only a proposal block is not the Approvals line: " + JSON.stringify(r.text));
+if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
+' || fail "a streamed reply that is only a proposal block"
+rm "${STUB_FLAGS}/proposal-only"
 # A first attempt the provider failed and a retry that answered: the reply is a 200, and its provider
 # diagnostics (which hold what the provider said, and the session file's path) go to the owner only,
 # with credentials masked. A regular user and a scoped run get the reply without them.
@@ -526,4 +611,4 @@ STORED="$(stored)"
 [[ "${STORED}" == "${EXPECTED}" ]] || fail "after a retried model call the stored reply is not what was streamed (the broken-off text was kept?): $(printf '%s' "${STORED}" | head -c 400)"
 rm "${STUB_FLAGS}/break-once"
 
-echo "PASS: a streamed reply arrives as it is written; text before a tool call is shown and kept; a proposal block is never shown; what is shown is what is stored; whitespace at the ends is not shown; line breaks sent as their own deltas are kept; a failure part way keeps the text, says so, and stores the text; a retried model call is not shown twice, and one that says something else follows the broken-off text; a model that never answers says the reply stopped; without stream the answer is JSON"
+echo "PASS: a streamed reply arrives as it is written; text before a tool call is shown and kept; a proposal block is never shown; what is shown is what is stored; whitespace at the ends is not shown; line breaks sent as their own deltas are kept; a failure part way keeps the text, says so, and stores the text; a retried model call is not shown twice, and one that says something else follows the broken-off text; a model that never answers says the reply stopped; a model that finishes with no text is a failed turn with nothing stored, and the conversation goes on; a reply that is only a proposal block is the Approvals line; without stream the answer is JSON"

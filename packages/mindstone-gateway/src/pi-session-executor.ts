@@ -306,6 +306,8 @@ type PiSessionEventCapture = {
    * falls back to an earlier message's text.
    */
   finalAssistantText?: string;
+  /** How the latest model call ended: its stop reason, and how many tool calls its message carried. Unset until a call has ended. */
+  finalAssistantCall?: { stopReason?: string; toolCalls: number };
 };
 
 /** The part of Pi's Agent this file touches: its provider-payload hook, read on every run. */
@@ -1030,6 +1032,36 @@ export class PiSessionModelCallFailedError extends Error {
   }
 }
 
+/** What a failed turn says when its model finished a call and wrote nothing (#260). */
+export const PI_SESSION_NO_TEXT_DETAIL = "the model returned no text";
+
+/**
+ * A turn whose model finished and wrote nothing: its last model call ended
+ * normally, with no text and no tool call (#260). A failed turn like any other
+ * model call that never answered, with its own words in place of a provider's.
+ */
+export class PiSessionModelNoTextError extends PiSessionModelCallFailedError {
+  constructor() {
+    super("");
+    this.message = PI_SESSION_NO_TEXT_DETAIL;
+    this.name = "PiSessionModelNoTextError";
+  }
+}
+
+/**
+ * True when the turn's last model call ended normally and its message carried
+ * no tool call: with no text in the turn, the model was asked and returned
+ * nothing. False when no model call ended at all (the text was taken before
+ * the model was asked), when the last call failed or was stopped, and when the
+ * turn ended on a tool call (a tool that ends the turn, a call left for later).
+ */
+export function piSessionFinishedWithoutToolCall(capture: Pick<PiSessionEventCapture, "finalAssistantCall">): boolean {
+  const last = capture.finalAssistantCall;
+  if (!last) return false;
+  if (last.toolCalls > 0) return false;
+  return last.stopReason !== "error" && last.stopReason !== "aborted" && last.stopReason !== "toolUse" && last.stopReason !== "deferred";
+}
+
 /**
  * The error the turn's last model call ended in, or undefined when it ended
  * any other way (text, a tool call, nothing at all). Retries are calls of
@@ -1144,6 +1176,8 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
       if (capture.events.length > limit) capture.events.splice(0, capture.events.length - limit);
       rememberAssistantText(event.message);
       if (type === "message_end" && event.message?.role === "assistant") {
+        const blocks: unknown[] = Array.isArray(event.message.content) ? event.message.content : [];
+        capture.finalAssistantCall = { stopReason: summary.stopReason, toolCalls: blocks.filter((block) => (block as { type?: unknown } | null)?.type === "toolCall").length };
         const finished = textFromContent(event.message.content).trim();
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
@@ -1524,6 +1558,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         if (!text.trim()) {
           const failed = piSessionFinalModelError(capture);
           if (failed !== undefined) throw new PiSessionModelCallFailedError(failed);
+          // The same when the last model call ended normally with no text and no tool call (#260): the
+          // model gave no answer. Thinking alone is not an answer: it is not text. A turn that ends on a
+          // tool call is left as it was.
+          if (piSessionFinishedWithoutToolCall(capture)) throw new PiSessionModelNoTextError();
         }
         // Turns were taken back for this one. It stands only if it was answered: a reply with no text
         // (the model call failed) leaves the client holding the old reply, so the session goes back to it.
