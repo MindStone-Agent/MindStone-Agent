@@ -18,7 +18,12 @@
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { IMAGE_ATTACHED_NOTE } from "./console-conversation-path.js";
 
-/** Request metadata key: the newest user message's images and the vision model, as TurnImagesRequest. */
+/**
+ * Request metadata key: a function that returns the newest user message's images and the vision
+ * model (TurnImagesRequest). A function, not the data: route metadata is copied onto stream events,
+ * which can be written to the transcript as JSON, and JSON leaves a function out, so no image data
+ * can reach it that way.
+ */
 export const TURN_IMAGES_METADATA_KEY = "mindstoneTurnImages";
 /** At most this many images in one message are read; the rest get a note. */
 export const MAX_TURN_IMAGES = 4;
@@ -122,8 +127,43 @@ export function replaceImageNotes(text: string, notes: string[], rest: string): 
 }
 
 export function turnImagesRequestFromMetadata(metadata: Record<string, unknown> | undefined): TurnImagesRequest | undefined {
-  const value = metadata?.[TURN_IMAGES_METADATA_KEY] as TurnImagesRequest | undefined;
+  const holder = metadata?.[TURN_IMAGES_METADATA_KEY];
+  const value = typeof holder === "function" ? (holder as () => unknown)() as TurnImagesRequest | undefined : undefined;
   return value && typeof value === "object" && Array.isArray(value.images) ? value : undefined;
+}
+
+/** Route metadata for a turn's images: a function, so the data is never serialized with the metadata. */
+export function turnImagesMetadata(request: TurnImagesRequest): Record<string, unknown> {
+  return { [TURN_IMAGES_METADATA_KEY]: () => request };
+}
+
+/** Pi's image preparation (coding-agent utils/image-process): converts, resizes to inline limits, and notes what it did. */
+export type PiImageProcessor = (
+  bytes: Uint8Array,
+  mimeType: string,
+  options?: { autoResizeImages?: boolean; resizeOptions?: unknown },
+) => Promise<{ ok: true; data: string; mimeType: string; hints: string[] } | { ok: false; message: string }>;
+
+/** Loads Pi's image preparation from the vendored build, as the routes load the rest of Pi. */
+export async function loadPiImageProcessor(projectRoot: string): Promise<PiImageProcessor> {
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const module = (await import(pathToFileURL(join(projectRoot, "vendor/pi/packages/coding-agent/dist/utils/image-process.js")).href)) as { processImage: PiImageProcessor };
+  return module.processImage;
+}
+
+/**
+ * An image prepared as a Pi session prepares one it is given (`_normalizePromptImages`): converted
+ * and resized to the model's inline limits, with Pi's notes. For the calls that don't go through a
+ * session: the stateless route and a vision model's description. Undefined image: Pi can't use it.
+ */
+export function piImageNormalizer(processImage: PiImageProcessor, model?: unknown): (image: TurnImageContent) => Promise<{ image?: TurnImageContent; hints: string[] }> {
+  const resizeOptions = (model as { inputLimits?: { images?: { resize?: unknown } } } | undefined)?.inputLimits?.images?.resize;
+  return async (image) => {
+    const processed = await processImage(Buffer.from(image.data, "base64"), image.mimeType, { autoResizeImages: true, ...(resizeOptions ? { resizeOptions } : {}) });
+    if (!processed.ok) return { hints: [processed.message] };
+    return { image: { type: "image", data: processed.data, mimeType: processed.mimeType }, hints: processed.hints };
+  };
 }
 
 /**
@@ -136,16 +176,26 @@ export async function prepareTurnImages(input: {
   request: TurnImagesRequest | undefined;
   modelReadsImages: boolean;
   describe?: (image: TurnImageContent) => Promise<string>;
+  /** Prepares an image given to the model itself, when no session does (the stateless route). */
+  normalize?: (image: TurnImageContent) => Promise<{ image?: TurnImageContent; hints: string[] }>;
 }): Promise<{ text: string; images: TurnImageContent[] }> {
   const requested = input.request?.images ?? [];
   if (!input.text.includes(IMAGE_ATTACHED_NOTE) && requested.length === 0) return { text: input.text, images: [] };
   const visionModel = input.request?.visionModel?.trim();
-  const native: TurnImageContent[] = [];
+  // In the message's order: an image Pi can't use leaves a gap (undefined) that is dropped below.
+  const native: Array<TurnImageContent | undefined> = [];
+  const hints: string[] = [];
   const notes = await Promise.all(requested.map(async (image): Promise<string> => {
     if (!image.ok) return imageNotReadNote(image.reason);
     const content: TurnImageContent = { type: "image", data: image.data, mimeType: image.mimeType };
     if (input.modelReadsImages) {
+      const slot = native.length;
       native.push(content);
+      if (input.normalize) {
+        const prepared = await input.normalize(content);
+        native[slot] = prepared.image;
+        hints.push(...prepared.hints);
+      }
       return IMAGE_ATTACHED_NOTE;
     }
     if (visionModel && input.describe) {
@@ -160,7 +210,9 @@ export async function prepareTurnImages(input: {
     }
     return IMAGE_NO_VISION_NOTE;
   }));
-  return { text: replaceImageNotes(input.text, notes, IMAGE_NOT_PASSED_NOTE), images: native };
+  const text = replaceImageNotes(input.text, notes, IMAGE_NOT_PASSED_NOTE);
+  // As a Pi session adds them: after the text (PI_IMAGE_HINT_PATTERN in the comparison).
+  return { text: hints.length > 0 ? `${text}\n\n${hints.join("\n")}` : text, images: native.filter((image): image is TurnImageContent => image !== undefined) };
 }
 
 /** A reason a vision model could not describe an image, safe to put in a note. */
@@ -193,6 +245,8 @@ export function visionModelDescriber(input: {
   visionModel?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Pi's image preparation, so the vision model gets the image resized to its limits. */
+  processImage?: PiImageProcessor;
 }): ((image: TurnImageContent) => Promise<string>) | undefined {
   const name = input.visionModel?.trim();
   if (!name) return undefined;
@@ -207,6 +261,17 @@ export function visionModelDescriber(input: {
       : input.registry.getAvailable().some((available) => available.provider === model.provider && available.id === model.id);
     if (!configured) throw new VisionDescribeError("its provider has no key set");
     if (!modelReadsImages(model)) throw new VisionDescribeError("that model doesn't read images");
+    let prepared = image;
+    if (input.processImage) {
+      try {
+        const normalized = await piImageNormalizer(input.processImage, model)(image);
+        if (!normalized.image) throw new VisionDescribeError("the image could not be prepared for it");
+        prepared = normalized.image;
+      } catch (error) {
+        if (error instanceof VisionDescribeError) throw error;
+        throw new VisionDescribeError("the image could not be prepared for it");
+      }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const stop = (): void => controller.abort();
@@ -215,7 +280,7 @@ export function visionModelDescriber(input: {
     try {
       const assistant = (await input.runtime.completeSimple(model as never, {
         systemPrompt: DESCRIBE_IMAGE_SYSTEM,
-        messages: [{ role: "user", content: [{ type: "text", text: DESCRIBE_IMAGE_PROMPT }, image], timestamp: Date.now() }],
+        messages: [{ role: "user", content: [{ type: "text", text: DESCRIBE_IMAGE_PROMPT }, prepared], timestamp: Date.now() }],
         tools: [],
       }, { signal: controller.signal, maxTokens: 1024, onPayload: (payload: unknown) => neutralizeProviderPayload(payload) })) as { stopReason?: unknown; content?: unknown } | undefined;
       if (assistant?.stopReason === "error" || assistant?.stopReason === "aborted") {

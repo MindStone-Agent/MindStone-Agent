@@ -10,6 +10,7 @@
 #   6. A regenerate after an image turn, and of the image turn, is taken back, for a model that reads
 #      images and for a described image.
 #   7. The stateless pi route reads images the same way.
+#   8. An image is resized for a vision model's call and on the stateless route, as a session resizes it.
 # Binds gateway port base+37; stubs pick free ports. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -59,6 +60,8 @@ c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_T
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: process.env.DEFAULT_MODEL, pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 if (process.env.VISION_MODEL) c.routing.visionModel = process.env.VISION_MODEL;
 c.memory = { ...(c.memory ?? {}), autoRecall: false };
+// Stream events written to the transcript carry the route metadata: no image data may go with it.
+c.observability = { ...(c.observability ?? {}), runnerStream: { persistTranscriptEvents: true, eventTypes: ["substrate_event", "text_delta"] } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: "mindstone/default" } };
 fs.writeFileSync(p, JSON.stringify(c, null, 2));
 '
@@ -217,6 +220,18 @@ for (const [label, defaultModel, visionModel, data, piNote] of [
   if (sent.some((m) => m.text.includes("And the second question?"))) fail(`6: ${label}: the taken-back turn is still in the model's request`);
 }
 
+// 8. An image is resized to the model's limits off the session route too: for a vision model's call,
+// and on the stateless route, where the model is also given Pi's note.
+config("plain/stub-model", "seer/stub-model");
+await chat("v8a", [{ type: "text", text: "A wide one." }, png(BIG)]);
+const describedBig = userMessages(seen.seer().at(-1)).at(-1).images[0] ?? "";
+if (!describedBig.startsWith("data:image/") || describedBig.includes(BIG.slice(0, 200))) fail("8: the vision model was sent the image as it came, not resized");
+config("seer/stub-model", "", "pi");
+await chat("v8b", [{ type: "text", text: "Stateless, a wide one." }, png(BIG)]);
+users = userMessages(seen.seer().at(-1));
+if (users.at(-1).images.length !== 1 || users.at(-1).images[0].includes(BIG.slice(0, 200))) fail("8: the pi route sent the image as it came, not resized");
+if (!users.at(-1).text.includes("[Image: original 2600x60")) fail("8: the pi route did not give the model Pi's note on the resize: " + users.at(-1).text.slice(0, 300));
+
 // 7. The stateless pi route reads images the same way.
 config("seer/stub-model", "", "pi");
 await chat("v7a", [{ type: "text", text: "Stateless, what is this?" }, png()]);
@@ -237,7 +252,8 @@ for (const form of ["Look.", "Look.\n" + notes.IMAGE_NO_VISION_NOTE, "Look.\n" +
 if (conversationTextHash("Look at this.") === stored) fail("5: control: different text compared the same");
 const transcripts = fs.readdirSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/transcripts`).map((name) => fs.readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/transcripts/${name}`, "utf8")).join("\n");
 if (!transcripts.includes("[An image was attached here.]")) fail("5: control: no transcript holds the image note");
-if (transcripts.includes(PNG.slice(0, 30))) fail("5: a transcript holds an image's data");
+if (!transcripts.includes('"streamMetadata"')) fail("5: control: no stream event was written to a transcript, so the next check reads nothing");
+if (transcripts.includes(PNG.slice(0, 30)) || transcripts.includes(BIG.slice(0, 60))) fail("5: a transcript holds an image's data");
 console.log("vision checks passed");
 JS
 echo "PASS: a model that reads images gets the image and not again on the next turn; one that can't is told so and where to set a vision model; a vision model's description is passed on, and its failures are said; links, other types and images past the fourth are not read, each with its reason; a regenerate after or of an image turn is taken back; every note form compares the same; the transcript holds no image data"

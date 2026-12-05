@@ -31,7 +31,7 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
-import { TURN_IMAGES_METADATA_KEY, turnImagesFromContent, type TurnImagesRequest } from "./turn-images.js";
+import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
@@ -4622,8 +4622,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     let models = parsed.models;
     let notChatModels: string[] = [];
-    // Models Ollama says read images (#228): registered with image input, so a turn's images reach them.
+    // What Ollama says each model does with images (#228): with vision, registered with image input, so
+    // a turn's images reach it; answered without vision, text only. No answer: what was stored stays.
     let visionModels = new Set<string>();
+    let textOnlyModels = new Set<string>();
     if (!models) {
       const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
       if (!probe.ok) {
@@ -4639,6 +4641,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         models = chat.ids;
         notChatModels = chat.dropped;
         visionModels = new Set(chat.vision);
+        textOnlyModels = new Set(chat.noVision);
       }
     }
     const registeredModels = models;
@@ -4654,7 +4657,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         baseUrl: parsed.baseUrl,
         api: preset.api,
         apiKey,
-        models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : { id })),
+        models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : textOnlyModels.has(id) ? { id, input: ["text"] as Array<"text" | "image"> } : { id })),
         // An earlier registration may have stored the models left out now; they go too.
       }, { removeModelIds: notChatModels });
       if (result.error) {
@@ -6868,7 +6871,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           model,
           ...(live ? { [PI_SESSION_ALL_TEXT_METADATA_KEY]: true, [PI_SESSION_STOPPED_REPLY_METADATA_KEY]: () => (clientGone ? { cutCallText: shown.shownOfUnfinishedCalls, anyShown: shown.shown.trim() !== "" } : undefined) } : {}),
           ...(rewind ? { [PI_SESSION_REWIND_METADATA_KEY]: rewind } : {}),
-          ...(turnImages.length > 0 ? { [TURN_IMAGES_METADATA_KEY]: { images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel } satisfies TurnImagesRequest } : {}),
+          ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
         },
         identityFormation,
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.

@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
-import { modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
+import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
 
 type PiModel = {
@@ -419,6 +419,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     // the vision model, else a note that says they can't be seen and where a vision model is set.
     const lastUser = request.messages.map((message) => message.role).lastIndexOf("user");
     const imagesRequest = turnImagesRequestFromMetadata(request.metadata);
+    // No session prepares images on this route, so they are prepared here as a session would (resized, Pi's notes).
+    const processImage = imagesRequest?.images.some((image) => image.ok) ? await loadPiImageProcessor(this.#projectRoot) : undefined;
     for (const [index, message] of request.messages.entries()) {
       const text = message.text ?? (typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? ""));
       if (index === lastUser) {
@@ -426,7 +428,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
           text,
           request: imagesRequest,
           modelReadsImages: modelReadsImages(piModel),
-          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal }),
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(processImage ? { processImage } : {}) }),
+          ...(processImage ? { normalize: piImageNormalizer(processImage, piModel) } : {}),
         });
         messages.push({ role: "user", content: turn.images.length > 0 ? [{ type: "text", text: turn.text }, ...turn.images] : turn.text, timestamp: now });
         continue;
