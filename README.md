@@ -80,7 +80,7 @@ whole-suite number.
 
 **Checked in browser UAT, not yet in the journey:** memory search in chat (owner turns only): the agent can search its memory by words, by date ("what did we talk about last week?") and by kind (conversation, journal, memory), and read a memory document.
 
-**Known limits on main** (fixes in progress, #317): memory search and auto-recall look only at the newest 5,000 indexed chunks, so older material can drop out of both; vectors are compared in JavaScript (sqlite-vec is not loaded yet); nothing writes journals or lessons yet. **Roadmap:** the learning loop (#317), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
+**Known limits on main** (#317): nothing writes journals or lessons yet. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the learning loop (#317), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
 
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
 
@@ -118,7 +118,6 @@ Bounds and what remains untested for these three: `docs/operations/LOCAL_MODELS.
 
 **Pending (documented, not claimed):**
 
-- native `sqlite-vec` nearest-neighbor backend (current fallback: `js-cosine`);
 - human-at-keyboard TUI `/quit` spot-check (pty-verified already);
 - live validation of the production channel connectors against real Telegram / Slack / Discord / Synapse / email / calendar services (the framework and connectors are smoke-tested non-live only);
 - pack registry Phase 2 — the signed static registry index and a `mindstone packs install <id>` auto-resolver (Phase 1 install is manual from a local `.mspack` + `.sig`);
@@ -867,7 +866,7 @@ Memory features currently include:
 
 On owner turns in the Console (the pi-session route), the agent also has two memory tools: `mindstone_memory_search` (by words, with `since`/`until` dates such as "last week" or ISO dates, `kind` of conversation, journal or memory, and a `limit`; with only a date filter it lists that period, newest first) and `mindstone_memory_read`. They search what the owner's auto-recall searches, no more, and work whether or not automatic recall is on (not with `routing.pi.noExtensions`). Results carry a date and a conversation id, and say when results were left out. Non-owner, tenant and scoped turns, and agents delegated from them, don't get them.
 
-Search currently covers the newest 5,000 indexed chunks; a full index over everything (full-text plus vectors) is in progress (#317). Native sqlite-vec nearest-neighbor search is planned when the extension is available and packaged. Until then, MindStone-Agent reports the active backend as `js-cosine` or `lexical` (sqlite-vec is not loaded yet; #317).
+Search covers the whole index (#317): words through SQLite's full-text index (FTS5) and meaning through the stored vectors, ranked with sqlite-vec's distance function after the scope and date filters, so nothing is cut off by a row window. sqlite-vec is an optional dependency; without it (or with FTS5 missing) the same search runs in JavaScript, more slowly. `mindstone memory status` reports the vector backend as `sqlite-vec`, `js-cosine` or `lexical`. `mindstone memory rebuild` rebuilds the index from the memory files and transcripts, and `mindstone doctor` counts anything not indexed.
 
 ## Context management
 
