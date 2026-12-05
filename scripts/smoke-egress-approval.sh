@@ -82,7 +82,8 @@ store.decide(puny.proposals[0].id, { status: "rejected", decidedBy: "smoke", now
 const lookalike = discipline(one("xn--pypal-4ve.com"), { allowNetwork: true, egressAllowed: () => [] });
 is("2: a name mixing Latin and Cyrillic letters is flagged", lookalike.proposals[0]?.summary.endsWith("Careful: one part of this name mixes Latin and Cyrillic letters; check it isn't imitating another name."), true);
 const { mixedScripts } = await import("./packages/mindstone-core/dist/index.js");
-is("2: two scripts the table doesn't name still count as a mix", Boolean(mixedScripts("ሀበ-தமி.com")) && Boolean(mixedScripts("ⴰⵣ-ሀ.com")), true);
+is("2: Ethiopic with Tamil, and Tifinagh with Ethiopic, count as a mix", Boolean(mixedScripts("ሀበ-தமி.com")) && Boolean(mixedScripts("ⴰⵣ-ሀ.com")), true);
+is("2: letters every script shares don't count: katakana with ー, the ʻokina, µ", [mixedScripts("コーヒー.jp"), mixedScripts("ラーメン.jp"), mixedScripts("hawaiʻi.org"), mixedScripts("µx.com")], [undefined, undefined, undefined, undefined]);
 is("2: a hyphen and digits don't make a mix", mixedScripts("pypi-2.org"), undefined);
 is("2: two scripts the table doesn't list at all (Javanese and Balinese) count as a mix", Boolean(mixedScripts("ꦄᬅ.com")), true);
 is("2: ... one unlisted script alone doesn't", mixedScripts("ꦄꦆ.com"), undefined);
