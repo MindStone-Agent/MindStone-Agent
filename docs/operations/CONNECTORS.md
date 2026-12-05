@@ -56,7 +56,7 @@ entire contract is exercisable deterministically:
 
 ```jsonc
 // config.channels.loopback
-{ "enabled": true, "allowedSenders": ["clint"], "triggerPrefix": "!ms", "pollMs": 100 }
+{ "enabled": true, "allowedSenders": ["owner"], "triggerPrefix": "!ms", "pollMs": 100 }
 ```
 
 Production connectors replace the spool with their native transport and keep

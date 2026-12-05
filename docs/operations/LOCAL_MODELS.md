@@ -54,6 +54,33 @@ The wizard:
    chat calls require one);
 3. registers the provider and sets the selected cloud model as routing default.
 
+### In the Console (the Docker stack, or a native gateway with the Console)
+
+The Console's setup offers the same provider as
+**Ollama Cloud**. Choose **Paste an API key** (the gateway stores it as a secret and never
+shows it again) or name an environment variable on the gateway host that holds it (the
+name must end in `_API_KEY`). The gateway lists the models from
+`https://ollama.com/v1/models` and registers them under the names that list uses, which
+have no `:cloud` suffix: for example `glm-5.3`, not `glm-5.3:cloud` (see the note on model
+ids below). Models registered this way are not recorded as reading images; to have images
+read, choose a vision model on the Console's **Models** page.
+
+The other way is through a local Ollama that is signed in to ollama.com
+(`ollama signin`, then `ollama pull glm-5.3:cloud`): choose **Ollama (local)**, and the
+gateway lists the models that Ollama lists. The signing in and the `:cloud` names are
+Ollama's own; this way has not been tested with MindStone. In the Docker stack the gateway
+reaches the host's Ollama at `http://host.docker.internal:11434/v1` (README, path A4).
+
+Ollama Cloud models need an Ollama account and key; some models need a paid plan (check ollama.com).
+
+Ollama Cloud is not one of the memory step's embedding choices, so setup still needs an
+embedding source for memory: Ollama (local), OpenAI, an OpenAI-compatible endpoint, or a
+registered enterprise endpoint.
+
+Plans limit how many requests run at once (one on the free plan as of September 2026, see
+`OLLAMA_CLOUD_QWEN3.5.md` at the repository root). Delegation can run several children at
+once, so on such a plan a child can wait behind the others, time out or be refused (`docs/operations/DELEGATION.md`).
+
 ### Live validation status (honest claim)
 
 `https://ollama.com/v1/models` was verified live on 2026-07-01 (model listing responds).
@@ -64,7 +91,7 @@ ollama.com key. A second live validation on **2026-09-09** (macOS, Node 24) ran
 at the repository root. Every expectation this section previously predicted held, including the
 `doctor` auth summary.
 
-**Environment:** Radxa Cubie A7Z, aarch64, Debian 11 (bullseye), Node 24.19.0, 961 MB RAM.
+**Environment:** an aarch64 single-board computer (961 MB RAM), Debian 11 (bullseye), Node 24.19.0.
 **Model:** `ollama-cloud/deepseek-v4-pro:cloud`, `routing.mode = "pi-session"`.
 
 What was exercised:
@@ -87,6 +114,7 @@ What this does **not** yet cover, so the claim stays bounded:
 - **the interactive wizard path.** The provider entry and routing config were written
   directly, matching the shape `finishCustomProviderRegistration` produces.
   `mindstone config --section routing` was not driven end to end against a live key.
+  This document does not record a live run of the Console's Ollama Cloud setup either.
 - **compaction summary quality.** The #8 probe compacted a 4-entry session, so it proves
   the mechanism runs and returns a real summary, not that summaries are good on a long
   conversation.

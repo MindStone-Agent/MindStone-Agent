@@ -2,6 +2,23 @@
 
 An agent on the `pi-session` route can hand a task to another configured agent, or to itself with a fresh context, and get that agent's reply back in the same turn. Several delegations in one model message run at the same time, so a big job can be split up and finished faster. Each child answers on its own agent's model, so a cheaper model can do the parts that don't need the main one.
 
+## Trying it on a fresh install
+
+A fresh install has one agent, `default`, and no `delegate` tool: unless `routing.delegation.agents` says otherwise, a turn can name every configured agent except the one it runs as, and there is no other. Two ways to turn it on, both from the Console (signed in as an admin, **MindStone settings**, the config section editor):
+
+1. **Add a second agent.** Choose the config section `agents` and add an entry beside `default`, then save:
+
+   ```json
+   "helper": { "id": "helper", "description": "Answers delegated research questions" }
+   ```
+
+   Leave the `default` entry exactly as the editor shows it, and put a comma between the two entries. Use the same name for the key and `id`. `description` is the line the `delegate` tool shows the model for this agent. `defaultModel` is optional: without it the agent answers on `routing.defaultModel`; with it, name a model that is already set up (`provider/model`), for example a cheaper one. Adding an agent with these fields doesn't need advanced settings. It can answer without identity files of its own.
+2. **Let `default` delegate to itself** (a fresh context for each task). Turn on advanced settings, choose the config section `routing`, and add `"delegation": { "agents": ["default"] }` beside the settings already there. Every change under `routing.delegation` needs advanced settings.
+
+Either change applies from the next message; no restart is needed. On the gateway host, the same settings can be edited in the runtime's `config.json` (`mindstone status` shows its path).
+
+To try it, ask for something that splits into parts, for example "Ask helper to list three facts about X, and at the same time ask helper to list three facts about Y, then combine them." In a streamed Console reply the status line reads `Asked helper: …` while a child works.
+
 ## What the agent sees
 
 A tool named `delegate`:
@@ -47,6 +64,8 @@ One turn of the named agent, run through the gateway's own route:
 Delegation is only on the `pi-session` route, and off with `routing.pi.noExtensions`. The tool is offered only when at least one agent can be named. The parent's `delegated` event is kept out of recall like other bookkeeping: it quotes the task.
 
 Cost: each child is one turn of its agent, on that agent's model, with that agent's own prompt (identity, persona and, for the owner, recall).
+
+Concurrency: a turn can run up to 4 children at once (`maxConcurrent`). A provider plan that allows fewer requests at once can make the extra ones wait or refuse them; Ollama Cloud's free plan allowed one concurrent request when this was written (`OLLAMA_CLOUD_QWEN3.5.md`). A child that is refused or runs past `timeoutSeconds` comes back as `<agent> did not answer: …`. On such a plan, set `routing.delegation.maxConcurrent` to the plan's limit.
 
 ## Why our own tool, not a Pi package
 

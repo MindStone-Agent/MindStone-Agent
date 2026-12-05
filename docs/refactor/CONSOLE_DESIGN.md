@@ -2,7 +2,7 @@
 
 **Status:** Design draft, 2026-09-17. Bookmarked, not scheduled. No integration code has been written.
 **Decides:** #38 (candidate UI), and gives #15 (MindStone Console) its shape. Touches #24 (approvals) and #25 (observability). Assistant features after the beta (routines, agent-to-agent, sandboxes, self-setup with review, MCP) are in `ASSISTANT_SURFACES.md`.
-**Owner:** Product decision by Clint, 2026-09-17. Engineering design by Cairn.
+**Owner:** the maintainers (product decision and engineering design), 2026-09-17.
 
 ## 1. Decision
 
@@ -49,7 +49,7 @@ LibreChat's user system is used as is. Verified from current source:
 - The Console's Node API holds the gateway service token (gateway auth mode `token`, unchanged) and makes every gateway call server to server.
 - Each call forwards the logged-in user's id and role. The gateway uses the user id as sender and as the `userId` scope dimension where the scope design says it applies, and the role gates the admin API.
 - Admin role: config, onboarding, approvals, all panels. User role: chat and own history.
-- Beta: registration on, first tester is admin. Nexus path later: turn on OpenID against Entra; no code.
+- Beta: registration on, first tester is admin. Enterprise SSO later: turn on OpenID against Entra; no code.
 
 Rejected: the gateway validating LibreChat's JWT itself. It couples the harness to the fork's session format and buys nothing at this stage.
 

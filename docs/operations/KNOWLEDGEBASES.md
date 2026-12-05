@@ -216,8 +216,10 @@ alike.
 ## Uploaded documents (#279)
 
 An admin can add a document to a persona's private knowledge base through the
-admin API, without touching the host. The Console's page for it is a separate
-change in the Console's repository. One shared knowledge base, `documents`,
+admin API, without touching the host. The Console uses these routes: its
+**Documents** page adds to the agent's own documents, and a persona's private
+knowledge bases on the **Personas** page have a documents list of their own.
+One shared knowledge base, `documents`,
 takes uploads the same way: see "The agent's own documents" below. Every other
 shared collection under `<dataDir>/knowledgebases/` is not covered: its
 documents are still placed on the host.

@@ -56,7 +56,7 @@ p = root / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
 c["gateway"].setdefault("http", {}).setdefault("chatCompletions", {})["enabled"] = True
-c["channels"] = {"loopback": {"enabled": True, "allowedSenders": ["clint"], "ownerSenders": ["clint"], "pollMs": 100}}
+c["channels"] = {"loopback": {"enabled": True, "allowedSenders": ["owner"], "ownerSenders": ["owner"], "pollMs": 100}}
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/m1", "pi": {"agentDir": str(root / "stub-pi-agent"), "gatewayBuiltinTools": [], "noExtensions": True, "noSkills": True, "noContextFiles": True}}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
@@ -213,7 +213,7 @@ SPOOL="${TEMP_RUNTIME}/mindstone/connectors/loopback"
 for _ in $(seq 1 40); do grep -qs '"startedAt"' "${SPOOL}/status.json" && break; sleep 0.25; done
 grep -qs '"startedAt"' "${SPOOL}/status.json" || fail "the loopback connector did not start"
 { printf '%s\n\n' "${SAID}"; persona_block mixed-conn; printf '\n\n'; skill_block mixed-conn; printf '\n\n%s' "${CONNECTOR_NOTE}"; } >"${REPLY_FILE}"
-printf '{"messageId":"c-mixed","text":"Propose a persona for me.","senderId":"clint","chatId":"dm-clint","chatType":"direct"}\n' >>"${SPOOL}/inbox.jsonl"
+printf '{"messageId":"c-mixed","text":"Propose a persona for me.","senderId":"owner","chatId":"dm-owner","chatType":"direct"}\n' >>"${SPOOL}/inbox.jsonl"
 for _ in $(seq 1 120); do grep -qs '"inReplyToMessageId":"c-mixed"' "${SPOOL}/outbox.jsonl" && break; sleep 0.25; done
 node -e '
 const fs = require("fs");
