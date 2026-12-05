@@ -48,8 +48,9 @@ export const KB_WORD_MATCH_BEST_PART_SCORE = 0.25;
 
 /**
  * Slots of their own a turn gives knowledge bases, found by meaning and by
- * words together: half of a turn's default of 8, so memory and earlier chats
- * keep the rest. Slots found by meaning are counted first (at most
+ * words together: half of a turn's default of 8. Parts without a slot of their
+ * own still compete by score, so knowledge bases can hold more of a turn than
+ * this. Slots found by meaning are counted first (at most
  * `maxResults`, 3 unless set); parts found by words take what is left, and
  * one at least when a part earns it, so a `maxResults` of 4 or more goes
  * past this number.

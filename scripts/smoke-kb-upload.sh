@@ -374,15 +374,25 @@ assert.equal(score("café", "deux cafés"), 0, "and so is a word with other lett
 assert.equal(score("v2s", "v2"), 0);
 assert.equal(score("report", "reporting and reported"), 0, "no other endings");
 assert.equal(score("what is it", "whats"), 0, "common words are matched as asked only");
-// A long question: the first 48 distinct words and the first 96 distinct pairs count, in the order asked;
+// A long question: at most 48 distinct words and 96 distinct pairs count. Of more, the first 24 words
+// and the last 24 (48 and 48 pairs), so a question asked after a long pasted note is still counted;
 // a word over 64 characters does not.
 assert.deepEqual([KB_QUESTION_LIMITS.words, KB_QUESTION_LIMITS.pairs, KB_QUESTION_LIMITS.wordChars], [48, 96, 64]);
 {
   const many = Array.from({ length: 200 }, (_, n) => `item${n}`);
-  assert.deepEqual(asked(`${many.join(" ")} ${many.join(" ")}`), many.slice(0, 48), "the first 48 distinct words, in the order asked");
-  assert.deepEqual(asked(`the what ${many.slice(0, 50).join(" the ")}`), many.slice(0, 48), "common words do not use up the count");
+  assert.deepEqual(asked(`${many.join(" ")} ${many.join(" ")}`), [...many.slice(0, 24), ...many.slice(176)], "of more than 48 distinct words, the first 24 and the last 24");
+  assert.deepEqual(asked(many.slice(0, 48).join(" ")), many.slice(0, 48), "48 distinct words all count, in the order asked");
+  assert.deepEqual(asked(`${many.slice(0, 48).join(" ")} ${many.slice(30, 40).join(" ")} ${many.slice(0, 5).join(" ")}`), many.slice(0, 48), "and a word asked again does not change them or their order");
+  assert.deepEqual(asked(`the what ${many.slice(0, 50).join(" the ")}`), [...many.slice(0, 24), ...many.slice(26, 50)], "common words do not use up the count");
   const han = Array.from({ length: 300 }, (_, n) => String.fromCodePoint(0x4e00 + n));
-  assert.deepEqual(asked(han.join("")), Array.from({ length: 96 }, (_, n) => han[n]! + han[n + 1]!), "the first 96 distinct pairs");
+  assert.deepEqual(asked(han.join("")), [...Array.from({ length: 48 }, (_, n) => han[n]! + han[n + 1]!), ...Array.from({ length: 48 }, (_, n) => han[251 + n]! + han[252 + n]!)], "of more than 96 distinct pairs, the first 48 and the last 48");
+  // A question asked after a pasted note of more than 60 words is counted, and so matches the text that answers it.
+  const pasted = Array.from({ length: 70 }, (_, n) => `filler${n}`).join(" ");
+  assert.deepEqual(asked(`${pasted}. What is the locker 10 combination?`).slice(-3), ["locker", "10", "combination"], "the question's own words come last and are counted");
+  assert.equal(score(`${pasted}. What is the locker 10 combination?`, "The locker 10 combination is LOCK-101010-X."), 3 / 48, "a question asked after 70 words of a pasted note still matches");
+  assert.equal(score(`What is the locker 10 combination? ${pasted}`, "The locker 10 combination is LOCK-101010-X."), 3 / 48, "and so does one asked before it");
+  // A word of the question that the note also holds, past its first 24 words, is counted where it is last asked.
+  assert.ok(asked(`${pasted} filler40 locker?`).slice(-2).join(" ") === "filler40 locker" && !asked(`${pasted} filler40 locker?`).includes("filler25"), "the last 24 are the last asked, not the last first asked");
   assert.deepEqual(asked(`${many.join(" ")} ${han.join("")}`).length, 48 + 96, "words and pairs are counted apart");
   assert.deepEqual(asked(`${"x".repeat(65)} ${"y".repeat(64)} z9`), ["y".repeat(64), "z9"], "a word over 64 characters is not counted");
 }
@@ -406,6 +416,21 @@ assert.ok(score("서울 보증 기간", "보증 기간은 서울 본사에서 18
 assert.ok(score("ระยะเวลารับประกันเท่าไร", "ระยะเวลารับประกันคือสิบแปดเดือน") > 0.5, "Thai");
 assert.equal(score("abc 東", "abc東京 and xabc"), 1, "a word beside a run of such a script is still a whole word; a lone character is found anywhere");
 assert.equal(score("𠮷野", "𠮷野家"), 1, "characters outside the basic plane are paired whole");
+// Pairs that start with the same character are each found, when the text is read once for all the pairs
+// (from KB_SCAN_LIMITS.pairsInOnePass of them) as when it is read once for each.
+{
+  const sharedStart = questionWords("東京東北東西");
+  assert.deepEqual(sharedStart.map((word) => word.text), ["東京", "京東", "東北", "北東", "東西"]);
+  assert.ok(sharedStart.length >= KB_SCAN_LIMITS.pairsInOnePass, "enough pairs for the one pass");
+  const found: number[] = [];
+  assert.equal(wordMatchScore(sharedStart, "東北と東西の地図", found), 2 / 5, "two pairs that start with the same character are both found in one pass");
+  assert.deepEqual(found, [2, 4]);
+  const keptPairs = KB_SCAN_LIMITS.pairsInOnePass;
+  KB_SCAN_LIMITS.pairsInOnePass = 99;
+  const eachPair = wordMatchScore(questionWords("東京東北東西"), "東北と東西の地図");
+  KB_SCAN_LIMITS.pairsInOnePass = keptPairs;
+  assert.equal(eachPair, 2 / 5, "the same score when the text is read for each pair");
+}
 // Common words do not count, unless the question has nothing else.
 assert.deepEqual(asked("Tell me about xylophones"), ["xylophones"]);
 assert.equal(score("Tell me about xylophones", "Tell the supervisor about the badge."), 0, "a part that only shares common words is no match");
@@ -417,7 +442,9 @@ assert.ok(questionHasOwnWords(questionWords("what is a depot")) && questionHasOw
 assert.deepEqual(asked("?! ... -- a"), [], "no words at all");
 assert.equal(wordMatchScore([], "anything"), 0);
 for (const word of ["the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on", "at", "by", "be", "it", "this", "that", "with", "as", "do", "does", "what", "how", "about", "me", "my", "i", "you", "we"]) assert.ok(KB_STOP_WORDS.has(word), word);
-assert.ok(KB_STOP_WORDS.size <= 40, "the list of common words stays short");
+for (const word of ["can", "was", "were", "has", "have", "had", "will", "would", "should", "could", "not", "any", "all", "your", "our", "from", "there"]) assert.ok(KB_STOP_WORDS.has(word), word);
+assert.deepEqual(asked("Can you say whether there were any deliveries from our depot?"), ["say", "whether", "deliveries", "depot"], "auxiliaries and the like do not count");
+assert.ok(KB_STOP_WORDS.size <= 56, "the list of common words stays short");
 // Linear: the words of 5 MiB of text, and one question scored against it.
 for (const [name, text] of [
   ["English", "The quick brown fox, number 42, jumps over the lazy dog near gate-7. ".repeat(80000).slice(0, BYTES)],
@@ -436,7 +463,7 @@ for (const [name, text] of [
 }
 
 // A knowledge base at its limits (4,700 parts of 1,500 characters) scored for one question: a long pasted
-// question costs about what a short one does. The bound is generous (these take tens of milliseconds, the
+// question's cost is bounded. The bound is generous (these take tens of milliseconds, the
 // slowest about 150): it fails when the count of words is not capped (seconds) or when a place that is no
 // whole word is passed one character at a time (seconds, for text made of runs of one letter).
 {
@@ -673,6 +700,18 @@ async function main() {
   // Only that one part: a second part under half has no slot.
   const ledger = await provider(staffKbs).search({ text: "Which ledger mentions the zebra crossing rota today?", limit: 24 });
   assert.equal(ledger.filter(isQuotaHit).length, 1, `one slot for the best part under half: ${JSON.stringify(ledger.map((hit) => [hit.id, hit.score, isQuotaHit(hit)]))}`);
+  // Two parts that hold between a quarter and half of the question's words, 4 and 3 of 10: the better
+  // one has the slot, and the other is found without one.
+  const winchKbs = join(root, "winch-kbs");
+  const winch = makeKb(winchKbs, "winch");
+  storeKbDocument(winch, { title: "Site Notes.txt", content: [`${filler(700, 10)} The quarry winch brake cable is replaced yearly.`, `${filler(701, 10)} The quarry winch brake lever is greased monthly.`, `${filler(702, 10)} Nothing more is kept here.`].join("\n\n") }, new Date("2026-02-01T00:00:00.000Z"));
+  const winchIngest = await ingest(winchKbs, "winch");
+  assert.ok(winchIngest.ok && winchIngest.entryCount === 3, JSON.stringify(winchIngest));
+  const underHalf = await provider(winchKbs).search({ text: "quarry winch brake lever tuesday umbrella violin walnut yellow zigzag", limit: 24 });
+  assert.deepEqual(underHalf.map((hit) => [hit.text.includes("brake lever"), hit.score, isQuotaHit(hit)]), [[true, 4 / 10, true], [false, 3 / 10, false]], `of two parts between a quarter and half of the question's words, only the better one has a slot: ${JSON.stringify(underHalf.map((hit) => [hit.id, hit.score, isQuotaHit(hit)]))}`);
+  // Exactly a quarter, one word of four, is enough for the best part.
+  const quarter = await provider(winchKbs).search({ text: "lever umbrella violin walnut", limit: 24 });
+  assert.deepEqual(quarter.map((hit) => [hit.text.includes("brake lever"), hit.score, isQuotaHit(hit)]), [[true, KB_WORD_MATCH_BEST_PART_SCORE, true]], `the best part has a slot when it holds exactly a quarter of the question's words: ${JSON.stringify(quarter.map((hit) => [hit.id, hit.score, isQuotaHit(hit)]))}`);
   // A question of common words alone reserves nothing: every part that holds "what" would be a best part.
   const common = await provider(staffKbs).search({ text: "what is it", limit: 24 });
   assert.ok(common.length === KB_PARTS_PER_DOCUMENT.wordMatch && common.every((hit) => hit.score === 1), `"what is it" matches the parts that hold "what": ${JSON.stringify(common.map((hit) => [hit.id, hit.score]))}`);
@@ -705,6 +744,11 @@ async function main() {
     console.log(`three memories and sixty matching parts, with an embedder: ${shared.hits.filter((hit) => hit.kind === "kb").length} knowledge base hits (${shared.hits.filter(isQuotaHit).length} in reserved slots) and ${kept} memories in the prompt`);
     // With no embedder, parts found by words hold at most the three slots they held before.
     assert.equal((await provider(logKbs).search({ text: "harbor crane inspection", limit: 24 })).filter(isQuotaHit).length, KB_RECALL_DEFAULTS.maxResults);
+    // With `knowledgebases.recall.maxResults` of 4, sources found by meaning hold all 4 slots, and one
+    // part found by words is added all the same.
+    const wide = createKnowledgebaseRecallProvider({ config: { knowledgebases: { dir: join(root, "none"), recall: { maxResults: 4 } } } as never, private: { personaId: "keeper", dir: logKbs }, embedder: embedder as never })!;
+    const wideFound = (await wide.search({ text: "harbor crane inspection booking slot", limit: 24 })).filter(isQuotaHit);
+    assert.deepEqual([wideFound.filter((hit) => hit.metadata?.recallMode === "embedding").length, wideFound.filter((hit) => hit.metadata?.recallMode === "lexical").length], [KB_RESERVED_SLOTS, 1], "with maxResults of 4, four slots by meaning and one part found by words besides");
   }
 
   // Many matching parts of one long document leave room for a small one that matches as well, or better.

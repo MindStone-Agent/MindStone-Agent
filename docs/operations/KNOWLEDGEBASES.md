@@ -350,13 +350,16 @@ documents are still placed on the host.
   holds a digit (`10`, `7`, `q3`). A run of Chinese, Japanese, Korean, Thai,
   Lao, Khmer or Burmese writing counts as its pairs of neighbouring
   characters, found anywhere in the text. A short list of common English
-  words (the, of, is, what, how, about, who, tell and the like) does not
-  count, unless the question has no other word. A question counts its
-  first 48 distinct words and its first 96 distinct pairs, in the order
-  asked, and no word longer than 64 characters: what comes after is not
-  matched, so a long pasted question costs a turn about what a short one
-  does (scoring a KB at its limits for one question took about 30 to 200
-  milliseconds in the smoke's unit checks, on one development machine). A part's score is the share
+  words (the, of, is, what, how, about, who, tell, can, have, would and the like) does not
+  count, unless the question has no other word. A question counts at most
+  48 distinct words and 96 distinct pairs, and no word longer than 64
+  characters. Of a question with more, its first 24 distinct words and its
+  last 24 are kept (its first 48 pairs and its last 48), so a question asked
+  after a long pasted note, or before one, is still matched; what is between
+  them is not matched. Scoring a knowledge base at its limits for one
+  question took about 40 milliseconds for a short question and up to about
+  200 milliseconds for one at the cap, in the smoke's unit checks, on one
+  development machine. A part's score is the share
   of the question's counted words it holds, in its title, its heading and its text;
   the `(part 3 of 12)` of its citation is not counted. Matching is literal,
   the same word and not a synonym ("vacation" does not find "paid leave"
@@ -396,8 +399,10 @@ documents are still placed on the host.
   `knowledgebases.recall.maxResults`, 3 by default), and parts found by
   words take what is left of the 4, at least one when a part earns it and
   never more than `knowledgebases.recall.maxResults`. So with no embedding
-  provider up to 3 parts have slots, and with one, memory and earlier chats
-  keep at least half of a turn of 8. The 4 is fixed: it does not follow
+  provider up to 3 parts have slots. The 4 caps the slots knowledge bases
+  hold of their own, not their share of the turn: parts without a slot that
+  outscore memory can still take more (7 of a turn's 8 in one measured
+  case). The 4 is fixed: it does not follow
   `memory.recall.maxResults`, and with `knowledgebases.recall.maxResults`
   set to 4 or more, sources found by meaning can hold that many and one
   part found by words is added. A part found both ways takes one
@@ -432,7 +437,13 @@ documents are still placed on the host.
   words until it is ingested again, and the state says so.
 - **Not covered.** Matching by words is literal: the same words, not
   synonyms and, apart from the simple plural rule above, not other forms of
-  a word ("counted" does not find "count"). A question in another language
+  a word ("counted" does not find "count"). A question the documents do not
+  answer can still be given one part when it shares an uncommon word with a
+  document, and the plural rule can match unrelated words for half ("news"
+  finds "new", "goods" finds "good"). A document made of long runs of one
+  character, or of rare Chinese, Japanese or Korean characters, can make a
+  question at the cap take up to about 3 seconds on a knowledge base at its
+  limits. A question in another language
   than the document finds it by words only when the words themselves match;
   the common-word list is English only, and Japanese or Chinese questions
   match by pairs of characters, which is coarser than words. An embedding

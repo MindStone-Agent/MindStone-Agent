@@ -16,8 +16,10 @@
  * - The words in KB_STOP_WORDS do not count, unless the question has no
  *   other word.
  * - A question counts at most KB_QUESTION_LIMITS.words words and
- *   KB_QUESTION_LIMITS.pairs pairs, the first of each in the order asked. A
- *   word longer than KB_QUESTION_LIMITS.wordChars characters is not counted.
+ *   KB_QUESTION_LIMITS.pairs pairs. Of a question with more, the first half
+ *   of each limit and the last half are counted, and what is between them is
+ *   not. A word longer than KB_QUESTION_LIMITS.wordChars characters is not
+ *   counted.
  * - A counted word of four or more ASCII letters that is not found as asked
  *   is looked for in its simple plural or singular form (a trailing "s",
  *   "es" after s, x, z, ch or sh, "y" and "ies"), and found that way it
@@ -31,6 +33,7 @@
 export const KB_STOP_WORDS: ReadonlySet<string> = new Set([
   "the", "a", "an", "of", "to", "in", "is", "are", "and", "or", "for", "on", "at", "by", "be", "it", "this", "that", "with", "as",
   "do", "does", "what", "how", "about", "me", "my", "i", "you", "we", "who", "which", "when", "where", "why", "tell",
+  "can", "was", "were", "has", "have", "had", "will", "would", "should", "could", "not", "any", "all", "your", "our", "from", "there",
 ]);
 
 const SEPARATORS = /[^\p{L}\p{M}\p{N}_+]+/u;
@@ -42,12 +45,58 @@ const RUNS = new RegExp(`[${UNSPACED_CLASS}]+|[^${UNSPACED_CLASS}]+`, "gu");
 const WORD_CHAR = /[\p{L}\p{M}\p{N}]/u;
 
 /**
- * What a question counts, so a long pasted question costs a turn no more than
- * a short one: the first `words` distinct words and the first `pairs`
- * distinct pairs, in the order they are asked. Later ones are not counted. A
- * word longer than `wordChars` characters is not counted either.
+ * What a question counts, so the words a long pasted question is scored by
+ * are no more than these: at most `words` distinct words and `pairs` distinct
+ * pairs. A question with more keeps the first half of each limit (24 words,
+ * 48 pairs) and the last half, so a question asked after a long pasted note,
+ * or before one, is still counted; what is between them is not. A word longer
+ * than `wordChars` characters is not counted either.
  */
 export const KB_QUESTION_LIMITS = { words: 48, pairs: 96, wordChars: 64 };
+
+/**
+ * The distinct items a question counts, of at most `limit`. Up to `limit`
+ * distinct items: all of them, in the order each is first asked. More: the
+ * first half of `limit`, then the last half of the others in the order each
+ * is last asked. Holds at most `limit` and a half items, however long the
+ * text.
+ */
+class Counted {
+  readonly #half: number;
+  readonly #head = new Set<string>();
+  /** The items after the head in the order first asked, while there are no more than half a limit of them. */
+  readonly #next = new Set<string>();
+  /** The last items outside the head, in the order last asked. */
+  readonly #tail = new Set<string>();
+  #over = false;
+
+  constructor(limit: number) {
+    this.#half = limit / 2;
+  }
+
+  add(item: string): void {
+    if (this.#head.has(item)) return;
+    if (this.#head.size < this.#half) {
+      this.#head.add(item);
+      return;
+    }
+    if (!this.#over && !this.#next.has(item)) {
+      if (this.#next.size < this.#half) this.#next.add(item);
+      else this.#over = true;
+    }
+    this.#tail.delete(item);
+    this.#tail.add(item);
+    if (this.#tail.size > this.#half) this.#tail.delete(this.#tail.values().next().value!);
+  }
+
+  get size(): number {
+    return this.#head.size + (this.#over ? this.#tail.size : this.#next.size);
+  }
+
+  list(): string[] {
+    return [...this.#head, ...(this.#over ? this.#tail : this.#next)];
+  }
+}
 
 /** What a word found in its plural or singular form counts, beside 1 for the word as asked. */
 export const KB_OTHER_FORM_WEIGHT = 0.5;
@@ -95,25 +144,21 @@ function questionWord(text: string, common: boolean): KbQuestionWord {
 }
 
 /**
- * The words of a question that count for word match, each once, in the order
- * asked: at most KB_QUESTION_LIMITS.words words and KB_QUESTION_LIMITS.pairs
- * pairs, the first ones. Linear in the text.
+ * The words of a question that count for word match, each once: at most
+ * KB_QUESTION_LIMITS.words words and KB_QUESTION_LIMITS.pairs pairs, and of a
+ * question with more, the first half of each and the last half (see
+ * `Counted`). The whole text is read, once: linear in the text.
  */
 export function questionWords(text: string): KbQuestionWord[] {
-  const words = new Set<string>();
-  const common = new Set<string>();
-  const pairs = new Set<string>();
+  const words = new Counted(KB_QUESTION_LIMITS.words);
+  const common = new Counted(KB_QUESTION_LIMITS.words);
+  const pairs = new Counted(KB_QUESTION_LIMITS.pairs);
   const addWord = (word: string) => {
-    if (!keptWord(word)) return;
-    const into = KB_STOP_WORDS.has(word) ? common : words;
-    if (into.size < KB_QUESTION_LIMITS.words) into.add(word);
+    if (keptWord(word)) (KB_STOP_WORDS.has(word) ? common : words).add(word);
   };
-  const addPair = (pair: string) => {
-    if (pairs.size < KB_QUESTION_LIMITS.pairs) pairs.add(pair);
-  };
+  const addPair = (pair: string) => pairs.add(pair);
   for (const token of text.toLowerCase().split(SEPARATORS)) {
     if (!token) continue;
-    if (words.size >= KB_QUESTION_LIMITS.words && pairs.size >= KB_QUESTION_LIMITS.pairs) break;
     if (!UNSPACED.test(token)) {
       addWord(token);
       continue;
@@ -123,15 +168,14 @@ export function questionWords(text: string): KbQuestionWord[] {
         addWord(run);
         continue;
       }
-      if (pairs.size >= KB_QUESTION_LIMITS.pairs) continue;
       const characters = Array.from(run);
       if (characters.length === 1) addPair(run);
-      for (let at = 0; at + 1 < characters.length && pairs.size < KB_QUESTION_LIMITS.pairs; at += 1) addPair(characters[at]! + characters[at + 1]!);
+      for (let at = 0; at + 1 < characters.length; at += 1) addPair(characters[at]! + characters[at + 1]!);
     }
   }
   // "what is it": nothing else to go by, so the common words count.
-  const counted = words.size === 0 && pairs.size === 0 ? [...common].map((word) => questionWord(word, true)) : [...words].map((word) => questionWord(word, false));
-  return [...counted, ...[...pairs].map((pair) => ({ text: pair, pair: true }))];
+  const counted = words.size === 0 && pairs.size === 0 ? common.list().map((word) => questionWord(word, true)) : words.list().map((word) => questionWord(word, false));
+  return [...counted, ...pairs.list().map((pair) => ({ text: pair, pair: true }))];
 }
 
 /** Whether a question has something to say what it is about: a counted word that is not a common one, or a pair. */
