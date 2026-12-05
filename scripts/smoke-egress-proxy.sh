@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 cd "${ROOT}"
-npm run build:mindstone >/dev/null
+npm run build:mindstone
 export PROXY_MODULE="${ROOT}/sandbox/egress/proxy.mjs" CORE_MODULE="${ROOT}/packages/mindstone-core/dist/index.js" SYNC_MODULE="${ROOT}/packages/mindstone-gateway/dist/egress-allow-sync.js" TMP_DIR
 
 node --input-type=module <<'NODE'
@@ -119,9 +119,13 @@ got = await getVia(proxyPort, "/healthz");
 is("live: health check counts the entries", got.status === 200 && JSON.parse(got.body).entries === 4, true);
 
 // A list replaced by rename with the same size and the same mtime is still read (a new inode).
-const sameMtime = statSync(allowFile).mtime;
-writeFileSync(`${allowFile}.next`, JSON.stringify({ allow: ["pypi.org", "inside.example", "rebind.example", "unrouted.exampl"] }));
+const sameMtime = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+utimesSync(allowFile, sameMtime, sameMtime);
+await connectVia(proxyPort, "example.com:443"); // the proxy reads the list at this mtime
+writeFileSync(`${allowFile}.next`, JSON.stringify({ allow: ["pypi.org", "inside.example", "rebind.example", "unrouted.exampla"] }));
+is("same-size replacement really is the same size", statSync(`${allowFile}.next`).size, statSync(allowFile).size);
 utimesSync(`${allowFile}.next`, sameMtime, sameMtime);
+is("same-size replacement really has the same mtime", statSync(`${allowFile}.next`).mtimeMs, statSync(allowFile).mtimeMs);
 renameSync(`${allowFile}.next`, allowFile);
 reply = await connectVia(proxyPort, "unrouted.example:443");
 is("live: a same-size, same-mtime replacement is read", reply.startsWith("HTTP/1.1 403") && reply.includes("not on the sandbox's egress allow-list"), true);
