@@ -236,7 +236,7 @@ export type MindStoneSandboxConfig = {
    * through to these names only. `example.com` is that name; `*.example.com` any name under it (not
    * the name itself). Addresses, `localhost` and single names are never allowed, and nor is any name
    * that resolves to a private or reserved address. Empty or unset: nothing gets out. Additions
-   * normally come through approvals (an approved `sandbox_egress_allow` proposal).
+   * normally come through approvals (an approved `sandbox_egress` proposal).
    */
   egress?: { allow?: string[] };
 };

@@ -25,14 +25,15 @@ const { addressBlocked, normalHost, parseAllowList, hostAllowed, judgeTarget, ju
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
 import { writeFileSync, rmSync, utimesSync, readFileSync, statSync, renameSync, existsSync } from "node:fs";
-const { normalEgressEntry, sandboxEgressAllowList, egressProposalRefusal } = await import(process.env.CORE_MODULE);
+const { normalEgressEntry, sandboxEgressAllowList, egressProposalRefusal, LOCAL_SUFFIXES: CORE_LOCAL } = await import(process.env.CORE_MODULE);
+const { LOCAL_SUFFIXES: PROXY_LOCAL } = await import(process.env.PROXY_MODULE);
 const { startEgressAllowSync } = await import(process.env.SYNC_MODULE);
 
 const failures = [];
 const is = (label, got, want) => { const a = JSON.stringify(got), b = JSON.stringify(want); if (a !== b) failures.push(`${label}: got ${a}, want ${b}`); };
 
 // --- Addresses
-for (const blocked of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1", "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:7f00:1", "::FFFF:a9fe:a9fe", "0:0:0:0:0:ffff:7f00:0001", "64:ff9b::7f00:1", "2001:db8::1", "2002:7f00:1::1", "not-an-address"]) is(`blocked ${blocked}`, addressBlocked(blocked), true);
+for (const blocked of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1", "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:7f00:1", "::FFFF:a9fe:a9fe", "0:0:0:0:0:ffff:7f00:0001", "::7f00:1", "::a9fe:a9fe", "::ffff:0:7f00:1", "::ffff:0:a00:5", "64:ff9b::7f00:1", "2001:db8::1", "2002:7f00:1::1", "not-an-address"]) is(`blocked ${blocked}`, addressBlocked(blocked), true);
 for (const open of ["8.8.8.8", "1.1.1.1", "151.101.0.223", "11.0.0.1", "172.32.0.1", "2606:4700:4700::1111", "2a04:4e42::223", "::ffff:8.8.8.8", "::ffff:808:808", "2001:4860:4860::8888"]) is(`open ${open}`, addressBlocked(open), false);
 
 // --- Names
@@ -73,6 +74,7 @@ for (const entry of shared) {
 for (const name of ["pypi.org", "foo.local", "a.b.internal", "x.localhost", "nas.home.arpa", "x.home", "1.0.0.127.in-addr.arpa", "kubernetes.default.svc", "app.private", "x.lan", "x.corp", "x.test", "x.example", "x.onion", "x.invalid", "x.intranet", "x.localdomain", "localhost.com", "internal.example.com", "homeland.org"]) {
   is(`gateway and proxy agree on proposing ${name}`, egressProposalRefusal(name) === undefined, proposable(name));
 }
+is("the gateway's and the proxy's local-name lists are the same list", [...CORE_LOCAL].sort(), [...PROXY_LOCAL].sort());
 is("proposable: a public name", proposable("internal.example.com"), true);
 is("not proposable: an .internal name", proposable("metadata.google.internal"), false);
 is("gateway list: repeats folded", sandboxEgressAllowList({ sandbox: { egress: { allow: ["pypi.org", "PYPI.ORG", "x.org"] } } }).allow, ["pypi.org", "x.org"]);
@@ -125,6 +127,8 @@ is("live: the refusal says how to ask, and never echoes the path or query", got.
 is("live: ... no path, no query", /secret-path|SECRET-QUERY/.test(got.body), false);
 reply = await connectVia(proxyPort, "127.0.0.1:443");
 is("live: an IP literal's refusal doesn't suggest proposing it", reply.includes("mindstone-network-proposal"), false);
+reply = await connectVia(proxyPort, "evil/secret-path?tok=SECRET-CONNECT-9:443");
+is("live: a CONNECT target that isn't a name is refused without repeating it", [reply.startsWith("HTTP/1.1 403"), /secret-path|SECRET-CONNECT/.test(reply)], [true, false]);
 reply = await connectVia(proxyPort, "metadata.google.internal:443");
 is("live: a local name's refusal doesn't suggest proposing it", [reply.startsWith("HTTP/1.1 403"), reply.includes("mindstone-network-proposal"), reply.includes("local or internal network")], [true, false, true]);
 got = await getVia(proxyPort, "/healthz");

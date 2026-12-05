@@ -923,7 +923,7 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
 type RouteAudience = "owner" | "non_owner" | "tenant";
 
 /** Whose turn a file comes from (#219): kept in the file's meta, so per-user access can come later. */
-export type GatewayTurnInfo = { sessionKey?: string; audience?: RouteAudience };
+export type GatewayTurnInfo = { sessionKey?: string; audience?: RouteAudience; /** An App Engine run with a scope: it can't propose a network domain (#220). */ scoped?: boolean };
 
 /** The files.ttlHours the config sets now, read when a file is stored. */
 function fileTtlHours(paths: MindStoneRuntimePaths): unknown {
@@ -1086,7 +1086,11 @@ export function piSessionRunnerOptions(
   // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
   const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
   if (sandbox) options.builtinTools = [];
-  if (audience === "owner" && sandbox) options.sandbox = { ...sandbox, shareFile: sandboxShareFile(paths, { ...turn, audience }) };
+  if (audience === "owner" && sandbox) {
+    // A scoped run can't propose a domain, so it isn't told how (#220); it still sees what it can reach.
+    const egress = sandbox.egress && turn?.scoped ? { ...sandbox.egress, canPropose: false } : sandbox.egress;
+    options.sandbox = { ...sandbox, ...(egress ? { egress } : {}), shareFile: sandboxShareFile(paths, { ...turn, audience }) };
+  }
   // The owner's turns get the MCP tools an admin has allowed; no other turn does.
   // routing.pi.noExtensions switches them off with every other extension's tools.
   if (audience === "owner") return config?.routing?.pi?.noExtensions ? options : { ...options, extensionFactories: [mcpOwnerExtension(paths, { ...turn, audience })] };
@@ -2311,7 +2315,7 @@ async function runConfiguredRouteUncounted(input: {
     // One decision for every tool surface this turn: the Pi runner's built-in
     // tools and skills, and the installed-skills prompt.
     const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
-    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey });
+    const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope) });
     const streamOptions = resolveRunnerStreamOptions(input.config);
     // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
     const personaResult = input.route?.personaId
@@ -2628,7 +2632,8 @@ async function runConfiguredRouteUncounted(input: {
       allowPersona: input.audience === "owner" && !input.scope,
       allowSkill: input.audience === "owner",
       // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
-      allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true,
+      // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
+      allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE),
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
       // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.

@@ -33,7 +33,7 @@ export function normalEgressHost(raw: unknown): string | undefined {
  * them anyway when they resolve to a private address; a proposal doesn't get as far as a card.
  */
 // The same list as the egress proxy's (sandbox/egress/proxy.mjs LOCAL_SUFFIXES); the smoke checks they agree.
-const LOCAL_SUFFIXES = ["localhost", "local", "internal", "home.arpa", "lan", "intranet", "corp", "localdomain", "test", "invalid", "example", "onion", "home", "arpa", "svc", "private"];
+export const LOCAL_SUFFIXES = ["localhost", "local", "internal", "home.arpa", "lan", "intranet", "corp", "localdomain", "test", "invalid", "example", "onion", "home", "arpa", "svc", "private"];
 
 /** Why an agent may not propose this normalised name, or undefined when it may. */
 export function egressProposalRefusal(host: string): string | undefined {

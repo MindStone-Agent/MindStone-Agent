@@ -38,7 +38,7 @@ export type PiSessionSandboxOptions = {
    * The egress proxy (#220), when the stack has one: the domains the sandbox may reach now
    * (`sandbox.egress.allow`). The tools are told so, and how to ask the owner for another.
    */
-  egress?: { allow: string[] };
+  egress?: { allow: string[]; /** False on a turn that can't propose (a scoped run): it isn't told how. */ canPropose?: boolean };
 };
 
 /** The largest sandbox file share_file takes (#219). It streams to disk, never held whole. */
@@ -300,7 +300,7 @@ export function createSandboxToolDefinitions(input: {
     if (typeof execute !== "function") throw new Error(`sandbox: Pi's ${name} tool has no execute`);
     return {
       ...definition,
-      description: `${definition.description ?? ""} ${note} Working folder: ${cwd}.${name === "bash" && input.sandbox.egress ? ` ${EGRESS_PROPOSAL_NOTE}` : ""}`.trim(),
+      description: `${definition.description ?? ""} ${note} Working folder: ${cwd}.${name === "bash" && input.sandbox.egress && input.sandbox.egress.canPropose !== false ? ` ${EGRESS_PROPOSAL_NOTE}` : ""}`.trim(),
       // Pi's tools resolve paths and run commands in `ctx.cwd || cwd`, and ctx.cwd is the gateway's
       // working directory. The sandbox's tools see the conversation's sandbox folder instead.
       execute: (toolCallId: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) =>

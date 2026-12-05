@@ -207,15 +207,6 @@ export type ApproveResult =
   | { outcome: "requeued"; kind: "connector_send" | "connector_mutation"; connectorId: string }
   | { outcome: "already_queued"; kind: "connector_send" | "connector_mutation"; connectorId: string };
 
-/**
- * Approve the action `checkApprovable` returned (after any confirmation).
- * A send or mutation is decided first, so an action rejected or approved
- * meanwhile is refused, and nothing refused is queued. The decision records
- * queueState "queuing" until the entry is written. If the queue then fails
- * (locked), the approval is undone and the action is pending again rather
- * than approved but never sent (#63). The entry is written at most once per
- * approval, even if two approves race (#77).
- */
 /** `sandbox.egress.allow` as the config file has it now, normalised; empty when the file can't be read (the write then refuses). */
 function loadEgressAllow(configPath: string): string[] {
   try {
@@ -225,6 +216,15 @@ function loadEgressAllow(configPath: string): string[] {
   }
 }
 
+/**
+ * Approve the action `checkApprovable` returned (after any confirmation).
+ * A send or mutation is decided first, so an action rejected or approved
+ * meanwhile is refused, and nothing refused is queued. The decision records
+ * queueState "queuing" until the entry is written. If the queue then fails
+ * (locked), the approval is undone and the action is pending again rather
+ * than approved but never sent (#63). The entry is written at most once per
+ * approval, even if two approves race (#77).
+ */
 export function approveProposedAction(
   store: ApprovalStore,
   check: ApprovalCheck,

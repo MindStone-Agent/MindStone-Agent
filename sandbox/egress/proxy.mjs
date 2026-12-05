@@ -34,7 +34,7 @@ for (const [network, prefix] of [
 // NAT64 (64:ff9b::/96) embeds any IPv4 address, private ones too, so it is refused as a whole.
 const BLOCKED_V6 = new BlockList();
 for (const [network, prefix] of [
-  ["::", 128], ["::1", 128], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["100::", 64],
+  ["::", 96], ["::ffff:0:0:0", 96], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["100::", 64],
   ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
 ]) BLOCKED_V6.addSubnet(network, prefix, "ipv6");
 
@@ -128,13 +128,20 @@ export function judgeTarget(rawHost, port, kind, list) {
   const wantPort = kind === "connect" ? TUNNEL_PORT : HTTP_PORT;
   if (port !== wantPort) return { refused: `port ${port} is not allowed (${kind === "connect" ? "HTTPS tunnels go to port 443" : "plain HTTP goes to port 80"})` };
   const host = normalHost(rawHost);
-  if (!host) return { refused: `${String(rawHost).slice(0, 100)} is not a domain name (addresses and single names are never allowed)` };
+  // What the sandbox sent is repeated only when it is an address or a name: never other text (a path or query).
+  if (!host) return { refused: `${shownTarget(rawHost)} is not a domain name (addresses and single names are never allowed)` };
   if (!hostAllowed(host, list)) {
     return { refused: proposable(host)
       ? `${host} is not on the sandbox's egress allow-list. The owner can approve it: ask with a mindstone-network-proposal block naming ${host}`
       : `${host} is not on the sandbox's egress allow-list, and names a local or internal network, which the sandbox is never allowed to reach` };
   }
   return { host, port };
+}
+
+/** A refused target as the refusal and the log show it: itself if it is an address or name-like, else "the target". */
+export function shownTarget(raw) {
+  const text = String(raw ?? "");
+  return /^[A-Za-z0-9.:\[\]-]{1,253}$/.test(text) ? text : "the target";
 }
 
 /** Resolved addresses → the one to connect to, or the reason none may be used. */
@@ -242,7 +249,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     const target = judgeTarget(url.hostname, Number(url.port || 80), "http", readAllowList());
     const routed = target.refused ? target : await route(target);
     if (routed.refused) {
-      log({ kind: "http", host: url.hostname.slice(0, 253), port: Number(url.port || 80), decision: "refused", reason: routed.refused });
+      log({ kind: "http", host: shownTarget(url.hostname), port: Number(url.port || 80), decision: "refused", reason: routed.refused });
       res.writeHead(403, { "content-type": "text/plain" }).end(`Refused by the sandbox's egress proxy: ${routed.refused}\n`);
       return;
     }
@@ -292,7 +299,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     const match = /^([^:\s]+):(\d{1,5})$/.exec(req.url ?? "");
     if (!match) { refuse("400 Bad Request", "CONNECT needs host:port"); return; }
     const target = judgeTarget(match[1], Number(match[2]), "connect", readAllowList());
-    if (target.refused) { refuse("403 Forbidden", target.refused, { host: match[1].slice(0, 253), port: Number(match[2]) }); return; }
+    if (target.refused) { refuse("403 Forbidden", target.refused, { host: shownTarget(match[1]), port: Number(match[2]) }); return; }
     const routed = await route(target);
     if (routed.refused) { refuse("403 Forbidden", routed.refused, { host: target.host, port: target.port }); return; }
     if (client.destroyed) { log({ kind: "connect", host: target.host, port: target.port, decision: "failed", reason: "the sandbox closed the connection before it was opened" }); return; }

@@ -2062,7 +2062,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
       if (result.note) output.write(`Warning: ${result.note}.\n`);
     } else if (result.kind === "sandbox_egress") {
       output.write(result.added
-        ? `${gold("Approved")} — the sandbox may now reach ${result.domain} (added to sandbox.egress.allow). A running Gateway hands it to the egress proxy within seconds.\n`
+        ? `${gold("Approved")} — the sandbox may now reach ${result.domain} (added to sandbox.egress.allow). A running Gateway with the egress proxy (the Docker stack) hands it on within seconds.\n`
         : `${gold("Approved")} — the sandbox could already reach ${result.domain}; nothing was added.\n`);
     } else {
       output.write(`${gold("Approved")} — memory file written: ${result.memoryFile}\n`);

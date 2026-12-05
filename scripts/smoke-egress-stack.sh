@@ -50,6 +50,10 @@ services:
     command: ["node", "-e", "const net = require('net'); net.createServer((c) => { const u = net.connect(8080, 'sandbox'); c.pipe(u); u.pipe(c); c.on('close', () => u.destroy()); u.on('close', () => c.destroy()); c.on('error', () => u.destroy()); u.on('error', () => c.destroy()); }).listen(8080, '0.0.0.0');"]
     networks: [sandbox, relay]
     ports: ["127.0.0.1:\${RELAY_PORT}:8080"]
+  egress:
+    # As Docker Desktop gives every container: the host's name, so the "resolves to the host" check
+    # runs on Linux Docker Engine too.
+    extra_hosts: ["host.docker.internal:host-gateway"]
 networks:
   relay: {}
 YAML

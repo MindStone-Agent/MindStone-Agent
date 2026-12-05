@@ -240,6 +240,9 @@ for (const [label, extra] of [["an owner run with a scope", {}], ["a tenant run"
   if (run.status !== 200 || !text.includes("NETWORK-NPM-ASKED")) fail(`4: ${label} didn't answer: ${run.status} ${text.slice(0, 300)}`);
   if (text.includes("mindstone-network-proposal") || text.includes("wasn't saved") || egressCards().length !== 1) fail(`4: ${label} must record no card and show no block: ${text.slice(0, 300)}`);
 }
+// The scoped owner run had the sandbox's tools, but wasn't told how to propose: it can't.
+const scopedAsked = records().filter((r) => r.trigger === "Q-NETWORK-NPM" && r.tools.includes("bash"));
+if (scopedAsked.length !== 1 || scopedAsked[0].sentinels.includes("mindstone-network-proposal") || !scopedAsked[0].sentinels.includes("(now: none yet)")) fail("4: the scoped owner run should see what it can reach, not how to propose: " + JSON.stringify(scopedAsked));
 setConfig((c) => { c.sandbox.enabled = false; });
 reply = await chat("admin", "n3", "Q-NETWORK-NPM");
 if (reply.includes("mindstone-network-proposal") || reply.includes("wasn't saved") || egressCards().length !== 1) fail("4: an owner's turn with the sandbox off must record no card: " + reply);
