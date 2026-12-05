@@ -570,6 +570,17 @@ function entryIsNonOwner(entry: TranscriptEntry): boolean {
   return entry.metadata?.ownerTurn === false || Boolean(entry.sessionKey?.includes(":non-owner%3A"));
 }
 
+/**
+ * A delegated agent's session (#177): `<parent session key>:mindstone-delegate:<id>`. Its turns are
+ * never indexed for recall: the task is the parent conversation's own content, so recalling it would
+ * bring the parent's conversation back a second time. The parent's `delegated` event is the record.
+ */
+export const DELEGATE_SESSION_MARKER = ":mindstone-delegate:";
+
+export function isDelegateSessionKey(sessionKey: string | undefined): boolean {
+  return typeof sessionKey === "string" && sessionKey.includes(DELEGATE_SESSION_MARKER);
+}
+
 function transcriptDocuments(paths: MindStoneRuntimePaths, options: { includeNonOwner?: boolean; config?: MindStoneConfig; onlyFile?: string } = {}): MemoryDocument[] {
   if (!existsSync(paths.transcriptDir) || !statSync(paths.transcriptDir).isDirectory()) return [];
   const docs: MemoryDocument[] = [];
@@ -598,6 +609,7 @@ function transcriptDocuments(paths: MindStoneRuntimePaths, options: { includeNon
     let audience: "owner" | "non_owner" = "owner";
     let turnScope: Record<string, string> | undefined;
     for (const { entry, index } of entries) {
+      if (isDelegateSessionKey(entry.sessionKey)) continue;
       if (entry.role === "user") {
         audience = userTurnIsOwner(entry, options.config) ? "owner" : "non_owner";
         turnScope = recordScope(entry.metadata?.scope);

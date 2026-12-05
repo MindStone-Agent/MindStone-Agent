@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
+import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
 import { assertSandboxTools, createSandboxToolDefinitions, sandboxToolNames, type PiSessionSandboxOptions, type PiToolDefinition, type PiToolFactories } from "./sandbox-tools.js";
@@ -265,6 +266,8 @@ export type PiSessionEventCallback = (payload: PiSessionEventCallbackPayload) =>
 
 export type PiSessionEventSummary = {
   type: string;
+  /** The status line for a tool call that has one (#177: "Asked <agent>: …" for delegate). */
+  toolNote?: string;
   messageRole?: string;
   messageTextChars?: number;
   assistantTextChars?: number;
@@ -1102,6 +1105,7 @@ export function summarizePiSessionEvent(event: PiAgentEvent): PiSessionEventSumm
     toolName: stringValue(event.toolName) ?? assistantEvent.toolName,
     toolCallId: stringValue(event.toolCallId) ?? assistantEvent.toolCallId,
     toolArgsKeys: objectKeys(event.args) ?? assistantEvent.toolArgsKeys,
+    toolNote: type === "tool_execution_start" && stringValue(event.toolName) === DELEGATE_TOOL_NAME ? delegateToolNote(event.args) : undefined,
     toolResultTextChars: textCharsFromResult(event.result) ?? textCharsFromResult(event.partialResult),
     toolResultIsError: booleanValue(event.isError),
     compactionReason: type === "compaction_start" || type === "compaction_end" ? stringValue(event.reason) : undefined,
@@ -1473,6 +1477,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       const sandboxTools: PiToolDefinition[] | undefined = this.#sandbox
         ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: request.sessionKey })
         : undefined;
+      // Tools the gateway adds for this turn (#177: delegate), as a function in the metadata.
+      const turnToolsHolder = request.metadata?.[DELEGATE_TOOLS_METADATA_KEY];
+      const turnTools = typeof turnToolsHolder === "function" ? ((turnToolsHolder as () => PiToolDefinition[])() ?? []) : [];
       const { session, modelFallbackMessage } = await modules.createAgentSession({
         cwd: this.#cwd,
         agentDir: this.#agentDir,
@@ -1482,12 +1489,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         settingsManager,
         resourceLoader,
         excludeTools: this.#excludeTools,
-        ...(sandboxTools ? { customTools: sandboxTools } : {}),
+        ...(sandboxTools || turnTools.length > 0 ? { customTools: [...(sandboxTools ?? []), ...turnTools] } : {}),
         sessionStartEvent: { type: "session_start", reason: "startup" },
       });
       guardPiSessionProviderPayloads(session);
       try {
-        if (sandboxTools) assertSandboxTools(session as Parameters<typeof assertSandboxTools>[0], sandboxTools, PI_BUILTIN_TOOL_NAMES);
+        if (sandboxTools) assertSandboxTools(session as Parameters<typeof assertSandboxTools>[0], [...sandboxTools, ...turnTools], PI_BUILTIN_TOOL_NAMES);
         else assertNoUnexpectedPiBuiltinTools(session as { getAllTools?(): PiToolInfoLike[] }, this.#builtinTools);
       } catch (error) {
         session.dispose();

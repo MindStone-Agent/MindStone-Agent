@@ -174,6 +174,14 @@ function seenText(text: string, max: number): string {
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
+/**
+ * Text from outside the agent (a delegated agent's reply, #177) cleaned as an MCP result is: the
+ * characters that don't show removed, cut to `max`.
+ */
+export function seenOutsideText(text: string, max: number): string {
+  return seenText(text, max);
+}
+
 /** Field names no pinned schema may hold, at any depth. */
 const MCP_REFUSED_SCHEMA_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 /**
