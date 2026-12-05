@@ -13,6 +13,7 @@ type PiModel = {
   provider: string;
   contextWindow: number;
   maxTokens: number;
+  input?: string[];
 };
 
 const EMPTY_USAGE = {
@@ -90,7 +91,15 @@ function toModelInfo(model: PiModel): MindStoneModelInfo {
     name: model.name,
     contextWindowTokens: model.contextWindow,
     maxOutputTokens: model.maxTokens,
+    ...modelInput(model.input),
   };
+}
+
+/** Pi's `input` list, kept to the values it can hold; anything else leaves it out (#297). */
+function modelInput(input: unknown): { input?: Array<"text" | "image"> } {
+  if (!Array.isArray(input)) return {};
+  const known = input.filter((item): item is "text" | "image" => item === "text" || item === "image");
+  return known.length > 0 ? { input: [...new Set(known)] } : {};
 }
 
 function textFromAssistantMessage(message: unknown): string {

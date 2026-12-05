@@ -605,7 +605,11 @@ export function mergeConfigPatch(
   if (depth > MAX_PATCH_DEPTH) throw new AdminPatchError("the patch is nested too deeply");
   const shown = target === undefined ? undefined : JSON.stringify(maskConfig(target, key, parentIsSecretMap));
   if (shown !== undefined && JSON.stringify(patch) === shown) return target;
-  const secretSlot = masksWhole(key, patch) || masksWhole(key, target) || (parentIsSecretMap && key);
+  // A finite number written where nothing is stored yet is a count or a budget (keepRecentTokens,
+  // reserveTokens), not a secret: an absent value no longer makes its slot one (#297). A number
+  // under a numeric-secret word (a PIN) and a value replacing a stored secret are guarded as before.
+  const firstNumber = target === undefined && typeof patch === "number" && Number.isFinite(patch);
+  const secretSlot = masksWhole(key, patch) || (!firstNumber && masksWhole(key, target)) || (parentIsSecretMap && key);
   if (secretSlot && isMaskedSecret(patch)) return target;
   if (secretSlot) {
     throw new AdminPatchError(`${key}: store secrets with POST /admin/secrets/<name> and reference them with tokenFile`);
