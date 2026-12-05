@@ -1497,6 +1497,10 @@ function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, a
 let recallIndexTail: Promise<void> = Promise.resolve();
 let recallIndexFailedAt = 0;
 
+/** Waits before retrying a turn update that found the index locked (a rebuild running): seconds. */
+const RECALL_INDEX_BUSY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
+const isDatabaseBusy = (error: unknown) => /database is locked|SQLITE_BUSY/i.test(error instanceof Error ? error.message : String(error));
+
 function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: string): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
   const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey);
@@ -1504,8 +1508,20 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
     .then(async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
-      // A short lock wait: the update runs on the gateway's thread, and a rebuild's batch is shorter (#317 review).
-      const indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+      // A short lock wait: the update runs on the gateway's thread (#317 review). If the index is
+      // locked (a rebuild in another process), retry a few times with a delay that doesn't hold the
+      // event loop; the next session turn, a backfill or a rebuild covers what still fails.
+      let indexed: Awaited<ReturnType<typeof indexSqliteMemoryTurn>>;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+          break;
+        } catch (error) {
+          const delay = RECALL_INDEX_BUSY_RETRY_DELAYS_MS[attempt];
+          if (!isDatabaseBusy(error) || delay === undefined) throw error;
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        }
+      }
       if (indexed.chunksRejected > 0) {
         console.warn(`[mindstone] the embedding model refused ${indexed.chunksRejected} memory chunks in this turn's index update; they are found by their words until embedded, and after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart one is skipped, and tried again a day later (see mindstone memory status) (#170)`);
       }

@@ -285,7 +285,9 @@ const vecLoaded = new WeakMap<DatabaseSync, boolean>();
 /**
  * How long a write made on the gateway's own thread waits for the lock (#317 review): the turn's
  * index update and a memory file the gateway wrote. Waiting is synchronous and holds the event loop,
- * so it is short; a rebuild's batch is shorter, and a write that times out is done by the next turn.
+ * so it is short. A rebuild pauses longer than SQLite's lock-retry interval between batches, so a
+ * waiting write gets in; a turn update that still times out is retried by the gateway's queue, and
+ * failing that is indexed by that session's next turn, a backfill or a rebuild (the doctor counts it).
  */
 export const MEMORY_GATEWAY_BUSY_TIMEOUT_MS = 500;
 
@@ -494,7 +496,11 @@ function ftsWords(text: string): string {
  */
 function storedDate(value: string | null | undefined): string | null {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(value.trim())) return null;
-  const at = Date.parse(value.trim());
+  let text = value.trim();
+  // A date-time with no zone is UTC, as SQLite (and the date trigger) read it; Date.parse would
+  // read it as local time (#317 review round 2).
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(text)) text = `${text.replace(" ", "T")}Z`;
+  const at = Date.parse(text);
   return Number.isFinite(at) ? new Date(at).toISOString() : null;
 }
 
@@ -1172,8 +1178,10 @@ export async function rebuildSqliteMemoryIndex(options: { config?: MindStoneConf
       throw error;
     }
   };
-  // A writer waiting on the lock (busy_timeout) gets in between batches.
-  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+  // A writer waiting on the lock (busy_timeout) gets in between batches. SQLite's busy handler
+  // re-checks the lock on a back-off of up to 100 ms, so the gap must be longer than that or a
+  // waiting write mostly misses it (#317 review round 2).
+  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 250));
   try {
     initializeSchema(db, { reconcile: false });
     if (!transcriptDirUsable(paths)) {
