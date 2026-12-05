@@ -34,7 +34,13 @@ export const PERSONA_PROPOSAL_INSTRUCTIONS = [
 ].join("\n");
 
 /** The ids a persona proposal can list (#160): what the owner has installed now. */
-export type PersonaComponentCatalog = { skills: string[]; workflows: string[]; knowledgebases: string[] };
+export type PersonaComponentCatalog = {
+  skills: string[];
+  workflows: string[];
+  knowledgebases: string[];
+  /** Installed skills an admin has disabled (#287): not in `skills`, and a proposal that names one is told why. */
+  disabledSkills?: string[];
+};
 
 /** Ids shown per kind: an install with more says how many more. */
 const CATALOG_SHOWN = 40;

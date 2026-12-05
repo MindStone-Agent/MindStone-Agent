@@ -37,6 +37,7 @@ import {
   discoverMindStoneKnowledgebases,
   discoverMindStonePersonas,
   discoverMindStoneSkills,
+  readDisabledMindStoneSkills,
   ingestMindStoneKnowledgebase,
   ingestApprovedPrivateKnowledgebase,
   installMindStoneSkill,
@@ -1210,7 +1211,10 @@ async function runSkillCommand(argv: string[]): Promise<void> {
   const skillsDir = skillsDirFromConfig(skillConfig, skillPaths);
 
   if (subcommand === "list") {
-    const skills = discoverMindStoneSkills(skillsDir);
+    // Disabled installed skills (#287) are marked; a list that can't be read counts all of them.
+    const disabledList = readDisabledMindStoneSkills(skillsDir);
+    const isDisabled = (id: string) => !disabledList.ok || disabledList.ids.has(id);
+    const skills = discoverMindStoneSkills(skillsDir).map((skill) => (skill.source === "installed" && isDisabled(skill.id) ? { ...skill, disabled: true } : skill));
     if (json) {
       output.write(`${JSON.stringify({ skillsDir, skills }, null, 2)}\n`);
       return;
@@ -1218,7 +1222,7 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     output.write(`${gold("🔶 MindStone skills")} ${dim(`(${skillsDir})`)}\n\n`);
     for (const skill of skills) {
       const marker =
-        skill.source === "draft" ? gold(" ○ draft — install to approve") : skill.source === "builtin" ? dim(" · builtin") : gold(" ● installed");
+        skill.source === "draft" ? gold(" ○ draft — install to approve") : skill.source === "builtin" ? dim(" · builtin") : "disabled" in skill ? dim(" ● installed, disabled (not loaded)") : gold(" ● installed");
       const detail = skill.error ? `broken: ${skill.error}` : skill.description ?? "";
       // Installed skills can predate the proposal checks: what they carry is shown, never acted on (#146 review).
       output.write(`${bold(printable(skill.id))}${skill.version ? ` v${printable(skill.version)}` : ""}${marker}\n`);
