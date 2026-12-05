@@ -3112,13 +3112,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // (auth summarised, never a key), and Pi's providers and models (#38, P2).
     const agentDir = gateConfig.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
     const registered = registeredProviders(agentDir);
-    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number }> = [];
+    let models: Array<{ id: string; provider: string; name?: string; contextWindowTokens?: number; input?: Array<"text" | "image"> }> = [];
     let providers: Array<{ id: string; name: string; configured: boolean; modelCount: number; availableModelCount: number }> = [];
     let listError: string | undefined;
     try {
       const pi = new PiMindStoneProvider({ agentDir });
       const [piModels, piProviders] = await Promise.all([pi.listModels(), pi.listProviders()]);
-      models = piModels.map((model) => ({ id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens }));
+      // What each model takes (#297): ["text", "image"] reads images. A model in the isolated
+      // models.json says only what was recorded for it (Pi fills ["text"] in for a model that records
+      // nothing), so a model registered without `input` is left out as unknown.
+      // Only a model listed in its provider's models[] there takes the recorded answer; a provider entry
+      // that just overrides a Pi built-in's settings leaves Pi's own `input` in place.
+      const isolated = readIsolatedModelsConfig(agentDir).config.providers;
+      models = piModels.map((model) => {
+        const listed: unknown = isolated[model.provider]?.models;
+        const stored = Array.isArray(listed)
+          ? (listed as unknown[]).find((entry): entry is { id: string; input?: unknown } =>
+            Boolean(entry) && typeof entry === "object" && `${model.provider}/${(entry as { id?: unknown }).id}` === model.id)
+          : undefined;
+        const raw: unknown = stored ? stored.input : model.input;
+        const input = Array.isArray(raw) ? [...new Set(raw.filter((item): item is "text" | "image" => item === "text" || item === "image"))] : [];
+        return { id: model.id, provider: model.provider, name: model.name, contextWindowTokens: model.contextWindowTokens, ...(input.length > 0 ? { input } : {}) };
+      });
       providers = piProviders.map((provider) => ({
         id: provider.id,
         name: provider.name,
