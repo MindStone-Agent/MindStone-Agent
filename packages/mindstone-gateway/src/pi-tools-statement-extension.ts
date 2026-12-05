@@ -43,7 +43,7 @@ export type MindStonePiBeforeAgentStartEvent = {
 };
 
 export type ToolsStatementOptions = {
-  /** False when the turn is not the owner's. An owner with no tools is told where tools are set up; anyone else is pointed to an administrator. */
+  /** False when the turn is not the owner's. An owner with no tools is told an admin can enable them in the Console; anyone else is pointed to an administrator. */
   owner?: boolean;
 };
 
@@ -78,8 +78,11 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
     return [
       "You have no tools in this conversation: no shell, no file access, no web access, nothing to call.",
       "Do not try to call a tool, and do not write as if you had run one. Answer questions as usual, from what you know.",
+      // Without this the agent answered "Who are you?" and "Hi!" with its tool setup.
+      "Bring up a limit only when the user asks for something that needs it. Otherwise, including when asked what you can do or who you are, don't mention tools, access or setup.",
       options.owner !== false
-        ? "If a request needs something you can't do without a tool, say so in a sentence. This conversation is the owner's: you can add that no tools are switched on for the agent, and that an administrator switches them on in the routing settings (routing.pi.gatewayBuiltinTools for chats through the gateway and its channels, routing.pi.builtinTools for the terminal chat) or allows tools from an MCP server on the Console's MCP servers page. Do not make up other steps."
+        // No setting names: the agent repeated them to the user unprompted.
+        ? "If a request needs something you can't do without a tool, say so plainly in a sentence (for example: I can't browse the web in this setup). This conversation is the owner's: you can add that an admin can enable it in the MindStone Console. Do not name settings or make up other steps."
         : "If a request needs something you can't do without a tool, say so in a sentence, and that they can ask an administrator of this MindStone install, who decides which tools a conversation has. Do not tell the user how to turn tools on or how to change this install's setup.",
     ].join("\n");
   }

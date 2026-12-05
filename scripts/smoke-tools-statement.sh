@@ -5,7 +5,8 @@
 #   - an admin's (owner's) turn names exactly the tools it was given, and no longer says the agent
 #     runs commands or may have other tools; the same with the MindStone adapter loaded, which
 #     replaces the prompt with its own rendering
-#   - an owner with no tools is told so as the owner
+#   - an owner with no tools is told so as the owner: an admin can enable them in the Console, no setting names
+#   - with no tools, the agent is told to bring up a limit only when a request needs it
 #   - the statement is built from the session's real tool list
 # A stub OpenAI-compatible provider on base+50 records what the model is sent; the gateway is on base+49.
 set -euo pipefail
@@ -54,7 +55,13 @@ if (!none.includes("they can ask an administrator of this MindStone install") ||
 if (/Do not suggest commands/.test(none) || !none.includes("Answer questions as usual")) bad.push("the no-tools text reads as a ban on ordinary answers");
 const ownerNone = toolsStatement([]);
 if (!ownerNone.includes("You have no tools") || !ownerNone.includes("This conversation is the owner's") || ownerNone.includes("they can ask an administrator")) bad.push("an owner with no tools gets the other audience's text: " + ownerNone);
-if (!ownerNone.includes("routing.pi.gatewayBuiltinTools") || !ownerNone.includes("routing.pi.builtinTools") || !ownerNone.includes("MCP servers page")) bad.push("the owner is not pointed to the routing setting and the MCP servers page: " + ownerNone);
+// The agent repeats this text to the user: an owner gets a short pointer to the Console, never a setting's name.
+if (/routing\.|builtinTools|gatewayBuiltinTools|MCP servers page|config/i.test(ownerNone)) bad.push("the owner's no-tools text names settings, which the agent repeats to the user: " + ownerNone);
+if (!ownerNone.includes("an admin can enable it in the MindStone Console")) bad.push("the owner is not told an admin can enable tools in the Console: " + ownerNone);
+// Neither audience is to open an ordinary answer ("Who are you?", "Hi!") with its tool setup.
+for (const [who, text] of [["owner", ownerNone], ["non-owner", none]]) {
+  if (!text.includes("Bring up a limit only when the user asks for something that needs it")) bad.push("the " + who + "'s no-tools text does not keep the tool setup out of answers that don't need it: " + text);
+}
 const some = toolsStatement(["read", "mcp_docs_search", "read", "bad name", "x".repeat(65)]);
 if (!some.includes("exactly these: mcp_docs_search, read.") || some.includes("bad name") || some.includes("xxxx")) bad.push("the list is not the valid names, once each, sorted: " + some);
 if (!some.includes("No other tool exists here.")) bad.push("a turn with tools is not told there are no others");
@@ -211,4 +218,4 @@ if (!r.system.includes("You have no tools in this conversation") || !r.system.in
 if (r.system.includes("they can ask an administrator")) bad.push("an owner with no tools is told to ask an administrator");
 ' || fail "what an owner's turn with no tools tells the model"
 
-echo "PASS: a turn with no tools is told so (a regular user is pointed to an administrator, an owner to where tools are set up), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"
+echo "PASS: a turn with no tools is told so (a regular user is pointed to an administrator, an owner to the Console, with no setting names; neither brings up its tools unasked), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"

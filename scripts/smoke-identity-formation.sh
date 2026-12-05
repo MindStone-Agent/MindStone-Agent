@@ -104,6 +104,14 @@ if (!firstPrompt.includes("MindStone first-activation identity formation")) {
 if (!firstPrompt.includes("Focus primarily on learning about the human")) {
   throw new Error("Identity formation prompt missing human-focused instruction");
 }
+// A bare greeting is answered as one: the template doesn't open with an answer to a request
+// nobody made, and a greeting gets a light invitation, not the whole list.
+if (/Yes, absolutely/i.test(firstPrompt)) {
+  throw new Error("Identity formation template opens with \"Yes, absolutely\", which the agent copies into its answer to \"Hi!\"");
+}
+if (!firstPrompt.includes("If the user only greeted you, greet them back naturally and keep the invitation light")) {
+  throw new Error("Identity formation prompt missing the light-invitation rule for a greeting");
+}
 if (!firstPrompt.includes("What should I call you?")) {
   throw new Error("Identity formation prompt missing human name question");
 }
