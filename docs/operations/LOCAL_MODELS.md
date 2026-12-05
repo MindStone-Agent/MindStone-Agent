@@ -71,6 +71,8 @@ gateway lists the models that Ollama lists. The signing in and the `:cloud` name
 Ollama's own; this way has not been tested with MindStone. In the Docker stack the gateway
 reaches the host's Ollama at `http://host.docker.internal:11434/v1` (README, path A4).
 
+Ollama Cloud models need an Ollama account and key; some models need a paid plan (check ollama.com).
+
 Ollama Cloud is not one of the memory step's embedding choices, so setup still needs an
 embedding source for memory: Ollama (local), OpenAI, an OpenAI-compatible endpoint, or a
 registered enterprise endpoint.

@@ -328,6 +328,8 @@ Ollama Cloud is not one of the memory choices, so an install that chats on Ollam
 - **Through Ollama on this machine.** Sign Ollama in to your ollama.com account and pull the cloud model: `ollama signin`, then `ollama pull glm-5.3:cloud`. In setup, choose **Ollama (local)**: the gateway reaches the host's Ollama at `http://host.docker.internal:11434/v1` (above) and lists the models that Ollama lists. On Linux the host's Ollama must listen on the Docker bridge address first (see A0). This way the same Ollama can also serve the embedding model for memory. MindStone itself has not been tested against a signed-in Ollama's cloud models; the signing in and the `:cloud` names are Ollama's own.
 - **Directly, with an API key.** Create a key at <https://ollama.com/settings/keys>. In setup, choose **Ollama Cloud**, then **Paste an API key** (the gateway stores it as a secret and never shows it again), or name an environment variable on the gateway that holds it (its name must end in `_API_KEY`; in the Docker stack, put it in `~/.mindstone-stack/gateway.env` as above). The gateway lists the models from `https://ollama.com/v1/models` and shows them under the names that list uses, which have no `:cloud` suffix: pick `glm-5.3`, not `glm-5.3:cloud`.
 
+Ollama Cloud models need an Ollama account and key; some models need a paid plan (check ollama.com).
+
 Ollama Cloud plans limit how many requests run at once (one on the free plan when this was written; see `OLLAMA_CLOUD_QWEN3.5.md`). A request over the limit may wait behind the others or be refused, which matters for delegation, where several agents can ask at the same time.
 
 #### A5. Update, restart, stop and uninstall
