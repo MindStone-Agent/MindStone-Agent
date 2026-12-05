@@ -255,6 +255,9 @@ function providerSecretRedactor(auth: { apiKey?: unknown; headers?: Record<strin
   return (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
 }
 
+/** The provider Test's output limit: room for a reasoning model to think before it answers (#303). */
+const TEST_MAX_TOKENS = 1024;
+
 export class PiMindStoneProvider implements MindStoneModelProvider {
   readonly id = "pi";
   readonly #projectRoot: string;
@@ -362,7 +365,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       }, {
         signal: controller.signal,
         // Room for a reasoning model to think before it answers: its reasoning counts against this (#303 review).
-        maxTokens: 1024,
+        maxTokens: TEST_MAX_TOKENS,
       });
       const latencyMs = Date.now() - started;
       const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
@@ -378,7 +381,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         const content = (assistant as { content?: unknown } | undefined)?.content;
         const reasoned = Array.isArray(content) && content.some((part) => (part as { type?: unknown } | null)?.type === "thinking");
         const error = record.stopReason === "length" && reasoned
-          ? "the model was still reasoning when the test's 1,024-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own"
+          ? `the model was still reasoning when the test's ${TEST_MAX_TOKENS.toLocaleString("en-US")}-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own`
           : record.stopReason === "toolUse"
             ? "the model called a tool instead of answering"
             : new PiSessionModelNoTextError(typeof record.stopReason === "string" ? record.stopReason : undefined).message;

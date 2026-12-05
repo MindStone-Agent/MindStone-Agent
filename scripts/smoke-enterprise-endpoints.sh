@@ -209,7 +209,7 @@ STUB_PORT="${STUB_PORT}" OTHER_PORT="${OTHER_PORT}" STUB_LOG="${STUB_LOG}" node 
 const sse = (res, events) => { res.writeHead(200, { "content-type": "text/event-stream" }); for (const e of events) res.write(`data: ${JSON.stringify(e)}\n\n`); res.end("data: [DONE]\n\n"); };
 require("http").createServer((req, res) => {
   let body = ""; req.on("data", (d) => (body += d)).on("end", () => {
-    require("fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ url: req.url, auth: req.headers.authorization ?? null, apiKey: req.headers["api-key"] ?? null, sub: req.headers["ocp-apim-subscription-key"] ?? null }) + "\n");
+    require("fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ url: req.url, auth: req.headers.authorization ?? null, apiKey: req.headers["api-key"] ?? null, sub: req.headers["ocp-apim-subscription-key"] ?? null, max: (() => { try { const b = JSON.parse(body); return b.max_completion_tokens ?? b.max_tokens ?? null; } catch { return null; } })() }) + "\n");
     const key = req.headers["api-key"] ?? req.headers.authorization ?? "";
     // Another origin: a chat or Test that follows it would carry the headers there.
     if (req.url.startsWith("/hop/")) { res.writeHead(307, { location: `http://127.0.0.1:${process.env.OTHER_PORT}${req.url.slice(4)}` }); res.end(); return; }
@@ -222,12 +222,12 @@ require("http").createServer((req, res) => {
       return;
     }
     // A model that finishes with no text (#303): empty, blank, reasoning only, or cut off at its token limit.
-    const silent = /^\/(empty|blank|think|cut|longthink)\/v1\/chat\/completions$/.exec(req.url);
+    const silent = /^\/(empty|blank|think|cut|longthink|tools)\/v1\/chat\/completions$/.exec(req.url);
     if (silent) {
-      const delta = { empty: { content: "" }, blank: { content: "  \n " }, think: { reasoning_content: "thinking it over" }, cut: { content: "" }, longthink: { reasoning_content: "still thinking" } }[silent[1]];
+      const delta = { empty: { content: "" }, blank: { content: "  \n " }, think: { reasoning_content: "thinking it over" }, cut: { content: "" }, longthink: { reasoning_content: "still thinking" }, tools: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] } }[silent[1]];
       sse(res, [
         { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] },
-        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: {}, finish_reason: silent[1] === "cut" || silent[1] === "longthink" ? "length" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } },
+        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: {}, finish_reason: silent[1] === "cut" || silent[1] === "longthink" ? "length" : silent[1] === "tools" ? "tool_calls" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } },
       ]);
       return;
     }
@@ -301,8 +301,10 @@ grep -q '"url":"/v1/models","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB
 expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing the gateway"
 [[ "$(jsonv "${BODY}" 'j.ok+" "+j.reply')" == "true ready" ]] || { echo "the gateway test: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"url":"/v1/chat/completions","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB-KEY-6610"' "${STUB_LOG}" || { echo "the chat should send the key and headers" >&2; exit 1; }
+# The Test gives a reasoning model room to answer: 1,024 tokens, not 64 (#303 review).
+grep -q '"url":"/v1/chat/completions",.*"max":1024' "${STUB_LOG}" || { echo "the Test should allow 1024 tokens: $(grep '/v1/chat/completions' "${STUB_LOG}")" >&2; exit 1; }
 # A model that answers with no text fails the Test, in the words a chat uses (#303, #260).
-for silent in empty:"the model returned no text" blank:"the model returned no text" think:"the model returned no text" cut:"the model returned no text (stop reason: length)" longthink:"the model was still reasoning when the test's 1,024-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own"; do
+for silent in empty:"the model returned no text" blank:"the model returned no text" think:"the model returned no text" cut:"the model returned no text (stop reason: length)" longthink:"the model was still reasoning when the test's 1,024-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own" tools:"the model called a tool instead of answering"; do
   path="${silent%%:*}" want="${silent#*:}"
   expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${STUB}"'/'"${path}"'/v1","secret":"az.key","models":["corp-large"]}')" 200 "registering a gateway whose model returns no text (${path})"
   expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing a model that returns no text (${path})"
