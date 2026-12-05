@@ -4622,6 +4622,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     let models = parsed.models;
     let notChatModels: string[] = [];
+    // Models Ollama says read images (#228): registered with image input, so a turn's images reach them.
+    let visionModels = new Set<string>();
     if (!models) {
       const probe = await probeOpenAiCompatibleModels({ baseUrl: parsed.baseUrl, apiKey: probeKey, timeoutMs: 5_000 });
       if (!probe.ok) {
@@ -4636,6 +4638,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
         models = chat.ids;
         notChatModels = chat.dropped;
+        visionModels = new Set(chat.vision);
       }
     }
     const registeredModels = models;
@@ -4651,7 +4654,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         baseUrl: parsed.baseUrl,
         api: preset.api,
         apiKey,
-        models: registeredModels.map((id) => ({ id })),
+        models: registeredModels.map((id) => (visionModels.has(id) ? { id, input: ["text", "image"] as Array<"text" | "image"> } : { id })),
         // An earlier registration may have stored the models left out now; they go too.
       }, { removeModelIds: notChatModels });
       if (result.error) {

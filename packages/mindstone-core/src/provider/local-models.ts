@@ -280,6 +280,8 @@ const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
  * an error, an older Ollama with no `capabilities`, or a base URL that isn't
  * Ollama's `/v1`. If every model would be dropped, all are kept, so a
  * registration never ends with no models because of this check.
+ * `vision` lists the kept ids whose capabilities include "vision" (#228): they
+ * are registered as reading images, so a turn's images go to them.
  */
 export async function ollamaChatModelIds(params: {
   /** The OpenAI-compatible base URL, ending in /v1. */
@@ -288,14 +290,15 @@ export async function ollamaChatModelIds(params: {
   /** For all the lookups together: registration answers inside the Console proxy's 15 seconds. */
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
-}): Promise<{ ids: string[]; dropped: string[] }> {
+}): Promise<{ ids: string[]; dropped: string[]; vision: string[] }> {
   const base = normalizeBaseUrl(params.baseUrl);
-  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [] };
+  if (!/\/v1$/.test(base)) return { ids: params.ids, dropped: [], vision: [] };
   const root = base.slice(0, -"/v1".length);
   const fetchImpl = params.fetchImpl ?? fetch;
   // One deadline for every lookup: a server that stops answering costs this long, once.
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 6_000);
+  const vision = new Set<string>();
   const cannotChat = async (id: string): Promise<boolean> => {
     if (controller.signal.aborted) return false;
     try {
@@ -326,6 +329,7 @@ export async function ollamaChatModelIds(params: {
       const text = Buffer.concat(chunks).toString("utf-8");
       const body = JSON.parse(text) as { capabilities?: unknown };
       const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.filter((value): value is string => typeof value === "string") : [];
+      if (capabilities.includes("vision") && capabilities.includes("completion")) vision.add(id);
       return capabilities.length > 0 && !capabilities.includes("completion");
     } catch {
       return false;
@@ -343,8 +347,8 @@ export async function ollamaChatModelIds(params: {
     clearTimeout(timeout);
   }
   const ids = params.ids.filter((id) => !dropped.has(id));
-  if (ids.length === 0) return { ids: params.ids, dropped: [] };
-  return { ids, dropped: [...dropped] };
+  if (ids.length === 0) return { ids: params.ids, dropped: [], vision: params.ids.filter((id) => vision.has(id)) };
+  return { ids, dropped: [...dropped], vision: ids.filter((id) => vision.has(id)) };
 }
 
 /**
