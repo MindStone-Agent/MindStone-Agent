@@ -32,7 +32,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { PiSessionModelCallFailedError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -1649,13 +1649,12 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
  * that is only an image is still a turn, the model can say it can't see it, and the same message
  * reads the same every time it is sent again (the Console resends earlier images with every turn).
  */
-export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
+export { IMAGE_NOT_READ_NOTE, ATTACHMENT_NOT_READ_NOTE };
 
 /**
  * What any other attachment reads as (a file such as a PDF, audio): the same idea as the image note.
  * The Console sends a PDF as a `file` part holding its base64.
  */
-export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
 
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
 /** Parts that are neither the message's text nor an attachment: dropped (a refusal reads as its own text). */

@@ -469,6 +469,19 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
   // A regenerate of the image turn: the history up to its reply's parent, the same image again.
   t = await turn("a regenerate of the image-only turn", "conv-img", [...held, onlyImage], { history: FULL, parent: "msg-img-2" });
   expect("a regenerate of an image turn: taken back and sent again with its image's note, once", t.saw, [sawAs("What is in this screenshot?"), A(held[1].content), held[2], A(held[3].content), sawAs("")]);
+  // The Console with resendFiles off sends an earlier message again as its text alone, without the
+  // attachment. It still matches the conversation's path and the session, so a later regenerate is taken back.
+  {
+    const img = withImage("Look at this chart.");
+    t = await turn("resend off: an image turn", "conv-rf", [img], { history: FULL, parent: ROOT });
+    const a1 = A(t.reply);
+    const textOnly = U("Look at this chart.");
+    const q2 = U("Second question.");
+    t = await turn("resend off: the next turn, the image not sent again", "conv-rf", [textOnly, a1, q2], { history: FULL, parent: "rf-1" });
+    expect("resend off: the next turn adds, nothing taken back", t.saw, [sawAs("Look at this chart."), a1, q2]);
+    t = await turn("resend off: a regenerate after an image turn", "conv-rf", [textOnly, a1, q2], { history: FULL, parent: "rf-1" });
+    expect("resend off: a regenerate after an image turn is taken back and asked once", t.saw, [sawAs("Look at this chart."), a1, q2]);
+  }
   // A file (the Console sends a PDF as a `file` part with its base64): the same as an image, with its own note.
   const FILE_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
   const pdf = { type: "file", file: { filename: "report.pdf", file_data: "data:application/pdf;base64," + Buffer.alloc(1_100_000, 3).toString("base64") } };
@@ -746,8 +759,8 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # The transcript never holds an image's base64 (#278): image parts are stored as the note.
 grep -rlq "doesn't read images yet" "${TEMP_RUNTIME}" --include='*.jsonl' || fail "control: no transcript holds the image note, so the base64 check below reads nothing"
 if grep -rlqE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl'; then fail "a transcript holds an attachment's base64: $(grep -rlE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl' | head -1)"; fi
-[[ "${EVENTS}" == "25" ]] || fail "expected 25 rewinds in the transcripts (#252's root-parent control, #275's control and the image-turn regenerate are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
-[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "25" ]] || fail "expected 25 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
+[[ "${EVENTS}" == "26" ]] || fail "expected 26 rewinds in the transcripts (#252's root-parent control, #275's control, the image-turn regenerate and the resend-off regenerate are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
+[[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "26" ]] || fail "expected 26 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
 grep -q 'could not be put back' "${TEMP_RUNTIME}/gateway.log" && fail "a regenerate that was not answered could not be put back"
 grep -q 'conversation taken back 2 turn(s)' "${TEMP_RUNTIME}/gateway.log" || fail "the edit of the second message did not take back two turns"
