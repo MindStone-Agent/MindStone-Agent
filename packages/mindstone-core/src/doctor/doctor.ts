@@ -8,7 +8,7 @@ import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEna
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
-import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, skillsDirFromConfig } from "../skills/index.js";
+import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -670,6 +670,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       ? `${skills.length} skills, ${brokenSkills.length} broken: ${brokenSkills.map((skill) => skill.id).join(", ")}`
       : `${skills.length} skills at ${skillsDir}${draftSkills.length ? ` (${draftSkills.length} draft(s) pending install)` : ""}`,
   );
+  // Disabled skills (#287): a list that can't be read keeps every installed skill out of the prompt.
+  const disabledSkills = readDisabledMindStoneSkills(skillsDir);
+  if (!disabledSkills.ok) {
+    check(checks, "warn", "skills.disabled", "The list of disabled skills can be read", `${disabledSkills.error}; until it is fixed or removed, no installed skill is loaded`);
+  } else if (disabledSkills.ids.size > 0) {
+    check(checks, "pass", "skills.disabled", "Disabled skills", `out of the prompt until an admin enables them: ${[...disabledSkills.ids].sort().join(", ")}`);
+  }
   // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
   // which looks like a skill that doesn't work. Say which.
   // Measured as a turn measures it: an active persona with its own skill list loads only those.

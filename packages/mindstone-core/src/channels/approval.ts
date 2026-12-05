@@ -632,8 +632,9 @@ export function unknownPersonaComponent(components: ParsedPersonaComponents, cat
   const skills = new Set([...catalog.skills, ...components.skills.map((skill) => skill.id)]);
   const knowledgebases = new Set([...catalog.knowledgebases, ...components.knowledgebases.map((kb) => kb.id)]);
   const workflows = new Set(catalog.workflows);
+  const disabled = (id: string) => catalog.disabledSkills?.includes(id) ?? false;
   const skill = components.listed.skills.find((id) => !catalog.skills.includes(id));
-  if (skill) return `it lists a skill "${skill}" that isn't installed`;
+  if (skill) return disabled(skill) ? `it lists a skill "${skill}" that an admin has disabled` : `it lists a skill "${skill}" that isn't installed`;
   const workflow = components.listed.workflows.find((id) => !workflows.has(id));
   if (workflow) return `it lists a workflow "${workflow}" that doesn't exist`;
   const kb = components.listed.knowledgebases.find((id) => !catalog.knowledgebases.includes(id));
@@ -641,7 +642,7 @@ export function unknownPersonaComponent(components: ParsedPersonaComponents, cat
   for (const { id, definition } of components.workflows) {
     for (const step of (definition as { steps?: Array<{ skills?: string[]; knowledgebases?: string[] }> }).steps ?? []) {
       const stepSkill = step.skills?.find((ref) => !skills.has(ref));
-      if (stepSkill) return `its new workflow "${id}" names a skill "${stepSkill}" that isn't installed or brought by the persona`;
+      if (stepSkill) return disabled(stepSkill) ? `its new workflow "${id}" names a skill "${stepSkill}" that an admin has disabled` : `its new workflow "${id}" names a skill "${stepSkill}" that isn't installed or brought by the persona`;
       const stepKb = step.knowledgebases?.find((ref) => !knowledgebases.has(ref));
       if (stepKb) return `its new workflow "${id}" names a knowledge base "${stepKb}" that isn't shared here or brought by the persona`;
     }

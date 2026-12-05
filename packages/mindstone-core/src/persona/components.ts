@@ -165,7 +165,7 @@ export function decisionForAnsweringPersona<T extends { personaId?: string }>(
  */
 export function personaComponentsSummary(
   components: MindStoneTurnComponents,
-  skills?: { inPrompt: string[]; missing?: string[] },
+  skills?: { inPrompt: string[]; missing?: string[]; disabled?: string[] },
   /** A step's KB ids that match no global or private KB: they narrow nothing. */
   unknownStepKnowledgebases?: string[],
 ): Record<string, unknown> {
@@ -174,6 +174,13 @@ export function personaComponentsSummary(
     skills: components.skills ?? "all",
     ...(skills ? { skillsInPrompt: skills.inPrompt } : {}),
     ...(skills?.missing?.length ? { skillsMissing: skills.missing } : {}),
+    // A listed skill an admin disabled (#287) is named, in words, not dropped quietly.
+    ...(skills?.disabled?.length
+      ? {
+          skillsDisabled: skills.disabled,
+          skillsDisabledNote: `${skills.disabled.length === 1 ? `skill ${skills.disabled[0]} is` : `skills ${skills.disabled.join(", ")} are`} disabled, so ${skills.disabled.length === 1 ? "it wasn't" : "they weren't"} loaded on this turn; an admin can enable ${skills.disabled.length === 1 ? "it" : "them"} again on the Skills page`,
+        }
+      : {}),
     globalKnowledgebases: components.globalKnowledgebases ?? "all",
     ...(components.stepKnowledgebases ? { stepKnowledgebases: components.stepKnowledgebases } : {}),
     ...(unknownStepKnowledgebases?.length ? { stepKnowledgebasesUnknown: unknownStepKnowledgebases } : {}),

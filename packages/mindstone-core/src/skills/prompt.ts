@@ -1,5 +1,6 @@
 import { estimatePromptTokens } from "../context/index.js";
 import { discoverMindStoneSkills, loadMindStoneSkillArtifact, skillOutlineMarkdown, type MindStoneSkillArtifact } from "./artifacts.js";
+import { readDisabledMindStoneSkills } from "./disabled.js";
 
 /**
  * Installed skills in the owner's prompt (#104). Every field an admin reviews
@@ -25,6 +26,14 @@ export type MindStoneSkillsPromptResult = {
   only?: string[];
   /** Listed skills that aren't installed: skipped, and recorded here. */
   missing?: string[];
+  /**
+   * Installed skills an admin has disabled (#287), left out of this prompt:
+   * with `only`, the listed ones; otherwise every disabled installed skill.
+   * The prompt names them by id only, so the agent can say so if asked.
+   */
+  disabled?: string[];
+  /** The list of disabled skills couldn't be trusted, so every installed skill was left out (fail closed). */
+  disabledUnreadable?: boolean;
 };
 
 /** A skill's text can't close the wrapper it sits in. */
@@ -73,6 +82,12 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
   const only = options.only ? [...new Set(options.only)] : undefined;
   const missing = only ? only.filter((id) => !installed.some((skill) => skill.id === id)) : undefined;
   if (only) installed = installed.filter((skill) => only.includes(skill.id));
+  // Disabled skills (#287) are out, whatever lists them. A list that can't be
+  // trusted leaves every installed skill out until it is fixed.
+  const disabledList = readDisabledMindStoneSkills(skillsDir);
+  const isDisabled = (id: string) => !disabledList.ok || disabledList.ids.has(id);
+  const disabled = installed.filter((skill) => isDisabled(skill.id)).map((skill) => skill.id);
+  installed = installed.filter((skill) => !isDisabled(skill.id));
   const full: string[] = [];
   const listed: string[] = [];
   const inPrompt: string[] = [];
@@ -105,8 +120,16 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
         ...listed,
       );
     }
+  } else if (disabled.length) {
+    lines.push(only ? "Every skill the active persona lists is disabled." : "Every installed skill is disabled.");
   } else {
     lines.push(only ? "The active persona has no installed skills." : "No skills are installed yet.");
+  }
+  if (disabled.length) {
+    // Ids only: they are lowercase letters, digits and hyphens, never a skill's text.
+    lines.push(
+      `${only ? "The active persona lists these skills, but an admin has disabled them" : "An admin has disabled these installed skills"}, so their instructions aren't loaded and you must not act on them: ${disabled.join(", ")}. If the owner asks for one, say that the skill is disabled and that an admin can enable it again on the Skills page.`,
+    );
   }
   lines.push(
     "When the owner asks you to create a skill, draft it and propose it for install by ending your reply with one fenced block, with the closing ``` on its own line:",
@@ -129,5 +152,7 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
     listedOnly,
     ...(only ? { only } : {}),
     ...(missing?.length ? { missing } : {}),
+    ...(disabled.length ? { disabled } : {}),
+    ...(disabledList.ok ? {} : { disabledUnreadable: true }),
   };
 }

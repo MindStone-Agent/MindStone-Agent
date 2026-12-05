@@ -5,6 +5,7 @@ import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtim
 import { INTEGRATION_BUILDER_SKILL, formatIntegrationBuilderSkillMarkdown } from "./integration-builder.js";
 import { QA_SKILL, QA_SKILL_VERSION, formatQaSkillMarkdown } from "./qa.js";
 import type { MindStoneSkillDefinition } from "./types.js";
+import { forgetDisabledMindStoneSkill, readDisabledMindStoneSkills } from "./disabled.js";
 
 /**
  * On-disk skill artifact layout (issue #13), mirroring the persona package pattern:
@@ -45,7 +46,8 @@ export type MindStoneSkillSummary = {
 
 export type MindStoneSkillRefStatus = {
   id: string;
-  status: MindStoneSkillSource | "missing";
+  /** `disabled`: installed, but switched off by an admin (#287), so it is not loaded. */
+  status: MindStoneSkillSource | "missing" | "disabled";
 };
 
 export function skillsDirFromConfig(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): string {
@@ -329,6 +331,11 @@ export function writeInstalledMindStoneSkill(skillsDir: string, artifact: MindSt
   const idError = validateSkillId(artifact.id);
   if (idError) throw new Error(idError);
   const installedDir = join(skillsDir, artifact.id);
+  // A fresh install starts enabled: an old entry for an id that was removed
+  // without an uninstall (by hand, or by a pack) doesn't disable it (#287).
+  // Replacing an installed skill keeps whatever it was: a new version of a
+  // disabled skill stays disabled until an admin enables it.
+  if (!existsSync(join(installedDir, "skill.json"))) forgetDisabledMindStoneSkill(skillsDir, artifact.id);
   mkdirSync(installedDir, { recursive: true });
   // Both files are written in full first, then renamed into place, SKILL.md
   // before skill.json: a failure part-way never pairs a new skill.json with
@@ -378,18 +385,22 @@ export function uninstallMindStoneSkill(skillsDir: string, skillId: string): Uni
     throw error;
   }
   rmSync(dir, { recursive: true, force: true });
+  // Uninstalled is not disabled: the list forgets it (#287).
+  forgetDisabledMindStoneSkill(skillsDir, skillId);
   return { ok: true, skillId };
 }
 
 /** Resolve persona/workflow skills[] references against the discoverable skill surfaces. */
 export function resolveSkillRefs(ids: string[], skillsDir: string): MindStoneSkillRefStatus[] {
   const summaries = discoverMindStoneSkills(skillsDir);
+  const disabled = readDisabledMindStoneSkills(skillsDir);
   return ids.map((id) => {
     const matches = summaries.filter((summary) => summary.id === id && !summary.error);
     const installed = matches.find((summary) => summary.source === "installed");
     const builtin = matches.find((summary) => summary.source === "builtin");
     const draft = matches.find((summary) => summary.source === "draft");
     const resolved = installed ?? builtin ?? draft;
+    if (installed && (!disabled.ok || disabled.ids.has(id))) return { id, status: "disabled" };
     return { id, status: resolved ? resolved.source : "missing" };
   });
 }

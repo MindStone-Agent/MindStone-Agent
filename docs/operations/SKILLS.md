@@ -128,13 +128,43 @@ the prompt). Saving that persona's skill list again through the
 admin API with the uninstalled skill still in it is refused (`422`,
 `unknown_component`): take the skill off the list, or install it again.
 
+## Disabling a skill
+
+Disabling switches an installed skill off without removing it (#287). It
+stays installed and listed (`disabled: true` in `GET /admin/skills`, "Disabled"
+on the Console's Skills page), and from the next turn it is out of every path
+to the agent: the owner's prompt, the active persona's skill list, any workflow
+step's skill list, and the ids the agent may name when it proposes a persona.
+The prompt names disabled skills by id only, so the agent can say a skill is
+disabled when the owner asks for it. Built-in skills reach the prompt only
+once installed, so only installed skills can be disabled.
+
+- Admin API: `POST /admin/skills/<id>/disable` needs no advanced-settings
+  permission (it only takes a skill out of the prompt, as uninstalling does).
+  `POST /admin/skills/<id>/enable` puts it back and needs the permission, as
+  installing does. Both are audited (`skill_disabled`, `skill_enabled`).
+- The list is `<skills dir>/disabled.json` (`{"disabled": [ids]}`), outside the
+  config, so a config patch can't change it. If it can't be read, isn't that
+  JSON, or is a link, every installed skill is left out of the prompt until it
+  is fixed or removed (fail closed); `mindstone doctor` warns about it.
+- Uninstalling a disabled skill takes it off the list; a fresh install of that
+  id starts enabled. Replacing a disabled skill with a new version keeps it
+  disabled until an admin enables it.
+
+**Personas and workflows that list it** keep their lists and say so: the
+turn's transcript entry records `personaComponents.skillsDisabled` with a note,
+`GET /admin/personas/<id>` and `GET /admin/workflows/<id>` carry
+`disabledSkills`, `mindstone skill status` shows the reference as `disabled`,
+and `mindstone skill list` marks it. Saving a persona or workflow that lists a
+disabled skill is allowed (it is installed).
+
 ## Discovery / status
 
 - `mindstone skill list [--json]` — built-ins + installed + drafts; broken
   artifacts surface their parse/validation error instead of vanishing.
 - `mindstone skill status [--json]` — counts by source, broken artifacts, and
   the active persona's `skills.json` references resolved against the catalog
-  (`installed` / `builtin` / `draft` / `missing`).
+  (`installed` / `builtin` / `draft` / `missing` / `disabled`).
 - `mindstone skill load <id> [--json]` — resolution order: installed → draft →
   built-in (an installed artifact shadows a draft of the same id).
 - `mindstone doctor` includes a `skills.catalog` check and, once a skill is
@@ -154,6 +184,10 @@ The built-in QA skill and the prompt budget check: `npm run smoke:qa-skill`
 Uninstall: `npm run smoke:skill-uninstall` (the admin API on a running
 gateway, with the prompt the mock provider receives) and `npm run smoke:skill`
 (the CLI). No model is run.
+
+Disable and enable: `npm run smoke:skill-disable` (the admin API on a running
+gateway, with the prompt the mock provider receives, a persona, a workflow step,
+the Pi adapter's prompt section and the persona catalog). No model is run.
 
 Implemented + smoke-tested (`npm run smoke:skill`, 2026-07-02): artifact schema
 round-trip, draft/install approval path with refusal-without---force, built-in

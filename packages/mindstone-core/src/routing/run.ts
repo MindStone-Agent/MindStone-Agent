@@ -291,6 +291,8 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
           listedOnly: skills.listedOnly,
           ...(skills.only ? { only: skills.only } : {}),
           ...(skills.missing ? { missing: skills.missing } : {}),
+          ...(skills.disabled ? { disabled: skills.disabled } : {}),
+          ...(skills.disabledUnreadable ? { disabledUnreadable: true } : {}),
         }
       : undefined,
     handoffReplay: input.handoffReplay,

@@ -320,6 +320,9 @@ import {
   skillDraftsDir,
   skillsDirFromConfig,
   uninstallMindStoneSkill,
+  readDisabledMindStoneSkills,
+  setMindStoneSkillDisabled,
+  skillOutlineMarkdown,
   validateSkillId,
   isRealDirectory,
   readablePersonaKnowledgebasesDir,
@@ -3356,6 +3359,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const activePersona = activePersonaId ? loadMindStonePersona(personasDirFromConfig(gateConfig.config, paths), activePersonaId) : undefined;
     const personaSkills = activePersona?.ok && activePersona.persona.skills.length ? activePersona.persona.skills : undefined;
     const inPrompt = new Set(buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills }).inPrompt);
+    // Disabled skills (#287) stay installed and listed, marked, and are never in the prompt.
+    // A list of them that can't be read counts every installed skill as disabled (fail closed).
+    const disabledList = readDisabledMindStoneSkills(skillsDir);
     const skills = discoverMindStoneSkills(skillsDir).map((skill) => ({
       id: skill.id,
       label: skill.label,
@@ -3363,9 +3369,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       version: skill.version,
       source: skill.source,
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
+      ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
-    sendJson(res, 200, { ok: true, skills });
+    sendJson(res, 200, { ok: true, skills, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
     return;
   }
   const skillReadMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
@@ -3389,7 +3396,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 404, { ok: false, error: publicSkillText(loaded.error, skillsDir) });
       return;
     }
-    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown: loaded.skill.skillMarkdown ?? "" } });
+    // `outline`: SKILL.md is only the outline the fields make, so an editor sends no instructions
+    // and the draft gets a fresh outline from the edited fields (#287), as the prompt compares it.
+    const skillMarkdown = loaded.skill.skillMarkdown ?? "";
+    const outline = skillMarkdown.trim() === skillOutlineMarkdown(loaded.skill.artifact).trim();
+    const disabledList = loaded.skill.source === "installed" ? readDisabledMindStoneSkills(skillsDir) : undefined;
+    const disabled = disabledList ? !disabledList.ok || disabledList.ids.has(id) : false;
+    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown, outline, ...(disabled ? { disabled: true } : {}) } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/personas") {
@@ -3422,6 +3435,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         personaMarkdown: persona.personaMarkdown,
         ...(persona.safetyMarkdown ? { safetyMarkdown: persona.safetyMarkdown } : {}),
         skills: persona.skills,
+        // Listed skills an admin has disabled (#287): kept in the list, left out of its turns.
+        disabledSkills: disabledSkillsAmong(skillsDirFromConfig(gateConfig.config, paths), persona.skills),
         workflows: persona.workflows,
         knowledgebases: persona.knowledgebases,
         privateKnowledgebases: privateDir ? adminKnowledgebaseList(privateDir, kbEmbedder(gateConfig.config), true) : [],
@@ -3445,8 +3460,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 404, { ok: false, error: `no workflow named "${id}" that loads` });
       return;
     }
-    // In the shape PATCH takes, so the editor can send back what it read.
-    sendJson(res, 200, { ok: true, id, workflow: workflowForEditing(loaded.workflow, id) });
+    // In the shape PATCH takes, so the editor can send back what it read. Step skills an admin
+    // has disabled (#287) are named beside it: such a step loads none of them.
+    const stepSkills = [...new Set(loaded.workflow.steps.flatMap((step) => step.skills ?? []))];
+    sendJson(res, 200, { ok: true, id, workflow: workflowForEditing(loaded.workflow, id), disabledSkills: disabledSkillsAmong(skillsDirFromConfig(gateConfig.config, paths), stepSkills) });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/knowledgebases") {
@@ -3809,6 +3826,40 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id });
       sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
+    });
+    return;
+  }
+  const skillToggleMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})\/(disable|enable)$/.exec(url.pathname);
+  if (req.method === "POST" && skillToggleMatch) {
+    // Disable or enable an installed skill (#287). Disabled, it stays
+    // installed but is out of the owner's prompt and every persona and
+    // workflow skill list from the next turn. Disabling needs no
+    // advanced-settings permission (it only takes a skill out of the prompt,
+    // as uninstalling does); enabling puts it back, so it needs the
+    // permission, as installing does. No body.
+    const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
+    const id = skillToggleMatch[1]!;
+    const enable = skillToggleMatch[2] === "enable";
+    if (enable && !readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "enabling a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", skill: id });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      let result: ReturnType<typeof setMindStoneSkillDisabled>;
+      try {
+        result = setMindStoneSkillDisabled(skillsDir, id, !enable);
+      } catch {
+        // A file-system error names a host path: neither the answer nor the audit repeats it.
+        refuse(500, { error: `the list of disabled skills could not be written; skill "${id}" is unchanged`, code: "write_failed" }, { reason: "write_failed", skill: id });
+        return;
+      }
+      if (!result.ok) {
+        const status = result.code === "not_found" ? 404 : 409;
+        refuse(status, { error: result.error, code: result.code }, { reason: result.code, skill: id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: enable ? "skill_enabled" : "skill_disabled", skill: id, ...(result.changed ? {} : { unchanged: true }) });
+      sendJson(res, 200, { ok: true, id, disabled: result.disabled });
     });
     return;
   }
@@ -6134,6 +6185,14 @@ const APPROVAL_PATH = /^\/admin\/approvals\/([0-9a-f-]{8,36})(?:\/(approve|rejec
 
 /** What the approvals list shows: no draft text, memory content or mutation data. */
 /** A skill error for the Console: paths relative to the skills directory, and no CLI flags (#104). */
+/** The ids among `ids` that are installed skills an admin has disabled (#287); all installed ones when the list can't be read. */
+function disabledSkillsAmong(skillsDir: string, ids: string[]): string[] {
+  if (ids.length === 0) return [];
+  const disabled = readDisabledMindStoneSkills(skillsDir);
+  const installed = new Set(discoverMindStoneSkills(skillsDir).filter((skill) => skill.source === "installed" && !skill.error).map((skill) => skill.id));
+  return ids.filter((id) => installed.has(id) && (!disabled.ok || disabled.ids.has(id)));
+}
+
 function publicSkillText(text: string, skillsDir: string): string {
   return text
     .split(skillsDir)
