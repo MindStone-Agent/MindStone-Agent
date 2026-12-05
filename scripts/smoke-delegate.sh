@@ -210,7 +210,8 @@ setConfig((c) => { delete c.routing.nonOwnerAgents; });
 // A delegation.agents that isn't a list of names allows only default: it fails closed.
 setDelegation({ agents: "helper" });
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
-await chat("admin", "d8m", "P-ONE");
+reply = await chat("admin", "d8m", "P-ONE");
+if (reply !== "P-ONE-DONE" || !asked("P-ONE")[0]?.tools.includes("delegate")) fail("8: control: with a malformed delegation.agents the parent should still run and offer delegate (to default): " + reply);
 if (asked("C-ECHO please answer").length) fail("8: a malformed delegation.agents let the owner reach helper");
 setDelegation(undefined);
 
@@ -261,7 +262,7 @@ await chat("admin", "d11e", "P-ONE");
 const stepParent = asked("P-ONE")[0];
 const stepChild = asked("C-ECHO please answer")[0];
 if (!has(stepParent, "The alpha-skill sentinel") || has(stepParent, "The beta-skill sentinel")) fail("11: control: the workflow step should narrow the parent to alpha-skill: " + JSON.stringify(stepParent?.sentinels));
-if (!stepChild || has(stepChild, "The beta-skill sentinel")) fail("11: the child got a skill its parent's workflow step had taken away: " + JSON.stringify(stepChild?.sentinels));
+if (!stepChild || !has(stepChild, "The alpha-skill sentinel") || has(stepChild, "The beta-skill sentinel")) fail("11: the child got a skill its parent's workflow step had taken away: " + JSON.stringify(stepChild?.sentinels));
 setConfig((c) => { delete c.workflows; });
 setConfig((c) => { delete c.personas; c.routing.pi.noSkills = true; });
 // The status line says "Asked" only when someone was asked.

@@ -23,7 +23,7 @@ A child that fails is a tool result too, never a failed turn: `<agent> did not a
 One turn of the named agent, run through the gateway's own route:
 
 - **Model and identity:** the named agent's (its `defaultModel`, else `routing.defaultModel`, and its own identity files).
-- **Persona:** the asking turn's. Personas come from routing rules, not from agents, so the child answers with the persona its parent answered with, and a persona that failed to load fails the child closed too. The child has exactly its parent's skills and knowledge bases, as the parent's turn worked them out (its persona and workflow step); nothing is worked out again from the task's words.
+- **Persona:** when a persona answered the asking turn, the child answers with it too (personas come from routing rules, not from agents), and a persona that failed to load fails the child closed too. When none did, the child's persona is chosen as any turn's would be, from the same source and session. Either way the child has exactly its parent's skills and knowledge bases, as the parent's turn worked them out (its persona and workflow step); they are never worked out again from the task's words.
 - **Audience, tools and scope:** exactly the parent turn's. A child of a Console user's turn is a Console user's turn; a child of a tenant run keeps that run's scope. It never has a tool, memory or recall its parent turn didn't have: there is no per-agent tool setting, so a child's tools are its parent's.
 - **No delegate tool:** a child can't delegate (depth 1).
 - **Its own session:** `<parent session key>:mindstone-delegate:<id>-<agent>`, inside the parent's key, so it keeps the parent's user and scope. Its transcript is kept and attributed to that agent.

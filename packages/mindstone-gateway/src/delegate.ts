@@ -71,9 +71,10 @@ function configuredAgentIds(config: MindStoneConfig | undefined): string[] {
  * `pi-session` route, and when `routing.delegation.enabled` is false.
  * - The owner may name every configured agent, or those in `routing.delegation.agents`.
  * - A non-owner or tenant turn none unless `routing.delegation.nonOwner` is true. Then the agent the
- *   turn runs as (self-delegation), and the agents in `routing.delegation.agents`, but only those it
- *   may address (`mayAddress`, the gateway's own check for routing.nonOwnerAgents). A connector's
- *   sender never chooses an agent, so a list is needed to reach any other.
+ *   turn runs as (self-delegation), and the agents in `routing.delegation.agents`; a Console user's
+ *   turn only those it may address (`mayAddress`, the gateway's own check for routing.nonOwnerAgents),
+ *   a tenant (App Engine) run any listed one. A connector's sender never chooses an agent, so a list
+ *   is needed to reach any other.
  */
 export function delegateAgentsForTurn(
   config: MindStoneConfig | undefined,
