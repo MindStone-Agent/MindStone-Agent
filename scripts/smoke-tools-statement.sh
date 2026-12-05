@@ -218,4 +218,17 @@ if (!r.system.includes("You have no tools in this conversation") || !r.system.in
 if (r.system.includes("they can ask an administrator")) bad.push("an owner with no tools is told to ask an administrator");
 ' || fail "what an owner's turn with no tools tells the model"
 
-echo "PASS: a turn with no tools is told so (a regular user is pointed to an administrator, an owner to the Console, with no setting names; neither brings up its tools unasked), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"
+# Delegation (#177): with only the default agent there is no delegate tool (the turn above has none). With
+# a second agent configured, the owner's turn is offered delegate, and is told so in the same statement.
+python3 -c '
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c.setdefault("agents", {})["helper"] = {"id": "helper", "defaultModel": "stub/m1"}
+p.write_text(json.dumps(c, indent=2) + "\n")'
+[[ "$(turn admin smoke-admin conv-tools-delegate 'DELEGATE-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with a second agent was not answered"; }
+sent DELEGATE-TURN-MARK "${OWNER_CHECKS}"'
+if (JSON.stringify(r.tools) !== JSON.stringify(["delegate"])) bad.push("with a second agent and no other tools, the owner should be offered only delegate: " + r.tools.join(","));
+' || fail "what an owner's turn with a second agent tells the model"
+
+echo "PASS: delegate is offered only when there is another agent to hand a task to; a turn with no tools is told so (a regular user is pointed to an administrator, an owner to the Console, with no setting names; neither brings up its tools unasked), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"

@@ -168,7 +168,8 @@ for (const [trigger, words] of [["P-FAIL", "helper did not answer: its turn fail
   if (!(parentToolMessages(trigger)[0] ?? "").includes(words)) fail(`6: ${trigger}: the tool result does not say "${words}": ${parentToolMessages(trigger)[0]}`);
 }
 
-// 7. Self-delegation; a timeout.
+// 7. Self-delegation, offered only when agents names the turn's own agent; a timeout.
+setDelegation({ agents: ["default", "helper"] });
 reply = await chat("admin", "d7", "P-SELF");
 if (reply !== "P-SELF-DONE" || !(parentToolMessages("P-SELF")[0] ?? "").includes("CHILD-ANSWER-OK")) fail("7: self-delegation did not answer");
 setDelegation({ timeoutSeconds: 5 });
@@ -186,13 +187,15 @@ if (locks.length) fail("7: a session lock is left: " + locks.join(", "));
 // 8. Non-owner turns.
 reply = await chat("user", "d8", "P-ONE");
 if (asked("P-ONE").at(-1).tools.includes("delegate")) fail("8: a non-owner turn was offered delegate with delegation.nonOwner unset");
-// With nonOwner and no agents listed, a non-owner turn can delegate only to the agent it runs as.
+// With nonOwner and no agents listed, a non-owner turn has no one to hand a task to: no tool.
 setDelegation({ nonOwner: true });
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
-reply = await chat("user", "d8s", "P-SELF");
-if (!(parentToolMessages("P-SELF")[0] ?? "").includes("CHILD-ANSWER-OK")) fail("8: a non-owner turn should be able to delegate to its own agent");
 await chat("user", "d8n", "P-ONE");
-if (asked("C-ECHO please answer").length) fail("8: a non-owner turn reached another agent with no agents listed");
+if (asked("P-ONE")[0]?.tools.includes("delegate") || asked("C-ECHO please answer").length) fail("8: a non-owner turn with no agents listed was offered delegate or reached an agent");
+// Its own agent, when listed: self-delegation.
+setDelegation({ nonOwner: true, agents: ["default"] });
+reply = await chat("user", "d8s", "P-SELF");
+if (!(parentToolMessages("P-SELF")[0] ?? "").includes("CHILD-ANSWER-OK")) fail("8: a non-owner turn should delegate to its own agent when agents names it");
 setDelegation({ nonOwner: true, agents: ["helper"] });
 setConfig((c) => { c.routing.nonOwnerAgents = ["helper"]; });
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");

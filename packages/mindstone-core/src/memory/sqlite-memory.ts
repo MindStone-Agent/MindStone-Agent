@@ -552,6 +552,9 @@ const BOOKKEEPING_EVENTS = new Set([
   // A connector's quoted channel history (Synapse contextMessages): other
   // people's words, never the owner's memory.
   "connector_context",
+  // A delegation's record (#177): it quotes the task, which recalled would come back as a second copy
+  // of the conversation that wrote it.
+  "delegated",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */

@@ -236,9 +236,7 @@ sandbox_exec() { docker exec -u 0 "${SANDBOX_ID}" sh -c "$1"; }
 
 # --- The proof --------------------------------------------------------------------
 [[ "$(turn hostname 'TOOL:bash:{"command":"hostname"}')" == 200 ]] || fail "the hostname turn"
-# delegate (#177) is the gateway's own tool, on for the owner: it runs another agent's turn through the
-# route, so a child's built-in tools are these same sandbox tools.
-[[ "$(last_tools)" == '["bash","delegate","edit","read","share_file","write"]' ]] || fail "the model should be offered exactly bash, delegate, edit, read, share_file, write: $(last_tools)"
+[[ "$(last_tools)" == '["bash","edit","read","share_file","write"]' ]] || fail "the model should be offered exactly bash, edit, read, share_file, write: $(last_tools)"
 R="$(tool_result)"
 expect_in "mindstone-sandbox" "${R}" "bash hostname"
 expect_out "$(hostname)" "${R}" "bash hostname (the gateway's host name)"

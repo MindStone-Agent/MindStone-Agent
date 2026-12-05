@@ -69,12 +69,12 @@ function configuredAgentIds(config: MindStoneConfig | undefined): string[] {
 /**
  * The agents this turn may delegate to, or none. Off with `routing.pi.noExtensions`, outside the
  * `pi-session` route, and when `routing.delegation.enabled` is false.
- * - The owner may name every configured agent, or those in `routing.delegation.agents`.
- * - A non-owner or tenant turn none unless `routing.delegation.nonOwner` is true. Then the agent the
- *   turn runs as (self-delegation), and the agents in `routing.delegation.agents`; a Console user's
- *   turn only those it may address (`mayAddress`, the gateway's own check for routing.nonOwnerAgents),
- *   a tenant (App Engine) run any listed one. A connector's sender never chooses an agent, so a list
- *   is needed to reach any other.
+ * - The owner may name every other configured agent, or those in `routing.delegation.agents`.
+ * - A non-owner or tenant turn none unless `routing.delegation.nonOwner` is true; then the agents in
+ *   `routing.delegation.agents`, for a Console user's turn only those it may address (`mayAddress`,
+ *   the gateway's own check for routing.nonOwnerAgents), for a tenant (App Engine) run any listed one.
+ * - The agent the turn runs as (self-delegation, a fresh context) only when `agents` names it.
+ * With no agent to name, there is no tool.
  */
 export function delegateAgentsForTurn(
   config: MindStoneConfig | undefined,
@@ -94,12 +94,17 @@ export function delegateAgentsForTurn(
     ? undefined
     : new Set(Array.isArray(rawAgents) && rawAgents.every((id) => typeof id === "string") ? rawAgents as string[] : ["default"]);
   const configured = configuredAgentIds(config);
-  if (audience === "owner") return configured.filter((id) => !listed || listed.has(id));
-  // The agent the turn runs as is always one it may hand a task to. Others: those listed, and for a
-  // Console user only those it may address. An App Engine (tenant) run isn't limited by
-  // routing.nonOwnerAgents (its agent is the one in its URL), only by the list.
+  // The agent the turn runs as is offered only when `agents` names it: a fresh install with one agent
+  // has no delegate tool, so a turn with no tools stays one (#290's no-tools statement).
+  const self = listed?.has(turnAgentId) === true && /^[A-Za-z0-9_.-]{1,64}$/.test(turnAgentId) ? [turnAgentId] : [];
+  if (audience === "owner") {
+    const others = configured.filter((id) => id !== turnAgentId && (!listed || listed.has(id)));
+    return [...self, ...others];
+  }
+  // Others for a non-owner turn: those listed, and for a Console user only those it may address. An App
+  // Engine (tenant) run isn't limited by routing.nonOwnerAgents (its agent is the one in its URL).
   const others = configured.filter((id) => id !== turnAgentId && listed?.has(id) === true && (audience === "tenant" || mayAddress(config, id, audience)));
-  return /^[A-Za-z0-9_.-]{1,64}$/.test(turnAgentId) ? [turnAgentId, ...others] : others;
+  return [...self, ...others];
 }
 
 /**

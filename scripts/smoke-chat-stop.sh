@@ -260,7 +260,8 @@ if (!fullText.includes("quick reply to: quick five") || !fullText.trimEnd().ends
 // --- A turn whose client goes away while a delegated child is running (#177): every child is stopped,
 // its model call cut short, and no child run is left holding a session; the conversation answers at once.
 const configFile = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
-const withExtensions = (on) => { const c = JSON.parse(fs.readFileSync(configFile, "utf8")); c.routing.pi.noExtensions = !on; fs.writeFileSync(configFile, JSON.stringify(c, null, 2)); };
+// Self-delegation is offered only when routing.delegation.agents names the agent.
+const withExtensions = (on) => { const c = JSON.parse(fs.readFileSync(configFile, "utf8")); c.routing.pi.noExtensions = !on; if (on) c.routing.delegation = { agents: ["default"] }; else delete c.routing.delegation; fs.writeFileSync(configFile, JSON.stringify(c, null, 2)); };
 withExtensions(true);
 ctl({ delegate: true });
 const leave = new AbortController();

@@ -36,14 +36,14 @@ One turn of the named agent, run through the gateway's own route:
 | Setting | Default | Meaning |
 |---|---|---|
 | `enabled` | on | `false` turns delegation off. |
-| `agents` | every configured agent | The agents the owner can name (`default` is always configured). For a non-owner turn: the agents besides its own it can name. |
-| `nonOwner` | off | Non-owner and tenant turns may delegate too: always to the agent the turn runs as, and to those in `agents`. A Console user's turn names only agents it may address (`routing.nonOwnerAgents`); an App Engine run isn't limited by that list, as elsewhere. A connector's sender never picks an agent, so with no `agents` such a turn can only hand a task to its own agent. A value of `agents` that isn't a list of names allows only `default`. |
+| `agents` | every other configured agent | The agents that can be named. Unset, the owner can name every configured agent except the one its turn runs as; a non-owner turn none. The agent a turn runs as (self-delegation, a fresh context) only when listed here. So a fresh install with only `default` has no delegate tool, and a turn with no tools is still told it has none. |
+| `nonOwner` | off | Non-owner and tenant turns may delegate too, to the agents in `agents`. A Console user's turn names only agents it may address (`routing.nonOwnerAgents`); an App Engine run isn't limited by that list, as elsewhere. With no `agents`, such a turn has no delegate tool. The tool is offered even to a turn that has no other tools. A value of `agents` that isn't a list of names allows only `default`. |
 | `maxConcurrent` | 4 | Children running at once for one turn (1 to 16). |
 | `maxConcurrentTotal` | 8 | Children running at once across the whole gateway, whatever turn asked (1 to 64). |
 | `maxPerTurn` | 8 | Children one turn may start (1 to 64). |
 | `timeoutSeconds` | 300 | How long one child may take (5 to 3600). |
 
-Delegation is only on the `pi-session` route, and off with `routing.pi.noExtensions`. The tool is offered only when at least one agent can be named.
+Delegation is only on the `pi-session` route, and off with `routing.pi.noExtensions`. The tool is offered only when at least one agent can be named. The parent's `delegated` event is kept out of recall like other bookkeeping: it quotes the task.
 
 Cost: each child is one turn of its agent, on that agent's model, with that agent's own prompt (identity, persona and, for the owner, recall).
 
