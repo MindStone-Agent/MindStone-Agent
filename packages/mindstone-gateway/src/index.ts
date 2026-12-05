@@ -2331,6 +2331,9 @@ async function runConfiguredRouteUncounted(input: {
           descriptions: Object.fromEntries(delegateAgents.map((id) => [id, readAgentDescription(input.config?.agents?.[id]?.description).description])),
           limits: delegationLimits(input.config),
           config: input.config,
+          // A working folder the child shares (#304): the owner's (sandbox or built-in tools), or a tool
+          // sender's built-in tools when the sandbox is off (in sandbox mode only the owner has file tools).
+          sharedFolder: input.audience === "owner" || (toolsAllowed && input.config?.sandbox?.enabled !== true),
           runChild: (agentId, task, signal) => runDelegateChild({
             parent: { sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, audience: input.audience, toolsAllowed: input.toolsAllowed, scope: input.scope, recallScope: input.recallScope, config: input.config, configPath: input.configPath, source, components: turnComponents },
             agentId,
