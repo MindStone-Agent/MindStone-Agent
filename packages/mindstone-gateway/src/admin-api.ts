@@ -461,6 +461,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Which model describes images for a model that can't see them (#228). Like defaultModel, it
   // names a model already set up; it sends each turn's images to that model's provider.
   { pattern: "routing.visionModel", value: isShortText },
+  // The background decision model and writer (#317 phase 2), like visionModel: each names a model
+  // already set up, and sends the owner's own turns to that model's provider.
+  { pattern: "routing.backgroundDecisionModel", value: isShortText },
+  { pattern: "routing.backgroundWriterModel", value: isShortText },
   { pattern: "routing.defaultAgentId", value: isId },
   { pattern: "routing.mock.responsePrefix", value: isShortText },
   { pattern: "agents.*.id", value: isId },
@@ -489,6 +493,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "memory.index.enabled", value: isBool },
   { pattern: "memory.index.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "memory.invariants.enabled", value: onlyOn },
+  // Learning from the owner's turns (#317 phase 2): inert until a decision model is chosen (free,
+  // above), it writes only into the owner's own memory, every item can be undone, and nothing that
+  // changes behaviour is written. Either way is free.
+  { pattern: "memory.learning.enabled", value: isBool },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

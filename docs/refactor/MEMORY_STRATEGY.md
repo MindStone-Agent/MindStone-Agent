@@ -389,3 +389,46 @@ On every open, the search index is checked against `memory_chunks`: two counts, 
 ### Measured
 
 `node scripts/bench-memory-index.mjs [--core <dist/index.js>] [--build-core <dist/index.js>]` builds a synthetic store (default 50,000 chunks, 768 dimensions, a deterministic embedder, no network) and times a keyword search, a vector search, a filtered listing and auto-recall end to end, with whether each found the oldest row. `--core` points it at another checkout's build for a before/after comparison, and `--build-core` builds the store with one checkout and queries it with another, which times the migration.
+
+## Learning from conversations (#317 phase 2, PR 1)
+
+Memory files and full append-only transcripts stay the permanent record and the database an index of them. Phase 2 adds what the agent learns on its own. PR 1 is the gateway half: the after-turn decision, the writer, the files, and the API the Console's "What I learned" list needs. Weighting (used and helped counters feeding ranking) and the session review that proposes behaviour changes are later PRs.
+
+### The approval line
+
+Facts, preferences, decisions, corrections, lessons and open threads are saved automatically and shown on the Memory page's "What I learned" list, each with undo. Anything that would change behaviour (a skill, a persona, a workflow, a rule marked critical or an invariant) is never written by this path: the decision's schema has no slot for one, and the frontmatter written here never carries `critical`, `invariant` or `type`. Those go to Approvals in a later PR.
+
+### Two models
+
+- `routing.backgroundDecisionModel` (the Models page's "Background decision model"): makes every decision, in structured output only. It is meant to be a small local model; most turns cost this one short call. Unset means learning is off.
+- `routing.backgroundWriterModel` ("Background writer", optional): writes a memory's text, only when the decision keeps something. Unset means the model that answered the turn.
+- `memory.learning.enabled`: absent means on, but nothing runs until a decision model is set, so choosing that model is the opt-in and this switch turns learning off without losing the choice. Discovery must walk the memory folder too (`memory.files`), or there is nothing to learn into.
+
+Both models are called by their exact name (`PiMindStoneProvider.completeExact`). The title and summary helper (`completeBrief`) falls back to the default model when a name doesn't resolve; that would send every owner turn to the chat model, so the background calls never fall back. A model that isn't registered is a failure.
+
+### After every turn
+
+- **Which turns:** the owner's own (`audience` owner), unscoped, on the `pi-session` route, not a delegated child's (its message is the asking agent's). Others make no call.
+- **When:** after the reply is stored, on a queue that starts on a later tick, one turn at a time, at most 16 waiting (a turn past that records `skipped_queue`). The reply never waits for it.
+- **The decision:** the system prompt is `MEMORY_DECISION_SYSTEM_PROMPT` in `packages/mindstone-core/src/memory/learning.ts`. The user message is the turn (the owner's message and the reply, each masked and cut at 4,000 characters, each with its transcript id) and the ids, only the ids, of up to 20 memories recall put in the turn's prompt. The answer must be `{ keep: none | fact | preference | decision | correction | lesson | open_thread, importance: 0..1, source_message_ids, used_memory_ids, helped: bool | null }` (`MEMORY_DECISION_SCHEMA`). On the OpenAI chat-completions API it is asked for with `response_format: { type: "json_schema", strict: true }`; a provider that answers that with an error naming the format is asked once more without it and is asked in the prompt only from then on. Other APIs, and Ollama Cloud, which has no structured outputs, get the prompt only. `parseMemoryDecision` finds the first JSON object in the answer (a code fence or words around it are tolerated, a JSON array is not) and accepts it only if it matches the schema exactly: no other field, every field present and of its type, every id one the decision was given, and a kept memory naming at least one source message. Anything else is `invalid`: nothing is kept, and the gateway log says what failed (never the answer's text).
+- **Failures:** a call that fails (the model missing, an error, 20 s with no answer) is not retried. Decisions pause for 30 s, doubling with each failure in a row up to 30 minutes, and a turn in the pause records `skipped_backoff` and makes no call.
+- **The record:** one `memory_decision` event in the turn's transcript: `outcome` (`kept`, `none`, `invalid`, `failed`, `writer_failed`, `writer_empty`, `write_failed`, `skipped_backoff`, `skipped_queue`), the decision, the decision model's id, `durationMs`, `usage`, `purpose: "memory_decision"` and whether structured output was used, and for a kept memory the writer's id, time, usage and `purpose: "memory_writer"` and the learned memory's id. It holds none of the models' prose. There is no usage ledger yet (#323), so the purpose is recorded here. The event is bookkeeping, so the recall index leaves it out, as it does `memory_recall_injected`.
+- `used_memory_ids` and `helped` are recorded in the event only. Ranking does not change in PR 1.
+
+### The writer and the file
+
+The writer gets `memoryWriterSystemPrompt(kind)`: one to three plain sentences, under 400 characters, neutral third person about the owner, or first person ("I should ...") for a correction or lesson, only what the turn says, no secrets, no headings, lists, code or front matter. Its answer is cleaned (`cleanLearnedMemoryText`: fences and heading or list marks out, one paragraph, secrets masked with the recall indexer's `redactSecrets`, at most 600 characters) and written as `<memoryDir>/learned/YYYY/MM/<id>.md` (0600), where `<id>` is the UTC creation time to the millisecond and 8 random hex digits (`20261205T140233123Z-1a2b3c4d`; one process never gives two the same millisecond, so ids sort as written). The frontmatter: `learned: true`, `name`, `description` (the first 120 characters, for the title), `kind`, `lesson` (true for correction and lesson), `importance`, `created`, `conversation` (the Console's conversation id, else the session key), `session_key`, `agent`, `run_id`, `turn_ids` (the owner's message and the reply), `source_message_ids`, `why` (the decision as JSON), `decision_model` and `writer_model`. Every value is one line. The file is then indexed at once through `indexSqliteMemorySources`, the one entry point.
+
+### Scope and safety
+
+- A learned memory carries what the owner's own chats said, so it follows the owner's transcripts' audience rule, not that of ordinary memory files (which a tenant run's recall can still reach, #71). Discovery gives a file marked `learned: true` the id `learned:<path>` in place of `memory:<path>`, and a query that leaves out the owner's chat transcripts (a scoped query, or one with `excludeOwnerTranscripts`) leaves out `learned:` sources too: in the sqlite index's filters, before ranking, and in `recallMindStoneMemory` for any other provider.
+- Owner memory comes from owner turns only; Console users, connector strangers and tenants never write into it, and PR 1 makes no decision on a tenant or scoped run at all.
+- Nothing secret is written: the decision and the writer are sent masked text, and the note is masked again as it is written.
+
+### What I learned and undo
+
+`listLearnedMemories` reads `learned/YYYY/MM/` (numeric folders only, files named by a valid id and marked `learned: true`), newest first by id, a page at a time. `undoLearnedMemory` accepts only a valid id, which names the file exactly (no path from the caller), and moves the file to `learned/.undone/YYYY/MM/<id>.md`, which discovery skips, so the record is kept. The gateway then removes its source from the index through `indexSqliteMemorySources({ removedFiles })` (only a path that no longer exists, never a transcript's), in the same request; if that fails the file is put back and the undo is refused, so the list and recall always agree. A rebuild drops it too, since discovery no longer finds it. The routes are `GET /admin/memory/learned` and `POST /admin/memory/learned/<id>/undo` ([API reference](../gateway/API_REFERENCE.md)).
+
+### Doctor
+
+`memory.learning`: off and why (the switch, no decision model, memory files not discovered), or on with the decision model and writer; `mindstone doctor` (15 s) and the Console's `GET /admin/doctor` (within its probe cap) also run the provider Test against exactly the decision model and say whether it answered. A route other than `pi-session` is a warning, since learning runs on that route only.

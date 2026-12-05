@@ -12,6 +12,7 @@ import type {
 import { rankMemoryHitsWithScri } from "./scri-ranking.js";
 import { logRecallUsage } from "./recall-usage.js";
 import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
+import { isLearnedMemoryId } from "./file-memory.js";
 
 export type MemoryRecallInput = {
   agentId: string;
@@ -291,6 +292,12 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
   });
   const scopeRejected: Array<{ id: string; chunkId: string; reason: string }> = [];
   const scopedHits = rawHits.filter((hit) => {
+    // A learned memory is what the owner's chats said (#317 phase 2): a turn kept from those is kept
+    // from it too, whichever provider found it (the sqlite index leaves it out already).
+    if (input.excludeOwnerTranscripts && (isLearnedMemoryId(hit.id) || isLearnedMemoryId(hit.sourceId))) {
+      scopeRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "owner_only" });
+      return false;
+    }
     const documentScope = hit.metadata?.scope as Record<string, unknown> | undefined;
     if (scopeMatchesRecallFilter(documentScope, input.scope)) return true;
     scopeRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "scope_mismatch" });

@@ -255,6 +255,17 @@ function providerSecretRedactor(auth: { apiKey?: unknown; headers?: Record<strin
   return (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
 }
 
+/** A background model (#317 phase 2) that isn't registered: the call is never made with another model. */
+export class BackgroundModelMissingError extends Error {
+  constructor(model: string) {
+    super(`${model.slice(0, 200)} isn't a registered model`);
+    this.name = "BackgroundModelMissingError";
+  }
+}
+
+/** Models whose provider refused response_format json_schema: asked in the prompt only from then on. */
+const STRUCTURED_OUTPUT_REFUSED = new Set<string>();
+
 /** The provider Test's output limit: room for a reasoning model to think before it answers (#303). */
 const TEST_MAX_TOKENS = 1024;
 
@@ -426,6 +437,75 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", stop);
     }
+  }
+
+  /**
+   * One answer from exactly the named model (provider/model), never a fallback (#317 phase 2): the
+   * background decision model and writer. A model that isn't registered throws BackgroundModelMissingError,
+   * so a missing model is a failure the caller backs off from, not a silent call to the chat model.
+   * With `jsonSchema`, a model on the OpenAI chat-completions API is asked for structured output
+   * (response_format json_schema, strict); a provider that refuses it is asked once more without
+   * it, and not asked with it again while the gateway runs. Every other API is asked in the
+   * prompt only, so the caller always validates the answer itself. No retries otherwise: Pi's
+   * OpenAI client is called with maxRetries 0.
+   */
+  async completeExact(input: {
+    model: string;
+    system: string;
+    user: string;
+    maxTokens: number;
+    timeoutMs: number;
+    jsonSchema?: { name: string; schema: Record<string, unknown> };
+  }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"]; structured: boolean }> {
+    const { runtime, registry } = await this.#load();
+    const slash = input.model.indexOf("/");
+    const piModel = slash > 0 ? registry.find(input.model.slice(0, slash), input.model.slice(slash + 1)) : undefined;
+    if (!piModel) throw new BackgroundModelMissingError(input.model);
+    const auth = await registry.getApiKeyAndHeaders(piModel);
+    if (!auth.ok) throw new Error(auth.error);
+    const redact = providerSecretRedactor(auth);
+    const id = `${piModel.provider}/${piModel.id}`;
+    const call = async (structured: boolean) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+      try {
+        const assistant = await runtime.completeSimple(piModel, {
+          systemPrompt: input.system,
+          messages: [{ role: "user", content: input.user, timestamp: Date.now() }],
+          tools: [],
+        }, {
+          signal: controller.signal,
+          maxTokens: input.maxTokens,
+          ...(structured && input.jsonSchema
+            ? {
+                onPayload: (payload: unknown) => payload && typeof payload === "object"
+                  ? { ...(payload as Record<string, unknown>), response_format: { type: "json_schema", json_schema: { name: input.jsonSchema!.name, strict: true, schema: input.jsonSchema!.schema } } }
+                  : undefined,
+              }
+            : {}),
+        });
+        const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
+        if (record.stopReason === "error" || record.stopReason === "aborted") {
+          const why = controller.signal.aborted ? `no answer within ${Math.round(input.timeoutMs / 1000)} s` : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
+          return { ok: false as const, error: redact(why).slice(0, 300), timedOut: controller.signal.aborted };
+        }
+        return { ok: true as const, text: textFromAssistantMessage(assistant), usage: usageFromAssistantMessage(assistant) };
+      } catch (error) {
+        return { ok: false as const, error: controller.signal.aborted ? `no answer within ${Math.round(input.timeoutMs / 1000)} s` : redact(error instanceof Error ? error.message : String(error)).slice(0, 300), timedOut: controller.signal.aborted };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const structured = Boolean(input.jsonSchema) && piModel.api === "openai-completions" && !STRUCTURED_OUTPUT_REFUSED.has(id);
+    let answer = await call(structured);
+    if (!answer.ok && structured && !answer.timedOut && /response_format|json_schema|structured|schema/i.test(answer.error)) {
+      STRUCTURED_OUTPUT_REFUSED.add(id);
+      console.warn(`[mindstone] ${id} refused structured output; asking without it, and in the prompt only from now on`);
+      answer = await call(false);
+      if (answer.ok) return { text: answer.text, model: id, usage: answer.usage, structured: false };
+    }
+    if (!answer.ok) throw new Error(answer.error);
+    return { text: answer.text, model: id, usage: answer.usage, structured };
   }
 
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {

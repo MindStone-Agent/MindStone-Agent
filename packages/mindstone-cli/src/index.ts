@@ -96,7 +96,7 @@ import {
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
 } from "@mindstone-agent/core";
-import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents } from "@mindstone-agent/gateway";
+import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
 
 type Command = "chat" | "tui" | "config" | "onboard" | "reset" | "auth" | "gateway" | "identity" | "persona" | "skill" | "kb" | "packs" | "channels" | "approvals" | "calendar" | "status" | "doctor" | "memory" | "help";
@@ -2264,6 +2264,8 @@ async function main(): Promise<void> {
     const embeddingProbe = loaded.config?.memory?.embeddingProvider
       ? await probeMemoryEmbeddingProvider(loaded.config)
       : undefined;
+    // The background decision model (#317 phase 2): the Console's provider Test, against exactly that model.
+    const learningProbe = await probeLearningDecisionModel(loaded.config, { agentDir: loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir, timeoutMs: 15_000 });
     const report = getMindStoneDoctorReport({
       providerDiscovery: {
         providerCount: discovery.providers.length,
@@ -2271,6 +2273,7 @@ async function main(): Promise<void> {
         error: discovery.error,
       },
       embeddingProbe,
+      learningProbe,
     });
     printDoctor(report);
     if (!report.ok) process.exitCode = 1;
