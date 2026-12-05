@@ -207,6 +207,13 @@ if (!nonOwnerChildEntry) fail("8: the non-owner's child session is not inside th
 setDelegation(undefined);
 setConfig((c) => { delete c.routing.nonOwnerAgents; });
 
+// A delegation.agents that isn't a list of names allows only default: it fails closed.
+setDelegation({ agents: "helper" });
+fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
+await chat("admin", "d8m", "P-ONE");
+if (asked("C-ECHO please answer").length) fail("8: a malformed delegation.agents let the owner reach helper");
+setDelegation(undefined);
+
 // 9. noExtensions.
 setConfig((c) => { c.routing.pi.noExtensions = true; });
 fs.writeFileSync(process.env.STUB_OPENAI_RECORD, "");
