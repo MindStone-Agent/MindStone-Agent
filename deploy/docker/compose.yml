@@ -56,6 +56,8 @@ services:
       # The sandbox (#218): used only when sandbox.enabled is true in the gateway's config.
       MINDSTONE_SANDBOX_URL: http://sandbox:8080
       MINDSTONE_SANDBOX_TOKEN_FILE: /home/node/.mindstone-sandbox/token
+      # The sandbox's egress allow-list (#220), written from sandbox.egress.allow for the egress proxy.
+      MINDSTONE_EGRESS_ALLOW_FILE: /home/node/.mindstone-egress/allow.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # The DNS search domain is pinned: the host's search domain is never added to the stack's
@@ -70,6 +72,8 @@ services:
       - pi-sessions:/home/node/.pi-sessions
       # The sandbox's token, written by the entrypoint; the sandbox mounts it read-only.
       - sandbox-token:/home/node/.mindstone-sandbox
+      # The egress allow-list (#220): written here, read (read-only) by the egress proxy.
+      - egress-config:/home/node/.mindstone-egress
     # Loopback only, for the CLI and checks on this machine. The Console reaches
     # the gateway over the stack's own network.
     ports:
@@ -106,8 +110,44 @@ services:
       - /tmp:size=512m,mode=1777
       - /workspace:size=${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=1000,gid=1000,mode=0755
     networks: [sandbox]
+    environment:
+      # Commands are told to use the egress proxy (#220), which lets through only sandbox.egress.allow.
+      MINDSTONE_SANDBOX_EGRESS_PROXY: http://egress:3128
     volumes:
       - sandbox-token:/run/mindstone-sandbox:ro
+
+  # The sandbox's egress proxy (#220): its only way out. It lets HTTPS tunnels (port 443) and plain
+  # HTTP (port 80) through to the names on sandbox.egress.allow and nothing else: no address, no other
+  # port, no name that resolves to a private, loopback, link-local or reserved address (the stack's
+  # containers, the host, cloud metadata). Empty list, nothing gets out. One JSON line per decision on
+  # its log (docker compose logs egress). It sits on the internal `sandbox` network, where the sandbox
+  # reaches it, and on `outbound`, which has a route out; the sandbox is never on `outbound`. An
+  # enterprise proxy to go through: MINDSTONE_EGRESS_UPSTREAM=http://host:port in .env. Names are
+  # still resolved here and refused on a private answer, and the upstream is asked for the address
+  # checked here, not the name.
+  egress:
+    build:
+      context: ${MINDSTONE_BUILD_CONTEXT:-https://github.com/MindStone-Agent/MindStone-Agent.git#${MINDSTONE_REF:-main}}
+      dockerfile: sandbox/egress/Dockerfile
+    init: true
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: 0.5
+    environment:
+      MINDSTONE_EGRESS_UPSTREAM: ${MINDSTONE_EGRESS_UPSTREAM:-}
+      # 1: hand the upstream the name instead of the checked address (for one that filters by name).
+      MINDSTONE_EGRESS_UPSTREAM_NAMES: ${MINDSTONE_EGRESS_UPSTREAM_NAMES:-}
+    # Names are looked up as given, never with the host's search domain appended.
+    dns_search: ["."]
+    networks: [sandbox, outbound]
+    volumes:
+      - egress-config:/run/mindstone-egress:ro
 
   console:
     build:
@@ -202,9 +242,12 @@ networks:
   # The gateway and the sandbox only. Internal: the sandbox has no route to the internet or the host.
   sandbox:
     internal: true
+  # The egress proxy's way out (#220). Only the egress proxy is on it.
+  outbound:
 
 volumes:
   sandbox-token:
+  egress-config:
   gateway-runtime:
   pi-agent:
   pi-sessions:

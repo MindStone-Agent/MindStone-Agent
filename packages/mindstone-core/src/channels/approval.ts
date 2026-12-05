@@ -8,6 +8,7 @@ import { withFileLock } from "./file-lock.js";
 import { parsePersonaProposal, PERSONA_TEXT_INVISIBLE, STACKED_MARKS, type PersonaComponentCatalog, type PersonaProposalPayload } from "../persona/create.js";
 import { validateWorkflowDefinition, WORKFLOW_ID, type WorkflowDefinitionInput } from "../workflow/validate.js";
 import { builtinMindStoneSkills } from "../skills/artifacts.js";
+import { egressCardSentence, egressProposalRefusal, normalEgressHost } from "../security/egress-allow.js";
 
 /**
  * Durable proposed-action store (issue #21, designed to be absorbed by the
@@ -29,7 +30,8 @@ export type ProposedActionKind =
   | "persona_create"
   | "skill_install"
   | "workflow_create"
-  | "persona_kb_create";
+  | "persona_kb_create"
+  | "sandbox_egress";
 
 export type ProposedActionStatus = "pending" | "approved" | "rejected";
 
@@ -99,6 +101,19 @@ export type PersonaKnowledgebasePayload = {
   sources: Array<{ name: string; text: string }>;
 };
 
+/**
+ * A domain the agent asks its sandbox to reach (#220): one exact name, never a wildcard or an
+ * address. Approving it adds the name to `sandbox.egress.allow`, which the egress proxy reads.
+ */
+export type SandboxEgressPayload = {
+  domain: string;
+  /** Why the agent needs it, in a line, shown on the card. */
+  reason: string;
+};
+
+/** A network proposal's reason, at most this long; and pending network proposals per agent at once (#220). */
+export const SANDBOX_EGRESS_PROPOSAL_LIMITS = { reason: 300, pending: 5 } as const;
+
 /** How much one persona proposal may bring (#125). */
 export const PERSONA_COMPONENT_LIMITS = {
   listed: 12,
@@ -133,6 +148,8 @@ export type ProposedAction = {
   mutation?: ConnectorMutationPayload;
   /** persona_create: the persona the agent proposed for itself (#105). */
   persona?: PersonaProposalPayload;
+  /** sandbox_egress: the domain the sandbox may reach once approved (#220). */
+  egress?: SandboxEgressPayload;
   /** skill_install: the skill to draft and install on approval (#104). */
   skill?: SkillInstallPayload;
   /** persona_create: the existing components the persona lists (#125). */
@@ -629,7 +646,7 @@ export function parsePersonaComponents(value: unknown): ParsedPersonaComponents 
 export const MAX_PENDING_PERSONAS = 3;
 
 /** The proposal kinds, in one place: every fence pattern below is built from it. */
-const PROPOSAL_KINDS = "memory|calendar|persona|skill";
+const PROPOSAL_KINDS = "memory|calendar|persona|skill|network";
 const PROPOSAL_INFO = new RegExp(`^mindstone-(${PROPOSAL_KINDS})-proposal$`);
 const PROPOSAL_INLINE_OPENER = new RegExp(`^(.*?\\S)[ \\t]*(\`\`\`mindstone-(?:${PROPOSAL_KINDS})-proposal[ \\t]*\\r?)$`);
 
@@ -960,7 +977,30 @@ export type ExtractedActionProposals = {
   personaProposalError?: string;
   /** At most one proposed skill per reply (#104). */
   skill?: SkillInstallPayload;
+  /** At most one proposed network domain per reply (#220). */
+  egress?: SandboxEgressPayload;
+  egressBlocksDropped?: number;
+  egressProposalError?: string;
 };
+
+/**
+ * A network proposal's fields (#220), or why they don't hold up. The domain is normalised the way
+ * the egress proxy compares names: an address, a single name or a wildcard is never proposed.
+ */
+function parseEgressProposal(parsed: unknown): SandboxEgressPayload | string {
+  const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  const raw = typeof record.domain === "string" ? record.domain : "";
+  if (raw.trim().startsWith("*")) return "only an exact domain name can be proposed, not a wildcard";
+  const domain = normalEgressHost(raw);
+  if (!domain) return "its domain isn't a domain name (an address, a single name or a name with other characters can't be proposed)";
+  const local = egressProposalRefusal(domain);
+  if (local) return local;
+  const reason = typeof record.reason === "string" ? record.reason.trim() : "";
+  if (!reason || reason.length > SANDBOX_EGRESS_PROPOSAL_LIMITS.reason || /[\r\n]/.test(reason) || PROPOSAL_UNSAFE_NAME.test(reason) || hasUnsafeText(reason)) {
+    return `its reason must be one line of at most ${SANDBOX_EGRESS_PROPOSAL_LIMITS.reason} characters, with no hidden or direction characters`;
+  }
+  return { domain, reason };
+}
 
 export function extractActionProposals(
   replyText: string,
@@ -983,6 +1023,9 @@ export function extractActionProposals(
   let skillBlocks = 0;
   let skillProposalError: string | undefined;
   let skill: SkillInstallPayload | undefined;
+  let egressBlocks = 0;
+  let egress: SandboxEgressPayload | undefined;
+  let egressProposalError: string | undefined;
   const split = splitProposalBlocks(replyText);
   const seenBlocks = options.repeatedBlocksOnce ? new Set<string>() : undefined;
   for (const { kind: fenceKind, body } of split.blocks) {
@@ -994,6 +1037,7 @@ export function extractActionProposals(
     // Counted once each, whatever happens while reading it (#125 review).
     if (fenceKind === "persona") personaBlocks += 1;
     if (fenceKind === "skill") skillBlocks += 1;
+    if (fenceKind === "network") egressBlocks += 1;
     try {
       const parsed = JSON.parse(body);
       if (fenceKind === "memory") {
@@ -1015,6 +1059,12 @@ export function extractActionProposals(
             personaProposalError ??= "its id, name, voice, working style or boundaries don't hold up (see their limits)";
           }
         }
+      } else if (fenceKind === "network") {
+        if (!egress) {
+          const read = parseEgressProposal(parsed);
+          if (typeof read === "string") egressProposalError ??= read;
+          else egress = read;
+        }
       } else if (fenceKind === "skill") {
         if (!skill) {
           skill = parseSkillProposal(parsed);
@@ -1035,6 +1085,7 @@ export function extractActionProposals(
       // a persona's is said in the reply (#125 review)
       if (fenceKind === "persona" && !persona) personaProposalError ??= "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "skill" && !skill) skillProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "network" && !egress) egressProposalError ??= "its block isn't valid JSON, or couldn't be read";
     }
   }
   return {
@@ -1046,6 +1097,8 @@ export function extractActionProposals(
     ...(persona ? { personaBlocksDropped: personaBlocks - 1 } : { personaProposalError }),
     skill,
     ...(skill ? { skillBlocksDropped: skillBlocks - 1 } : skillBlocks ? { skillProposalError } : {}),
+    egress,
+    ...(egress ? { egressBlocksDropped: egressBlocks - 1 } : egressBlocks ? { egressProposalError } : {}),
   };
 }
 
@@ -1119,6 +1172,14 @@ export function applyActionProposalDiscipline(params: {
    */
   allowSkill?: boolean;
   /**
+   * Network proposals (#220) are the owner's, on a turn whose tools run in the sandbox: approving
+   * one lets the sandbox reach a domain. Any other reply never proposes one; the block is still
+   * stripped from it.
+   */
+  allowNetwork?: boolean;
+  /** The domains the sandbox may already reach (`sandbox.egress.allow`), so one already there isn't proposed again. */
+  egressAllowed?: () => readonly string[];
+  /**
    * What this install has (#160): a persona proposal that names anything else
    * is dropped in the turn, and the reply says which id, so the agent can
    * propose again rather than leave a card that can only be rejected.
@@ -1173,6 +1234,21 @@ export function applyActionProposalDiscipline(params: {
   // dropped: approving one would replace what was reviewed on the other (#125 review).
   const skillClash = Boolean(persona && extracted.skill && components?.skills.some((item) => item.id === extracted.skill!.id));
   const skill = params.allowSkill && !skillClash ? extracted.skill : undefined;
+  // A network proposal (#220): dropped, and said, when the domain is already allowed, is already
+  // waiting, or too many are waiting. An allow-list entry is matched as the proxy matches it.
+  const egressWanted = params.allowNetwork ? extracted.egress : undefined;
+  const egressAllowedNow = (domain: string) => (params.egressAllowed?.() ?? []).some((entry) => entry === domain || (entry.startsWith("*.") && domain.endsWith(entry.slice(1))));
+  const pendingEgress = pending.filter((action) => action.kind === "sandbox_egress" && mine(action));
+  const egressDrop = !egressWanted
+    ? undefined
+    : egressAllowedNow(egressWanted.domain)
+      ? `the sandbox can already reach ${egressWanted.domain}`
+      : pendingEgress.some((action) => action.egress?.domain === egressWanted.domain)
+        ? `${egressWanted.domain} is already waiting for the owner's approval`
+        : pendingEgress.length >= SANDBOX_EGRESS_PROPOSAL_LIMITS.pending
+          ? "too many network proposals are already waiting on the Approvals page; approve or reject those first"
+          : undefined;
+  const egress = egressWanted && !egressDrop ? egressWanted : undefined;
   // A dropped proposal is said, not swallowed: the owner reads why in the reply.
   const refused = params.allowPersona
     ? extracted.personaProposalError ?? (unknownComponent ? `${unknownComponent}; list only the ids your instructions give for this install, or leave the list out` : undefined)
@@ -1190,6 +1266,9 @@ export function applyActionProposalDiscipline(params: {
       : "",
     params.allowSkill && extracted.skillProposalError ? `(The skill proposal wasn't saved, and nothing was put up for approval: ${extracted.skillProposalError}.)` : "",
     params.allowSkill && !skillClash && (extracted.skillBlocksDropped ?? 0) > 0 ? `(Only one skill proposal per reply is put up for approval; ${extracted.skillBlocksDropped} other skill block(s) were dropped.)` : "",
+    egressDrop ? `(The network proposal wasn't saved: ${egressDrop}.)` : "",
+    params.allowNetwork && extracted.egressProposalError ? `(The network proposal wasn't saved, and nothing was put up for approval: ${extracted.egressProposalError}.)` : "",
+    params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? `(Only one network proposal per reply is put up for approval; ${extracted.egressBlocksDropped} other network block(s) were dropped.)` : "",
   ].filter(Boolean).join("\n\n");
   // Every drop is in the transcript too, not only in the reply (#125 review).
   const drops: Array<{ reason: string; text: string }> = [
@@ -1199,6 +1278,9 @@ export function applyActionProposalDiscipline(params: {
     ...(skillClash && params.allowSkill ? [{ reason: "skill_id_clash", text: "skill proposal dropped: the persona brings a skill with the same id" }] : []),
     ...(params.allowSkill && extracted.skillProposalError ? [{ reason: "invalid_skill_proposal", text: `skill proposal dropped: ${extracted.skillProposalError}` }] : []),
     ...(params.allowSkill && (extracted.skillBlocksDropped ?? 0) > 0 ? [{ reason: "extra_skill_blocks", text: `${extracted.skillBlocksDropped} other skill block(s) dropped: one per reply` }] : []),
+    ...(egressDrop ? [{ reason: "network_not_needed_or_capped", text: `network proposal dropped: ${egressDrop}` }] : []),
+    ...(params.allowNetwork && extracted.egressProposalError ? [{ reason: "invalid_network_proposal", text: `network proposal dropped: ${extracted.egressProposalError}` }] : []),
+    ...(params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? [{ reason: "extra_network_blocks", text: `${extracted.egressBlocksDropped} other network block(s) dropped: one per reply` }] : []),
   ];
   const cappedEvents = params.sessionKey
     ? drops.map((drop) => appendTranscriptEntry({
@@ -1208,10 +1290,10 @@ export function applyActionProposalDiscipline(params: {
         text: drop.text,
         source: params.source,
         runId: params.runId,
-        metadata: { event: /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
+        metadata: { event: /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
       }))
     : [];
-  if (!extracted.memory && !extracted.mutations.length && !persona && !skill) {
+  if (!extracted.memory && !extracted.mutations.length && !persona && !skill && !egress) {
     return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
   }
   const approvals = store;
@@ -1286,6 +1368,19 @@ export function applyActionProposalDiscipline(params: {
           skill,
         })]
       : []),
+    ...(egress
+      ? [approvals.propose({
+          kind: "sandbox_egress" as const,
+          connectorId: params.origin,
+          sessionKey: params.sessionKey,
+          agentId: params.agentId,
+          createdAt: new Date().toISOString(),
+          // The reason is the model's text: it is on the card's detail, labelled as the agent's, and
+          // never in the summary, which the list, the audit and the transcript events carry.
+          summary: egressCardSentence(egress.domain),
+          egress,
+        })]
+      : []),
     ...extracted.mutations.map((mutation) =>
       approvals.propose({
         kind: "connector_mutation" as const,
@@ -1307,7 +1402,7 @@ export function applyActionProposalDiscipline(params: {
           text: `approval proposed: ${proposal.kind} ${proposal.id} (${proposal.summary})`,
           source: params.source,
           runId: params.runId,
-          metadata: { event: "approval_proposed", approvalId: proposal.id, kind: proposal.kind, origin: params.origin },
+          metadata: { event: "approval_proposed", approvalId: proposal.id, kind: proposal.kind, origin: params.origin, ...(proposal.egress ? { domain: proposal.egress.domain } : {}) },
         }),
       )
     : [];

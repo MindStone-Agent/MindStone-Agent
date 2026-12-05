@@ -11,6 +11,7 @@ import { isRealDirectory, personaKnowledgebasesDir } from "../persona/components
 import { loadMindStonePersona } from "../persona/load.js";
 import { builtinMindStoneSkills, discoverMindStoneSkills } from "../skills/artifacts.js";
 import { validateWorkflowDefinition, writeWorkflowDefinition, WorkflowWriteError } from "../workflow/validate.js";
+import { changeSandboxEgressDomain, egressProposalRefusal, normalEgressHost, sandboxEgressAllowList } from "../security/egress-allow.js";
 
 /**
  * Approving and rejecting proposed actions, shared by `mindstone approvals`
@@ -34,7 +35,8 @@ export class ApprovalActionError extends Error {
       | "memory_exists" | "unsafe_path" | "no_payload" | "no_personas_dir" | "persona_exists" | "persona_referenced"
       | "no_persona_references" | "no_skills_dir" | "skill_exists" | "invalid_skill" | "install_failed"
       | "persona_pending" | "unknown_component" | "workflow_exists" | "workflow_referenced" | "invalid_workflow"
-      | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing",
+      | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing"
+      | "unsafe_domain" | "no_config" | "config_unwritable" | "config_undo_failed" | "already_allowed",
     readonly status: number,
     /** For callers outside this host (the Console): the same refusal without host paths or CLI hints. */
     readonly publicMessage: string = message,
@@ -196,6 +198,7 @@ export type ApproveResult =
   | { outcome: "approved"; kind: "connector_mutation"; connectorId: string }
   | { outcome: "approved"; kind: "memory_write"; memoryFile: string }
   | { outcome: "approved"; kind: "persona_create"; personaId: string }
+  | { outcome: "approved"; kind: "sandbox_egress"; domain: string; added: boolean }
   /** `persona`: for a persona's skill (#125), whether it joined the persona and how. */
   | { outcome: "approved"; kind: "skill_install"; skillId: string; persona?: { id: string; listed: boolean; note: string } }
   | { outcome: "approved"; kind: "workflow_create"; workflowId: string; personaId: string; listed: boolean; note: string }
@@ -203,6 +206,15 @@ export type ApproveResult =
   | { outcome: "approved"; kind: "persona_kb_create"; personaId: string; kbId: string; kbRoot: string; listed?: false; note?: string }
   | { outcome: "requeued"; kind: "connector_send" | "connector_mutation"; connectorId: string }
   | { outcome: "already_queued"; kind: "connector_send" | "connector_mutation"; connectorId: string };
+
+/** `sandbox.egress.allow` as the config file has it now, normalised; empty when the file can't be read (the write then refuses). */
+function loadEgressAllow(configPath: string): string[] {
+  try {
+    return sandboxEgressAllowList(JSON.parse(readFileSync(configPath, "utf8"))).allow;
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Approve the action `checkApprovable` returned (after any confirmation).
@@ -233,6 +245,8 @@ export function approveProposedAction(
     knowledgebasesDir?: string;
     /** #125: workflow ids the config runs or a persona lists; creating one of them is refused. */
     referencedWorkflowIds?: ReadonlySet<string>;
+    /** sandbox_egress (#220): the config file whose `sandbox.egress.allow` an approved domain joins. */
+    configPath?: string;
   },
 ): ApproveResult {
   const { action, repair } = check;
@@ -502,6 +516,48 @@ export function approveProposedAction(
     const unused = personaLoads ? undefined : "the persona doesn't load, so this knowledge base isn't used until the persona is fixed";
     options.onDecision?.(action, "approved", `private knowledge base written: ${kb.id} (persona ${kb.personaId}); ingest follows${unused ? ` (${unused})` : ""}`);
     return { outcome: "approved", kind: "persona_kb_create", personaId: kb.personaId, kbId: kb.id, kbRoot, ...(unused ? { listed: false, note: unused } : {}) };
+  }
+  if (action.kind === "sandbox_egress" && action.egress) {
+    // Checked again on approve, for a card written before the rules or edited by hand.
+    const domain = normalEgressHost(action.egress.domain);
+    const local = domain ? egressProposalRefusal(domain) : undefined;
+    if (!domain || domain !== action.egress.domain || local) {
+      throw new ApprovalActionError(`${local ?? `${JSON.stringify(summaryText(action.egress.domain))} is not a domain name the sandbox can be allowed to reach`}; reject this proposal`, "unsafe_domain", 422);
+    }
+    if (!options.configPath) throw new ApprovalActionError("approving a network proposal needs the config file", "no_config", 422);
+    // Already reachable (added since it was proposed, exactly or by a wildcard): nothing to approve.
+    const current = loadEgressAllow(options.configPath);
+    if (current.some((entry) => entry === domain || (entry.startsWith("*.") && domain.endsWith(entry.slice(1))))) {
+      throw new ApprovalActionError(`the sandbox can already reach ${domain} (sandbox.egress.allow lists it); reject this proposal`, "already_allowed", 409);
+    }
+    // Written before the decision, and taken out again if the decision can't be recorded, so an
+    // approval never exists without its domain and a refused one leaves nothing behind.
+    let added: boolean;
+    try {
+      added = changeSandboxEgressDomain(options.configPath, domain, "add").changed;
+    } catch (error) {
+      throw new ApprovalActionError(`${error instanceof Error ? error.message : String(error)}; the proposal is still pending`, "config_unwritable", 409);
+    }
+    try {
+      decideOrRefuse(store, action.id, { status: "approved", decidedBy: options.decidedBy, now: now() });
+    } catch (error) {
+      // Taken out again only if this card didn't end up approved anyway: another approve of the same
+      // card (the CLI and the Console at once) that recorded its decision relies on the domain.
+      if (added && store.get(action.id)?.status !== "approved") {
+        try {
+          changeSandboxEgressDomain(options.configPath, domain, "remove");
+        } catch (undoError) {
+          throw new ApprovalActionError(
+            `${error instanceof Error ? error.message : String(error)}; ${domain} was added to sandbox.egress.allow and taking it out again failed (${undoError instanceof Error ? undoError.message : String(undoError)}): remove it from the config by hand`,
+            "config_undo_failed",
+            409,
+          );
+        }
+      }
+      throw error;
+    }
+    options.onDecision?.(action, "approved", added ? `the sandbox may now reach ${domain} (added to sandbox.egress.allow)` : `the sandbox could already reach ${domain}; nothing was added`);
+    return { outcome: "approved", kind: "sandbox_egress", domain, added };
   }
   if (action.kind === "persona_create" && action.persona) {
     // Written before the decision, so a refused decision leaves nothing

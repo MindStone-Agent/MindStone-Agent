@@ -34,6 +34,11 @@ export type PiSessionSandboxOptions = {
    * With it, the turn also gets a share_file tool.
    */
   shareFile?: (file: { path: string; stream: AsyncIterable<Uint8Array> }) => Promise<{ line: string; expiresAt: string }>;
+  /**
+   * The egress proxy (#220), when the stack has one: the domains the sandbox may reach now
+   * (`sandbox.egress.allow`). The tools are told so, and how to ask the owner for another.
+   */
+  egress?: { allow: string[]; /** False on a turn that can't propose (a scoped run): it isn't told how. */ canPropose?: boolean };
 };
 
 /** The largest sandbox file share_file takes (#219). It streams to disk, never held whole. */
@@ -252,6 +257,22 @@ export function createSandboxOperations(input: { url: string; token: string; com
 
 const SANDBOX_NOTE = "Runs in this conversation's sandbox: an isolated container with no network access, separate from the MindStone gateway. Files persist there between turns of this conversation.";
 
+/** Domains named in the network note at most (#220); a longer list is counted, not listed. */
+const EGRESS_NOTE_DOMAINS = 20;
+
+/** What the sandbox's tools are told about its network (#220). */
+function sandboxNote(egress: PiSessionSandboxOptions["egress"]): string {
+  if (!egress) return SANDBOX_NOTE;
+  const allow = egress.allow;
+  const listed = allow.length === 0
+    ? "none yet"
+    : allow.length <= EGRESS_NOTE_DOMAINS ? allow.join(", ") : `${allow.slice(0, EGRESS_NOTE_DOMAINS).join(", ")} and ${allow.length - EGRESS_NOTE_DOMAINS} more`;
+  return `Runs in this conversation's sandbox: an isolated container, separate from the MindStone gateway. Files persist there between turns of this conversation. Its only network access is HTTP and HTTPS, through a proxy, to the domains the owner has approved (now: ${listed}); anything else is refused with a message naming the domain.`;
+}
+
+/** How the bash tool asks the owner for a domain (#220): a proposal block at the end of the reply. */
+const EGRESS_PROPOSAL_NOTE = 'If a task needs a domain the sandbox can\'t reach (a package index, a download), ask the owner for it: tell them in a sentence which domain and why, then end your reply with one fenced block, with the closing ``` on its own line: ```mindstone-network-proposal\n{"domain":"pypi.org","reason":"install the packages for the report"}\n``` One exact domain per reply (a name, not an address or a wildcard). The block is taken out of your reply and waits for the owner\'s approval on the Approvals page; nothing changes until they approve it. Ask only for a domain the task needs.';
+
 /** Pi's tools for one turn, running in the sandbox, in the conversation's working folder. */
 export function createSandboxToolDefinitions(input: {
   factories: PiToolFactories;
@@ -264,6 +285,7 @@ export function createSandboxToolDefinitions(input: {
   const token = readSandboxToken(input.sandbox.tokenFile);
   const operations = createSandboxOperations({ url: input.sandbox.url, token, commandTimeoutSeconds: input.sandbox.commandTimeoutSeconds, fetchImpl: input.fetchImpl });
   const cwd = sandboxWorkdirForSession(input.sessionKey);
+  const note = sandboxNote(input.sandbox.egress);
   const make: Record<SandboxToolName, () => PiToolDefinition> = {
     // No PI_* session variables either: they describe the gateway's session.
     bash: () => input.factories.createBashToolDefinition(cwd, { operations: operations.bash, exposeSessionEnvironment: false }),
@@ -278,7 +300,7 @@ export function createSandboxToolDefinitions(input: {
     if (typeof execute !== "function") throw new Error(`sandbox: Pi's ${name} tool has no execute`);
     return {
       ...definition,
-      description: `${definition.description ?? ""} ${SANDBOX_NOTE} Working folder: ${cwd}.`.trim(),
+      description: `${definition.description ?? ""} ${note} Working folder: ${cwd}.${name === "bash" && input.sandbox.egress && input.sandbox.egress.canPropose !== false ? ` ${EGRESS_PROPOSAL_NOTE}` : ""}`.trim(),
       // Pi's tools resolve paths and run commands in `ctx.cwd || cwd`, and ctx.cwd is the gateway's
       // working directory. The sandbox's tools see the conversation's sandbox folder instead.
       execute: (toolCallId: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) =>

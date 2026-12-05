@@ -1,6 +1,6 @@
 # Sandboxed shell
 
-With the sandbox on, the agent's shell and file tools (Pi's `bash`, `read`, `write` and `edit`) run in a separate container, not in the gateway (#218). That container has no secrets, no network, a read-only root, no Linux capabilities and limits on memory, CPU and processes. It ships in the Docker stack (`deploy/docker/compose.yml`) and is **off until an admin turns it on**.
+With the sandbox on, the agent's shell and file tools (Pi's `bash`, `read`, `write` and `edit`) run in a separate container, not in the gateway (#218). That container has no secrets, a read-only root, no Linux capabilities and limits on memory, CPU and processes. Its only network is HTTP and HTTPS, through a proxy, to the domains the owner has approved (#220); with none approved, which is the default, it reaches nothing outside the stack. It ships in the Docker stack (`deploy/docker/compose.yml`) and is **off until an admin turns it on**.
 
 Without it, enabling built-in tools on gateway turns (`routing.pi.gatewayBuiltinTools`) runs them inside the gateway container. That container holds the Pi provider logins, MindStone's stored secrets and its config, and the commands inherit its environment.
 
@@ -29,7 +29,7 @@ Without it, enabling built-in tools on gateway turns (`routing.pi.gatewayBuiltin
 
 | | |
 |---|---|
-| Network | **Nothing outside the stack, and no other container but the gateway.** It sits only on the stack's `sandbox` network, which is `internal: true`: no route to the internet, the host or the Console and databases. Commands like `curl`, `git clone`, `pip install` and outside DNS lookups fail. The gateway is on that network too, so a command can reach the gateway's port. There it gets `/health` (which shows the gateway's runtime paths) and WebChat's page without a token; everything else needs the gateway token, which the sandbox doesn't have. Use Docker Engine 26.0, 25.0.5 or 23.0.11 or newer: older engines forward outside DNS queries from internal networks (CVE-2024-29018). |
+| Network | **Only the approved domains, through the egress proxy, and no other container but the gateway and the proxy.** It sits only on the stack's `sandbox` network, which is `internal: true`: no route to the internet, the host or the Console and databases. Its commands are given `HTTP_PROXY` and `HTTPS_PROXY` for the egress proxy, which lets through only the domains in `sandbox.egress.allow` (see [Letting it reach a domain](#letting-it-reach-a-domain)). Anything else, and every outside DNS lookup, fails. The gateway is on that network too, so a command can reach the gateway's port. There it gets `/health` (which shows the gateway's runtime paths) and WebChat's page without a token; everything else needs the gateway token, which the sandbox doesn't have. Use Docker Engine 26.0, 25.0.5 or 23.0.11 or newer: older engines forward outside DNS queries from internal networks (CVE-2024-29018). |
 | The gateway's files | **None.** Provider logins, stored secrets, config, memory and transcripts are in the gateway's volumes, which the sandbox doesn't mount. |
 | The gateway's environment | **None.** A command gets a fixed environment (`PATH`, `HOME=/workspace`, `LANG`, `TERM`, `TMPDIR`), not the gateway's or the exec server's. |
 | Writable paths | `/workspace` (1 GB, `MINDSTONE_SANDBOX_WORKSPACE_SIZE`) and `/tmp` (512 MB). Both are in memory, counted against the sandbox's memory limit, so a command can't fill the disk the rest of the stack writes to. The root is read-only. |
@@ -40,6 +40,27 @@ Without it, enabling built-in tools on gateway turns (`routing.pi.gatewayBuiltin
 The gateway reaches the sandbox's exec server (`sandbox/server.mjs`) at `http://sandbox:8080`. It authenticates with a token the gateway's entrypoint generates once into the `sandbox-token` volume, which the sandbox mounts read-only.
 - **Where these settings come from:** the address and the token file are read from the gateway's environment only (`MINDSTONE_SANDBOX_URL`, `MINDSTONE_SANDBOX_TOKEN_FILE`; the stack sets both), never from the config. A config setting could otherwise send any file the gateway can read to any address, as the token.
 - **What the token protects:** it keeps other containers out. The container itself is the isolation boundary. Commands run as the same user as the exec server, so a command can read the token, but all it opens is that same server.
+
+## Letting it reach a domain
+
+The sandbox reaches a domain only once the owner has approved it (#220). Out of the box the list is empty and nothing gets out.
+
+- **The agent asks.** When a task needs a domain it can't reach (a package index, a download), the agent tells the owner which domain and why, and ends its reply with a `mindstone-network-proposal` block. The block becomes a card on the Console's Approvals page. Only the owner's own turns with the sandbox and the egress proxy on can propose one (not App Engine runs), one domain per reply and at most 5 waiting per agent. A wildcard, an address, a single name (`localhost`), a name under `local`, `internal`, `home.arpa`, `localhost` or another local-only suffix, a domain already allowed, and one already waiting are not proposed, and the reply says why.
+- **The card** says what approving does, with the name in ASCII first and its Unicode form beside it when they differ, so a lookalike can't pass as the name it imitates: "Lets the sandbox connect to pypi.org over HTTP and HTTPS: only this exact host, not its subdomains." The agent's reason is shown on the card's detail as the agent's own text, never in the summary, the transcript events or the audit log. A web page the agent read can talk it into asking for a domain to send data to. The card is the guard, so read the domain, not only the reason.
+- **Approving** needs the advanced-settings permission, as editing `sandbox.*` in the config does. It is checked again at approve time: a domain that isn't a domain name, names a local network, or is already allowed is refused, and the card stays pending to be rejected. The domain is added to `sandbox.egress.allow` in the config and nothing else changes. Approved in the Console, the proxy has it at once. On the gateway host, `mindstone approvals approve <id>` does the same, and the gateway hands it to the proxy within a few seconds. Rejecting adds nothing.
+- **Removing a domain**, or adding one by hand, is a change to `sandbox.egress.allow` in the config editor (Settings, `sandbox` section). The proxy follows the change within a few seconds. An entry is an exact name (`pypi.org`) or a wildcard for the names under one (`*.pythonhosted.org`, not the name itself); only an admin can add a wildcard. A wildcard is broad: `*.amazonaws.com`, for example, takes in anyone's storage bucket.
+
+**What the proxy lets through**, and what it doesn't:
+
+- HTTPS tunnels to port 443 and plain HTTP to port 80, for the listed names. No other port, and no address in place of a name.
+- It resolves each name itself, refuses it if **any** of its addresses is private, loopback, link-local, carrier-grade NAT, multicast or otherwise reserved (IPv4 and IPv6, IPv4-mapped and NAT64 forms included), and connects to the address it checked. So an approved name that points at the stack, the host, the cloud metadata address or the office network is refused, even when the answer changes between lookups. It doesn't follow redirects: each one is a new request, checked again.
+- A refusal names the domain and how to ask for it; it never repeats the request's path or query.
+- At most 256 open connections, tunnels and plain HTTP together. Idle connections close after 2 minutes.
+- One JSON line per decision on its log: `docker compose logs egress`.
+- **Behind an enterprise proxy**, set `MINDSTONE_EGRESS_UPSTREAM=http://host:port` in the stack's `.env`. The egress proxy still resolves each name and refuses private answers. It then asks the enterprise proxy for the **address** it checked (`CONNECT 151.101.0.223:443`; for plain HTTP the address in the request line and the name in `Host`), so a name whose answer changes can't reach the office network through it. An enterprise proxy that only allows names will refuse addresses. For one like that, set `MINDSTONE_EGRESS_UPSTREAM_NAMES=1` as well: it then gets the name and resolves it again itself. That second lookup is outside this proxy's check, so the enterprise proxy must refuse internal addresses itself.
+- Names are looked up as given, never with the host's DNS search domain appended.
+
+The list reaches the proxy as a file: the gateway writes `{ "allow": [...] }` to the `egress-config` volume when it starts and whenever the config's list changes, and puts it back if anything else changes it. The proxy mounts it read-only and the sandbox doesn't mount it. A missing, empty or unreadable file lets nothing through.
 
 ## Files
 
@@ -74,7 +95,10 @@ To wipe every conversation's files: `docker compose restart sandbox`.
 
 ## Limits and what comes next
 
-- **Egress allowlist** (#220): a proxy with a domain allowlist, edited through approvals, so package installs can work.
+- **The egress proxy carries HTTP and HTTPS only.** `git` over SSH, other ports and raw TCP don't go out. Package managers and `git clone https://...` work through it.
+- **A name the proxy lets through can still carry data out** in what is sent to it, as any allowed site can. Approve only domains the work needs.
+- **"Only this exact host" is the name the sandbox asks the proxy for.** The proxy doesn't read the TLS handshake. On a CDN that still allows domain fronting, one approved name there can reach other sites on the same CDN.
+- **An approval on the gateway host** (`mindstone approvals approve`) writes the config atomically, but not under the gateway's own write lock. A Console settings save at the same moment can write back the config as it was before the approval. The card then says approved but the domain is missing (nothing extra gets out). Check `sandbox.egress.allow` and approve again.
 - **Files don't survive a restart of the sandbox.** A persistent, size-limited workspace needs a volume with a quota on the host. That's a follow-up; an unlimited volume would let one command fill the stack's disk.
 - **One sandbox per install, shared across the owner's conversations.** Per-conversation containers need something that can create containers. That will be a separate broker, never the gateway (#223, with the Azure Container Apps and AKS backends).
 - **Native installs** have no sandbox service. `MINDSTONE_SANDBOX_URL` and `MINDSTONE_SANDBOX_TOKEN_FILE` in the gateway's environment can point at a sandbox container you run yourself, but the stack is the supported setup. The address must be plain `http` to a host on a network the gateway's machine is attached to, other than its default route (`http://127.0.0.1:8080` for one on the same machine; `localhost` works too).
