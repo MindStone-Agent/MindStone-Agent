@@ -233,6 +233,7 @@ const db = new DatabaseSync(dbFile, { readOnly: true });
 const indexed = db.prepare("SELECT metadata_json, text FROM memory_chunks").all();
 if (!indexed.some((row) => String(row.text).includes("P-ONE-DONE"))) fail("10: control: the parent's turns were not indexed");
 if (indexed.some((row) => String(row.metadata_json).includes(":mindstone-delegate:") || String(row.text).includes("CHILD-ANSWER-OK"))) fail("10: a child session was indexed for recall");
+if (indexed.some((row) => String(row.text).includes("Delegated to helper"))) fail("10: the parent's delegated event, which quotes the task, was indexed for recall");
 // 11. Persona and skills: a child never has more than its parent.
 const data = `${root}/mindstone`;
 const write = (file, text) => { fs.mkdirSync(file.slice(0, file.lastIndexOf("/")), { recursive: true }); fs.writeFileSync(file, text); };
