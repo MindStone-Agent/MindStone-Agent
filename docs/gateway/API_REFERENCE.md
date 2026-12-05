@@ -315,6 +315,8 @@ Enabled when either `/v1/chat/completions` or `/v1/responses` is enabled.
 
 Returns an OpenAI-style model list derived from configured agents/default model, or `mindstone/default` when no agents are configured. With `routing.nonOwnerAgents` set, a request that carries a non-admin `x-mindstone-user-role` lists only the agents that role may name, their model ids, and `routing.defaultModel`. `mindstone/title` (conversation titles) and `mindstone/summary` (conversation summaries), both below, are not listed, so no model picker offers them.
 
+Each listed model carries `context_length` and `pricing` (`{ "prompt": "0", "completion": "0" }`), which an OpenAI-compatible client such as the Console uses as its token budget (#284). `context_length` is **room for the client to send**, not the model's context window: it is `1000000` for every model. The gateway keeps the whole conversation in its session and compacts it there, and from each request takes only the new turn, so a client never needs to trim or summarize for the model's sake. It has to be large because a client's count can be far above the model's: the Console counts any text over 4 KB at one token per byte, so a 145,000-character paste is 145,000 "tokens" to it (about 36,000 to the model). With a budget near the model's window the Console summarized the conversation and dropped that message. The request body is still capped at 32 MiB, and a single message too large for the model fails at the model, with its error shown. The Console reads these fields only for endpoints it fetches a token config for (mindstone-console #284 companion).
+
 ### `POST /v1/chat/completions`
 
 OpenAI chat-completions-compatible endpoint, answered as JSON or, with `stream: true`, as server-sent events.
