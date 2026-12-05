@@ -388,7 +388,15 @@ export type PrivateKnowledgebaseSources = {
 };
 
 export function listPrivateKnowledgebaseSources(personaDir: string, kbId: string): PrivateKnowledgebaseSources {
-  const dir = privateKnowledgebaseDir(personaDir, kbId);
+  return knowledgebaseSourcesAt(privateKnowledgebaseDir(personaDir, kbId));
+}
+
+/**
+ * The sources of the knowledge base in the folder `dir`: its markdown files
+ * directly under `sources/`, by name, and the URL sources its `kb.json`
+ * declares. The caller has checked the folder.
+ */
+export function knowledgebaseSourcesAt(dir: string): PrivateKnowledgebaseSources {
   const sourcesDir = join(dir, "sources");
   const text = existsSync(sourcesDir)
     ? readdirSync(sourcesDir, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(".md")).map((entry) => entry.name.slice(0, -3)).sort()
@@ -397,6 +405,16 @@ export function listPrivateKnowledgebaseSources(personaDir: string, kbId: string
     .filter((source) => source.type === "url" && source.url)
     .map((source) => ({ id: source.id, url: source.url!, ...(source.refreshMs ? { refreshMs: source.refreshMs } : {}) }));
   return { text, urls };
+}
+
+/**
+ * Where a persona's private KB is (#279): `dir`, in the persona's own
+ * `knowledgebases` folder `root`. Refused as every private KB route refuses:
+ * no such KB (404), or one that is not the persona's own files (422).
+ */
+export function privateKnowledgebaseLocation(personaDir: string, kbId: string): { root: string; dir: string } {
+  const dir = privateKnowledgebaseDir(personaDir, kbId);
+  return { root: personaKnowledgebasesDir(personaDir), dir };
 }
 
 /**

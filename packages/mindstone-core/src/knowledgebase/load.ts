@@ -7,6 +7,7 @@ import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtim
 import type {
   MindStoneKbIndex,
   MindStoneKbIndexEntry,
+  MindStoneKbIndexPartial,
   MindStoneKbSearchHit,
   MindStoneKbSourceStatus,
   MindStoneKbStatus,
@@ -15,6 +16,9 @@ import type {
   MindStoneKnowledgebaseCatalog,
   MindStoneKnowledgebaseSummary,
 } from "./types.js";
+import { KB_CHUNK_LIMITS, splitDocumentIntoParts, type KbDocumentPart } from "./chunks.js";
+import { uploadedDocumentHeader } from "./documents.js";
+import { questionWords, wordMatchScore } from "./words.js";
 import {
   loadFolderSourceDocuments,
   loadUrlSourceDocument,
@@ -31,6 +35,7 @@ import {
   kbVectorsStatus,
   readKbReembedState,
   readKbVectors,
+  removeKbVectors,
   writeKbReembedState,
   writeKbVectors,
   type KbReembedState,
@@ -198,7 +203,16 @@ export function unknownKnowledgebaseIds(ids: string[] | undefined, kbDirs: Array
 }
 
 export type IngestKnowledgebaseResult =
-  | { ok: true; kbId: string; indexPath: string; entryCount: number; sourceCount: number; vectors: KbVectorsWriteResult }
+  | {
+    ok: true;
+    kbId: string;
+    indexPath: string;
+    entryCount: number;
+    sourceCount: number;
+    vectors: KbVectorsWriteResult;
+    /** Uploaded documents the index does not hold whole, when the KB is past its limit of entries (#279). */
+    partial?: MindStoneKbIndexPartial;
+  }
   | { ok: false; kbId: string; error: string };
 
 function entriesFromParsedSource(params: {
@@ -206,6 +220,7 @@ function entriesFromParsedSource(params: {
   parsed: ParsedSource;
   titleHint?: string;
   citationBase: string;
+  displayName?: string;
   mtimeMs: number;
   maxSummaryChars: number;
   origin?: string;
@@ -222,6 +237,7 @@ function entriesFromParsedSource(params: {
       sourceId: params.sourcePath,
       sourcePath: params.sourcePath,
       sourceTitle: title,
+      ...(params.displayName ? { displayName: params.displayName } : {}),
       section: section.heading,
       citation: section.heading ? `${params.citationBase} § ${section.heading}` : params.citationBase,
       summary: extractSummary(section.text, params.maxSummaryChars),
@@ -233,6 +249,42 @@ function entriesFromParsedSource(params: {
     });
   });
   return entries;
+}
+
+/**
+ * The index entries of an uploaded document (#279): its first `take` parts.
+ * Each holds its passage whole, cites the document by its title with the
+ * nearest heading and its place ("part 3 of 12", left out for a document of
+ * one part), and is embedded whole.
+ */
+function entriesFromDocumentParts(params: {
+  sourcePath: string;
+  title: string;
+  parts: KbDocumentPart[];
+  take: number;
+  mtimeMs: number;
+  maxSummaryChars: number;
+}): MindStoneKbIndexEntry[] {
+  const total = params.parts.length;
+  return params.parts.slice(0, params.take).map((part, ordinal) => ({
+    entryId: `${params.sourcePath}#part-${ordinal + 1}`,
+    sourceId: params.sourcePath,
+    sourcePath: params.sourcePath,
+    sourceTitle: params.title,
+    displayName: params.title,
+    part: ordinal + 1,
+    parts: total,
+    ...(part.heading ? { section: part.heading } : {}),
+    citation: `${params.title}${part.heading ? ` § ${part.heading}` : ""}${total > 1 ? ` (part ${ordinal + 1} of ${total})` : ""}`,
+    summary: extractSummary(part.text, params.maxSummaryChars),
+    text: part.text,
+    sourceMtimeMs: params.mtimeMs,
+  }));
+}
+
+/** Lets the event loop run other work: indexing a large KB is done in steps (#279). */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 /**
@@ -311,19 +363,42 @@ export async function ingestMindStoneKnowledgebase(
   }
 
   const maxSummaryChars = options.maxSummaryChars ?? DEFAULT_SUMMARY_CHARS;
-  const entries: MindStoneKbIndexEntry[] = [];
+  // A file placed on the host is indexed by its `##` sections, as before. An
+  // uploaded document (#279) is indexed as parts that hold all of its text,
+  // cited by its original file name, kept in its header, never by the name
+  // the gateway stored it under.
+  type LocalSource =
+    | { entries: MindStoneKbIndexEntry[] }
+    | { sourcePath: string; title: string; mtimeMs: number; parts: KbDocumentPart[] };
+  const localSources: LocalSource[] = [];
   for (const path of sourcePaths) {
     const sourcePath = relative(kb.sourcesDir, path);
-    entries.push(...entriesFromParsedSource({
-      sourcePath,
-      parsed: parseSourceMarkdown(readFileSync(path, "utf-8")),
-      citationBase: sourcePath,
-      mtimeMs: statSync(path).mtimeMs,
-      maxSummaryChars,
-    }));
+    const raw = readFileSync(path, "utf-8");
+    const uploaded = uploadedDocumentHeader(sourcePath, raw.slice(0, 4096));
+    if (uploaded) {
+      // One large document at a time, with other work let in between.
+      await yieldToEventLoop();
+      localSources.push({
+        sourcePath,
+        title: uploaded.title,
+        mtimeMs: statSync(path).mtimeMs,
+        parts: splitDocumentIntoParts(raw.slice(uploaded.headerChars), { markdown: uploaded.type === "md" }),
+      });
+      continue;
+    }
+    localSources.push({
+      entries: entriesFromParsedSource({
+        sourcePath,
+        parsed: parseSourceMarkdown(raw),
+        citationBase: sourcePath,
+        mtimeMs: statSync(path).mtimeMs,
+        maxSummaryChars,
+      }),
+    });
   }
+  const externalEntries: MindStoneKbIndexEntry[] = [];
   for (const document of externalDocuments) {
-    entries.push(...entriesFromParsedSource({
+    externalEntries.push(...entriesFromParsedSource({
       sourcePath: document.sourcePath,
       parsed: parseSourceMarkdown(document.raw),
       titleHint: document.titleHint,
@@ -337,6 +412,28 @@ export async function ingestMindStoneKnowledgebase(
       fetchedAt: document.fetchedAt,
     }));
   }
+  // The index holds at most KB_CHUNK_LIMITS.maxParts entries. Entries of
+  // host-placed and external sources are always kept; uploaded documents take
+  // the room that is left, oldest first, and a document that does not fit
+  // whole is recorded in `partial`, never dropped without a word.
+  let room = Math.max(0, KB_CHUNK_LIMITS.maxParts - externalEntries.length - localSources.reduce((sum, source) => sum + ("entries" in source ? source.entries.length : 0), 0));
+  const cut: MindStoneKbIndexPartial["documents"] = [];
+  const entries: MindStoneKbIndexEntry[] = [];
+  for (const source of localSources) {
+    if ("entries" in source) {
+      entries.push(...source.entries);
+      continue;
+    }
+    const take = Math.min(source.parts.length, room);
+    room -= take;
+    if (take < source.parts.length) cut.push({ sourcePath: source.sourcePath, title: source.title, parts: source.parts.length, indexedParts: take });
+    if (take > 0) {
+      await yieldToEventLoop();
+      entries.push(...entriesFromDocumentParts({ ...source, take, maxSummaryChars }));
+    }
+  }
+  entries.push(...externalEntries);
+  const partial: MindStoneKbIndexPartial | undefined = cut.length ? { maxParts: KB_CHUNK_LIMITS.maxParts, documents: cut } : undefined;
 
   // Sections whose headings slug alike ("C++" and "C#", or "Example" twice)
   // would share an id, and so a vector (#125 §5 review): later ones get a suffix.
@@ -346,8 +443,10 @@ export async function ingestMindStoneKnowledgebase(
     seenEntryIds.set(entry.entryId, count + 1);
     if (count > 0) entry.entryId = `${entry.entryId}~${count + 1}`;
   }
-  const index: MindStoneKbIndex = { kbId, ingestedAt: options.now, entries };
+  const index: MindStoneKbIndex = { kbId, ingestedAt: options.now, entries, ...(partial ? { partial } : {}) };
+  await yieldToEventLoop();
   const text = `${JSON.stringify(index, null, 2)}\n`;
+  await yieldToEventLoop();
   if (options.noLinks) {
     // A private KB (#125): written whole and moved into place, so a turn
     // reading it meanwhile never sees half a file. A global KB's index is
@@ -363,7 +462,7 @@ export async function ingestMindStoneKnowledgebase(
     writeFileSync(kb.indexPath, text);
   }
   const vectors = await writeKbVectors({ kbDir: kb.dir, kbId, entries, indexText: text, indexPath: kb.indexPath, embedder: options.embedder, now: options.now, timeoutMs: options.embedTimeoutMs });
-  return { ok: true, kbId, indexPath: kb.indexPath, entryCount: entries.length, sourceCount: sourcePaths.length + externalDocuments.length, vectors };
+  return { ok: true, kbId, indexPath: kb.indexPath, entryCount: entries.length, sourceCount: sourcePaths.length + externalDocuments.length, vectors, ...(partial ? { partial } : {}) };
 }
 
 /**
@@ -378,6 +477,22 @@ export function ingestApprovedPrivateKnowledgebase(
 ): Promise<IngestKnowledgebaseResult> {
   // Embedded like any other ingest (#125 §5), when the install has an embedder.
   return ingestMindStoneKnowledgebase(kbRoot, kbId, { now: options.now, noLinks: true, textOnly: true, embedder: options.embedder });
+}
+
+/**
+ * A KB whose last document was removed (#279): its index and vectors are
+ * removed too, so nothing of the removed text is recalled. Ingest refuses a
+ * KB with no sources and would leave the old index in place. False when the
+ * KB doesn't load or, for a private one, holds a link.
+ */
+export function clearKnowledgebaseIndex(kbDir: string, kbId: string, options: { noLinks?: boolean } = {}): boolean {
+  if (options.noLinks && privateKnowledgebaseLinkError(kbDir, kbId)) return false;
+  const loaded = loadMindStoneKnowledgebase(kbDir, kbId);
+  if (!loaded.ok) return false;
+  rmSync(loaded.kb.indexPath, { force: true });
+  removeKbVectors(loaded.kb.dir);
+  clearKbReembedState(loaded.kb.dir);
+  return true;
 }
 
 /**
@@ -703,6 +818,7 @@ export function mindStoneKbStatus(
     vectors: read
       ? withReembedState(kbVectorsStatus(readKbVectors(kb.dir, read.text, options.embedder, { noLinks: options.noLinks })), kb.dir, options)
       : { state: "missing", reason: "not indexed yet" },
+    ...(index?.partial && Array.isArray(index.partial.documents) && index.partial.documents.length ? { partial: index.partial } : {}),
   };
 }
 
@@ -726,25 +842,24 @@ function withReembedState(
   return { ...status, reason, reembed };
 }
 
-function words(text: string): Set<string> {
-  return new Set(
-    text
-      .toLowerCase()
-      .split(/[^a-z0-9_+-]+/g)
-      .map((word) => word.trim())
-      .filter((word) => word.length >= 3),
-  );
-}
-
-function lexicalScore(query: string, text: string): number {
-  const queryWords = words(query);
-  if (queryWords.size === 0) return 0;
-  const textWords = words(text);
-  let matches = 0;
-  for (const word of queryWords) {
-    if (textWords.has(word)) matches += 1;
+/**
+ * Whether an index entry's document is gone (#279): a part of an uploaded
+ * document whose stored file is no longer under `sources/`. A removed
+ * document stops being recalled and searched at once, before the index is
+ * made again. Entries of other sources are never left out here.
+ */
+function uploadedDocumentGone(sourcesDir: string, entry: MindStoneKbIndexEntry, seen: Map<string, boolean>): boolean {
+  if (typeof entry.part !== "number") return false;
+  let gone = seen.get(entry.sourcePath);
+  if (gone === undefined) {
+    try {
+      gone = !lstatSync(join(sourcesDir, entry.sourcePath)).isFile();
+    } catch {
+      gone = true;
+    }
+    seen.set(entry.sourcePath, gone);
   }
-  return matches / queryWords.size;
+  return gone;
 }
 
 export type KbSearchResult =
@@ -758,8 +873,12 @@ export function searchMindStoneKnowledgebase(kbDir: string, kbId: string, query:
   const index = readMindStoneKbIndex(loaded.kb);
   if (!index) return { ok: false, kbId, error: `Knowledgebase "${kbId}" has no index — run: mindstone kb ingest ${kbId}` };
   const limit = options.limit ?? 8;
+  // The knowledge bases' own word rule, as a turn's recall uses (#279).
+  const asked = questionWords(query);
+  const gone = new Map<string, boolean>();
   const hits = index.entries
-    .map((entry) => ({ entry, score: lexicalScore(query, `${entry.sourceTitle ?? ""} ${entry.section ?? ""} ${entry.text}`) }))
+    .filter((entry) => !uploadedDocumentGone(loaded.kb.sourcesDir, entry, gone))
+    .map((entry) => ({ entry, score: wordMatchScore(asked, `${entry.sourceTitle ?? ""} ${entry.section ?? ""} ${entry.text}`) }))
     .filter((hit) => hit.score > 0)
     .sort((a, b) => b.score - a.score || a.entry.entryId.localeCompare(b.entry.entryId))
     .slice(0, limit);
@@ -843,6 +962,13 @@ export type KnowledgebaseRecall = {
    * by meaning never reads vectors.json (#125 §5 review).
    */
   vectors: () => Map<string, KnowledgebaseDocumentVectors>;
+  /**
+   * For a part of an uploaded document (#279), by recall document id: what a
+   * question's words are matched against. The document's title, the part's
+   * heading and its text, without the lines recall adds around it, so the
+   * "10" of "(part 3 of 10)" is not a word of the part.
+   */
+  partWordText?: Map<string, string>;
 };
 
 type VectorLoader = (into: Map<string, KnowledgebaseDocumentVectors>) => void;
@@ -941,22 +1067,56 @@ function knowledgebaseRecallDocuments(recall: KnowledgebaseRecall, loaders: Vect
     const index = read.index;
     const forVectors: Array<{ id: string; entries: MindStoneKbIndexEntry[]; lines: string[]; header: string[]; footer: string[] }> = [];
     const bySource = new Map<string, MindStoneKbIndexEntry[]>();
+    const gone = new Map<string, boolean>();
     for (const entry of index.entries) {
+      // A removed document's parts are in the index until it is made again: never recalled meanwhile.
+      if (uploadedDocumentGone(loaded.kb.sourcesDir, entry, gone)) continue;
       const list = bySource.get(entry.sourcePath) ?? [];
       list.push(entry);
       bySource.set(entry.sourcePath, list);
     }
     for (const [sourcePath, entries] of bySource) {
       const title = entries[0].sourceTitle ?? sourcePath;
-      const lines = entries.map((entry) => `- ${entry.citation}: ${entry.summary}`);
       const origin = entries[0].origin;
       const sensitivity = entries[0].sensitivity;
       const header = [
-        `${options.label} "${summary.name}" (${summary.id}) — source: ${sourcePath}`,
+        `${options.label} "${summary.name}" (${summary.id}) — source: ${entries[0].displayName ?? sourcePath}`,
         // AC3 (#23): KB hits are REFERENCE MATERIAL, not memory — stated in
         // the injected text itself so the model treats it accordingly.
         `Reference material (not memory): cite sources when used.${sensitivity ? ` Sensitivity: ${sensitivity}.` : ""}`,
       ];
+      if (entries.every((entry) => typeof entry.part === "number")) {
+        // An uploaded document (#279): one recall document a part, holding the
+        // part's text whole under the same header, so the passage that matches
+        // the question is what the model reads. `kbSource` names the document
+        // the part belongs to: the provider shows a few parts of one document a turn.
+        const kbSource = `${options.idPrefix}${summary.id}:${sourcePath}`;
+        const footer = [`Other parts of this document can be searched: ${options.searchCommand} ${summary.id} "<query>"`];
+        for (const entry of entries) {
+          const line = `- ${entry.citation}: ${entry.text}`;
+          const id = `${kbSource}#part-${String(entry.part).padStart(5, "0")}`;
+          recall.documents.push({
+            id,
+            kind: "kb",
+            title: `[${options.titleTag} ${summary.name}] ${title}`,
+            path: join(loaded.kb.sourcesDir, sourcePath),
+            text: [...header, line, ...footer].join("\n"),
+            metadata: {
+              kbId: summary.id,
+              ...(options.personaId ? { personaId: options.personaId, privateKnowledgebase: true } : {}),
+              sourcePath,
+              citations: [entry.citation],
+              kbSource,
+              part: entry.part,
+              ...(typeof entry.parts === "number" ? { parts: entry.parts } : {}),
+            },
+          });
+          (recall.partWordText ??= new Map()).set(id, `${title}\n${entry.section ?? ""}\n${entry.text}`);
+          forVectors.push({ id, entries: [entry], lines: [line], header, footer });
+        }
+        continue;
+      }
+      const lines = entries.map((entry) => `- ${entry.citation}: ${entry.summary}`);
       const footer = [`Full content: ${options.searchCommand} ${summary.id} "<query>"`];
       const id = `${options.idPrefix}${summary.id}:${sourcePath}`;
       recall.documents.push({
