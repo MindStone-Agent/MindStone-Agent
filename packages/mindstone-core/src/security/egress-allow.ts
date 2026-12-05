@@ -73,8 +73,9 @@ const CARD_SCRIPTS: Array<[string, RegExp]> = [
 
 /**
  * The scripts mixed in a label of a Unicode name (the first label found whose letters come from more
- * than one script), else undefined. Letters every script shares (Unicode's Common and Inherited
- * scripts, such as the katakana long-vowel mark ー or the ʻokina ʻ) don't count. A script not in the
+ * than one script), else undefined. Letters every script shares (Unicode's Common script, such as
+ * the katakana long-vowel mark ー or the ʻokina ʻ) don't count. (Inherited characters are combining
+ * marks, never letters, so the letter test already leaves them out.) A script not in the
  * table is told apart only by its 256-code-point block: an approximation, so two unlisted scripts in
  * one block don't count as a mix, and one unlisted script spread over two blocks does.
  */
@@ -82,7 +83,7 @@ export function mixedScripts(unicodeName: string): string[] | undefined {
   for (const label of unicodeName.split(".")) {
     const found = new Set<string>();
     for (const char of label) {
-      if (!/\p{L}/u.test(char) || /\p{Script=Common}|\p{Script=Inherited}/u.test(char)) continue;
+      if (!/\p{L}/u.test(char) || /\p{Script=Common}/u.test(char)) continue;
       const script = CARD_SCRIPTS.find(([, pattern]) => pattern.test(char))?.[0] ?? `an unlisted script (U+${(char.codePointAt(0)! >> 8).toString(16).toUpperCase().padStart(2, "0")}xx)`;
       found.add(script);
     }
