@@ -1623,6 +1623,20 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
  */
 export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
 
+/**
+ * A message's content as the transcript keeps it: an image part becomes the same note its text reads
+ * as, so the transcript never holds the image's base64 (a chat request can be 32 MiB, and the
+ * transcript is read on every later turn and counted toward the prompt window).
+ */
+export function transcriptContentWithoutImageData(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  return content.map((part) => {
+    if (typeof part !== "object" || part === null) return part;
+    const type = (part as Record<string, unknown>).type;
+    return type === "image_url" || type === "input_image" ? { type: "text", text: IMAGE_NOT_READ_NOTE } : part;
+  });
+}
+
 function transcriptTextFromOpenAiContent(content: unknown): string | undefined {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -6503,7 +6517,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       body = await readJsonBody(req, CHAT_COMPLETIONS_BODY_MAX_BYTES);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // Too large: said in words a chat client can show (the Console shows the error's message).
+      // Too large: said in words, for a client that shows an error's message. (The Console shows its own
+      // "could not complete this request (status 400)" for any provider 400.)
       if (message === "request body too large") {
         sendJson(res, 400, openAiError(`The conversation is too large to send: the MindStone gateway takes at most ${CHAT_COMPLETIONS_BODY_MAX_BYTES / (1024 * 1024)} MiB per request, and images in the conversation count toward it. Start a new conversation, or send a smaller image.`, "invalid_request_error", "request_too_large"));
         return;
@@ -6669,7 +6684,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         agentId,
         role: openAiRoleToTranscriptRole(record.role),
         text: transcriptTextFromOpenAiContent(record.content),
-        content: record.content,
+        content: transcriptContentWithoutImageData(record.content),
         source,
         metadata: {
           ...commonMetadata,

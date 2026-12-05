@@ -734,6 +734,9 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, a stopped turn dropped and its regenerate, a regular user's; an edit sent again
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
+# The transcript never holds an image's base64 (#278): image parts are stored as the note.
+grep -rlq "doesn't read images yet" "${TEMP_RUNTIME}" --include='*.jsonl' || fail "control: no transcript holds the image note, so the base64 check below reads nothing"
+if grep -rlq 'data:image/png;base64' "${TEMP_RUNTIME}" --include='*.jsonl'; then fail "a transcript holds an image's base64: $(grep -rl 'data:image/png;base64' "${TEMP_RUNTIME}" --include='*.jsonl' | head -1)"; fi
 [[ "${EVENTS}" == "25" ]] || fail "expected 25 rewinds in the transcripts (#252's root-parent control, #275's control and the image-turn regenerate are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
 [[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "25" ]] || fail "expected 25 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
