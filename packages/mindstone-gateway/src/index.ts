@@ -32,6 +32,7 @@ import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piPr
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
+import { memoryToolsForTurn } from "./memory-tools.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -2397,6 +2398,12 @@ async function runConfiguredRouteUncounted(input: {
           }),
         })
       : undefined;
+    // The memory tools (#120): an owner's own unscoped turn only (memory-tools.ts). A delegated child
+    // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
+    const turnTools = [
+      ...(delegateTool ? [delegateTool] : []),
+      ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
+    ];
     const { route, streamEvents } = await runGatewayRunner({
       runner,
       streamOptions,
@@ -2457,8 +2464,8 @@ async function runConfiguredRouteUncounted(input: {
         // Proposing a skill stays the owner's (allowSkill below).
         skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
         signal: run.abortController.signal,
-        // The tool is a function in the metadata: the executor adds it; metadata written as JSON leaves it out.
-        metadata: delegateTool ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => [delegateTool] } : input.metadata,
+        // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
+        metadata: turnTools.length > 0 ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : input.metadata,
         runContext: {
           runId: run.id,
           surface: source?.substrate ?? "gateway",

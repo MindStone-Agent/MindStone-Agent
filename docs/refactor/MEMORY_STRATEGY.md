@@ -109,9 +109,9 @@ reorders already-relevant hits — it can never surface sub-threshold noise.
 **Usage instrumentation (logging ≠ weighting):** every ranked candidate on the
 auto path is appended, fail-open, to `<dataDir>/memory/recall-usage.jsonl`
 using the shared cross-substrate schema (`ts, path, query, source_type,
-source_path, chunk_id, similarity, rank, authority_factor, injected`). This
-substrate has no manual memory-search surface today; if one lands it MUST log
-`path: "manual"` with `authority_factor: null` and stay raw-ranked — manual /
+source_path, chunk_id, similarity, rank, authority_factor, injected`). The
+manual surface, the `mindstone_memory_search` tool (#120, below), logs
+`path: "manual"` with `authority_factor: null` and stays raw-ranked — manual /
 on-demand recall is deliberately unweighted (2026-06-10 ruling).
 
 ### 3. On-demand recall
@@ -126,6 +126,16 @@ Auto-recall should often provide pointers, not exhaustive detail. When more deta
 - project document
 
 This preserves a thin prompt while still allowing deep recovery.
+
+The tools for it are `mindstone_memory_search` and `mindstone_memory_read`
+(#120), one definition in core (`packages/mindstone-core/src/memory/search-tool.ts`)
+offered in the terminal by the Pi adapter and, on the gateway's `pi-session`
+route, on the owner's turns only. Search filters by kind (`memory`, `journal`,
+`conversation`; `lesson` has no records in this store) and by date (`since`,
+`until`: ISO dates or phrases such as `last week`, in the gateway's `TZ`, else
+UTC), and with no query lists a period newest first. It searches what the
+owner's auto-recall searches and masks credentials the same way. Parameters and
+output: `docs/gateway/API_REFERENCE.md` ("Memory search").
 
 ## File layout
 

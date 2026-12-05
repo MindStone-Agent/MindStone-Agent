@@ -1,0 +1,54 @@
+/**
+ * The memory tools on the pi-session route (#120): `mindstone_memory_search` and
+ * `mindstone_memory_read`, from core's shared definition (the terminal's Pi
+ * adapter registers the same two), added to a turn the way the delegate tool
+ * is: as SDK tools in the turn's metadata, never as a Pi extension.
+ *
+ * Owner only. A non-owner turn (a Console user, another person on a channel,
+ * a connector's toolSenders) and a tenant run get none; so does any scoped
+ * run (an App Engine run, whatever its scope), and so does a delegated child
+ * of any of those, since a child runs with its parent's audience and scope.
+ *
+ * The tools search what an owner's auto-recall searches, no more: the sqlite
+ * index (when it is the vector store), the configured local documents and the
+ * memory files, with no scope (so no tenant's scoped records) and the owner's
+ * chats included. Knowledge bases are not searched here. Recall isn't scoped
+ * by user or agent (#71); this keeps that parity and doesn't widen it.
+ */
+import {
+  createMemoryTools,
+  createSqliteMemoryRecallProvider,
+  discoverFileMemoryDocuments,
+  selectMemoryRecallProvider,
+  type MemoryToolDefinition,
+  type MindStoneConfig,
+} from "@mindstone-agent/core";
+
+export type MemoryToolsAudience = "owner" | "non_owner" | "tenant";
+
+/** This turn's memory tools, or none. */
+export function memoryToolsForTurn(input: {
+  config: MindStoneConfig | undefined;
+  audience: MemoryToolsAudience;
+  scope?: Record<string, string>;
+  agentId: string;
+}): MemoryToolDefinition[] {
+  const { config } = input;
+  if (config?.routing?.mode !== "pi-session") return [];
+  if (input.audience !== "owner" || input.scope !== undefined) return [];
+  const memory = config?.memory;
+  const sqlite = memory?.vectorStore === "sqlite-vec";
+  const files = memory?.files?.enabled !== false;
+  const localDocuments = memory?.localDocuments ?? [];
+  // No memory to search: no memory tools (a turn with no tools is told so, #290).
+  if (!sqlite && !files && localDocuments.length === 0) return [];
+  return createMemoryTools({
+    provider: () => selectMemoryRecallProvider({
+      sqlite: sqlite ? createSqliteMemoryRecallProvider({ config }) : undefined,
+      localDocuments,
+      fileMemory: discoverFileMemoryDocuments({ config }),
+    }),
+    documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config })],
+    agentId: input.agentId,
+  });
+}

@@ -82,6 +82,32 @@ export class LocalMemoryRecallProvider implements MemoryRecallProvider {
 
   search(query: MemoryQuery): MemoryHit[] {
     const limit = query.limit ?? DEFAULT_MAX_RESULTS;
+    const filter = query.search;
+    if (filter) {
+      // The memory search tool (#120): kinds and dates first; with no query text, newest first.
+      const since = filter.since ? Date.parse(filter.since) : undefined;
+      const until = filter.until ? Date.parse(filter.until) : undefined;
+      const dated = (document: MemoryDocument) => {
+        const at = document.timestamp ? Date.parse(document.timestamp) : Number.NaN;
+        // An undated document is kept: the caller dates it (a journal's file name, a file's change time).
+        if (Number.isNaN(at)) return true;
+        return (since === undefined || at >= since) && (until === undefined || at < until);
+      };
+      const candidates = this.#documents
+        .map((document, index) => ({ document, index }))
+        .filter(({ document }) => (!filter.kinds || filter.kinds.includes(document.kind)) && dated(document));
+      if (filter.browse) {
+        return candidates
+          .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: 1 }))
+          .sort((a, b) => (Date.parse(b.timestamp ?? "") || 0) - (Date.parse(a.timestamp ?? "") || 0) || a.id.localeCompare(b.id))
+          .slice(0, limit);
+      }
+      return candidates
+        .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: lexicalScore(query.text, document.text) }))
+        .filter((hit) => hit.score > 0)
+        .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+        .slice(0, limit);
+    }
     return this.#documents
       .map((document, index) => ({ ...chunkFromDocument(document, index), score: lexicalScore(query.text, document.text) }))
       .filter((hit) => hit.score > 0)

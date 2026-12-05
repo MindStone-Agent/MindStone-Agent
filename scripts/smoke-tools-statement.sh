@@ -197,6 +197,7 @@ if (!r.system.includes("working inside MindStone-Agent")) bad.push("the turn doe
 '
 sent ADMIN-TURN-MARK "${OWNER_CHECKS}"'
 if (!r.tools.includes("read")) bad.push("control: the owner turn was not given the read tool: " + r.tools.join(","));
+if (!r.tools.includes("mindstone_memory_search") || !r.system.includes("mindstone_memory_search")) bad.push("the owner turn was not given, or not told about, the memory search tool (#120): " + r.tools.join(","));
 if (!r.system.includes("<cwd>")) bad.push("a turn with tools lost its working directory");
 ' || fail "what an owner's turn tells the model"
 
@@ -209,8 +210,19 @@ if (!r.tools.some((name) => name.startsWith("mindstone_memory"))) bad.push("cont
 ' || fail "what an owner's turn with the adapter tells the model"
 set_pi additionalExtensionPaths '[]'
 
-# An owner with no tools switched on is told so, as the owner.
+# An owner with no tools switched on is told so, as the owner. The owner's turn has the memory tools
+# (#120) while any memory is configured, so memory is switched off here too (no sqlite index, no memory
+# files, no local documents).
 set_pi gatewayBuiltinTools '[]'
+python3 -c '
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+m = c.setdefault("memory", {})
+m["vectorStore"] = "memory"
+m.setdefault("files", {})["enabled"] = False
+m.pop("localDocuments", None)
+p.write_text(json.dumps(c, indent=2) + "\n")'
 [[ "$(turn admin smoke-admin conv-tools-owner-none 'OWNER-NONE-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with no tools was not answered"; }
 sent OWNER-NONE-MARK '
 if (r.tools.length) bad.push("control: tools were sent: " + r.tools.join(","));

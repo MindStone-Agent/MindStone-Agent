@@ -34,6 +34,22 @@ export type MemoryQuery = {
    * its scope holds (#106 review).
    */
   excludeOwnerTranscripts?: boolean;
+  /** On-demand search filters (#120, the memory search tool). Auto-recall never sets them. */
+  search?: MemorySearchFilter;
+};
+
+/**
+ * What the memory search tool narrows a search to (#120). A provider applies
+ * what it can before ranking; the tool checks every hit again afterwards.
+ */
+export type MemorySearchFilter = {
+  /** Only these record kinds. An empty list matches nothing. */
+  kinds?: readonly MemoryKind[];
+  /** ISO instants: records dated at or after `since` and before `until`. A record with no stored date is kept for the caller to date. */
+  since?: string;
+  until?: string;
+  /** No query text: every record that passes the filters is a candidate, newest first. */
+  browse?: boolean;
 };
 
 export type MemoryRecallConfig = {

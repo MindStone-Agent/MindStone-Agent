@@ -7,3 +7,4 @@ export * from "./invariants.js";
 export * from "./memory-index.js";
 export * from "./embedding.js";
 export * from "./sqlite-memory.js";
+export * from "./search-tool.js";

@@ -1523,7 +1523,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         // A delegated child works in its parent's folder (#304), so it sees the files the parent made.
         ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: delegateParentSessionKey(request.sessionKey) })
         : undefined;
-      // Tools the gateway adds for this turn (#177: delegate), as a function in the metadata.
+      // Tools the gateway adds for this turn (#177: delegate; #120: the owner's memory tools), as a function in the metadata.
       const turnToolsHolder = request.metadata?.[DELEGATE_TOOLS_METADATA_KEY];
       const turnTools = typeof turnToolsHolder === "function" ? ((turnToolsHolder as () => PiToolDefinition[])() ?? []) : [];
       const { session, modelFallbackMessage } = await modules.createAgentSession({
