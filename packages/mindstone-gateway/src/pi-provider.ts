@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
 import { modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
+import { neutralizeProviderPayload } from "@mindstone-agent/core";
 
 type PiModel = {
   id: string;
@@ -451,6 +452,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
+      // A request that carries an image goes out with media-placeholder tokens neutralized, as on the
+      // session route (guardPiSessionProviderPayloads); one with no image is sent as it is.
+      onPayload: (payload: unknown) => neutralizeProviderPayload(payload),
     });
     // Pi reports provider failures as a message with stopReason "error" rather
     // than throwing. Passing that through as an empty reply hides the failure.

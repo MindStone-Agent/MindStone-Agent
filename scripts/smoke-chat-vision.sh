@@ -74,6 +74,13 @@ BASE_URL="${BASE}" node --input-type=module <<'JS' || fail "vision checks (see a
 import fs from "node:fs";
 const base = process.env.BASE_URL;
 const fail = (message) => { console.error("FAIL " + message); process.exit(1); };
+import zlib from "node:zlib";
+// A real PNG of any size, so Pi resizes it (over 2000 px a side) and adds its own note to the message.
+const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+const crc32 = (buf) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const body = Buffer.concat([Buffer.from(type), data]); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(body)); return Buffer.concat([len, body, crc]); };
+const pngOf = (w, h) => { const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2; const raw = Buffer.alloc((w * 3 + 1) * h, 90); for (let y = 0; y < h; y += 1) raw[y * (w * 3 + 1)] = 0; return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]).toString("base64"); };
+const BIG = pngOf(2600, 60);
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const png = (data = PNG) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${data}`, detail: "auto" } });
 const bodies = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
@@ -181,13 +188,21 @@ if (text4.indexOf("sent as a link") > text4.indexOf("image/bmp")) fail("4: the n
 // 6. Regenerate and edit, as the Console sends them (earlier turns as text alone, #284): taken back.
 const ROOT = "00000000-0000-0000-0000-000000000000";
 const takenBack = () => (fs.readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`, "utf8").match(/conversation taken back/g) ?? []).length;
-for (const [label, defaultModel, visionModel] of [["a model that reads images", "seer/stub-model", ""], ["a described image", "plain/stub-model", "seer/stub-model"]]) {
+// Pi adds its own note to a message whose image it resized ("[Image: original …]") or could not use
+// ("[Image omitted: …]"); the session's copy must still compare the same.
+for (const [label, defaultModel, visionModel, data, piNote] of [
+  ["a model that reads images", "seer/stub-model", "", PNG, ""],
+  ["a large image (resized by Pi)", "seer/stub-model", "", BIG, "[Image: original 2600x60"],
+  ["an image Pi can't use", "seer/stub-model", "", "AAAABBBBCCCC", "[Image omitted:"],
+  ["a described image", "plain/stub-model", "seer/stub-model", PNG, ""],
+]) {
   config(defaultModel, visionModel);
-  const conv = `v6-${defaultModel}`;
-  const imageTurn = { role: "user", content: [{ type: "text", text: "What is in this one?" }, png()] };
+  const conv = `v6-${label.replace(/\W+/g, "-")}`;
+  const imageTurn = { role: "user", content: [{ type: "text", text: "What is in this one?" }, png(data)] };
   const a1 = { role: "assistant", content: await chat(conv, null, { parent: ROOT, messages: [imageTurn] }) };
   const q2 = { role: "user", content: "And the second question?" };
   const asText = { role: "user", content: "What is in this one?" };
+  if (piNote && !allText(seen.seer().at(-1)).includes(piNote)) fail(`6: ${label}: control: the model's request does not hold Pi's note ${piNote}`);
   await chat(conv, null, { parent: "m1", messages: [asText, a1, q2] });
   let before = takenBack();
   await chat(conv, null, { parent: "m1", messages: [asText, a1, q2] });

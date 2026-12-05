@@ -15,6 +15,7 @@
  * Every note starts with "[An image was attached here" and holds no other bracket, so a message
  * compares the same whatever its note says (IMAGE_NOTE_PATTERN).
  */
+import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { IMAGE_ATTACHED_NOTE } from "./console-conversation-path.js";
 
 /** Request metadata key: the newest user message's images and the vision model, as TurnImagesRequest. */
@@ -216,7 +217,7 @@ export function visionModelDescriber(input: {
         systemPrompt: DESCRIBE_IMAGE_SYSTEM,
         messages: [{ role: "user", content: [{ type: "text", text: DESCRIBE_IMAGE_PROMPT }, image], timestamp: Date.now() }],
         tools: [],
-      }, { signal: controller.signal, maxTokens: 1024 })) as { stopReason?: unknown; content?: unknown } | undefined;
+      }, { signal: controller.signal, maxTokens: 1024, onPayload: (payload: unknown) => neutralizeProviderPayload(payload) })) as { stopReason?: unknown; content?: unknown } | undefined;
       if (assistant?.stopReason === "error" || assistant?.stopReason === "aborted") {
         throw new VisionDescribeError(controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : "the model returned an error");
       }

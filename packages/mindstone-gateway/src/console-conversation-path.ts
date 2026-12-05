@@ -42,15 +42,22 @@ export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone 
 export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
 /** Any form of the image note: the stored one, the one written before #228, and each one a turn sends. */
 export const IMAGE_NOTE_PATTERN = /\[An image was attached here[^[\]]*\]/g;
+/**
+ * What Pi adds to a user message's text when it is given images (agent-session `_normalizePromptImages`):
+ * `[Image: original WxH, displayed at …]` for an image it resized (over 2000 px a side, or too large),
+ * `[Image omitted: …]` for one it could not use. The session holds the message with them; the client
+ * never sent them.
+ */
+export const PI_IMAGE_HINT_PATTERN = /\[Image(?: omitted)?: [^[\]]*\]/g;
 
 /**
  * A message's text as it is compared: without the attachment notes, trimmed. A client may send a
  * message with its attachment once and without it later (the Console sends an earlier image turn
- * as its text alone), and the session holds what the model was told about an image, so a message
- * must compare the same either way.
+ * as its text alone), and the session holds what the model was told about an image and Pi's own
+ * notes on the images it was given, so a message must compare the same either way.
  */
 export function comparableText(text: string): string {
-  return text.replace(IMAGE_NOTE_PATTERN, "").split(ATTACHMENT_NOT_READ_NOTE).join("").trim();
+  return text.replace(IMAGE_NOTE_PATTERN, "").replace(PI_IMAGE_HINT_PATTERN, "").split(ATTACHMENT_NOT_READ_NOTE).join("").trim();
 }
 
 /** What stands for a message: a sha256 of its comparable text (no attachment notes, trimmed). */
