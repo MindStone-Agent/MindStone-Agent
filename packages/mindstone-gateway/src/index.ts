@@ -33,7 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
-import { MemoryLearningQueue, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
+import { MemoryLearningQueue, learningTurnHasOutsideText, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -190,6 +190,7 @@ import {
   restoreLearnedMemory,
   isLearnedMemoryFileId,
   LEARNED_LIST_MAX_LIMIT,
+  MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
   memoryEmbeddingSpec,
@@ -1510,7 +1511,8 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
     .then(async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
-      const indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0 });
+      // A short lock wait: the update runs on the gateway's thread, and a rebuild's batch is shorter (#317 review).
+      const indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
       if (indexed.chunksRejected > 0) {
         console.warn(`[mindstone] the embedding model refused ${indexed.chunksRejected} memory chunks in this turn's index update; they are found by their words until embedded, and after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart one is skipped, and tried again a day later (see mindstone memory status) (#170)`);
       }
@@ -1535,7 +1537,7 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: stri
 function indexMemoryNow(config: MindStoneConfig | undefined): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
   try {
-    indexSqliteMemorySources({ config });
+    indexSqliteMemorySources({ config, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
   } catch (error) {
     console.warn(`[mindstone] indexing a memory file failed; the next turn's update indexes it: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1548,7 +1550,9 @@ function indexMemoryNow(config: MindStoneConfig | undefined): void {
  */
 function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[]): void {
   if (config?.memory?.vectorStore !== "sqlite-vec") return;
-  indexSqliteMemorySources({ config, removedFiles: files });
+  const result = indexSqliteMemorySources({ config, removedFiles: files, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+  // Nothing removed means the index still holds it under some other id: a failure, not an undo.
+  if (result.sourcesRemoved === 0) throw new Error("the index held no source for the undone memory");
 }
 
 /**
@@ -1596,6 +1600,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
     const result = await reembedSqliteMemoryOtherModel({
       config,
       provider,
+      busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
       beforeBatch: async () => {
         await waitWhileTurnsRun(() => turnsInFlight.values());
         const current = loadGatewayConfig().config;
@@ -2791,7 +2796,8 @@ async function runConfiguredRouteUncounted(input: {
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
     if (memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild })) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
-      if (userEntry) {
+      // Someone else's words as the owner's message (an email's thread, a channel's quoted history): not learned from.
+      if (userEntry && !learningTurnHasOutsideText(entries, userEntry)) {
         memoryLearning.enqueue({
           config: input.config,
           sessionKey: input.sessionKey,
@@ -2800,7 +2806,8 @@ async function runConfiguredRouteUncounted(input: {
           userEntry,
           assistantEntry,
           recalledMemoryIds: route.memoryRecall?.hits.map((hit) => hit.id) ?? [],
-          chatModel: model.id,
+          // The model the executor actually ran on: it can differ from the configured one (#317 review).
+          chatModel: route.result.model?.id,
           source,
         });
       }

@@ -263,6 +263,30 @@ export class BackgroundModelMissingError extends Error {
   }
 }
 
+/**
+ * A provider's refusal of the request's response_format (a 400, or "unsupported"/"unknown" naming the
+ * field): only then is a structured call asked again without it. Any other error, one that mentions a
+ * schema included, is the call's failure.
+ */
+export function refusedResponseFormat(error: string): boolean {
+  return /response_format/i.test(error) && /\b400\b|not supported|unsupported|unrecognized|unknown|not allowed|invalid/i.test(error);
+}
+
+/** The promise's value, or a failure once the deadline passes (the promise itself is left to settle). */
+async function beforeDeadline<T>(promise: Promise<T>, deadline: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), Math.max(0, deadline - Date.now()));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Models whose provider refused response_format json_schema: asked in the prompt only from then on. */
 const STRUCTURED_OUTPUT_REFUSED = new Set<string>();
 
@@ -457,17 +481,25 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     timeoutMs: number;
     jsonSchema?: { name: string; schema: Record<string, unknown> };
   }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"]; structured: boolean }> {
-    const { runtime, registry } = await this.#load();
-    const slash = input.model.indexOf("/");
-    const piModel = slash > 0 ? registry.find(input.model.slice(0, slash), input.model.slice(slash + 1)) : undefined;
-    if (!piModel) throw new BackgroundModelMissingError(input.model);
-    const auth = await registry.getApiKeyAndHeaders(piModel);
-    if (!auth.ok) throw new Error(auth.error);
+    // One deadline for the whole call: loading the registry and resolving the key (an OAuth refresh
+    // can be a network call) count against it, as the model's answer does.
+    const deadline = Date.now() + input.timeoutMs;
+    const late = `no answer within ${Math.round(input.timeoutMs / 1000)} s`;
+    const setup = await beforeDeadline((async () => {
+      const { runtime, registry } = await this.#load();
+      const slash = input.model.indexOf("/");
+      const piModel = slash > 0 ? registry.find(input.model.slice(0, slash), input.model.slice(slash + 1)) : undefined;
+      if (!piModel) throw new BackgroundModelMissingError(input.model);
+      const auth = await registry.getApiKeyAndHeaders(piModel);
+      if (!auth.ok) throw new Error(auth.error);
+      return { runtime, piModel, auth };
+    })(), deadline, late);
+    const { runtime, piModel, auth } = setup;
     const redact = providerSecretRedactor(auth);
     const id = `${piModel.provider}/${piModel.id}`;
     const call = async (structured: boolean) => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+      const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
       try {
         const assistant = await runtime.completeSimple(piModel, {
           systemPrompt: input.system,
@@ -486,19 +518,19 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         });
         const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
         if (record.stopReason === "error" || record.stopReason === "aborted") {
-          const why = controller.signal.aborted ? `no answer within ${Math.round(input.timeoutMs / 1000)} s` : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
+          const why = controller.signal.aborted ? late : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
           return { ok: false as const, error: redact(why).slice(0, 300), timedOut: controller.signal.aborted };
         }
         return { ok: true as const, text: textFromAssistantMessage(assistant), usage: usageFromAssistantMessage(assistant) };
       } catch (error) {
-        return { ok: false as const, error: controller.signal.aborted ? `no answer within ${Math.round(input.timeoutMs / 1000)} s` : redact(error instanceof Error ? error.message : String(error)).slice(0, 300), timedOut: controller.signal.aborted };
+        return { ok: false as const, error: controller.signal.aborted ? late : redact(error instanceof Error ? error.message : String(error)).slice(0, 300), timedOut: controller.signal.aborted };
       } finally {
         clearTimeout(timer);
       }
     };
     const structured = Boolean(input.jsonSchema) && piModel.api === "openai-completions" && !STRUCTURED_OUTPUT_REFUSED.has(id);
     let answer = await call(structured);
-    if (!answer.ok && structured && !answer.timedOut && /response_format|json_schema|structured|schema/i.test(answer.error)) {
+    if (!answer.ok && structured && !answer.timedOut && refusedResponseFormat(answer.error)) {
       STRUCTURED_OUTPUT_REFUSED.add(id);
       console.warn(`[mindstone] ${id} refused structured output; asking without it, and in the prompt only from now on`);
       answer = await call(false);
@@ -506,6 +538,14 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     }
     if (!answer.ok) throw new Error(answer.error);
     return { text: answer.text, model: id, usage: answer.usage, structured };
+  }
+
+  /** Whether exactly this provider/model is registered (doctor's check on the background writer, #317). */
+  async hasModel(name: string): Promise<boolean> {
+    const slash = name.indexOf("/");
+    if (slash <= 0) return false;
+    const { registry } = await this.#load();
+    return Boolean(registry.find(name.slice(0, slash), name.slice(slash + 1)));
   }
 
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {

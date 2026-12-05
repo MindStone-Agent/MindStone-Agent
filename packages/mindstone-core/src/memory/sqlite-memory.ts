@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { estimatePromptTokens } from "../context/index.js";
 import type { MindStoneConfig } from "../config/index.js";
@@ -51,6 +51,8 @@ export type SqliteMemoryEmbeddingBackfillOptions = {
    * Absent: no limit, so `mindstone memory backfill --embed` still does them all in one run.
    */
   singlesPerRun?: number;
+  /** How long its writes wait for the lock (default 5 s). */
+  busyTimeoutMs?: number;
 };
 
 /** How many of another model's chunks each turn's index update embeds again (#140 review). */
@@ -194,6 +196,12 @@ type StoredChunk = {
 };
 
 const DEFAULT_CHUNK_CHARS = 2400;
+
+/**
+ * The most distinct query words one word search sends to FTS5 (#317 review): each is a term of one
+ * compound SELECT, which SQLite caps at 500. Scoring still uses every word of the query.
+ */
+export const MEMORY_FTS_MAX_WORDS = 400;
 const DEFAULT_OVERLAP_CHARS = 240;
 
 export function sqliteMemoryDatabasePath(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
@@ -209,14 +217,26 @@ function sqliteVecExtensionPath(env: NodeJS.ProcessEnv = process.env): string | 
 }
 
 let bundledVecPath: string | null | undefined;
-/** The sqlite-vec build from the optional `sqlite-vec` package, when one is installed for this platform (#317). */
+/**
+ * The sqlite-vec build from the optional `sqlite-vec` package, when one is installed for this platform
+ * (#317). Looked for only where this package's own install puts it: core's node_modules, or the
+ * workspace root's (packages/<core>/../../node_modules). Never a parent folder's node_modules or a
+ * global one, as require() would search, and none of the package's code is run: the platform build
+ * (sqlite-vec-<os>-<arch>/vec0.<ext>) is found the way the package's getLoadablePath names it.
+ */
 function bundledSqliteVecPath(): string | undefined {
   if (bundledVecPath === undefined) {
-    try {
-      const vec = createRequire(import.meta.url)("sqlite-vec") as { getLoadablePath(): string };
-      bundledVecPath = vec.getLoadablePath();
-    } catch {
-      bundledVecPath = null;
+    bundledVecPath = null;
+    const os = process.platform === "win32" ? "windows" : process.platform;
+    const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
+    const coreRoot = fileURLToPath(new URL("../../", import.meta.url));
+    const roots = [join(coreRoot, "node_modules"), ...(basename(dirname(resolve(coreRoot))) === "packages" ? [join(coreRoot, "..", "..", "node_modules")] : [])];
+    for (const root of roots) {
+      const build = join(root, `sqlite-vec-${os}-${process.arch}`, `vec0.${suffix}`);
+      if (existsSync(join(root, "sqlite-vec", "package.json")) && existsSync(build)) {
+        bundledVecPath = resolve(build);
+        break;
+      }
     }
   }
   return bundledVecPath ?? undefined;
@@ -262,13 +282,23 @@ export function getSqliteVecStatus(paths: MindStoneRuntimePaths = runtimePathsFr
 /** Whether sqlite-vec is loaded on a connection, tried on its first vector search (#317). */
 const vecLoaded = new WeakMap<DatabaseSync, boolean>();
 
-function openDatabase(path: string): DatabaseSync {
+/**
+ * How long a write made on the gateway's own thread waits for the lock (#317 review): the turn's
+ * index update and a memory file the gateway wrote. Waiting is synchronous and holds the event loop,
+ * so it is short; a rebuild's batch is shorter, and a write that times out is done by the next turn.
+ */
+export const MEMORY_GATEWAY_BUSY_TIMEOUT_MS = 500;
+
+function openDatabase(path: string, options: { busyTimeoutMs?: number } = {}): DatabaseSync {
   mkdirSync(dirname(path), { recursive: true });
-  // Extensions may be loaded (sqlite-vec, #317); tryEnableSqliteVec turns loading off again after it.
+  // Extensions may be loaded (sqlite-vec, #317), but only by tryEnableSqliteVec, which turns loading
+  // on for its one load and off again. allowExtension leaves it on, so it is turned off here at once:
+  // a connection that never runs a vector search can't load anything.
   const db = new DatabaseSync(path, { allowExtension: true });
+  db.enableLoadExtension(false);
   // Live indexing and recall share the file (#106): wait for a lock rather than fail. First, so the
   // journal-mode pragma waits too: it fails at once while another connection checkpoints on close (#317).
-  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(options.busyTimeoutMs ?? 5000))}`);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
   return db;
@@ -424,7 +454,10 @@ function initializeSearchIndex(db: DatabaseSync, options: { reconcile?: boolean 
       WHERE chunk_id = new.chunk_id;
     END;
     CREATE TRIGGER IF NOT EXISTS memory_sources_search_date AFTER UPDATE OF timestamp ON memory_sources BEGIN
-      UPDATE memory_search SET source_ts = new.timestamp WHERE source_id = new.id;
+      UPDATE memory_search SET source_ts = CASE
+        WHEN new.timestamp GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND julianday(new.timestamp) IS NOT NULL
+        THEN strftime('%Y-%m-%dT%H:%M:%fZ', new.timestamp) ELSE NULL END
+      WHERE source_id = new.id;
     END;
   `);
   if (options.reconcile === false) return;
@@ -451,6 +484,18 @@ function ftsSearchOn(db: DatabaseSync): boolean {
 /** A chunk's words as recall counts them, space-separated, for the FTS table. */
 function ftsWords(text: string): string {
   return [...words(text)].join(" ");
+}
+
+/**
+ * A source's date as the search index stores it: the ISO instant, or null for one that isn't a date.
+ * Normalized here, never left to SQLite: "now" (or any date SQLite reads as moving) in the julianday
+ * index fails the insert ("non-deterministic use of julianday() in an index"), and with it the whole
+ * index update. A null date is dated by record-date.ts's rule, as a memory file is.
+ */
+function storedDate(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(value.trim())) return null;
+  const at = Date.parse(value.trim());
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
 }
 
 /** A vector as the float32 blob sqlite-vec reads; null when there is none. */
@@ -500,7 +545,7 @@ function addSearchRow(db: DatabaseSync, row: SearchRow): void {
     row.sourceId,
     row.kind,
     row.scope === undefined || row.scope === null ? null : JSON.stringify(row.scope),
-    row.sourceTimestamp ?? null,
+    storedDate(row.sourceTimestamp),
     embedding ? row.spec ?? null : null,
     embedding,
   );
@@ -1092,27 +1137,46 @@ export type SqliteMemoryRebuildResult = {
   chunksWithoutEmbedding: number;
 };
 
+/** Sources a rebuild indexes per transaction (#317 review): a gateway's write waits for one batch, not the whole rebuild. */
+export const MEMORY_REBUILD_BATCH = 1000;
+
 /**
  * Rebuilds the index from the permanent record (#317): memory files and transcripts, by the same
  * rules as the backfill (includeNonOwner, bookkeeping left out). The database is only an index.
- * - One transaction: a gateway that reads meanwhile sees the old index until the commit, and one
- *   that writes waits for it (busy_timeout; a turn's update that times out is retried with the
- *   next turn). A new file swapped in would race the gateway's open connections and its WAL.
- * - Every source is indexed again and the search index (memory_search, memory_fts) is built anew;
- *   sources nothing produces any more are removed.
+ * - In batches (#317 review): sources nothing produces any more are removed first, then every source
+ *   is indexed again, MEMORY_REBUILD_BATCH a transaction with a pause between them, so a running
+ *   gateway's writes (a turn's update, a memory file it wrote) wait for one batch, never the whole
+ *   rebuild. Each source changes in one transaction, so a reader meanwhile sees each source as it
+ *   was or as it is now, never half of one, and never an empty index. Last, search rows and words
+ *   left without a chunk are dropped. A new file swapped in would race the gateway's open
+ *   connections and its WAL.
  * - A vector is kept when the same source has a chunk with the same text, with the model that made
  *   it (#140: another model's vector is never compared with this one's, and is embedded again by
  *   the paced re-embed). Nothing is sent to an embedder here: `embed` (the CLI's --embed) runs the
  *   backfill's embedding afterwards.
  * - Refused when the transcript folder is missing or empty while the index holds transcripts: that
  *   is an unmounted volume more often than a deleted history (#62).
+ * - Interrupted, it leaves an index the next rebuild (or the next turn's update) completes.
  */
-export function rebuildSqliteMemoryIndex(options: { config?: MindStoneConfig; paths?: MindStoneRuntimePaths } = {}): SqliteMemoryRebuildResult {
+export async function rebuildSqliteMemoryIndex(options: { config?: MindStoneConfig; paths?: MindStoneRuntimePaths } = {}): Promise<SqliteMemoryRebuildResult> {
   const paths = options.paths ?? runtimePathsFromEnv();
   const databasePath = sqliteMemoryDatabasePath(paths);
   const { files, transcripts } = recordDocuments(paths, options.config);
-  const keep = new Set([...files, ...transcripts].map((document) => document.id));
+  const documents = [...files, ...transcripts];
+  const keep = new Set(documents.map((document) => document.id));
   const db = openDatabase(databasePath);
+  const inBatch = (work: () => void) => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      work();
+      db.exec("COMMIT");
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+  };
+  // A writer waiting on the lock (busy_timeout) gets in between batches.
+  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
   try {
     initializeSchema(db, { reconcile: false });
     if (!transcriptDirUsable(paths)) {
@@ -1123,22 +1187,27 @@ export function rebuildSqliteMemoryIndex(options: { config?: MindStoneConfig; pa
     }
     let sourcesRemoved = 0;
     let chunkEmbeddingsKept = 0;
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.exec("DELETE FROM memory_search");
-      if (ftsAvailable(db)) db.exec("INSERT INTO memory_fts (memory_fts) VALUES ('delete-all')");
-      const deleteSource = db.prepare("DELETE FROM memory_sources WHERE id = ?");
-      for (const { id } of db.prepare("SELECT id FROM memory_sources").all() as Array<{ id: string }>) {
-        if (!keep.has(id)) sourcesRemoved += Number(deleteSource.run(id).changes);
-      }
-      for (const document of [...files, ...transcripts]) chunkEmbeddingsKept += indexDocument(db, document).chunkEmbeddingsPreserved;
-      // Chunks of a source no document names any more went with their source; any chunk left without one goes too.
-      db.exec("DELETE FROM memory_chunks WHERE source_id NOT IN (SELECT id FROM memory_sources)");
-      db.exec("COMMIT");
-    } catch (error) {
-      if (db.isTransaction) db.exec("ROLLBACK");
-      throw error;
+    const stale = (db.prepare("SELECT id FROM memory_sources").all() as Array<{ id: string }>).map((row) => row.id).filter((id) => !keep.has(id));
+    const deleteSource = db.prepare("DELETE FROM memory_sources WHERE id = ?");
+    for (let offset = 0; offset < stale.length; offset += MEMORY_REBUILD_BATCH) {
+      inBatch(() => {
+        for (const id of stale.slice(offset, offset + MEMORY_REBUILD_BATCH)) sourcesRemoved += Number(deleteSource.run(id).changes);
+      });
+      await pause();
     }
+    // A chunk whose source is gone (the foreign key cascades; this is for a store written without it).
+    inBatch(() => db.exec("DELETE FROM memory_chunks WHERE source_id NOT IN (SELECT id FROM memory_sources)"));
+    for (let offset = 0; offset < documents.length; offset += MEMORY_REBUILD_BATCH) {
+      inBatch(() => {
+        for (const document of documents.slice(offset, offset + MEMORY_REBUILD_BATCH)) chunkEmbeddingsKept += indexDocument(db, document).chunkEmbeddingsPreserved;
+      });
+      await pause();
+    }
+    // Search rows without a chunk, and words without a search row (a damaged index): dropped.
+    inBatch(() => {
+      db.exec("DELETE FROM memory_search WHERE chunk_id NOT IN (SELECT chunk_id FROM memory_chunks)");
+      if (ftsAvailable(db)) db.exec("DELETE FROM memory_fts WHERE rowid IN (SELECT rowid FROM memory_fts WHERE rowid NOT IN (SELECT id FROM memory_search))");
+    });
     const counts = db.prepare("SELECT (SELECT count(*) FROM memory_sources) AS sources, (SELECT count(*) FROM memory_chunks) AS chunks, (SELECT count(*) FROM memory_chunks WHERE embedding_json IS NULL) AS bare").get() as { sources: number; chunks: number; bare: number };
     return {
       databasePath,
@@ -1252,6 +1321,8 @@ export function indexSqliteMemorySources(options: {
    * returns. Only a path that no longer exists is removed, and never a transcript's source.
    */
   removedFiles?: string[];
+  /** How long to wait for the lock (default 5 s); the gateway passes MEMORY_GATEWAY_BUSY_TIMEOUT_MS. */
+  busyTimeoutMs?: number;
 }): SqliteMemorySourcesIndexResult {
   const paths = options.paths ?? runtimePathsFromEnv();
   const databasePath = sqliteMemoryDatabasePath(paths);
@@ -1265,7 +1336,7 @@ export function indexSqliteMemorySources(options: {
           onlyFile: basename(options.transcriptFile),
         })),
   ];
-  const db = openDatabase(databasePath);
+  const db = openDatabase(databasePath, { busyTimeoutMs: options.busyTimeoutMs });
   let sourcesIndexed = 0;
   let sourcesRemoved = 0;
   try {
@@ -1277,11 +1348,14 @@ export function indexSqliteMemorySources(options: {
     try {
       const gone = (options.removedFiles ?? []).map((file) => resolve(file)).filter((file) => !existsSync(file));
       if (gone.length > 0) {
-        const removedIds = db.prepare("SELECT id FROM memory_sources WHERE path = ? AND id NOT LIKE 'transcript:%'");
+        // By the id discovery gave it (learned: or memory: and its path from the data folder), and by
+        // the path it was stored with, so a path written another way still finds it.
+        const removedIds = db.prepare("SELECT id FROM memory_sources WHERE (id = ? OR id = ? OR path = ?) AND id NOT LIKE 'transcript:%'");
         const deleteChunks = db.prepare("DELETE FROM memory_chunks WHERE source_id = ?");
         const deleteSource = db.prepare("DELETE FROM memory_sources WHERE id = ?");
         for (const file of gone) {
-          for (const row of removedIds.all(file) as Array<{ id: string }>) {
+          const fromData = relative(paths.dataDir, file);
+          for (const row of removedIds.all(`learned:${fromData}`, `memory:${fromData}`, file) as Array<{ id: string }>) {
             deleteChunks.run(row.id);
             deleteSource.run(row.id);
             sourcesRemoved += 1;
@@ -1317,15 +1391,17 @@ export async function indexSqliteMemoryTurn(options: {
    * with reembedSqliteMemoryOtherModel, off the update a turn waits for (#157).
    */
   otherModelLimit?: number;
+  /** How long its writes wait for the lock (default 5 s); the gateway passes MEMORY_GATEWAY_BUSY_TIMEOUT_MS. */
+  busyTimeoutMs?: number;
 }): Promise<SqliteMemoryTurnIndexResult> {
   const paths = options.paths ?? runtimePathsFromEnv();
-  const { databasePath, sourcesIndexed } = indexSqliteMemorySources({ config: options.config, paths, transcriptFile: options.transcriptFile });
+  const { databasePath, sourcesIndexed } = indexSqliteMemorySources({ config: options.config, paths, transcriptFile: options.transcriptFile, busyTimeoutMs: options.busyTimeoutMs });
   const provider = options.provider ?? createMemoryEmbeddingProvider(options.config);
   // The turn's own chunks, then (unless otherModelLimit is 0, as the gateway passes, #157) a few of
   // another model's: a model switch is finished over later turns (or at once by
   // `mindstone memory backfill --embed`), never ahead of this turn's chunks (#140 review).
   const embedded = provider
-    ? await backfillSqliteMemoryEmbeddings({ paths, config: options.config, provider, newestFirst: true, otherModelLimit: options.otherModelLimit ?? MEMORY_REEMBED_PER_TURN, singlesPerRun: MEMORY_EMBED_SINGLES_PER_RUN })
+    ? await backfillSqliteMemoryEmbeddings({ paths, config: options.config, provider, newestFirst: true, otherModelLimit: options.otherModelLimit ?? MEMORY_REEMBED_PER_TURN, singlesPerRun: MEMORY_EMBED_SINGLES_PER_RUN, busyTimeoutMs: options.busyTimeoutMs })
     : undefined;
   return { databasePath, sourcesIndexed, chunksEmbedded: embedded?.chunksEmbedded ?? 0, chunksRejected: embedded?.chunksRejected ?? 0 };
 }
@@ -1342,6 +1418,7 @@ export async function reembedSqliteMemoryOtherModel(options: {
   provider: MemoryEmbeddingProvider;
   limit?: number;
   beforeBatch?: () => Promise<void>;
+  busyTimeoutMs?: number;
 }): Promise<SqliteMemoryEmbeddingBackfillResult> {
   return backfillSqliteMemoryEmbeddings({
     paths: options.paths,
@@ -1352,6 +1429,7 @@ export async function reembedSqliteMemoryOtherModel(options: {
     batchSize: MEMORY_REEMBED_BATCH,
     beforeBatch: options.beforeBatch,
     singlesPerRun: MEMORY_EMBED_SINGLES_PER_RUN,
+    busyTimeoutMs: options.busyTimeoutMs,
   });
 }
 
@@ -1362,7 +1440,7 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
   if (!provider) throw new Error("No memory embedding provider configured. Set memory.embeddingProvider, e.g. ollama:nomic-embed-text.");
 
   const spec = memoryEmbeddingSpec(provider);
-  const db = openDatabase(databasePath);
+  const db = openDatabase(databasePath, { busyTimeoutMs: options.busyTimeoutMs });
   initializeSchema(db);
   // A refusal whose chunk is gone (pruned, re-indexed under another id) or whose text changed is dropped, text and all (#170 review).
   try {
@@ -1687,6 +1765,9 @@ export function maintainSqliteMemoryIndex(options: SqliteMemoryMaintenanceOption
 
     let optimized = false;
     let vacuumed = false;
+    // The word index keeps a deleted chunk's words in its segments until they are merged (#317 review):
+    // FTS5's optimize merges them away, so the words of deleted memory don't stay in the file. Before VACUUM.
+    if (!dryRun && (optimize || vacuum) && ftsAvailable(db)) db.exec("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')");
     if (!dryRun && optimize) {
       db.exec("PRAGMA optimize");
       db.exec("REINDEX");
@@ -1844,7 +1925,21 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
     this.#embeddingProvider = options.embeddingProvider;
   }
 
+  /**
+   * Never throws (#317 review): a store that can't be read, a query SQLite refuses, anything, is
+   * logged and answered with no hits, so auto-recall degrades and the turn goes on, and the search
+   * tool says it found nothing rather than failing the turn.
+   */
   async search(query: MemoryQuery): Promise<MemoryHit[]> {
+    try {
+      return await this.#search(query);
+    } catch (error) {
+      console.warn(`[mindstone] memory search failed; answering with no memory hits: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  }
+
+  async #search(query: MemoryQuery): Promise<MemoryHit[]> {
     if (!existsSync(this.#databasePath)) return [];
     // The memory search tool's kinds (#120): none matches nothing.
     if (query.search?.kinds && query.search.kinds.length === 0) return [];
@@ -1966,18 +2061,24 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
    * By words: lexicalScore (the share of the query's words a chunk holds), over every row that
    * passes the filters. FTS5 finds the chunks holding any of the words and counts how many each
    * holds, which orders them as lexicalScore does, so only the best `limit` are read and scored.
+   * A query of more than MEMORY_FTS_MAX_WORDS distinct words (a pasted document) sends only its first
+   * MEMORY_FTS_MAX_WORDS to FTS5, one MATCH each in one compound SELECT, which SQLite caps at 500
+   * terms (#317 review); four times as many candidates are read then, and every one is still scored
+   * on all of the query's words.
    * pendingOnly: chunks without a vector from this model (not embedded yet, or by another model, #140).
    */
   #lexicalSearch(query: MemoryQuery, pendingOnly = false): MemoryHit[] {
     const limit = query.limit ?? 8;
-    const queryWords = [...words(query.text)];
-    if (queryWords.length === 0) return [];
+    const allWords = [...words(query.text)];
+    if (allWords.length === 0) return [];
+    const queryWords = allWords.slice(0, MEMORY_FTS_MAX_WORDS);
+    const widen = queryWords.length < allWords.length ? 4 : 1;
     const spec = this.#embeddingProvider ? memoryEmbeddingSpec(this.#embeddingProvider) : "";
     const db = openDatabase(this.#databasePath);
     try {
       initializeSchema(db);
       const fts = ftsSearchOn(db);
-      const rows = this.#candidates(db, query, limit, (where, params, take) => {
+      const rows = this.#candidates(db, query, limit * widen, (where, params, take) => {
         const clauses = [...(pendingOnly ? ["(s.embedding IS NULL OR s.spec IS NULL OR s.spec != ?)"] : []), ...where];
         const values = [...(pendingOnly ? [spec] : []), ...params];
         // Without FTS5, every row that passes the filters is read and scored (no window: slower, same results).

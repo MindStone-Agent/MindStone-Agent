@@ -153,6 +153,9 @@ function firstJsonObject(text: string): string | undefined {
   return undefined;
 }
 
+/** Kinds that may come from the reply alone. */
+const OWNER_SOURCED_EXEMPT: readonly string[] = ["lesson", "open_thread"];
+
 export type MemoryDecisionParse = { ok: true; decision: MemoryDecision } | { ok: false; error: string };
 
 /**
@@ -161,7 +164,7 @@ export type MemoryDecisionParse = { ok: true; decision: MemoryDecision } | { ok:
  * within 0..1), and every id one the decision was given. Anything else is invalid; the caller keeps
  * nothing. The error names what failed, never the answer's text.
  */
-export function parseMemoryDecision(text: string, allowed: { messageIds: string[]; memoryIds: string[] }): MemoryDecisionParse {
+export function parseMemoryDecision(text: string, allowed: { messageIds: string[]; memoryIds: string[]; ownerMessageId?: string }): MemoryDecisionParse {
   // A list of decisions is not a decision, even with one object in it.
   if (text.replace(/```[a-z]*\s*/gi, "").trimStart().startsWith("[")) return { ok: false, error: "the answer is a JSON array, not one object" };
   const raw = firstJsonObject(text);
@@ -197,6 +200,12 @@ export function parseMemoryDecision(text: string, allowed: { messageIds: string[
   const helped = record.helped;
   if (helped !== null && typeof helped !== "boolean") return { ok: false, error: "helped is not true, false or null" };
   if (keep !== "none" && sources.length === 0) return { ok: false, error: "a kept memory names no source message" };
+  // What the owner holds (a fact, preference, decision or correction) must come from the owner's own
+  // message, not from the reply alone: a reply can repeat what someone else wrote. A lesson or an open
+  // thread can come from the reply.
+  if (allowed.ownerMessageId !== undefined && !OWNER_SOURCED_EXEMPT.includes(keep) && keep !== "none" && !sources.includes(allowed.ownerMessageId)) {
+    return { ok: false, error: `a kept ${keep} doesn't name the owner's message as its source` };
+  }
   return { ok: true, decision: { keep: keep as MemoryDecision["keep"], importance, source_message_ids: sources, used_memory_ids: used, helped } };
 }
 
@@ -236,6 +245,11 @@ export function memoryWriterPrompt(turn: LearningTurnText): string {
 export function cleanLearnedMemoryText(text: string): string | undefined {
   const plain = text
     .replace(/```[^\n]*\n?/g, " ")
+    // Markdown images go, and a link keeps its words only: a recalled note never carries a URL to
+    // follow or render (a planted "pay here" link, a tracking image).
+    .replace(/!\[[^\]\n]{0,500}\]\([^)\n]{0,2000}\)/g, " ")
+    .replace(/\[([^\]\n]{0,500})\]\([^)\n]{0,2000}\)/g, "$1")
+    .replace(/<(?:https?|ftp|mailto):[^>\s]{1,2000}>/gi, " ")
     .split("\n")
     .map((line) => line.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/, "").trim())
     .filter((line) => line && line !== "---")

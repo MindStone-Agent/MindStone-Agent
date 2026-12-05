@@ -25,6 +25,7 @@ import {
   MEMORY_DECISION_SYSTEM_PROMPT,
   LEARNING_MAX_RECALLED_IDS,
   memoryConversationLabel,
+  resolveAgentModelId,
   memoryDecisionPrompt,
   memoryLearningSettings,
   memoryWriterPrompt,
@@ -67,8 +68,8 @@ export type LearningTurn = {
   assistantEntry: TranscriptEntry;
   /** Ids of the memories recall put in this turn's prompt. */
   recalledMemoryIds: string[];
-  /** The model that answered: the writer when no background writer is set. */
-  chatModel: string;
+  /** The model the turn actually ran on (the route result's), when known: the writer when no background writer is set. */
+  chatModel?: string;
   source?: TranscriptEntry["source"];
 };
 
@@ -87,6 +88,22 @@ export type LearningDeps = {
  */
 export function memoryLearningEligible(input: { mode: string; audience: string; scope?: Record<string, string>; delegateChild: boolean }): boolean {
   return input.mode === "pi-session" && input.audience === "owner" && !input.scope && !input.delegateChild;
+}
+
+/**
+ * Whether the turn carries someone else's words as the owner's message, so nothing is learned from it:
+ * a message marked `sensitiveSource` (an email: its envelope holds the thread and a forwarded body),
+ * or a turn with a connector's quoted history (`connector_context`, written just before the message).
+ */
+export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry: TranscriptEntry): boolean {
+  if (userEntry.metadata?.sensitiveSource) return true;
+  const at = entries.findIndex((entry) => entry.id === userEntry.id);
+  for (let i = (at < 0 ? entries.length : at) - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    if (entry.role === "user" || entry.role === "assistant") break;
+    if (entry.role === "event" && entry.metadata?.event === "connector_context") return true;
+  }
+  return false;
 }
 
 type Outcome = "kept" | "none" | "invalid" | "failed" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue";
@@ -126,6 +143,14 @@ export class MemoryLearningQueue {
       .finally(() => {
         this.#waiting -= 1;
       });
+  }
+
+  /** One more failure in a row: the pause (30 s, doubling, at most 30 min) starts now. */
+  #failed(): number {
+    this.#failures += 1;
+    const pause = Math.min(LEARNING_BACKOFF_MAX_MS, LEARNING_BACKOFF_BASE_MS * 2 ** (this.#failures - 1));
+    this.#pausedUntil = this.#now() + pause;
+    return pause;
   }
 
   /** Resolves when every queued turn is done (tests and shutdown). */
@@ -182,17 +207,14 @@ export class MemoryLearningQueue {
         jsonSchema: { name: "memory_decision", schema: MEMORY_DECISION_SCHEMA as unknown as Record<string, unknown> },
       });
     } catch (error) {
-      this.#failures += 1;
-      const pause = Math.min(LEARNING_BACKOFF_MAX_MS, LEARNING_BACKOFF_BASE_MS * 2 ** (this.#failures - 1));
-      this.#pausedUntil = this.#now() + pause;
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
+      const pause = this.#failed();
       console.warn(`[mindstone] the background decision model ${decisionModel} failed (${message}); decisions pause for ${Math.round(pause / 1000)} s`);
       this.#record(turn, "failed", { model: decisionModel, purpose: "memory_decision", durationMs: this.#now() - started, error: message, pausedForMs: pause });
       return;
     }
-    this.#failures = 0;
     const decisionCall = { model: answer.model, purpose: "memory_decision", durationMs: this.#now() - started, usage: answer.usage, structured: answer.structured };
-    const parsed = parseMemoryDecision(answer.text, { messageIds: [turn.userEntry.id, turn.assistantEntry.id], memoryIds: recalled });
+    const parsed = parseMemoryDecision(answer.text, { messageIds: [turn.userEntry.id, turn.assistantEntry.id], memoryIds: recalled, ownerMessageId: turn.userEntry.id });
     if (!parsed.ok) {
       console.warn(`[mindstone] the background decision model's answer was invalid (${parsed.error}); nothing was kept from this turn`);
       this.#record(turn, "invalid", { ...decisionCall, error: parsed.error });
@@ -200,11 +222,14 @@ export class MemoryLearningQueue {
     }
     const decision = parsed.decision;
     if (decision.keep === "none") {
+      this.#failures = 0;
       this.#record(turn, "none", { ...decisionCall, decision });
       return;
     }
     const kind = decision.keep as LearnedMemoryKind;
-    const writer = writerModel ?? turn.chatModel;
+    // The writer: the one set, else the model the turn actually ran on (the executor may have fallen
+    // back from the configured one), else the decision model, which is known to answer.
+    const writer = writerModel ?? turn.chatModel ?? decisionModel;
     const writerStarted = this.#now();
     let written: Awaited<ReturnType<BackgroundCall>>;
     try {
@@ -218,10 +243,13 @@ export class MemoryLearningQueue {
       });
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
-      console.warn(`[mindstone] the memory writer ${writer} failed (${message}); nothing was kept from this turn`);
-      this.#record(turn, "writer_failed", { ...decisionCall, decision, writer: { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message } });
+      // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
+      const pause = this.#failed();
+      console.warn(`[mindstone] the memory writer ${writer} failed (${message}); nothing was kept from this turn, and decisions pause for ${Math.round(pause / 1000)} s`);
+      this.#record(turn, "writer_failed", { ...decisionCall, decision, writer: { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message }, pausedForMs: pause });
       return;
     }
+    this.#failures = 0;
     const writerCall = { model: written.model, purpose: "memory_writer", durationMs: this.#now() - writerStarted, usage: written.usage };
     const text = cleanLearnedMemoryText(written.text);
     if (!text) {
@@ -254,19 +282,38 @@ export class MemoryLearningQueue {
 }
 
 /**
- * Whether the background decision model answers, for doctor (`mindstone doctor` and the Console's
- * GET /admin/doctor): the Console's provider Test, against exactly that model. Undefined when learning
- * is off, so nothing is called.
+ * Whether the background decision model answers, and who writes, for doctor (`mindstone doctor` and
+ * the Console's GET /admin/doctor): the Console's provider Test against exactly the decision model,
+ * and a registry lookup of the writer (#317 review). Undefined when learning is off: nothing is called.
  */
-export async function probeLearningDecisionModel(config: MindStoneConfig | undefined, options: { agentDir: string; timeoutMs: number }): Promise<{ ok: boolean; error?: string; latencyMs?: number } | undefined> {
+export async function probeLearningDecisionModel(config: MindStoneConfig | undefined, options: { agentDir: string; timeoutMs: number }): Promise<LearningProbe | undefined> {
   const settings = memoryLearningSettings(config);
   if (!settings.on || !settings.decisionModel) return undefined;
-  const slash = settings.decisionModel.indexOf("/");
-  if (slash <= 0) return { ok: false, error: "it isn't named as provider/model" };
+  const pi = new PiMindStoneProvider({ agentDir: options.agentDir });
+  const named = (model: string) => (model.indexOf("/") > 0 ? "isn't a registered model" : "isn't named as provider/model");
+  let writer: LearningProbe["writer"];
   try {
-    const result = await new PiMindStoneProvider({ agentDir: options.agentDir }).testModel(settings.decisionModel.slice(0, slash), settings.decisionModel.slice(slash + 1), options.timeoutMs);
-    return result.ok ? { ok: true, latencyMs: result.latencyMs } : { ok: false, error: result.error, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}) };
+    if (settings.writerModel) {
+      writer = (await pi.hasModel(settings.writerModel))
+        ? { ok: true, detail: `writer ${settings.writerModel}` }
+        : { ok: false, detail: `writer ${settings.writerModel} ${named(settings.writerModel)}, so nothing can be kept until it is fixed or cleared` };
+    } else {
+      const chat = resolveAgentModelId({ config, agentId: config?.routing?.defaultAgentId ?? "default" });
+      writer = (await pi.hasModel(chat))
+        ? { ok: true, detail: `writer: the model that answers the turn (${chat})` }
+        : { ok: true, detail: `writer: the model each turn actually runs on; the chat model setting ${chat} ${named(chat)}, so a turn runs on Pi's fallback and that model writes (the decision model when it isn't known)` };
+    }
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    writer = { ok: false, detail: `the writer couldn't be checked: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  const slash = settings.decisionModel.indexOf("/");
+  if (slash <= 0) return { ok: false, error: "it isn't named as provider/model", writer };
+  try {
+    const result = await pi.testModel(settings.decisionModel.slice(0, slash), settings.decisionModel.slice(slash + 1), options.timeoutMs);
+    return result.ok ? { ok: true, latencyMs: result.latencyMs, writer } : { ok: false, error: result.error, ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}), writer };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error), writer };
   }
 }
+
+export type LearningProbe = { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string } };

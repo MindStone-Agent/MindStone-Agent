@@ -63,7 +63,7 @@ export type MindStoneDoctorOptions = {
    * A live test of `routing.backgroundDecisionModel` (#317 phase 2), made by the caller when learning
    * is on: the CLI runs the Console's provider Test against exactly that model.
    */
-  learningProbe?: { ok: boolean; error?: string; latencyMs?: number };
+  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string } };
   /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
   containerMarkerPath?: string;
   /**
@@ -325,7 +325,8 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       // Every memory file and transcript indexed (#317): counts per kind, never a path or a name.
       const coverage = sqliteMemoryIndexCoverage({ config, paths });
       if (coverage.error) {
-        check(checks, "warn", "memory.sqlite.coverage", "Every memory file and transcript is indexed", `could not be checked: ${coverage.error}`);
+        // Generic: the error can name a private file or folder (#317 review), and this check reports counts only.
+        check(checks, "warn", "memory.sqlite.coverage", "Every memory file and transcript is indexed", "could not be checked: the memory index or the memory files and transcripts could not be read");
       } else {
         const gaps = coverage.memoryFiles.notIndexed + coverage.memoryFiles.changed + coverage.transcripts.notIndexed + coverage.transcripts.changed + coverage.searchIndex.missing + coverage.searchIndex.orphaned;
         check(
@@ -451,13 +452,15 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   if (!learning.on) {
     check(checks, "info", "memory.learning", "Learning from conversations is off", learning.reason ?? "off");
   } else {
-    const writer = learning.writerModel ? `writer ${learning.writerModel}` : "writer: the model that answered the turn";
-    const where = (config?.routing?.mode ?? "placeholder") === "pi-session" ? "" : "; it runs on pi-session turns only, and routing.mode is not pi-session";
     const probe = options.learningProbe;
+    // The writer as the caller found it in Pi's registry (the probe), else as configured.
+    const writer = probe?.writer?.detail ?? (learning.writerModel ? `writer ${learning.writerModel}` : "writer: the model each turn runs on");
+    const writerBroken = probe?.writer?.ok === false;
+    const where = (config?.routing?.mode ?? "placeholder") === "pi-session" ? "" : "; it runs on pi-session turns only, and routing.mode is not pi-session";
     if (!probe) {
-      check(checks, where ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${writer}${where}`);
+      check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${writer}${where}`);
     } else if (probe.ok) {
-      check(checks, where ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is reachable${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${writer}${where}`);
+      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is reachable${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${writer}${where}`);
     } else {
       check(checks, "warn", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is not reachable: ${probe.error ?? "no answer"}; turns are not learned from until it answers, ${writer}${where}`);
     }

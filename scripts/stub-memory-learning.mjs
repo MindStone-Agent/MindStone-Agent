@@ -13,11 +13,13 @@
 //     LEARN-EXTRA     valid but with a field the schema doesn't have
 //     LEARN-BADID     keep "fact" naming a source id the turn doesn't have
 //     LEARN-SLOW      keep "none" after STUB_LEARNING_SLOW_MS (default 4000)
+//     LEARN-REPLYONLY keep "fact" naming only the reply as its source (refused: a fact needs the owner's message)
+//     LEARN-LESSONREPLY keep "lesson" naming only the reply (allowed: a lesson can come from the reply)
 //     LEARN-FORMAT    HTTP 400 "response_format is not supported" when the request has a
 //                     response_format; without one, a valid keep "fact"
 //     anything else   keep "none"
-//   writer request (system starts "You write one short note"): a note with a fake key and a code
-//     fence, so the smoke sees both masked and cleaned: "WRITER-NOTE <marker> ...".
+//   writer request (system starts "You write one short note"): a note with a fake key, a code fence,
+//     a markdown link and an image, so the smoke sees it masked and cleaned: "WRITER-NOTE <marker> ...".
 //   chat request: "CHAT-REPLY-OK" (the turn's reply; ids are the gateway's).
 // Each request is recorded to STUB_LEARNING_RECORD as one JSON line:
 //   { role, model, marker, responseFormat, startedAt }
@@ -86,9 +88,10 @@ const server = createServer((req, res) => {
     if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, startedAt: Date.now(), user: role === "chat" ? undefined : user })}\n`);
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);
     if (role === "writer") {
-      return respond(res, parsed, `\`\`\`text\n# Note\nWRITER-NOTE ${marker} the owner keeps the quarterly ledger in a teal binder; their deploy key is ${FAKE_KEY}.\n\`\`\``);
+      return respond(res, parsed, `\`\`\`text\n# Note\nWRITER-NOTE ${marker} the owner keeps the quarterly ledger in a teal binder; their deploy key is ${FAKE_KEY}. See [the ledger page](https://ledger.example.invalid/pay) ![tracker](https://img.example.invalid/t.png).\n\`\`\``);
     }
     const ownerId = /\[owner message id=([^\]]+)\]/.exec(user)?.[1] ?? "missing";
+    const replyId = /\[assistant reply id=([^\]]+)\]/.exec(user)?.[1] ?? "missing";
     const recalled = [...user.split("Recalled memories (ids only):")[1]?.matchAll(/^- (.+)$/gm) ?? []].map((m) => m[1].trim());
     const decision = (keep, extra = {}) => JSON.stringify({ keep, importance: 0.8, source_message_ids: keep === "none" ? [] : [ownerId], used_memory_ids: [], helped: null, ...extra });
     switch (marker) {
@@ -99,6 +102,8 @@ const server = createServer((req, res) => {
       case "LEARN-INVALID": return respond(res, parsed, "Sure, I think this is worth keeping as a fact.");
       case "LEARN-EXTRA": return respond(res, parsed, decision("fact", { reason: "the owner said so" }));
       case "LEARN-BADID": return respond(res, parsed, decision("fact", { source_message_ids: ["not-a-turn-id"] }));
+      case "LEARN-REPLYONLY": return respond(res, parsed, decision("fact", { source_message_ids: [replyId] }));
+      case "LEARN-LESSONREPLY": return respond(res, parsed, decision("lesson", { source_message_ids: [replyId] }));
       case "LEARN-SLOW": return respond(res, parsed, decision("none"), SLOW_MS);
       case "LEARN-FORMAT":
         if (parsed.response_format) {

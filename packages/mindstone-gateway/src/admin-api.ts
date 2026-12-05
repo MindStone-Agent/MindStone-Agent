@@ -424,6 +424,8 @@ const onlyOff: Check = (value) => value === false;
  */
 const autoRecallOffOrUnchanged: Check = (value, previous) =>
   value === false || ((value === true || value === undefined) && previous !== false);
+/** Only removing the setting is free (a model that would receive the owner's turns). */
+const onlyCleared: Check = (value) => value === undefined;
 /** Only turning something on is free (a safety switch). */
 const onlyOn: Check = (value) => value === undefined || value === true;
 const stringList = (value: unknown): string[] | undefined =>
@@ -461,10 +463,11 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Which model describes images for a model that can't see them (#228). Like defaultModel, it
   // names a model already set up; it sends each turn's images to that model's provider.
   { pattern: "routing.visionModel", value: isShortText },
-  // The background decision model and writer (#317 phase 2), like visionModel: each names a model
-  // already set up, and sends the owner's own turns to that model's provider.
-  { pattern: "routing.backgroundDecisionModel", value: isShortText },
-  { pattern: "routing.backgroundWriterModel", value: isShortText },
+  // The background decision model and writer (#317 phase 2): each sends every owner turn to its
+  // model's provider in the background, so setting or changing one needs the permission, like a
+  // provider. Clearing one is free (no decision model means learning is off).
+  { pattern: "routing.backgroundDecisionModel", value: onlyCleared },
+  { pattern: "routing.backgroundWriterModel", value: onlyCleared },
   { pattern: "routing.defaultAgentId", value: isId },
   { pattern: "routing.mock.responsePrefix", value: isShortText },
   { pattern: "agents.*.id", value: isId },
@@ -493,10 +496,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "memory.index.enabled", value: isBool },
   { pattern: "memory.index.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "memory.invariants.enabled", value: onlyOn },
-  // Learning from the owner's turns (#317 phase 2): inert until a decision model is chosen (free,
-  // above), it writes only into the owner's own memory, every item can be undone, and nothing that
-  // changes behaviour is written. Either way is free.
-  { pattern: "memory.learning.enabled", value: isBool },
+  // Learning from the owner's turns (#317 phase 2): turning it off is free, and so is a change that
+  // leaves it on (absent means on); turning it back on from false needs the permission, like setting
+  // a decision model.
+  { pattern: "memory.learning.enabled", value: autoRecallOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },
