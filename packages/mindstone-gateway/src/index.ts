@@ -1624,32 +1624,44 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
 export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
 
 /**
- * A message's content as the transcript keeps it: an image part becomes the same note its text reads
- * as, so the transcript never holds the image's base64 (a chat request can be 32 MiB, and the
- * transcript is read on every later turn and counted toward the prompt window).
+ * What any other attachment reads as (a file such as a PDF, audio): the same idea as the image note.
+ * The Console sends a PDF as a `file` part holding its base64.
  */
-export function transcriptContentWithoutImageData(content: unknown): unknown {
+export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+
+const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
+
+/** A content part's text: its own for a text part, else the note for what it is; undefined for nothing. */
+function partText(part: unknown): string | undefined {
+  if (typeof part === "string") return part;
+  if (typeof part !== "object" || part === null) return undefined;
+  const record = part as Record<string, unknown>;
+  if (TEXT_PART_TYPES.has(String(record.type))) return typeof record.text === "string" ? record.text : undefined;
+  if (record.type === "image_url" || record.type === "input_image") return IMAGE_NOT_READ_NOTE;
+  return typeof record.type === "string" ? ATTACHMENT_NOT_READ_NOTE : undefined;
+}
+
+/**
+ * A message's content as the transcript keeps it: text parts as they are, and every other part (an
+ * image, a file, audio) as the note its text reads as, so the transcript never holds an attachment's
+ * base64. A chat request can be 32 MiB, and the transcript is read on every later turn and counted
+ * toward the prompt window. Only text is kept, rather than a list of what to strip.
+ */
+export function transcriptContentWithoutAttachmentData(content: unknown): unknown {
   if (!Array.isArray(content)) return content;
-  return content.map((part) => {
-    if (typeof part !== "object" || part === null) return part;
-    const type = (part as Record<string, unknown>).type;
-    return type === "image_url" || type === "input_image" ? { type: "text", text: IMAGE_NOT_READ_NOTE } : part;
+  return content.flatMap((part) => {
+    if (typeof part === "string") return [part];
+    if (typeof part !== "object" || part === null) return [];
+    if (TEXT_PART_TYPES.has(String((part as Record<string, unknown>).type))) return [part];
+    const note = partText(part);
+    return note === undefined ? [] : [{ type: "text", text: note }];
   });
 }
 
 function transcriptTextFromOpenAiContent(content: unknown): string | undefined {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
-    const parts = content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (typeof part !== "object" || part === null) return undefined;
-        const record = part as Record<string, unknown>;
-        if ((record.type === "text" || record.type === "input_text" || record.type === "output_text") && typeof record.text === "string") return record.text;
-        if (record.type === "image_url" || record.type === "input_image") return IMAGE_NOT_READ_NOTE;
-        return undefined;
-      })
-      .filter((part): part is string => Boolean(part));
+    const parts = content.map(partText).filter((part): part is string => Boolean(part));
     return parts.length > 0 ? parts.join("\n") : undefined;
   }
   return undefined;
@@ -6422,7 +6434,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       agentId,
       role: entry.role,
       text: entry.text,
-      content: entry.content,
+      content: transcriptContentWithoutAttachmentData(entry.content),
       source,
       metadata: {
         source: "openai-responses",
@@ -6684,7 +6696,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         agentId,
         role: openAiRoleToTranscriptRole(record.role),
         text: transcriptTextFromOpenAiContent(record.content),
-        content: transcriptContentWithoutImageData(record.content),
+        content: transcriptContentWithoutAttachmentData(record.content),
         source,
         metadata: {
           ...commonMetadata,

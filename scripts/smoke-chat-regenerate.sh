@@ -469,6 +469,15 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
   // A regenerate of the image turn: the history up to its reply's parent, the same image again.
   t = await turn("a regenerate of the image-only turn", "conv-img", [...held, onlyImage], { history: FULL, parent: "msg-img-2" });
   expect("a regenerate of an image turn: taken back and sent again with its image's note, once", t.saw, [sawAs("What is in this screenshot?"), A(held[1].content), held[2], A(held[3].content), sawAs("")]);
+  // A file (the Console sends a PDF as a `file` part with its base64): the same as an image, with its own note.
+  const FILE_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+  const pdf = { type: "file", file: { filename: "report.pdf", file_data: "data:application/pdf;base64," + Buffer.alloc(1_100_000, 3).toString("base64") } };
+  const withPdf = { role: "user", content: [{ type: "text", text: "Summarise this PDF." }, pdf] };
+  t = await turn("a turn with a PDF", "conv-pdf", [withPdf], { history: FULL, parent: ROOT });
+  if (t.status !== 200 || t.saw.at(-1) !== "user:Summarise this PDF.\n" + FILE_NOTE) fail("a turn with a PDF: " + t.status + " " + JSON.stringify(t.saw.at(-1)).slice(0, 300));
+  const pdfOnly = { role: "user", content: [pdf] };
+  t = await turn("a turn that is only a PDF", "conv-pdf", [withPdf, A(t.reply), pdfOnly], { history: FULL, parent: "msg-pdf-1" });
+  if (t.status !== 200 || t.saw.at(-1) !== "user:" + FILE_NOTE) fail("a turn that is only a PDF does not read as the file note: " + JSON.stringify(t.saw.at(-1)).slice(0, 300));
   // Over the limit: a readable 400.
   const huge = "data:image/png;base64," + "A".repeat(33 * 1024 * 1024);
   const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-img-huge" }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: huge } }] }] }) }).catch((error) => fail("a request over 32 MiB got no answer (the connection was reset before the client could read the refusal): " + error.message));
@@ -736,7 +745,7 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # its regenerate.
 # The transcript never holds an image's base64 (#278): image parts are stored as the note.
 grep -rlq "doesn't read images yet" "${TEMP_RUNTIME}" --include='*.jsonl' || fail "control: no transcript holds the image note, so the base64 check below reads nothing"
-if grep -rlq 'data:image/png;base64' "${TEMP_RUNTIME}" --include='*.jsonl'; then fail "a transcript holds an image's base64: $(grep -rl 'data:image/png;base64' "${TEMP_RUNTIME}" --include='*.jsonl' | head -1)"; fi
+if grep -rlqE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl'; then fail "a transcript holds an attachment's base64: $(grep -rlE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl' | head -1)"; fi
 [[ "${EVENTS}" == "25" ]] || fail "expected 25 rewinds in the transcripts (#252's root-parent control, #275's control and the image-turn regenerate are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
 [[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "25" ]] || fail "expected 25 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
 [[ "$(grep -c 'the client went away before the reply ended' "${TEMP_RUNTIME}/gateway.log")" == "5" ]] || fail "expected 5 stops in the gateway log"
