@@ -6,6 +6,8 @@
  * that both decide the same on a shared set of entries, when the core build is present.
  */
 
+import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import type { MindStoneConfig } from "../config/types.js";
 
 /** A host name as the proxy compares it, or undefined when it isn't a DNS name of two labels or more. */
@@ -44,4 +46,57 @@ export function sandboxEgressAllowList(config: MindStoneConfig | undefined): { a
     else if (!allow.includes(normal)) allow.push(normal);
   }
   return { allow, dropped };
+}
+
+/**
+ * Change one domain in `sandbox.egress.allow` in the config file (#220): add it (an approved network
+ * proposal) or take it out again (undoing that add when the approval can't be recorded). Only that
+ * array changes; the rest of the file is written back as it was read. The write goes through a
+ * symlinked config to its target, keeps the file's mode, and is atomic (a temporary file renamed
+ * over it), so the gateway's allow-list sync never reads half a file. A config that can't be read,
+ * or whose `sandbox`, `sandbox.egress` or `sandbox.egress.allow` is the wrong type, is refused with
+ * nothing written. The caller holds whatever lock its other config writes hold.
+ */
+export function changeSandboxEgressDomain(configPath: string, domain: string, change: "add" | "remove"): { changed: boolean } {
+  const host = normalEgressHost(domain);
+  if (!host || host !== domain) throw new Error(`${JSON.stringify(domain.slice(0, 300))} is not a normalised domain name`);
+  let target = configPath;
+  try { target = realpathSync(configPath); } catch { /* not there yet: refused below */ }
+  let config: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(target, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    config = parsed as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(`the config can't be read (${error instanceof Error ? error.message : String(error)}), so nothing was changed`);
+  }
+  const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  if (config.sandbox !== undefined && !isObject(config.sandbox)) throw new Error("the config's sandbox setting isn't an object, so nothing was changed");
+  const sandbox = (config.sandbox ?? {}) as Record<string, unknown>;
+  if (sandbox.egress !== undefined && !isObject(sandbox.egress)) throw new Error("the config's sandbox.egress setting isn't an object, so nothing was changed");
+  const egress = (sandbox.egress ?? {}) as Record<string, unknown>;
+  if (egress.allow !== undefined && !Array.isArray(egress.allow)) throw new Error("the config's sandbox.egress.allow isn't a list, so nothing was changed");
+  const allow = [...((egress.allow as unknown[] | undefined) ?? [])];
+  const present = allow.some((entry) => normalEgressEntry(entry) === host);
+  let next: unknown[];
+  if (change === "add") {
+    if (present) return { changed: false };
+    next = [...allow, host];
+  } else {
+    if (!present) return { changed: false };
+    next = allow.filter((entry) => normalEgressEntry(entry) !== host);
+  }
+  const updated = { ...config, sandbox: { ...sandbox, egress: { ...egress, allow: next } } };
+  let mode = 0o600;
+  try { mode = statSync(target).mode & 0o777; } catch { /* keep 0600 */ }
+  const temporary = `${target}.tmp-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(updated, null, 2)}\n`, { mode });
+    chmodSync(temporary, mode);
+    renameSync(temporary, target);
+  } catch (error) {
+    try { unlinkSync(temporary); } catch { /* never written */ }
+    throw error;
+  }
+  return { changed: true };
 }

@@ -1962,6 +1962,9 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
           : `This proposal is not a valid skill: ${composed.error}\n`,
       );
     }
+    if (action.egress) {
+      output.write(`Network: let the sandbox reach ${printable(action.egress.domain)} over HTTP and HTTPS\nReason: ${printable(action.egress.reason)}\n`);
+    }
     if (action.mutation) {
       output.write(`Mutation: ${action.mutation.operation} ${printable(action.mutation.resource)} via ${printable(action.mutation.connectorId)}\n`);
       output.write(`--- data ---\n${printableText(JSON.stringify(action.mutation.data, null, 2))}\n--- end data ---\n`);
@@ -1987,7 +1990,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
       if (!input.isTTY || !output.isTTY) throw new Error("Refusing non-interactive approve without --yes");
       const prompter = makeTerminalPrompter();
       try {
-        const preview = action.send?.text ?? action.memory?.content ?? (action.mutation ? JSON.stringify(action.mutation, null, 2) : "") ?? "";
+        const preview = action.send?.text ?? action.memory?.content ?? (action.egress ? `let the sandbox reach ${action.egress.domain}: ${action.egress.reason}` : undefined) ?? (action.mutation ? JSON.stringify(action.mutation, null, 2) : "") ?? "";
         // A persona's components and a component card are shown in full too (#125).
         const componentReview = personaComponentReview(action, store, workflowsDirFromConfig(loadMindStoneConfig(resolveConfigPath()).config));
         const personaPreview = action.persona ? `${renderPersonaMarkdown(action.persona)}\n${componentReview}\nApproving saves it; switching to it is separate.` : "";
@@ -2012,7 +2015,8 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
         prompter.close();
       }
     }
-    const cliConfig = loadMindStoneConfig(resolveConfigPath()).config;
+    const cliConfigPath = resolveConfigPath();
+    const cliConfig = loadMindStoneConfig(cliConfigPath).config;
     const result = approveProposedAction(store, check, {
       decidedBy: process.env.USER ?? "cli",
       memoryDir: runtimePathsFromEnv().memoryDir,
@@ -2024,6 +2028,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
       workflowsDir: workflowsDirFromConfig(cliConfig),
       knowledgebasesDir: knowledgebasesDirFromConfig(cliConfig),
       referencedWorkflowIds: workflowIdsInUse(cliConfig),
+      configPath: cliConfigPath,
     });
     if (result.outcome === "requeued") {
       output.write(`${gold("Queued")} — ${action.id} was approved earlier but never queued; it is queued now.\n`);
@@ -2055,6 +2060,10 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
         ? `${gold("Approved")} — private knowledge base ${result.kbId} written and ingested for persona ${result.personaId} (${ingested.entryCount} entries; ${kbVectorsLine(ingested.vectors)}).\n`
         : `${gold("Approved")} — private knowledge base ${result.kbId} written for persona ${result.personaId}, but the ingest failed: ${ingested.error}. Run: mindstone kb ingest --persona ${result.personaId} ${result.kbId}\n`);
       if (result.note) output.write(`Warning: ${result.note}.\n`);
+    } else if (result.kind === "sandbox_egress") {
+      output.write(result.added
+        ? `${gold("Approved")} — the sandbox may now reach ${result.domain} (added to sandbox.egress.allow). A running Gateway hands it to the egress proxy within seconds.\n`
+        : `${gold("Approved")} — the sandbox could already reach ${result.domain}; nothing was added.\n`);
     } else {
       output.write(`${gold("Approved")} — memory file written: ${result.memoryFile}\n`);
     }

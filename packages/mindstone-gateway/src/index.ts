@@ -35,7 +35,7 @@ import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegat
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
-import { startEgressAllowSync } from "./egress-allow-sync.js";
+import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -358,6 +358,7 @@ import {
   clearKnowledgebaseIndex,
   mindStoneKbStatus,
   workflowIdsInUse,
+  sandboxEgressAllowList,
 } from "@mindstone-agent/core";
 
 export type GatewayOptions = {
@@ -1032,6 +1033,8 @@ export function gatewaySandboxOptions(config: MindStoneConfig | undefined, env: 
     tokenFile: env.MINDSTONE_SANDBOX_TOKEN_FILE || "",
     tools,
     commandTimeoutSeconds: typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 ? timeout : 300,
+    // The stack's egress proxy (#220), present when the gateway writes its allow-list.
+    ...(env.MINDSTONE_EGRESS_ALLOW_FILE ? { egress: { allow: sandboxEgressAllowList(config).allow } } : {}),
   };
 }
 
@@ -2609,6 +2612,9 @@ async function runConfiguredRouteUncounted(input: {
       // Only the owner's turns may propose a persona (#105).
       allowPersona: input.audience === "owner" && !input.scope,
       allowSkill: input.audience === "owner",
+      // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
+      allowNetwork: input.audience === "owner" && input.config?.sandbox?.enabled === true,
+      egressAllowed: () => sandboxEgressAllowList(input.config).allow,
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
       // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.
       approvalsNote: source?.substrate === "openai" ? APPROVALS_NOTE : undefined,
@@ -3288,7 +3294,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           });
         })()
       : undefined;
-    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase } });
+    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase, egress: action.egress } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/skills") {
@@ -4150,6 +4156,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(403, { error: "installing a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
       return;
     }
+    // Letting the sandbox reach a domain opens it to the internet there, so it needs the
+    // advanced-settings permission too, as editing sandbox.egress.allow in the config does (#220).
+    if (decision === "approve" && store.get(approvalMatch[1]!)?.kind === "sandbox_egress" && !readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "letting the sandbox reach a domain needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", approvalId: approvalMatch[1], decision });
+      return;
+    }
     try {
       if (decision === "approve") {
         // Under the admin write lock, like every config-adjacent write. A
@@ -4169,6 +4181,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
             workflowsDir: workflowsDirFromConfig(current, paths),
             knowledgebasesDir: knowledgebasesDirFromConfig(current, paths),
             referencedWorkflowIds: workflowIdsInUse(current, paths),
+            configPath,
           });
           if (result.kind !== "persona_kb_create" || result.outcome !== "approved") return { result, ingestKey: undefined, config: current };
           const ingestKey = `${result.personaId}/${result.kbId}`;
@@ -4177,6 +4190,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           return { result, ingestKey, config: current };
         });
         const { result } = approved;
+        // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
+        if (result.kind === "sandbox_egress" && result.outcome === "approved") {
+          try {
+            activeEgressSync?.syncNow();
+          } catch (error) {
+            console.warn(`[mindstone] the sandbox egress allow-list could not be written: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
         if (result.kind === "persona_kb_create" && result.outcome === "approved") {
           // Approving a proposed private KB writes and ingests it (#125). Text
           // sources only, so nothing is fetched. A failed ingest leaves the KB
@@ -6054,6 +6075,9 @@ function readLogTail(path: string, count: number): string[] | undefined {
     closeSync(fd);
   }
 }
+
+/** The running gateway's egress allow-list sync (#220), so an approved domain is written at once. */
+let activeEgressSync: EgressAllowSync | undefined;
 
 /** /admin/approvals/<id> and /admin/approvals/<id>/(approve|reject): ids are UUIDs, or a unique prefix of at least 8. */
 const APPROVAL_PATH = /^\/admin\/approvals\/([0-9a-f-]{8,36})(?:\/(approve|reject))?$/;
@@ -8340,7 +8364,11 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
-  server.on("close", () => egressSync?.stop());
+  activeEgressSync = egressSync;
+  server.on("close", () => {
+    egressSync?.stop();
+    if (activeEgressSync === egressSync) activeEgressSync = undefined;
+  });
   queueSharedDocumentsIndexAtStart();
   // Connector failures are isolated into per-connector runtime status; the
   // HTTP surface is up regardless.
