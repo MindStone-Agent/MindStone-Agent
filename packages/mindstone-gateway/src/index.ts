@@ -1644,21 +1644,61 @@ function isTranscriptRole(value: unknown): value is TranscriptRole {
   return ["user", "assistant", "tool", "system", "event"].includes(String(value));
 }
 
+/**
+ * What an image in a message reads as until the gateway reads images (#228): a fixed note, so a turn
+ * that is only an image is still a turn, the model can say it can't see it, and the same message
+ * reads the same every time it is sent again (the Console resends earlier images with every turn).
+ */
+export const IMAGE_NOT_READ_NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
+
+/**
+ * What any other attachment reads as (a file such as a PDF, audio): the same idea as the image note.
+ * The Console sends a PDF as a `file` part holding its base64.
+ */
+export const ATTACHMENT_NOT_READ_NOTE = "[A file was attached here. This MindStone gateway doesn't read attached files yet, so what it holds is unknown.]";
+
+const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
+/** Parts that are neither the message's text nor an attachment: dropped (a refusal reads as its own text). */
+const DROPPED_PART_TYPES = new Set(["reasoning", "reasoning_text", "summary_text", "think", "thinking", "redacted_thinking"]);
+
+/** A content part's text: its own for a text part, else the note for what it is; undefined for nothing. */
+function partText(part: unknown): string | undefined {
+  if (typeof part === "string") return part;
+  if (typeof part !== "object" || part === null) return undefined;
+  const record = part as Record<string, unknown>;
+  if (TEXT_PART_TYPES.has(String(record.type))) return typeof record.text === "string" ? record.text : undefined;
+  if (record.type === "refusal") return typeof record.refusal === "string" ? record.refusal : undefined;
+  if (DROPPED_PART_TYPES.has(String(record.type))) return undefined;
+  if (record.type === "image_url" || record.type === "input_image") return IMAGE_NOT_READ_NOTE;
+  return typeof record.type === "string" ? ATTACHMENT_NOT_READ_NOTE : undefined;
+}
+
+/**
+ * A message's content as the transcript keeps it: text parts as they are, and every other part (an
+ * image, a file, audio) as the note its text reads as, so the transcript never holds an attachment's
+ * base64. A chat request can be 32 MiB, and the transcript is read on every later turn and counted
+ * toward the prompt window. Only text is kept, rather than a list of what to strip.
+ */
+export function transcriptContentWithoutAttachmentData(content: unknown): unknown {
+  if (content === null || content === undefined || typeof content === "string") return content;
+  // A lone part (not valid OpenAI, but sent) is judged as a one-part list, so its data is never kept.
+  const parts = Array.isArray(content) ? content : [content];
+  return parts.flatMap((part): unknown[] => {
+    if (typeof part === "string") return [part];
+    if (typeof part !== "object" || part === null) return [];
+    const record = part as Record<string, unknown>;
+    // A text part keeps only its type and text: any other field it carries is not stored.
+    if (TEXT_PART_TYPES.has(String(record.type))) return typeof record.text === "string" ? [{ type: record.type, text: record.text }] : [];
+    const text = partText(part);
+    return text === undefined ? [] : [{ type: "text", text }];
+  });
+}
+
 function transcriptTextFromOpenAiContent(content: unknown): string | undefined {
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    const parts = content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (typeof part !== "object" || part === null) return undefined;
-        const record = part as Record<string, unknown>;
-        if ((record.type === "text" || record.type === "input_text" || record.type === "output_text") && typeof record.text === "string") return record.text;
-        return undefined;
-      })
-      .filter((part): part is string => Boolean(part));
-    return parts.length > 0 ? parts.join("\n") : undefined;
-  }
-  return undefined;
+  if (content === null || content === undefined) return undefined;
+  const parts = (Array.isArray(content) ? content : [content]).map(partText).filter((part): part is string => Boolean(part));
+  return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
 /** Session key for one MindStone Console conversation (#38). */
@@ -1744,17 +1784,30 @@ function openResponsesInputToTranscriptInputs(input: unknown): OpenResponsesTran
   });
 }
 
+/**
+ * A chat-completions request can be large: the Console sends the whole conversation with every
+ * request, every earlier image in it again as base64, and a screenshot alone is often over 1 MiB.
+ * Other routes keep the 1 MiB default.
+ */
+export const CHAT_COMPLETIONS_BODY_MAX_BYTES = 32 * 1024 * 1024;
+
 async function readJsonBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<unknown> {
   const chunks: Buffer[] = [];
   let bytes = 0;
+  let tooLarge = false;
+  // Past the limit the rest is read and dropped, not kept: leaving the loop early would end the
+  // request stream and reset the connection, and the client would never read the refusal.
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytes += buffer.byteLength;
     if (bytes > maxBytes) {
-      throw new Error("request body too large");
+      tooLarge = true;
+      chunks.length = 0;
+      continue;
     }
     chunks.push(buffer);
   }
+  if (tooLarge) throw new Error("request body too large");
   const text = Buffer.concat(chunks).toString("utf-8");
   return text.trim().length > 0 ? JSON.parse(text) : {};
 }
@@ -6415,7 +6468,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       agentId,
       role: entry.role,
       text: entry.text,
-      content: entry.content,
+      content: transcriptContentWithoutAttachmentData(entry.content),
       source,
       metadata: {
         source: "openai-responses",
@@ -6507,9 +6560,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     let body: unknown;
     try {
-      body = await readJsonBody(req);
+      body = await readJsonBody(req, CHAT_COMPLETIONS_BODY_MAX_BYTES);
     } catch (error) {
-      sendJson(res, 400, openAiError(error instanceof Error ? error.message : String(error), "invalid_request_error", "invalid_json"));
+      const message = error instanceof Error ? error.message : String(error);
+      // Too large: said in words, for a client that shows an error's message. (The Console shows its own
+      // "could not complete this request (status 400)" for any provider 400.)
+      if (message === "request body too large") {
+        sendJson(res, 400, openAiError(`The conversation is too large to send: the MindStone gateway takes at most ${CHAT_COMPLETIONS_BODY_MAX_BYTES / (1024 * 1024)} MiB per request, and images in the conversation count toward it. Start a new conversation, or send a smaller image.`, "invalid_request_error", "request_too_large"));
+        return;
+      }
+      sendJson(res, 400, openAiError(message, "invalid_request_error", "invalid_json"));
       return;
     }
 
@@ -6670,7 +6730,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         agentId,
         role: openAiRoleToTranscriptRole(record.role),
         text: transcriptTextFromOpenAiContent(record.content),
-        content: record.content,
+        content: transcriptContentWithoutAttachmentData(record.content),
         source,
         metadata: {
           ...commonMetadata,

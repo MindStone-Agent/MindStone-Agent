@@ -206,7 +206,13 @@ expect "$(post /admin/onboarding/complete '{"purpose":"Help me plan SYNTH-PURPOS
 [[ "$(field identity)" == created && "$(field user)" == created ]] || { echo "the scaffold should be written: $(cat "${BODY}")" >&2; exit 1; }
 grep -q "${TEMP_RUNTIME}" "${BODY}" && { echo "the response named a host path" >&2; exit 1; }
 [[ -f "${DATA}/agents/default/IDENTITY.md.pre-onboarding-placeholder.bak" ]] || { echo "the placeholder identity should be kept as a backup" >&2; exit 1; }
-grep -q 'MindStone Agent Identity Pending' "${DATA}/agents/default/IDENTITY.md" || { echo "IDENTITY.md should be the first-activation scaffold" >&2; exit 1; }
+grep -q '^# MindStone Agent$' "${DATA}/agents/default/IDENTITY.md" || { echo "IDENTITY.md should be the first-activation scaffold" >&2; exit 1; }
+# The scaffold is the agent's identity in every prompt: no setup state the
+# agent would repeat to the user ("my identity is still a pending scaffold").
+for file in IDENTITY.md USER.md; do
+  grep -qiE 'scaffold|pending|placeholder|first[- ]activation|not yet established|identity is complete' "${DATA}/agents/default/${file}" && { echo "${file} carries setup-state wording the agent repeats to the user: $(grep -iE 'scaffold|pending|placeholder|first[- ]activation|not yet established|identity is complete' "${DATA}/agents/default/${file}")" >&2; exit 1; }
+done
+cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/scaffold-IDENTITY.md"
 grep -q "MindStone Console's setup" "${DATA}/agents/default/IDENTITY.md" || { echo "the scaffold should say the Console wrote it" >&2; exit 1; }
 # The owner's own words stay in USER.md: IDENTITY.md reaches non-owners too.
 grep -q 'SYNTH-PURPOSE-102\|SYNTH-PROJECT-102\|SYNTH-CONTEXT-102' "${DATA}/agents/default/IDENTITY.md" && { echo "IDENTITY.md carries the owner's own words" >&2; exit 1; }
@@ -215,7 +221,7 @@ grep -q 'SYNTH-PURPOSE-102' "${DATA}/agents/default/USER.md" && grep -q 'SYNTH-P
 curl -s -o "${BODY}" -X POST -H "Authorization: Bearer ${ONB_TOKEN}" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-early-user' -H 'x-mindstone-conversation-id: conv-early-user' \
   -d '{"model":"mindstone/default","messages":[{"role":"user","content":"hello from a user"}]}' "${BASE}/v1/chat/completions" >/dev/null
 grep -q 'SYNTH-PURPOSE-102\|SYNTH-PROJECT-102\|SYNTH-CONTEXT-102' "${CAPTURE}" && { echo "a Console user's prompt carried the owner's About-you words" >&2; exit 1; }
-grep -q 'MindStone Agent Identity Pending' "${CAPTURE}" || { echo "control: the non-owner prompt should carry the real IDENTITY.md scaffold" >&2; exit 1; }
+grep -q "MindStone Console's setup" "${CAPTURE}" || { echo "control: the non-owner prompt should carry the real IDENTITY.md scaffold" >&2; exit 1; }
 grep -q 'SYNTH-CONTEXT-102' "${DATA}/agents/default/USER.md" || { echo "USER.md should carry the user's context" >&2; exit 1; }
 grep -q '^## Owner-only rules' "${DATA}/agents/default/USER.md" && { echo "a heading in the user's text became a USER.md section" >&2; exit 1; }
 grep -q '^\\## Owner-only rules' "${DATA}/agents/default/USER.md" || { echo "the user's heading should be kept as quoted text" >&2; exit 1; }
@@ -232,7 +238,8 @@ printf '# Wren\n\nA real identity the owner approved.\n' > "${DATA}/agents/defau
 expect "$(post /admin/onboarding/complete '{"purpose":"another purpose"}')" 200 "finishing setup twice"
 [[ "$(field identity)" == kept ]] || { echo "a real identity must not be overwritten: $(cat "${BODY}")" >&2; exit 1; }
 grep -q 'A real identity the owner approved' "${DATA}/agents/default/IDENTITY.md" || { echo "IDENTITY.md was overwritten" >&2; exit 1; }
-printf '# MindStone Agent Identity Pending\n\nScaffold again for the chat checks.\n' > "${DATA}/agents/default/IDENTITY.md"
+# The scaffold onboarding wrote, again for the chat checks: formation must still recognise it.
+cp "${TEMP_RUNTIME}/scaffold-IDENTITY.md" "${DATA}/agents/default/IDENTITY.md"
 # The identity mode is checked.
 expect "$(patch onboarding '{"identity":{"mode":"whatever"}}')" 422 "an unknown identity mode"
 
@@ -319,6 +326,13 @@ const first = prompt("first");
 if (!first.includes(FORMATION)) fail("the owner's first chat after setup should start identity formation");
 if (!first.includes("SYNTH-CONTEXT-102")) fail("control: the owner's chat should carry USER.md");
 if (prompt("second").includes(FORMATION)) fail("identity formation ran again in the owner's second conversation");
+// Nothing in the prompt tells the agent its identity is pending, or to say so:
+// a fresh install's first answers came back with "my identity is still a pending scaffold".
+const SETUP_STATE = /scaffold|\bpending\b|placeholder|identity activation|acknowledge that first activation/i;
+for (const name of ["first", "second"]) {
+  const hit = prompt(name).match(SETUP_STATE);
+  if (hit) fail(`the owner's ${name} chat prompt carries setup-state wording: "${hit[0]}"`);
+}
 for (const name of ["user", "blank"]) {
   const p = prompt(name);
   if (p.includes("SYNTH-CONTEXT-102")) fail(`a Console ${name} got the owner's USER.md`);

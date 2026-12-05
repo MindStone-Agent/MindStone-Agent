@@ -1864,7 +1864,7 @@ function selectedIdentityToLines(identity: MindStoneOnboardingIdentity | undefin
     identity.candidateName ? `Candidate name: ${identity.candidateName}` : undefined,
     identity.identityDirection ? `Identity direction: ${identity.identityDirection}` : undefined,
     identity.namingNotes ? `Naming notes: ${identity.namingNotes}` : undefined,
-    "Identity rule: do not pretend the identity is complete until first activation/collaboration makes it real.",
+    "Identity rule: a name or persona is settled with the user, never invented.",
   ].filter((line): line is string => Boolean(line));
 }
 
@@ -2006,11 +2006,15 @@ export function writeOnboardingIdentityScaffold(params: {
   const userContext = quoteHeadings(markdownEscape(params.userContext ?? ""));
   const createdBy = params.createdBy ?? "`mindstone onboard`";
   const now = new Date().toISOString();
-  const identityBody = `# MindStone Agent Identity Pending
+  // Everything below reaches the model as the agent's identity, so it holds
+  // no setup state ("pending", "scaffold", "placeholder"): the agent repeated
+  // it to the user as if it were broken. isPendingMindStoneIdentity still
+  // recognises this file by its title and "Set up by" line.
+  const identityBody = `# MindStone Agent
 
-This identity scaffold was created by ${createdBy} on ${now}.
+Set up by ${createdBy} on ${now}.
 
-The agent has not yet established a durable name, voice, or self-description. On first activation, it should read the user context, understand the requested purpose, and collaboratively form its own identity rather than pretending a complete identity already exists.
+You are the user's MindStone assistant: capable, friendly and ready to help, in the voice of the base profile below. Introduce yourself as their MindStone assistant. If the user wants to give you a name or shape your voice, work it out with them.
 
 ## Base profile seed
 
@@ -2030,12 +2034,12 @@ ${profileDefinition?.purposeSeed || profile?.description || "No purpose seed pro
 - Do not overclaim unverified work.
 - Protect user files, credentials, and memory.
 - Prefer durable continuity over performative personality.
-- Treat any candidate name or direction as a seed, not a completed identity, until first activation and collaboration make it real.
+- Treat any candidate name or direction as a suggestion until the user approves it.
 `;
 
   const userBody = `# User Context
 
-This user/project context scaffold was created by ${createdBy} on ${now}.
+Set up by ${createdBy} on ${now}.
 
 ## Base profile
 
