@@ -32,7 +32,7 @@ export class ApprovalActionError extends Error {
     readonly code:
       | "not_found" | "already_decided" | "approve_running" | "changed" | "queue_busy" | "already_queued"
       | "memory_exists" | "unsafe_path" | "no_payload" | "no_personas_dir" | "persona_exists" | "persona_referenced"
-      | "no_persona_references" | "skill_exists" | "invalid_skill" | "install_failed"
+      | "no_persona_references" | "no_skills_dir" | "skill_exists" | "invalid_skill" | "install_failed"
       | "persona_pending" | "unknown_component" | "workflow_exists" | "workflow_referenced" | "invalid_workflow"
       | "knowledgebase_exists" | "invalid_knowledgebase" | "invalid_persona" | "persona_rejected" | "persona_missing",
     readonly status: number,
@@ -391,6 +391,10 @@ export function approveProposedAction(
     writeFileSync(target, action.memory.content.endsWith("\n") ? action.memory.content : `${action.memory.content}\n`);
     options.onDecision?.(action, "approved", `memory file written: ${safePath}`);
     return { outcome: "approved", kind: "memory_write", memoryFile: target };
+  }
+  // Said as what it is (#117), not as a missing payload; the action stays pending.
+  if (action.kind === "skill_install" && action.skill && !options.skillsDir) {
+    throw new ApprovalActionError("approving a skill needs the skills directory (the skillsDir option; the gateway and the CLI take it from skills.dir in the config, or the data directory's skills folder)", "no_skills_dir", 422);
   }
   if (action.kind === "skill_install" && action.skill && options.skillsDir) {
     // The proposal holds the whole skill (#104); nothing was written before

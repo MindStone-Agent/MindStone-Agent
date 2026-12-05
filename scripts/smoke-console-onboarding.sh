@@ -206,7 +206,13 @@ expect "$(post /admin/onboarding/complete '{"purpose":"Help me plan SYNTH-PURPOS
 [[ "$(field identity)" == created && "$(field user)" == created ]] || { echo "the scaffold should be written: $(cat "${BODY}")" >&2; exit 1; }
 grep -q "${TEMP_RUNTIME}" "${BODY}" && { echo "the response named a host path" >&2; exit 1; }
 [[ -f "${DATA}/agents/default/IDENTITY.md.pre-onboarding-placeholder.bak" ]] || { echo "the placeholder identity should be kept as a backup" >&2; exit 1; }
-grep -q 'MindStone Agent Identity Pending' "${DATA}/agents/default/IDENTITY.md" || { echo "IDENTITY.md should be the first-activation scaffold" >&2; exit 1; }
+grep -q '^# MindStone Agent$' "${DATA}/agents/default/IDENTITY.md" || { echo "IDENTITY.md should be the first-activation scaffold" >&2; exit 1; }
+# The scaffold is the agent's identity in every prompt: no setup state the
+# agent would repeat to the user ("my identity is still a pending scaffold").
+for file in IDENTITY.md USER.md; do
+  grep -qiE 'scaffold|pending|placeholder|first[- ]activation|not yet established|identity is complete' "${DATA}/agents/default/${file}" && { echo "${file} carries setup-state wording the agent repeats to the user: $(grep -iE 'scaffold|pending|placeholder|first[- ]activation|not yet established|identity is complete' "${DATA}/agents/default/${file}")" >&2; exit 1; }
+done
+cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/scaffold-IDENTITY.md"
 grep -q "MindStone Console's setup" "${DATA}/agents/default/IDENTITY.md" || { echo "the scaffold should say the Console wrote it" >&2; exit 1; }
 # The owner's own words stay in USER.md: IDENTITY.md reaches non-owners too.
 grep -q 'SYNTH-PURPOSE-102\|SYNTH-PROJECT-102\|SYNTH-CONTEXT-102' "${DATA}/agents/default/IDENTITY.md" && { echo "IDENTITY.md carries the owner's own words" >&2; exit 1; }
@@ -215,7 +221,7 @@ grep -q 'SYNTH-PURPOSE-102' "${DATA}/agents/default/USER.md" && grep -q 'SYNTH-P
 curl -s -o "${BODY}" -X POST -H "Authorization: Bearer ${ONB_TOKEN}" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-early-user' -H 'x-mindstone-conversation-id: conv-early-user' \
   -d '{"model":"mindstone/default","messages":[{"role":"user","content":"hello from a user"}]}' "${BASE}/v1/chat/completions" >/dev/null
 grep -q 'SYNTH-PURPOSE-102\|SYNTH-PROJECT-102\|SYNTH-CONTEXT-102' "${CAPTURE}" && { echo "a Console user's prompt carried the owner's About-you words" >&2; exit 1; }
-grep -q 'MindStone Agent Identity Pending' "${CAPTURE}" || { echo "control: the non-owner prompt should carry the real IDENTITY.md scaffold" >&2; exit 1; }
+grep -q "MindStone Console's setup" "${CAPTURE}" || { echo "control: the non-owner prompt should carry the real IDENTITY.md scaffold" >&2; exit 1; }
 grep -q 'SYNTH-CONTEXT-102' "${DATA}/agents/default/USER.md" || { echo "USER.md should carry the user's context" >&2; exit 1; }
 grep -q '^## Owner-only rules' "${DATA}/agents/default/USER.md" && { echo "a heading in the user's text became a USER.md section" >&2; exit 1; }
 grep -q '^\\## Owner-only rules' "${DATA}/agents/default/USER.md" || { echo "the user's heading should be kept as quoted text" >&2; exit 1; }
@@ -232,7 +238,8 @@ printf '# Wren\n\nA real identity the owner approved.\n' > "${DATA}/agents/defau
 expect "$(post /admin/onboarding/complete '{"purpose":"another purpose"}')" 200 "finishing setup twice"
 [[ "$(field identity)" == kept ]] || { echo "a real identity must not be overwritten: $(cat "${BODY}")" >&2; exit 1; }
 grep -q 'A real identity the owner approved' "${DATA}/agents/default/IDENTITY.md" || { echo "IDENTITY.md was overwritten" >&2; exit 1; }
-printf '# MindStone Agent Identity Pending\n\nScaffold again for the chat checks.\n' > "${DATA}/agents/default/IDENTITY.md"
+# The scaffold onboarding wrote, again for the chat checks: formation must still recognise it.
+cp "${TEMP_RUNTIME}/scaffold-IDENTITY.md" "${DATA}/agents/default/IDENTITY.md"
 # The identity mode is checked.
 expect "$(patch onboarding '{"identity":{"mode":"whatever"}}')" 422 "an unknown identity mode"
 
@@ -299,6 +306,18 @@ responses admin smoke-admin responses-admin
 code="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST -H "Authorization: Bearer ${ONB_TOKEN}" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' \
   -d '{"model":"mindstone/default","user":"smoke-admin","input":"anon via responses"}' "${BASE}/v1/responses")"
 [[ "${code}" == 400 ]] || { echo "a non-owner responses turn with no user id should be refused, got ${code}" >&2; exit 1; }
+# An install set up before #289 keeps its old-format scaffold (onboarding never rewrites it):
+# formation still starts on it.
+rm -f "${DATA}/identity-formation/default.json"
+cat > "${DATA}/agents/default/IDENTITY.md" <<'OLD'
+# MindStone Agent Identity Pending
+
+This identity scaffold was created by the MindStone Console's setup on 2026-12-03T22:27:24.184Z.
+
+The agent has not yet established a durable name, voice, or self-description. On first activation, it should read the user context, understand the requested purpose, and collaboratively form its own identity rather than pretending a complete identity already exists.
+OLD
+chat admin conv-old-format old-format
+[[ -f "${DATA}/identity-formation/default.json" ]] || { echo "an old-format scaffold should still start identity formation" >&2; exit 1; }
 # An agent that already has a real identity isn't sent back to formation.
 rm -f "${DATA}/identity-formation/default.json"
 printf '# Wren\n\nAn established identity the owner approved.\n' > "${DATA}/agents/default/IDENTITY.md"
@@ -319,6 +338,13 @@ const first = prompt("first");
 if (!first.includes(FORMATION)) fail("the owner's first chat after setup should start identity formation");
 if (!first.includes("SYNTH-CONTEXT-102")) fail("control: the owner's chat should carry USER.md");
 if (prompt("second").includes(FORMATION)) fail("identity formation ran again in the owner's second conversation");
+// Nothing in the prompt tells the agent its identity is pending, or to say so:
+// a fresh install's first answers came back with "my identity is still a pending scaffold".
+const SETUP_STATE = /scaffold|\bpending\b|placeholder|identity activation|acknowledge that first activation/i;
+for (const name of ["first", "second"]) {
+  const hit = prompt(name).match(SETUP_STATE);
+  if (hit) fail(`the owner's ${name} chat prompt carries setup-state wording: "${hit[0]}"`);
+}
 for (const name of ["user", "blank"]) {
   const p = prompt(name);
   if (p.includes("SYNTH-CONTEXT-102")) fail(`a Console ${name} got the owner's USER.md`);
@@ -331,14 +357,17 @@ if (prompt("demoted").includes("onb: Hi, I just set you up.")) fail("the same us
 if (prompt("responses-user").includes("SYNTH-CONTEXT-102")) fail("a Console user got the owner's USER.md through /v1/responses");
 if (prompt("responses-user").includes("onb: Hi, I just set you up.")) fail("a Console user reached the owner's session through /v1/responses");
 if (!prompt("responses-admin").includes("SYNTH-CONTEXT-102")) fail("control: a Console admin through /v1/responses is the owner");
+if (!prompt("old-format").includes(FORMATION)) fail("an install's old-format scaffold didn't start identity formation");
 if (prompt("established").includes(FORMATION)) fail("an agent with an established identity was sent back to identity formation");
 if (prompt("established-default").includes(FORMATION)) fail("an established identity at the default path was sent back to identity formation");
-// The event is recorded once, in the first conversation's transcript.
+// The event is recorded once per formation: in the first conversation's transcript, and in the
+// old-format case's, which ran after the marker was cleared.
 const dir = `${process.env.TR}/mindstone/transcripts`;
 const events = readdirSync(dir).filter((f) => f.endsWith(".jsonl"))
-  .flatMap((f) => readFileSync(`${dir}/${f}`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)))
-  .filter((e) => e.metadata?.event === "identity_formation_prompted");
-if (events.length !== 1) fail(`identity_formation_prompted should be recorded once, got ${events.length}`);
+  .map((f) => readFileSync(`${dir}/${f}`, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)))
+  .map((entries) => entries.filter((e) => e.metadata?.event === "identity_formation_prompted").length)
+  .filter((count) => count > 0);
+if (events.length !== 2 || events.some((count) => count !== 1)) fail(`identity_formation_prompted should be recorded once in each of two transcripts, got ${JSON.stringify(events)}`);
 NODE
 
 echo "Console onboarding smoke test passed."

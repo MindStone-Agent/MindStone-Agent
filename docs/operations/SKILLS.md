@@ -85,6 +85,49 @@ loads only those.
   boundary — the same principle the Integration Builder skill itself teaches.
 - Overwrites (draft over draft, install over installed) require `--force`.
 
+## Uninstalling a skill
+
+Uninstalling deletes the skill's installed folder, `<skills dir>/<id>`. The
+skill is out of the owner's prompt from the next turn, and the Skills list no
+longer shows it as installed.
+
+- Admin API: `DELETE /admin/skills/<id>`. It needs no advanced-settings
+  permission (installing a skill does; taking one out of the prompt does
+  not), and is audited as `skill_uninstalled` with the skill's id.
+- CLI, on the gateway host: `mindstone skill uninstall <id> [--json]`.
+
+What it leaves alone: drafts (a draft of the same id included), every other
+skill, and the built-ins. A built-in that was installed is still listed as a
+built-in afterwards.
+
+The installed files are deleted, not kept anywhere. To install the skill
+again, install a draft of it: one that is already there, or a new one (for a
+built-in, `skill build --from-builtin <id>` or the Console's Skills page). A
+custom skill with no draft has to be written again, so copy its text first if
+you may want it back (`mindstone skill load <id>`, or `GET /admin/skills/<id>`).
+
+Uninstalling a skill that is not installed is refused: `404` from the API
+(`not_found`), an error from the CLI. A skill folder that is a link is never
+removed (`409`, `unsafe_path`): remove the link on the host. A folder the list
+shows as installed with an error (a skill that doesn't load) can be
+uninstalled like any other when its name is a skill id (lowercase letters,
+digits and hyphens; up to 64 characters for the API). A folder under any other
+name is not a skill id: remove it on the host. When some files can't be
+removed (`500`, `uninstall_failed`), others may already be gone: the skill can
+be out of the prompt and listed as installed with an error. List again, fix
+the folder on the host, and uninstall again.
+
+**Personas that list the skill.** A persona's `skills.json` is not changed.
+While that persona is active, the missing skill is skipped and its other
+listed skills load as before; if none of its listed skills is installed, the
+prompt says the persona has no installed skills. The turn's transcript entry
+records the skipped id (`personaComponents.skillsMissing`), and
+`mindstone skill status` shows the reference as `missing` (or as `builtin`
+or `draft`, if the id is a built-in's or a draft of it exists; neither is in
+the prompt). Saving that persona's skill list again through the
+admin API with the uninstalled skill still in it is refused (`422`,
+`unknown_component`): take the skill off the list, or install it again.
+
 ## Discovery / status
 
 - `mindstone skill list [--json]` — built-ins + installed + drafts; broken
@@ -107,6 +150,10 @@ installed skills go into the owner's prompt; with none listed, all of them do
 
 The built-in QA skill and the prompt budget check: `npm run smoke:qa-skill`
 (no model is run; what the agent does with the skill is not tested there).
+
+Uninstall: `npm run smoke:skill-uninstall` (the admin API on a running
+gateway, with the prompt the mock provider receives) and `npm run smoke:skill`
+(the CLI). No model is run.
 
 Implemented + smoke-tested (`npm run smoke:skill`, 2026-07-02): artifact schema
 round-trip, draft/install approval path with refusal-without---force, built-in

@@ -85,6 +85,8 @@ export function isInitializerPlaceholderIdentity(markdown: string): boolean {
 
 export function isPendingMindStoneIdentity(markdown: string): boolean {
   return /^#\s+MindStone Agent Identity Pending\s*$/m.test(markdown) ||
+    // The onboarding scaffold: its title and the line naming who set it up and when.
+    (/^#\s+MindStone Agent\s*$/m.test(markdown) && /^Set up by .+ on \d{4}-\d{2}-\d{2}T\S+\.\s*$/m.test(markdown)) ||
     isInitializerPlaceholderIdentity(markdown) ||
     (
       /identity scaffold was created by `mindstone onboard`/i.test(markdown) &&
