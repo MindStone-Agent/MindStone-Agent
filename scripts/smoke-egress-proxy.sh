@@ -263,6 +263,28 @@ await new Promise((r) => setTimeout(r, 700));
 is("revoke: the revoked name's tunnel and request are closed, the other tunnel stays open", [dropTunnel.state.closed, slowClosed, keepTunnel.state.closed], [true, true, false]);
 keepTunnel.socket.destroy();
 revoking.close();
+
+// A plain HTTP request the sandbox drops during the lookup leaves nothing tracked: when its name is
+// later taken off the list, there is nothing to close and no "revoked" line.
+writeFileSync(allowFile, JSON.stringify({ allow: ["slow-lookup.org"] }));
+const lines = [];
+const realWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => { lines.push(String(chunk)); return realWrite(chunk, ...rest); };
+const lookupWait = await startProxy({ port: 0, host: "127.0.0.1", allowFile, upstream: { host: "127.0.0.1", port: upstream.address().port }, resolve: async () => { await new Promise((r) => setTimeout(r, 300)); return ["151.101.0.223"]; }, revokeCheckMs: 100 });
+for (let i = 0; i < 3; i += 1) {
+  const early = request({ host: "127.0.0.1", port: lookupWait.address().port, path: "http://slow-lookup.org/x", headers: { host: "slow-lookup.org" } });
+  early.on("error", () => {});
+  early.end();
+  setTimeout(() => early.destroy(), 50);
+}
+await new Promise((r) => setTimeout(r, 600));
+writeFileSync(allowFile, JSON.stringify({ allow: [] }));
+utimesSync(allowFile, new Date(), new Date(Date.now() + 60_000));
+await new Promise((r) => setTimeout(r, 400));
+process.stdout.write = realWrite;
+is("revoke: requests dropped during the lookup were never tracked (no revoked lines)", lines.filter((l) => l.includes('"decision":"revoked"') && l.includes("slow-lookup.org")).length, 0);
+is("revoke: ... they are logged as closed before they opened", lines.filter((l) => l.includes("closed the connection before it was opened") && l.includes("slow-lookup.org")).length, 3);
+lookupWait.close();
 upstream.close();
 
 // --- One limit for tunnels and plain HTTP, taken before the lookup; a sandbox that leaves during

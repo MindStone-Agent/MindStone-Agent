@@ -219,7 +219,7 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     for (const entry of [...live]) {
       if (hostAllowed(entry.host, list)) continue;
       live.delete(entry);
-      log({ kind: entry.kind, host: entry.host, decision: "revoked", reason: `${entry.host} was taken off the allow-list; the open connection was closed` });
+      log({ kind: entry.kind, host: entry.host, decision: "revoked", reason: `${entry.host} is no longer on the allow-list (taken off it, or the list can't be read); the open connection was closed` });
       entry.close();
     }
   }, revokeCheckMs);
@@ -272,6 +272,11 @@ export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream,
     if (routed.refused) {
       log({ kind: "http", host: shownTarget(url.hostname), port: Number(url.port || 80), decision: "refused", reason: routed.refused });
       res.writeHead(403, { "content-type": "text/plain" }).end(`Refused by the sandbox's egress proxy: ${routed.refused}\n`);
+      return;
+    }
+    // A sandbox that left during the lookup: its close has already fired, so nothing would untrack it.
+    if (res.destroyed || req.destroyed) {
+      log({ kind: "http", host: target.host, port: target.port, decision: "failed", reason: "the sandbox closed the connection before it was opened" });
       return;
     }
     const untrack = track("http", target.host, () => { outgoing.destroy(); res.destroy(); });

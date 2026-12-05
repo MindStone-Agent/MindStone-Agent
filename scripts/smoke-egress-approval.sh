@@ -80,7 +80,10 @@ is("2: a punycode name is shown in ASCII first, its Unicode beside", puny.propos
 is("2: a name of one script with accents isn't flagged", puny.proposals[0]?.summary.includes("Careful"), false);
 store.decide(puny.proposals[0].id, { status: "rejected", decidedBy: "smoke", now: new Date().toISOString() });
 const lookalike = discipline(one("xn--pypal-4ve.com"), { allowNetwork: true, egressAllowed: () => [] });
-is("2: a name mixing Latin and Cyrillic letters is flagged", lookalike.proposals[0]?.summary.endsWith("Careful: one part of this name mixes Latin and Cyrillic letters, as names made to look like other names do."), true);
+is("2: a name mixing Latin and Cyrillic letters is flagged", lookalike.proposals[0]?.summary.endsWith("Careful: one part of this name mixes Latin and Cyrillic letters; check it isn't imitating another name."), true);
+const { mixedScripts } = await import("./packages/mindstone-core/dist/index.js");
+is("2: two scripts the table doesn't name still count as a mix", Boolean(mixedScripts("ሀበ-தமி.com")) && Boolean(mixedScripts("ⴰⵣ-ሀ.com")), true);
+is("2: a hyphen and digits don't make a mix", mixedScripts("pypi-2.org"), undefined);
 store.decide(lookalike.proposals[0].id, { status: "rejected", decidedBy: "smoke", now: new Date().toISOString() });
 const japanese = discipline(one("xn--v8j0cwa6gy22xv2ya.jp"), { allowNetwork: true, egressAllowed: () => [] });
 is("2: Japanese (Han with kana) isn't flagged", [japanese.proposals.length, japanese.proposals[0]?.summary.includes("Careful")], [1, false]);
@@ -264,7 +267,7 @@ if (detail.status !== 200 || detail.body.action?.egress?.domain !== "pypi.org" |
 fs.mkdirSync(`${root}/mindstone/admin`, { recursive: true });
 fs.writeFileSync(permsFile, JSON.stringify({ advancedSettings: false }));
 let res = await admin("POST", `/admin/approvals/${card.id}/approve`, {});
-if (res.status !== 403) fail("5: approving without the advanced-settings permission should be refused: " + JSON.stringify(res));
+if (res.status !== 403 || res.body.code !== "advanced") fail("5: approving without the advanced-settings permission should be refused, with code advanced: " + JSON.stringify(res));
 if (egressCards()[0].status !== "pending" || (readConfig().sandbox?.egress?.allow ?? []).length !== 0) fail("5: a refused approve changed something");
 const now = Date.now();
 fs.writeFileSync(permsFile, JSON.stringify({ advancedSettings: true, grantedBy: "smoke-admin", grantedAt: new Date(now - 60_000).toISOString(), expiresAt: new Date(now + 3_600_000).toISOString() }));

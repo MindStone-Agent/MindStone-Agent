@@ -4146,8 +4146,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
 
   if (req.method === "POST" && approvalMatch && approvalMatch[2]) {
     // Approve or reject a proposed action (#84), with the same guards as
-    // `mindstone approvals` (core's approval actions). No advanced-settings
-    // gate: approving is the normal path for an approval_required connector.
+    // `mindstone approvals` (core's approval actions). A send or a mutation needs no
+    // advanced-settings permission (approving is the normal path for an approval_required
+    // connector); a skill or a network domain does, checked under the lock below.
     const decision = approvalMatch[2] as "approve" | "reject";
     const body = await readAdminBody(req, res);
     if (!body) return;

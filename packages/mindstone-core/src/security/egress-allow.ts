@@ -51,7 +51,7 @@ export function egressCardSentence(host: string): string {
   try { unicode = domainToUnicode(host) || host; } catch { unicode = host; }
   const shown = unicode !== host ? `${host} (shown in Unicode as ${JSON.stringify(unicode)})` : host;
   const scripts = mixedScripts(unicode);
-  const warning = scripts ? ` Careful: one part of this name mixes ${scripts.join(" and ")} letters, as names made to look like other names do.` : "";
+  const warning = scripts ? ` Careful: one part of this name mixes ${scripts.join(" and ")} letters; check it isn't imitating another name.` : "";
   return `Lets the sandbox connect to ${shown} over HTTP and HTTPS: only this exact host, not its subdomains, in every owner conversation, until it is removed from sandbox.egress.allow in the config.${warning}`;
 }
 
@@ -61,16 +61,27 @@ const CARD_SCRIPTS: Array<[string, RegExp]> = [
   ["Armenian", /\p{Script=Armenian}/u], ["Hebrew", /\p{Script=Hebrew}/u], ["Arabic", /\p{Script=Arabic}/u],
   ["Cherokee", /\p{Script=Cherokee}/u], ["Georgian", /\p{Script=Georgian}/u], ["Han", /\p{Script=Han}/u],
   ["Hiragana", /\p{Script=Hiragana}/u], ["Katakana", /\p{Script=Katakana}/u], ["Hangul", /\p{Script=Hangul}/u],
-  ["Thai", /\p{Script=Thai}/u], ["Devanagari", /\p{Script=Devanagari}/u],
+  ["Thai", /\p{Script=Thai}/u], ["Devanagari", /\p{Script=Devanagari}/u], ["Bengali", /\p{Script=Bengali}/u],
+  ["Tamil", /\p{Script=Tamil}/u], ["Telugu", /\p{Script=Telugu}/u], ["Kannada", /\p{Script=Kannada}/u],
+  ["Malayalam", /\p{Script=Malayalam}/u], ["Gujarati", /\p{Script=Gujarati}/u], ["Gurmukhi", /\p{Script=Gurmukhi}/u],
+  ["Sinhala", /\p{Script=Sinhala}/u], ["Khmer", /\p{Script=Khmer}/u], ["Lao", /\p{Script=Lao}/u],
+  ["Myanmar", /\p{Script=Myanmar}/u], ["Tibetan", /\p{Script=Tibetan}/u], ["Mongolian", /\p{Script=Mongolian}/u],
+  ["Ethiopic", /\p{Script=Ethiopic}/u], ["Tifinagh", /\p{Script=Tifinagh}/u], ["Coptic", /\p{Script=Coptic}/u],
+  ["Syriac", /\p{Script=Syriac}/u], ["Thaana", /\p{Script=Thaana}/u], ["Lisu", /\p{Script=Lisu}/u],
+  ["Canadian Aboriginal", /\p{Script=Canadian_Aboriginal}/u], ["Vai", /\p{Script=Vai}/u], ["Bopomofo", /\p{Script=Bopomofo}/u],
 ];
 
-/** The scripts mixed in the first label of a Unicode name whose letters come from more than one script, else undefined. */
+/**
+ * The scripts mixed in a label of a Unicode name (the first label found whose letters come from more
+ * than one script), else undefined. A script not in the table counts as its own "unlisted script",
+ * distinct per code point block it can't name, so two unlisted scripts still count as a mix.
+ */
 export function mixedScripts(unicodeName: string): string[] | undefined {
   for (const label of unicodeName.split(".")) {
     const found = new Set<string>();
     for (const char of label) {
       if (!/\p{L}/u.test(char)) continue;
-      const script = CARD_SCRIPTS.find(([, pattern]) => pattern.test(char))?.[0] ?? "other";
+      const script = CARD_SCRIPTS.find(([, pattern]) => pattern.test(char))?.[0] ?? `an unlisted script (U+${(char.codePointAt(0)! >> 8).toString(16).toUpperCase().padStart(2, "0")}xx)`;
       found.add(script);
     }
     // Japanese mixes Han and kana by design; that alone isn't a lookalike.
