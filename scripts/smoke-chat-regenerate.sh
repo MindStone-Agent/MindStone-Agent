@@ -471,7 +471,7 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
   expect("a regenerate of an image turn: taken back and sent again with its image's note, once", t.saw, [sawAs("What is in this screenshot?"), A(held[1].content), held[2], A(held[3].content), sawAs("")]);
   // Over the limit: a readable 400.
   const huge = "data:image/png;base64," + "A".repeat(33 * 1024 * 1024);
-  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-img-huge" }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: huge } }] }] }) });
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", "x-mindstone-user-id": "smoke-admin", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv-img-huge" }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: huge } }] }] }) }).catch((error) => fail("a request over 32 MiB got no answer (the connection was reset before the client could read the refusal): " + error.message));
   const answer = await response.json().catch(() => ({}));
   if (response.status !== 400 || answer.error?.code !== "request_too_large" || !/at most 32 MiB/.test(answer.error?.message ?? "")) fail("a request over 32 MiB: " + response.status + " " + JSON.stringify(answer).slice(0, 300));
 }
