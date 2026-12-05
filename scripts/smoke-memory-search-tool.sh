@@ -158,6 +158,44 @@ const firstResult = /\n1\. [^\n]*\n\s+([^\n]*)/.exec(text)?.[1] ?? "";
 if (firstResult.trim() !== "BROWSE-ROW 249") bad.push("U5 the newest record is not first in a listing over sqlite and a local document: " + text.slice(0, 600));
 fs.rmSync(root5, { recursive: true, force: true });
 
+// U6. Journals and memory files have no stored date: a listing sorts, cuts and filters them by the date
+// the tool shows (a journal's file name, else the file's change), not as the oldest records.
+const root6 = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "mst-journal-"));
+const paths6 = runtimePathsFromEnv({ ...process.env, MINDSTONE_AGENT_RUNTIME_DIR: root6 });
+fs.mkdirSync(paths6.transcriptDir, { recursive: true });
+const line6 = (i) => JSON.stringify({ id: `j${String(i).padStart(3, "0")}`, sessionKey: "agent:console:console:admin:conv-journal", agentId: "default", role: "user", text: `JOURNAL-PROBE row ${i}`, timestamp: "2026-11-21T12:00:00.000Z", source: { substrate: "openai", channel: "openai-chat-completions", chatType: "internal" } });
+fs.writeFileSync(path.join(paths6.transcriptDir, "journal.jsonl"), Array.from({ length: 250 }, (_, i) => line6(i)).join("\n") + "\n");
+fs.mkdirSync(paths6.journalDir, { recursive: true });
+const journalFile = path.join(paths6.journalDir, "2026-11-30.md");
+fs.writeFileSync(journalFile, "# Journal\n\nJOURNAL-PROBE the newest entry is this journal\n");
+// Its file changed long before its name's date: the name's date is the one shown, and the one that counts.
+fs.utimesSync(journalFile, new Date("2026-11-10T12:00:00Z"), new Date("2026-11-10T12:00:00Z"));
+fs.mkdirSync(paths6.memoryDir, { recursive: true });
+const memoryFile6 = path.join(paths6.memoryDir, "probe_note.md");
+fs.writeFileSync(memoryFile6, "# Probe note\n\nJOURNAL-PROBE a memory file dated by its change\n");
+fs.utimesSync(memoryFile6, new Date("2026-11-10T12:00:00Z"), new Date("2026-11-10T12:00:00Z"));
+backfillSqliteMemoryIndex({ paths: paths6, config: { memory: { vectorStore: "sqlite-vec" } } });
+const sqlite6 = () => new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths6) });
+const providers6 = {
+  "sqlite": sqlite6,
+  "sqlite and a local document": () => selectMemoryRecallProvider({ sqlite: sqlite6(), localDocuments: [{ id: "local:j", kind: "doc", text: "JOURNAL-PROBE local", timestamp: "2026-11-21T06:00:00.000Z" }], fileMemory: [] }),
+};
+const run6 = (params, provider) => runMemorySearch(params, { provider, documents: () => [], timeZone: "UTC", now: () => now }).then((r) => r.content[0].text);
+for (const [label, provider] of Object.entries(providers6)) {
+  text = await run6({ since: "2026-11-20" }, provider);
+  const first6 = /\n1\. ([^\n]*)\n\s+([^\n]*)/.exec(text);
+  if (!first6 || !first6[2].includes("the newest entry is this journal") || !first6[1].includes("2026-11-30 (journal file name)")) bad.push(`U6 ${label}: the newest journal is not first in a listing: ` + text.slice(0, 500));
+  text = await run6({ since: "2026-11-29", until: "2026-11-30" }, provider);
+  if (!text.includes("the newest entry is this journal")) bad.push(`U6 ${label}: a journal whose file-name date is in the range was left out (its file changed outside it): ` + text.slice(0, 400));
+  text = await run6({ since: "2026-11-09", until: "2026-11-10" }, provider);
+  if (text.includes("the newest entry is this journal")) bad.push(`U6 ${label}: a journal was included by its file change date, not its file-name date: ` + text.slice(0, 400));
+  if (!text.includes("a memory file dated by its change")) bad.push(`U6 ${label}: a memory file in the range by its change date was left out: ` + text.slice(0, 400));
+}
+// The provider applies the same rule before its cut: an undated row outside the range takes no slot.
+const direct6 = await sqlite6().search({ text: "", limit: 10, search: { browse: true, since: "2026-11-09T00:00:00.000Z", until: "2026-11-11T00:00:00.000Z", timeZone: "UTC" } });
+if (direct6.some((h) => h.kind === "journal") || !direct6.some((h) => String(h.path).endsWith("probe_note.md")) || direct6.some((h) => h.kind === "transcript")) bad.push("U6 the sqlite provider did not date undated rows by the shared rule before its cut: " + direct6.map((h) => h.path ?? h.id).join(", "));
+fs.rmSync(root6, { recursive: true, force: true });
+
 // U4. Who gets the tools.
 const cfg = { routing: { mode: "pi-session" }, memory: { vectorStore: "sqlite-vec" } };
 const names = (input) => memoryToolsForTurn({ config: cfg, agentId: "default", ...input }).map((t) => t.name).sort().join(",");

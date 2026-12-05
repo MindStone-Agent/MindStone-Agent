@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 import { rankMemoryHitsWithScri } from "./scri-ranking.js";
 import { logRecallUsage } from "./recall-usage.js";
+import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
 
 export type MemoryRecallInput = {
   agentId: string;
@@ -72,12 +73,6 @@ function chunkFromDocument(document: MemoryDocument, ordinal: number): MemoryHit
   };
 }
 
-/** A hit's stored date in ms (the sqlite index's source date, else the document's own), 0 when it has none. */
-export function memoryHitStoredDateMs(hit: MemoryHit): number {
-  const stored = typeof hit.metadata?.sourceTimestamp === "string" ? hit.metadata.sourceTimestamp : hit.timestamp;
-  return (stored ? Date.parse(stored) : Number.NaN) || 0;
-}
-
 export class LocalMemoryRecallProvider implements MemoryRecallProvider {
   readonly id = "local";
   readonly #documents: MemoryDocument[];
@@ -91,21 +86,16 @@ export class LocalMemoryRecallProvider implements MemoryRecallProvider {
     const filter = query.search;
     if (filter) {
       // The memory search tool (#120): kinds and dates first; with no query text, newest first.
-      const since = filter.since ? Date.parse(filter.since) : undefined;
-      const until = filter.until ? Date.parse(filter.until) : undefined;
-      const dated = (document: MemoryDocument) => {
-        const at = document.timestamp ? Date.parse(document.timestamp) : Number.NaN;
-        // An undated document is kept: the caller dates it (a journal's file name, a file's change time).
-        if (Number.isNaN(at)) return true;
-        return (since === undefined || at >= since) && (until === undefined || at < until);
-      };
+      // One dating rule (record-date.ts) for the filter, the order and what the tool shows.
+      const timeZone = filter.timeZone ?? "UTC";
+      const dated = (document: MemoryDocument) => memoryRecordInRange(document, { since: filter.since, until: filter.until, timeZone });
       const candidates = this.#documents
         .map((document, index) => ({ document, index }))
         .filter(({ document }) => (!filter.kinds || filter.kinds.includes(document.kind)) && dated(document));
       if (filter.browse) {
         return candidates
           .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: 1 }))
-          .sort((a, b) => memoryHitStoredDateMs(b) - memoryHitStoredDateMs(a) || a.id.localeCompare(b.id))
+          .sort((a, b) => memoryRecordDateMs(b, timeZone) - memoryRecordDateMs(a, timeZone) || a.id.localeCompare(b.id))
           .slice(0, limit);
       }
       return candidates
@@ -183,7 +173,8 @@ export class CombinedMemoryRecallProvider implements MemoryRecallProvider {
     // The memory search tool's listing (#120): every score is the same, so the cut is by stored date,
     // newest first; by score it would fall by chunk id and could drop the newest records.
     if (query.search?.browse) {
-      const byDate = (a: MemoryHit, b: MemoryHit) => memoryHitStoredDateMs(b) - memoryHitStoredDateMs(a) || a.chunkId.localeCompare(b.chunkId);
+      const timeZone = query.search.timeZone ?? "UTC";
+      const byDate = (a: MemoryHit, b: MemoryHit) => memoryRecordDateMs(b, timeZone) - memoryRecordDateMs(a, timeZone) || a.chunkId.localeCompare(b.chunkId);
       return results.sort(byDate).slice(0, limit);
     }
     // Quota hits first: when a source's two copies carry the same text, the

@@ -45,11 +45,13 @@ export type MemoryQuery = {
 export type MemorySearchFilter = {
   /** Only these record kinds. An empty list matches nothing. */
   kinds?: readonly MemoryKind[];
-  /** ISO instants: records dated at or after `since` and before `until`. A record with no stored date is kept for the caller to date. */
+  /** ISO instants: records dated (record-date.ts: stored date, else journal file name, else file change) at or after `since` and before `until`. */
   since?: string;
   until?: string;
   /** No query text: every record that passes the filters is a candidate, newest first. */
   browse?: boolean;
+  /** The zone a journal's file-name date is read in (record-date.ts); default UTC. */
+  timeZone?: string;
 };
 
 export type MemoryRecallConfig = {

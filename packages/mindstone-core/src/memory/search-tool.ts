@@ -14,9 +14,8 @@
  * last week"). Output is model-facing: every snippet and read goes through
  * the same secret masking as the recall index.
  */
-import { statSync } from "node:fs";
-import { basename } from "node:path";
 import { scopeMatchesRecallFilter } from "../app-engine/types.js";
+import { memoryRecordDate, zoneDayStart, zoneParts } from "./record-date.js";
 import { redactSecrets } from "./redact.js";
 import { logRecallUsage } from "./recall-usage.js";
 import type { MemoryDocument, MemoryHit, MemoryKind, MemoryRecallProvider } from "./types.js";
@@ -88,57 +87,6 @@ export function memorySearchTimeZone(env: NodeJS.ProcessEnv = process.env): stri
     }
   }
   return "UTC";
-}
-
-const formatters = new Map<string, Intl.DateTimeFormat>();
-function zoneFormatter(timeZone: string): Intl.DateTimeFormat {
-  let formatter = formatters.get(timeZone);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hourCycle: "h23",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      weekday: "short",
-    });
-    formatters.set(timeZone, formatter);
-  }
-  return formatter;
-}
-
-type ZoneParts = { year: number; month: number; day: number; hour: number; minute: number; second: number; isoWeekday: number };
-const WEEKDAYS: Record<string, number> = { Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 };
-
-function zoneParts(ms: number, timeZone: string): ZoneParts {
-  const parts = Object.fromEntries(zoneFormatter(timeZone).formatToParts(new Date(ms)).map((part) => [part.type, part.value]));
-  return {
-    year: Number(parts.year),
-    month: Number(parts.month),
-    day: Number(parts.day),
-    hour: Number(parts.hour) % 24,
-    minute: Number(parts.minute),
-    second: Number(parts.second),
-    isoWeekday: WEEKDAYS[parts.weekday] ?? 1,
-  };
-}
-
-/** The zone's offset from UTC at an instant, in ms. */
-function zoneOffset(ms: number, timeZone: string): number {
-  const p = zoneParts(ms, timeZone);
-  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(ms / 1000) * 1000;
-}
-
-/** Midnight that starts a calendar day in the zone, as a UTC instant. Day and month may overflow (Date.UTC carries them). */
-function zoneDayStart(year: number, month: number, day: number, timeZone: string): number {
-  const guess = Date.UTC(year, month - 1, day);
-  const offset = zoneOffset(guess, timeZone);
-  const first = guess - offset;
-  const corrected = zoneOffset(first, timeZone);
-  return corrected === offset ? first : guess - corrected;
 }
 
 export type MemoryDateRange = { start: number; end: number };
@@ -215,25 +163,6 @@ function searchKindOf(kind: MemoryKind): MemorySearchKind {
   if (kind === "transcript") return "conversation";
   if (kind === "journal") return "journal";
   return "memory";
-}
-
-/** A record's date: the stored one; else a journal's date in its file name; else its file's last change. */
-function recordDate(hit: MemoryHit, timeZone: string): { at: number; source: "stored" | "journal file name" | "file modified" } | undefined {
-  const stored = typeof hit.metadata?.sourceTimestamp === "string" ? hit.metadata.sourceTimestamp : hit.timestamp;
-  const storedAt = stored ? Date.parse(stored) : Number.NaN;
-  if (Number.isFinite(storedAt)) return { at: storedAt, source: "stored" };
-  if (hit.kind === "journal" && hit.path) {
-    const named = /(\d{4})-(\d{2})-(\d{2})/.exec(basename(hit.path));
-    if (named) return { at: zoneDayStart(Number(named[1]), Number(named[2]), Number(named[3]), timeZone), source: "journal file name" };
-  }
-  if (hit.path) {
-    try {
-      return { at: statSync(hit.path).mtimeMs, source: "file modified" };
-    } catch {
-      // Gone since it was indexed: no date.
-    }
-  }
-  return undefined;
 }
 
 /**
@@ -350,6 +279,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
       ...(since !== undefined ? { since: new Date(since).toISOString() } : {}),
       ...(until !== undefined ? { until: new Date(until).toISOString() } : {}),
       ...(query ? {} : { browse: true }),
+      timeZone,
     },
   });
   // Every hit is checked again here: a provider may not apply the filters (or apply only some).
@@ -361,7 +291,7 @@ export async function runMemorySearch(params: MemorySearchParams, options: Memor
     // The owner's unscoped view, as auto-recall's: a scoped (tenant) record never surfaces.
     if (!scopeMatchesRecallFilter(hit.metadata?.scope as Record<string, unknown> | undefined, undefined)) continue;
     if (kinds && !kinds.includes(hit.kind)) continue;
-    const date = recordDate(hit, timeZone);
+    const date = memoryRecordDate(hit, timeZone);
     if (since !== undefined || until !== undefined) {
       if (!date) continue;
       if (since !== undefined && date.at < since) continue;

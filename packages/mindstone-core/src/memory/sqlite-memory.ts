@@ -11,6 +11,7 @@ import type { TranscriptEntry } from "../transcript/index.js";
 import { stripGatewayNotes } from "../channels/gateway-notes.js";
 import { createMemoryEmbeddingProvider, embeddingFailureCause, memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "./embedding.js";
 import { discoverFileMemoryDocuments } from "./file-memory.js";
+import { memoryRecordDateMs, memoryRecordInRange, type MemoryDatable } from "./record-date.js";
 import { redactSecrets } from "./redact.js";
 import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider, MemorySearchFilter } from "./types.js";
 
@@ -1280,6 +1281,11 @@ function excludesOwnerTranscripts(query: MemoryQuery): boolean {
   return query.excludeOwnerTranscripts === true || isScopedQuery(query.scope);
 }
 
+/** An index row in the shape the dating rule reads. */
+function datableRow(row: StoredChunk): MemoryDatable {
+  return { kind: row.kind, path: row.path, metadata: { sourceTimestamp: row.source_timestamp ?? undefined } };
+}
+
 export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
   readonly id = "sqlite";
   readonly #databasePath: string;
@@ -1378,6 +1384,12 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
     // A search that filled the window may have missed older chunks: the tool says so (#120).
     if (search && rows.length >= MEMORY_RECALL_WINDOW_ROWS) for (const row of rows) (row as StoredChunk & { windowFull?: boolean }).windowFull = true;
     db.close();
+    // A row with no stored date (a journal, a memory file) passed the SQL date test; it is dated here by
+    // the one rule the tool shows (record-date.ts), before any cut (#120).
+    if (search && (search.since || search.until)) {
+      const range = { since: search.since, until: search.until, timeZone: search.timeZone ?? "UTC" };
+      return rows.filter((row) => row.source_timestamp != null || memoryRecordInRange(datableRow(row), range));
+    }
     return rows;
   }
 
@@ -1433,7 +1445,9 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
   /** Every chunk that passes the search tool's filters, newest stored date first (#120). */
   #browse(query: MemoryQuery): MemoryHit[] {
     const limit = query.limit ?? 8;
-    const at = (hit: MemoryHit) => Date.parse(String(hit.metadata?.sourceTimestamp ?? "")) || 0;
+    // Sorted by the date the tool shows (record-date.ts), so an undated journal or memory file isn't cut as the oldest.
+    const timeZone = query.search?.timeZone ?? "UTC";
+    const at = (hit: MemoryHit) => memoryRecordDateMs(hit, timeZone);
     return this.#rows(false, query.scope, excludesOwnerTranscripts(query), undefined, query.search ?? { browse: true })
       .filter((row) => this.#inScope(row, query))
       .map((row) => this.#hitFromRow(row, 1, "browse"))
