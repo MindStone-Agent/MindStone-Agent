@@ -4,10 +4,11 @@
 # Pinned by digest: node 24.21.0 on Debian bookworm, slim.
 FROM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
 
-# Common tools a coding agent expects. curl is here so a command that tries the network fails on the
-# network, not on a missing program.
+# Common tools a coding agent expects, and pip and npm for installs once the owner approves a package
+# index (#220, #309): installs land in /workspace (the user's site, npm's prefix, a project's
+# node_modules), never on the read-only root.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends bash ca-certificates coreutils curl file findutils git jq less procps python3 python3-venv ripgrep unzip xz-utils zip \
+  && apt-get install -y --no-install-recommends bash ca-certificates coreutils curl file findutils git jq less procps python3 python3-pip python3-venv ripgrep unzip xz-utils zip \
   && rm -rf /var/lib/apt/lists/*
 
 # uid/gid 1000 (the image's `node` user, renamed): the gateway image's node user owns the shared

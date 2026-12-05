@@ -267,7 +267,7 @@ function sandboxNote(egress: PiSessionSandboxOptions["egress"]): string {
   const listed = allow.length === 0
     ? "none yet"
     : allow.length <= EGRESS_NOTE_DOMAINS ? allow.join(", ") : `${allow.slice(0, EGRESS_NOTE_DOMAINS).join(", ")} and ${allow.length - EGRESS_NOTE_DOMAINS} more`;
-  return `Runs in this conversation's sandbox: an isolated container, separate from the MindStone gateway. Files persist there between turns of this conversation. Its only network access is HTTP and HTTPS, through a proxy, to the domains the owner has approved (now: ${listed}); anything else is refused with a message naming the domain.`;
+  return `Runs in this conversation's sandbox: an isolated container, separate from the MindStone gateway. Files persist there between turns of this conversation. Its only network access is HTTP and HTTPS, through a proxy, to the domains the owner has approved (now: ${listed}); anything else is refused with a message naming the domain. With a package index approved, \`pip install\` and \`npm install\` (also \`-g\`) work, and what they install runs by name.`;
 }
 
 /** How the bash tool asks the owner for a domain (#220): a proposal block at the end of the reply. */

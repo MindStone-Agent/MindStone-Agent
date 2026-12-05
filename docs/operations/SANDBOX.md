@@ -31,15 +31,36 @@ Without it, enabling built-in tools on gateway turns (`routing.pi.gatewayBuiltin
 |---|---|
 | Network | **Only the approved domains, through the egress proxy, and no other container but the gateway and the proxy.** It sits only on the stack's `sandbox` network, which is `internal: true`: no route to the internet, the host or the Console and databases. Its commands are given `HTTP_PROXY` and `HTTPS_PROXY` for the egress proxy, which lets through only the domains in `sandbox.egress.allow` (see [Letting it reach a domain](#letting-it-reach-a-domain)). Anything else, and every outside DNS lookup, fails. The gateway is on that network too, so a command can reach the gateway's port. There it gets `/health` (which shows the gateway's runtime paths) and WebChat's page without a token; everything else needs the gateway token, which the sandbox doesn't have. Use Docker Engine 26.0, 25.0.5 or 23.0.11 or newer: older engines forward outside DNS queries from internal networks (CVE-2024-29018). |
 | The gateway's files | **None.** Provider logins, stored secrets, config, memory and transcripts are in the gateway's volumes, which the sandbox doesn't mount. |
-| The gateway's environment | **None.** A command gets a fixed environment (`PATH`, `HOME=/workspace`, `LANG`, `TERM`, `TMPDIR`), not the gateway's or the exec server's. |
-| Writable paths | `/workspace` (1 GB, `MINDSTONE_SANDBOX_WORKSPACE_SIZE`) and `/tmp` (512 MB). Both are in memory, counted against the sandbox's memory limit, so a command can't fill the disk the rest of the stack writes to. The root is read-only. |
+| The gateway's environment | **None.** A command gets a fixed environment, not the gateway's or the exec server's: `PATH` (with the install folders first, see [Installing packages](#installing-packages)), `HOME=/workspace`, `LANG`, `TERM`, `TMPDIR`, `PIP_BREAK_SYSTEM_PACKAGES=1` and `NPM_CONFIG_PREFIX=/workspace/.npm-global`, and with the egress proxy `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (each also in lower case). |
+| Writable paths | `/workspace` (1 GB, `MINDSTONE_SANDBOX_WORKSPACE_SIZE`) and `/tmp` (512 MB). Both are in memory, counted against the sandbox's memory limit, so a command can't fill the disk the rest of the stack writes to. The root is read-only. Both are `nosuid` and `nodev`. Programs can run from `/workspace`, which is where installs go; `/tmp` is `noexec` (#309). |
 | Privileges | uid 1000, `cap_drop: ALL`, `no-new-privileges`, never privileged. No container in the stack mounts the Docker socket. |
 | Limits | 512 processes, 2 GB of memory, 2 CPUs (`MINDSTONE_SANDBOX_PIDS`, `MINDSTONE_SANDBOX_MEMORY`, `MINDSTONE_SANDBOX_CPUS` in the stack's `.env`). A command times out after `sandbox.commandTimeoutSeconds` (default 300) unless the model asks for another value; the sandbox caps it at 1800. |
-| Image | `sandbox/Dockerfile`, based on `node:24.21.0-bookworm-slim` pinned by digest, with bash, coreutils, curl, git, jq, python3, ripgrep and zip tools. |
+| Image | `sandbox/Dockerfile`, based on `node:24.21.0-bookworm-slim` pinned by digest, with bash, coreutils, curl, git, jq, python3 with pip and venv, ripgrep and zip tools, and Node.js with npm. |
 
 The gateway reaches the sandbox's exec server (`sandbox/server.mjs`) at `http://sandbox:8080`. It authenticates with a token the gateway's entrypoint generates once into the `sandbox-token` volume, which the sandbox mounts read-only.
 - **Where these settings come from:** the address and the token file are read from the gateway's environment only (`MINDSTONE_SANDBOX_URL`, `MINDSTONE_SANDBOX_TOKEN_FILE`; the stack sets both), never from the config. A config setting could otherwise send any file the gateway can read to any address, as the token.
 - **What the token protects:** it keeps other containers out. The container itself is the isolation boundary. Commands run as the same user as the exec server, so a command can read the token, but all it opens is that same server.
+
+## Installing packages
+
+Once the owner approves a package index (`pypi.org` and `files.pythonhosted.org` for pip, `registry.npmjs.org` for npm), installs work and what they install runs by name (#309):
+
+- `pip install <package>` installs into the user site, `~/.local` under `/workspace`, because the system site is on the read-only root. Debian's "externally managed environment" refusal is lifted for that reason (`PIP_BREAK_SYSTEM_PACKAGES=1`). Its programs are in `~/.local/bin`, which is on `PATH`.
+- `python3 -m venv <folder>` works too; use the venv's own `pip` and programs.
+- `npm install <package>` in a project folder, then `npx <program>`.
+- `npm install -g <package>` installs under `/workspace/.npm-global` (`NPM_CONFIG_PREFIX`), whose `bin` is on `PATH`.
+
+Installs live in memory with the rest of `/workspace`: they count against its size and are gone when the sandbox restarts. They are shared by all the owner's conversations, and delegated agents too, because `HOME` is `/workspace` for every one of them (each conversation has its own working folder; a delegated agent works in its parent's). Their bin folders come before the system's on `PATH`, so a program installed under a system tool's name (`git`, `python3`) is the one every later command runs, in any conversation, until the sandbox restarts. A command that runs a program from `$TMPDIR` (a one-file PyInstaller build, a build tool pip fetches into a temporary build environment) still gets "Permission denied", because `/tmp` is `noexec`.
+
+**Why `/workspace` allows running programs.** Docker mounts a `tmpfs` with `noexec` unless told otherwise, and #218 didn't set otherwise. It blocked every installed program (`npx`, pip's console scripts, a venv's `bin`), but it added little in a sandbox that already runs any code it is given through bash, python3 and node from the read-only root. The boundaries are the ones that matter, and they stay:
+- the read-only root;
+- no Linux capabilities and no new privileges;
+- `nosuid` and `nodev` on every writable path;
+- uid 1000;
+- the process, memory and CPU limits;
+- no network but the egress proxy.
+
+`/tmp` stays `noexec`.
 
 ## Letting it reach a domain
 

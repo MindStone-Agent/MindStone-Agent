@@ -14,6 +14,9 @@ set -euo pipefail
 #     never repeats the path or query; going around the proxy reaches nothing;
 #   - once a name is listed, the same command gets through, and package indexes answer (pypi, npm);
 #   - a listed name that resolves to the host or the stack is still refused;
+#   - installs work (#309): pip install (to the user site), a venv, npm install with npx, npm install -g,
+#     and what they install runs by name; /workspace allows exec but keeps nosuid and nodev, /tmp stays
+#     noexec;
 #   - the proxy logs one JSON line per decision;
 #   - the allow-list volume, created by the proxy mounting it first, is writable by the gateway's uid.
 # Binds the relay on base+63.
@@ -87,6 +90,11 @@ const gatewayVols = (c.services.gateway?.volumes ?? []).filter((v) => v.target =
 if (gatewayVols.length !== 1 || gatewayVols[0].source !== "egress-config" || gatewayVols[0].read_only === true) bad.push("the gateway does not write the egress-config volume: " + JSON.stringify(gatewayVols));
 if (c.services.gateway?.environment?.MINDSTONE_EGRESS_ALLOW_FILE !== "/home/node/.mindstone-egress/allow.json") bad.push("the gateway is not told where to write the allow-list");
 if (c.services.sandbox?.environment?.MINDSTONE_SANDBOX_EGRESS_PROXY !== "http://egress:3128") bad.push("the sandbox is not told about the proxy");
+const tmpfs = c.services.sandbox?.tmpfs ?? [];
+const ws = tmpfs.find((t) => t.startsWith("/workspace:")) ?? "";
+const tmp = tmpfs.find((t) => t.startsWith("/tmp:")) ?? "";
+for (const opt of ["exec", "nosuid", "nodev"]) if (!ws.split(/[:,]/).includes(opt)) bad.push(`/workspace is not mounted ${opt}: ${ws}`);
+if (tmp.split(/[:,]/).includes("exec")) bad.push(`/tmp allows exec: ${tmp}`);
 if (!/^FROM \S+@sha256:[0-9a-f]{64}\s*$/m.test(fs.readFileSync(process.argv[3], "utf8"))) bad.push("sandbox/egress/Dockerfile's base image is not pinned by digest");
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("ok: compose: the proxy is read-only, unprivileged, limited, on sandbox and outbound only, mounts its list read-only; only it is on outbound; the gateway writes the list; the image is pinned");
@@ -149,6 +157,24 @@ grep -Eq "^[0-9]+\.[0-9]+\.[0-9]+" <<<"${R}" || fail "npm's registry should answ
 R="$(run 'curl -sS -m 15 https://files.pythonhosted.org -o /dev/null; echo " CODE=$?"')"
 grep -q "CODE=56" <<<"${R}" || fail "a name not listed (files.pythonhosted.org) should still be refused: ${R}"
 echo "ok: once listed, HTTPS and HTTP get through, and pip's and npm's indexes answer; other names are still refused"
+
+# --- Installs (#309) ----------------------------------------------------------------------
+allow pypi.org files.pythonhosted.org registry.npmjs.org host.docker.internal
+R="$(run 'grep " /workspace " /proc/mounts; grep " /tmp " /proc/mounts; cp /bin/true /tmp/t && /tmp/t; echo "TMPEXEC=$?"')"
+grep " /workspace " <<<"${R}" | grep -q "noexec" && fail "/workspace is still noexec: ${R}"
+grep " /workspace " <<<"${R}" | grep -q "nosuid,nodev" || fail "/workspace lost nosuid or nodev: ${R}"
+grep -q "TMPEXEC=126" <<<"${R}" || fail "/tmp should stay noexec: ${R}"
+R="$(run 'pip install --quiet --no-warn-script-location cowsay 2>&1 | tail -2; command -v cowsay; cowsay -t PIP-INSTALLED')"
+grep -q "/workspace/.local/bin/cowsay" <<<"${R}" || fail "pip install should put cowsay in ~/.local/bin on PATH: ${R}"
+grep -q "PIP-INSTALLED" <<<"${R}" || fail "the program pip installed should run by name: ${R}"
+R="$(run 'python3 -m venv /workspace/venv-smoke && /workspace/venv-smoke/bin/pip install --quiet semver 2>&1 | tail -2; /workspace/venv-smoke/bin/pysemver check 1.2.3; echo "VENV=$?"')"
+grep -q "VENV=0" <<<"${R}" || fail "a venv should install and run its scripts: ${R}"
+R="$(run 'mkdir -p /workspace/npm-smoke && cd /workspace/npm-smoke && npm install --silent --no-audit --no-fund cowsay 2>&1 | tail -2; npx --no-install cowsay NPX-RAN')"
+grep -q "NPX-RAN" <<<"${R}" || fail "npx should run a program npm installed in the project: ${R}"
+R="$(run 'npm install -g --silent --no-audit --no-fund semver 2>&1 | tail -2; command -v semver; semver 1.2.3')"
+grep -q "/workspace/.npm-global/bin/semver" <<<"${R}" || fail "npm install -g should put semver in the workspace's npm prefix, on PATH: ${R}"
+grep -q "^1.2.3$" <<<"${R}" || fail "the program npm installed globally should run by name: ${R}"
+echo "ok: installs work: pip (user site), a venv, npm with npx, npm -g, each runs by name; /workspace allows exec but stays nosuid,nodev; /tmp stays noexec"
 
 # --- Listed, but private: refused ---------------------------------------------------------
 R="$(run 'curl -sS -m 15 http://host.docker.internal/')"

@@ -107,8 +107,10 @@ services:
     mem_limit: ${MINDSTONE_SANDBOX_MEMORY:-2g}
     cpus: ${MINDSTONE_SANDBOX_CPUS:-2}
     tmpfs:
+      # /tmp keeps Docker's defaults (noexec, nosuid, nodev). /workspace allows running what is
+      # installed there (#309: npx, pip's console scripts, a venv), still nosuid and nodev.
       - /tmp:size=512m,mode=1777
-      - /workspace:size=${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=1000,gid=1000,mode=0755
+      - /workspace:size=${MINDSTONE_SANDBOX_WORKSPACE_SIZE:-1g},uid=1000,gid=1000,mode=0755,exec,nosuid,nodev
     networks: [sandbox]
     environment:
       # Commands are told to use the egress proxy (#220), which lets through only sandbox.egress.allow.
