@@ -102,6 +102,7 @@ const server = createServer((req, res) => {
       case "LEARN-USED": return respond(res, parsed, decision("none", { used_memory_ids: recalled, helped: true }));
       case "LEARN-INVALID": return respond(res, parsed, "Sure, I think this is worth keeping as a fact.");
       case "LEARN-EXTRA": return respond(res, parsed, decision("fact", { reason: "the owner said so" }));
+      case "LEARN-BOGUSUSED": return respond(res, parsed, decision("fact", { used_memory_ids: ["memory:bogus-1", "memory:bogus-2"] }));
       case "LEARN-BADID": return respond(res, parsed, decision("fact", { source_message_ids: ["not-a-turn-id"] }));
       case "LEARN-REPLYONLY": return respond(res, parsed, decision("fact", { source_message_ids: [replyId] }));
       case "LEARN-LESSONREPLY": return respond(res, parsed, decision("lesson", { source_message_ids: [replyId] }));

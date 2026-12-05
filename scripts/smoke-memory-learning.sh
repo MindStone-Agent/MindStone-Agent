@@ -93,23 +93,34 @@ if (!fenced.ok) bad.push("U1 a fenced valid decision was refused: " + JSON.strin
 if (!parseMemoryDecision(JSON.stringify({ ...valid, keep: "none", source_message_ids: [], helped: null }), allowed).ok) bad.push("U1 keep none with no source and helped null was refused");
 for (const [label, text] of [
   ["prose", "keep it as a fact"],
-  ["an extra field", JSON.stringify({ ...valid, reason: "x" })],
-  ["a missing field", JSON.stringify({ keep: "fact", importance: 0.5, source_message_ids: ["u1"], used_memory_ids: [] })],
   ["a bad keep", JSON.stringify({ ...valid, keep: "rule" })],
   ["a behaviour change", JSON.stringify({ ...valid, keep: "skill" })],
-  ["importance 1.5", JSON.stringify({ ...valid, importance: 1.5 })],
-  ["importance as text", JSON.stringify({ ...valid, importance: "0.5" })],
-  ["an unknown source id", JSON.stringify({ ...valid, source_message_ids: ["zz"] })],
-  ["an unknown memory id", JSON.stringify({ ...valid, used_memory_ids: ["memory:x"] })],
-  ["helped as text", JSON.stringify({ ...valid, helped: "yes" })],
+  ["an unknown source id only", JSON.stringify({ ...valid, source_message_ids: ["zz"] })],
+  ["sources not a list", JSON.stringify({ ...valid, source_message_ids: "u1" })],
   ["kept with no source", JSON.stringify({ ...valid, source_message_ids: [] })],
   ["an array", JSON.stringify([valid])],
   ["broken JSON", '{"keep": "fact", "importance": 0.5,'],
 ]) {
   const r = parseMemoryDecision(text, allowed);
   if (r.ok) bad.push(`U1 ${label} was accepted: ${JSON.stringify(r)}`);
-  else if (r.error.includes("keep it as") || r.error.includes("reason: x")) bad.push(`U1 ${label}: the error quotes the answer: ${r.error}`);
+  else if (r.error.includes("keep it as")) bad.push(`U1 ${label}: the error quotes the answer: ${r.error}`);
 }
+// One bad optional field no longer loses the decision (#317 UAT): repaired, and named in repairs.
+for (const [label, text, check] of [
+  ["an extra field", JSON.stringify({ ...valid, reason: "x" }), (d) => d.keep === "fact"],
+  ["helped missing", JSON.stringify({ keep: "fact", importance: 0.5, source_message_ids: ["u1"], used_memory_ids: [] }), (d) => d.helped === null],
+  ["importance 1.5", JSON.stringify({ ...valid, importance: 1.5 }), (d) => d.importance === 1],
+  ["importance as text", JSON.stringify({ ...valid, importance: "0.5" }), (d) => d.importance === 0.5],
+  ["an unknown memory id", JSON.stringify({ ...valid, used_memory_ids: ["memory:x", "learned:m1"] }), (d) => d.used_memory_ids.length === 1 && d.used_memory_ids[0] === "learned:m1"],
+  ["used ids not a list", JSON.stringify({ ...valid, used_memory_ids: "memory:x" }), (d) => d.used_memory_ids.length === 0],
+  ["helped as text", JSON.stringify({ ...valid, helped: "yes" }), (d) => d.helped === null],
+  ["an unknown source id beside the owner's", JSON.stringify({ ...valid, source_message_ids: ["zz", "u1"] }), (d) => d.source_message_ids.join() === "u1"],
+]) {
+  const r = parseMemoryDecision(text, allowed);
+  if (!r.ok || !check(r.decision) || !r.repairs.length) bad.push(`U1 ${label} should be repaired, not refused: ${JSON.stringify(r)}`);
+  else if (r.repairs.join(" ").includes("memory:x") || r.repairs.join(" ").includes("zz")) bad.push(`U1 ${label}: a repair names an id: ${r.repairs}`);
+}
+if (parseMemoryDecision(JSON.stringify(valid), allowed).repairs?.length) bad.push("U1 control: a valid decision was repaired");
 // Every kept kind must name the owner's message; none may name only the reply (#317 review round 3).
 const owned = { ...allowed, ownerMessageId: "u1" };
 for (const keep of ["fact", "preference", "decision", "correction", "lesson", "open_thread"]) {
@@ -298,6 +309,24 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   }
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }
+// U12. A model's first call, and its first after 10 idle minutes, gets the 90 s cold timeout; a warm one 20 s.
+{
+  const root = tmp("u12");
+  const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+  process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
+  let clock = 1_000_000;
+  const timeouts = [];
+  const q = new MemoryLearningQueue({
+    call: async (req) => { if (req.jsonSchema) timeouts.push(req.timeoutMs); return { text: JSON.stringify({ keep: "none", importance: 0, source_message_ids: [], used_memory_ids: [], helped: null }), model: req.model }; },
+    appendEvent: () => {}, indexWritten: () => {}, now: () => clock,
+  });
+  const turn = (n) => ({ config: { routing: { backgroundDecisionModel: "stub/d" } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "hi" }, assistantEntry: { id: "a" + n, role: "assistant", text: "hello" }, recalledMemoryIds: [] });
+  q.enqueue(turn(1)); await q.idle();
+  clock += 60_000; q.enqueue(turn(2)); await q.idle();
+  clock += 11 * 60_000; q.enqueue(turn(3)); await q.idle();
+  if (timeouts.join() !== "90000,20000,90000") bad.push("U12 cold, warm, cold-again timeouts: " + timeouts.join());
+  if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
+}
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
@@ -463,7 +492,7 @@ const bookkeeping = await sqlite().search({ text: "Memory decision nothing to ke
 if (bookkeeping.some((h) => /Memory decision/.test(h.text))) bad.push("G3 a memory_decision event was indexed for recall: " + JSON.stringify(bookkeeping.map((h) => h.text)));
 
 // G4.
-for (const marker of ["LEARN-INVALID", "LEARN-EXTRA", "LEARN-BADID"]) {
+for (const marker of ["LEARN-INVALID", "LEARN-BADID"]) {
   const before = learnedFiles().length;
   const t = await chat(`${marker} remember that the teal binder is green now`);
   const e = await waitDecision(t.conv);
@@ -471,7 +500,16 @@ for (const marker of ["LEARN-INVALID", "LEARN-EXTRA", "LEARN-BADID"]) {
   if (calls(marker, "writer").length) bad.push(`G4 ${marker}: the writer was called`);
   if (learnedFiles().length !== before) bad.push(`G4 ${marker}: a file was written`);
 }
-if ((gatewayLog().match(/answer was invalid/g) ?? []).length < 3) bad.push("G4 the invalid answers were not logged");
+if ((gatewayLog().match(/answer was invalid/g) ?? []).length < 2) bad.push("G4 the invalid answers were not logged");
+// A decision with made-up used_memory_ids still keeps its fact; the made-up ids are not recorded (#317 UAT).
+{
+  const before = learnedFiles().length;
+  const g = await chat("LEARN-BOGUSUSED my daughter is named Lark-4471 and plays cello");
+  const e = await waitDecision(g.conv);
+  if (e?.metadata?.outcome !== "kept" || (e.metadata.decision?.used_memory_ids ?? ["x"]).length !== 0 || !(e.metadata.repairs ?? []).some((r) => /used memory id/.test(r)) || JSON.stringify(e.metadata).includes("memory:bogus")) bad.push("G4 bogus used ids: " + JSON.stringify(e?.metadata));
+  if (learnedFiles().length !== before + 1) bad.push("G4 bogus used ids: the fact was not written");
+  if (!/answer was repaired/.test(gatewayLog())) bad.push("G4 bogus used ids: the repair was not logged");
+}
 // A fact or a lesson sourced from the reply alone is refused; a lesson naming the owner's message is kept.
 const g4r = await chat("LEARN-REPLYONLY tell me something");
 const e4r = await waitDecision(g4r.conv);

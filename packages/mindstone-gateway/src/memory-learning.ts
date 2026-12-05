@@ -41,6 +41,12 @@ import { PiMindStoneProvider } from "./pi-provider.js";
 
 export const LEARNING_DECISION_TIMEOUT_MS = 20_000;
 export const LEARNING_WRITER_TIMEOUT_MS = 30_000;
+/**
+ * A model's first call, or its first after 10 idle minutes, may wait while a local model loads
+ * (#317 UAT: a 26B Ollama model missed 20 s cold), so it gets this long instead.
+ */
+export const LEARNING_COLD_TIMEOUT_MS = 90_000;
+export const LEARNING_WARM_FOR_MS = 10 * 60_000;
 /** Room for a small reasoning model to think before its JSON. */
 export const LEARNING_DECISION_MAX_TOKENS = 1024;
 export const LEARNING_WRITER_MAX_TOKENS = 1024;
@@ -131,6 +137,8 @@ export class MemoryLearningQueue {
   #waiting = 0;
   #failures = 0;
   #pausedUntil = 0;
+  /** When each model last answered: a model not heard from recently gets the cold timeout. */
+  readonly #lastAnswered = new Map<string, number>();
 
   constructor(deps: LearningDeps) {
     this.#deps = deps;
@@ -138,6 +146,11 @@ export class MemoryLearningQueue {
 
   #now(): number {
     return this.#deps.now?.() ?? Date.now();
+  }
+
+  #timeout(model: string, warmMs: number): number {
+    const last = this.#lastAnswered.get(model);
+    return last !== undefined && this.#now() - last < LEARNING_WARM_FOR_MS ? warmMs : LEARNING_COLD_TIMEOUT_MS;
   }
 
   /** Never throws and never waits: the turn's reply goes out whatever happens here. */
@@ -220,7 +233,7 @@ export class MemoryLearningQueue {
         system: MEMORY_DECISION_SYSTEM_PROMPT,
         user: memoryDecisionPrompt(learningTurn),
         maxTokens: LEARNING_DECISION_MAX_TOKENS,
-        timeoutMs: LEARNING_DECISION_TIMEOUT_MS,
+        timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
         jsonSchema: { name: "memory_decision", schema: MEMORY_DECISION_SCHEMA as unknown as Record<string, unknown> },
       });
     } catch (error) {
@@ -230,6 +243,7 @@ export class MemoryLearningQueue {
       this.#record(turn, "failed", { model: decisionModel, purpose: "memory_decision", durationMs: this.#now() - started, error: message, pausedForMs: pause });
       return;
     }
+    this.#lastAnswered.set(decisionModel, this.#now());
     const decisionCall = { model: answer.model, purpose: "memory_decision", durationMs: this.#now() - started, usage: answer.usage, structured: answer.structured };
     const parsed = parseMemoryDecision(answer.text, { messageIds: [turn.userEntry.id, turn.assistantEntry.id], memoryIds: recalled, ownerMessageId: turn.userEntry.id });
     if (!parsed.ok) {
@@ -238,6 +252,11 @@ export class MemoryLearningQueue {
       return;
     }
     const decision = parsed.decision;
+    if (parsed.repairs.length) {
+      // Names and counts only, never the answer's text.
+      console.warn(`[mindstone] the background decision model's answer was repaired (${parsed.repairs.join("; ")}); the rest of the decision stands`);
+      Object.assign(decisionCall, { repairs: parsed.repairs });
+    }
     if (decision.keep === "none") {
       this.#failures = 0;
       this.#record(turn, "none", { ...decisionCall, decision });
@@ -256,7 +275,7 @@ export class MemoryLearningQueue {
         system: memoryWriterSystemPrompt(kind),
         user: memoryWriterPrompt(learningTurn),
         maxTokens: LEARNING_WRITER_MAX_TOKENS,
-        timeoutMs: LEARNING_WRITER_TIMEOUT_MS,
+        timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
       });
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
@@ -267,6 +286,7 @@ export class MemoryLearningQueue {
       return;
     }
     this.#failures = 0;
+    this.#lastAnswered.set(writer, this.#now());
     const writerCall = { model: written.model, purpose: "memory_writer", durationMs: this.#now() - writerStarted, usage: written.usage };
     const text = cleanLearnedMemoryText(written.text);
     if (!text) {

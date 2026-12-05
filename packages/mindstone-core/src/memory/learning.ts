@@ -154,13 +154,17 @@ function firstJsonObject(text: string): string | undefined {
 }
 
 
-export type MemoryDecisionParse = { ok: true; decision: MemoryDecision } | { ok: false; error: string };
+export type MemoryDecisionParse = { ok: true; decision: MemoryDecision; repairs: string[] } | { ok: false; error: string };
 
 /**
- * Lenient to find, strict to accept: the first JSON object in the answer, held to
- * MEMORY_DECISION_SCHEMA exactly (no other field, every field present and of its type, importance
- * within 0..1), and every id one the decision was given. Anything else is invalid; the caller keeps
- * nothing. The error names what failed, never the answer's text.
+ * Lenient to find, strict only where a write must be trusted. The first JSON object in the answer.
+ * Refused (the caller keeps nothing): no object, an array, unparseable JSON, a `keep` outside the
+ * allowed values, `source_message_ids` that isn't a list of strings, and a kept memory whose sources
+ * don't name the owner's message. Repaired, and listed in `repairs` by name and count only: unknown
+ * source or memory ids are dropped, a bad or missing `used_memory_ids` is [], a bad `helped` is null,
+ * a missing or non-number `importance` is 0.5 and one outside 0..1 is clamped, and fields the schema
+ * doesn't have are ignored. One bad optional field no longer loses a clear fact (#317 UAT). The error
+ * names what failed, never the answer's text.
  */
 export function parseMemoryDecision(text: string, allowed: { messageIds: string[]; memoryIds: string[]; ownerMessageId?: string }): MemoryDecisionParse {
   // A list of decisions is not a decision, even with one object in it.
@@ -175,36 +179,47 @@ export function parseMemoryDecision(text: string, allowed: { messageIds: string[
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, error: "the answer is not a JSON object" };
   const record = value as Record<string, unknown>;
+  const repairs: string[] = [];
   const fields = Object.keys(MEMORY_DECISION_SCHEMA.properties);
   const extra = Object.keys(record).filter((key) => !fields.includes(key));
-  if (extra.length) return { ok: false, error: `fields the schema doesn't have: ${extra.slice(0, 5).map((key) => key.slice(0, 40)).join(", ")}` };
-  const missing = MEMORY_DECISION_SCHEMA.required.filter((key) => !Object.prototype.hasOwnProperty.call(record, key));
-  if (missing.length) return { ok: false, error: `missing fields: ${missing.join(", ")}` };
+  if (extra.length) repairs.push(`ignored ${extra.length} field(s) the schema doesn't have`);
   const keep = record.keep;
   if (typeof keep !== "string" || !(MEMORY_DECISION_SCHEMA.properties.keep.enum as readonly string[]).includes(keep)) return { ok: false, error: "keep is not one of the allowed values" };
-  const importance = record.importance;
-  if (typeof importance !== "number" || !Number.isFinite(importance) || importance < 0 || importance > 1) return { ok: false, error: "importance is not a number from 0 to 1" };
-  const ids = (name: "source_message_ids" | "used_memory_ids", known: string[]): string[] | string => {
-    const list = record[name];
-    if (!Array.isArray(list) || !list.every((item) => typeof item === "string")) return `${name} is not a list of strings`;
-    const unknown = (list as string[]).filter((item) => !known.includes(item));
-    if (unknown.length) return `${name} holds ids the turn doesn't have`;
-    return [...new Set(list as string[])];
-  };
-  const sources = ids("source_message_ids", allowed.messageIds);
-  if (typeof sources === "string") return { ok: false, error: sources };
-  const used = ids("used_memory_ids", allowed.memoryIds);
-  if (typeof used === "string") return { ok: false, error: used };
-  const helped = record.helped;
-  if (helped !== null && typeof helped !== "boolean") return { ok: false, error: "helped is not true, false or null" };
-  if (keep !== "none" && sources.length === 0) return { ok: false, error: "a kept memory names no source message" };
-  // What the owner holds (a fact, preference, decision or correction) must come from the owner's own
-  // message, not from the reply alone: a reply can repeat what someone else wrote (a tool's result,
-  // this turn's or an earlier one's, or a recalled passage). Every kind, lessons included (#317 review round 3).
+  let importance = record.importance;
+  if (typeof importance !== "number" || !Number.isFinite(importance)) {
+    repairs.push("importance was missing or not a number; 0.5 used");
+    importance = 0.5;
+  } else if (importance < 0 || importance > 1) {
+    repairs.push("importance was outside 0 to 1; clamped");
+    importance = Math.min(1, Math.max(0, importance));
+  }
+  const sourceList = record.source_message_ids ?? [];
+  if (!Array.isArray(sourceList) || !sourceList.every((item) => typeof item === "string")) return { ok: false, error: "source_message_ids is not a list of strings" };
+  const sourcesAll = [...new Set(sourceList as string[])];
+  const sources = sourcesAll.filter((id) => allowed.messageIds.includes(id));
+  if (sources.length < sourcesAll.length) repairs.push(`dropped ${sourcesAll.length - sources.length} source id(s) the turn doesn't have`);
+  let used: string[] = [];
+  const usedList = record.used_memory_ids;
+  if (Array.isArray(usedList) && usedList.every((item) => typeof item === "string")) {
+    const usedAll = [...new Set(usedList as string[])];
+    used = usedAll.filter((id) => allowed.memoryIds.includes(id));
+    if (used.length < usedAll.length) repairs.push(`dropped ${usedAll.length - used.length} used memory id(s) the turn doesn't have`);
+  } else {
+    repairs.push(usedList === undefined ? "used_memory_ids was missing; [] used" : "used_memory_ids was not a list of strings; [] used");
+  }
+  let helped = record.helped;
+  if (helped !== null && typeof helped !== "boolean") {
+    repairs.push(helped === undefined ? "helped was missing; null used" : "helped was not true, false or null; null used");
+    helped = null;
+  }
+  if (keep !== "none" && sources.length === 0) return { ok: false, error: "a kept memory names no source message the turn has" };
+  // What is kept must come from the owner's own message, not from the reply alone: a reply can repeat
+  // what someone else wrote (a tool's result, this turn's or an earlier one's, or a recalled passage).
+  // Every kind, lessons included (#317 review round 3).
   if (allowed.ownerMessageId !== undefined && keep !== "none" && !sources.includes(allowed.ownerMessageId)) {
     return { ok: false, error: `a kept ${keep} doesn't name the owner's message as its source` };
   }
-  return { ok: true, decision: { keep: keep as MemoryDecision["keep"], importance, source_message_ids: sources, used_memory_ids: used, helped } };
+  return { ok: true, decision: { keep: keep as MemoryDecision["keep"], importance: importance as number, source_message_ids: sources, used_memory_ids: used, helped: helped as boolean | null }, repairs };
 }
 
 const KIND_GUIDANCE: Record<LearnedMemoryKind, string> = {
