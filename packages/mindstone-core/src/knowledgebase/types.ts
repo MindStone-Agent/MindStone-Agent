@@ -22,7 +22,7 @@ export type MindStoneKnowledgebase = {
 
 /** One indexed section of one source document. Citations always survive ingest. */
 export type MindStoneKbIndexEntry = {
-  /** Stable id: <relative-source-path>#<section-slug or 0-based ordinal>. */
+  /** Stable id: <relative-source-path>#<section-slug or 0-based ordinal>; for a part of an uploaded document, <relative-source-path>#part-<n>. */
   entryId: string;
   sourceId: string;
   /** Source path relative to the KB's sources dir. */
@@ -33,6 +33,13 @@ export type MindStoneKbIndexEntry = {
    * recall text show instead of its generated path.
    */
   displayName?: string;
+  /**
+   * Set on an entry that is one part of an uploaded document (#279): its
+   * place among the document's parts, counted from 1, and how many parts the
+   * document has. Such an entry's `text` is shown whole by recall.
+   */
+  part?: number;
+  parts?: number;
   /** Heading of the section this entry covers, when the source has headings. */
   section?: string;
   /** Human-readable citation, e.g. "guides/setup.md § Install". */
@@ -49,10 +56,21 @@ export type MindStoneKbIndexEntry = {
   fetchedAt?: string;
 };
 
+/**
+ * What an index left out because the KB went past its limit of entries
+ * (#279): each uploaded document that is not in it whole, with how many of
+ * its parts are. Absent when everything is indexed.
+ */
+export type MindStoneKbIndexPartial = {
+  maxParts: number;
+  documents: Array<{ sourcePath: string; title: string; parts: number; indexedParts: number }>;
+};
+
 export type MindStoneKbIndex = {
   kbId: string;
   ingestedAt?: string;
   entries: MindStoneKbIndexEntry[];
+  partial?: MindStoneKbIndexPartial;
 };
 
 export type MindStoneKbSourceStatus = {
@@ -90,6 +108,8 @@ export type MindStoneKbStatus = {
   staleCount: number;
   sources: MindStoneKbSourceStatus[];
   vectors: MindStoneKbVectorsStatus;
+  /** Uploaded documents the index does not hold whole (#279); absent when it holds everything. */
+  partial?: MindStoneKbIndexPartial;
 };
 
 export type MindStoneKbSearchHit = {

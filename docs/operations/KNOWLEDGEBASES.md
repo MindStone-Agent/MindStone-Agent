@@ -23,6 +23,8 @@ meaning (#125 §5, see "Embedded vectors" below).
   Every entry preserves source metadata and a citation:
   `{ entryId, sourceId, sourcePath, sourceTitle, section, citation, summary, text, sourceMtimeMs }`
   where `citation` reads like `guides/segmentation.md § Firewall placement`.
+  A document uploaded through the admin API is indexed another way, as parts
+  that hold all of its text: see "Uploaded documents" below.
 - `mindstone kb status [id] [--json]` reports per-source state via mtime:
   `indexed` / `stale` (edited after ingest) / `unindexed` (new source) /
   `missing` (indexed but the file is gone). Re-run ingest to reconcile.
@@ -46,7 +48,10 @@ When a KB is indexed, each source contributes one **summary + pointer**
 document (memory kind `kb`) to the automatic recall used by
 chat and Gateway routes — the document carries the per-section citations and
 points at `mindstone kb search <id>` for full content. Full section bodies are
-never injected via Auto Recall.
+never injected via Auto Recall. The exception is a document uploaded through
+the admin API (#279): each of its parts is a recall document of its own, and a
+part that is recalled is put in the prompt whole (see "Uploaded documents"
+below).
 
 - Uses the same switch as the rest of automatic recall, `memory.autoRecall`, which is on unless set to `false` (#106). With `memory.vectorStore: "sqlite-vec"`, knowledge-base documents are searched next to the recall index.
 - Opt out with `knowledgebases: { recall: { enabled: false } }`.
@@ -221,12 +226,18 @@ on the host.
 - **Limits.** 5 MiB of text a document (`413` `too_large`), in a request of
   at most 12 MiB (`413` `request_too_large`, refused from the declared length
   or while the body is read, so the rest is never kept). A KB holds at most
-  200 documents (`409` `too_many_documents`) and 20 MiB of them
-  (`409` `knowledgebase_full`); every markdown file under `sources/` counts,
-  however it got there. The same limits come back from the list route as
-  `limits`, so a page can state them. The per-KB limits exist because
-  `index.json` holds every section's text and is read on each turn that
-  recalls, and because the embedding pass has 120 seconds.
+  200 documents (`409` `too_many_documents`) and 5 MiB of them
+  (`409` `knowledgebase_full`), so one document of the largest size fills a
+  KB; every markdown file under `sources/` counts, however it got there. A
+  part of an uploaded document is at most 1,500 characters (`maxPartChars`),
+  and uploaded documents are indexed while the KB's index holds fewer than
+  7,000 entries (`maxParts`). The same
+  limits come back from the list route as `limits`, so a page can state
+  them. The per-KB limits exist because `index.json` holds the text of every
+  part and each turn that recalls reads it and matches every part against
+  the question: on the development machine that took about 90 ms for a KB
+  of 5 MiB (4,700 parts), measured in the smoke. The earlier limit of
+  20 MiB a KB is lowered to 5 MiB for that reason.
 - **How it is stored.** In the KB's `sources/` as
   `doc-<time>-<random>.md`, a name the gateway makes; no part of the request
   is used as a file name or a path. The file is created exclusively. A
@@ -255,10 +266,14 @@ on the host.
 - **The list and the index state.**
   `GET /admin/personas/<id>/knowledgebases/<kb>/sources` returns `documents`
   (`id`, `title`, `size` in bytes of the document's own text, `addedAt`,
-  `uploaded`), `index` and `limits`. `index.state` is `indexing` while a run
+  `uploaded`, and `parts`, the index entries the document has now: 0 while
+  it is not indexed), `index` and `limits`. `index.entryCount` is the number
+  of index entries: one for each part of an uploaded document, one for each
+  section of any other source. `index.state` is `indexing` while a run
   is waiting or going, `ready`, or `error` with `message` in plain words and
   no host path. `error` covers a failed run, documents the index does not
-  hold yet, and a KB with no usable vectors: with no embedding provider set
+  hold yet, a KB past its limit of entries (below), and a KB with no usable
+  vectors: with no embedding provider set
   up, or one that failed, the documents are stored and found by matching
   words, and the message says so. Files that were put under `sources/`
   another way (on the host, or as pasted text) are listed with
@@ -280,11 +295,62 @@ on the host.
   and removal is audited with the document id and its size, and each
   background run with its entry count; the audit log never holds the text,
   the title or a host path.
-- **What recall shows.** As for every KB source, recall puts a summary and a
-  citation for each section in the prompt, not the whole text: the first
-  paragraph of the document and of each `##` section, up to 400 characters
-  each. A fact deeper in a long section is not shown to the model by recall.
-- **Not covered.** PDF and Word files. Pasting text as a document (the
+- **How a document is indexed.** As parts: passages that follow one another
+  and together hold all of the document's text. Paragraphs (text between
+  blank lines) are kept whole and gathered into a part while they fit in
+  1,500 characters. A paragraph longer than that is cut after a sentence or
+  a line break, else after a word, else at 1,500 characters. In a `.md`
+  document a heading line (`#` to `######`, outside a fenced code block)
+  starts a new part and stays its first line, and every part records the
+  nearest heading above it; a `#` heading that is the document's first
+  heading is taken as its title and is not recorded as a part's heading. A
+  `.txt` document has no headings. Parts do not overlap. Each part is one
+  index entry with `part` and `parts` (its place and the document's count),
+  and is embedded whole. The document's own front matter and first heading
+  are part of its text, not removed. Files placed on the host, pasted text
+  and URL sources are indexed by `##` section exactly as before.
+- **What recall shows.** Every part is matched against the question, by
+  words and, when the KB has vectors, by meaning. A part that is recalled is
+  put in the prompt whole, under the same two header lines as any KB source
+  (the first ends in `source: <title>`), as `- <citation>: <the part's text>`. The
+  citation is the title, then ` § <heading>` when the part is under a
+  heading, then ` (part 3 of 12)` when the document has more than one part.
+  So a fact anywhere in a long document can be recalled, and the model reads
+  the passage that holds it. A turn is given at most 3 parts of one document
+  found by words and 2 found by meaning, so a long document with many
+  matching parts leaves room for other documents. Recalled parts share the
+  turn's recall budget with memory (`memory.recall.maxPromptTokens`, 2,500
+  tokens unless set): a part goes in whole or not at all, so with the
+  default budget a turn holds about five parts of the largest size, fewer
+  when memory is recalled too.
+- **A KB past its limit of entries.** One document of 5 MiB without
+  headings makes fewer than 7,000 parts (prose made about 4,700 in the
+  smoke), so the limit is reached by documents with many short sections
+  under headings, by many documents that alternate very short and very long
+  paragraphs, or beside host-placed files with many sections. Then entries
+  of host-placed files and URL sources are all kept and count toward the
+  limit, uploaded documents are indexed oldest first while there is room,
+  and the rest is not indexed. Nothing is left out without a word: `index.state` is
+  `error`, `index.message` names the documents that are not indexed whole
+  and how many parts of each are (`"Sections.md" (6,999 of 7,500 parts
+  indexed)`), and `index.partial` holds the same as data. The parts that are
+  not indexed are not recalled. Removing a document, or moving some to
+  another KB, clears it.
+- **Embedding time.** The background run after an upload or a removal gives
+  the embedding pass 600 seconds (the ingest route and `kb ingest` keep
+  their 120). A KB at the limit is 7,000 entries, 875 requests of 8: an
+  embedder that cannot do that in the time leaves the KB without vectors,
+  the state is `error`, and the message says the documents are found by
+  matching words only. After a switch of embedding model, the gateway's own
+  re-embed takes a KB of at most 512 entries; a larger one is found by
+  words until it is ingested again, and the state says so.
+- **Not covered.** A fact that needs two passages far apart is recalled only
+  if both parts are recalled. A sentence longer than 1,500 characters is cut
+  mid-sentence. Tables and lists are split like any text, between lines when
+  they are longer than a part. `mindstone kb search` prints the first 400
+  characters of a part's first paragraph, not the part. The index is a file
+  read on each recalling turn, which is what keeps a KB at 5 MiB. PDF and
+  Word files. Pasting text as a document (the
   older `{ "kind": "text" }` source, 60,000 characters under a name the
   caller picks, is unchanged and is not indexed until an ingest; its limit
   of 100 sources a KB counts uploaded documents too). Shared

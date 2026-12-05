@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { KB_CHUNK_LIMITS } from "./chunks.js";
 
 /**
  * Documents uploaded into a knowledge base (#279). An admin sends a file's
@@ -12,12 +13,19 @@ import { join } from "node:path";
  *
  * The limits, and why:
  * - `maxDocumentBytes`: the text of one document, in UTF-8.
- * - `maxDocuments` and `maxTotalBytes`, per KB: `index.json` holds every
- *   section's text and is read and parsed on each turn that recalls, so its
- *   size is a cost every chat pays; the embedding pass at ingest has 120 s at
- *   8 entries a request (KB_EMBED_LIMITS), and the re-embed after a model
- *   switch takes a KB of at most 512 entries (KB_REEMBED_LIMITS). A document
- *   is at least one entry, one more for each `##` heading.
+ * - `maxDocuments` and `maxTotalBytes`, per KB: `index.json` holds the text
+ *   of every part of every document, and each turn that recalls reads it and
+ *   matches every part against the question, so its size is a cost every
+ *   chat pays. The embedding pass sends 8 entries a request (KB_EMBED_LIMITS),
+ *   and the re-embed after a model switch takes a KB of at most 512 entries
+ *   (KB_REEMBED_LIMITS).
+ * - `maxPartChars` and `maxParts` (KB_CHUNK_LIMITS): an uploaded document is
+ *   indexed as parts of at most `maxPartChars` characters, while the KB's
+ *   index holds fewer than `maxParts` entries. One document of
+ *   `maxTotalBytes` without headings makes fewer parts than that; a KB that
+ *   still goes past it (many short sections under markdown headings, or
+ *   host-placed files with many sections) is indexed up to the limit and the
+ *   index says what was left out.
  * - `maxRequestBytes`: the JSON request that carries one document. JSON
  *   writes a line break, a quote or a backslash as two bytes, so a document
  *   at the limit can take twice its size.
@@ -25,10 +33,12 @@ import { join } from "node:path";
 export const KB_DOCUMENT_LIMITS = {
   maxDocumentBytes: 5 * 1024 * 1024,
   maxDocuments: 200,
-  maxTotalBytes: 20 * 1024 * 1024,
+  maxTotalBytes: 5 * 1024 * 1024,
   maxRequestBytes: 12 * 1024 * 1024,
   maxTitleChars: 120,
   acceptedTypes: [".md", ".txt"],
+  maxPartChars: KB_CHUNK_LIMITS.maxPartChars,
+  maxParts: KB_CHUNK_LIMITS.maxParts,
 } as const;
 
 /** An uploaded document's id: `doc-`, the time in base 36 (so ids sort by time), and 12 random hex digits. */
@@ -95,7 +105,7 @@ function documentHeader(title: string, type: "md" | "txt", addedAt: string): str
  * Only a file under a generated name carries one that counts: a file placed
  * on the host is cited by its path, whatever it starts with.
  */
-export function uploadedDocumentHeader(fileName: string, start: string): { title: string; type: "md" | "txt"; addedAt: string; headerBytes: number } | undefined {
+export function uploadedDocumentHeader(fileName: string, start: string): { title: string; type: "md" | "txt"; addedAt: string; headerBytes: number; headerChars: number } | undefined {
   if (!fileName.endsWith(".md") || !KB_DOCUMENT_ID.test(fileName.slice(0, -3))) return undefined;
   const match = HEADER.exec(start);
   if (!match) return undefined;
@@ -106,7 +116,7 @@ export function uploadedDocumentHeader(fileName: string, start: string): { title
     return undefined;
   }
   if (typeof title !== "string" || !title) return undefined;
-  return { title, type: match[2] as "md" | "txt", addedAt: match[3]!, headerBytes: Buffer.byteLength(match[0], "utf8") };
+  return { title, type: match[2] as "md" | "txt", addedAt: match[3]!, headerBytes: Buffer.byteLength(match[0], "utf8"), headerChars: match[0].length };
 }
 
 function readStart(path: string): string {

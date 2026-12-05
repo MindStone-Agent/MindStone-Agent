@@ -3074,12 +3074,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const sources = listPrivateKnowledgebaseSources(join(personasDir, id), kbId);
       // Its documents with the index state and the upload limits (#279), so the page states them from here.
       const documents = listPrivateKnowledgebaseDocuments(join(personasDir, id), kbId);
+      const { parts, ...index } = privateKbIndexState(join(personasDir, id), id, kbId, documents.length + sources.urls.length, kbEmbedder(gateConfig.config));
       // A URL's credentials are masked, as config reads mask them.
       sendJson(res, 200, {
         ok: true,
         sources: { ...sources, urls: sources.urls.map((source) => ({ ...source, url: maskUrlCredentials(source.url) })) },
-        documents,
-        index: privateKbIndexState(join(personasDir, id), id, kbId, documents.length + sources.urls.length, kbEmbedder(gateConfig.config)),
+        // `parts`: the index entries each document has now (0 when the index does not hold it).
+        documents: documents.map((document) => ({ ...document, parts: parts.get(document.uploaded ? `${document.id}.md` : document.id) ?? 0 })),
+        index,
         limits: { ...KB_DOCUMENT_LIMITS },
       });
     } catch (error) {
@@ -5776,6 +5778,9 @@ async function runPrivateKbReindex(key: string, personaId: string, kbId: string,
         maxFetchBytes: KB_URL_FETCH_LIMITS.maxBytes,
         privateKbUrls: {},
         embedder: createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs }),
+        // Nobody waits on this run, and a KB at its limit holds thousands of parts:
+        // the embedding pass gets the background re-embed's time, not the ingest route's.
+        embedTimeoutMs: KB_REEMBED_LIMITS.timeoutMs,
       });
       if (!result.ok) throw new PersonaComposeError(`Indexing failed: ${publicKbText(result.error, root)}`, "ingest_failed", 422);
       job.error = undefined;
@@ -5811,20 +5816,30 @@ function notePrivateKbIngested(key: string, vectors: { state: string; reason?: s
   job.vectorsNote = vectors.state === "ready" ? undefined : vectors.reason;
 }
 
+/** Documents a private KB's index does not hold whole (#279): how many parts each has, and how many are indexed. */
+type PrivateKbIndexPartial = {
+  maxParts: number;
+  documents: Array<{ id: string; title: string; parts: number; indexedParts: number }>;
+};
+
 /**
  * A private KB's index state for the Console (#279): `indexing` while a
  * background run is waiting or going; `error` with the reason in plain words
  * and no host path; otherwise `ready`. `error` covers a failed run, documents
  * the index doesn't hold yet (a restart before a run, a file changed on the
- * host), and a KB without usable vectors, which is still searched by words.
+ * host), a KB past its limit of index entries (`partial` then says which
+ * documents are not indexed whole, and how much of each is), and a KB
+ * without usable vectors, which is still searched by words.
+ * `parts` is the entries the index holds for each source path.
  */
+
 function privateKbIndexState(
   personaDir: string,
   personaId: string,
   kbId: string,
   sourceCount: number,
   embedder: { id: string; model: string } | undefined,
-): { state: "indexing" | "ready" | "error"; message?: string; entryCount: number; indexedAt?: string } {
+): { state: "indexing" | "ready" | "error"; message?: string; entryCount: number; indexedAt?: string; partial?: PrivateKbIndexPartial; parts: Map<string, number> } {
   const job = KB_REINDEX_JOBS.get(`${personaId}/${kbId}`);
   const root = readablePersonaKnowledgebasesDir(personaDir);
   let status: ReturnType<typeof mindStoneKbStatus> = { kbId, error: "missing" };
@@ -5833,20 +5848,42 @@ function privateKbIndexState(
   } catch {
     // A file under sources/ that can't be read (a dangling link): reported as a KB that can't be loaded.
   }
-  const counts = "error" in status ? { entryCount: 0 } : { entryCount: status.entryCount, ...(status.ingestedAt ? { indexedAt: status.ingestedAt } : {}) };
+  const parts = new Map<string, number>("error" in status ? [] : status.sources.map((source) => [source.sourcePath, source.entryCount]));
+  const counts = "error" in status
+    ? { entryCount: 0, parts }
+    : { entryCount: status.entryCount, ...(status.ingestedAt ? { indexedAt: status.ingestedAt } : {}), parts };
   if (job && (job.running || job.timer)) return { state: "indexing", ...counts };
   if (job?.error) return { state: "error", message: job.error, ...counts };
   if ("error" in status) return { state: "error", message: "The knowledge base can't be loaded.", ...counts };
   // Nothing to index, and nothing indexed: there is nothing to wait for.
   if (sourceCount === 0 && !status.indexed) return { state: "ready", ...counts };
-  if (!status.indexed || status.staleCount > 0) {
+  // A document the index left out whole, for want of room, is reported as that, not as one still to index.
+  const leftOut = new Set((status.partial?.documents ?? []).filter((document) => document.indexedParts === 0).map((document) => document.sourcePath));
+  if (!status.indexed || status.sources.some((source) => source.state !== "indexed" && !(source.state === "unindexed" && leftOut.has(source.sourcePath)))) {
     return { state: "error", message: "Some documents are not in the index yet, or changed after it was made. Ingest this knowledge base to index it again.", ...counts };
   }
+  let vectorsMessage: string | undefined;
   if (status.vectors.state !== "ready") {
     const reason = job?.vectorsNote ?? status.vectors.reason;
     const why = !embedder || reason === "no embedder is configured" ? "no embedding provider is set up" : reason ?? "it has not been embedded";
-    return { state: "error", message: `The documents are stored and can be found by matching words, but not by meaning: ${why}.`, ...counts };
+    vectorsMessage = `The documents are stored and can be found by matching words, but not by meaning: ${why}.`;
   }
+  if (status.partial) {
+    const cut = status.partial.documents;
+    const count = (value: number) => value.toLocaleString("en-US");
+    const named = cut.slice(0, 3).map((document) => `"${document.title}" (${count(document.indexedParts)} of ${count(document.parts)} parts indexed)`);
+    const more = cut.length > named.length ? `, and ${count(cut.length - named.length)} more` : "";
+    return {
+      state: "error",
+      message: `This knowledge base holds more text than its index can: the index holds at most ${count(status.partial.maxParts)} parts. Not indexed whole: ${named.join(", ")}${more}. The parts that are not indexed are not recalled. Remove a document, or move some to another knowledge base.${vectorsMessage ? ` ${vectorsMessage}` : ""}`,
+      partial: {
+        maxParts: status.partial.maxParts,
+        documents: cut.map((document) => ({ id: document.sourcePath.replace(/\.md$/, ""), title: document.title, parts: document.parts, indexedParts: document.indexedParts })),
+      },
+      ...counts,
+    };
+  }
+  if (vectorsMessage) return { state: "error", message: vectorsMessage, ...counts };
   return { state: "ready", ...counts };
 }
 

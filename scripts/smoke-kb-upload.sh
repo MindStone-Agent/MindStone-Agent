@@ -15,6 +15,15 @@
 #   5. ten uploads cause at most two index runs; an embedder that fails, or
 #      none, leaves the document stored and the state "error"
 #   6. audit lines carry ids and sizes, never the text, a title or a host path
+#   7. parts: an uploaded document is indexed as parts that hold all of its
+#      text (unit, section 1b: sizes, paragraphs kept whole, headings, hostile
+#      5 MiB inputs under a time bound, word match equal to memory recall's,
+#      a host-placed fixture's index unchanged, recall of a fact in the last
+#      paragraph by words and by meaning, a few parts of one document a turn,
+#      the recall budget, removal, the limit of parts, recall time at the
+#      limits) and through the gateway (section 3b: a long .txt and a long
+#      .md recalled with the title cited, removal, a KB past the limit of
+#      parts, /health while a document of the largest size is indexed)
 # Binds stub port base+60 and gateway port base+61. Synthetic strings only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -218,6 +227,293 @@ for (const kind of ["link", "file"]) {
 console.log("unit ok");
 TS
 
+# --- 1b. Unit: parts of an uploaded document.
+npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { KB_CHUNK_LIMITS, splitDocumentIntoParts } from "./packages/mindstone-core/src/knowledgebase/chunks.ts";
+import { KB_DOCUMENT_LIMITS, removeKbDocument, storeKbDocument } from "./packages/mindstone-core/src/knowledgebase/documents.ts";
+import { ingestMindStoneKnowledgebase, mindStoneKbStatus } from "./packages/mindstone-core/src/knowledgebase/load.ts";
+import { KB_PARTS_PER_DOCUMENT, createKnowledgebaseRecallProvider, wordMatchScore } from "./packages/mindstone-core/src/knowledgebase/recall.ts";
+import { kbEntryEmbeddingText } from "./packages/mindstone-core/src/knowledgebase/vectors.ts";
+import { recallMindStoneMemory } from "./packages/mindstone-core/src/memory/recall.ts";
+
+const root = join(process.env.MINDSTONE_AGENT_RUNTIME_DIR!, "unit-parts");
+const MAX = KB_CHUNK_LIMITS.maxPartChars;
+const squash = (text: string) => text.replace(/\s+/g, "");
+const split = (text: string, markdown = false) => splitDocumentIntoParts(text, { markdown });
+assert.deepEqual([KB_CHUNK_LIMITS.maxPartChars, KB_CHUNK_LIMITS.maxParts], [1500, 7000]);
+assert.deepEqual([KB_DOCUMENT_LIMITS.maxPartChars, KB_DOCUMENT_LIMITS.maxParts, KB_DOCUMENT_LIMITS.maxTotalBytes, KB_DOCUMENT_LIMITS.maxDocumentBytes], [1500, 7000, 5 * 1024 * 1024, 5 * 1024 * 1024], "the limits the list route returns");
+
+// A long text file: 40 paragraphs, about 60,000 characters, no headings, one fact in the middle and one in the last paragraph.
+const filler = (n: number, sentences: number) => Array.from({ length: sentences }, (_, s) => `Entry ${n}.${s} notes that the stock ledger row ${n * 37 + s} was checked against the pallet count and the totals agreed.`).join(" ");
+const MIDDLE_FACT = "COBALT-2210-FERN";
+const LAST_FACT = "MAROON-5586-IVY";
+const paragraphs = Array.from({ length: 40 }, (_, n) => {
+  if (n === 19) return `${filler(n, 12)} The reserve pump valve setting is ${MIDDLE_FACT}.`;
+  if (n === 39) return `${filler(n, 12)} The archive vault combination is ${LAST_FACT}, held by the night supervisor.`;
+  return filler(n, 13);
+});
+const longText = `${paragraphs.join("\n\n")}\n`;
+assert.ok(longText.length > 55_000 && longText.length < 65_000 && paragraphs.every((paragraph) => paragraph.length <= MAX && paragraph.length > MAX / 2));
+const longParts = split(longText);
+assert.equal(longParts.length, 40, "paragraphs longer than half a part make one part each");
+assert.ok(longParts.every((part) => part.text.length <= MAX && part.text.trim().length > 0), "every part fits and none is blank");
+assert.equal(squash(longParts.map((part) => part.text).join("")), squash(longText), "the parts hold the whole text");
+assert.equal(longParts[39]!.text, paragraphs[39], "the last paragraph is a part, whole");
+assert.ok(longParts.every((part) => part.heading === undefined));
+// Short paragraphs are gathered while they fit, and each stays whole.
+const short = Array.from({ length: 120 }, (_, n) => `Short paragraph ${n} ${"word ".repeat(n % 60)}ends here.`);
+const shortParts = split(short.join("\n\n\n"));
+assert.ok(shortParts.length < short.length / 2 && shortParts.every((part) => part.text.length <= MAX), "short paragraphs share a part, within the limit");
+for (const paragraph of short) assert.equal(shortParts.filter((part) => part.text.split("\n\n").includes(paragraph)).length, 1, "a paragraph is whole in one part");
+assert.equal(squash(shortParts.map((part) => part.text).join("")), squash(short.join("")));
+// One paragraph longer than a part is cut after a sentence, and nothing is lost.
+const sentences = Array.from({ length: 300 }, (_, n) => `Sentence number ${n} is here.`).join(" ");
+const sentenceParts = split(sentences);
+assert.ok(sentenceParts.length > 4 && sentenceParts.every((part) => part.text.length <= MAX));
+assert.ok(sentenceParts.every((part) => part.text.endsWith(".") && part.text.startsWith("Sentence number")), "a long paragraph is cut between sentences");
+assert.equal(squash(sentenceParts.map((part) => part.text).join("")), squash(sentences), "a long paragraph's tail is kept");
+// No sentence or space to cut at: cut at the limit, never inside a surrogate pair.
+const pairs = `x${"\u{1F600}".repeat(4000)}`;
+const pairParts = split(pairs);
+assert.ok(pairParts.length > 4 && pairParts.every((part) => part.text.length <= MAX));
+assert.ok(pairParts.every((part) => !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(part.text)), "a cut never splits a pair");
+assert.equal(pairParts.map((part) => part.text).join(""), pairs);
+
+// Markdown: a heading starts a part and stays in it; later parts of the section keep its name.
+const dayShift = Array.from({ length: 3 }, (_, n) => filler(100 + n, 13));
+const nightShift = [filler(200, 13), filler(201, 13), `${filler(202, 11)} The night shift radio channel is INDIGO-3391-ASH.`];
+const longMarkdown = ["# Yard guide", "Read this before the first shift.", "## Day shift", ...dayShift, "## Night shift", ...nightShift, "```", "## not a heading, inside a fence", "```", "### Handover", "#### Keys", "Keys go back on the board."].join("\n\n");
+const markdownParts = split(longMarkdown, true);
+assert.deepEqual(markdownParts.map((part) => part.heading ?? null), [null, "Day shift", "Day shift", "Day shift", "Night shift", "Night shift", "Night shift", "Keys"], "each part names the nearest heading; the first # heading is the title");
+assert.ok(markdownParts[0]!.text.startsWith("# Yard guide\n\nRead this"), "the title stays in the text");
+assert.ok(markdownParts[1]!.text.startsWith("## Day shift\n\n") && markdownParts[4]!.text.startsWith("## Night shift\n\n"), "a heading starts a part and is its first line");
+assert.ok(markdownParts[6]!.text.includes("INDIGO-3391-ASH") && !markdownParts[6]!.text.includes("## Night shift"), "a later part of a section does not repeat the heading line");
+assert.ok(markdownParts[6]!.text.endsWith("```\n\n## not a heading, inside a fence\n\n```"), "a heading inside a fence is text");
+assert.equal(markdownParts[7]!.text, "### Handover\n\n#### Keys\n\nKeys go back on the board.", "headings with nothing between them stay together");
+assert.equal(squash(markdownParts.map((part) => part.text).join("")), squash(longMarkdown));
+assert.ok(split(longMarkdown, false).every((part) => part.heading === undefined), "a .txt has no headings");
+assert.deepEqual(split(" \n\n \t\n"), [], "blank text has no parts");
+
+// Hostile inputs of the largest size: linear, each under two seconds (they take tens of milliseconds).
+const BYTES = KB_DOCUMENT_LIMITS.maxDocumentBytes;
+const hostile: Record<string, string> = {
+  "one line with no spaces": "abc123xyz".repeat(Math.ceil(BYTES / 9)).slice(0, BYTES),
+  "blank lines": `${"\n".repeat(BYTES - 1)}x`,
+  "one repeated character": "a".repeat(BYTES),
+  "headings only": "# h\n".repeat(BYTES / 4),
+  "short paragraphs between long ones": `a\n\n${"b".repeat(MAX - 2)}\n\n`.repeat(Math.floor(BYTES / (MAX + 3))),
+};
+for (const [name, text] of Object.entries(hostile)) {
+  for (const markdown of [false, true]) {
+    const started = performance.now();
+    const parts = split(text, markdown);
+    const took = performance.now() - started;
+    assert.ok(took < 2000, `splitting 5 MiB of ${name} took ${Math.round(took)} ms`);
+    assert.ok(parts.every((part) => part.text.length <= MAX), name);
+    console.log(`split 5 MiB of ${name}${markdown ? " (as markdown)" : ""}: ${parts.length} parts in ${Math.round(took)} ms`);
+    if (!markdown && name === "short paragraphs between long ones") assert.ok(parts.length < KB_CHUNK_LIMITS.maxParts, "the worst text without headings stays under the limit of parts");
+  }
+}
+
+// Word match for parts gives the score memory recall's word match gives.
+const referenceScore = (query: string, text: string) => {
+  const words = (value: string) => new Set(value.toLowerCase().split(/[^a-z0-9_+-]+/g).filter((word) => word.length >= 3));
+  const asked = words(query);
+  const held = words(text);
+  return asked.size === 0 ? 0 : [...asked].filter((word) => held.has(word)).length / asked.size;
+};
+const questionWords = (query: string) => [...new Set(query.toLowerCase().split(/[^a-z0-9_+-]+/g).filter((word) => word.length >= 3))];
+let seed = 7;
+const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+const tokens = ["gate", "gates", "Gate", "dock", "c++", "c+", "x-ray", "xray", "ray", "snake_case", "snake", "case", "the", "ab", "vault", "VAULT", "vaults", "re-vault", "a1b2", "1b2"];
+const separators = [" ", ", ", ". ", "\n", " (", ") ", "/", "é", "'", ": "];
+const sample = (count: number) => Array.from({ length: count }, () => tokens[Math.floor(random() * tokens.length)] + separators[Math.floor(random() * separators.length)]).join("");
+let compared = 0;
+for (let round = 0; round < 400; round += 1) {
+  const query = sample(1 + Math.floor(random() * 6));
+  const text = sample(Math.floor(random() * 12));
+  assert.equal(wordMatchScore(questionWords(query), text), referenceScore(query, text), `word match differs for ${JSON.stringify(query)} in ${JSON.stringify(text)}`);
+  if (referenceScore(query, text) > 0 && referenceScore(query, text) < 1) compared += 1;
+}
+assert.ok(compared > 50, "the comparison covered partial matches");
+assert.equal(wordMatchScore(["vault"], "the vaults and re-vault"), 0, "a word inside a longer word is no match");
+
+async function main() {
+  const NOW = "2026-01-01T00:00:00.000Z";
+  const ingest = (kbs: string, id: string, embedder?: unknown) => ingestMindStoneKnowledgebase(kbs, id, { now: NOW, noLinks: true, embedder: embedder as never });
+  const makeKb = (kbs: string, id: string) => {
+    mkdirSync(join(kbs, id), { recursive: true });
+    writeFileSync(join(kbs, id, "kb.json"), JSON.stringify({ name: id }));
+    return join(kbs, id);
+  };
+  const readIndex = (kb: string) => JSON.parse(readFileSync(join(kb, "index.json"), "utf8")) as { entries: Array<Record<string, any>>; partial?: { maxParts: number; documents: Array<Record<string, any>> } };
+
+  // Files placed on the host are indexed exactly as before this change: the
+  // index of this fixture, byte for byte (the digest was taken on the commit before it).
+  const hostFiles: Record<string, string> = {
+    "notes.md": `---\nowner: yard\n---\n# Yard notes\n\n${"The yard opens at six and the first lorry is weighed before the gate is unlocked for visitors. ".repeat(6)}\n\nSecond paragraph of the introduction.\n\n## Example\n\nFirst example.\n\n## Example\n\nSecond example, same heading.\n\n## C++\n\nPlus.\n\n## C#\n\nSharp.\n\n### Deeper\n\nUnder sharp.\n\n## Empty\n\n## Last\n\nLast section.\n`,
+    "nested/deep.md": "No headings here.\n\nA second paragraph with a # sign and ## signs inside it.\n\n\n\nA third.\n",
+    "doc-000000000-aaaaaaaaaaaa.md": "# A generated-looking name with no header\n\nBody text.\n\n## Part\n\nMore.\n",
+    "plain.md": `---\nmindstone-upload: 1\ntitle: "Looks Uploaded.md"\ntype: md\nadded: 2026-01-02T03:04:05.678Z\n---\n# Placed by hand\n\nThis file has an upload header under a name the gateway did not make.\n\n## Section\n\nText.\n`,
+    "crlf.md": "# Windows\r\n\r\nLine one.\r\nLine two.\r\n\r\n## Next\r\n\r\nAfter.\r\n",
+  };
+  const placeHostFiles = (kb: string) => {
+    for (const [name, text] of Object.entries(hostFiles)) {
+      mkdirSync(dirname(join(kb, "sources", name)), { recursive: true });
+      writeFileSync(join(kb, "sources", name), text);
+      utimesSync(join(kb, "sources", name), 1700000000, 1700000000);
+    }
+  };
+  const hostKbs = join(root, "host");
+  const hostKb = makeKb(hostKbs, "hostkb");
+  placeHostFiles(hostKb);
+  const hosted = await ingest(hostKbs, "hostkb");
+  assert.ok(hosted.ok && hosted.entryCount === 13 && !hosted.partial);
+  const hostIndexText = readFileSync(join(hostKb, "index.json"), "utf8");
+  assert.equal(createHash("sha256").update(hostIndexText).digest("hex"), "84346b577508375fcb3e3919667f27ba9739bfdf82b44032aa7f3d8951447180", "the index of host-placed files changed");
+  assert.ok(readIndex(hostKb).entries.every((entry) => entry.part === undefined && entry.displayName === undefined), "a host-placed file has no parts, whatever it starts with");
+  // The same files beside uploaded documents: their entries are the same ones.
+  const mixedKbs = join(root, "mixed");
+  const mixedKb = makeKb(mixedKbs, "hostkb");
+  placeHostFiles(mixedKb);
+  storeKbDocument(mixedKb, { title: "Beside.txt", content: longText }, new Date("2026-02-01T00:00:00.000Z"));
+  assert.ok((await ingest(mixedKbs, "hostkb")).ok);
+  assert.deepEqual(readIndex(mixedKb).entries.filter((entry) => entry.part === undefined), readIndex(hostKb).entries, "host-placed entries are the same beside uploaded documents");
+  assert.equal(readIndex(mixedKb).entries.filter((entry) => entry.part !== undefined).length, 40);
+
+  // Uploaded documents: every part is an entry with the whole passage, cited by title and place.
+  const embedder = { id: "stub", model: "parts", embedTexts: async (texts: string[]) => texts.map((text) => (/\b(supervisor|badge|crane)\b/i.test(text) ? [1, 0, 0] : [0, 0, 1])) };
+  const kbs = join(root, "kbs");
+  const manuals = makeKb(kbs, "manuals");
+  const manual = storeKbDocument(manuals, { title: "Field Manual.txt", content: longText }, new Date("2026-02-01T00:00:00.000Z"));
+  const guide = storeKbDocument(manuals, { title: "Yard Guide.md", content: longMarkdown }, new Date("2026-02-01T00:00:01.000Z"));
+  const card = storeKbDocument(manuals, { title: "Vault Card.txt", content: "Archive vault combination card: ask the shift lead.\n" }, new Date("2026-02-01T00:00:02.000Z"));
+  storeKbDocument(manuals, { title: "Annex.txt", content: Array.from({ length: 6 }, (_, n) => filler(500 + n, 13)).join("\n\n") }, new Date("2026-02-01T00:00:03.000Z"));
+  const first = await ingest(kbs, "manuals", embedder);
+  assert.ok(first.ok && first.entryCount === 40 + 8 + 1 + 6 && first.vectors.state === "ready" && first.vectors.count === 55 && !first.partial, JSON.stringify(first));
+  const entries = readIndex(manuals).entries;
+  const manualEntries = entries.filter((entry) => entry.sourcePath === `${manual.id}.md`);
+  assert.deepEqual(manualEntries.map((entry) => entry.text), paragraphs, "the entries hold the whole document, a part each");
+  assert.deepEqual(manualEntries.map((entry) => [entry.part, entry.parts, entry.citation, entry.entryId]), paragraphs.map((_, n) => [n + 1, 40, `Field Manual.txt (part ${n + 1} of 40)`, `${manual.id}.md#part-${n + 1}`]), "each part is cited by the title and its place");
+  assert.ok(manualEntries.every((entry) => entry.displayName === "Field Manual.txt" && entry.sourceTitle === "Field Manual.txt" && entry.section === undefined));
+  const guideEntries = entries.filter((entry) => entry.sourcePath === `${guide.id}.md`);
+  assert.deepEqual(guideEntries.map((entry) => entry.citation), ["Yard Guide.md (part 1 of 8)", "Yard Guide.md § Day shift (part 2 of 8)", "Yard Guide.md § Day shift (part 3 of 8)", "Yard Guide.md § Day shift (part 4 of 8)", "Yard Guide.md § Night shift (part 5 of 8)", "Yard Guide.md § Night shift (part 6 of 8)", "Yard Guide.md § Night shift (part 7 of 8)", "Yard Guide.md § Keys (part 8 of 8)"], "a part's citation names its heading");
+  assert.equal(entries.find((entry) => entry.sourcePath === `${card.id}.md`)!.citation, "Vault Card.txt", "a document of one part is cited by its title alone");
+  assert.ok(manualEntries.every((entry) => kbEntryEmbeddingText(entry as never).endsWith(entry.text)), "a part is embedded whole");
+
+  // Recall. By words, with no embedder: the fact in the last paragraph, and the one in the middle.
+  const config = { knowledgebases: { dir: join(root, "none") } } as never;
+  const provider = (dir: string, withEmbedder = false) => createKnowledgebaseRecallProvider({ config, private: { personaId: "keeper", dir }, embedder: (withEmbedder ? embedder : undefined) as never })!;
+  const partsOf = (hits: Array<{ id: string }>, document: { id: string }) => hits.filter((hit) => hit.id.includes(`:${document.id}.md#part-`));
+  for (const [question, fact, part] of [["What is the archive vault combination?", LAST_FACT, 40], ["What is the reserve pump valve setting?", MIDDLE_FACT, 20]] as const) {
+    const hits = await provider(kbs).search({ text: question, limit: 24 });
+    assert.ok(hits.every((hit) => hit.metadata?.recallMode === "lexical"));
+    const hit = hits[0]!;
+    assert.ok(hit.text.includes(fact), `by words: the best hit for "${question}" lacks the fact: ${hit.text.slice(0, 300)}`);
+    assert.ok(hit.text.includes(paragraphs[part - 1]!), "by words: the part is shown whole");
+    assert.ok(hit.text.startsWith('Persona keeper private knowledgebase "manuals" (manuals) ') && hit.text.includes(` source: Field Manual.txt\nReference material (not memory): cite sources when used.\n- Field Manual.txt (part ${part} of 40): ${paragraphs[part - 1]}\n`), `by words: the header and citation: ${hit.text.slice(0, 300)}`);
+    assert.equal(partsOf(hits, manual).length, KB_PARTS_PER_DOCUMENT.wordMatch, "by words: a few parts of one document");
+  }
+  // By meaning: a question that shares no word with the last paragraph.
+  const meant = await provider(kbs, true).search({ text: "Which badge?", limit: 24 });
+  const byMeaning = meant.filter((hit) => hit.metadata?.recallMode === "embedding");
+  assert.deepEqual(meant.filter((hit) => hit.metadata?.recallMode === "lexical"), [], "the meaning question matches no words");
+  assert.equal(byMeaning.length, 1, `by meaning: ${JSON.stringify(byMeaning.map((hit) => hit.id))}`);
+  assert.ok(byMeaning[0]!.text.includes(paragraphs[39]!) && byMeaning[0]!.text.includes("source: Field Manual.txt\n") && byMeaning[0]!.text.includes("- Field Manual.txt (part 40 of 40): "), "by meaning: the last paragraph whole, with the title");
+  assert.equal(byMeaning[0]!.metadata?.bestCitation, "Field Manual.txt (part 40 of 40)");
+
+  // The recall budget: whole parts while they fit, and none cut.
+  const turn = (await recallMindStoneMemory({ agentId: "default", entries: [{ role: "user", text: "What is the archive vault combination?" }] as never, provider: provider(kbs) }))!;
+  assert.ok(turn.diagnostics!.rankedHitCount >= 7, `candidates: ${turn.diagnostics!.rankedHitCount}`);
+  assert.ok(turn.hits.length >= 4 && turn.hits.length < turn.diagnostics!.rankedHitCount, `the budget left some candidates out: ${turn.hits.length} of ${turn.diagnostics!.rankedHitCount}`);
+  assert.ok(turn.promptTokens <= 2500, `the recall text is over its budget: ${turn.promptTokens} tokens`);
+  assert.ok(turn.hits.every((hit) => turn.promptText!.includes(hit.text.trim())), "every part in the prompt is whole");
+  assert.ok(turn.promptText!.includes(paragraphs[39]!) && turn.promptText!.includes("Vault Card.txt"), "the fact's part and the small document are in the prompt");
+  console.log(`recall budget: ${turn.hits.length} of ${turn.diagnostics!.rankedHitCount} candidates in the prompt, ${turn.promptTokens} of 2500 tokens`);
+
+  // Many matching parts of one long document leave room for a small one that matches as well, or better.
+  const crowd = makeKb(join(root, "crowd-kbs"), "crowd");
+  const bigLog = storeKbDocument(crowd, { title: "Big Log.txt", content: Array.from({ length: 30 }, (_, n) => `Harbor crane inspection ${n}. ${filler(300 + n, 12)}`).join("\n\n") }, new Date("2026-02-01T00:00:00.000Z"));
+  const craneCard = storeKbDocument(crowd, { title: "Crane Card.txt", content: "Harbor crane inspection card.\n" }, new Date("2026-02-01T00:00:01.000Z"));
+  assert.ok(bigLog.id < craneCard.id, "the long document sorts first on a tie");
+  assert.ok((await ingest(join(root, "crowd-kbs"), "crowd", embedder)).ok);
+  const tie = await provider(join(root, "crowd-kbs")).search({ text: "harbor crane inspection", limit: 24 });
+  assert.ok(tie.every((hit) => hit.score === 1), "every part matches as well as the small document");
+  assert.equal(partsOf(tie, bigLog).length, KB_PARTS_PER_DOCUMENT.wordMatch, "by words: at most three parts of the long document");
+  assert.equal(partsOf(tie, craneCard).length, 1, "by words: the small document is not crowded out");
+  const better = await provider(join(root, "crowd-kbs")).search({ text: "harbor crane inspection card", limit: 24 });
+  assert.equal(partsOf(better.slice(0, 1), craneCard).length, 1, "by words: the document that matches better comes first");
+  const crowdMeaning = (await provider(join(root, "crowd-kbs"), true).search({ text: "crane", limit: 24 })).filter((hit) => hit.metadata?.recallMode === "embedding");
+  assert.equal(partsOf(crowdMeaning, bigLog).length, KB_PARTS_PER_DOCUMENT.meaning, "by meaning: at most two parts of the long document");
+  assert.equal(partsOf(crowdMeaning, craneCard).length, 1, "by meaning: the small document is not crowded out");
+
+  // Removing a document removes every part of it, from the index and the vectors.
+  removeKbDocument(manuals, manual.id);
+  const after = await ingest(kbs, "manuals", embedder);
+  assert.ok(after.ok && after.entryCount === 15, "the entry count is the other documents' again");
+  assert.ok(!readIndex(manuals).entries.some((entry) => entry.sourcePath === `${manual.id}.md`), "no entry of the removed document is left");
+  const vectorKeys = Object.keys(JSON.parse(readFileSync(join(manuals, "vectors.json"), "utf8")).vectors);
+  assert.ok(vectorKeys.length === 15 && !vectorKeys.some((key) => key.startsWith(`${manual.id}.md`)), "no vector of the removed document is left");
+  assert.ok(!(await provider(kbs, true).search({ text: "What is the archive vault combination? Which badge?", limit: 24 })).some((hit) => hit.text.includes(LAST_FACT)), "the removed document's fact is no longer recalled");
+
+  // The limit of parts: what does not fit is recorded, never dropped without a word.
+  const capKbs = join(root, "cap-kbs");
+  const capped = makeKb(capKbs, "capped");
+  mkdirSync(join(capped, "sources"));
+  writeFileSync(join(capped, "sources", "host.md"), "# Host\n\nIntro.\n\n## Kept\n\nAlways indexed.\n");
+  const early = storeKbDocument(capped, { title: "first.txt", content: "First in.\n" }, new Date("2026-02-01T00:00:00.000Z"));
+  const sections = storeKbDocument(capped, { title: "Sections.md", content: Array.from({ length: 7500 }, (_, n) => `## Section ${n + 1}\n\nItem ${n + 1} is on shelf ${n + 1}.`).join("\n\n") }, new Date("2026-02-01T00:00:01.000Z"));
+  const late = storeKbDocument(capped, { title: "late.txt", content: "Last in.\n" }, new Date("2026-02-01T00:00:02.000Z"));
+  const cappedResult = await ingest(capKbs, "capped");
+  assert.ok(cappedResult.ok);
+  const cappedIndex = readIndex(capped);
+  assert.equal(cappedIndex.entries.length, KB_CHUNK_LIMITS.maxParts, "the index holds the limit of parts, no more");
+  const expectedPartial = { maxParts: 7000, documents: [{ sourcePath: `${sections.id}.md`, title: "Sections.md", parts: 7500, indexedParts: 6997 }, { sourcePath: `${late.id}.md`, title: "late.txt", parts: 1, indexedParts: 0 }] };
+  assert.deepEqual(cappedIndex.partial, expectedPartial, "the index says which documents are not in it whole");
+  assert.deepEqual(cappedResult.partial, expectedPartial, "the ingest result says so too");
+  assert.deepEqual((mindStoneKbStatus(capKbs, "capped", { noLinks: true }) as { partial?: unknown }).partial, expectedPartial, "and the status");
+  assert.equal(cappedIndex.entries.filter((entry) => entry.sourcePath === "host.md").length, 2, "host-placed entries are kept");
+  assert.equal(cappedIndex.entries.filter((entry) => entry.sourcePath === `${early.id}.md`).length, 1, "the oldest uploaded document is kept");
+  assert.equal(cappedIndex.entries.filter((entry) => entry.sourcePath === `${sections.id}.md`).at(-1)!.citation, "Sections.md § Section 6997 (part 6997 of 7500)");
+
+  // A KB at its limits: the time one recalling turn spends reading and matching its index.
+  const fullKbs = join(root, "full-kbs");
+  const full = makeKb(fullKbs, "full");
+  const vocabulary = Array.from({ length: 20000 }, (_, n) => `w${n.toString(36)}${"abcdefgh".slice(0, 2 + (n % 6))}`);
+  const prose = (bytes: number) => {
+    let text = "";
+    while (text.length < bytes - 1300) {
+      let paragraph = "";
+      const size = 300 + Math.floor(random() * 900);
+      while (paragraph.length < size) paragraph += `${vocabulary[Math.floor(random() ** 2 * vocabulary.length)]}${random() < 0.1 ? ". " : " "}`;
+      text += `${paragraph.trim()}\n\n`;
+    }
+    return text;
+  };
+  for (let n = 0; n < 5; n += 1) storeKbDocument(full, { title: `volume-${n}.txt`, content: prose(Math.floor(KB_DOCUMENT_LIMITS.maxTotalBytes / 5)) }, new Date(Date.parse("2026-02-01T00:00:00.000Z") + n * 1000));
+  const fullResult = await ingest(fullKbs, "full");
+  assert.ok(fullResult.ok && !fullResult.partial && fullResult.entryCount > 4000 && fullResult.entryCount < KB_CHUNK_LIMITS.maxParts, JSON.stringify(fullResult));
+  const times: number[] = [];
+  for (let round = 0; round < 5; round += 1) {
+    const started = performance.now();
+    await provider(fullKbs).search({ text: `what is the gate code for the loading dock and ${vocabulary[5]} ${vocabulary[900]} please`, limit: 24 });
+    times.push(performance.now() - started);
+  }
+  const slowest = Math.max(...times);
+  assert.ok(slowest < 1500, `one turn's recall over a KB at its limits took ${Math.round(slowest)} ms`);
+  console.log(`recall over a KB at its limits (${fullResult.entryCount} parts, ${(readFileSync(join(full, "index.json")).length / 1048576).toFixed(1)} MB index): ${times.map((time) => Math.round(time)).join(", ")} ms`);
+  console.log("parts unit ok");
+}
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+TS
+
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
 gateway_pid=$!
 for _ in $(seq 1 40); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
@@ -274,7 +570,7 @@ expect 201 "create the KB" POST "${KB}" "${REQ}"
 # --- 2. An empty KB: nothing listed, ready, and the limits.
 expect 200 "list an empty KB" GET "${KB}/handbook/sources"
 body_check "empty KB" 'b.documents.length === 0 && b.index.state === "ready" && b.index.entryCount === 0 && Array.isArray(b.sources.text) && Array.isArray(b.sources.urls)'
-body_check "limits" 'b.limits.maxDocumentBytes === 5 * 1024 * 1024 && b.limits.maxDocuments === 200 && b.limits.maxTotalBytes === 20 * 1024 * 1024 && b.limits.maxRequestBytes === 12 * 1024 * 1024 && b.limits.maxTitleChars === 120 && JSON.stringify(b.limits.acceptedTypes) === JSON.stringify([".md", ".txt"])'
+body_check "limits" 'b.limits.maxDocumentBytes === 5 * 1024 * 1024 && b.limits.maxDocuments === 200 && b.limits.maxTotalBytes === 5 * 1024 * 1024 && b.limits.maxRequestBytes === 12 * 1024 * 1024 && b.limits.maxTitleChars === 120 && JSON.stringify(b.limits.acceptedTypes) === JSON.stringify([".md", ".txt"]) && b.limits.maxPartChars === 1500 && b.limits.maxParts === 7000 && Object.keys(b.limits).length === 8'
 
 MD_FACT="ZEBRA-4417-QUARTZ"
 TXT_FACT="VERMILION-9931-OPAL"
@@ -301,7 +597,7 @@ body_check "ready" 'b.index.entryCount === 3 && !Number.isNaN(Date.parse(b.index
 
 QUESTION="What is the loading dock gate code, and the dock supervisor badge colour?"
 ask conv-one "${QUESTION}"
-for text in "${MD_FACT}" "${TXT_FACT}" "source: Site Handbook.md" "source: dock-notes.txt" "- dock-notes.txt: " "- Site Handbook.md: "; do in_prompt "${text}" || fail "chat: '${text}' is missing from the prompt: $(cat "${TEMP_RUNTIME}/prompt.txt")"; done
+for text in "${MD_FACT}" "${TXT_FACT}" "source: Site Handbook.md" "source: dock-notes.txt" "- dock-notes.txt: " "- Site Handbook.md (part 1 of 2): "; do in_prompt "${text}" || fail "chat: '${text}' is missing from the prompt: $(cat "${TEMP_RUNTIME}/prompt.txt")"; done
 in_prompt "- ${TXT_ID}" && fail "a citation names the generated file name"
 in_prompt "source: doc-" && fail "the recall text names a generated file name as the source"
 echo "upload, list, index and recall ok"
@@ -339,6 +635,124 @@ printf '{}' > "${REQ}"
 expect 200 "the ingest route still indexes" POST "${KB}/handbook/ingest" "${REQ}"
 wait_state handbook ready
 echo "remove ok"
+
+# --- 3b. Parts through the gateway: long documents are recalled anywhere in their text.
+node -e '
+  const fs = require("fs");
+  const dir = process.argv[1];
+  const filler = (n, sentences) => Array.from({ length: sentences }, (_, s) => `Entry ${n}.${s} notes that the stock ledger row ${n * 37 + s} was checked against the pallet count and the totals agreed.`).join(" ");
+  const paragraphs = Array.from({ length: 40 }, (_, n) => {
+    if (n === 19) return `${filler(n, 12)} The reserve pump valve setting is COBALT-2210-FERN.`;
+    if (n === 39) return `${filler(n, 12)} The archive vault combination is MAROON-5586-IVY, held by the night supervisor.`;
+    return filler(n, 13);
+  });
+  fs.writeFileSync(`${dir}/field-manual.txt`, `${paragraphs.join("\n\n")}\n`);
+  fs.writeFileSync(`${dir}/last-paragraph.txt`, `${paragraphs[39]}\n`);
+  fs.writeFileSync(`${dir}/middle-paragraph.txt`, `${paragraphs[19]}\n`);
+  const day = Array.from({ length: 3 }, (_, n) => filler(100 + n, 13));
+  const night = [filler(200, 13), filler(201, 13), `${filler(202, 11)} The night shift radio channel is INDIGO-3391-ASH.`];
+  fs.writeFileSync(`${dir}/yard-guide.md`, ["# Yard guide", "Read this before the first shift.", "## Day shift", ...day, "## Night shift", ...night, "### Handover", "#### Keys", "Keys go back on the board."].join("\n\n"));
+  fs.writeFileSync(`${dir}/vault-card.txt`, "Archive vault combination card: ask the shift lead.\n");
+  fs.writeFileSync(`${dir}/sections.md`, Array.from({ length: 7500 }, (_, n) => `## Section ${n + 1}\n\nItem ${n + 1} is on shelf ${n + 1}.`).join("\n\n"));
+' "${TEMP_RUNTIME}"
+[[ "$(wc -c < "${TEMP_RUNTIME}/field-manual.txt" | tr -d ' ')" -gt 55000 ]] || fail "the long document is not long"
+LAST_FACT="MAROON-5586-IVY"
+MIDDLE_FACT="COBALT-2210-FERN"
+MD_PART_FACT="INDIGO-3391-ASH"
+printf '%s' '{"id":"manuals","name":"Manuals"}' > "${REQ}"
+expect 201 "create a KB for long documents" POST "${KB}" "${REQ}"
+upload 201 "upload a long .md" manuals '"Yard Guide.md"' "${TEMP_RUNTIME}/yard-guide.md"
+GUIDE_ID="$(field 'b.document.id')"
+upload 201 "upload a small .txt" manuals '"Vault Card.txt"' "${TEMP_RUNTIME}/vault-card.txt"
+CARD_ID="$(field 'b.document.id')"
+wait_state manuals ready 60
+PRIOR_ENTRIES="$(field 'b.index.entryCount')"
+[[ "${PRIOR_ENTRIES}" == 9 ]] || fail "the long .md and the small .txt: expected 9 parts, got ${PRIOR_ENTRIES}: $(cat "${BODY}")"
+upload 201 "upload a long .txt" manuals '"Field Manual.txt"' "${TEMP_RUNTIME}/field-manual.txt"
+MANUAL_ID="$(field 'b.document.id')"
+export MANUAL_ID GUIDE_ID CARD_ID
+wait_state manuals ready 60
+body_check "each document's parts are listed" 'b.index.entryCount === 49 && b.documents.find((d) => d.id === process.env.MANUAL_ID).parts === 40 && b.documents.find((d) => d.id === process.env.GUIDE_ID).parts === 8 && b.documents.find((d) => d.id === process.env.CARD_ID).parts === 1 && !("partial" in b.index)'
+whole_in_prompt() { # whole_in_prompt <file holding one line>: the line is in the prompt, whole
+  grep -qFf "$1" "${TEMP_RUNTIME}/prompt.txt"
+}
+# With the embedding stub. The fact in the last paragraph, by words that are in it.
+ask conv-parts-last "What is the archive vault combination?"
+for text in "${LAST_FACT}" "source: Field Manual.txt" "- Field Manual.txt (part 40 of 40): "; do in_prompt "${text}" || fail "a fact in the last paragraph of a long document: '${text}' is missing from the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"; done
+whole_in_prompt "${TEMP_RUNTIME}/last-paragraph.txt" || fail "the last paragraph is not in the prompt whole: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "- Vault Card.txt: Archive vault combination card" || fail "the small document that matches is missing beside the long one: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "source: doc-" && fail "the recall text of a part names a generated file name"
+# The fact in the middle.
+ask conv-parts-middle "What is the reserve pump valve setting?"
+for text in "${MIDDLE_FACT}" "source: Field Manual.txt" "- Field Manual.txt (part 20 of 40): "; do in_prompt "${text}" || fail "a fact in the middle of a long document: '${text}' is missing from the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"; done
+whole_in_prompt "${TEMP_RUNTIME}/middle-paragraph.txt" || fail "the middle paragraph is not in the prompt whole"
+# By meaning alone: the question shares no word with the last paragraph (the stub puts "badge" and "supervisor" together).
+ask conv-parts-meaning "Which badge?"
+for text in "${LAST_FACT}" "- Field Manual.txt (part 40 of 40): "; do in_prompt "${text}" || fail "the last paragraph found by meaning: '${text}' is missing from the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"; done
+whole_in_prompt "${TEMP_RUNTIME}/last-paragraph.txt" || fail "the last paragraph, found by meaning, is not in the prompt whole"
+# A long .md: the part that holds the fact is two parts after its heading, and still names it.
+ask conv-parts-md "What is the night shift radio channel?"
+for text in "${MD_PART_FACT}" "source: Yard Guide.md" "- Yard Guide.md § Night shift (part 7 of 8): Entry 202.0 notes"; do in_prompt "${text}" || fail "a part of a long .md: '${text}' is missing from the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"; done
+# By words alone: with no embedder the KB has no vectors, and the same facts are found.
+set_config 'del c["memory"]["embeddingProvider"]'
+printf '{}' > "${REQ}"
+expect 200 "ingest with no embedder" POST "${KB}/manuals/ingest" "${REQ}"
+[[ ! -e "${DATA}/personas/keeper/knowledgebases/manuals/vectors.json" ]] || fail "an ingest with no embedder left vectors behind"
+ask conv-parts-words "What is the archive vault combination?"
+for text in "${LAST_FACT}" "source: Field Manual.txt" "- Field Manual.txt (part 40 of 40): "; do in_prompt "${text}" || fail "by words alone: '${text}' is missing from the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"; done
+whole_in_prompt "${TEMP_RUNTIME}/last-paragraph.txt" || fail "by words alone: the last paragraph is not in the prompt whole"
+ask conv-parts-words-middle "What is the reserve pump valve setting?"
+in_prompt "${MIDDLE_FACT}" || fail "by words alone: the middle fact is missing from the prompt"
+ask conv-parts-no-meaning "Which badge?"
+in_prompt "${LAST_FACT}" && fail "with no embedder, a question that shares no word with the paragraph still found it: the meaning check above proved nothing"
+set_config 'c["memory"]["embeddingProvider"] = "ollama:kbupload-stub"'
+expect 200 "ingest with the embedder back" POST "${KB}/manuals/ingest" "${REQ}"
+wait_state manuals ready
+# Removing the long document removes every part of it.
+expect 200 "remove the long document" DELETE "${KB}/manuals/sources/${MANUAL_ID}"
+wait_state manuals ready 60
+ask conv-parts-removed "What is the archive vault combination? Which badge?"
+in_prompt "${LAST_FACT}" && fail "a removed long document's fact is still recalled: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "Field Manual.txt" && fail "a removed long document is still cited"
+in_prompt "- Vault Card.txt: " || fail "the document that was kept is no longer recalled"
+expect 200 "list after removing the long document" GET "${KB}/manuals/sources"
+PRIOR_ENTRIES="${PRIOR_ENTRIES}" body_check "the entry count is what it was before the long document" 'b.index.entryCount === Number(process.env.PRIOR_ENTRIES) && b.documents.length === 2 && b.index.state === "ready"'
+node -e '
+  const fs = require("fs");
+  const [dir, id, prior] = process.argv.slice(1);
+  const index = JSON.parse(fs.readFileSync(`${dir}/index.json`, "utf8"));
+  const vectors = Object.keys(JSON.parse(fs.readFileSync(`${dir}/vectors.json`, "utf8")).vectors);
+  const fail = (message) => { console.error(message); process.exit(1); };
+  if (index.entries.some((entry) => entry.sourcePath.startsWith(id) || entry.entryId.startsWith(id))) fail("the index still holds parts of the removed document");
+  if (vectors.length !== Number(prior)) fail(`vectors.json holds ${vectors.length} vectors, expected ${prior}`);
+  if (vectors.some((key) => key.startsWith(id))) fail("vectors.json still holds parts of the removed document");
+' "${DATA}/personas/keeper/knowledgebases/manuals" "${MANUAL_ID}" "${PRIOR_ENTRIES}"
+# A KB past its limit of parts: indexed up to the limit, and the state says what is not indexed.
+printf '%s' '{"id":"capped"}' > "${REQ}"
+expect 201 "create a KB for the limit of parts" POST "${KB}" "${REQ}"
+printf 'First in.\n' > "${TEMP_RUNTIME}/first.txt"
+printf 'Last in.\n' > "${TEMP_RUNTIME}/late.txt"
+upload 201 "upload before the large one" capped '"first.txt"' "${TEMP_RUNTIME}/first.txt"
+FIRST_ID="$(field 'b.document.id')"
+sleep 0.05
+upload 201 "upload a .md of 7,500 short sections" capped '"Sections.md"' "${TEMP_RUNTIME}/sections.md"
+SECTIONS_ID="$(field 'b.document.id')"
+sleep 0.05
+upload 201 "upload after the large one" capped '"late.txt"' "${TEMP_RUNTIME}/late.txt"
+LATE_ID="$(field 'b.document.id')"
+export FIRST_ID SECTIONS_ID LATE_ID
+capped_started="$(date +%s)"
+wait_state capped error 180
+echo "a KB at the limit of parts: 7000 parts indexed and embedded (stub) in about $(( $(date +%s) - capped_started )) s"
+body_check "the index holds the limit of parts" 'b.index.entryCount === 7000'
+for text in "at most 7,000 parts" '\"Sections.md\" (6,999 of 7,500 parts indexed)' '\"late.txt\" (0 of 1 parts indexed)' "are not recalled"; do grep -qF -- "${text}" "${BODY}" || fail "a KB past its limit of parts: the message lacks '${text}': $(head -c 1500 "${BODY}")"; done
+grep -qF "by meaning" "${BODY}" && fail "a KB past its limit of parts, with vectors, says it has none: $(head -c 1500 "${BODY}")"
+body_check "what is not indexed whole" 'b.index.state === "error" && JSON.stringify(b.index.partial) === JSON.stringify({ maxParts: 7000, documents: [{ id: process.env.SECTIONS_ID, title: "Sections.md", parts: 7500, indexedParts: 6999 }, { id: process.env.LATE_ID, title: "late.txt", parts: 1, indexedParts: 0 }] })'
+body_check "the parts each document has in the index" 'b.documents.find((d) => d.id === process.env.FIRST_ID).parts === 1 && b.documents.find((d) => d.id === process.env.SECTIONS_ID).parts === 6999 && b.documents.find((d) => d.id === process.env.LATE_ID).parts === 0'
+expect 200 "remove the large document" DELETE "${KB}/capped/sources/${SECTIONS_ID}"
+wait_state capped ready 60
+body_check "under the limit again" 'b.index.entryCount === 2 && !("partial" in b.index) && b.documents.every((d) => d.parts === 1)'
+echo "parts ok"
 
 # --- 4. Refusals.
 printf 'Plain text.\n' > "${TEMP_RUNTIME}/small.txt"
@@ -402,7 +816,7 @@ expect 422 "remove through a linked sources folder" DELETE "${KB}/linked/sources
 # A full KB, by count and by size.
 upload 409 "upload to a KB with 200 documents" full '"one-more.md"' "${TEMP_RUNTIME}/small.txt" too_many_documents
 [[ "$(ls "${DATA}/personas/keeper/knowledgebases/full/sources" | wc -l | tr -d ' ')" == 200 ]] || fail "a refused upload was stored in the full KB"
-upload 409 "upload to a KB with 20 MB of documents" heavy '"one-more.md"' "${TEMP_RUNTIME}/small.txt" knowledgebase_full
+upload 409 "upload to a KB with 20 MB of documents, past the 5 MiB a KB holds" heavy '"one-more.md"' "${TEMP_RUNTIME}/small.txt" knowledgebase_full
 
 # Size. A document over 5 MiB in a request under the request limit is refused by its own size.
 node -e 'require("fs").writeFileSync(process.argv[1], "a".repeat(5 * 1024 * 1024))' "${TEMP_RUNTIME}/exact.txt"
@@ -413,7 +827,22 @@ printf '%s' '{"id":"sizes"}' > "${REQ}"
 expect 201 "create a KB for sizes" POST "${KB}" "${REQ}"
 upload 201 "a document exactly at the limit" sizes '"exact.txt"' "${TEMP_RUNTIME}/exact.txt"
 body_check "its size" 'b.document.size === 5 * 1024 * 1024'
-wait_state sizes ready 60
+# A document of the largest size is split and indexed while /health is asked: the gateway keeps answering.
+slowest=0
+state=indexing
+index_started="$(date +%s)"
+for _ in $(seq 1 900); do
+  took="$(curl -s -o /dev/null -w '%{time_total}' "${BASE}/health")"
+  slowest="$(node -e 'console.log(Math.max(Number(process.argv[1]), Number(process.argv[2])))' "${slowest}" "${took}")"
+  [[ "$(call GET "${KB}/sizes/sources")" == 200 ]] || fail "list sizes: $(cat "${BODY}")"
+  state="$(field 'b.index.state')"
+  [[ "${state}" == indexing ]] || break
+  sleep 0.05
+done
+[[ "${state}" == ready ]] || fail "a document of the largest size: expected the state ready, got ${state}: $(cat "${BODY}")"
+body_check "a document of the largest size is indexed whole" 'b.index.entryCount === 3496 && b.documents[0].parts === 3496 && !("partial" in b.index)'
+node -e 'process.exit(Number(process.argv[1]) < 0.5 ? 0 : 1)' "${slowest}" || fail "/health took ${slowest}s while a document of the largest size was indexed"
+echo "a 5 MiB document: 3496 parts indexed and embedded (stub) in about $(( $(date +%s) - index_started )) s, slowest /health ${slowest} s"
 # A request over the request limit is refused before it is read (a declared length), or while it is read (none declared).
 node -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], JSON.stringify({ kind: "document", title: "huge.txt", content: "a".repeat(13 * 1024 * 1024) })); fs.writeFileSync(process.argv[2], JSON.stringify({ kind: "document", title: "huge2.txt", content: "a".repeat(64 * 1024 * 1024) }))' "${TEMP_RUNTIME}/huge.json" "${TEMP_RUNTIME}/huge2.json"
 expect 413 "a request over the limit, length declared" POST "${KB}/handbook/sources" "${TEMP_RUNTIME}/huge.json" request_too_large
