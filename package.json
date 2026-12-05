@@ -23,6 +23,7 @@
     "smoke:native": "./scripts/smoke-native.sh",
     "smoke:egress-proxy": "./scripts/smoke-egress-proxy.sh",
     "smoke:egress-approval": "./scripts/smoke-egress-approval.sh",
+    "smoke:egress-stack": "./scripts/smoke-egress-stack.sh",
     "smoke:cli-bin": "./scripts/smoke-cli-bin.sh",
     "smoke:install-script": "./scripts/smoke-install-script.sh",
     "smoke:mvp-native": "./scripts/smoke-mvp-native.sh",
