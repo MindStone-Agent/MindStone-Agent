@@ -485,6 +485,9 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
 /** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens. */
 const APPROVALS_NOTE = "(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)";
 
+/** What a Console reply ends with when it says something is waiting for approval and the turn recorded nothing (#298). */
+const UNRECORDED_CLAIM_NOTE = "(Nothing was sent for approval in this reply. Ask me to propose it again.)";
+
 /** The `code` of a failed route whose model never answered (PiSessionModelCallFailedError). */
 const MODEL_CALL_FAILED_CODE = "model_call_failed";
 
@@ -2438,6 +2441,7 @@ async function runConfiguredRouteUncounted(input: {
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
       // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.
       approvalsNote: source?.substrate === "openai" ? APPROVALS_NOTE : undefined,
+      unrecordedClaimNote: source?.substrate === "openai" ? UNRECORDED_CLAIM_NOTE : undefined,
     });
 
     // Which of the answering persona's components were in play (#125). A

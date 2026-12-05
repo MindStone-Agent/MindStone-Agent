@@ -1054,6 +1054,33 @@ function withNotes(text: string, notes: string): string {
   return notes ? (text ? `${text}\n\n${notes}` : notes) : text;
 }
 
+/**
+ * Whether a reply says, in English, that something is waiting for approval
+ * (#298): one sentence (or clause after a semicolon) where pending, waiting,
+ * sent, submitted, proposed, queued or "up for" is followed within
+ * eight words by approval, about this reply's own act: said by "I", to
+ * "your", "now", or as done ("has been"). A question is not a claim, nor is an offer, a
+ * description or a denial where one of the four words before that word is
+ * can, could, will, would, if, once, when, not, no, never, nothing or ends in
+ * n't; nor is a general account ("it is queued for approval") with none of
+ * those markers. Other languages and other wordings are not caught.
+ */
+export function claimsPendingApproval(text: string): boolean {
+  for (const sentence of text.split(/(?<=[.!?;])\s+|\n+/)) {
+    if (sentence.trim().endsWith("?") || !/\b(?:I|your|now|has\s+been|have\s+been)\b/i.test(sentence)) continue;
+    // The state word, then approval within the next few words: "waiting for your approval", "up for approval".
+    for (const pending of sentence.matchAll(/\b(?:pending|waiting|awaiting|sent|submitted|proposed|queued|up\s+for)\b/gi)) {
+      const after = sentence.slice(pending.index + pending[0].length).trim().split(/\s+/).slice(0, 8).join(" ");
+      if (!/\bapprov(?:al|als|e)\b/i.test(after)) continue;
+      // The few words just before it: "it will be waiting", "I haven't sent", "when a proposal is pending".
+      const before = sentence.slice(0, pending.index).trim().split(/\s+/).slice(-4).join(" ");
+      if (/\b(?:can|could|will|would|if|once|when|not|no|never|nothing)\b|n['\u2019]t\b/i.test(before)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Back-compat single-memory-proposal shape (issue #21 callers/tests). */
 export function extractMemoryProposal(replyText: string): { text: string; proposal?: MemoryWritePayload } {
   const extracted = extractActionProposals(replyText);
@@ -1133,6 +1160,13 @@ export function applyActionProposalDiscipline(params: {
    * recorded. A surface that can't open the link leaves it out.
    */
   approvalsNote?: string;
+  /**
+   * A line the reply ends with when it says something is waiting for approval
+   * but this turn recorded nothing (#298): no proposal, no refused one, and
+   * none from this conversation still pending. Only on a turn that may propose
+   * a skill or persona. Said by the caller's surface, like `approvalsNote`.
+   */
+  unrecordedClaimNote?: string;
 }): { text: string; content: unknown; events: TranscriptEntry[]; proposals: ProposedAction[] } {
   const extracted = extractActionProposals(params.replyText, { repeatedBlocksOnce: params.repeatedBlocksOnce === true });
   // Sanitize content always: proposals may exist in content even when text
@@ -1212,7 +1246,13 @@ export function applyActionProposalDiscipline(params: {
       }))
     : [];
   if (!extracted.memory && !extracted.mutations.length && !persona && !skill) {
-    return { text: withNotes(extracted.text, cappedNote), content, events: cappedEvents, proposals: [] };
+    // The reply says something is waiting for approval and nothing was recorded or refused (#298).
+    const unrecordedClaim = Boolean(params.unrecordedClaimNote)
+      && (params.allowSkill || params.allowPersona)
+      && !cappedNote
+      && !pending.some((action) => mine(action) && params.sessionKey !== undefined && action.sessionKey === params.sessionKey)
+      && claimsPendingApproval(extracted.text);
+    return { text: withNotes(withNotes(extracted.text, cappedNote), unrecordedClaim ? params.unrecordedClaimNote! : ""), content, events: cappedEvents, proposals: [] };
   }
   const approvals = store;
   const personaCard = persona
