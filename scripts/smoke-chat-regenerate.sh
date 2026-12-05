@@ -449,7 +449,9 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
 // all). Until the gateway reads images, an image part reads as a fixed note: the turn is answered, the
 // model is told an image was there, and a regenerate of the image turn carries the same note.
 {
-  const NOTE = "[An image was attached here. This MindStone gateway doesn't read images yet, so what it shows is unknown.]";
+  // The stub model doesn't read images and no vision model is set, so the model is told the image can't
+  // be seen (#228); the transcript stores the plain note.
+  const NOTE = "[An image was attached here, but the model answering can't see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or set a vision model in the Console: MindStone settings, the routing section, \"visionModel\", for example \"provider/model\".]";
   const png = "data:image/png;base64," + Buffer.alloc(1_200_000, 7).toString("base64");
   const withImage = (text) => ({ role: "user", content: [...(text ? [{ type: "text", text }] : []), { type: "image_url", image_url: { url: png, detail: "auto" } }] });
   const sawAs = (text) => U(text ? text + "\n" + NOTE : NOTE);
@@ -771,7 +773,7 @@ EVENTS="$(find "${TEMP_RUNTIME}/mindstone" -name '*.jsonl' -exec grep -h 'conver
 # and its regenerate, the turn after two failed ones; an edit answered with only a proposal block, and
 # its regenerate.
 # The transcript never holds an image's base64 (#278): image parts are stored as the note.
-grep -rlq "doesn't read images yet" "${TEMP_RUNTIME}" --include='*.jsonl' || fail "control: no transcript holds the image note, so the base64 check below reads nothing"
+grep -rlqF "[An image was attached here.]" "${TEMP_RUNTIME}" --include='*.jsonl' || fail "control: no transcript holds the image note, so the base64 check below reads nothing"
 if grep -rlqE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl'; then fail "a transcript holds an attachment's base64: $(grep -rlE 'data:(image/png|application/pdf);base64' "${TEMP_RUNTIME}" --include='*.jsonl' | head -1)"; fi
 [[ "${EVENTS}" == "27" ]] || fail "expected 27 rewinds in the transcripts (#252's root-parent control, #275's control, the image-turn regenerate, the resend-off regenerate and the text-file regenerate are one each; the stopped streamed regenerate and the stopped streamed edit stand; the edit is regenerated), found ${EVENTS}"
 [[ "$(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")" == "27" ]] || fail "expected 27 rewinds in the gateway log, found $(grep -c 'conversation taken back' "${TEMP_RUNTIME}/gateway.log")"
