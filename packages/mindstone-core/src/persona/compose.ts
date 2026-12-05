@@ -2,7 +2,6 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { join } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 import { knowledgebasesDirFromConfig, loadableKnowledgebaseIds, privateKnowledgebaseLinkError } from "../knowledgebase/load.js";
-import { KbDocumentError, listKbDocuments, removeKbDocument, storeKbDocument, type KbDocument } from "../knowledgebase/documents.js";
 import { kbUrlHostRefused, parseExternalSources } from "../knowledgebase/sources.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { discoverMindStoneSkills, skillsDirFromConfig } from "../skills/artifacts.js";
@@ -389,7 +388,15 @@ export type PrivateKnowledgebaseSources = {
 };
 
 export function listPrivateKnowledgebaseSources(personaDir: string, kbId: string): PrivateKnowledgebaseSources {
-  const dir = privateKnowledgebaseDir(personaDir, kbId);
+  return knowledgebaseSourcesAt(privateKnowledgebaseDir(personaDir, kbId));
+}
+
+/**
+ * The sources of the knowledge base in the folder `dir`: its markdown files
+ * directly under `sources/`, by name, and the URL sources its `kb.json`
+ * declares. The caller has checked the folder.
+ */
+export function knowledgebaseSourcesAt(dir: string): PrivateKnowledgebaseSources {
   const sourcesDir = join(dir, "sources");
   const text = existsSync(sourcesDir)
     ? readdirSync(sourcesDir, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(".md")).map((entry) => entry.name.slice(0, -3)).sort()
@@ -400,32 +407,14 @@ export function listPrivateKnowledgebaseSources(personaDir: string, kbId: string
   return { text, urls };
 }
 
-/** The upload module's refusals, as this module's (#279): the same status, code and message. */
-function withDocumentErrors<T>(work: () => T): T {
-  try {
-    return work();
-  } catch (error) {
-    if (error instanceof KbDocumentError) throw new PersonaComposeError(error.message, error.code, error.status);
-    throw error;
-  }
-}
-
-/** A private KB's documents (#279): uploaded ones, and files put under `sources/` another way. */
-export function listPrivateKnowledgebaseDocuments(personaDir: string, kbId: string): KbDocument[] {
+/**
+ * Where a persona's private KB is (#279): `dir`, in the persona's own
+ * `knowledgebases` folder `root`. Refused as every private KB route refuses:
+ * no such KB (404), or one that is not the persona's own files (422).
+ */
+export function privateKnowledgebaseLocation(personaDir: string, kbId: string): { root: string; dir: string } {
   const dir = privateKnowledgebaseDir(personaDir, kbId);
-  return withDocumentErrors(() => listKbDocuments(dir));
-}
-
-/** Store an uploaded document in a private KB (#279), under a generated name with its file name as title. */
-export function addPrivateKnowledgebaseDocument(personaDir: string, kbId: string, input: { title: unknown; content: unknown }): KbDocument {
-  const dir = privateKnowledgebaseDir(personaDir, kbId);
-  return withDocumentErrors(() => storeKbDocument(dir, input));
-}
-
-/** Remove a document the upload route stored in a private KB (#279); any other file is refused. */
-export function removePrivateKnowledgebaseDocument(personaDir: string, kbId: string, documentId: string): KbDocument {
-  const dir = privateKnowledgebaseDir(personaDir, kbId);
-  return withDocumentErrors(() => removeKbDocument(dir, documentId));
+  return { root: personaKnowledgebasesDir(personaDir), dir };
 }
 
 /**

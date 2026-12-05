@@ -336,9 +336,16 @@ import {
   referencedWorkflowIds,
   PRIVATE_KB_LIMITS,
   KB_DOCUMENT_LIMITS,
-  addPrivateKnowledgebaseDocument,
-  listPrivateKnowledgebaseDocuments,
-  removePrivateKnowledgebaseDocument,
+  KbDocumentError,
+  listKbDocuments,
+  removeKbDocument,
+  storeKbDocument,
+  knowledgebaseSourcesAt,
+  privateKnowledgebaseLocation,
+  locateSharedDocumentsKnowledgebase,
+  stageSharedDocumentsKnowledgebase,
+  SHARED_DOCUMENTS_KB,
+  type KbDocument,
   clearKnowledgebaseIndex,
   mindStoneKbStatus,
   workflowIdsInUse,
@@ -1339,7 +1346,7 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
       // A KB being ingested is skipped, never held: the owner's own ingest
       // always goes ahead, and writeKbVectors keeps the newer ingest's vectors
       // if they overlap (#156 review).
-      claim: ({ personaId, kbId }) => (personaId && PRIVATE_KB_INGESTS.has(`${personaId}/${kbId}`) ? undefined : () => undefined),
+      claim: ({ personaId, kbId }) => (PRIVATE_KB_INGESTS.has(personaId ? `${personaId}/${kbId}` : sharedKbKey(kbId)) ? undefined : () => undefined),
       beforeBatch: async () => {
         await waitWhileTurnsRun(() => turnsInFlight.values());
       },
@@ -3069,28 +3076,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 404, { ok: false, error: `no persona named "${id}"` });
       return;
     }
-    try {
-      const kbId = privateKbSourcesMatch[2]!;
-      const sources = listPrivateKnowledgebaseSources(join(personasDir, id), kbId);
-      // Its documents with the index state and the upload limits (#279), so the page states them from here.
-      const documents = listPrivateKnowledgebaseDocuments(join(personasDir, id), kbId);
-      const { parts, ...index } = privateKbIndexState(join(personasDir, id), id, kbId, documents.length + sources.urls.length, kbEmbedder(gateConfig.config));
-      // A URL's credentials are masked, as config reads mask them.
-      sendJson(res, 200, {
-        ok: true,
-        sources: { ...sources, urls: sources.urls.map((source) => ({ ...source, url: maskUrlCredentials(source.url) })) },
-        // `parts`: the index entries each document has now (0 when the index does not hold it).
-        documents: documents.map((document) => ({ ...document, parts: parts.get(document.uploaded ? `${document.id}.md` : document.id) ?? 0 })),
-        index,
-        limits: { ...KB_DOCUMENT_LIMITS },
-      });
-    } catch (error) {
-      if (error instanceof PersonaComposeError) {
-        sendJson(res, error.status, { ok: false, error: error.message, code: error.code });
-        return;
-      }
-      throw error;
-    }
+    sendKbDocumentList(res, { kind: "private", personaId: id, kbId: privateKbSourcesMatch[2]! }, gateConfig.config, paths);
+    return;
+  }
+  if (req.method === "GET" && url.pathname === SHARED_DOCUMENTS_ROUTE) {
+    // The agent's own documents (#279): the shared `documents` knowledge base. Nothing is created by asking.
+    sendKbDocumentList(res, SHARED_DOCUMENTS_TARGET, gateConfig.config, paths);
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/secrets") {
@@ -3427,11 +3418,51 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   // Owner-built personas, workflows and private knowledge bases (#125).
   // Saving never makes a persona active. Each write is audited.
   const composeRefusal = (error: unknown, audit: Record<string, unknown>): boolean => {
-    if (error instanceof PersonaComposeError || error instanceof WorkflowWriteError) {
+    if (error instanceof PersonaComposeError || error instanceof WorkflowWriteError || error instanceof KbDocumentError) {
       refuse(error.status, { error: error.message, code: error.code }, { reason: error.code, ...audit });
       return true;
     }
     return false;
+  };
+  // An uploaded document (#279), into a persona's private knowledge base or the shared `documents`
+  // one: stored under a generated name with its file name as title, then indexed in the background.
+  // No advanced-settings permission, as for pasted text.
+  const addKbDocument = (target: KbTarget, body: Record<string, unknown>) => withAdminWriteLock(() => {
+    try {
+      const unknown = Object.keys(body).find((key) => !["kind", "title", "content"].includes(key));
+      if (unknown) throw new PersonaComposeError(`unknown field: ${unknown}`, "invalid_document", 400);
+      const added = storeKbTargetDocument(target, gateConfig.config, paths, { title: body.title, content: body.content });
+      // Ids and sizes only: never the text, the title or a host path.
+      appendAdminAudit(paths.dataDir, { userId, action: kbTargetAction(target, "document_added"), ...kbTargetAudit(target), document: added.id, bytes: added.size, titleLength: added.title.length });
+      queueKbReindex(target);
+      sendJson(res, 201, { ok: true, document: added, index: { state: "indexing" } });
+    } catch (error) {
+      if (!composeRefusal(error, kbTargetAudit(target))) throw error;
+    }
+  });
+  // Remove an uploaded document (#279); the knowledge base is indexed again in the background.
+  // A file put under sources/ another way is refused: it isn't this route's to delete.
+  const removeKbDocumentBySegment = (target: KbTarget, segment: string) => {
+    let documentId: string | undefined;
+    try {
+      documentId = decodeURIComponent(segment);
+    } catch {
+      documentId = undefined;
+    }
+    return withAdminWriteLock(() => {
+      try {
+        const notFound = () => new PersonaComposeError("no document with that id in this knowledge base", "not_found", 404);
+        if (documentId === undefined || documentId.includes("\0")) throw notFound();
+        const located = locateKbTarget(target, gateConfig.config, paths);
+        if (!located) throw notFound();
+        const removed = removeKbDocument(located.dir, documentId);
+        appendAdminAudit(paths.dataDir, { userId, action: kbTargetAction(target, "document_removed"), ...kbTargetAudit(target), document: removed.id, bytes: removed.size });
+        queueKbReindex(target);
+        sendJson(res, 200, { ok: true, removed: { id: removed.id }, index: { state: "indexing" } });
+      } catch (error) {
+        if (!composeRefusal(error, kbTargetAudit(target))) throw error;
+      }
+    });
   };
   const composeDirs = () => ({
     personasDir: personasDirFromConfig(gateConfig.config, paths),
@@ -3606,21 +3637,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     if (action === "sources" && body.kind === "document") {
-      // An uploaded document (#279): stored under a generated name with its file name as
-      // title, then indexed in the background. No advanced-settings permission, as for pasted text.
-      await withAdminWriteLock(() => {
-        try {
-          const unknown = Object.keys(body).find((key) => !["kind", "title", "content"].includes(key));
-          if (unknown) throw new PersonaComposeError(`unknown field: ${unknown}`, "invalid_document", 400);
-          const added = addPrivateKnowledgebaseDocument(join(personasDir, id), kbId, { title: body.title, content: body.content });
-          // Ids and sizes only: never the text, the title or a host path.
-          appendAdminAudit(paths.dataDir, { userId, action: "persona_kb_document_added", persona: id, knowledgebase: kbId, document: added.id, bytes: added.size, titleLength: added.title.length });
-          queuePrivateKbReindex(id, kbId);
-          sendJson(res, 201, { ok: true, document: added, index: { state: "indexing" } });
-        } catch (error) {
-          if (!composeRefusal(error, { persona: id, knowledgebase: kbId })) throw error;
-        }
-      });
+      await addKbDocument({ kind: "private", personaId: id, kbId }, body);
       return;
     }
     if (action === "sources") {
@@ -3705,24 +3722,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(404, { error: `no persona named "${id}"`, code: "not_found" }, { reason: "not_found", persona: id });
       return;
     }
-    let documentId: string | undefined;
-    try {
-      documentId = decodeURIComponent(segment);
-    } catch {
-      documentId = undefined;
-    }
-    await withAdminWriteLock(() => {
-      try {
-        if (documentId === undefined || documentId.includes("\0")) throw new PersonaComposeError("no document with that id in this knowledge base", "not_found", 404);
-        const removed = removePrivateKnowledgebaseDocument(join(personasDir, id), kbId, documentId);
-        appendAdminAudit(paths.dataDir, { userId, action: "persona_kb_document_removed", persona: id, knowledgebase: kbId, document: removed.id, bytes: removed.size });
-        queuePrivateKbReindex(id, kbId);
-        sendJson(res, 200, { ok: true, removed: { id: removed.id }, index: { state: "indexing" } });
-      } catch (error) {
-        if (!composeRefusal(error, { persona: id, knowledgebase: kbId })) throw error;
-      }
-    });
+    await removeKbDocumentBySegment({ kind: "private", personaId: id, kbId }, segment);
     return;
+  }
+
+  // The agent's own documents (#279): the shared knowledge base `documents`, and no other id.
+  // The first upload makes it. Only documents are taken here: pasted text and URL sources are not.
+  if (req.method === "POST" && url.pathname === SHARED_DOCUMENTS_ROUTE) {
+    const body = await readKbSourceBody(req, res);
+    if (!body) return;
+    if (body.kind !== "document") {
+      refuse(400, { error: 'Only documents can be added to this knowledge base: send kind "document" with the file\'s name as title and its text as content.', code: "unsupported_kind" }, { reason: "unsupported_kind", ...kbTargetAudit(SHARED_DOCUMENTS_TARGET) });
+      return;
+    }
+    await addKbDocument(SHARED_DOCUMENTS_TARGET, body);
+    return;
+  }
+  if (req.method === "DELETE" && url.pathname.startsWith(`${SHARED_DOCUMENTS_ROUTE}/`)) {
+    const segment = url.pathname.slice(SHARED_DOCUMENTS_ROUTE.length + 1);
+    if (segment.length >= 1 && segment.length <= 512 && !segment.includes("/")) {
+      await removeKbDocumentBySegment(SHARED_DOCUMENTS_TARGET, segment);
+      return;
+    }
   }
 
   if (req.method === "POST" && approvalMatch && approvalMatch[2]) {
@@ -5691,9 +5712,109 @@ const PRIVATE_KB_INGESTS = new Set<string>();
 const MAX_PRIVATE_KB_INGESTS = 2;
 
 /**
- * Indexing a private KB after an upload or a removal (#279), in the
+ * A knowledge base the document routes work on (#279): a persona's private
+ * one, or the shared `documents` one that holds the agent's own documents.
+ * Storing, listing, removing, the index state and the background index are
+ * one code path for both. What differs is where the knowledge base is and
+ * how its folder is checked (`locateKbTarget`), that only the shared one is
+ * made by its first document, and the names in the audit log.
+ */
+type KbTarget = { kind: "private"; personaId: string; kbId: string } | { kind: "shared"; kbId: string };
+const SHARED_DOCUMENTS_TARGET: KbTarget = { kind: "shared", kbId: SHARED_DOCUMENTS_KB.id };
+const SHARED_DOCUMENTS_ROUTE = `/admin/knowledgebases/${SHARED_DOCUMENTS_KB.id}/sources`;
+
+/** A shared KB's key among the ingests and index jobs: no persona id starts with a colon. */
+function sharedKbKey(kbId: string): string {
+  return `:shared/${kbId}`;
+}
+
+function kbTargetKey(target: KbTarget): string {
+  return target.kind === "private" ? `${target.personaId}/${target.kbId}` : sharedKbKey(target.kbId);
+}
+
+function kbTargetAudit(target: KbTarget): Record<string, string> {
+  return target.kind === "private" ? { persona: target.personaId, knowledgebase: target.kbId } : { knowledgebase: target.kbId };
+}
+
+function kbTargetAction(target: KbTarget, what: "document_added" | "document_removed" | "reindexed" | "reindex_failed"): string {
+  return `${target.kind === "private" ? "persona_kb" : "kb"}_${what}`;
+}
+
+/** A refusal of this module's or the upload module's: a status, a code and plain words with no host path. */
+function kbRefusal(error: unknown): { message: string; code: string; status: number } | undefined {
+  return error instanceof PersonaComposeError || error instanceof KbDocumentError ? error : undefined;
+}
+
+/**
+ * Where the target's knowledge base is: `dir`, in the folder `root`. A
+ * private one that is missing or not the persona's own files is refused, as
+ * on every private KB route. The shared one is undefined until its first
+ * document makes it, and refused when it is not made of its own files.
+ */
+function locateKbTarget(target: KbTarget, config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): { root: string; dir: string; readsOutside: boolean } | undefined {
+  if (target.kind === "shared") return locateSharedDocumentsKnowledgebase(knowledgebasesDirFromConfig(config, paths));
+  return { ...privateKnowledgebaseLocation(join(personasDirFromConfig(config, paths), target.personaId), target.kbId), readsOutside: false };
+}
+
+/** Store one uploaded document in the target's knowledge base; the shared one is made by its first document. */
+function storeKbTargetDocument(target: KbTarget, config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths, input: { title: unknown; content: unknown }): KbDocument {
+  const located = locateKbTarget(target, config, paths);
+  if (located) {
+    if (located.readsOutside) {
+      throw new KbDocumentError("This knowledge base also reads sources from outside its folder, as set up on the host, so documents can't be added to it here.", "invalid_knowledgebase", 422);
+    }
+    return storeKbDocument(located.dir, input);
+  }
+  // Staged beside its place and moved in with the document in it: a refused upload leaves nothing.
+  const staged = stageSharedDocumentsKnowledgebase(knowledgebasesDirFromConfig(config, paths));
+  try {
+    const added = storeKbDocument(staged.dir, input);
+    staged.commit();
+    return added;
+  } catch (error) {
+    staged.discard();
+    throw error;
+  }
+}
+
+/**
+ * The document list of a target's knowledge base (#279): its documents with
+ * the parts the index holds of each, its sources, the index state and the
+ * upload limits. The shared one also says whether it `exists`; before its
+ * first document it is an empty list, and nothing is created.
+ */
+function sendKbDocumentList(res: ServerResponse, target: KbTarget, config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): void {
+  try {
+    const located = locateKbTarget(target, config, paths);
+    if (!located) {
+      sendJson(res, 200, { ok: true, exists: false, sources: { text: [], urls: [] }, documents: [], index: { state: "ready", entryCount: 0 }, limits: { ...KB_DOCUMENT_LIMITS } });
+      return;
+    }
+    const sources = knowledgebaseSourcesAt(located.dir);
+    const documents = listKbDocuments(located.dir);
+    const { parts, ...index } = kbIndexState(target, located.root, documents.length + sources.urls.length, kbEmbedder(config));
+    sendJson(res, 200, {
+      ok: true,
+      ...(target.kind === "shared" ? { exists: true } : {}),
+      // A URL's credentials are masked, as config reads mask them.
+      sources: { ...sources, urls: sources.urls.map((source) => ({ ...source, url: maskUrlCredentials(source.url) })) },
+      // `parts`: the index entries each document has now (0 when the index does not hold it).
+      documents: documents.map((document) => ({ ...document, parts: parts.get(document.uploaded ? `${document.id}.md` : document.id) ?? 0 })),
+      index,
+      limits: { ...KB_DOCUMENT_LIMITS },
+    });
+  } catch (error) {
+    const refusal = kbRefusal(error);
+    if (!refusal) throw error;
+    sendJson(res, refusal.status, { ok: false, error: refusal.message, code: refusal.code });
+  }
+}
+
+/**
+ * Indexing a knowledge base after an upload or a removal (#279), in the
  * background: the request that stored the document has answered already.
- * One job per KB, as "<persona>/<kb>". Changes are gathered: a run starts
+ * One job per KB, as "<persona>/<kb>" (the shared one under its own key).
+ * Changes are gathered: a run starts
  * once nothing has changed for `quietMs` (or `maxWaitMs` after the first
  * change), and a change that comes while a run is going starts one more run
  * after it, however many there were. A run takes one of the gateway's two
@@ -5714,8 +5835,8 @@ type KbReindexJob = {
 const KB_REINDEX_JOBS = new Map<string, KbReindexJob>();
 const KB_REINDEX_TIMING = { quietMs: 1500, maxWaitMs: 10_000, slotPollMs: 250, slotWaitMs: 10 * 60_000 };
 
-function queuePrivateKbReindex(personaId: string, kbId: string): void {
-  const key = `${personaId}/${kbId}`;
+function queueKbReindex(target: KbTarget): void {
+  const key = kbTargetKey(target);
   let job = KB_REINDEX_JOBS.get(key);
   if (!job) {
     job = { running: false, again: false };
@@ -5731,11 +5852,13 @@ function queuePrivateKbReindex(personaId: string, kbId: string): void {
   const delay = Math.max(0, Math.min(KB_REINDEX_TIMING.quietMs, job.firstChangeAt + KB_REINDEX_TIMING.maxWaitMs - now));
   const queued = job;
   job.timer = setTimeout(() => {
-    void runPrivateKbReindex(key, personaId, kbId, queued);
+    void runKbReindex(target, queued);
   }, delay);
 }
 
-async function runPrivateKbReindex(key: string, personaId: string, kbId: string, job: KbReindexJob): Promise<void> {
+async function runKbReindex(target: KbTarget, job: KbReindexJob): Promise<void> {
+  const key = kbTargetKey(target);
+  const { kbId } = target;
   job.timer = undefined;
   job.firstChangeAt = undefined;
   job.running = true;
@@ -5750,18 +5873,22 @@ async function runPrivateKbReindex(key: string, personaId: string, kbId: string,
     try {
       // Read now, not when the document came in: the config or the permission may have changed since.
       const config = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config;
-      const personasDir = personasDirFromConfig(config, paths);
-      if (!adminPersonaOnDisk(personasDir, personaId)) throw new PersonaComposeError("The persona is no longer there.", "not_found", 404);
-      const personaDir = join(personasDir, personaId);
-      const sources = listPrivateKnowledgebaseSources(personaDir, kbId);
-      const documents = listPrivateKnowledgebaseDocuments(personaDir, kbId);
-      const root = ensurePersonaKnowledgebasesDir(personaDir);
+      if (target.kind === "private" && !adminPersonaOnDisk(personasDirFromConfig(config, paths), target.personaId)) throw new PersonaComposeError("The persona is no longer there.", "not_found", 404);
+      const located = locateKbTarget(target, config, paths);
+      if (!located) throw new PersonaComposeError("The knowledge base is no longer there.", "not_found", 404);
+      const root = located.root;
+      const sources = knowledgebaseSourcesAt(located.dir);
+      const documents = listKbDocuments(located.dir);
+      // A shared knowledge base set up on the host to read folders or URLs is indexed there, by its own rules.
+      if (located.readsOutside) {
+        throw new PersonaComposeError(`This knowledge base also reads sources from outside its folder, as set up on the host. Index it there: mindstone kb ingest ${kbId}`, "ingest_failed", 422);
+      }
       if (documents.length === 0 && sources.urls.length === 0) {
         // Nothing left to index: the old index would still be recalled, so it goes too.
         if (!clearKnowledgebaseIndex(root, kbId, { noLinks: true })) throw new PersonaComposeError("The knowledge base can't be loaded.", "ingest_failed", 422);
         job.error = undefined;
         job.vectorsNote = undefined;
-        appendAdminAudit(paths.dataDir, { userId: "gateway", action: "persona_kb_reindexed", persona: personaId, knowledgebase: kbId, entries: 0, vectors: "none" });
+        appendAdminAudit(paths.dataDir, { userId: "gateway", action: kbTargetAction(target, "reindexed"), ...kbTargetAudit(target), entries: 0, vectors: "none" });
         return;
       }
       // The ingest route's own rules for URL sources: fetching them needs the permission, ten at most.
@@ -5771,6 +5898,7 @@ async function runPrivateKbReindex(key: string, personaId: string, kbId: string,
       if (sources.urls.length > PRIVATE_KB_LIMITS.urlSources) {
         throw new PersonaComposeError(`A private knowledge base is ingested with at most ${PRIVATE_KB_LIMITS.urlSources} URL sources; this one has ${sources.urls.length}.`, "too_many_sources", 422);
       }
+      // Its own files only (`noLinks`), for the shared one too: a link is refused, and the index is written whole and moved into place.
       const result = await ingestMindStoneKnowledgebase(root, kbId, {
         now: new Date().toISOString(),
         noLinks: true,
@@ -5782,20 +5910,21 @@ async function runPrivateKbReindex(key: string, personaId: string, kbId: string,
         // the embedding pass gets the background re-embed's time, not the ingest route's.
         embedTimeoutMs: KB_REEMBED_LIMITS.timeoutMs,
       });
-      if (!result.ok) throw new PersonaComposeError(`Indexing failed: ${publicKbText(result.error, root)}`, "ingest_failed", 422);
+      if (!result.ok) throw new PersonaComposeError(`Indexing failed: ${kbIngestErrorText(target, result.error, root)}`, "ingest_failed", 422);
       job.error = undefined;
       job.vectorsNote = result.vectors.state === "ready" ? undefined : result.vectors.reason;
-      appendAdminAudit(paths.dataDir, { userId: "gateway", action: "persona_kb_reindexed", persona: personaId, knowledgebase: kbId, entries: result.entryCount, vectors: result.vectors.state });
+      appendAdminAudit(paths.dataDir, { userId: "gateway", action: kbTargetAction(target, "reindexed"), ...kbTargetAudit(target), entries: result.entryCount, vectors: result.vectors.state });
     } finally {
       PRIVATE_KB_INGESTS.delete(key);
     }
   } catch (error) {
     // Only this module's own messages are shown: any other error may name a host path.
-    job.error = error instanceof PersonaComposeError ? error.message : "Indexing failed. The gateway log has the reason.";
+    const refusal = kbRefusal(error);
+    job.error = refusal ? refusal.message : "Indexing failed. The gateway log has the reason.";
     job.vectorsNote = undefined;
-    if (!(error instanceof PersonaComposeError)) console.warn(`[mindstone] indexing knowledge base ${key} after an upload failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (!refusal) console.warn(`[mindstone] indexing knowledge base ${target.kind === "private" ? key : kbId} after an upload failed: ${error instanceof Error ? error.message : String(error)}`);
     try {
-      appendAdminAudit(paths.dataDir, { userId: "gateway", action: "persona_kb_reindex_failed", persona: personaId, knowledgebase: kbId, reason: error instanceof PersonaComposeError ? error.code : "error" });
+      appendAdminAudit(paths.dataDir, { userId: "gateway", action: kbTargetAction(target, "reindex_failed"), ...kbTargetAudit(target), reason: refusal ? refusal.code : "error" });
     } catch {
       // The audit file can't be written: the state still says what happened.
     }
@@ -5803,9 +5932,15 @@ async function runPrivateKbReindex(key: string, personaId: string, kbId: string,
     job.running = false;
     if (job.again) {
       job.again = false;
-      queuePrivateKbReindex(personaId, kbId);
+      queueKbReindex(target);
     }
   }
+}
+
+/** An ingest error for the Console: no host path, and for the shared knowledge base not the private one's wording. */
+function kbIngestErrorText(target: KbTarget, text: string, kbRoot: string): string {
+  const shown = publicKbText(text, kbRoot);
+  return target.kind === "private" ? shown : shown.replace("a persona's knowledge base must be its own files", "this knowledge base must be made of its own files");
 }
 
 /** An ingest from the ingest route succeeded: what a background run recorded before it no longer applies. */
@@ -5816,14 +5951,14 @@ function notePrivateKbIngested(key: string, vectors: { state: string; reason?: s
   job.vectorsNote = vectors.state === "ready" ? undefined : vectors.reason;
 }
 
-/** Documents a private KB's index does not hold whole (#279): how many parts each has, and how many are indexed. */
+/** Documents a KB's index does not hold whole (#279): how many parts each has, and how many are indexed. */
 type PrivateKbIndexPartial = {
   maxParts: number;
   documents: Array<{ id: string; title: string; parts: number; indexedParts: number }>;
 };
 
 /**
- * A private KB's index state for the Console (#279): `indexing` while a
+ * A knowledge base's index state for the Console (#279), private or the shared `documents`: `indexing` while a
  * background run is waiting or going; `error` with the reason in plain words
  * and no host path; otherwise `ready`. `error` covers a failed run, documents
  * the index doesn't hold yet (a restart before a run, a file changed on the
@@ -5833,18 +5968,17 @@ type PrivateKbIndexPartial = {
  * `parts` is the entries the index holds for each source path.
  */
 
-function privateKbIndexState(
-  personaDir: string,
-  personaId: string,
-  kbId: string,
+function kbIndexState(
+  target: KbTarget,
+  root: string,
   sourceCount: number,
   embedder: { id: string; model: string } | undefined,
 ): { state: "indexing" | "ready" | "error"; message?: string; entryCount: number; indexedAt?: string; partial?: PrivateKbIndexPartial; parts: Map<string, number> } {
-  const job = KB_REINDEX_JOBS.get(`${personaId}/${kbId}`);
-  const root = readablePersonaKnowledgebasesDir(personaDir);
+  const { kbId } = target;
+  const job = KB_REINDEX_JOBS.get(kbTargetKey(target));
   let status: ReturnType<typeof mindStoneKbStatus> = { kbId, error: "missing" };
   try {
-    if (root) status = mindStoneKbStatus(root, kbId, { embedder, noLinks: true });
+    status = mindStoneKbStatus(root, kbId, { embedder, noLinks: true });
   } catch {
     // A file under sources/ that can't be read (a dangling link): reported as a KB that can't be loaded.
   }
@@ -5860,7 +5994,9 @@ function privateKbIndexState(
   // A document the index left out whole, for want of room, is reported as that, not as one still to index.
   const leftOut = new Set((status.partial?.documents ?? []).filter((document) => document.indexedParts === 0).map((document) => document.sourcePath));
   if (!status.indexed || status.sources.some((source) => source.state !== "indexed" && !(source.state === "unindexed" && leftOut.has(source.sourcePath)))) {
-    return { state: "error", message: "Some documents are not in the index yet, or changed after it was made. Ingest this knowledge base to index it again.", ...counts };
+    // The shared knowledge base has no ingest route: its next upload or removal indexes it.
+    const how = target.kind === "private" ? "Ingest this knowledge base to index it again." : "Adding or removing a document indexes it again.";
+    return { state: "error", message: `Some documents are not in the index yet, or changed after it was made. ${how}`, ...counts };
   }
   let vectorsMessage: string | undefined;
   if (status.vectors.state !== "ready") {

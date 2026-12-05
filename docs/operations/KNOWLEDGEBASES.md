@@ -212,9 +212,10 @@ alike.
 
 An admin can add a document to a persona's private knowledge base through the
 admin API, without touching the host. The Console's page for it is a separate
-change in the Console's repository. Shared collections under
-`<dataDir>/knowledgebases/` are not covered: their documents are still placed
-on the host.
+change in the Console's repository. One shared knowledge base, `documents`,
+takes uploads the same way: see "The agent's own documents" below. Every other
+shared collection under `<dataDir>/knowledgebases/` is not covered: its
+documents are still placed on the host.
 
 - **What is accepted.** One document a request, as JSON:
   `{ "kind": "document", "title": "<the file's name>", "content": "<its text>" }`
@@ -354,10 +355,104 @@ on the host.
   older `{ "kind": "text" }` source, 60,000 characters under a name the
   caller picks, is unchanged and is not indexed until an ingest; its limit
   of 100 sources a KB counts uploaded documents too). Shared
-  collections. Removing files that were not uploaded. There are no CLI
-  commands for uploads.
+  collections other than `documents`. Removing files that were not uploaded.
+  There are no CLI commands for uploads.
 
 Checked in `scripts/smoke-kb-upload.sh` (`npm run smoke:kb-upload`).
+
+## The agent's own documents (#279)
+
+The same upload also fills one shared knowledge base, so an owner can give
+the agent a document without making a persona first. Its id is `documents`
+and its name is "Documents". The Console's Documents page uses it.
+
+- **What it is.** An ordinary shared knowledge base: the folder `documents`
+  in the knowledge bases folder (`knowledgebases.dir`, by default
+  `<dataDir>/knowledgebases`), with a `kb.json`, a `sources/` folder and the
+  generated `index.json` and `vectors.json`. Nothing about it is special on
+  disk, so the knowledge base list, recall and `mindstone kb` treat it like
+  any other shared one.
+- **How it is made.** By the first upload that is accepted. There is no
+  route that creates it empty, and the list route never creates anything:
+  before the first upload it answers `exists: false` with no documents. The
+  first upload makes the knowledge bases folder if it is missing, writes a
+  `kb.json` (`id` `documents`, `name` `Documents`, `version` `1`) and an
+  empty `sources/` in a staging folder beside its place, stores the document
+  there and then moves the folder into place. A first upload that is refused
+  (another file type, too large, empty) leaves no knowledge base behind. The
+  folder is made for the gateway's own user only (mode `0700`), as a private
+  knowledge base's folder is.
+- **The routes.** `GET /admin/knowledgebases/documents/sources`,
+  `POST /admin/knowledgebases/documents/sources` with
+  `{ "kind": "document", "title", "content" }`, and
+  `DELETE /admin/knowledgebases/documents/sources/<document id>`. They answer
+  as the private routes above do, with the same refusals, limits, index
+  states, parts and background indexing, because they run the same code. The
+  list also says `exists`. Only `kind: "document"` is taken: pasted text and
+  URL sources are refused (`400` `unsupported_kind`). Only the id `documents`
+  is served: the same paths under any other id are a `404`.
+- **Who may call.** The same gate as the private routes: the service token,
+  the admin credential and the admin role, with the user id on writes, and no
+  advanced-settings permission. The audit log names these actions
+  `kb_document_added`, `kb_document_removed`, `kb_reindexed` and
+  `kb_reindex_failed`, with the knowledge base and no persona, and never the
+  text, the title or a host path.
+- **Who recalls it.** Whoever recalls shared knowledge bases; the upload
+  routes change nothing about that.
+  - The owner's turns with no persona active: yes, from the first turn after
+    the index is ready. Shared knowledge bases are found on disk each turn,
+    so no restart and no config change is needed, and
+    `knowledgebases.recall.enabled` is on unless the config turns it off.
+  - A regular Console user's chat: no. Only the owner's turns and App Engine
+    runs recall anything.
+  - Conversations the agent answers for apps run through it
+    (`POST /agents/<id>/runs`): yes. A shared knowledge base carries no
+    scope, so a run with an app, tenant or user scope is given these
+    documents under every `memoryScope` except `none`, as it is given any
+    other shared knowledge base. Do not upload here what such an app's users
+    must not read.
+  - A persona that lists knowledge bases is given only the ones it lists, so
+    it recalls these documents only if its list names `documents`. A persona
+    that lists none is given every shared knowledge base, this one included.
+  - With `knowledgebases.recall.enabled` set to `false`, or `memory.autoRecall`
+    set to `false`, nothing is recalled.
+- **Limits.** The same as a private knowledge base: 5 MiB of text a
+  document, 200 documents and 5 MiB in all, 7,000 index entries.
+- **Removing.** A document that was uploaded is removed by its id. When the
+  last one goes, the index and vectors are removed and the empty knowledge
+  base stays: the list then says `exists: true` with no documents.
+- **Its own files only.** Documents are written only when `documents` is a
+  real folder, named exactly `documents`, really inside the knowledge bases
+  folder, and neither it, its `kb.json`, its `index.json`, `vectors.json`,
+  `reembed.json` or `sources` folder, nor anything under `sources/`, is a
+  link. Otherwise all three routes answer `422` `invalid_knowledgebase` with
+  a plain message and no host path, and nothing is written. The background
+  index applies the same rule and writes the index whole before moving it
+  into place. Recall and `mindstone kb` read a shared knowledge base without
+  that rule, as before: they do not need it for what these routes write.
+- **A `documents` knowledge base made on the host.** If the folder is there
+  already with its own `kb.json` and files, uploads go into it when it passes
+  the checks above. Its `kb.json` is left as it is, so its name is the one
+  the host gave it. Files placed by hand are listed with `uploaded: false`,
+  are indexed with the uploaded ones, and can't be removed here (`409`
+  `not_uploaded`). Refused with `422`: a `kb.json` that can't be read, and
+  one whose `id` is not `documents` (a `kb.json` with no `id` is fine, since
+  the folder's name is the id). An upload is also refused with `422` when the
+  `kb.json` declares external sources: a knowledge base that reads folders or
+  URLs is indexed on the host with `mindstone kb ingest documents`.
+- **The index state.** As for a private knowledge base. There is no ingest
+  route for this one: when the state says some documents are not in the index
+  (a restart before a pending run, a file changed on the host), the next
+  upload or removal indexes it, and so does `mindstone kb ingest documents`.
+- **The CLI.** `mindstone kb list`, `status`, `search` and `ingest` work on
+  it as on any shared knowledge base. `mindstone kb search documents "<query>"`
+  prints, for a part, its citation and the first 400 characters of the part's
+  first paragraph; `--json` holds the part's whole text.
+- **Not covered.** Any other shared knowledge base: those are still made and
+  filled on the host, and these routes do not touch them. Creating a shared
+  knowledge base under another id. Pasted text and URL sources here.
+
+Checked in section 7 of `scripts/smoke-kb-upload.sh`.
 
 ## External sources (#23)
 

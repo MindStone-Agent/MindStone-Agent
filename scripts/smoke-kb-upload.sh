@@ -24,7 +24,17 @@
 #      limits) and through the gateway (section 3b: a long .txt and a long
 #      .md recalled with the title cited, removal, a KB past the limit of
 #      parts, /health while a document of the largest size is indexed)
+#   8. the agent's own documents, the shared knowledge base "documents"
+#      (section 7): a fresh runtime with no personas; the list before the
+#      first upload creates nothing; a refused first upload leaves nothing;
+#      the first upload makes the knowledge base, and an owner's chat with no
+#      persona recalls the document with no restart and no config change; who
+#      else recalls it (a regular user, App Engine runs, personas); the CLI;
+#      removal; links and a host-made knowledge base; callers who are not
+#      admins; the audit log
 # Binds stub port base+60 and gateway port base+61. Synthetic strings only.
+# MINDSTONE_SMOKE_KB_UPLOAD_ONLY=shared runs section 7 alone, for work on it:
+# such a run ends with its own line and is not a pass of this smoke.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -62,6 +72,8 @@ REQ="${TEMP_RUNTIME}/request.json"
 SEEN="${TEMP_RUNTIME}/all-bodies.txt"
 RUNTIME_NAME="$(basename "${TEMP_RUNTIME}")"
 fail() { echo "$*" >&2; exit 1; }
+ONLY="${MINDSTONE_SMOKE_KB_UPLOAD_ONLY:-}"
+[[ -z "${ONLY}" || "${ONLY}" == shared ]] || fail "MINDSTONE_SMOKE_KB_UPLOAD_ONLY takes only: shared"
 
 # A stub embedder: dock and gate words share a direction, so a question can
 # match by meaning. Modes: ok, fail (HTTP 500), slow (2.5 s a request).
@@ -130,6 +142,7 @@ for n in range(4):
     write(kbs / "heavy" / "sources" / f"big-{n}.md", "x" * (5 * 1024 * 1024))
 PY
 
+if [[ -z "${ONLY}" ]]; then
 # --- 1. Unit.
 npx tsx <<'TS'
 import assert from "node:assert/strict";
@@ -513,6 +526,7 @@ main().catch((error) => {
   process.exit(1);
 });
 TS
+fi
 
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
 gateway_pid=$!
@@ -563,7 +577,15 @@ ask() { # ask <conversation> <question>: the prompt the model got lands in ${TEM
   node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/prompt.txt"
 }
 in_prompt() { grep -qF -- "$1" "${TEMP_RUNTIME}/prompt.txt"; }
+gate() { # gate <want> <what> <method> <path> <headers...>
+  local want="$1" what="$2" method="$3" path="$4"; shift 4
+  local got
+  if [[ "${method}" == POST ]]; then got="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST "$@" -H 'content-type: application/json' --data-binary "@${REQ}" "${BASE}${path}")"; else got="$(curl -s -o "${BODY}" -w '%{http_code}' -X "${method}" "$@" "${BASE}${path}")"; fi
+  { echo "--- gate ${method} ${got}"; cat "${BODY}"; echo; } >> "${SEEN}"
+  [[ "${got}" == "${want}" ]] || fail "${what}: expected ${want}, got ${got}: $(cat "${BODY}")"
+}
 
+if [[ -z "${ONLY}" ]]; then
 printf '%s' '{"id":"handbook","name":"Handbook"}' > "${REQ}"
 expect 201 "create the KB" POST "${KB}" "${REQ}"
 
@@ -868,13 +890,6 @@ body_check "nothing oversized was stored" 'b.documents.length === 7 && !b.docume
 
 # Callers who are not admins: the user role, the service token alone, no user id.
 doc '"sneak.md"' "${TEMP_RUNTIME}/small.txt"
-gate() { # gate <want> <what> <method> <path> <headers...>
-  local want="$1" what="$2" method="$3" path="$4"; shift 4
-  local got
-  if [[ "${method}" == POST ]]; then got="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST "$@" -H 'content-type: application/json' --data-binary "@${REQ}" "${BASE}${path}")"; else got="$(curl -s -o "${BODY}" -w '%{http_code}' -X "${method}" "$@" "${BASE}${path}")"; fi
-  { echo "--- gate ${method} ${got}"; cat "${BODY}"; echo; } >> "${SEEN}"
-  [[ "${got}" == "${want}" ]] || fail "${what}: expected ${want}, got ${got}: $(cat "${BODY}")"
-}
 expect 200 "a document to try to remove" GET "${KB}/handbook/sources"
 KEEP_ID="$(field 'b.documents.find((d) => d.uploaded).id')"
 for method in POST GET DELETE; do
@@ -962,6 +977,452 @@ grep -qF -- "${RUNTIME_NAME}" "${SEEN}" && fail "an answer names a host path: $(
 grep -qF -- "/knowledgebases/handbook/sources/" "${SEEN}" && fail "an answer names a path under the knowledge base"
 grep -qF '"index"' "${SEEN}" || fail "no answers were recorded, so the check above proved nothing"
 echo "audit ok"
+fi
 
+# --- 7. The agent's own documents: the shared knowledge base "documents".
+# A fresh runtime with no personas and its own gateway. Recall is left at its
+# defaults: no knowledgebases section in the config, and memory.autoRecall unset.
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}/fresh"
+export PI_CODING_AGENT_DIR="${MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent"
+export CAPTURE="${MINDSTONE_AGENT_RUNTIME_DIR}/capture.jsonl"
+mkdir -p "${MINDSTONE_AGENT_RUNTIME_DIR}"
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init-fresh.log"
+DATA="${MINDSTONE_AGENT_RUNTIME_DIR}/mindstone"
+AUDIT="${DATA}/admin/audit.jsonl"
+KBS="${DATA}/knowledgebases"
+DOCS="/admin/knowledgebases/documents/sources"
+: > "${SEEN}"
+python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "KBU_TOKEN"}
+c["gateway"]["admin"] = {"tokenEnv": "KBU_ADMIN_TOKEN"}
+c["gateway"]["http"] = {"chatCompletions": {"enabled": True}}
+c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock", "mock": {"responsePrefix": "kbupload", "captureFile": os.environ["CAPTURE"]}}
+c["memory"] = {"embeddingProvider": "ollama:kbupload-stub"}
+assert "knowledgebases" not in c and "personas" not in c, "the fresh config already sets knowledge bases or personas"
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+[[ ! -e "${DATA}/personas" && ! -e "${KBS}" ]] || fail "the fresh runtime already holds personas or knowledge bases: $(ls -A "${DATA}")"
+stub_mode ok
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway-fresh.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -sf "${BASE}/health" >/dev/null || fail "the gateway did not start on the fresh runtime: $(cat "${TEMP_RUNTIME}/gateway-fresh.log")"
+CONFIG_SUM="$(cksum < "${DATA}/config.json")"
+# No restart and no config change from here to the end of this section.
+same_gateway() { kill -0 "${gateway_pid}" 2>/dev/null && [[ "$(cksum < "${DATA}/config.json")" == "${CONFIG_SUM}" ]] || fail "$1: the gateway was restarted or its config changed"; }
+kb_tree() { { find "${KBS}" 2>/dev/null || true; } | sort; if [[ -e "${KBS}" ]]; then echo "the folder is there"; else echo "no folder"; fi; }
+prompt_from_capture() { node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/prompt.txt"; }
+ask_user() { # ask_user <conversation> <question>: a regular Console user's turn
+  : > "${CAPTURE}"
+  local code
+  code="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST "${SERVICE[@]}" -H 'content-type: application/json' -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' -H "x-mindstone-conversation-id: $1" -d "{\"model\":\"mindstone/default\",\"messages\":[{\"role\":\"user\",\"content\":\"$2\"}]}" "${BASE}/v1/chat/completions")"
+  [[ "${code}" == 200 ]] || fail "the regular user's chat failed (${code}): $(cat "${BODY}")"
+  prompt_from_capture
+}
+run_agent() { # run_agent <JSON body>: an App Engine run of the default agent
+  : > "${CAPTURE}"
+  local code
+  code="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST "${SERVICE[@]}" -H 'content-type: application/json' -d "$1" "${BASE}/agents/default/runs")"
+  [[ "${code}" == 200 ]] || fail "the run failed (${code}): $(cat "${BODY}")"
+  prompt_from_capture
+}
+wait_docs() { # wait_docs <state> [seconds]
+  local want="$1" tries="$(( ${2:-40} * 4 ))" state=""
+  for _ in $(seq 1 "${tries}"); do
+    [[ "$(call GET "${DOCS}")" == 200 ]] || fail "list the documents: $(cat "${BODY}")"
+    state="$(field 'b.index.state')"
+    [[ "${state}" == "${want}" ]] && return 0
+    [[ "${state}" == "indexing" ]] || break
+    sleep 0.25
+  done
+  fail "the documents knowledge base: expected the state ${want}, got ${state}: $(cat "${BODY}")"
+}
+shared_runs() { grep -c '"action":"kb_reindexed","knowledgebase":"documents"' "${AUDIT}" || true; }
+show() { echo "    $1: $(cat "${BODY}")"; }
+node -e '
+  const fs = require("fs");
+  const dir = process.argv[1];
+  const filler = (n, sentences) => Array.from({ length: sentences }, (_, s) => `Entry ${n}.${s} notes that the stock ledger row ${n * 37 + s} was checked against the pallet count and the totals agreed.`).join(" ");
+  const paragraphs = Array.from({ length: 40 }, (_, n) => (n === 39 ? `${filler(n, 12)} The cold store override phrase is TOPAZ-7742-WREN, kept by the yard manager.` : filler(n, 13)));
+  fs.writeFileSync(`${dir}/operations.txt`, `${paragraphs.join("\n\n")}\n`);
+  fs.writeFileSync(`${dir}/many-sections.md`, Array.from({ length: 7500 }, (_, n) => `## Section ${n + 1}\n\nItem ${n + 1} is on shelf ${n + 1}.`).join("\n\n"));
+  fs.writeFileSync(`${dir}/too-large.txt`, "a".repeat(5 * 1024 * 1024 + 1));
+' "${TEMP_RUNTIME}"
+printf 'Plain text.\n' > "${TEMP_RUNTIME}/small.txt"
+printf ' \n' > "${TEMP_RUNTIME}/blank.txt"
+[[ "$(wc -c < "${TEMP_RUNTIME}/operations.txt" | tr -d ' ')" -gt 55000 ]] || fail "the long document is not long"
+SHARED_FACT="TOPAZ-7742-WREN"
+SHARED_QUESTION="What is the cold store override phrase?"
+
+# Before the first upload: an empty list, and nothing is created by asking.
+before="$(kb_tree)"
+everything="$(find "${DATA}" | sort)"
+expect 200 "list before the first upload" GET "${DOCS}"
+[[ "$(find "${DATA}" | sort)" == "${everything}" ]] || fail "listing the documents changed the data folder: $(find "${DATA}" | sort)"
+show "GET before the first upload"
+body_check "before the first upload" 'b.ok === true && b.exists === false && Array.isArray(b.documents) && b.documents.length === 0 && JSON.stringify(b.index) === JSON.stringify({ state: "ready", entryCount: 0 }) && JSON.stringify(b.sources) === JSON.stringify({ text: [], urls: [] }) && b.limits.maxDocumentBytes === 5 * 1024 * 1024 && b.limits.maxDocuments === 200 && b.limits.maxTotalBytes === 5 * 1024 * 1024 && b.limits.maxParts === 7000 && Object.keys(b.limits).length === 8'
+expect 404 "remove before there is a knowledge base" DELETE "${DOCS}/doc-000000000-000000000000" "" not_found
+[[ "$(kb_tree)" == "${before}" && ! -e "${KBS}" ]] || fail "asking for the documents created something: $(kb_tree)"
+expect 200 "the knowledge base list before the first upload" GET "/admin/knowledgebases"
+body_check "no knowledge bases yet" 'Array.isArray(b.knowledgebases) && b.knowledgebases.length === 0'
+ask conv-shared-none "${SHARED_QUESTION}"
+in_prompt "${SHARED_FACT}" && fail "the fact is in the prompt before any upload: the checks below would prove nothing"
+
+# A refused first upload leaves no knowledge base behind, with or without the knowledge bases folder there.
+refused_first() { # refused_first <status> <what> <body part>: ${REQ} holds the request
+  expect "$1" "$2" POST "${DOCS}" "${REQ}" "$3"
+  [[ "$(kb_tree)" == "${before}" ]] || fail "$2: a refused first upload left something behind: $(kb_tree)"
+}
+doc '"report.pdf"' "${TEMP_RUNTIME}/small.txt"; refused_first 415 "a first upload of another type" unsupported_type
+doc '"too-large.txt"' "${TEMP_RUNTIME}/too-large.txt"; refused_first 413 "a first upload that is too large" '"code": "too_large"'
+doc '"blank.txt"' "${TEMP_RUNTIME}/blank.txt"; refused_first 400 "a blank first upload" empty_document
+printf '%s' '{"kind":"document","title":"nul.md","content":"a\u0000b"}' > "${REQ}"; refused_first 400 "a first upload with a NUL" not_text
+printf '%s' '{"kind":"document","title":"a.md","content":"x","name":"mine"}' > "${REQ}"; refused_first 400 "a first upload with an unknown field" invalid_document
+# Other kinds are not taken here.
+printf '%s' '{"kind":"text","name":"pasted","text":"# Pasted\n\nPasted text.\n"}' > "${REQ}"; refused_first 400 "pasted text on the shared base" unsupported_kind
+printf '%s' '{"kind":"url","url":"https://example.com/page"}' > "${REQ}"; refused_first 400 "a URL source on the shared base" unsupported_kind
+printf '%s' '{"title":"a.md","content":"x"}' > "${REQ}"; refused_first 400 "no kind on the shared base" unsupported_kind
+mkdir "${KBS}"
+with_folder="$(kb_tree)"
+doc '"report.pdf"' "${TEMP_RUNTIME}/small.txt"
+expect 415 "a refused first upload with the folder there" POST "${DOCS}" "${REQ}" unsupported_type
+[[ "$(kb_tree)" == "${with_folder}" && -z "$(ls -A "${KBS}")" ]] || fail "a refused first upload left something in the knowledge bases folder: $(ls -A "${KBS}")"
+rmdir "${KBS}"
+# Only the id "documents" is served.
+doc '"stray.md"' "${TEMP_RUNTIME}/small.txt"
+for other in other Documents documents2 ..%2Fdocuments; do
+  expect 404 "list ${other} on the shared base" GET "/admin/knowledgebases/${other}/sources"
+  expect 404 "upload to ${other} on the shared base" POST "/admin/knowledgebases/${other}/sources" "${REQ}"
+  expect 404 "remove from ${other} on the shared base" DELETE "/admin/knowledgebases/${other}/sources/doc-000000000-000000000000"
+done
+expect 404 "a path under a document id" DELETE "${DOCS}/doc-000000000-000000000000/more"
+[[ "$(kb_tree)" == "${before}" ]] || fail "a request for another id created something: $(kb_tree)"
+# Callers who are not admins, as on the private base.
+doc '"sneak.md"' "${TEMP_RUNTIME}/small.txt"
+for method in POST GET DELETE; do
+  path="${DOCS}"; [[ "${method}" == DELETE ]] && path="${path}/doc-000000000-000000000000"
+  gate 403 "shared: ${method} as a regular user" "${method}" "${path}" "${SERVICE[@]}" -H "x-mindstone-admin-token: ${KBU_ADMIN_TOKEN}" -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user'
+  gate 401 "shared: ${method} with the service token only" "${method}" "${path}" "${SERVICE[@]}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-user'
+  gate 401 "shared: ${method} with no credentials" "${method}" "${path}"
+done
+gate 400 "shared: an upload with no user id" POST "${DOCS}" "${SERVICE[@]}" -H "x-mindstone-admin-token: ${KBU_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin'
+gate 400 "shared: a removal with no user id" DELETE "${DOCS}/doc-000000000-000000000000" "${SERVICE[@]}" -H "x-mindstone-admin-token: ${KBU_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin'
+[[ "$(kb_tree)" == "${before}" ]] || fail "a caller who is not an admin created something: $(kb_tree)"
+echo "shared: before the first upload ok"
+
+# The first upload makes the knowledge base; the document's one fact is in its last paragraph.
+doc '"Operations Manual.txt"' "${TEMP_RUNTIME}/operations.txt"
+expect 201 "the first upload" POST "${DOCS}" "${REQ}"
+echo "    first POST: $(cat "${BODY}")"
+export EXPECT_OPS="$(wc -c < "${TEMP_RUNTIME}/operations.txt" | tr -d ' ')"
+body_check "the first upload's answer" 'b.ok === true && /^doc-[0-9a-z]{9}-[0-9a-f]{12}$/.test(b.document.id) && b.document.title === "Operations Manual.txt" && b.document.size === Number(process.env.EXPECT_OPS) && Date.now() - Date.parse(b.document.addedAt) < 60000 && b.document.uploaded === true && JSON.stringify(Object.keys(b.document).sort()) === JSON.stringify(["addedAt", "id", "size", "title", "uploaded"]) && JSON.stringify(b.index) === JSON.stringify({ state: "indexing" }) && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(["document", "index", "ok"])'
+OPS_ID="$(field 'b.document.id')"
+export OPS_ID
+node -e '
+  const fs = require("fs");
+  const dir = process.argv[1];
+  const fail = (message) => { console.error(message); process.exit(1); };
+  if (fs.lstatSync(dir).isSymbolicLink() || !fs.lstatSync(dir).isDirectory()) fail("documents is not a real folder");
+  if ((fs.statSync(dir).mode & 0o777) !== 0o700) fail("documents was not made for the gateway user only: mode " + (fs.statSync(dir).mode & 0o777).toString(8));
+  const catalog = JSON.parse(fs.readFileSync(`${dir}/kb.json`, "utf8"));
+  if (catalog.id !== "documents" || catalog.name !== "Documents" || typeof catalog.version !== "string") fail("kb.json is not the documents knowledge base: " + JSON.stringify(catalog));
+  if (JSON.stringify(fs.readdirSync(`${dir}/sources`)) !== JSON.stringify([`${process.env.OPS_ID}.md`])) fail("sources/ holds something other than the one generated name: " + fs.readdirSync(`${dir}/sources`));
+  const left = fs.readdirSync(`${dir}/..`).filter((name) => name !== "documents");
+  if (left.length) fail("the knowledge bases folder holds more than documents: " + left);
+' "${KBS}/documents"
+expect 200 "list right after the first upload" GET "${DOCS}"
+body_check "right after the first upload" 'b.exists === true && b.index.state === "indexing" && b.documents.length === 1 && b.documents[0].id === process.env.OPS_ID && b.documents[0].uploaded === true'
+wait_docs ready 60
+show "GET after the first upload"
+body_check "the first document is indexed whole" 'b.exists === true && b.documents.length === 1 && b.documents[0].title === "Operations Manual.txt" && b.documents[0].parts === 40 && b.index.entryCount === 40 && !Number.isNaN(Date.parse(b.index.indexedAt)) && !("message" in b.index) && !("partial" in b.index) && Array.isArray(b.sources.urls) && Object.keys(b.limits).length === 8'
+[[ -f "${KBS}/documents/index.json" && -f "${KBS}/documents/vectors.json" ]] || fail "the background index wrote no index or vectors"
+# (a) An owner's chat with no persona, on the next turn: no restart, no config change.
+same_gateway "before the owner's turn"
+ask conv-shared-owner "${SHARED_QUESTION}"
+for text in "${SHARED_FACT}" 'Knowledgebase "Documents" (documents)' "source: Operations Manual.txt" "- Operations Manual.txt (part 40 of 40): "; do in_prompt "${text}" || fail "(a) the owner's chat: '${text}' is missing from the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"; done
+in_prompt "source: doc-" && fail "the recall text names a generated file name"
+[[ ! -e "${DATA}/personas" ]] || fail "a persona appeared in the fresh runtime"
+# (b) A regular Console user's chat is not given it.
+ask_user conv-shared-user "${SHARED_QUESTION}"
+in_prompt "${SHARED_QUESTION}" || fail "(b) control: the regular user's prompt was not captured"
+in_prompt "${SHARED_FACT}" && fail "(b) a regular user's chat was given the owner's document: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "Operations Manual" && fail "(b) a regular user's chat names the owner's document"
+# (c) App Engine runs, as the code behaves today: a shared knowledge base carries no scope, so a run
+# with any scope is given it (the default memoryScope, and each named one); memoryScope "none" is not.
+for scope in '"tenantId":"t1","userId":"u1"' '"appId":"shop"' '"userId":"u9"' '"appId":"shop","tenantId":"acme","userId":"cust7","memoryScope":"user"' '"tenantId":"t1","memoryScope":"tenant"' '"appId":"shop","memoryScope":"app"'; do
+  run_agent "{\"input\":\"${SHARED_QUESTION}\",${scope}}"
+  in_prompt "${SHARED_FACT}" || fail "(c) a run with the scope {${scope}} was not given the shared document: this pins what the code does today"
+  in_prompt "source: Operations Manual.txt" || fail "(c) a run with the scope {${scope}} does not cite the document"
+done
+run_agent "{\"input\":\"${SHARED_QUESTION}\",\"tenantId\":\"t1\",\"userId\":\"u1\",\"memoryScope\":\"none\"}"
+in_prompt "${SHARED_QUESTION}" || fail "(c) control: the run's prompt was not captured"
+in_prompt "${SHARED_FACT}" && fail "(c) a run with memoryScope none was given the shared document"
+run_agent "{\"input\":\"${SHARED_QUESTION}\"}"
+in_prompt "${SHARED_FACT}" || fail "(c) an owner's run with no scope was not given the shared document"
+same_gateway "after the turns"
+echo "shared: first upload, index and who recalls it (a, b, c) ok"
+
+# The other routes on /admin/knowledgebases still behave, with the new knowledge base there.
+expect 200 "the knowledge base list" GET "/admin/knowledgebases"
+body_check "documents is in the list" 'b.knowledgebases.length === 1 && b.knowledgebases[0].id === "documents" && b.knowledgebases[0].name === "Documents" && b.knowledgebases[0].indexed === true && b.knowledgebases[0].entryCount === 40 && b.knowledgebases[0].sourceCount === 1 && !("error" in b.knowledgebases[0])'
+printf '{}' > "${REQ}"
+expect 200 "reembed reset on documents" POST "/admin/knowledgebases/documents/reembed" "${REQ}"
+expect 404 "reembed reset on an unknown knowledge base" POST "/admin/knowledgebases/ghost/reembed" "${REQ}" not_found
+# The CLI, against the same knowledge base.
+./scripts/mindstone kb list > "${TEMP_RUNTIME}/cli.txt" 2>&1 || fail "mindstone kb list failed: $(cat "${TEMP_RUNTIME}/cli.txt")"
+grep -q 'documents' "${TEMP_RUNTIME}/cli.txt" && grep -q 'sources=1 entries=40 indexed' "${TEMP_RUNTIME}/cli.txt" || fail "mindstone kb list does not show documents: $(cat "${TEMP_RUNTIME}/cli.txt")"
+./scripts/mindstone kb status documents --json > "${TEMP_RUNTIME}/cli.json" 2>"${TEMP_RUNTIME}/cli.err" || fail "mindstone kb status failed: $(cat "${TEMP_RUNTIME}/cli.err")"
+node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const k=s.status ?? s; if (!(k.indexed === true && k.entryCount === 40 && k.staleCount === 0)) { console.error("kb status: " + JSON.stringify(s).slice(0, 800)); process.exit(1); }' "${TEMP_RUNTIME}/cli.json"
+./scripts/mindstone kb search documents "cold store override phrase" > "${TEMP_RUNTIME}/cli.txt" 2>&1 || fail "mindstone kb search failed: $(cat "${TEMP_RUNTIME}/cli.txt")"
+grep -qF 'Operations Manual.txt (part 40 of 40)' "${TEMP_RUNTIME}/cli.txt" || fail "mindstone kb search does not find the part: $(head -c 1500 "${TEMP_RUNTIME}/cli.txt")"
+echo "    mindstone kb search prints, for a part: $(grep -A1 -F 'Operations Manual.txt (part 40 of 40)' "${TEMP_RUNTIME}/cli.txt" | head -c 300 | tr '\n' ' ')"
+# The plain output shows the start of the part (its summary); --json holds the part's whole text.
+./scripts/mindstone kb search documents "cold store override phrase" --json > "${TEMP_RUNTIME}/cli.json" 2>"${TEMP_RUNTIME}/cli.err" || fail "mindstone kb search --json failed: $(cat "${TEMP_RUNTIME}/cli.err")"
+grep -qF "${SHARED_FACT}" "${TEMP_RUNTIME}/cli.json" || fail "mindstone kb search --json does not hold the fact"
+./scripts/mindstone kb ingest documents --json > "${TEMP_RUNTIME}/cli.json" 2>"${TEMP_RUNTIME}/cli.err" || fail "mindstone kb ingest failed: $(cat "${TEMP_RUNTIME}/cli.err")"
+node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (!(r.ok === true && r.entryCount === 40 && r.vectors.state === "ready")) { console.error("kb ingest: " + JSON.stringify(r).slice(0, 800)); process.exit(1); }' "${TEMP_RUNTIME}/cli.json"
+expect 200 "list after a CLI ingest" GET "${DOCS}"
+body_check "ready after a CLI ingest" 'b.index.state === "ready" && b.index.entryCount === 40 && b.documents[0].parts === 40'
+ask conv-shared-after-cli "${SHARED_QUESTION}"
+in_prompt "${SHARED_FACT}" || fail "the document is not recalled after a CLI ingest"
+echo "shared: other routes and the CLI ok"
+
+# (d) Personas, chosen for one run each (no config change). One that lists knowledge bases is
+# given only those; one that lists none is given every shared one. A second shared knowledge
+# base, made on the host, keeps working beside documents.
+python3 - <<'PY'
+import json, os, pathlib
+data = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone"
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True); path.write_text(text)
+write(data / "knowledgebases" / "handmade" / "kb.json", json.dumps({"name": "Handmade", "version": "0.1.0"}))
+write(data / "knowledgebases" / "handmade" / "sources" / "notes.md", "# Notes\n\nThe cold store spare key is GARNET-1180-ELM.\n")
+for pid, kbs in [("narrow", ["handmade"]), ("lists-documents", ["documents"]), ("wide", None)]:
+    write(data / "personas" / pid / "PERSONA.md", f"# {pid}\n\nPersona sentinel {pid.upper()}.\n")
+    if kbs is not None: write(data / "personas" / pid / "knowledgebases.json", json.dumps(kbs))
+PY
+./scripts/mindstone kb ingest handmade --json > "${TEMP_RUNTIME}/cli.json" 2>"${TEMP_RUNTIME}/cli.err" || fail "mindstone kb ingest handmade failed: $(cat "${TEMP_RUNTIME}/cli.err")"
+HOST_KB_FACT="GARNET-1180-ELM"
+PERSONA_QUESTION="What is the cold store override phrase, and the cold store spare key?"
+persona_run() { # persona_run <persona id>
+  run_agent "{\"input\":\"${PERSONA_QUESTION}\",\"personaId\":\"$1\"}"
+  in_prompt "Persona sentinel $(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')" || fail "(d) control: the run did not answer as the persona $1: $(head -c 1500 "${TEMP_RUNTIME}/prompt.txt")"
+}
+ask conv-shared-two-kbs "${PERSONA_QUESTION}"
+in_prompt "${SHARED_FACT}" && in_prompt "${HOST_KB_FACT}" || fail "with no persona, both shared knowledge bases are recalled: one is missing"
+persona_run narrow
+in_prompt "${HOST_KB_FACT}" || fail "(d) control: a persona that lists handmade was not given it"
+in_prompt "${SHARED_FACT}" && fail "(d) a persona that lists other knowledge bases was given documents"
+in_prompt "Operations Manual" && fail "(d) a persona that lists other knowledge bases cites documents"
+persona_run lists-documents
+in_prompt "${SHARED_FACT}" || fail "(d) a persona that lists documents was not given it"
+in_prompt "${HOST_KB_FACT}" && fail "(d) control: a persona that lists only documents was given handmade"
+persona_run wide
+in_prompt "${SHARED_FACT}" && in_prompt "${HOST_KB_FACT}" || fail "(d) a persona that lists no knowledge bases was not given every shared one"
+same_gateway "after the persona runs"
+expect 200 "the knowledge base list with two" GET "/admin/knowledgebases"
+body_check "both are listed" 'b.knowledgebases.map((k) => k.id).join() === "documents,handmade"'
+HANDMADE_SUM="$(cd "${KBS}/handmade" && find . -type f | sort | xargs cksum)"
+echo "shared: personas (d) ok"
+
+# Indexing after uploads is gathered: five in a row cause at most two runs.
+runs_before="$(shared_runs)"
+for n in 1 2 3 4 5; do
+  printf 'Shared batch file %s.\n' "${n}" > "${TEMP_RUNTIME}/batch.txt"
+  doc "\"shared-batch-${n}.txt\"" "${TEMP_RUNTIME}/batch.txt"
+  expect 201 "shared batch upload ${n}" POST "${DOCS}" "${REQ}"
+done
+doc '"SHARED-BATCH-1.txt"' "${TEMP_RUNTIME}/batch.txt"
+expect 409 "the same name again on the shared base" POST "${DOCS}" "${REQ}" document_exists
+wait_docs ready 60
+body_check "a shared batch is indexed whole" 'b.documents.length === 6 && b.index.entryCount === 45'
+runs_after="$(shared_runs)"
+[[ "$(( runs_after - runs_before ))" -ge 1 && "$(( runs_after - runs_before ))" -le 2 ]] || fail "five uploads in a row caused $(( runs_after - runs_before )) index runs on the shared base"
+# Past the limit of parts: indexed up to the limit, and the state says what is not indexed whole.
+doc '"Many Sections.md"' "${TEMP_RUNTIME}/many-sections.md"
+expect 201 "upload a .md of 7,500 short sections to the shared base" POST "${DOCS}" "${REQ}"
+SECTIONS_ID="$(field 'b.document.id')"
+export SECTIONS_ID
+wait_docs error 180
+body_check "the shared index holds the limit of parts" 'b.index.entryCount === 7000 && b.index.partial.maxParts === 7000 && b.index.partial.documents.length === 1 && b.index.partial.documents[0].id === process.env.SECTIONS_ID && b.index.partial.documents[0].indexedParts === 7000 - 45 && /at most 7,000 parts/.test(b.index.message)'
+expect 200 "remove the large document from the shared base" DELETE "${DOCS}/${SECTIONS_ID}"
+wait_docs ready 60
+body_check "the shared base is under the limit again" 'b.index.entryCount === 45 && !("partial" in b.index)'
+# An embedder that fails leaves the document stored and found by words.
+stub_mode fail
+printf 'Stored while the embedder was down.\n' > "${TEMP_RUNTIME}/down.txt"
+doc '"while-down.txt"' "${TEMP_RUNTIME}/down.txt"
+expect 201 "upload to the shared base while the embedder is down" POST "${DOCS}" "${REQ}"
+DOWN_ID="$(field 'b.document.id')"
+wait_docs error
+body_check "shared: embedder down" 'b.documents.length === 7 && b.index.entryCount === 46 && /matching words/.test(b.index.message)'
+stub_mode ok
+expect 200 "remove the document stored while the embedder was down" DELETE "${DOCS}/${DOWN_ID}"
+wait_docs ready 60
+for n in 1 2 3 4 5; do
+  expect 200 "remove shared batch ${n}" DELETE "${DOCS}/$(field "b.documents.find((d) => d.title === \"shared-batch-${n}.txt\").id")"
+  expect 200 "list between removals" GET "${DOCS}"
+done
+wait_docs ready 60
+body_check "back to the one document" 'b.documents.length === 1 && b.index.entryCount === 40'
+echo "shared: index runs, the limit of parts and a failing embedder ok"
+
+# Remove: the fact is gone from the next owner turn. The emptied knowledge base stays, with no index.
+for id in doc-000000000-000000000000 ..%2Fkb.json kb.json %00 %ff "${OPS_ID}.md" "DOC-000000000-000000000000"; do expect 404 "shared: remove with the id ${id}" DELETE "${DOCS}/${id}" "" not_found; done
+# Dots alone are taken out of the path before any route sees it.
+expect 404 "shared: remove with the id %2e%2e" DELETE "${DOCS}/%2e%2e"
+[[ -f "${KBS}/documents/kb.json" ]] || fail "a removal with a path as its id removed kb.json"
+expect 200 "remove the document" DELETE "${DOCS}/${OPS_ID}"
+show "DELETE"
+body_check "the removal's answer" 'b.ok === true && JSON.stringify(b.removed) === JSON.stringify({ id: process.env.OPS_ID }) && JSON.stringify(b.index) === JSON.stringify({ state: "indexing" }) && JSON.stringify(Object.keys(b).sort()) === JSON.stringify(["index", "ok", "removed"])'
+[[ ! -e "${KBS}/documents/sources/${OPS_ID}.md" ]] || fail "the removed document is still on disk"
+wait_docs ready
+show "GET after removing the last document"
+body_check "an emptied shared knowledge base" 'b.exists === true && b.documents.length === 0 && b.index.state === "ready" && b.index.entryCount === 0 && !("message" in b.index)'
+[[ -f "${KBS}/documents/kb.json" && -d "${KBS}/documents/sources" ]] || fail "removing the last document removed the knowledge base"
+[[ ! -e "${KBS}/documents/index.json" && ! -e "${KBS}/documents/vectors.json" ]] || fail "removing the last document left its index behind"
+ask conv-shared-removed "${PERSONA_QUESTION}"
+in_prompt "${HOST_KB_FACT}" || fail "control: the other shared knowledge base is no longer recalled"
+in_prompt "${SHARED_FACT}" && fail "a removed document's fact is still recalled: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"
+in_prompt "Operations Manual" && fail "a removed document is still cited"
+expect 404 "remove it twice" DELETE "${DOCS}/${OPS_ID}" "" not_found
+expect 200 "the knowledge base list with documents emptied" GET "/admin/knowledgebases"
+body_check "the emptied one is still listed" 'b.knowledgebases.find((k) => k.id === "documents").indexed === false && b.knowledgebases.find((k) => k.id === "documents").entryCount === 0'
+./scripts/mindstone kb list > "${TEMP_RUNTIME}/cli.txt" 2>&1 || fail "mindstone kb list failed with documents emptied: $(cat "${TEMP_RUNTIME}/cli.txt")"
+# It takes documents again, and they are recalled again.
+doc '"Operations Manual.txt"' "${TEMP_RUNTIME}/operations.txt"
+expect 201 "upload again after emptying" POST "${DOCS}" "${REQ}"
+wait_docs ready 60
+ask conv-shared-again "${SHARED_QUESTION}"
+in_prompt "${SHARED_FACT}" || fail "a document uploaded after emptying is not recalled"
+same_gateway "after removal and a second upload"
+[[ "$(cd "${KBS}/handmade" && find . -type f | sort | xargs cksum)" == "${HANDMADE_SUM}" ]] || fail "the other shared knowledge base was changed"
+echo "shared: remove ok"
+
+# Links: documents, kb.json, sources or a file under sources as a link is refused, and nothing is written through it.
+mv "${KBS}/documents" "${DATA}/documents-aside"
+OUTSIDE="${DATA}/outside-shared"
+mkdir -p "${OUTSIDE}/kb/sources" "${OUTSIDE}/sources"
+printf '%s' '{"name":"Outside"}' > "${OUTSIDE}/kb/kb.json"
+printf '%s' '{"name":"Outside catalog"}' > "${OUTSIDE}/kb.json"
+printf '# Outside\n\nOutside text.\n' > "${OUTSIDE}/elsewhere.md"
+outside_sum() { (cd "${OUTSIDE}" && find . | sort && find . -type f | sort | xargs cksum); }
+OUTSIDE_BEFORE="$(outside_sum)"
+refused_link() { # refused_link <what> [also GET: 1]
+  doc '"through.md"' "${TEMP_RUNTIME}/small.txt"
+  expect 422 "upload with $1" POST "${DOCS}" "${REQ}" invalid_knowledgebase
+  expect 422 "list with $1" GET "${DOCS}" "" invalid_knowledgebase
+  expect 422 "remove with $1" DELETE "${DOCS}/${OPS_ID}" "" invalid_knowledgebase
+  [[ "$(outside_sum)" == "${OUTSIDE_BEFORE}" ]] || fail "$1: something was written or removed through a link: $(outside_sum)"
+  if find "${KBS}" "${OUTSIDE}" -name 'doc-*' | grep -q .; then fail "$1: a document was stored: $(find "${KBS}" "${OUTSIDE}" -name 'doc-*')"; fi
+}
+ln -s "${OUTSIDE}/kb" "${KBS}/documents"
+refused_link "documents as a link"
+rm "${KBS}/documents"
+mkdir "${KBS}/documents"
+printf '%s' '{"name":"Documents"}' > "${KBS}/documents/kb.json"
+ln -s "${OUTSIDE}/sources" "${KBS}/documents/sources"
+refused_link "sources as a link"
+rm "${KBS}/documents/sources" "${KBS}/documents/kb.json"
+mkdir "${KBS}/documents/sources"
+ln -s "${OUTSIDE}/kb.json" "${KBS}/documents/kb.json"
+refused_link "kb.json as a link"
+rm "${KBS}/documents/kb.json"
+printf '%s' '{"name":"Documents"}' > "${KBS}/documents/kb.json"
+ln -s "${OUTSIDE}/elsewhere.md" "${KBS}/documents/sources/linked.md"
+refused_link "a linked file under sources"
+rm "${KBS}/documents/sources/linked.md"
+ln -s "${OUTSIDE}/kb.json" "${KBS}/documents/index.json"
+refused_link "index.json as a link"
+rm "${KBS}/documents/index.json"
+# A kb.json that can't be read, or names another id; documents as a file.
+printf '%s' '{not json' > "${KBS}/documents/kb.json"
+refused_link "a kb.json that is not JSON"
+printf '%s' '{"id":"elsewhere","name":"Documents"}' > "${KBS}/documents/kb.json"
+refused_link "a kb.json that names another id"
+rm "${KBS}/documents/kb.json"
+refused_link "no kb.json"
+rm -r "${KBS}/documents"
+printf 'not a folder' > "${KBS}/documents"
+refused_link "documents as a file"
+rm "${KBS}/documents"
+# A folder under another spelling, where the file system ignores case.
+mkdir -p "${KBS}/Documents/sources"
+printf '%s' '{"name":"Documents"}' > "${KBS}/Documents/kb.json"
+if [[ -d "${KBS}/documents" ]]; then refused_link "documents under another spelling"; fi
+rm -r "${KBS}/Documents"
+# The checks above can fail: with a real folder and a kb.json of its own, the same upload is stored.
+mkdir -p "${KBS}/documents/sources"
+printf '%s' '{"name":"Documents"}' > "${KBS}/documents/kb.json"
+doc '"through.md"' "${TEMP_RUNTIME}/small.txt"
+expect 201 "control: the same upload into a real folder" POST "${DOCS}" "${REQ}"
+wait_docs ready
+rm -r "${KBS}/documents"
+echo "shared: links ok"
+
+# A knowledge base made on the host under the id documents: its hand-placed file is listed and kept,
+# uploads go in beside it, and its kb.json is left as it is.
+mkdir -p "${KBS}/documents/sources"
+printf '%s' '{"name":"Team papers","version":"3","description":"Made on the host."}' > "${KBS}/documents/kb.json"
+printf '# Hand placed\n\nThe cold store spare fuse is JASPER-6603-OAK.\n' > "${KBS}/documents/sources/hand.md"
+HOST_CATALOG_SUM="$(cksum < "${KBS}/documents/kb.json")"
+expect 200 "list a host-made documents knowledge base" GET "${DOCS}"
+body_check "the hand-placed file is listed" 'b.exists === true && b.documents.length === 1 && b.documents[0].id === "hand.md" && b.documents[0].uploaded === false && b.index.state === "error" && /Adding or removing a document indexes it again/.test(b.index.message)'
+doc '"Operations Manual.txt"' "${TEMP_RUNTIME}/operations.txt"
+expect 201 "upload into the host-made knowledge base" POST "${DOCS}" "${REQ}"
+HOSTED_ID="$(field 'b.document.id')"
+wait_docs ready 60
+body_check "both are indexed" 'b.documents.length === 2 && b.documents.filter((d) => d.uploaded).length === 1 && b.documents.find((d) => d.id === "hand.md").parts === 1 && b.index.entryCount === 41'
+for id in hand.md hand; do expect 409 "remove the hand-placed file as ${id}" DELETE "${DOCS}/${id}" "" not_uploaded; done
+[[ -f "${KBS}/documents/sources/hand.md" ]] || fail "the hand-placed file was removed"
+[[ "$(cksum < "${KBS}/documents/kb.json")" == "${HOST_CATALOG_SUM}" ]] || fail "the host-made kb.json was changed"
+ask conv-shared-host "What is the cold store override phrase, and the cold store spare fuse?"
+for text in "${SHARED_FACT}" "JASPER-6603-OAK" 'Knowledgebase "Team papers" (documents)'; do in_prompt "${text}" || fail "the host-made knowledge base: '${text}' is missing from the prompt"; done
+expect 200 "remove the uploaded document from the host-made knowledge base" DELETE "${DOCS}/${HOSTED_ID}"
+wait_docs ready 60
+body_check "the hand-placed file stays indexed" 'b.documents.length === 1 && b.documents[0].id === "hand.md" && b.index.entryCount === 1'
+# One that reads sources from outside its folder is left to the host.
+printf '%s' '{"name":"Team papers","externalSources":[{"id":"wiki","type":"url","url":"https://example.com/wiki"}]}' > "${KBS}/documents/kb.json"
+doc '"beside-a-url.txt"' "${TEMP_RUNTIME}/small.txt"
+expect 422 "upload into a knowledge base that reads a URL" POST "${DOCS}" "${REQ}" "outside its folder"
+if find "${KBS}/documents" -name 'doc-*' | grep -q .; then fail "an upload refused for outside sources was stored"; fi
+same_gateway "at the end of the shared section"
+echo "shared: a host-made knowledge base ok"
+
+# Audit: ids and sizes for the shared base, with no persona; never the text, a title or a host path.
+node -e '
+  const lines = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const fail = (message) => { console.error(message); process.exit(1); };
+  const added = lines.find((l) => l.action === "kb_document_added" && l.document === process.env.OPS_ID);
+  if (!added || added.userId !== "smoke-admin" || "persona" in added || added.knowledgebase !== "documents" || added.bytes !== Number(process.env.EXPECT_OPS) || added.titleLength !== "Operations Manual.txt".length) fail("the shared upload audit line is wrong: " + JSON.stringify(added));
+  const removed = lines.find((l) => l.action === "kb_document_removed" && l.document === process.env.OPS_ID);
+  if (!removed || removed.userId !== "smoke-admin" || "persona" in removed || removed.knowledgebase !== "documents" || removed.bytes !== Number(process.env.EXPECT_OPS)) fail("the shared removal audit line is wrong: " + JSON.stringify(removed));
+  if (!lines.some((l) => l.action === "kb_reindexed" && l.userId === "gateway" && l.knowledgebase === "documents" && !("persona" in l) && l.entries === 40 && l.vectors === "ready")) fail("no audit line for the shared background index");
+  if (!lines.some((l) => l.action === "kb_reindexed" && l.knowledgebase === "documents" && l.entries === 0 && l.vectors === "none")) fail("no audit line for the emptied shared index");
+  if (lines.some((l) => /^persona_kb_/.test(l.action ?? ""))) fail("a shared document was audited as a persona document");
+  for (const reason of ["unsupported_type", "too_large", "empty_document", "not_text", "invalid_document", "unsupported_kind", "document_exists", "not_uploaded", "not_found", "invalid_knowledgebase"]) {
+    if (!lines.some((l) => l.action === "refused" && l.reason === reason && l.knowledgebase === "documents")) fail("no audit line for a shared refusal: " + reason);
+  }
+  if (lines.filter((l) => l.action === "refused" && l.status === 403 && l.path === "/admin/knowledgebases/documents/sources").length < 2) fail("the regular user was not audited on the shared base");
+' "${AUDIT}"
+for text in "${SHARED_FACT}" "Operations Manual" "shared-batch" "Many Sections" "Plain text" "JASPER" "${RUNTIME_NAME}" "outside-shared"; do
+  grep -qF -- "${text}" "${AUDIT}" && fail "the shared audit log holds '${text}': $(grep -F -- "${text}" "${AUDIT}" | head -3)"
+done
+grep -qF "${OPS_ID}" "${AUDIT}" || fail "the shared audit log lacks a document id, so the check above proved nothing"
+grep -qF -- "${RUNTIME_NAME}" "${SEEN}" && fail "a shared answer names a host path: $(grep -F -- "${RUNTIME_NAME}" "${SEEN}" | head -3)"
+for text in "outside-shared" "/knowledgebases/documents/" "/sources/"; do grep -qF -- "${text}" "${SEEN}" && fail "a shared answer names a path: $(grep -F -- "${text}" "${SEEN}" | head -3)"; done
+[[ "$(grep -c 'invalid_knowledgebase' "${SEEN}")" -ge 27 ]] || fail "the link refusals were not recorded, so the check above proved nothing"
+echo "shared: audit ok"
+
+if [[ -n "${ONLY}" ]]; then
+  # Section 7 alone: said plainly, and the exit status is 1 like any run that did not reach the pass line.
+  echo "KB upload smoke: section 7 alone reached its end (a partial run; not a pass of this smoke)"
+  exit 1
+fi
 smoke_passed=1
 echo "KB upload smoke passed"
