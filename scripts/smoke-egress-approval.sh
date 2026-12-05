@@ -288,7 +288,12 @@ await chat("admin", "n6", "Q-NETWORK-NPM");
 const npmCard = egressCards().find((c) => c.status === "pending" && c.egress?.domain === "registry.npmjs.org");
 if (!npmCard) fail("6: no pending card for registry.npmjs.org");
 const { execFileSync } = await import("node:child_process");
-const cliOut = execFileSync(process.execPath, [`${process.cwd()}/packages/mindstone-cli/dist/index.js`, "approvals", "approve", npmCard.id, "--yes"], { env: { ...process.env, USER: "smoke-host" }, encoding: "utf8" });
+let cliOut = "";
+try {
+  cliOut = execFileSync(process.execPath, [`${process.cwd()}/packages/mindstone-cli/dist/index.js`, "approvals", "approve", npmCard.id, "--yes"], { env: { ...process.env, USER: "smoke-host" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+} catch (error) {
+  fail("6: the CLI approve failed: " + String(error.stderr ?? error.message).slice(0, 400));
+}
 if (!cliOut.includes("the sandbox may now reach registry.npmjs.org")) fail("6: the CLI approve didn't say what it did: " + cliOut);
 if (!readConfig().sandbox.egress.allow.includes("registry.npmjs.org")) fail("6: the CLI approve didn't add the domain to the config: " + JSON.stringify(readConfig().sandbox));
 const decided = fs.readdirSync(`${root}/mindstone/transcripts`).flatMap((n) => fs.readFileSync(`${root}/mindstone/transcripts/${n}`, "utf8").trim().split("\n").map((l) => JSON.parse(l))).filter((e) => e.metadata?.event === "approval_decided" && e.metadata?.approvalId === npmCard.id);
