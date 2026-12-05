@@ -261,6 +261,16 @@ expect "$(curl -s -o "${BODY}" -w '%{http_code}' -X PATCH "${AUTH[@]}" "${ADMIN_
 # Safe settings: free without the permission.
 expect "$(patch personas '{"active":"analyst"}')" 200 "choosing a persona"
 expect "$(patch agents '{"default":{"contextWindowTokens":96000}}')" 200 "an agent's context window"
+# A count or budget is no secret (#297): a first write of a number under a "token" key is free and
+# stored, while a string under such a key is still refused as a secret.
+expect "$(patch contextManagement '{"mode":"auto_compact","keepRecentTokens":20000}')" 200 "a first write of keepRecentTokens"
+has contextManagement.keepRecentTokens 20000 || { echo "keepRecentTokens was not stored" >&2; exit 1; }
+expect "$(patch contextManagement '{"keepRecentTokens":30000}')" 200 "changing keepRecentTokens"
+has contextManagement.keepRecentTokens 30000 || { echo "the changed keepRecentTokens was not stored" >&2; exit 1; }
+expect "$(patch contextManagement '{"sessionToken":"sk-smoke-NOT-A-REAL-KEY-0001"}')" 400 "a string under a token key"
+grep -q 'store secrets with POST' "${BODY}" || { echo "a string under a token key should be refused as a secret: $(cat "${BODY}")" >&2; exit 1; }
+grep -q 'sk-smoke-NOT-A-REAL-KEY-0001' "${CONFIG}" && { echo "a string under a token key was written" >&2; exit 1; }
+expect "$(patch contextManagement '{"mode":"sliding_window","keepRecentTokens":null}')" 200 "putting the context policy back"
 # An agent's description: display text a client can show under the agent's
 # name. Free without the permission, one line of 1 to 160 characters, no
 # control, zero-width or bidi characters. In GET /admin/status only, from the
@@ -745,6 +755,11 @@ stored_has fake-small && { echo "the embedding model stored by the earlier regis
 # A model Ollama says reads images is registered with image input (#228); the others are not.
 node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const m=Object.fromEntries((c.providers.ollama?.models ?? []).map((x)=>[x.id,x])); if(JSON.stringify(m["fake-chat"]?.input)!==JSON.stringify(["text","image"]))process.exit(1); if(m["fake-empty"]?.input!==undefined||m["fake-large"]?.input!==undefined)process.exit(2)' "${MODELS_JSON}" || { echo "only the model Ollama says reads images should be stored with image input: $(cat "${MODELS_JSON}" | head -c 600)" >&2; exit 1; }
 
+# GET /admin/models says what each model takes (#297): image input as recorded, text only as recorded,
+# and nothing for a model registered without an answer (Pi would fill in text only).
+curl -s -o "${BODY}" "${ADMIN[@]}" "${BASE}/admin/models"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const m=Object.fromEntries(b.models.map((x)=>[x.id,x])); if(JSON.stringify(m["ollama/fake-chat"]?.input)!==JSON.stringify(["text","image"]))process.exit(1); if(!m["ollama/fake-large"]||"input" in m["ollama/fake-large"])process.exit(2)' "${BODY}" || { echo "GET /admin/models should give a model that reads images input [text,image] and leave input out for one with no answer: $(head -c 800 "${BODY}")" >&2; exit 1; }
+
 [[ "$(grep -c '"url":"/ollama/api/show"' "${FAKE_LOG}")" == "4" ]] || { echo "each listed model should be asked about once: $(cat "${FAKE_LOG}")" >&2; exit 1; }
 grep '"url":"/ollama/api/show"' "${FAKE_LOG}" | grep -vq '"auth":null' && { echo "a key was sent with the /api/show lookup: $(cat "${FAKE_LOG}")" >&2; exit 1; }
 grep '"action":"provider_registered"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" | tail -1 | grep -q '"notChatModels":\["fake-small"\]' || { echo "the audit should name the model left out" >&2; exit 1; }
@@ -753,6 +768,8 @@ touch "${FAKE_LOG}.novision"
 expect "$(post /admin/providers/ollama '{"baseUrl":"'"${OLLAMA_STUB}"'"}')" 200 "a local Ollama registered again, its model no longer reading images"
 rm -f "${FAKE_LOG}.novision"
 node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const m=Object.fromEntries((c.providers.ollama?.models ?? []).map((x)=>[x.id,x])); if(JSON.stringify(m["fake-chat"]?.input)!==JSON.stringify(["text"]))process.exit(1); if(m["fake-large"]?.input!==undefined)process.exit(2)' "${MODELS_JSON}" || { echo "a model Ollama no longer says reads images should be stored as text only, and one with no answer left as it was: $(head -c 600 "${MODELS_JSON}")" >&2; exit 1; }
+curl -s -o "${BODY}" "${ADMIN[@]}" "${BASE}/admin/models"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const m=b.models.find((x)=>x.id==="ollama/fake-chat"); process.exit(JSON.stringify(m?.input)===JSON.stringify(["text"])?0:1)' "${BODY}" || { echo "GET /admin/models should give a text-only model input [text]: $(head -c 800 "${BODY}")" >&2; exit 1; }
 # A server that holds only embedding models: all are kept, so registering never ends with no models.
 expect "$(post /admin/providers/ollama '{"baseUrl":"http://127.0.0.1:'"${FAKE_PORT}"'/allembed/v1"}')" 200 "a local Ollama with only embedding models"
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(JSON.stringify(b.models)!==JSON.stringify(["ollama/fake-small","ollama/fake-embed-2"]))process.exit(1)' "${BODY}" || { echo "with only embedding models listed, all should be kept: $(cat "${BODY}")" >&2; exit 1; }
