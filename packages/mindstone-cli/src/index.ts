@@ -19,6 +19,8 @@ import {
   sanitizeMemoryProposalPath,
   backfillSqliteMemoryEmbeddings,
   backfillSqliteMemoryIndex,
+  indexSqliteMemorySources,
+  rebuildSqliteMemoryIndex,
   buildIntegrationBuilderBrief,
   formatConfigSummary,
   formatIntegrationBuilderSkillMarkdown,
@@ -143,6 +145,7 @@ function usage(): string {
     "  mindstone doctor       Check runtime, config, identity, memory, routing, and provider discovery",
     "  mindstone memory backfill [--embed] [--force] [--maintain] [--dedupe-text] [--json]  Index memory/transcripts and optionally maintain/embed chunks",
     "  mindstone memory maintain [--dry-run] [--dedupe-text] [--json]  Clean stale rows and compact SQLite memory DB",
+    "  mindstone memory rebuild [--embed] [--json]  Rebuild the memory index from memory files and transcripts (kept vectors stay; --embed embeds the rest)",
     "  mindstone memory status [--json]    Show SQLite memory DB status",
     "  mindstone help         Show this help",
     "",
@@ -393,6 +396,34 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
     output.write(lines.join("\n"));
     output.write("\n");
     if (maintenanceResult?.error) process.exitCode = 1;
+    return;
+  }
+  if (subcommand === "rebuild") {
+    // The index is rebuilt from the permanent record: memory files and transcripts (#317).
+    const paths = runtimePathsFromEnv();
+    const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+    if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
+    const result = await rebuildSqliteMemoryIndex({ config: loaded.config, paths });
+    const embeddingResult = argv.includes("--embed") ? await backfillSqliteMemoryEmbeddings({ config: loaded.config, paths }) : undefined;
+    if (json) {
+      printJson({ rebuild: result, embedding: embeddingResult });
+      return;
+    }
+    const lines = [
+      `Database: ${result.databasePath}`,
+      `File documents: ${result.fileDocuments}`,
+      `Transcript documents: ${result.transcriptDocuments}`,
+      `Sources: ${result.sources}`,
+      `Chunks: ${result.chunks}`,
+      `Sources removed (no file or transcript produces them now): ${result.sourcesRemoved}`,
+      `Vectors kept (same text): ${result.chunkEmbeddingsKept}`,
+      embeddingResult
+        ? `Chunks embedded: ${embeddingResult.chunksEmbedded} of ${embeddingResult.chunksConsidered} (${embeddingResult.providerId}:${embeddingResult.model}; refused: ${embeddingResult.chunksRejected})`
+        : `Chunks without a vector: ${result.chunksWithoutEmbedding}${result.chunksWithoutEmbedding > 0 ? " (found by their words; the next turn's update or mindstone memory rebuild --embed embeds them)" : ""}`,
+    ];
+    output.write(`${gold("🔶 MindStone memory rebuild")}\n\n`);
+    output.write(lines.join("\n"));
+    output.write("\n");
     return;
   }
   if (subcommand === "maintain") {
@@ -2073,6 +2104,14 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
         : `${gold("Approved")} — the sandbox could already reach ${result.domain}; nothing was added.\n`);
     } else {
       output.write(`${gold("Approved")} — memory file written: ${result.memoryFile}\n`);
+      // Searchable by its words now (#317); a running gateway embeds it with its next update.
+      if (cliConfig?.memory?.vectorStore === "sqlite-vec") {
+        try {
+          indexSqliteMemorySources({ config: cliConfig });
+        } catch (error) {
+          output.write(`It is indexed with the next turn (indexing it now failed: ${error instanceof Error ? error.message : String(error)}).\n`);
+        }
+      }
     }
     return;
   }

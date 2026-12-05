@@ -79,7 +79,7 @@ whole-suite number.
 
 **Checked in browser UAT, not yet in the journey:** chat with streaming, Stop, interrupt-and-send and a queued follow-up; automatic conversation titles; memory search in chat (owner turns only): the agent can search its memory by words, by date ("what did we talk about last week?") and by kind (conversation, journal, memory), and read a memory document.
 
-**Known limits on main** (fixes in progress, #317): memory search and auto-recall look only at the newest 5,000 indexed chunks, so older material can drop out of both; vectors are compared in JavaScript (sqlite-vec is not loaded yet); nothing writes journals or lessons yet. **Roadmap:** the learning loop (#317), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
+**Known limits on main** (#317): nothing writes journals or lessons yet. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the learning loop (#317), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
 
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
 
@@ -117,7 +117,6 @@ Bounds and what remains untested for these three: `docs/operations/LOCAL_MODELS.
 
 **Pending (documented, not claimed):**
 
-- native `sqlite-vec` nearest-neighbor backend (current fallback: `js-cosine`);
 - human-at-keyboard TUI `/quit` spot-check (pty-verified already);
 - live validation of the production channel connectors against real Telegram / Slack / Discord / Synapse / email / calendar services (the framework and connectors are smoke-tested non-live only);
 - pack registry Phase 2 — the signed static registry index and a `mindstone packs install <id>` auto-resolver (Phase 1 install is manual from a local `.mspack` + `.sig`);
@@ -329,7 +328,7 @@ cd ~/.mindstone-stack && docker compose exec gateway curl -s -o /dev/null -w '%{
 
 The `mindstone` CLI runs inside the gateway container as `docker compose exec gateway ./scripts/mindstone <command>`, for example `status`, `doctor` or `config`. Interactive commands (`onboard`, `auth login`) need `docker compose exec -it`.
 
-**The memory step.** Setup is finished once memory is set up (you choose an embedding source and model, press **Test**, and the test has to pass) or skipped: **Skip memory for now** finishes the step without an embedding model, and recall then finds memories and documents by their words only, until memory is set up from the Console's **Your setup** or Memory page. Until one of the two, the banner stays. The memory step offers:
+**The memory step.** Setup is finished once memory is set up (you choose an embedding source and model, press **Test**, and the test has to pass) or skipped: **Skip memory for now** finishes the step without an embedding model, and recall then finds memories and documents by their words only, until memory is set up from the Console's **Your setup** or Memory page. Until one of the two, the banner stays. With an embedding model set, every turn is embedded after its reply so memory search can find it, **also when automatic recall is off**: turning recall off stops memory being added to prompts, not turn text going to the embedding model. With memory skipped, turns are indexed by their words and nothing is sent anywhere. The memory step offers:
 - **Ollama (local)**: the simplest. Ollama on this machine, or in the stack with `--with-ollama` (step A1). It suggests `nomic-embed-text` or `mxbai-embed-large`, and when the model is missing it offers **Download model**.
 - **OpenAI** or an **OpenAI-compatible endpoint**: these use the key and address set in the gateway's environment on the host (`OPENAI_API_KEY`, or `EMBEDDER_API_KEY` and `EMBEDDER_BASE_URL`), not a key typed in the page. In the Docker stack, add the line (for example `OPENAI_API_KEY=…`) to `~/.mindstone-stack/gateway.env` and run `cd ~/.mindstone-stack && docker compose up -d gateway`; a variable exported in your shell doesn't reach the container. Without Ollama on this machine, `--with-ollama` (step A1) is the simplest source for memory.
 - **Your Azure OpenAI endpoint** or **your enterprise gateway**, when one is registered as a model provider: it uses that endpoint's saved address and key, and you type the name of its embedding model or deployment.
@@ -866,7 +865,7 @@ Memory features currently include:
 
 On owner turns in the Console (the pi-session route), the agent also has two memory tools: `mindstone_memory_search` (by words, with `since`/`until` dates such as "last week" or ISO dates, `kind` of conversation, journal or memory, and a `limit`; with only a date filter it lists that period, newest first) and `mindstone_memory_read`. They search what the owner's auto-recall searches, no more, and work whether or not automatic recall is on (not with `routing.pi.noExtensions`). Results carry a date and a conversation id, and say when results were left out. Non-owner, tenant and scoped turns, and agents delegated from them, don't get them.
 
-Search currently covers the newest 5,000 indexed chunks; a full index over everything (full-text plus vectors) is in progress (#317). Native sqlite-vec nearest-neighbor search is planned when the extension is available and packaged. Until then, MindStone-Agent reports the active backend as `js-cosine` or `lexical` (sqlite-vec is not loaded yet; #317).
+Search covers the whole index (#317): words through SQLite's full-text index (FTS5) and meaning through the stored vectors, ranked with sqlite-vec's distance function after the scope and date filters, so nothing is cut off by a row window. sqlite-vec is an optional dependency; without it (or with FTS5 missing) the same search runs in JavaScript, more slowly. `mindstone memory status` reports the vector backend as `sqlite-vec`, `js-cosine` or `lexical`. `mindstone memory rebuild` rebuilds the index from the memory files and transcripts, and `mindstone doctor` counts anything not indexed.
 
 ## Context management
 

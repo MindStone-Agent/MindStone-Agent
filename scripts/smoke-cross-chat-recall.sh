@@ -5,13 +5,14 @@
 #   - chat 1 plants a fact; a new chat 2 gets it through recall, and the
 #     gateway transcript's recall event points at chat 1
 #   - a Console user's chat is never indexed into the owner's recall
-#   - with recall off, the fact doesn't carry over (control)
+#   - with recall off, the fact doesn't carry over (control), and the chat is
+#     still indexed and embedded, for the memory search tool (#317)
 #   - an embedder that fails for a turn doesn't fail the reply, and the
 #     missed turn is recalled in the very next chat
 #   - a Console user's /v1/responses items (any role) never reach the owner
 #   - a tenant App Engine run never recalls the owner's chats
 #   - credentials are masked before indexing; knowledge bases are still
-#     searched once the index exists; nothing is indexed with recall off
+#     searched once the index exists
 # Binds gateway port base+31 and an embedding stub on base+32; serialize per
 # smoke protocol. Synthetic secrets only.
 set -euo pipefail
@@ -316,7 +317,8 @@ TS
 chat admin smoke-admin conv-kb "Which keycard opens the north loading gate?"
 prompt_has conv-kb 'KBFACT-3310' || { echo "a knowledge base stopped being recalled once the index existed" >&2; exit 1; }
 
-# --- 7. With recall off, the fact doesn't carry over, and chats aren't indexed (turning it off needs no permission).
+# --- 7. With recall off, the fact doesn't carry over (turning it off needs no permission). The chat is
+#     still indexed and embedded (#317): recall off means nothing is put in the prompt, not that nothing is kept.
 code="$(patch memory '{"autoRecall":false}')"
 [[ "${code}" == 200 ]] || { echo "turning recall off should work without the permission: ${code} $(cat "${BODY}")" >&2; exit 1; }
 chat admin smoke-admin conv-off "What is my dog's name? Also, my cat is OFFCAT-6612."
@@ -326,7 +328,8 @@ DB="${DATA}/vectors/memory.sqlite" node -e '
 const { DatabaseSync } = require("node:sqlite");
 const db = new DatabaseSync(process.env.DB);
 const texts = db.prepare("SELECT text FROM memory_chunks").all().map((row) => row.text).join(" ");
-if (texts.includes("OFFCAT-6612")) { console.error("a chat was indexed with recall off"); process.exit(1); }
+const off = db.prepare("SELECT count(*) AS n FROM memory_chunks WHERE text LIKE ? AND embedding_json IS NOT NULL").get("%OFFCAT-6612%").n;
+if (!off) { console.error("with recall off, the chat was not indexed and embedded (#317)"); process.exit(1); }
 if (!texts.includes("purple-otter-canyon")) { console.error("control: earlier chats should still be in the index"); process.exit(1); }
 '
 

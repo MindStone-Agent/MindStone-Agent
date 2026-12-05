@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex } from "../memory/index.js";
+import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, sqliteMemoryIndexCoverage } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
@@ -317,6 +317,26 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         "SQLite memory index has chunks",
         `${sqliteMemoryStats.sources} sources, ${sqliteMemoryStats.chunks} chunks, ${sqliteMemoryStats.embeddedChunks} embedded`,
       );
+      // Every memory file and transcript indexed (#317): counts per kind, never a path or a name.
+      const coverage = sqliteMemoryIndexCoverage({ config, paths });
+      if (coverage.error) {
+        // Generic: the error can name a private file or folder (#317 review), and this check reports counts only.
+        check(checks, "warn", "memory.sqlite.coverage", "Every memory file and transcript is indexed", "could not be checked: the memory index or the memory files and transcripts could not be read");
+      } else {
+        const gaps = coverage.memoryFiles.notIndexed + coverage.memoryFiles.changed + coverage.transcripts.notIndexed + coverage.transcripts.changed + coverage.searchIndex.missing + coverage.searchIndex.orphaned;
+        check(
+          checks,
+          gaps > 0 ? "warn" : "pass",
+          "memory.sqlite.coverage",
+          "Every memory file and transcript is indexed",
+          [
+            `memory files: ${coverage.memoryFiles.notIndexed} not indexed, ${coverage.memoryFiles.changed} changed since indexed (of ${coverage.memoryFiles.total})`,
+            `transcript entries: ${coverage.transcripts.notIndexed} not indexed, ${coverage.transcripts.changed} changed since indexed (of ${coverage.transcripts.total})`,
+            `search index: ${coverage.searchIndex.missing} chunks missing, ${coverage.searchIndex.orphaned} left over (of ${coverage.searchIndex.chunks})`,
+            ...(gaps > 0 ? ["run mindstone memory rebuild (or the next turn indexes changed memory files)"] : []),
+          ].join("; "),
+        );
+      }
       const maintenance = maintainSqliteMemoryIndex({
         paths,
         dryRun: true,
