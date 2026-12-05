@@ -33,7 +33,7 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
-import { PiSessionModelCallFailedError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
@@ -498,6 +498,24 @@ function modelCallFailed(body: unknown): boolean {
   return (body as { code?: unknown } | undefined)?.code === MODEL_CALL_FAILED_CODE;
 }
 
+/** The `reason` of such a failed route when the model finished and wrote nothing (PiSessionModelNoTextError, #260). */
+const MODEL_NO_TEXT_REASON = "no_text";
+
+function modelReturnedNoText(body: unknown): boolean {
+  return modelCallFailed(body) && (body as { reason?: unknown }).reason === MODEL_NO_TEXT_REASON;
+}
+
+/** True when a model's result has no text a reply could be made of. (No provider returns `content`; a reply is its text.) */
+function resultIsEmpty(result: { text?: string }): boolean {
+  return !result.text?.trim();
+}
+
+/** The stop reason of a result whose `raw` is the model's message (the `pi` routing mode), when it gives one. */
+function resultStopReason(result: { raw?: unknown }): string | undefined {
+  const stopReason = (result.raw as { stopReason?: unknown } | null | undefined)?.stopReason;
+  return typeof stopReason === "string" ? stopReason : undefined;
+}
+
 /**
  * What a client is told when a routed turn failed. A model that never answered
  * is said as that (#147): the owner is told what the provider said, with
@@ -518,7 +536,8 @@ function routingFailureMessage(body: unknown, audience: RouteAudience): string {
 function failureBodyForAudience(body: unknown, audience: RouteAudience): Record<string, unknown> {
   const record = body as Record<string, unknown>;
   if (audience === "owner") return record;
-  const { entry: _entry, ...rest } = record;
+  // `reason` (no_text, #260) says what kind of failure it was: the owner's, like the failure's own text.
+  const { entry: _entry, reason: _reason, ...rest } = record;
   return { ...rest, error: routingFailureMessage(body, audience) };
 }
 
@@ -2388,6 +2407,12 @@ async function runConfiguredRouteUncounted(input: {
       },
     });
 
+    // A model that finished and returned nothing gave no answer (#260): a failed turn, as when its call
+    // failed (#147), so nothing empty is stored. The Pi session decides for itself (it knows a turn
+    // that called a tool from one that called none); this is every other provider.
+    // (A run that was stopped is not this: whatever it returns, its model was not left to finish.)
+    if (provider.id !== "pi-session" && !run.abortController.signal.aborted && resultIsEmpty(route.result)) throw new PiSessionModelNoTextError(resultStopReason(route.result));
+
     // The persona that should answer didn't load: said, as in a CLI chat,
     // and the turn ran with no skills and no KBs (#142 review).
     if (personaResult.error) {
@@ -2704,7 +2729,8 @@ async function runConfiguredRouteUncounted(input: {
       runId: run.id,
       metadata: { event: "routing_failed", provider: provider.id, model: model.id, ...(input.scope ? { scope: input.scope } : {}) },
     });
-    return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, ...(modelFailed ? { code: MODEL_CALL_FAILED_CODE } : {}), entry } };
+    const noText = error instanceof PiSessionModelNoTextError;
+    return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, ...(modelFailed ? { code: MODEL_CALL_FAILED_CODE } : {}), ...(noText ? { reason: MODEL_NO_TEXT_REASON } : {}), entry } };
   }
 }
 
@@ -7650,10 +7676,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
-    if (live && routed.routed && endedOnFailure) {
+    if (live && routed.routed && (endedOnFailure || modelReturnedNoText(routed.body))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
       // broke off: what was shown is not the whole answer, and when nothing was shown the line alone
-      // says why the reply is empty.
+      // says why the reply is empty. The same line when the model finished and wrote nothing (#260).
       failStream(routed.status === 200 ? undefined : routed.body);
       return;
     }
@@ -8077,6 +8103,15 @@ async function handleConnectorInbound(params: {
       recordFailure("an inbound message was not answered: no model provider is configured");
       if (!answerEveryTrigger) return;
       replyText = noAnswer("no model provider is configured");
+    } else if (modelReturnedNoText(routed.body)) {
+      // The model finished and wrote nothing (#260): no reply was stored, and the sender gets what a
+      // turn with no text always got here: nothing, or the fixed reply of a connector that always answers.
+      if (!answerEveryTrigger) {
+        process.stderr.write(`[mindstone-gateway] connector ${connectorId}: the turn for message ${message.messageId ?? "(no id)"} ended with no text; nothing posted\n`);
+        recordFailure("a turn for an inbound message ended with no text; nothing was posted");
+        return;
+      }
+      replyText = noAnswer("no final text");
     } else if (routed.status !== 200) {
       // A failed run's text is an internal error, never a reply: it goes to the
       // runtime status (and the transcript already holds routing_failed), not

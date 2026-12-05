@@ -846,6 +846,24 @@ if grep -q 'not available' "${OUTBOX}"; then
   echo "a run error was posted into a chat" >&2
   exit 1
 fi
+# The turn whose model returned only whitespace (#260) is a failed turn: no assistant entry is stored
+# for it, the transcript holds the failure, and the sender gets what a turn with no text always got: nothing.
+grep -q 'the turn for message s1 ended with no text; nothing posted' "${TEMP_RUNTIME}/gateway.log" || { echo "a turn whose model returned no text was not logged as ended with no text" >&2; tail -30 "${TEMP_RUNTIME}/gateway.log" >&2; exit 1; }
+TEMP_RUNTIME="${TEMP_RUNTIME}" node -e '
+const fs = require("fs"), path = require("path");
+const files = []; const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".jsonl")) files.push(p); } };
+walk(process.env.TEMP_RUNTIME);
+let failed = 0, answered = 0; const empty = [];
+for (const file of files) for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+  if (!line.trim()) continue; let e; try { e = JSON.parse(line); } catch { continue; }
+  if (e.role === "assistant" && typeof e.text === "string" && !e.text.trim()) empty.push(file);
+  if (e.role === "assistant" && typeof e.text === "string" && e.text.includes("Mock response")) answered += 1;
+  if (e.role === "event" && e.metadata && e.metadata.event === "routing_failed" && e.text === "the model returned no text") failed += 1;
+}
+if (empty.length) { console.error("an empty assistant reply was stored in " + empty.join(", ")); process.exit(1); }
+if (failed !== 1) { console.error(failed + " failures recorded for the one turn whose model returned no text"); process.exit(1); }
+if (answered < 1) { console.error("control: the answered turn has no stored reply, so the check above proves nothing"); process.exit(1); }
+' || exit 1
 # A reply the queue refuses is retried and still sent, and the failure is logged (#77 review round 2).
 chmod 000 "${SPOOL_DIR}/queue.json"
 printf '%s\n' '{"messageId":"r1","text":"hello again","senderId":"clint","chatId":"dm-clint","chatType":"direct"}' >> "${INBOX}"
