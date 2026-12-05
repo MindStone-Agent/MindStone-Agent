@@ -222,12 +222,12 @@ require("http").createServer((req, res) => {
       return;
     }
     // A model that finishes with no text (#303): empty, blank, reasoning only, or cut off at its token limit.
-    const silent = /^\/(empty|blank|think|cut)\/v1\/chat\/completions$/.exec(req.url);
+    const silent = /^\/(empty|blank|think|cut|longthink)\/v1\/chat\/completions$/.exec(req.url);
     if (silent) {
-      const delta = { empty: { content: "" }, blank: { content: "  \n " }, think: { reasoning_content: "thinking it over" }, cut: { content: "" } }[silent[1]];
+      const delta = { empty: { content: "" }, blank: { content: "  \n " }, think: { reasoning_content: "thinking it over" }, cut: { content: "" }, longthink: { reasoning_content: "still thinking" } }[silent[1]];
       sse(res, [
         { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] },
-        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: {}, finish_reason: silent[1] === "cut" ? "length" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } },
+        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: {}, finish_reason: silent[1] === "cut" || silent[1] === "longthink" ? "length" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } },
       ]);
       return;
     }
@@ -302,7 +302,7 @@ expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing the g
 [[ "$(jsonv "${BODY}" 'j.ok+" "+j.reply')" == "true ready" ]] || { echo "the gateway test: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"url":"/v1/chat/completions","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB-KEY-6610"' "${STUB_LOG}" || { echo "the chat should send the key and headers" >&2; exit 1; }
 # A model that answers with no text fails the Test, in the words a chat uses (#303, #260).
-for silent in empty:"the model returned no text" blank:"the model returned no text" think:"the model returned no text" cut:"the model returned no text (stop reason: length)"; do
+for silent in empty:"the model returned no text" blank:"the model returned no text" think:"the model returned no text" cut:"the model returned no text (stop reason: length)" longthink:"the model was still reasoning when the test's 1,024-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own"; do
   path="${silent%%:*}" want="${silent#*:}"
   expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${STUB}"'/'"${path}"'/v1","secret":"az.key","models":["corp-large"]}')" 200 "registering a gateway whose model returns no text (${path})"
   expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing a model that returns no text (${path})"

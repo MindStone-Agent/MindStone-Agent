@@ -361,7 +361,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         tools: [],
       }, {
         signal: controller.signal,
-        maxTokens: 64,
+        // Room for a reasoning model to think before it answers: its reasoning counts against this (#303 review).
+        maxTokens: 1024,
       });
       const latencyMs = Date.now() - started;
       const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
@@ -371,8 +372,18 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       }
       const reply = textFromAssistantMessage(assistant).trim();
       // A model that finished and wrote no text (an empty or blank reply, or
-      // reasoning only) can't answer a chat: the Test fails in chat's words (#260, #303).
-      if (!reply) return { ok: false, model: id, error: new PiSessionModelNoTextError(typeof record.stopReason === "string" ? record.stopReason : undefined).message, latencyMs };
+      // reasoning only) gave no answer: the Test fails in chat's words (#260, #303). Two cases say
+      // more: a model that reasoned until the Test's token limit, and one that called a tool.
+      if (!reply) {
+        const content = (assistant as { content?: unknown } | undefined)?.content;
+        const reasoned = Array.isArray(content) && content.some((part) => (part as { type?: unknown } | null)?.type === "thinking");
+        const error = record.stopReason === "length" && reasoned
+          ? "the model was still reasoning when the test's 1,024-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own"
+          : record.stopReason === "toolUse"
+            ? "the model called a tool instead of answering"
+            : new PiSessionModelNoTextError(typeof record.stopReason === "string" ? record.stopReason : undefined).message;
+        return { ok: false, model: id, error, latencyMs };
+      }
       return { ok: true, model: id, reply: redact(reply).slice(0, 200), latencyMs };
     } catch (error) {
       return { ok: false, model: id, error: controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : redact(error instanceof Error ? error.message : String(error)), latencyMs: Date.now() - started };
