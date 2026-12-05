@@ -84,6 +84,8 @@ is("2: a name mixing Latin and Cyrillic letters is flagged", lookalike.proposals
 const { mixedScripts } = await import("./packages/mindstone-core/dist/index.js");
 is("2: two scripts the table doesn't name still count as a mix", Boolean(mixedScripts("ሀበ-தமி.com")) && Boolean(mixedScripts("ⴰⵣ-ሀ.com")), true);
 is("2: a hyphen and digits don't make a mix", mixedScripts("pypi-2.org"), undefined);
+is("2: two scripts the table doesn't list at all (Javanese and Balinese) count as a mix", Boolean(mixedScripts("ꦄᬅ.com")), true);
+is("2: ... one unlisted script alone doesn't", mixedScripts("ꦄꦆ.com"), undefined);
 store.decide(lookalike.proposals[0].id, { status: "rejected", decidedBy: "smoke", now: new Date().toISOString() });
 const japanese = discipline(one("xn--v8j0cwa6gy22xv2ya.jp"), { allowNetwork: true, egressAllowed: () => [] });
 is("2: Japanese (Han with kana) isn't flagged", [japanese.proposals.length, japanese.proposals[0]?.summary.includes("Careful")], [1, false]);
