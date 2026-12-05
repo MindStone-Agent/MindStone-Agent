@@ -7,6 +7,8 @@
 #      is told the description; a vision model that can't read images is said to have failed.
 #   4. Links, other types and images past the fourth are not read, each with its reason.
 #   5. Every form of the image note compares the same; the transcript holds no image data.
+#   6. A regenerate after an image turn, and of the image turn, is taken back, for a model that reads
+#      images and for a described image.
 # Binds gateway port base+37; stubs pick free ports. Synthetic keys only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,11 +86,14 @@ const config = (defaultModel, visionModel = "") => {
   else delete c.routing.visionModel;
   fs.writeFileSync(p, JSON.stringify(c, null, 2));
 };
-async function chat(conversation, content) {
+async function chat(conversation, content, options = {}) {
+  const headers = { authorization: "Bearer vision-smoke-token", "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": conversation };
+  // As the Console sends a turn: the whole conversation, and the parent its client gave the user message.
+  if (options.parent) Object.assign(headers, { "x-mindstone-history": "full", "x-mindstone-parent-message-id": options.parent });
   const res = await fetch(`${base}/v1/chat/completions`, {
     method: "POST",
-    headers: { authorization: "Bearer vision-smoke-token", "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": conversation },
-    body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content }] }),
+    headers,
+    body: JSON.stringify({ model: "mindstone/default", messages: options.messages ?? [{ role: "user", content }] }),
   });
   const body = await res.json().catch(() => ({}));
   if (res.status !== 200) fail(`${conversation}: status ${res.status} ${JSON.stringify(body).slice(0, 300)}`);
@@ -172,6 +177,30 @@ for (const words of ["not read: it was sent as a link, and only images sent in t
 if ((text4.match(/described it: SEER-SAW/g) ?? []).length !== 4) fail("4: expected 4 descriptions in the message");
 if (text4.indexOf("sent as a link") > text4.indexOf("image/bmp")) fail("4: the notes are not in the images' order");
 
+// 6. Regenerate and edit, as the Console sends them (earlier turns as text alone, #284): taken back.
+const ROOT = "00000000-0000-0000-0000-000000000000";
+const takenBack = () => (fs.readFileSync(`${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`, "utf8").match(/conversation taken back/g) ?? []).length;
+for (const [label, defaultModel, visionModel] of [["a model that reads images", "seer/stub-model", ""], ["a described image", "plain/stub-model", "seer/stub-model"]]) {
+  config(defaultModel, visionModel);
+  const conv = `v6-${defaultModel}`;
+  const imageTurn = { role: "user", content: [{ type: "text", text: "What is in this one?" }, png()] };
+  const a1 = { role: "assistant", content: await chat(conv, null, { parent: ROOT, messages: [imageTurn] }) };
+  const q2 = { role: "user", content: "And the second question?" };
+  const asText = { role: "user", content: "What is in this one?" };
+  await chat(conv, null, { parent: "m1", messages: [asText, a1, q2] });
+  let before = takenBack();
+  await chat(conv, null, { parent: "m1", messages: [asText, a1, q2] });
+  if (takenBack() !== before + 1) fail(`6: ${label}: a regenerate after the image turn was not taken back`);
+  // The image turn itself, sent again with its image (a regenerate of its reply).
+  before = takenBack();
+  await chat(conv, null, { parent: ROOT, messages: [imageTurn] });
+  if (takenBack() !== before + 1) fail(`6: ${label}: a regenerate of the image turn was not taken back`);
+  const lastRequest = defaultModel.startsWith("seer") ? seen.seer().at(-1) : seen.plain().at(-1);
+  const sent = userMessages(lastRequest);
+  if (sent.filter((m) => m.text.includes("What is in this one?")).length !== 1) fail(`6: ${label}: the image turn is in the model's request more than once`);
+  if (sent.some((m) => m.text.includes("And the second question?"))) fail(`6: ${label}: the taken-back turn is still in the model's request`);
+}
+
 // 5. Every note form compares the same as the stored one; the transcript holds no image data.
 const { conversationTextHash } = await import(`${process.cwd()}/packages/mindstone-gateway/dist/console-conversation-path.js`);
 const notes = await import(`${process.cwd()}/packages/mindstone-gateway/dist/turn-images.js`);
@@ -185,4 +214,4 @@ if (!transcripts.includes("[An image was attached here.]")) fail("5: control: no
 if (transcripts.includes(PNG.slice(0, 30))) fail("5: a transcript holds an image's data");
 console.log("vision checks passed");
 JS
-echo "PASS: a model that reads images gets the image and not again on the next turn; one that can't is told so and where to set a vision model; a vision model's description is passed on, and its failures are said; links, other types and images past the fourth are not read, each with its reason; every note form compares the same; the transcript holds no image data"
+echo "PASS: a model that reads images gets the image and not again on the next turn; one that can't is told so and where to set a vision model; a vision model's description is passed on, and its failures are said; links, other types and images past the fourth are not read, each with its reason; a regenerate after or of an image turn is taken back; every note form compares the same; the transcript holds no image data"
