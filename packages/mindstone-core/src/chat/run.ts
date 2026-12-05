@@ -70,6 +70,12 @@ export type MindStoneChatTurnInput = {
    * handoff. Scoped recall is unaffected. Defaults to true.
    */
   ownerContext?: boolean;
+  /**
+   * The line the reply ends with when the turn put something up for approval
+   * (`applyActionProposalDiscipline`'s `approvalsNote`): the caller's surface
+   * says where to decide it. Used only on an owner turn; none by default.
+   */
+  approvalsNote?: string;
   /** Recall filter override when the memory scope is broader than the full run scope (defaults to `scope`). */
   recallScope?: Record<string, string>;
   /** Deterministic request-level routing: forced persona wins over workflow decisions and config rules; forced workflow bypasses selection. */
@@ -748,6 +754,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     allowPersona: ownerContext,
     allowSkill: ownerContext,
     componentCatalog: () => personaComponentCatalogFromConfig(input.config),
+    approvalsNote: ownerContext ? input.approvalsNote : undefined,
   });
   events.push(...extracted.events);
 

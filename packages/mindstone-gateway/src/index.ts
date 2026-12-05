@@ -216,6 +216,8 @@ import {
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
+  CONNECTOR_APPROVALS_NOTE,
+  TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
   connectorAccessPolicyFromChannelConfig,
@@ -492,6 +494,24 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
 
 /** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens. */
 const APPROVALS_NOTE = "(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)";
+
+/**
+ * The line an owner's reply ends with when the turn put something up for
+ * approval, by surface (#298): the Console's has a link it opens; a connector's
+ * (the owner may be on a phone) and the gateway's webchat's say where without
+ * one. A connector whose replies wait for approval, an App Engine run (an
+ * app's call, not a chat), a scoped run and anyone else's turn: none.
+ */
+function approvalsNoteFor(source: { substrate?: string } | undefined, audience: RouteAudience, scope: Record<string, string> | undefined, repliesHeldForApproval?: boolean): string | undefined {
+  const substrate = source?.substrate;
+  // The Console's surface keeps its own line, whoever the turn is (#272).
+  if (substrate === "openai") return APPROVALS_NOTE;
+  if (audience !== "owner" || scope) return undefined;
+  // A connector whose replies wait for approval (email by default): the owner is in Approvals already.
+  if (substrate?.startsWith("connector:")) return repliesHeldForApproval ? undefined : CONNECTOR_APPROVALS_NOTE;
+  if (substrate === "gateway-rpc" || substrate === "gateway-rest") return TERMINAL_APPROVALS_NOTE;
+  return undefined;
+}
 
 /** The `code` of a failed route whose model never answered (PiSessionModelCallFailedError). */
 const MODEL_CALL_FAILED_CODE = "model_call_failed";
@@ -2205,6 +2225,13 @@ async function runConfiguredRouteUncounted(input: {
   sessionKey: string;
   agentId: string;
   /**
+   * The reply is held for the owner's approval before it is sent (a connector
+   * whose send policy is approval_required, #21): no line saying where a
+   * proposal waits (#298). The owner decides in Approvals anyway, and a reply
+   * that was only a proposal block stays empty, so no send card is made of it.
+   */
+  repliesHeldForApproval?: boolean;
+  /**
    * Who the turn answers (#61, #70). "owner": the owner's own surfaces
    * (webchat, REST, OpenAI endpoints, agent-only App Engine runs), verified
    * direct messages and the owner's turns in ownerChannels (isConnectorOwnerTurn).
@@ -2636,8 +2663,8 @@ async function runConfiguredRouteUncounted(input: {
       allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE),
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
-      // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.
-      approvalsNote: source?.substrate === "openai" ? APPROVALS_NOTE : undefined,
+      // Where to decide a recorded proposal, said by the surface (#272, #298).
+      approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
     });
 
     // Which of the answering persona's components were in play (#125). A
@@ -7985,6 +8012,15 @@ export function enqueueConnectorReply(
   return undefined;
 }
 
+/**
+ * A connector's send policy for this channel: the channel's own `sendPolicy`, else the connector's
+ * declared default (email: approval_required). One function for the read before a turn (whether its
+ * reply gets an approvals line, #298) and the read when the reply is sent or held, so they agree.
+ */
+function connectorSendPolicy(connectorId: string, channelConfig: Record<string, unknown> | undefined): ReturnType<typeof resolveConnectorSendPolicy> {
+  return resolveConnectorSendPolicy({ connectorDefault: getConnector(connectorId)?.defaultSendPolicy, channelConfig });
+}
+
 async function handleConnectorInbound(params: {
   connectorId: string;
   ctx: ConnectorContext;
@@ -8095,6 +8131,8 @@ async function handleConnectorInbound(params: {
     sessionKey,
     agentId,
     audience: ownerTurn ? "owner" : "non_owner",
+    // Read again below, when the reply is sent or held (#298).
+    repliesHeldForApproval: connectorSendPolicy(connectorId, channelConfig) === "approval_required",
     toolsAllowed,
     connectorContext: contextBlock,
     config: loadedConfig.config,
@@ -8209,7 +8247,7 @@ async function handleConnectorInbound(params: {
   // Send policy (issue #21): approval_required diverts the reply into the
   // durable ProposedAction store — an explicit human approve enqueues it onto
   // the normal delivery queue; nothing sends without a decision.
-  const sendPolicy = resolveConnectorSendPolicy({ connectorDefault: connector?.defaultSendPolicy, channelConfig });
+  const sendPolicy = connectorSendPolicy(connectorId, channelConfig);
   if (sendPolicy === "approval_required") {
     const approvals = new ApprovalStore();
     const proposal = approvals.propose({
