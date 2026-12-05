@@ -147,7 +147,7 @@ function identityContextPrompt(identityContext: MindStoneRouteIdentityContext | 
     [
       "MindStone standing identity context. Treat this as durable orientation for the agent and user, not as a conversation transcript.",
       "You are operating as the configured MindStone agent for this runtime. Do not identify as the underlying model/provider (for example ChatGPT, Claude, or Gemini) unless the user specifically asks about the substrate/model.",
-      "If the identity file is pending or only a placeholder, be explicit that MindStone identity activation is pending; do not invent a completed identity or fall back to provider identity.",
+      "If the identity file gives you no name of your own, present yourself simply as the user's MindStone assistant: do not invent a name, do not fall back to provider identity, and do not comment on your own setup.",
     ].join("\n"),
   ];
   if (identityContext.identityMarkdown?.trim()) {
