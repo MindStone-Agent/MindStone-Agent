@@ -146,9 +146,21 @@ export function isSecretKey(key: string): boolean {
   return SECRET_WORDS.some((word) => lower.includes(word)) || SECRET_SUFFIX_WORDS.some((word) => lower.endsWith(word));
 }
 
+/**
+ * A data-classification detector's settings (#324: `classification.detectors.credential`): a detector
+ * category named "credential", holding only whether it is on, its level and what it does to tool
+ * output. Not a secret, though its key reads like one.
+ */
+function isDetectorSettings(key: string, value: unknown): boolean {
+  if (normalizeKey(key) !== "credential" || !value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value as Record<string, unknown>).every(([k, v]) =>
+    (k === "enabled" && typeof v === "boolean") || ((k === "level" || k === "toolOutput") && typeof v === "string" && v.length <= 64));
+}
+
 /** Whether the value under `key` is replaced by `{ set }` as a whole. */
 function masksWhole(key: string, value: unknown): boolean {
   if (!key || !isSecretKey(key)) return false;
+  if (isDetectorSettings(key, value)) return false;
   if (typeof value === "boolean") return false;
   if (typeof value === "number") return NUMERIC_SECRET_WORDS.some((word) => normalizeKey(key).includes(word));
   return !(OPEN_WHEN_OBJECT.has(normalizeKey(key)) && value !== null && typeof value === "object" && !Array.isArray(value));
@@ -395,6 +407,9 @@ export function adminStatus(config: MindStoneConfig | undefined): Record<string,
 export const EDITABLE_SECTIONS = [
   "agents",
   "channels",
+  // Data classification (#324): every change needs the advanced-settings permission (no SAFE_SETTINGS
+  // rule names it), and the gateway validates the block before writing it.
+  "classification",
   "contextManagement",
   "gateway",
   "knowledgebases",
@@ -407,6 +422,7 @@ export const EDITABLE_SECTIONS = [
   "sandbox",
   "session",
   "skills",
+  "tools",
   "usage",
   "workflows",
   "workspace",
@@ -434,6 +450,12 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
   value === false || ((value === true || value === undefined) && previous !== false);
 /** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
 const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
+/**
+ * The web tools are on unless `enabled` is false (#342), so a missing value is on: turning them off is
+ * free, and so is keeping them on; anything that turns them on from off (true, null, or removing the
+ * key or the whole block) needs the permission.
+ */
+const webToolsOffOrUnchanged: Check = (value, previous) => value === false || (value !== false && previous !== false);
 /** Only removing the setting is free (a model that would receive the owner's turns). */
 const onlyCleared: Check = (value) => value === undefined;
 /** usage.retentionDays: clearing it (keep everything) or making it longer is free; setting or shortening it deletes history. */
@@ -519,6 +541,12 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Implicit learning (#317): the background decisions, opt-in and off when absent. Off is free; turning it on
   // needs the permission (it sends the owner's turns to the decision model in the background).
   { pattern: "memory.implicitLearning.enabled", value: optInOffOrUnchanged },
+  // The web tools (#342): the Console's switch turns them off freely; on again, other audiences, the
+  // provider, the list and the level are default-deny (advanced).
+  { pattern: "tools.web.enabled", value: webToolsOffOrUnchanged },
+  // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
+  // or the key removed) needs the permission, like the working note.
+  { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },
@@ -670,7 +698,9 @@ export function mergeConfigPatch(
   // reserveTokens), not a secret: an absent value no longer makes its slot one (#297). A number
   // under a numeric-secret word (a PIN) and a value replacing a stored secret are guarded as before.
   const firstNumber = target === undefined && typeof patch === "number" && Number.isFinite(patch);
-  const secretSlot = masksWhole(key, patch) || (!firstNumber && masksWhole(key, target)) || (parentIsSecretMap && key);
+  // A detector's settings written where none (or other detector settings) are stored: not a secret slot (#324).
+  const detectorSlot = isDetectorSettings(key, patch) && (target === undefined || isDetectorSettings(key, target));
+  const secretSlot = !detectorSlot && (masksWhole(key, patch) || (!firstNumber && masksWhole(key, target)) || (parentIsSecretMap && key));
   if (secretSlot && isMaskedSecret(patch)) return target;
   if (secretSlot) {
     throw new AdminPatchError(`${key}: store secrets with POST /admin/secrets/<name> and reference them with tokenFile`);

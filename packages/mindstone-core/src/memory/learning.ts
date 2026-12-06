@@ -358,8 +358,14 @@ export type LearnedMemoryWrite = {
   turnIds: string[];
   runId?: string;
   agentId?: string;
-  decisionModel: string;
-  writerModel: string;
+  /** The decision and writer models (implicit learning). Absent for a memory the agent saved with its own tool. */
+  decisionModel?: string;
+  writerModel?: string;
+  /**
+   * `agent_save` (#342 PR B): the agent saved it with `memory_save`, from the owner's own words in the turn. No
+   * model decided or wrote it; the text is the owner's verbatim quote. Absent: implicit learning.
+   */
+  source?: "agent_save";
   now?: Date;
 };
 
@@ -395,8 +401,9 @@ export function writeLearnedMemory(input: LearnedMemoryWrite): { id: string; fil
     `turn_ids: ${frontmatterValue(input.turnIds.join(", "))}`,
     `source_message_ids: ${frontmatterValue(decision.source_message_ids.join(", "))}`,
     `why: ${frontmatterValue(JSON.stringify(why), 2000)}`,
-    `decision_model: ${frontmatterValue(input.decisionModel, 200)}`,
-    `writer_model: ${frontmatterValue(input.writerModel, 200)}`,
+    ...(input.source ? [`source: ${input.source}`] : []),
+    ...(input.decisionModel !== undefined ? [`decision_model: ${frontmatterValue(input.decisionModel, 200)}`] : []),
+    ...(input.writerModel !== undefined ? [`writer_model: ${frontmatterValue(input.writerModel, 200)}`] : []),
     "---",
     "",
     text,
@@ -417,6 +424,8 @@ export type LearnedMemoryItem = {
   excerpt: string;
   created: string | null;
   conversationId: string | null;
+  /** `agent_save` when the agent saved it with its own tool (#342 PR B); `learned` when implicit learning kept it. */
+  source: "agent_save" | "learned";
 };
 
 function readLearnedFile(file: string, id: string): LearnedMemoryItem | undefined {
@@ -434,6 +443,7 @@ function readLearnedFile(file: string, id: string): LearnedMemoryItem | undefine
       excerpt: excerpt.length > 200 ? `${excerpt.slice(0, 200)}...` : excerpt,
       created: parsed.frontmatter.created ?? null,
       conversationId: parsed.frontmatter.conversation ?? null,
+      source: parsed.frontmatter.source === "agent_save" ? "agent_save" : "learned",
     };
   } catch {
     return undefined;
@@ -448,17 +458,8 @@ function numericDirs(dir: string, digits: number): string[] {
   }
 }
 
-export const LEARNED_LIST_DEFAULT_LIMIT = 20;
-export const LEARNED_LIST_MAX_LIMIT = 100;
-
-/**
- * Learned memories still in memory (not undone), newest first, `limit` a page. `before` is the last
- * id of the previous page; `next` is given when more remain. Only files named by a valid id and
- * marked `learned: true` are listed.
- */
-export function listLearnedMemories(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; limit?: number; before?: string }): { items: LearnedMemoryItem[]; next?: string } {
-  const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
-  const limit = Math.min(Math.max(1, Math.floor(options.limit ?? LEARNED_LIST_DEFAULT_LIMIT)), LEARNED_LIST_MAX_LIMIT);
+/** The ids of the learned memories still in memory (not undone), newest first. */
+function learnedMemoryIds(root: string): string[] {
   const ids: string[] = [];
   for (const year of numericDirs(root, 4)) {
     for (const month of numericDirs(join(root, year), 2)) {
@@ -477,6 +478,43 @@ export function listLearnedMemories(options: { config: MindStoneConfig | undefin
   }
   // The id starts with its UTC time, so it sorts by creation; ties fall to the random part.
   ids.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  return ids;
+}
+
+/**
+ * The id and kind of a learned memory still in memory whose text is exactly `text` (after the same cleaning a write
+ * applies), or undefined (#342 PR B: the agent's own saves are deduplicated by exact text, as the working note's
+ * items are). Only plain files marked `learned: true` count; an undone memory doesn't.
+ */
+export function findLearnedMemoryByText(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; text: string }): { id: string; kind: string } | undefined {
+  const wanted = cleanLearnedMemoryText(options.text);
+  if (!wanted) return undefined;
+  const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
+  for (const id of learnedMemoryIds(root)) {
+    const file = join(root, relativeFileFor(id));
+    try {
+      if (!lstatSync(file).isFile()) continue;
+      const parsed = parseMarkdown(readFileSync(file, "utf-8"));
+      if (parsed.frontmatter.learned === "true" && parsed.body.trim() === wanted) return { id, kind: parsed.frontmatter.kind ?? "unknown" };
+    } catch {
+      // Unreadable: not a match.
+    }
+  }
+  return undefined;
+}
+
+export const LEARNED_LIST_DEFAULT_LIMIT = 20;
+export const LEARNED_LIST_MAX_LIMIT = 100;
+
+/**
+ * Learned memories still in memory (not undone), newest first, `limit` a page. `before` is the last
+ * id of the previous page; `next` is given when more remain. Only files named by a valid id and
+ * marked `learned: true` are listed.
+ */
+export function listLearnedMemories(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; limit?: number; before?: string }): { items: LearnedMemoryItem[]; next?: string } {
+  const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
+  const limit = Math.min(Math.max(1, Math.floor(options.limit ?? LEARNED_LIST_DEFAULT_LIMIT)), LEARNED_LIST_MAX_LIMIT);
+  const ids = learnedMemoryIds(root);
   const items: LearnedMemoryItem[] = [];
   let next: string | undefined;
   for (const id of ids) {

@@ -93,9 +93,13 @@ export function turnImagesFromContent(content: unknown): TurnImage[] {
   return images;
 }
 
-/** Text put inside a note: no brackets, so the note stays one note (IMAGE_NOTE_PATTERN). */
+/**
+ * Text put inside a note: no brackets and no line breaks, so the note stays one note on one line and
+ * IMAGE_NOTE_PATTERN always matches it whole (#342 PR B: a line of a description that starts with ">" is never
+ * dropped on its own, leaving the rest of the note behind).
+ */
 function noteSafe(text: string, max: number): string {
-  const cleaned = text.replace(/\[/g, "(").replace(/\]/g, ")").trim();
+  const cleaned = text.replace(/\[/g, "(").replace(/\]/g, ")").replace(/[\r\n\u2028\u2029\u0085]+/g, " ").replace(/[ \t]{2,}/g, " ").trim();
   return cleaned.length > max ? `${cleaned.slice(0, max).trimEnd()}…` : cleaned;
 }
 

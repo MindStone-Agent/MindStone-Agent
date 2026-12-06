@@ -54,8 +54,8 @@ PR 2 settles these:
   classification is on.
 - **An `enabled: true` block that doesn't validate refuses every turn** until it is fixed (the doctor
   fails it too), and entries stored meanwhile are labelled at the top level. Off and invalid changes nothing.
-- **CLI chat's handoff session check applies only with classification on**, so an install without
-  the block is unchanged; the gateway has always checked.
+- **Core's chat turn replays a handoff only into the session that wrote it**, with or without the
+  block (the follow-up to PR 2), as the gateway has since #38.
 - **One turn at a time per conversation** decides and records its level (an in-process lock in the
   gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise. The lock
   doesn't span processes (CLI chat and the gateway on one session key); the last check below covers
@@ -81,8 +81,8 @@ PR 2 settles these:
     the window and give the `pi` route its own rewind of labels.
   - ~~No context-window check when CLI chat routes.~~ Done in PR 3: a CLI route target must be one
     the provider lists, and its window must take the conversation.
-  - **CLI chat's handoff session check applies only with classification on.** Owner: a small follow-up
-    PR right after this one makes it always on, with its own byte-for-byte note and test.
+  - ~~CLI chat's handoff session check applies only with classification on.~~ Done: the follow-up PR
+    makes it always on (`scripts/smoke-handoff-session.sh`).
 - ~~Known gaps until PR 3~~ (titles, summaries, the vision describer, learning and the working note,
   the route note read back on the `pi` route): closed by PR 3, below. A delegated child's task is
   labelled by detectors only; the parent's level as its floor is PR 7's.
@@ -217,6 +217,15 @@ behaviour. That keeps every PR in §9 shippable on its own.
 - **Who may edit:** every `classification.*` change needs the advanced-settings permission. That is
   the same gate as `sandbox.*` and `routing.pi.*` (`AdminPermissions.advancedSettings`, admin-api.ts),
   and each change is audited through `appendAdminAudit` (index.ts).
+  **Built (pulled forward from C1's gateway half):** `classification` is an editable section of
+  `PATCH /admin/config/<section>`, with `GET /admin/config/classification` for the block, whether it
+  is on and valid, its errors and warnings, fail-open, the levels and the doctor's lines. Every change needs
+  the advanced-settings permission, checked before the block is validated. A block that doesn't validate can't be turned on
+  (`422`, not written), so an invalid `enabled: true` is never stored from the API; an invalid block
+  that is off is stored with its problems as warnings, so a broken block can always be turned off. The detector named `credential` is shown and edited like any
+  setting (the admin API's secret masking would otherwise hide it). Not yet: refusing the removal or
+  reordering of a level that labelled content exists at (it needs the label counts the Console shows,
+  C1), and the Console screen itself (C1).
 
 ### 1.2 The label
 
@@ -402,11 +411,12 @@ Chat attachments are a third path:
   `lifecycle/auto-compact.ts`) is the session's verbatim tail, written to one install-wide file.
   - The gateway replays it only into the session that wrote it (`handoffSessionKey` check in
     `runConfiguredRouteUncounted`).
-  - **Core's CLI path doesn't check:** `runMindStoneChatTurn` (core `chat/run.ts`) replays the
-    current handoff into any owner turn. A Restricted gateway conversation's tail could reach CLI
+  - **Core's CLI path didn't check:** `runMindStoneChatTurn` (core `chat/run.ts`) replayed the
+    current handoff into any owner turn, so a Restricted gateway conversation's tail could reach CLI
     chat on any model.
-  - The fix (PR 2): core's replay gets the same session check. The handoff file records its
-    session's level, and a replay checks it like any required content.
+  - The fix: PR 2 gave core's replay the same session check with classification on, and its
+    follow-up makes it always on. The handoff file records its session's level, and a replay checks
+    it like any required content.
 
 ### 2.4 Recall carry-through
 
@@ -708,6 +718,7 @@ goes to a web or email tool"):
 | T3 | Sandbox network | egress proxy (SANDBOX.md); the gateway sees only `bash` arguments | the sandbox's ceiling (§5.4); the proxy can't see content |
 | T4 | Files out | `share_file`, MCP files (FILES.md); downloads through `GET /admin/files/<id>` (index.ts), open to any signed-in admin | level stored in meta. Above `events.excerptMaxLevel` the download is refused unless the viewer is the conversation's own user (§6.5) |
 | T5 | Approved connector sends and mutations | `approveProposedAction`: `connector_send` and `connector_mutation` cards queued to `ConnectorDeliveryQueue` on approval; the calendar connector creates and updates event bodies (connectors/calendar.ts) | the proposing turn's level, recorded on the card, against the connector's `maxLevel`, at approval and again at send |
+| T6 | Web tools: `web_search`'s query and `web_fetch`'s URL (#342 item 2) | `webToolsForTurn` (web-tools.ts): when the turn's tools are built, and in each tool's `execute` before anything is sent | `tools.web.maxLevel` (the policy's lowest level when unset): a turn above it isn't offered the tools; `execute` checks again at the live level (the ledger's, raised by the conversation's sidecar) and refuses with a `tool_egress` event (rule `tools.web.maxLevel`). A delegated child's turn isn't offered them while classification is on (its level doesn't carry the parent's until PR 7). Results are web content: they don't raise the turn's level, and detector hits in them are masked ([WEB_TOOLS.md](WEB_TOOLS.md)) |
 
 Egress checks compare a turn's level, not a payload's content. A model that paraphrases
 Confidential text into a tool argument is still caught, because the turn is Confidential. The
@@ -1168,7 +1179,7 @@ the Console repo.
 | **9. Decision model** | `CLASSIFICATION_DECISION_SCHEMA`, `parseClassificationDecision`, the `/admin/classification/propose` route, reliability counts, `ClassificationAuditQueue` | Strict validation (invalid → nothing proposed), decision model uncleared for the floor → nothing sent, backoff, reliability count from confirm events, audit raises the conversation level |
 | **9b. #317 background calls** | M11, M12 and M13 checks, the working note's level as required content, and journal frontmatter, once #317 PRs 2 to 4 are on main | Working note above clearance routes the turn; decision, writer, review and journal calls skip above clearance; the journal is labelled and capped by `memory.maxLevel` |
 | **10. Approval exceptions** | `classification_exception` approval kind, grant in the sidecar, expiry | Card holds no content; approve needs advanced settings; grant scoped to one conversation, model and level; expiry |
-| **C1–C3 (Console)** | C1 Settings → Classification (levels, model table as Clint's level → models view, outcomes, zones; the fail-open banner and the warning list of agents that would be refused); C2 upload picker with proposal and reliability, composer picker; C3 Data protection page | Console unit and e2e: picker never offers below the floor; route notice shown before the stream; the page has no conversation links; export downloads |
+| **C1–C3 (Console)** | C1 Settings → Classification (its gateway half, the editable config section, is built: §1.1) (levels, model table as Clint's level → models view, outcomes, zones; the fail-open banner and the warning list of agents that would be refused); C2 upload picker with proposal and reliability, composer picker; C3 Data protection page | Console unit and e2e: picker never offers below the floor; route notice shown before the stream; the page has no conversation links; export downloads |
 | **P1–P2 (later)** | Purview label read and map; event reporting (§8) | After verification against Microsoft Learn |
 
 **Order:**

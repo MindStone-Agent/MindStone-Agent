@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Mutation check for the agent's own saves (#342 PR B): each guard is turned off in a copy of the tree, the copy
+# is built, and scripts/smoke-agent-saves.sh must fail. A guard whose removal leaves the smoke green is reported
+# and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
+# kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and
+# vendor. Binds the smoke's port (base+86), one mutant at a time. Takes a while.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-saves-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+echo "== Agent saves mutation check =="
+
+rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
+ln -s "${PROJECT_ROOT}/vendor" "${WORK}/tree/vendor"
+mkdir -p "${WORK}/tree/node_modules"
+for entry in node_modules/* node_modules/.bin node_modules/.package-lock.json; do
+  [[ -e "${entry}" ]] || continue
+  name="$(basename "${entry}")"
+  [[ "${name}" == "@mindstone-agent" ]] && continue
+  ln -s "${PROJECT_ROOT}/${entry}" "${WORK}/tree/node_modules/${name}"
+done
+mkdir -p "${WORK}/tree/node_modules/@mindstone-agent"
+for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
+
+# --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
+build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+run_smoke() {
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-agent-saves.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^Agent saves smoke test passed.$" "${WORK}/smoke.log"
+}
+
+build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+echo "unmutated copy: smoke passes"
+
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+quote check removed (any quote is accepted)|packages/mindstone-core/src/memory/agent-saves.ts|  if (found === "absent") return { ok: false, reason: "quote_not_in_message" };|  if (found === "absent") return { ok: true, quote: wanted };
+clause boundaries removed (a fragment passes)|packages/mindstone-core/src/memory/agent-saves.ts|    if (startsClause(owner.text, owner.breaks, at) && endsClause(owner.text, owner.breaks, at + quote.length)) return "clause";|    return "clause";
+invisible characters allowed|packages/mindstone-core/src/memory/agent-saves.ts|return { ok: false, reason: "quote_invisible" };|void PERSONA_TEXT_INVISIBLE;
+attached-file text not taken out|packages/mindstone-core/src/memory/agent-saves.ts|    text = `${text.slice(0, start)}|    void `${text.slice(0, start)}
+quoted excerpts not taken out|packages/mindstone-core/src/memory/agent-saves.ts|.filter((line) => !/^\s*>/.test(line))|.filter((line) => line === line)
+an unparsable file block is parsed anyway|packages/mindstone-core/src/memory/agent-saves.ts|text.indexOf(FENCE_CLOSE, close + 1) >= 0|false
+a colon starts a clause (a label is dropped)|packages/mindstone-core/src/memory/agent-saves.ts|const CLAUSE_END = /[.!?;]/;|const CLAUSE_END = /[.!?;:]/;
+a dot inside a word or number ends a clause|packages/mindstone-core/src/memory/agent-saves.ts|  if (!spaceOrEnd(text, j)) return false;|  void spaceOrEnd;
+a lone CR read as a line break before quoted excerpts are removed|packages/mindstone-core/src/memory/agent-saves.ts|  let text = message.replace(|  let text = message.replace(/\r/g, String.fromCharCode(10)).replace(
+stand-in notes kept|packages/mindstone-core/src/memory/agent-saves.ts|  for (const standIn of [CONSOLE_ATTACHMENT_ONLY_TEXT, ...(options.standIns ?? [])]) {|  for (const standIn of [CONSOLE_ATTACHMENT_ONLY_TEXT, ...(options.standIns ?? [])].slice(0, 0)) {
+an abbreviation's dot before a lowercase word ends a sentence|packages/mindstone-core/src/memory/agent-saves.ts|  return text[k] !== "." {PIPE}{PIPE} !LOWERCASE.test(text[j + 1] ?? "");|  return true;
+is and was matched inside words (this, his)|packages/mindstone-core/src/memory/agent-saves.ts|(?:is{PIPE}was)(?![A-Za-z])|(?:is{PIPE}was)
+a dash separator needs no space before it (code-review)|packages/mindstone-core/src/memory/agent-saves.ts|{PIPE}\\s{1,3}(?:->{PIPE}-))|{PIPE}\\s{0,3}(?:->{PIPE}-))
+memory.agentSaves.enabled back on is free (isBool)|packages/mindstone-gateway/src/admin-api.ts|{ pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },|{ pattern: "memory.agentSaves.enabled", value: isBool },
+an image note keeps its line breaks|packages/mindstone-gateway/src/turn-images.ts|.replace(/\]/g, ")").replace(/[|.replace(/\]/g, ")").replace(/(?!)[
+owner-turn gate removed|packages/mindstone-gateway/src/agent-saves.ts|  if (!agentSaveTurnTrusted(turn)) return [];|  void agentSaveTurnTrusted;
+a bare service-token caller gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (turn.consoleOwner !== true) return false;|  void turn.consoleOwner;
+a connector turn gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (!learningSourceAllowed(owner.source)) return false;|  void learningSourceAllowed;
+someone else's words as the owner's message (learningTurnHasOutsideText)|packages/mindstone-gateway/src/agent-saves.ts|  if (learningTurnHasOutsideText(turn.entries, owner)) return false;|  void learningTurnHasOutsideText;
+an edit or regenerate gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  return !turn.rewindRequested;|  return true;
+memory.agentSaves.enabled false ignored|packages/mindstone-gateway/src/agent-saves.ts|  if (config?.memory?.agentSaves?.enabled === false) return [];|  void config?.memory?.agentSaves;
+source id taken from the model, not the turn|packages/mindstone-gateway/src/agent-saves.ts|            ownerMessageId,\n            sessionKey: turn.sessionKey,|            ownerMessageId: typeof params.source_message_id === "string" ? params.source_message_id : ownerMessageId,\n            sessionKey: turn.sessionKey,
+kind check removed|packages/mindstone-gateway/src/agent-saves.ts|!(AGENT_MEMORY_SAVE_KINDS as readonly string[]).includes(kind)) return refuse("bad_kind");|false) return refuse("bad_kind");
+per-turn cap removed (memory_save)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_memory_save", calls,|check("agent_memory_save", 1,
+per-turn cap removed (working_note_add)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_working_note_add", calls,|check("agent_working_note_add", 1,
+tool-result injection path saves (the quote may come from anything in the conversation)|packages/mindstone-gateway/src/agent-saves.ts|  const quotable = quotableOwnerText(owner.text ?? "", { standIns: AGENT_SAVE_STAND_INS });|  const quotable = quotableOwnerText(turn.entries.map((entry) => entry.text ?? "").join(" "), { standIns: AGENT_SAVE_STAND_INS });
+credential (token-shape) detector removed|packages/mindstone-core/src/memory/agent-saves.ts|  const hit = detectClassified(text)[0];|  const hit = detectClassified(text, { categories: { credential: false } })[0];
+labelled secrets allowed|packages/mindstone-core/src/memory/agent-saves.ts|  if (LABELLED_SECRET.test(text) |  if (false 
+dedupe removed (memory)|packages/mindstone-core/src/memory/agent-saves.ts|  if (existing) return { outcome: "duplicate", id: existing.id, storedKind: existing.kind, text };|  void existing;
+dedupe removed (note)|packages/mindstone-core/src/memory/agent-saves.ts|  if (same) return { outcome: "duplicate", itemId: same.id, line };|  void same;
+a rule the full note drops still rewrites the note|packages/mindstone-core/src/memory/agent-saves.ts|  if (!added) return { outcome: "not_kept", line };\n  writeWorkingNote(applied.state, input.paths);|  writeWorkingNote(applied.state, input.paths);\n  if (!added) return { outcome: "not_kept", line };
+audit events not emitted|packages/mindstone-gateway/src/agent-saves.ts|      deps.appendEvent({ sessionKey: turn.sessionKey,|      void ({ sessionKey: turn.sessionKey,
+the saving and proposing lines are not added to the prompt|packages/mindstone-gateway/src/pi-tools-statement-extension.ts|lines.push(...SAVE_TOOLS_WHEN_TO_USE);|void SAVE_TOOLS_WHEN_TO_USE;
+EOT
+
+killed=0
+survived=()
+broken=()
+while IFS='|' read -r name file find replace; do
+  [[ -n "${name}" ]] || continue
+  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys
+path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+text = open(path).read()
+if text.count(find) != 1:
+    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+open(path, "w").write(text.replace(find, replace))
+PY
+  then broken+=("${name} (text not found once)"); continue; fi
+  if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
+  # The mutant is in what was built: the replacement is in the built file and the original is not.
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys, re
+src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+built = src.replace("/src/", "/dist/").replace(".ts", ".js")
+norm = lambda value: re.sub(r"\s+", " ", value).strip()
+text = norm(open(built).read())
+if norm(replace) not in text:
+    sys.exit(f"the mutant is not in {built}: {replace}")
+if text.count(norm(find)) > norm(replace).count(norm(find)):
+    sys.exit(f"the original is still in {built}: {find}")
+PY
+  then broken+=("${name} (not in the build)"); continue; fi
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+  else
+    killed=$((killed + 1))
+    # Which checks failed (units U*, gateway G*), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL [UG][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+  fi
+done <<<"${MUTANTS}"
+rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
+  echo "Agent saves mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
+  exit 1
+fi
+echo "Agent saves mutation check passed: all ${killed} mutants killed."

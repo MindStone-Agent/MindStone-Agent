@@ -110,9 +110,11 @@ If you use MCP servers ([MCP.md](MCP.md)) and cap the gateway container's memory
 
 ## 7. Web search and other tools (MCP)
 
-The agent gets outside tools from MCP servers the admin adds. Nothing is set up on a fresh install. Only the owner's turns get these tools, which in the Console means a signed-in admin's chats; regular users' chats get none. The full guide is [MCP.md](MCP.md).
+**Built in:** the owner's turns can read a public page with `web_fetch` from a fresh install, and search with `web_search` once a search provider (SearXNG or a Brave key) is set. Settings has the switch to turn them off. See [WEB_TOOLS.md](WEB_TOOLS.md).
 
-Web search, with no key needed:
+The agent gets other outside tools from MCP servers the admin adds. Nothing is set up on a fresh install. Only the owner's turns get these tools, which in the Console means a signed-in admin's chats; regular users' chats get none. The full guide is [MCP.md](MCP.md).
+
+Web search through an MCP server instead, with no key needed:
 1. Turn on **Advanced settings** on the settings page.
 2. Open **MCP servers** (`/mindstone/mcp`). Add a server named `exa` at `https://mcp.exa.ai/mcp`, and leave **Token (optional)** empty.
 3. Its tools are listed under it. Allow **web_search_exa** (and **web_fetch_exa** to read a page).

@@ -104,6 +104,14 @@ export type MindStoneMemoryConfig = {
      */
     enabled?: boolean;
   };
+  /**
+   * The agent saves what it is told (#342 PR B): `memory_save` and `working_note_add` on the owner's own Console
+   * turns. Off when false (neither tool is offered); absent means on. Memory files, the working note and recall
+   * are untouched either way.
+   */
+  agentSaves?: {
+    enabled?: boolean;
+  };
   /** Transcript backfill into the memory index (#62). */
   transcripts?: {
     /**
@@ -438,6 +446,8 @@ export type MindStoneConfig = {
   observability?: MindStoneObservabilityConfig;
   /** The usage ledger's price table and retention (#323). */
   usage?: MindStoneUsageConfig;
+  /** The gateway's built-in tools' settings (#342): `web` is web_search and web_fetch. */
+  tools?: { web?: import("../tools/web-config.js").MindStoneWebToolsConfig };
   /** Release checks (#322). */
   updates?: {
     /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (air-gapped installs). */

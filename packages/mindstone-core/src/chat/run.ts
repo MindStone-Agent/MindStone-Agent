@@ -505,10 +505,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : undefined;
   const currentHandoff = readCurrentHandoff();
-  // With classification on, a handoff is replayed only into the session that wrote it, as the gateway
-  // does (#38): another session's tail could hold data this turn's model isn't cleared for (§2.3).
+  // A handoff is replayed only into the session that wrote it, as the gateway does (#38): the handoff
+  // file is install-wide, and another session's verbatim tail must not reach this one (#324 §2.3).
   const handoffReplay = ownerContext && currentHandoff
-    && (!classification.enabled || handoffSessionKey(currentHandoff.text) === input.sessionKey)
+    && handoffSessionKey(currentHandoff.text) === input.sessionKey
     && !hasReplayedHandoff(entries, currentHandoff.sha256)
     ? {
         path: currentHandoff.path,
