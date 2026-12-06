@@ -98,6 +98,10 @@ echo "$2 \$* updater=\${MINDSTONE_UPDATER_RUNNING:-}" >> "${T}/installs.log"
 exit $3
 SH
 }
+package() { # package REPO REF VERSION  (the root package.json at that commit)
+  mkdir -p "${T}/raw/raw/$1/$2"
+  printf '{"name":"mindstone-agent","version":"%s"}' "$3" > "${T}/raw/raw/$1/$2/package.json"
+}
 SHA_NEW=3333333333333333333333333333333333333333
 SHA_CON=4444444444444444444444444444444444444444
 release MindStone-Agent/MindStone-Agent v0.3.0-beta false "Beta. Tested with MindStone Console 0.2.0-beta." "${SHA_NEW}"
@@ -109,6 +113,15 @@ installer MindStone-Agent/MindStone-Agent "${SHA_NEW}" 0
 installer MindStone-Agent/MindStone-Agent 5555555555555555555555555555555555555555 0
 installer MindStone-Agent/MindStone-Agent 6666666666666666666666666666666666666666 0
 installer MindStone-Agent/MindStone-Agent 1111111111111111111111111111111111111111 0
+# The installed commit (.env's MINDSTONE_REF) is 0.2.0-beta: what the updater compares a request against.
+package MindStone-Agent/MindStone-Agent 1111111111111111111111111111111111111111 0.2.0-beta
+# Releases for the downgrade checks (section 13): older, the same, an older pre-release, and the release
+# 0.2.0, which ranks above its own pre-release 0.2.0-beta. Each has a Console and an installer, so only
+# the version check can stop it.
+for rel in "v0.1.0-beta 8888888888888888888888888888888888888881" "v0.2.0-beta 8888888888888888888888888888888888888882" "v0.2.0-alpha 8888888888888888888888888888888888888883" "v0.2.0 8888888888888888888888888888888888888884"; do
+  release MindStone-Agent/MindStone-Agent "${rel%% *}" false "Tested with MindStone Console 0.2.0-beta." "${rel#* }"
+  installer MindStone-Agent/MindStone-Agent "${rel#* }" 0
+done
 API_PORT="${API_PORT}" ROOT="${T}" node <<'NODE' >>"${T}/stub.log" 2>&1 &
 const { createServer } = require("node:http");
 const { readFileSync, existsSync } = require("node:fs");
@@ -270,5 +283,36 @@ for spelling in "${DIR}/console-src/" "${DIR}/console-src/../console-src" "${T}/
   want_like "${S}/status.json" error "*builds from local checkouts*" "the reason for ${spelling}"
   [[ ! -f "${T}/installs.log" ]] || { echo "the Console built from ${spelling} should install nothing" >&2; exit 1; }
 done
+
+# --- 13. Only a newer version is installed: the installed version comes from the host's own state (the
+# commit .env pins, and its package.json), never from the request or the gateway.
+grep -v '^CONSOLE_BUILD_CONTEXT=' "${DIR}/.env" > "${DIR}/.env.tmp" && mv "${DIR}/.env.tmp" "${DIR}/.env"
+echo "CONSOLE_BUILD_CONTEXT=${DIR}/console-src" >> "${DIR}/.env"
+for case in "0.1.0-beta|*not newer than the installed v0.2.0-beta*downgrade*|an older release" "0.2.0-beta|*not newer than the installed v0.2.0-beta|the same version" "0.2.0-alpha|*not newer than the installed v0.2.0-beta*downgrade*|an older pre-release"; do
+  v="${case%%|*}"; rest="${case#*|}"; why="${rest%%|*}"; what="${rest#*|}"
+  fresh; request "{\"version\":\"${v}\",\"requestedBy\":\"admin1\",\"at\":\"x\"}"
+  run
+  want "${S}/status.json" state refused "${what} (v${v})"
+  want_like "${S}/status.json" error "${why}" "the reason for ${what}"
+  [[ ! -f "${T}/installs.log" ]] || { echo "${what} should install nothing" >&2; exit 1; }
+done
+# The release 0.2.0 ranks above the installed 0.2.0-beta: accepted.
+fresh; request '{"version":"0.2.0","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state succeeded "the release above the installed pre-release (v0.2.0 over v0.2.0-beta)"
+# The installed version can't be determined: refused, never guessed.
+cp "${DIR}/.env" "${T}/env.keep"
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=main/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state refused "a .env pinned to a branch, not a commit"
+want_like "${S}/status.json" error "*installed version can't be determined*" "the reason for a branch pin"
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=9999999999999999999999999999999999999999/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state refused "a pinned commit with no package.json"
+want_like "${S}/status.json" error "*installed version can't be determined*" "the reason for a missing package.json"
+[[ ! -f "${T}/installs.log" ]] || { echo "an undetermined version should install nothing" >&2; exit 1; }
+cp "${T}/env.keep" "${DIR}/.env"
 
 echo "Host updater smoke test passed."

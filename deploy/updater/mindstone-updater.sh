@@ -253,6 +253,57 @@ fail_early() { # fail_early ERROR: nothing was changed
   exit 0
 }
 
+# --- 4b. Only a newer version: never a downgrade, never the same version again.
+# The gateway's own check ("the newest release") is the less trusted side of this design: a gateway
+# that is compromised, or anyone who can write the request, must not be able to roll the stack back to
+# an older published release. So the installed version is read here from the host's own state: the
+# commit .env pins (MINDSTONE_REF), whose root package.json, in this updater's own repository, says
+# which version that code is (the gateway reports the same field). A version that can't be read this
+# way is refused, never guessed. The rollback below is this updater's own step, not a request, and is
+# never checked here.
+refuse() { # refuse ERROR: nothing was changed
+  status "state=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
+  record "outcome=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=$1"
+  log "refused ${VERSION}: $1"
+  exit 0
+}
+INSTALLED_REF="$(envval MINDSTONE_REF)"
+[[ "${INSTALLED_REF}" =~ ^[0-9a-f]{40}$ ]] || refuse "the installed version can't be determined (.env pins no commit); update with install-stack.sh"
+installed_pkg="${BK}/installed-package.json"
+curl -fsS --max-time 30 "${RAW_BASE%/}/${REPO}/${INSTALLED_REF}/package.json" -o "${installed_pkg}" 2>&3 \
+  || refuse "the installed version can't be determined (no package.json at ${INSTALLED_REF})"
+# json_get evaluates without builtins; anything but a version string fails the semver match below.
+INSTALLED_VERSION="$(json_get "${installed_pkg}" 'd.get("version")')"
+order="$(python3 - "${VERSION}" "${INSTALLED_VERSION}" <<'PY'
+import re, sys
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?")
+def key(v):
+    m = SEMVER.fullmatch(v)
+    if not m:
+        return None
+    core = tuple(int(x) for x in m.groups()[:3])
+    pre = m.group(4)
+    # Semantic Versioning 2.0.0 section 11: a release ranks above its pre-releases; pre-release
+    # identifiers compare one by one, numbers numerically and below text; a longer set ranks higher
+    # when the shorter is its prefix.
+    if pre is None:
+        return (core, 1, ())
+    ids = tuple((0, int(i), "") if i.isdigit() else (1, 0, i) for i in pre.split("."))
+    return (core, 0, ids)
+want, have = key(sys.argv[1]), key(sys.argv[2])
+if want is None or have is None:
+    print("unknown")
+else:
+    print("newer" if want > have else "same" if want == have else "older")
+PY
+)" || order="unknown"
+case "${order}" in
+  newer) log "v${VERSION} is newer than the installed v${INSTALLED_VERSION} (${INSTALLED_REF})" ;;
+  same) refuse "v${VERSION} is not newer than the installed v${INSTALLED_VERSION}" ;;
+  older) refuse "v${VERSION} is not newer than the installed v${INSTALLED_VERSION}: a downgrade is never installed by request" ;;
+  *) refuse "the installed version can't be determined (package.json at ${INSTALLED_REF} holds no semantic version)" ;;
+esac
+
 # --- 5. Resolve the release by commit, from this updater's own repositories.
 api() { curl -fsS --max-time 30 -H 'Accept: application/vnd.github+json' -H "User-Agent: MindStone-updater/${UPDATER_VERSION}" "${API_BASE%/}$1"; }
 release_json="${BK}/release.json"
