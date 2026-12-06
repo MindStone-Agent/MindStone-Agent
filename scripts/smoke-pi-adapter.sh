@@ -10,9 +10,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The temp runtime only: a host MINDSTONE_AGENT_CONFIG, _DATA_DIR or other MINDSTONE_AGENT_* path would point
+# init-runtime and the adapter at the host's config and data instead.
+for name in $(compgen -e | grep '^MINDSTONE_AGENT_' || true); do unset "${name}"; done
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
-# The runtime's own config only: a host MINDSTONE_AGENT_CONFIG would change what the channels check sees.
-unset MINDSTONE_AGENT_CONFIG
 
 cd "${PROJECT_ROOT}"
 
