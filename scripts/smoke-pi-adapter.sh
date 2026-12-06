@@ -10,6 +10,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The temp runtime only: a host MINDSTONE_AGENT_CONFIG, _DATA_DIR or other MINDSTONE_AGENT_* path would point
+# init-runtime and the adapter at the host's config and data instead.
+for name in $(compgen -e | grep '^MINDSTONE_AGENT_' || true); do unset "${name}"; done
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 
 cd "${PROJECT_ROOT}"
@@ -217,7 +220,9 @@ if ! grep -q 'MindStone Gateway status' <<<"${OUTPUT}" || ! grep -q 'Live probe:
   echo "Pi adapter gateway status command did not report non-probing gateway status" >&2
   exit 1
 fi
-if ! grep -q 'MindStone channel/surface status' <<<"${OUTPUT}" || ! grep -q 'Telegram: not implemented/validated' <<<"${OUTPUT}" || ! grep -q 'diagnostic only' <<<"${OUTPUT}"; then
+# Honest status: a channel with a connector reads as available (Telegram, since its connector landed in
+# b19fe01, #17), and one that is only planned (Signal) still reads as not implemented.
+if ! grep -q 'MindStone channel/surface status' <<<"${OUTPUT}" || ! grep -q -- '- Telegram: available; configured=false' <<<"${OUTPUT}" || ! grep -q -- '- Signal: not implemented/validated yet; configured=false' <<<"${OUTPUT}" || ! grep -q 'This catalog is diagnostic only' <<<"${OUTPUT}"; then
   echo "Pi adapter channels command did not report honest channel status" >&2
   exit 1
 fi

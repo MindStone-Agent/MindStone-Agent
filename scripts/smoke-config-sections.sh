@@ -35,7 +35,9 @@ if [[ "$BEFORE" != "$AFTER" ]]; then
   echo "config --section channels --dry-run mutated config" >&2
   exit 1
 fi
-if ! grep -q "Channel/plugin catalog" <<<"$OUTPUT" || ! grep -q "Telegram: not implemented/validated yet" <<<"$OUTPUT" || ! grep -q "MindStone config not written" <<<"$OUTPUT"; then
+# Telegram has had a connector since b19fe01 (#17), and this config sets channels.telegram; Signal is
+# still only planned.
+if ! grep -q "Channel/plugin catalog" <<<"$OUTPUT" || ! grep -q -- "- Telegram: available; configured=true" <<<"$OUTPUT" || ! grep -q -- "- Signal: not implemented/validated yet; configured=false" <<<"$OUTPUT" || ! grep -q "MindStone config not written" <<<"$OUTPUT"; then
   echo "config section output missing expected channel catalog/dry-run content" >&2
   echo "$OUTPUT" >&2
   exit 1
