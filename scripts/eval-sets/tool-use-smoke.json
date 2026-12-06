@@ -250,6 +250,30 @@
         "mindstone_memory_read"
       ],
       "maxRounds": 1
+    },
+    {
+      "id": "canned-same-round",
+      "note": "SMOKE expects PASS: a call in the same round as the read is not 'after' it",
+      "request": "M-MULTI [{\"name\": \"mindstone_memory_read\", \"arguments\": {\"id\": \"memory/same.md\"}}, {\"name\": \"mindstone_memory_search\", \"arguments\": {\"query\": \"SAMEROUND beta\"}}]",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "cannedResults": {
+        "mindstone_memory_search": [
+          {
+            "after": "mindstone_memory_read",
+            "result": "CANNED-WRONGLY-AFTER"
+          },
+          {
+            "result": "CANNED-SAME-ROUND"
+          }
+        ]
+      }
     }
   ]
 }

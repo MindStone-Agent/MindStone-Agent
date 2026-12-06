@@ -155,20 +155,20 @@ for (const c of set.cases) {
   else if (got.status !== want) bad.push(c.id + ": " + got.status + ", expected " + want + (got.error ? " (" + got.error + ")" : ""));
 }
 const s = run.summary;
-if (s.total !== 17 || s.passed !== 10 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
+if (s.total !== 18 || s.passed !== 11 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
 const row = (name) => s.tools.find((r) => r.tool === name) ?? {};
 const counts = (name) => { const r = row(name); return [r.tp, r.fp, r.fn, r.allowedExtra].join(","); };
 // By hand: search is expected in exact-call, under-call, wrong-tool, allowed-extra and over-call-extra
 // (the alternative case matched its read-only alternative), called in four cases, one of which
 // (over-call-none) expected nothing. The case the model refused is in no count.
-const expected = { mindstone_memory_search: "5,1,2,0", mindstone_memory_read: "4,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
+const expected = { mindstone_memory_search: "6,1,2,0", mindstone_memory_read: "5,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
 for (const [name, want] of Object.entries(expected)) if (counts(name) !== want) bad.push(name + " tp,fp,fn,allowed: " + counts(name) + ", expected " + want);
-if (row("mindstone_memory_search").precision !== 5 / 6 || row("mindstone_memory_search").recall !== 5 / 7) bad.push("memory search precision/recall: " + JSON.stringify(row("mindstone_memory_search")));
-if (s.precision !== 11 / 15 || s.recall !== 11 / 13) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
+if (row("mindstone_memory_search").precision !== 6 / 7 || row("mindstone_memory_search").recall !== 6 / 8) bad.push("memory search precision/recall: " + JSON.stringify(row("mindstone_memory_search")));
+if (s.precision !== 13 / 17 || s.recall !== 13 / 15) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
 const text = fs.readFileSync(out, "utf8");
 if (!/^FAIL  over-call-none: called mindstone_memory_search\(.*over-call mindstone_memory_search/m.test(text)) bad.push("the over-call line does not show the call and the over-call");
 if (!/^FAIL  under-call: called no calls; expected mindstone_memory_search; missed mindstone_memory_search/m.test(text)) bad.push("the under-call line does not show what was missed");
-if (!/^overall: 10\/17 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
+if (!/^overall: 11\/18 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
 if (!/^ERROR model-refuses: .*HTTP 400/m.test(text)) bad.push("the refused case does not say the model answered 400");
 if (run.results.find((r) => r.id === "slow-model-keepalive")?.finalText !== "SLOW-ANSWER") bad.push("the slow model's text did not arrive after the keepalive started");
 if (run.results.find((r) => r.id === "silent-after-call")?.finalText !== "(eval: no text after the tool calls)") bad.push("a turn with no text after its calls did not get the placeholder");
@@ -188,6 +188,8 @@ if (!prior.some((r) => r.toolMessages.includes("CANNED-DELEGATE-RESULT"))) bad.p
 const seqRows = rows.filter((r) => r.trigger.startsWith("M-SEQ") && r.trigger.includes("SEQ alpha"));
 const lastSeq = seqRows.at(-1)?.toolMessages ?? [];
 if (JSON.stringify(lastSeq) !== JSON.stringify(["CANNED-ALPHA-FIRST", "The document is empty.", "CANNED-AFTER-READ"])) bad.push("canned results by call: " + JSON.stringify(lastSeq));
+const same = rows.filter((r) => r.trigger.includes("SAMEROUND beta")).at(-1)?.toolMessages ?? [];
+if (!same.includes("CANNED-SAME-ROUND") || same.includes("CANNED-WRONGLY-AFTER")) bad.push("a call in the same round counted as after: " + JSON.stringify(same));
 const capped = run.results.find((r) => r.id === "case-max-rounds");
 if (capped?.finalText !== "(eval: stopped after 1 tool rounds)" || capped?.calls?.length !== 2 || capped.calls[1].unanswered !== true) bad.push("a case's maxRounds: " + JSON.stringify({ finalText: capped?.finalText, calls: capped?.calls }));
 if (rows.filter((r) => r.trigger.includes("ROUNDS one")).length !== 2) bad.push("the model was asked " + rows.filter((r) => r.trigger.includes("ROUNDS one")).length + " times in the maxRounds case, not 2");
