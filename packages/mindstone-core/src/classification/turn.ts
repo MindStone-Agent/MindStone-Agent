@@ -101,6 +101,8 @@ export function recordTurnClassification(input: {
   /** The newest user message as piSessionUserTextHash: the raise a later rewind can take back. */
   userTextHash?: string;
   runId?: string;
+  /** What the raise is marked with, so a rewind settling in the same turn keeps it. Defaults to `runId`. */
+  raiseToken?: string;
   surface: string;
   senderId?: string;
   persona?: string;
@@ -117,10 +119,18 @@ export function recordTurnClassification(input: {
       level: classified.ledger.level,
       reasons: classified.ledger.reasons,
       userTextHash: input.userTextHash,
-      runId: input.runId,
+      runId: input.raiseToken ?? input.runId,
       surface: input.surface,
       rotationBase: input.rotationBase,
     }, options);
+  } else if (input.rotationBase) {
+    // A refused connector turn raises nothing (nothing was sent), but the conversation is recorded so
+    // an admin's reset can find it: on the `pi` route its refused message keeps it refused (§3.3).
+    try {
+      raiseConversationLevel(policy, { sessionKey: input.sessionKey, level: policy.defaultLevel, reasons: [], surface: input.surface, rotationBase: input.rotationBase }, options);
+    } catch (error) {
+      console.warn(`[mindstone] a refused connector conversation could not be recorded for a reset: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   const userLabel = newestUserLabel(classified, input.entries);
   const detectorHit = Boolean(userLabel?.reasons?.length) || userLabel?.by === "detector";
@@ -152,5 +162,28 @@ export function recordTurnClassification(input: {
   } catch (error) {
     console.warn(`[mindstone] a classification event could not be written: ${error instanceof Error ? error.message : String(error)}`);
     return {};
+  }
+}
+
+const LOCKS = new Map<string, Promise<void>>();
+
+/**
+ * Runs a turn's classification (the ledger read, preflight and the level it records) one at a time
+ * per session (#324 PR 2): a second turn on the same conversation decides only once the first has
+ * recorded its level, so it never reads a level that is about to rise and sends the raised content on
+ * to a model that isn't cleared for it.
+ */
+export async function withConversationClassificationLock<T>(sessionKey: string, work: () => Promise<T>): Promise<T> {
+  const previous = LOCKS.get(sessionKey) ?? Promise.resolve();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const chained = previous.then(() => held);
+  LOCKS.set(sessionKey, chained);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (LOCKS.get(sessionKey) === chained) LOCKS.delete(sessionKey);
   }
 }

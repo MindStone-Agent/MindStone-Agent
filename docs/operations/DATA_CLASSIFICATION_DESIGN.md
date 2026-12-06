@@ -51,6 +51,16 @@ PR 2 settles these:
   fails it too). Off and invalid changes nothing.
 - **CLI chat's handoff session check applies only with classification on**, so an install without
   the block is unchanged; the gateway has always checked.
+- **One turn at a time per conversation** decides and records its level (an in-process lock in the
+  gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise.
+- **A route target must be in Pi's registry** on the Pi routes: Pi answers an id it doesn't know on
+  its default model, usually the one the turn was routed away from. CLI chat doesn't check the
+  context-window fit yet, and a routed turn keeps the agent's window setting.
+- **Unlabelled entries on `pi-session`** (stored before classification was on) are scanned by the
+  detectors every turn, since the conversation level holds no raise for them.
+- **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
+  memory learning and the working note (M8) still call models without a check, and on the `pi` route
+  the route note stays in the stored reply the model reads back next turn.
 - **Known gap until PR 5:** a refused or routed message is still indexed for recall after the turn,
   as every message is today, so recall could later bring it into a turn on a less-cleared model.
 

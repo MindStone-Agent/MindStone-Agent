@@ -46,11 +46,13 @@ export function rewindHashes(request: unknown): { takenBack: string[]; kept: str
 }
 
 /**
- * Whether a route target's context window takes the conversation (§3.2: `routeTo` is an ordered list,
- * and the first model that fits is chosen). The window is Pi's registry entry for the model; a model
- * the registry doesn't size, or a mode without the registry, fits. The conversation's size is every
- * stored entry's text plus the reserved tokens: more than a window holds after pruning, so it errs
- * toward skipping a small model.
+ * Whether a route target can take this turn (§3.2: `routeTo` is an ordered list, and the first model
+ * that fits is chosen). On the Pi routes the target must be in Pi's registry: Pi answers an id it
+ * doesn't know on its default model, which is usually the one the turn was routed away from, so an
+ * unknown or unlisted target (or a registry that can't be read) never fits. Its window is the
+ * registry's; a model the registry doesn't size fits. The conversation's size is every stored entry's
+ * text plus the reserved tokens: more than a window holds after pruning, so it errs toward skipping a
+ * small model. The mock provider answers any id, so there every target fits.
  */
 export async function routeTargetFits(input: {
   config: MindStoneConfig | undefined;
@@ -60,13 +62,15 @@ export async function routeTargetFits(input: {
 }): Promise<boolean> {
   const mode = input.config?.routing?.mode;
   if (mode !== "pi" && mode !== "pi-session") return true;
-  let window: number | undefined;
+  let listed: { contextWindowTokens?: number } | undefined;
   try {
     const models = await new PiMindStoneProvider({ agentDir: input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir }).listModels();
-    window = models.find((model) => model.id === input.model)?.contextWindowTokens;
+    listed = models.find((model) => model.id === input.model);
   } catch {
-    window = undefined;
+    return false;
   }
+  if (!listed) return false;
+  const window = listed.contextWindowTokens;
   if (!window || !Number.isFinite(window) || window <= 0) return true;
   const tokens = input.entries.reduce((sum, entry) => sum + estimatePromptTokens(entry.text ?? ""), 0) + Math.max(0, input.reservedTokens);
   return tokens <= window;

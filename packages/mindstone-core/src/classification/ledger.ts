@@ -104,12 +104,15 @@ export function storedEntryLabel(policy: ClassificationPolicy, entry: Pick<Trans
  */
 function ledgerEntryLabel(policy: ClassificationPolicy, entry: TranscriptEntry): ClassificationLabel {
   if (entry.classification !== undefined) return storedEntryLabel(policy, entry);
-  return labelEntry(policy, { text: entry.text, floor: policy.legacyLevel }) ?? { level: policy.legacyLevel, by: "default" };
+  const text = [entry.text ?? "", typeof entry.content === "string" ? entry.content : ""].join("\n");
+  return labelEntry(policy, { text, floor: policy.legacyLevel }) ?? { level: policy.legacyLevel, by: "default" };
 }
 
 /** The level a handoff was written at (its "- Classification: …" line), if it records one. */
 export function handoffClassificationLevel(text: string): string | undefined {
-  return /^- Classification: (\S+)\s*$/m.exec(text)?.[1];
+  // Only the handoff's own Trigger section: a line in the transcript tail below must not set it.
+  const head = text.split("\n## Prompt window")[0] ?? "";
+  return /^- Classification: (\S+)\s*$/m.exec(head)?.[1];
 }
 
 export type TurnLedger = {
@@ -125,10 +128,13 @@ export type TurnLedger = {
  *   transcript every turn): every stored user, assistant, system and tool entry's label (an entry
  *   with none: `legacyLevel` and detectors). It is conservative: the window may leave some out.
  * - `history: "session"` (`pi-session`, where Pi sends its own session file): the conversation's
- *   stored high-water level (§3.3) stands for the history, and the turn adds its newest user entry,
- *   the newest entry with text (Pi's prompt when there is no user entry) and the system entries
- *   (sent as system prompt every turn). A refused message never entered the session, so it doesn't
- *   hold the conversation; an edit lowers the high-water level only as the rewind settles.
+ *   stored high-water level (§3.3) stands for the labelled history, and the turn adds: every entry
+ *   since the last reply or refusal (this turn's messages), the user entry Pi takes as its prompt
+ *   (the newest with text, `buildPiSessionPromptParts`' rule), the newest entry with text, the system
+ *   entries (sent as system prompt every turn), and every unlabelled entry (stored before
+ *   classification was on: its content may be in the session with no raise for it). A refused
+ *   message never entered the session, so it doesn't hold the conversation; an edit lowers the
+ *   high-water level only as the rewind settles.
  * - the handoff being replayed (its recorded level, raised by detectors over its text), the
  *   connector's quoted history (detectors), and the agent files (`defaultLevel`, §2.6).
  * Undefined levels and labels the policy doesn't know count as the top level.
@@ -148,11 +154,16 @@ export function buildTurnLedger(input: {
     for (const entry of content) labels.push(ledgerEntryLabel(policy, entry));
   } else {
     const picked = new Set<TranscriptEntry>();
-    const latestUser = [...content].reverse().find((entry) => entry.role === "user");
-    const latestText = [...content].reverse().find((entry) => Boolean(entry.text?.trim()) || typeof entry.content === "string");
+    const hasText = (entry: TranscriptEntry): boolean => Boolean(entry.text?.trim()) || typeof entry.content === "string";
+    // Pi's prompt is the newest user message with text, else the newest message with text.
+    const latestUser = [...content].reverse().find((entry) => entry.role === "user" && hasText(entry));
+    const latestText = [...content].reverse().find(hasText);
     if (latestUser) picked.add(latestUser);
     if (latestText) picked.add(latestText);
-    for (const entry of content) if (entry.role === "system") picked.add(entry);
+    // This turn's messages: everything after the last reply, or after the last refusal (whose messages never went in).
+    const anchor = input.entries.reduce((at, entry, index) => (entry.role === "assistant" || (entry.role === "event" && entry.metadata?.event === "classification_decision") ? index : at), -1);
+    for (const entry of input.entries.slice(anchor + 1)) if (entry.role !== "event") picked.add(entry);
+    for (const entry of content) if (entry.role === "system" || entry.classification === undefined) picked.add(entry);
     for (const entry of picked) labels.push(ledgerEntryLabel(policy, entry));
     if (input.sessionLevel) labels.push({ level: input.sessionLevel.level, by: "inherited", ...(input.sessionLevel.reasons?.length ? { reasons: [...input.sessionLevel.reasons] } : {}) });
   }

@@ -21,6 +21,7 @@ import {
   labelEntry,
   noticeSurfaceOf,
   recordTurnClassification,
+  withConversationClassificationLock,
 } from "../classification/index.js";
 import { runMindStoneRoute } from "../routing/run.js";
 import {
@@ -508,15 +509,21 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   // Preflight (§3.2, §3.5): the same ledger and decision as the gateway's route. A refusal asks no
   // model; a route runs this turn on the cleared model and leaves the agent's setting alone.
   const historyMode = input.runner?.id === "pi-session" || input.provider.id === "pi-session" ? "session" : "transcript";
-  const classified = await classifyTurn({
-    loaded: classification,
-    sessionKey: input.sessionKey,
-    history: historyMode,
-    entries,
-    handoffText: handoffReplay?.text,
-    model: input.model.id,
-    actor: { audience: ownerContext ? "owner" : "tenant", agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: false },
-    purpose: "chat_reply",
+  // Decided and recorded one turn at a time per conversation (in this process), as the gateway does.
+  const classified = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
+    const decided = await classifyTurn({
+      loaded: classification,
+      sessionKey: input.sessionKey,
+      history: historyMode,
+      entries,
+      handoffText: handoffReplay?.text,
+      model: input.model.id,
+      actor: { audience: ownerContext ? "owner" : "tenant", agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: false },
+      purpose: "chat_reply",
+    });
+    // The level is recorded before the model is asked: a turn that fails half-way may still be in the session.
+    if (decided && decided.outcome.outcome !== "refuse") recordTurnClassification({ classified: decided, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+    return decided;
   });
   const noticeSurface = noticeSurfaceOf(input.source?.substrate ?? "mindstone-chat");
   if (classified) {
@@ -556,8 +563,6 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         classification: classificationResponseField(classified.outcome),
       };
     }
-    // The level is recorded before the model is asked: a turn that fails half-way may still be in the session.
-    recordTurnClassification({ classified, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
   }
   const turnModel: MindStoneModelInfo = classified?.outcome.outcome === "route" ? { ...input.model, id: classified.outcome.model } : input.model;
 

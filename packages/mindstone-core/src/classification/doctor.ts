@@ -64,7 +64,7 @@ export function classificationDoctorChecks(input: ClassificationDoctorInput): Mi
     id: "classification.enforcement",
     severity: "warn",
     title: "Classification is enforced only at the turn preflight in this build",
-    detail: "each turn's message, history and handoff are labelled and checked against its model before it runs, and routed or refused (#324 PR 2; an `approval` outcome refuses until approval exceptions land). Mid-turn tool rounds, background model calls, recall, embedders, reads and tool egress aren't checked yet: they land with PRs 3 to 7",
+    detail: "each turn's message, history and handoff are labelled and checked against its model before it runs, and routed or refused (#324 PR 2; an `approval` outcome refuses until approval exceptions land). Mid-turn tool rounds, conversation titles and summaries, the vision describer, background model calls, recall, embedders, reads and tool egress aren't checked yet: they land with PRs 3 to 7",
   });
 
   if (classificationFailsOpen(policy)) {

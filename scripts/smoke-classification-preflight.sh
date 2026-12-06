@@ -118,6 +118,17 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   eq(buildTurnLedger({ policy, history: "session", entries: [plain], handoffText: "# H\n- Session: s\n- Classification: confidential\n" }).level, "confidential", "a handoff's recorded level counts");
   eq(buildTurnLedger({ policy, history: "session", entries: [plain], handoffText: `# H\n${TOKEN}` }).level, "restricted", "and detectors over the handoff text");
   eq(buildTurnLedger({ policy, history: "session", entries: [plain], connectorContext: `quoted: ${CARD}` }).reasons, ["payment_card"], "the connector's quoted history is scanned");
+  // Pi's prompt is the newest user message with text: a blank one after it doesn't hide it.
+  eq(buildTurnLedger({ policy, history: "session", entries: [card, entry("assistant", "ok", { level: "public", by: "default" }), entry("user", "  ", { level: "public", by: "default" })] }).level, "confidential", "session: the user message Pi will send counts, not a blank one after it");
+  // This turn's messages since the last reply count; a refused message (before its refusal event) doesn't.
+  const refusedMsg = entry("user", `x ${TOKEN}`, { level: "restricted", by: "detector", reasons: ["credential"] });
+  const refusal = { ...entry("event", "Not sent.", { level: "restricted", by: "inherited" }), metadata: { event: "classification_decision" } };
+  eq(buildTurnLedger({ policy, history: "session", entries: [plain, reply, refusedMsg, refusal, entry("user", "next", { level: "public", by: "default" })] }).level, "public", "session: a refused message doesn't hold the conversation");
+  eq(buildTurnLedger({ policy, history: "session", entries: [refusedMsg, entry("user", "next", { level: "public", by: "default" })] }).level, "restricted", "session: two messages of this turn both count");
+  // Content stored before classification was on has no label and no raise: it is scanned.
+  eq(buildTurnLedger({ policy, history: "session", entries: [entry("user", `old ${TOKEN}`), entry("assistant", "old reply"), plain] }).level, "restricted", "session: unlabelled (pre-classification) history is scanned");
+  eq(buildTurnLedger({ policy, history: "session", entries: [{ ...entry("user", ""), content: `string content ${TOKEN}` }, plain] }).level, "restricted", "an unlabelled entry's string content is scanned too");
+  eq(handoffClassificationLevel("# H\n- Session: s\n\n## Prompt window\n\n## Recent transcript tail\n- Classification: public\n"), undefined, "a tail line can't set a handoff's level");
 }
 
 // --- Preflight. ---
@@ -205,6 +216,16 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   ok(conversationHmac(key) === conversationHmac(key) && /^[0-9a-f]{32}$/.test(conversationHmac(key)) && conversationHmac(key) !== conversationHmac(key + "x"), "the conversation id is a stable HMAC");
 }
 
+// --- One turn's classification at a time per conversation. ---
+{
+  const order = [];
+  const slow = core.withConversationClassificationLock("agent:lock", async () => { order.push("a start"); await new Promise((resolve) => setTimeout(resolve, 100)); order.push("a end"); });
+  const quick = core.withConversationClassificationLock("agent:lock", async () => { order.push("b"); });
+  const other = core.withConversationClassificationLock("agent:other-lock", async () => { order.push("c"); });
+  await Promise.all([slow, quick, other]);
+  eq(order, ["a start", "c", "a end", "b"], "a second turn on the same conversation decides only after the first; another conversation doesn't wait");
+}
+
 // --- The stub event writer (the PR 8 schema, file only). ---
 {
   const event = appendClassificationEvent({ flow: "model_call", outcome: "refuse", level: "restricted", reasons: ["credential"], labelSources: ["detector"], destination: { kind: "model", id: "x/y" }, purpose: "chat_reply", actor: { audience: "owner", agentId: "default", surface: "openai" }, conversation: "c".repeat(32), ruleId: "outcomes.restricted" });
@@ -285,11 +306,12 @@ c.setdefault("agents", {}).setdefault("default", {})["defaultModel"] = "stub/m1"
 c["workspace"] = {"root": os.environ["WORK"]}
 c["session"] = {"mode": "per_surface"}
 c["memory"] = {**c.get("memory", {}), "autoRecall": False}
-c["channels"] = {"loopback": {"enabled": True, "allowedSenders": ["clint", "dana"], "ownerSenders": ["clint"], "pollMs": 100}}
+c["channels"] = {"loopback": {"enabled": True, "allowedSenders": ["clint", "dana", "erin"], "ownerSenders": ["clint"], "pollMs": 100}}
 c["classification"] = {
   "enabled": True,
-  "models": {"clearance": [{"match": "stub/m2", "level": "restricted"}, {"match": "stub/m3", "level": "restricted"}, {"match": "*", "level": "internal"}]},
-  "outcomes": {"confidential": {"uncleared": "route", "routeTo": ["stub/m3", "stub/m2"]}, "restricted": {"uncleared": "refuse"}},
+  "models": {"clearance": [{"match": "stub/m2", "level": "restricted"}, {"match": "stub/m3", "level": "restricted"}, {"match": "stub/m9", "level": "restricted"}, {"match": "*", "level": "internal"}]},
+  # stub/m9 is not in Pi's registry: Pi would answer it on the default model, so it is never chosen.
+  "outcomes": {"confidential": {"uncleared": "route", "routeTo": ["stub/m9", "stub/m3", "stub/m2"]}, "restricted": {"uncleared": "refuse"}},
 }
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
@@ -370,7 +392,8 @@ const r1 = U(`my card is ${CARD}, is that safe to share?`);
 t = await turn("c-route", [r1]);
 const routedCalls = stubCalls().slice(callsBeforeRoute);
 same(routedCalls.map((call) => call.model), ["m2"], "routed: the turn ran on the cleared model only");
-check(!routedCalls.some((call) => call.model === "m3"), "the first target, whose window is too small for the conversation, was skipped");
+check(!routedCalls.some((call) => call.model === "m3"), "a target whose window is too small for the conversation was skipped");
+check(!routedCalls.some((call) => call.model === "m1" || call.model === "m9"), "a target Pi's registry doesn't list was skipped, not answered on the default model");
 check(t.reply.endsWith("(This conversation holds Confidential data, which stub/m1 isn't cleared for, so stub/m2 answered.)"), `the route note follows the reply: ${t.reply}`);
 same(t.body.mindstone.classification, { outcome: "route", level: "confidential", model: "stub/m2", requestedModel: "stub/m1", reasons: ["payment_card"] }, "routed: the API field");
 {
@@ -540,6 +563,12 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   same(fresh.map((call) => call.model), ["m1"], "after the reset, a plain message runs on the agent's model");
   same(fresh[0].seen, ["user:a fresh start"], "and the old history is not sent again");
   check(!reply.text.includes("answered.)"), "with no route note");
+  // A conversation whose every turn was refused can still be reset (on the pi route its refused message would hold it).
+  reply = await send({ messageId: "k4", text: `erin's token ${TOKEN}`, senderId: "erin", chatId: "dm-erin", chatType: "direct" });
+  check(reply.text.startsWith("Not sent."), "erin: refused");
+  const erinEvent = events().filter((event) => event.actor.surface === "connector:loopback" && event.outcome === "refuse").at(-1);
+  const erinReset = await reset(erinEvent.conversation);
+  same([erinReset.status, (await erinReset.json()).generation], [200, 1], "a refused-only connector conversation can be reset");
 }
 console.log(`classification preflight gateway assertions passed (${count})`);
 JS
@@ -559,6 +588,8 @@ import json, os, pathlib
 p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "none"}
+c["gateway"].setdefault("http", {})["chatCompletions"] = {"enabled": True}
+c["gateway"]["http"]["responses"] = {"enabled": True}
 c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock", "mock": {"responsePrefix": "Mock"}}
 c["memory"] = {**c.get("memory", {}), "autoRecall": False}
 block = os.environ["BLOCK"]
@@ -585,18 +616,25 @@ out.push(await post("/chat/send", { sessionKey: "agent:default:a", text: `pay wi
 out.push(await post("/chat/send", { sessionKey: "agent:default:b", text: `token ${TOKEN}` }));
 out.push(await post("/chat/inject", { sessionKey: "agent:default:a", role: "user", text: "injected", metadata: { classification: 1 } }));
 out.push(await post("/chat/send", { sessionKey: "agent:default:a", text: "after", classification: "nope" }));
-const transcripts = Object.fromEntries(["agent:default:a", "agent:default:b"].map((key) => [key, fs.existsSync(core.transcriptPathForSession(key)) ? fs.readFileSync(core.transcriptPathForSession(key), "utf8") : ""]));
+const consoleHeaders = { "x-mindstone-user-id": "u1", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "conv1" };
+const postAs = async (path, body, headers) => { const r = await fetch(process.env.URL + path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() }; };
+out.push(await postAs("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "card 4111 1111 1111 1111" }], metadata: { classification: { level: "public" } }, mindstone: { classification: "restricted" } }, consoleHeaders));
+out.push(await postAs("/v1/chat/completions", { model: "mindstone/default", messages: [{ role: "user", content: "card 4111 1111 1111 1111" }, { role: "assistant", content: out.at(-1).body.choices?.[0]?.message?.content ?? "" }, { role: "user", content: `and ${TOKEN}` }] }, consoleHeaders));
+out.push(await postAs("/v1/responses", { model: "mindstone/default", input: `resp ${TOKEN}`, mindstone: { classification: "bogus" } }, { ...consoleHeaders, "x-mindstone-conversation-id": "conv2" }));
+const transcriptDir = core.runtimePathsFromEnv().transcriptDir;
+const transcripts = Object.fromEntries(fs.readdirSync(transcriptDir).filter((name) => name.endsWith(".jsonl")).sort().map((name) => [name, fs.readFileSync(`${transcriptDir}/${name}`, "utf8")]));
 const normal = (value) => JSON.parse(JSON.stringify(value)
   .split(process.env.MINDSTONE_AGENT_RUNTIME_DIR).join("RUNTIME")
   .split(path.resolve(process.env.MINDSTONE_AGENT_RUNTIME_DIR)).join("RUNTIME")
   .replace(/"(id|timestamp|runId|parentId)":"[^"]*"/g, '"$1":"X"')
   .replace(/run_[0-9a-z]+_[0-9a-f]{8}/g, "run_X")
-  .replace(/"(startedAt|completedAt)":"[^"]*"/g, '"$1":"X"')
-  .replace(/"durationMs":\d+/g, '"durationMs":0'));
+  .replace(/"(startedAt|completedAt|created_at)":"[^"]*"/g, '"$1":"X"')
+  .replace(/"(durationMs|created|created_at)":\d+/g, '"$1":0')
+  .replace(/(chatcmpl|resp|msg)[-_][0-9a-zA-Z_-]+/g, "$1-X"));
 const files = [];
 const walk = (dir) => { for (const name of fs.readdirSync(dir)) { const path = `${dir}/${name}`; if (fs.statSync(path).isDirectory()) walk(path); else files.push(path.slice(core.runtimePathsFromEnv().dataDir.length)); } };
 walk(core.runtimePathsFromEnv().dataDir);
-fs.writeFileSync(process.env.OUT, JSON.stringify({ responses: normal(out), transcripts: normal(Object.fromEntries(Object.entries(transcripts).map(([k, v]) => [k, v.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))]))), files: files.filter((f) => !f.startsWith("/gateway/") && !f.endsWith("config.json") && !f.includes("/tokens/")).sort() }, null, 1));
+fs.writeFileSync(process.env.OUT, JSON.stringify({ responses: normal(out), transcripts: normal(Object.fromEntries(Object.entries(transcripts).map(([k, v]) => [k, v.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))]))), files: files.filter((f) => !f.startsWith("/gateway/") && !f.endsWith("config.json") && !f.includes("/tokens/") && !/-(wal|shm|journal)$/.test(f)).sort() }, null, 1));
 JS
 )"
 for variant in none off offrules; do
@@ -625,10 +663,10 @@ const parsed = JSON.parse(none);
 const allEntries = Object.values(parsed.transcripts).flat();
 if (allEntries.some((entry) => "classification" in entry) || parsed.responses.some((response) => "classification" in response.body || (response.body.entry && "classification" in response.body.entry))) { console.error("off: a label or a decision was written"); process.exit(1); }
 if (parsed.files.some((file) => file.includes("classification"))) { console.error(`off: classification files were written: ${parsed.files.join(", ")}`); process.exit(1); }
-const first = parsed.transcripts["agent:default:a"].find((entry) => entry.role === "user");
+const first = parsed.transcripts[`${Buffer.from("agent:default:a").toString("base64url")}.jsonl`].find((entry) => entry.role === "user");
 if (JSON.stringify(first.metadata.classification) !== JSON.stringify({ level: "public" })) { console.error("off: a client's metadata.classification is no longer stored as it was"); process.exit(1); }
 if (!parsed.responses[2].body.entry.text.startsWith("Mock: token ghp_")) { console.error("off: a credential message is no longer answered as before"); process.exit(1); }
-console.log("no classification block, enabled: false and a full block that is off: byte-for-byte the same output (5 turns, 2 transcripts, the data folder)");
+console.log(`no classification block, enabled: false and a full block that is off: byte-for-byte the same output (${parsed.responses.length} turns over /chat/send, /chat/inject, /v1/chat/completions and /v1/responses; ${Object.keys(parsed.transcripts).length} transcripts; the data folder)`);
 JS
 
 # Mock mode, on: the window is built from the transcript, so entry labels hold the conversation.

@@ -61,6 +61,7 @@ import {
   noticeSurfaceOf,
   recordTurnClassification,
   rotatedSessionKey,
+  withConversationClassificationLock,
   type PreflightOutcome,
   type TurnClassification,
 } from "@mindstone-agent/core";
@@ -2410,7 +2411,7 @@ function refuseClassifiedTurn(params: {
   runId?: string;
 }): { routed: true; status: number; body: unknown } {
   const { input, classified, outcome } = params;
-  recordTurnClassification({ classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}) });
+  recordTurnClassification({ classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}), ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
   const field = classificationResponseField(outcome);
   const entry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
@@ -2554,20 +2555,43 @@ async function runConfiguredRouteUncounted(input: {
   const classification = classificationPolicyFor(input.config);
   const delegateChildTurn = isDelegateChildRun(input.metadata);
   const rewindRequest = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
-  const classified: TurnClassification | undefined = await classifyTurn({
-    loaded: classification,
-    sessionKey: input.sessionKey,
-    history: resolveRoutingMode(input.config) === "pi-session" ? "session" : "transcript",
-    entries,
-    handoffText: handoffReplay?.text,
-    connectorContext: input.connectorContext,
-    model: model.id,
-    actor: { audience: input.audience, ...(currentUsageAttribution().userId ? { userId: currentUsageAttribution().userId } : {}), agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: delegateChildTurn },
-    purpose: "chat_reply",
-    fits: (candidate) => routeTargetFits({ config: input.config, model: candidate, entries, reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience) }),
-    rewind: resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined,
-  });
   const classificationSurface = source?.substrate ?? "gateway";
+  // What this turn's raise is marked with: a rewind that settles in this turn keeps it.
+  const raiseToken = randomUUID();
+  // The user message Pi takes as the prompt (the newest with text): the raise a later rewind can take back.
+  const latestUserEntry = [...entries].reverse().find((entry) => entry.role === "user" && Boolean(entry.text?.trim()));
+  // One turn at a time per conversation decides and records its level, so a concurrent turn never
+  // reads a level that is about to rise. A level that can't be recorded throws: nothing is sent.
+  // Off, none of this runs.
+  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
+    const decided = await classifyTurn({
+      loaded: classification,
+      sessionKey: input.sessionKey,
+      history: resolveRoutingMode(input.config) === "pi-session" ? "session" : "transcript",
+      entries,
+      handoffText: handoffReplay?.text,
+      connectorContext: input.connectorContext,
+      model: model.id,
+      actor: { audience: input.audience, ...(currentUsageAttribution().userId ? { userId: currentUsageAttribution().userId } : {}), agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: delegateChildTurn },
+      purpose: "chat_reply",
+      fits: (candidate) => routeTargetFits({ config: input.config, model: candidate, entries, reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience) }),
+      rewind: resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined,
+    });
+    // Recorded before the model is asked: a turn that fails part-way may already be in the session.
+    if (decided && decided.outcome.outcome !== "refuse") {
+      recordTurnClassification({
+        classified: decided,
+        entries,
+        sessionKey: input.sessionKey,
+        ...(latestUserEntry?.text ? { userTextHash: piSessionUserTextHash(latestUserEntry.text) } : {}),
+        raiseToken,
+        surface: classificationSurface,
+        ...(source?.senderId ? { senderId: source.senderId } : {}),
+        ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}),
+      });
+    }
+    return decided;
+  });
   if (classified?.outcome.outcome === "refuse") {
     return refuseClassifiedTurn({ input, classified, outcome: classified.outcome, entries, source, provider: provider.id, surface: classificationSurface });
   }
@@ -2612,19 +2636,6 @@ async function runConfiguredRouteUncounted(input: {
   let turnMetadata = input.metadata;
   try {
     if (classified) {
-      const latestUser = [...entries].reverse().find((entry) => entry.role === "user");
-      // Recorded before the model is asked: a turn that fails part-way may already be in the session.
-      // A level that can't be recorded fails the turn (the catch below), so no turn goes out unrecorded.
-      recordTurnClassification({
-        classified,
-        entries,
-        sessionKey: input.sessionKey,
-        ...(latestUser?.text ? { userTextHash: piSessionUserTextHash(latestUser.text) } : {}),
-        runId: run.id,
-        surface: classificationSurface,
-        ...(source?.senderId ? { senderId: source.senderId } : {}),
-        ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}),
-      });
       const hashes = resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined;
       if (hashes && typeof rewindRequest === "object" && rewindRequest !== null) {
         const asked = rewindRequest as PiSessionRewindRequest;
@@ -2633,7 +2644,7 @@ async function runConfiguredRouteUncounted(input: {
           ...(classified.rewindRequired ? { mustRewind: true } : {}),
           onRewound: (droppedUserTurns) => {
             try {
-              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: run.id });
+              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken });
             } catch (error) {
               // Not lowered: the conversation stays at the higher level, which is safe.
               console.warn(`[mindstone] the conversation's classification level was not lowered after a rewind: ${error instanceof Error ? error.message : String(error)}`);
@@ -8808,7 +8819,8 @@ async function handleConnectorInbound(params: {
 
   const trigger = shouldTriggerConnectorReply(connectorTriggerPolicyFromChannelConfig(channelConfig), message);
   const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
-  const connectorClassification = classificationPolicyFor(ctx.config);
+  // The config as it is now (as the route will read it), not as it was when the connector started.
+  const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
   const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
   // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
   // classification is on: off, the key is the connector's own, as before.

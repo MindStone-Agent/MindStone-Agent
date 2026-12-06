@@ -137,21 +137,24 @@ export function sidecarLevel(
 
 /**
  * Records a turn's level against its conversation, when it is above `defaultLevel` (a conversation at
- * the default needs no file). Oldest raises past the cap fold into one that no rewind lowers.
+ * the default needs no file, unless it is a connector's: then the file is written with no raise, so a
+ * reset can find the conversation even when its turns were refused). Oldest raises past the cap fold
+ * into one that no rewind lowers.
  */
 export function raiseConversationLevel(
   policy: ClassificationPolicy,
   input: { sessionKey: string; level: string; reasons: readonly string[]; userTextHash?: string; runId?: string; surface?: string; rotationBase?: string },
   options: Options = {},
 ): void {
-  if (levelRank(policy.order, input.level) <= levelRank(policy.order, policy.defaultLevel)) return;
+  const above = levelRank(policy.order, input.level) > levelRank(policy.order, policy.defaultLevel);
+  const read: { sidecar?: ConversationSidecar; damaged: boolean } = above || input.rotationBase ? readConversationSidecar(input.sessionKey, options) : { damaged: false };
+  if (!above && (!input.rotationBase || (read.sidecar?.rotationBase === input.rotationBase && !read.damaged))) return;
   const conversation = conversationHmac(input.sessionKey, options);
-  const read = readConversationSidecar(input.sessionKey, options);
   const now = new Date().toISOString();
   const raises = [...(read.sidecar?.raises ?? [])];
   // A damaged record is replaced by one that keeps the top level.
   if (read.damaged) raises.push({ level: policy.order.top, reasons: [], at: now });
-  raises.push({ level: policy.order.levels[levelRank(policy.order, input.level)]!.id, reasons: [...new Set(input.reasons)], ...(input.userTextHash ? { userTextHash: input.userTextHash } : {}), ...(input.runId ? { runId: input.runId } : {}), at: now });
+  if (above) raises.push({ level: policy.order.levels[levelRank(policy.order, input.level)]!.id, reasons: [...new Set(input.reasons)], ...(input.userTextHash ? { userTextHash: input.userTextHash } : {}), ...(input.runId ? { runId: input.runId } : {}), at: now });
   let kept = raises;
   if (raises.length > MAX_RAISES) {
     const fold = raises.slice(0, raises.length - MAX_RAISES + 1);

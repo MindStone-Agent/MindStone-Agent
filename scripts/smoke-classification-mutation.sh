@@ -40,12 +40,14 @@ if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WOR
 echo "unmutated copy: smoke passes"
 
 # name | file | text to find (exactly once) | replacement
-MUTANTS="$(cat <<'EOF'
+# (read, not $(cat <<EOF): bash 3.2 misparses a quote inside a heredoc in a command substitution.)
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOF' || true
 refuse path (gateway)|packages/mindstone-gateway/src/index.ts|  if (classified?.outcome.outcome === "refuse") {|  if (classified?.outcome.outcome === "refuse" && (false as boolean)) {
 route path (gateway)|packages/mindstone-gateway/src/index.ts|  if (classified?.outcome.outcome === "route") model = { ...model, id: classified.outcome.model };|  if (classified?.outcome.outcome === "route" && (false as boolean)) model = { ...model, id: classified.outcome.model };
 sticky level (the conversation level read back)|packages/mindstone-core/src/classification/turn.ts|    sessionLevel: sidecar ? sidecarLevel(policy, sidecar, rewind) : undefined,|    sessionLevel: undefined,
 rewind lowers the level when it settles|packages/mindstone-gateway/src/index.ts|              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: run.id });|              void hashes;
-client-sent classification ignored|packages/mindstone-gateway/src/classification-gate.ts|  if (!classificationOn \|\| !metadata \|\| !Object.hasOwn(metadata, "classification")) return metadata;|  return metadata;
+client-sent classification ignored|packages/mindstone-gateway/src/classification-gate.ts|  if (!classificationOn \|\| !metadata \|\| !Object.hasOwn(metadata, "classification")) return metadata;|  if (!classificationOn \|\| !metadata \|\| !Object.hasOwn(metadata, "classification") \|\| (true as boolean)) return metadata;
 handoff session check (CLI chat)|packages/mindstone-core/src/chat/run.ts|    && (!classification.enabled \|\| handoffSessionKey(currentHandoff.text) === input.sessionKey)|    && true
 refuse path (core chat turn)|packages/mindstone-core/src/chat/run.ts|    if (classified.outcome.outcome === "refuse") {|    if (classified.outcome.outcome === "refuse" && (false as boolean)) {
 route path (core chat turn)|packages/mindstone-core/src/chat/run.ts|  const turnModel: MindStoneModelInfo = classified?.outcome.outcome === "route" ? { ...input.model, id: classified.outcome.model } : input.model;|  const turnModel: MindStoneModelInfo = input.model;
@@ -56,9 +58,10 @@ an invalid enabled config refuses|packages/mindstone-core/src/classification/led
 approval refuses until PR 10, and says so|packages/mindstone-core/src/classification/ledger.ts|  if (decision.outcome === "approval") return refusal("approval_pending");|  if (decision.outcome === "approval") return refusal("uncleared");
 a route target must fit the conversation|packages/mindstone-core/src/classification/ledger.ts|      if (input.fits && !(await input.fits(candidate))) continue;|      void input.fits;
 a reset needs advanced settings|packages/mindstone-gateway/src/index.ts|    if (!readAdminPermissions(paths.dataDir).advancedSettings) {\n      refuse(403, { error: "resetting a conversation's classification level|    if ((false as boolean) && !readAdminPermissions(paths.dataDir).advancedSettings) {\n      refuse(403, { error: "resetting a conversation's classification level
+concurrent turns on a conversation decide one at a time|packages/mindstone-core/src/classification/turn.ts|  await previous;\n  try {|  void previous;\n  try {
+a route target Pi's registry doesn't list never fits|packages/mindstone-gateway/src/classification-gate.ts|  if (!listed) return false;|  if (!listed) return true;
 a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
 EOF
-)"
 
 killed=0
 survived=()
@@ -94,6 +97,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
+if [[ "${total}" -lt 18 ]]; then echo "only ${total} mutants were read; expected 18"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"
