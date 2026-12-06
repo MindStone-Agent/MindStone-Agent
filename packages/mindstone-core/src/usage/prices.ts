@@ -81,16 +81,15 @@ function nameWords(name: string): string[] {
     .filter(Boolean);
 }
 
-/** What may follow a credential inside one run and leave it a credential: `tokenvalue`, `accesskeyid`, `token2`. */
-const RUN_SUFFIX = "(?:id|value|str|string|pem|\\d+)?";
 /**
- * One run with no separator in it (`accesstoken`, `clientsecret`, `secretkey`, `accesskeyid`), judged the
- * way its words would be if it were split: a credential word or a key after a key prefix ends the run, or
- * is followed only by an id, value, string, pem or number; or the run starts with secret or password.
- * A plural is not a credential word, so `maxtokens` stays allowed, and so does `tokenizer`.
+ * One run with no separator in it (`accesstoken`, `clientsecret`, `apikeyv2`, `pwdhash`), judged the way its
+ * words would be if it were split: a credential word, a key after a key prefix, or sessionid anywhere in
+ * it, whatever follows; or the run starts with secret, password or credential. Only a plural or an -ize
+ * after the word leaves it allowed (`maxtokens`, `tokenizer`), as the split word `tokens` is; `tokenstr`
+ * is still refused.
  */
 const CREDENTIAL_RUN = new RegExp(
-  `(?:${[...CREDENTIAL_WORDS, ...KEY_PREFIXES.map((prefix) => `${prefix}key`), "sessionid"].join("|")})${RUN_SUFFIX}$` +
+  `(?:${[...CREDENTIAL_WORDS, ...KEY_PREFIXES.map((prefix) => `${prefix}key`), "sessionid"].join("|")})(?!s(?!tr)|i[sz])` +
     "|^(?:secret|password|passwd|passphrase|credential)",
 );
 
