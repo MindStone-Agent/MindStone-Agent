@@ -89,6 +89,9 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
     secret: 42,
     completeSimple(model, context) { sent.push(["complete", `${model.provider}/${model.id}`]); return Promise.resolve({ stopReason: "stop", content: [{ type: "text", text: "hi" }] }); },
     streamSimple(model) { sent.push(["stream", `${model.provider}/${model.id}`]); return { async *[Symbol.asyncIterator]() {}, result: async () => ({ stopReason: "stop" }) }; },
+    complete(model) { sent.push(["complete2", `${model.provider}/${model.id}`]); return Promise.resolve({ stopReason: "stop" }); },
+    stream(model) { sent.push(["stream2", `${model.provider}/${model.id}`]); return { async *[Symbol.asyncIterator]() {}, result: async () => ({ stopReason: "stop" }) }; },
+    streamDeferred(model) { sent.push(["deferred", `${model.provider}/${model.id}`]); return { async *[Symbol.asyncIterator]() {}, result: async () => ({ stopReason: "stop" }) }; },
   };
   const runtime = guardModelRuntime(fake);
   ok(guardModelRuntime(runtime) === runtime && runtime.secret === 42, "wrapping twice is a no-op; other members pass through");
@@ -97,6 +100,11 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   const stream = runtime.streamSimple(model, {});
   const events = []; for await (const event of stream) events.push(event);
   eq([events.length, events[0].type, (await stream.result()).stopReason, sent.length], [1, "error", "error", 0], "a streamSimple without a ticket (cache warming on) ends in an error and sends nothing");
+  const refusedMessage = (await stream.result()).errorMessage;
+  ok(!/\d/.test(refusedMessage) && core.isClassificationRefusal(new Error(`x: ${refusedMessage}`)), "the refusal's message has no digits (Pi never retries it) and is recognised as a refusal");
+  ok(!core.isClassificationRefusal(new Error("500 server error")), "an ordinary failure isn't a refusal");
+  await assert.rejects(runtime.complete(model, {}), ClassificationCallRefusedError); count += 1;
+  eq([(await runtime.stream(model, {}).result()).stopReason, (await runtime.streamDeferred(model, {}).result()).stopReason, sent.length], ["error", "error", 0], "complete, stream and streamDeferred are guarded too");
   await assert.rejects(runtime.completeSimple(model, {}), ClassificationCallRefusedError); count += 1;
   eq(sent.length, 0, "a completeSimple without a ticket sends nothing");
   const ticket = await ticketFor("openai/gpt-5");
@@ -104,7 +112,8 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   eq(sent, [["complete", "openai/gpt-5"]], "inside a turn's scope the call goes through");
   setClassificationConfigSource(() => off);
   runtime.streamSimple(model, {}); await runtime.completeSimple(model, {});
-  eq(sent.length, 3, "off: the runtime behaves exactly as before");
+  await runtime.complete(model, {}); runtime.stream(model, {});
+  eq(sent.length, 5, "off: the runtime behaves exactly as before");
   setClassificationConfigSource(undefined);
 }
 
@@ -134,6 +143,13 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   eq(await withClassificationScope(internal, () => describe(image)), "a cat", "a vision model cleared for the level describes it");
 }
 
+// --- A request that can't be read isn't sent. ---
+{
+  const cyclic = {}; cyclic.self = cyclic;
+  const scope = { loaded, ticket: await ticketFor("openai/gpt-5"), level: () => "public", purpose: "chat_reply" };
+  eq(withClassificationScope(scope, () => checkClassifiedPayload("openai/gpt-5", cyclic))?.why, "payload", "an unreadable payload is stopped (fail closed)");
+}
+
 // --- Pi resources when on. ---
 {
   const offOptions = gw.piSessionRunnerOptions({ routing: { mode: "pi-session", pi: { additionalExtensionPaths: ["/x.ts"] } } }, "owner");
@@ -161,6 +177,11 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   queue.enqueue({ config, sessionKey: "s", agentId: "default", runId: "r", userEntry: entry("user", "x"), assistantEntry: entry("assistant", "y"), recalledMemoryIds: [], classification: { skip: "stub/d isn't cleared for Confidential data" } });
   await queue.idle();
   eq([decided, called, events.at(-1)?.metadata.outcome], [0, 0, "skipped_classification"], "a learning job above clearance is recorded as skipped_classification and nothing is sent");
+  // A refusal at call time (classification turned on after the job was queued) is a skip, not a failure that pauses learning.
+  const refusingQueue = new MemoryLearningQueue({ decide: async () => { throw new ClassificationCallRefusedError({ model: "stub/d", level: "restricted", reasons: [], why: "no_scope" }); }, call: async () => { throw new Error("no"); }, appendEvent: (event) => events.push(event), indexWritten: () => {}, liveConfig: () => config });
+  refusingQueue.enqueue({ config, sessionKey: "s", agentId: "default", runId: "r2", userEntry: entry("user", "x"), assistantEntry: entry("assistant", "y"), recalledMemoryIds: [] });
+  await refusingQueue.idle();
+  eq(events.at(-1)?.metadata.outcome, "skipped_classification", "a refused decision call is recorded as skipped_classification (no pause)");
 }
 
 // --- The route note is the runtime's: a model reading earlier replies never sees it. ---
@@ -168,6 +189,7 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   const note = core.classificationNoticeText(loaded.policy, { outcome: "route", model: "local/big", requestedModel: "openai/gpt-5", level: "confidential", reasons: [], ruleId: "x", ticket: undefined }, "console");
   eq(core.stripGatewayNotes(`The answer.\n\n${note}`), "The answer.", "the route note is taken out of a stored reply before a model reads it");
   eq(core.stripGatewayNotes("(This conversation holds a lot of history.) More text."), "(This conversation holds a lot of history.) More text.", "a paragraph that only starts the same way is left whole");
+  eq(core.stripGatewayNotes("Done.\n\n(This conversation holds 12 messages so far.)"), "Done.\n\n(This conversation holds 12 messages so far.)", "a model's own closing paragraph in that shape is left too (only the whole template is the note)");
 }
 
 // --- CLI chat: a route target must be listed and fit the window. ---
@@ -180,6 +202,17 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   const onUnlisted = { ...on, outcomes: { confidential: { uncleared: "route", routeTo: ["local/small", "local/big"] }, restricted: { uncleared: "refuse" } } };
   const second = await runMindStoneChatTurn({ agentId: "default", sessionKey: "agent:default:cli-unlisted", message: "card 4111 1111 1111 1111", config: { routing: { mode: "mock" }, classification: onUnlisted }, provider: unlisted, model: { id: "openai/gpt-5", provider: "pi", contextWindowTokens: 128000 } });
   eq(second.model, "local/big", "and one the provider doesn't list");
+}
+// --- A refusal Pi swallowed never mislabels a later, unrelated failure. ---
+{
+  const swallowing = { id: "fake", listModels: async () => [], async completeChat(request) {
+    let refusedHere = false;
+    try { checkClassifiedModelCall("unlisted/uncleared-compaction-model"); } catch { refusedHere = true; /* swallowed, as Pi does a threshold compaction */ }
+    if (!refusedHere) throw new Error("control: the swallowed call should have been refused");
+    throw new Error("the provider returned 500");
+  } };
+  const openOn = { ...on, models: { clearance: [{ match: "local/big", level: "restricted" }, { match: "local/small", level: "restricted" }, { match: "unlisted/*", level: "public" }, { match: "*", level: "internal" }] } };
+  await assert.rejects(runMindStoneChatTurn({ agentId: "default", sessionKey: "agent:default:swallowed", message: "card 4111 1111 1111 1111", config: { routing: { mode: "mock" }, classification: openOn }, provider: swallowing, model: { id: "openai/gpt-5", provider: "fake", contextWindowTokens: 128000 } }), /returned 500/); count += 1;
 }
 console.log(`classification ticketed unit assertions passed (${count})`);
 NODE

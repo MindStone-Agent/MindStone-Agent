@@ -91,12 +91,17 @@ PR 3 settles these:
 - **The ticket travels in the call scope, not in `MindStoneChatRequest`.** Each turn and background
   job runs in an `AsyncLocalStorage` scope (`withClassificationScope`, core `scope.ts`) holding the
   policy, the ticket preflight minted and the content's level, read again on each call. Both Pi
-  providers' runtimes are wrapped (`guardModelRuntime`), so `completeSimple` and `streamSimple` check
-  the model they are actually handed against that scope before sending: a forged or other-policy
+  providers' runtimes are wrapped (`guardModelRuntime`), so every method that sends to a model
+  (`completeSimple`, `complete`, `streamSimple`, `stream`, `streamDeferred`, `fetchDeferred`; the
+  registry an extension gets calls the same runtime) checks the model it is actually handed against
+  that scope before sending: a forged or other-policy
   ticket, a call outside any scope (once the gateway's config source says classification is on), a
   call after the turn's scope closed (a cache-warming timer), and a model not cleared for the level
-  are all refused. A refused `streamSimple` ends at once with an error message, the way Pi's own
-  setup failures do; a refused `completeSimple` rejects. Threading the ticket through every
+  are all refused. A refused stream ends at once with an error message, the way Pi's own setup
+  failures do, and a refused promise rejects; the message is a fixed phrase with no digits
+  (`CLASSIFICATION_REFUSAL_MARKER`), so Pi's retry rule (status codes anywhere in the text) never
+  retries a refusal, and the gateway reports a turn as refused only when its failure carries that
+  phrase (a refusal Pi swallowed, such as a threshold compaction, never mislabels a later failure). Threading the ticket through every
   request type would add a type check but no runtime protection the scope doesn't already give.
 - **The backstop** (M3) runs in the Pi session's `onPayload`: detectors over the whole request (the
   system prompt, history, tool results, tool-call arguments), with the turn's level, against the model
@@ -105,12 +110,15 @@ PR 3 settles these:
   refusal notice. Until PR 7 masks detector hits in tool output, a credential in a tool's output on a
   model cleared below it ends that turn and raises the conversation (D1's false-positive cost).
 - **Pi's compaction and fallback** (M4, the first call's fallback) are the runtime wrapper's: the
-  model Pi actually calls is checked. The gateway-requested compaction (M5) runs inside the turn's
-  scope; refused, it fails and is skipped (the handoff is still written).
+  model Pi actually calls is checked. An overflow compaction refused mid-turn ends the turn with the
+  notice; a threshold compaction refused is skipped by Pi itself (the turn goes on, uncompacted). The
+  gateway-requested compaction (M5) runs inside the turn's scope; refused, it fails and is skipped
+  (the handoff is still written). A refusal raises the conversation only for a payload hit (content
+  that entered unlabelled); a model refusal raises nothing, since nothing new entered.
 - **Titles and summaries** (M6, M7) are judged at the highest of the conversation's stored level and
   transcript labels (when the request names a conversation), the level any supplied message was
-  stored at (a per-user hash index under `<dataDir>/classification/content/`, hashes and level ids
-  only, newest 5,000 per user), the detectors, and the top level when no conversation is named. A
+  stored at (a per-user index under `<dataDir>/classification/content/`, text hashes keyed with the
+  install key and level ids only, newest 5,000 per user; writes aren't locked), the detectors, and the top level when no conversation is named. A
   title no model is cleared for is made without one (its first words, detector spans masked); a
   summary is refused (`409 classification_refused`, with the notice).
 - **The vision describer** (M9): a vision model not cleared for the turn's level isn't sent the
@@ -119,9 +127,9 @@ PR 3 settles these:
   sent) when the conversation's level is above `memory.maxLevel` or above what the decision model or
   the writer is cleared for; otherwise their calls run in a scope at that level. The decision model's
   own wire call (`/v1/systemone`) is checked like any model call.
-- **Pi resources:** with classification on, every turn gets `noDiscoveredExtensions` and
-  `noContextFiles` (no configured extension paths either); MindStone's own extension factories still
-  load. No setting turns them back on, so there is no `classification.pi_resources` doctor line.
+- **Pi resources:** with classification on, every turn, the gateway's and CLI chat's and the TUI's,
+  gets `noDiscoveredExtensions` and `noContextFiles` (no configured extension paths either);
+  MindStone's own extension factories still load. No setting turns them back on, so there is no `classification.pi_resources` doctor line.
 - **The route note is a gateway note** (`CLASSIFICATION_ROUTE_NOTE_START`): taken out of stored replies
   before a model reads them, like the approvals note.
 - **The inventory** is `scripts/smoke-classification-inventory.sh` (the repo has no unit test runner):

@@ -31,6 +31,7 @@ import {
   readConversationSidecar,
   sidecarLevel,
   withClassificationScope,
+  isClassificationRefusal,
   type ClassificationCallScope,
   type PreflightOutcome,
 } from "../classification/index.js";
@@ -716,7 +717,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   } catch (error) {
     // A model call the guarded runtime refused mid-turn (a fallback model, Pi's compaction, a payload
     // carrying data the model isn't cleared for): nothing was sent by it, and the user is told.
-    if (classified && callScope?.refused && !(error instanceof ClassificationModelCheckError)) {
+    if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof ClassificationModelCheckError)) {
       const stopped = callScope.refused;
       if (stopped.why === "payload") {
         try {

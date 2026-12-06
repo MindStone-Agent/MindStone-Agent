@@ -26,7 +26,7 @@
  *   no prose.
  */
 import type { ClassificationCallScope, MindStoneConfig, MindStoneRuntimePaths, TranscriptEntry } from "@mindstone-agent/core";
-import { withClassificationScope } from "@mindstone-agent/core";
+import { isClassificationRefusal, withClassificationScope } from "@mindstone-agent/core";
 import {
   DECISION_NOT_CALIBRATED,
   WORKING_NOTE_SLICE_MAX,
@@ -264,6 +264,11 @@ export class WorkingNoteMaintainer {
       }));
     } catch (error) {
       this.#lastAnswered.delete(decisionModel);
+      // Data classification refused the call (nothing sent): a skip, never a failure that pauses updates.
+      if (isClassificationRefusal(error)) {
+        this.#record(job, "skipped_classification", { model: decisionModel, reason: error instanceof Error ? error.message : "refused", sliceEntryIds: sliceIds });
+        return;
+      }
       if (error instanceof DecisionError && (error.kind === "invalid_input" || error.kind === "too_large")) {
         // Refused locally, before anything was sent (invalid input, or over 65,536 bytes even after the budget):
         // asking again would fail the same way. This slice leaves the queue (it stays recallable), and nothing

@@ -1,4 +1,4 @@
-import { ClassificationCallRefusedError, checkClassifiedModelCall } from "@mindstone-agent/core";
+import { CLASSIFICATION_REFUSAL_MARKER, ClassificationCallRefusedError, checkClassifiedModelCall } from "@mindstone-agent/core";
 
 /**
  * The wrapped Pi `ModelRuntime` (#324 PR 3, DATA_CLASSIFICATION_DESIGN.md §3.1): `completeSimple` and
@@ -12,10 +12,6 @@ import { ClassificationCallRefusedError, checkClassifiedModelCall } from "@minds
  * `completeSimple` rejects with ClassificationCallRefusedError.
  */
 type PiModelLike = { provider: string; id: string; api?: string };
-type RuntimeLike = {
-  completeSimple(model: never, context: unknown, options?: Record<string, unknown>): Promise<unknown>;
-  streamSimple?(model: never, context: unknown, options?: Record<string, unknown>): unknown;
-};
 
 const GUARDED = new WeakSet<object>();
 
@@ -24,7 +20,7 @@ function modelId(model: unknown): string {
   return record && typeof record.provider === "string" && typeof record.id === "string" ? `${record.provider}/${record.id}` : "unknown/unknown";
 }
 
-function refusedStream(model: unknown, error: Error): unknown {
+function refusedStream(model: unknown): unknown {
   const record = (model ?? {}) as PiModelLike;
   const message = {
     role: "assistant",
@@ -34,7 +30,9 @@ function refusedStream(model: unknown, error: Error): unknown {
     model: record.id,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     stopReason: "error",
-    errorMessage: error.message,
+    // A fixed phrase with no digits: Pi's retry rule matches status codes anywhere in the message, and a
+    // model id can hold them; a refusal is never retried. The user's notice comes from the gateway.
+    errorMessage: CLASSIFICATION_REFUSAL_MARKER,
     timestamp: Date.now(),
   };
   const events = [{ type: "error", reason: "error", error: message }];
@@ -46,35 +44,40 @@ function refusedStream(model: unknown, error: Error): unknown {
   };
 }
 
-/** The runtime with its model calls checked (§3.1). Wrapping twice is a no-op. */
+/** The runtime's methods that send to a model: the promise ones reject, the stream ones end in an error. */
+const PROMISE_METHODS = new Set(["completeSimple", "complete"]);
+const STREAM_METHODS = new Set(["streamSimple", "stream", "streamDeferred", "fetchDeferred"]);
+
+/** The runtime with its model calls checked (§3.1): every method that sends to a model. Wrapping twice is a no-op. */
 export function guardModelRuntime<T extends object>(runtime: T): T {
   if (GUARDED.has(runtime)) return runtime;
-  const target = runtime as unknown as RuntimeLike;
   const guarded = new Proxy(runtime, {
     get(object, property, receiver) {
-      if (property === "completeSimple") {
-        return (model: never, context: unknown, options?: Record<string, unknown>) => {
+      const value = Reflect.get(object, property, receiver);
+      if (typeof value !== "function") return value;
+      const name = typeof property === "string" ? property : "";
+      if (PROMISE_METHODS.has(name)) {
+        return (model: never, ...rest: unknown[]) => {
           try {
             checkClassifiedModelCall(modelId(model));
           } catch (error) {
             return Promise.reject(error);
           }
-          return target.completeSimple.call(object, model, context, options);
+          return (value as (...args: unknown[]) => unknown).call(object, model, ...rest);
         };
       }
-      if (property === "streamSimple" && typeof target.streamSimple === "function") {
-        return (model: never, context: unknown, options?: Record<string, unknown>) => {
+      if (STREAM_METHODS.has(name)) {
+        return (model: never, ...rest: unknown[]) => {
           try {
             checkClassifiedModelCall(modelId(model));
           } catch (error) {
-            if (error instanceof ClassificationCallRefusedError) return refusedStream(model, error);
+            if (error instanceof ClassificationCallRefusedError) return refusedStream(model);
             throw error;
           }
-          return target.streamSimple!.call(object, model, context, options);
+          return (value as (...args: unknown[]) => unknown).call(object, model, ...rest);
         };
       }
-      const value = Reflect.get(object, property, receiver);
-      return typeof value === "function" ? value.bind(object) : value;
+      return value.bind(object);
     },
   });
   GUARDED.add(guarded);

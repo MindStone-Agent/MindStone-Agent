@@ -7,7 +7,7 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
-import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
@@ -368,7 +368,7 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
     // Data classification's backstop (#324 PR 3, §3.4 M3): detectors over the whole request, with the
     // turn's level, against the model actually called. Off (no scope), nothing is read.
     const refused = checkClassifiedPayload(piModelId(model), outgoing);
-    if (refused) throw new Error(`the request to ${refused.model} was stopped: it carries ${refused.level} data it isn't cleared for`);
+    if (refused) throw new Error(CLASSIFICATION_REFUSAL_MARKER);
     return outgoing;
   };
 }

@@ -42,6 +42,20 @@ export type ClassificationCallRefusal = {
   why: "no_scope" | "closed" | "forged_ticket" | "uncleared" | "payload";
 };
 
+/**
+ * What a refused call's error says inside Pi (a refused stream's message, a stopped request): a fixed
+ * phrase with no digits, so Pi's retry rule (which matches status codes anywhere) never retries it,
+ * and the gateway can tell a refusal from any other failure.
+ */
+export const CLASSIFICATION_REFUSAL_MARKER = "data classification stopped this model call; nothing was sent";
+
+/** True for an error a classification refusal caused: the refusal itself, or Pi's failure carrying the marker. */
+export function isClassificationRefusal(error: unknown): boolean {
+  if (error instanceof ClassificationCallRefusedError) return true;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return message.includes(CLASSIFICATION_REFUSAL_MARKER);
+}
+
 /** A model call classification refused: nothing was sent. */
 export class ClassificationCallRefusedError extends Error {
   readonly refusal: ClassificationCallRefusal;
@@ -79,7 +93,8 @@ let configSource: (() => LoadedClassificationPolicy) | undefined;
 
 /**
  * Where a guarded runtime learns whether classification is on for a call made outside any scope: the
- * gateway and the CLI set it to their loaded config. Unset, such a call is unchecked (off).
+ * gateway sets it to its loaded config. Unset (the CLI, whose turns all run in a scope), such a call is
+ * unchecked.
  */
 export function setClassificationConfigSource(source: (() => LoadedClassificationPolicy) | undefined): void {
   configSource = source;
@@ -135,9 +150,12 @@ export function checkClassifiedPayload(model: string, payload: unknown): Classif
   const policy = scope.loaded.policy;
   let text: string;
   try {
-    text = typeof payload === "string" ? payload : JSON.stringify(payload);
+    text = typeof payload === "string" ? payload : JSON.stringify(payload) ?? "";
   } catch {
-    return undefined;
+    // A request that can't be read can't be checked: it isn't sent.
+    const refusal: ClassificationCallRefusal = { model, level: policy.order.top, reasons: [], why: "payload" };
+    scope.refused = refusal;
+    return refusal;
   }
   // JSON escapes a newline inside a value: read the payload's own text as it would be sent.
   text = text.replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"');

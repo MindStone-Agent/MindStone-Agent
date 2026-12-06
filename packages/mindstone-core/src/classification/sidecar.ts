@@ -263,6 +263,11 @@ function contentIndexPath(userKey: string, options: Options): string {
   return join(classificationDir(options), "content", `${createHmac("sha256", installKey(options)).update(`user:${userKey}`, "utf8").digest("hex").slice(0, 32)}.json`);
 }
 
+/** A text hash as stored: keyed with the install key, so a short message (a lone card number) can't be recovered by hashing guesses. */
+function keyedContentHash(hash: string, options: Options): string {
+  return createHmac("sha256", installKey(options)).update(`content:${hash}`, "utf8").digest("hex").slice(0, 40);
+}
+
 function readContentIndex(path: string): ContentIndex {
   if (!existsSync(path)) return { schema: 1, levels: {} };
   try {
@@ -278,8 +283,9 @@ function readContentIndex(path: string): ContentIndex {
 /**
  * Remembers the level of labelled text above `defaultLevel`, by its hash, per user (§3.4 M6/M7): a
  * client that sends an old conversation's messages under a fresh session key (a title, a summary)
- * still gets them judged at the level they were stored at. Hashes and level ids only, never text;
- * the newest 5,000 per user are kept.
+ * still gets them judged at the level they were stored at. Keyed hashes and level ids only, never text;
+ * the newest 5,000 per user are kept. Writes aren't locked: two turns at once can lose an entry, which
+ * only matters if both are then summarised under a fresh session key.
  */
 export function recordContentLevels(policy: ClassificationPolicy, userKey: string, items: readonly { hash: string; level: string }[], options: Options = {}): void {
   const above = items.filter((item) => /^[0-9a-f]{16,128}$/.test(item.hash) && levelRank(policy.order, item.level) > levelRank(policy.order, policy.defaultLevel));
@@ -292,9 +298,10 @@ export function recordContentLevels(policy: ClassificationPolicy, userKey: strin
     index = { schema: 1, levels: {} };
   }
   for (const item of above) {
-    const previous = index.levels[item.hash];
-    delete index.levels[item.hash];
-    index.levels[item.hash] = previous && levelRank(policy.order, previous) > levelRank(policy.order, item.level) ? previous : item.level;
+    const key = keyedContentHash(item.hash, options);
+    const previous = index.levels[key];
+    delete index.levels[key];
+    index.levels[key] = previous && levelRank(policy.order, previous) > levelRank(policy.order, item.level) ? previous : item.level;
   }
   const keys = Object.keys(index.levels);
   if (keys.length > CONTENT_INDEX_MAX) for (const key of keys.slice(0, keys.length - CONTENT_INDEX_MAX)) delete index.levels[key];
@@ -310,6 +317,6 @@ export function lookupContentLevel(policy: ClassificationPolicy, userKey: string
   } catch {
     return policy.order.top;
   }
-  const found = hashes.map((hash) => index.levels[hash]).filter((level): level is string => typeof level === "string");
+  const found = hashes.map((hash) => index.levels[keyedContentHash(hash, options)]).filter((level): level is string => typeof level === "string");
   return found.length ? maxLevel(policy.order, found, policy.defaultLevel) : undefined;
 }

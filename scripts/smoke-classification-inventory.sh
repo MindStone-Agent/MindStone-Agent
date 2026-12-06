@@ -4,8 +4,8 @@
 # one appears anywhere else, or when a known site moves, so a new call can't bypass the check unseen.
 #   - a Pi ModelRuntime is created only inside guardModelRuntime(…) (the CLI's OAuth login is the one
 #     exception: it signs in and asks no model)
-#   - completeSimple/streamSimple only on a guarded runtime (pi-provider.ts, turn-images.ts) or in the
-#     guard itself; session.prompt/compact and createAgentSession only in pi-session-executor.ts, whose
+#   - completeSimple/streamSimple only on a guarded runtime (pi-provider.ts, turn-images.ts), and the
+#     runtime's other model methods (complete, stream, streamDeferred, fetchDeferred) nowhere directly; session.prompt/compact and createAgentSession only in pi-session-executor.ts, whose
 #     sessions get the guarded runtime
 #   - the decision model's wire call (postSystemOne) only from runDecision, which only the decision
 #     gate calls, and the gate checks the model first; the probe sends fixed text
@@ -31,6 +31,8 @@ ALLOWED = {
     "packages/mindstone-gateway/src/turn-images.ts": 1,  # the vision describer, on the provider's guarded runtime
   },
   r"\.streamSimple\(": {},
+  # The runtime's other model methods: guarded too (classification-runtime.ts), and called nowhere directly.
+  r"(?<![A-Za-z_])(runtime|registry|modelRuntime|modelRegistry)\.(complete|stream|streamDeferred|fetchDeferred)\(": {},
   r"session\.prompt\(": {"packages/mindstone-gateway/src/pi-session-executor.ts": 1},
   r"session\.compact\(": {"packages/mindstone-gateway/src/pi-session-executor.ts": 1},
   r"createAgentSession\(": {"packages/mindstone-gateway/src/pi-session-executor.ts": 2},
@@ -56,6 +58,8 @@ REQUIRED = [
   ("packages/mindstone-gateway/src/pi-session-executor.ts", r"guardModelRuntime\(await modules\.ModelRuntime\.create\("),
   ("packages/mindstone-gateway/src/decision-model.ts", r"checkClassifiedModelCall\(input\.target\.name\);\s*\n\s*await this\.#validate"),
   ("packages/mindstone-gateway/src/pi-session-executor.ts", r"checkClassifiedPayload\("),
+  ("packages/mindstone-gateway/src/classification-runtime.ts", r'PROMISE_METHODS = new Set\(\["completeSimple", "complete"\]\)'),
+  ("packages/mindstone-gateway/src/classification-runtime.ts", r'STREAM_METHODS = new Set\(\["streamSimple", "stream", "streamDeferred", "fetchDeferred"\]\)'),
 ]
 counts = {}
 for package in sorted(os.listdir(os.path.join(root, "packages"))):

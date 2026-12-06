@@ -70,6 +70,8 @@ import {
   handoffLevelFor,
   withClassificationScope,
   withClassificationExempt,
+  isClassificationRefusal,
+  classificationPiResourceOverrides,
   setClassificationConfigSource,
   backgroundClassification,
   raiseConversationLevel,
@@ -1017,6 +1019,8 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
       builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
       // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
@@ -3396,7 +3400,9 @@ async function runConfiguredRouteUncounted(input: {
     // model, its compaction on one, or a request carrying data the model isn't cleared for (the payload
     // backstop). Nothing was sent by that call; the conversation is raised to what the call carried, so
     // the next turn routes or refuses with a notice instead of tripping the same check again.
-    if (classified && callScope?.refused && !(error instanceof PiSessionRewindRequiredError) && !(error instanceof ClassificationModelCheckError)) {
+    // Only when the turn failed because of the refusal: a refusal Pi swallowed (a threshold compaction,
+    // a cache-warming call) leaves `refused` set, and a later, unrelated failure is reported as itself.
+    if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof PiSessionRewindRequiredError) && !(error instanceof ClassificationModelCheckError)) {
       const stopped = callScope.refused;
       try {
         if (stopped.why === "payload") raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons, surface: classificationSurface, ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });

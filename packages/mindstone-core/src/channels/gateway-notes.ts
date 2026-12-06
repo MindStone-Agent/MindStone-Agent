@@ -77,7 +77,14 @@ const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_
  * closes the note: a paragraph that goes on past it is the model's own text,
  * and is left whole.
  */
-const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START, CLASSIFICATION_ROUTE_NOTE_START];
+const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START];
+
+/**
+ * Data classification's route note, matched as its whole template only (no prefix hold while a reply
+ * streams), so a model's own paragraph that merely starts the same way is never touched, with
+ * classification on or off.
+ */
+const CLASSIFICATION_ROUTE_NOTE = /^\(This conversation holds [^()\n]{1,64} data, which [^()\n\s]{1,200} isn't cleared for, so [^()\n\s]{1,200} answered\.\)$/;
 
 /** True when the first ".)" after a reason note's start is where the text ends, or there is none yet. */
 function firstCloseAtEnd(text: string, start: string): boolean {
@@ -96,6 +103,7 @@ export function isGatewayNote(paragraph: string): boolean {
   if (!text.startsWith("(") || !text.endsWith(")")) return false;
   if (EXACT_NOTES.includes(text)) return true;
   if (COUNT_TEMPLATES.some((template) => template.pattern.test(text))) return true;
+  if (CLASSIFICATION_ROUTE_NOTE.test(text)) return true;
   return REASON_NOTE_STARTS.some((start) => text.length > start.length + 2 && text.startsWith(start) && text.endsWith(".)") && firstCloseAtEnd(text, start));
 }
 

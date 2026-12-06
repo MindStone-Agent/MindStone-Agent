@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
+  classificationPiResourceOverrides,
+  classificationPolicyFor,
   loadMindStoneConfig,
   resolveConfigPath,
   resolveConfiguredSessionKey,
@@ -451,6 +453,8 @@ function resolveTuiProvider(config: ReturnType<typeof loadMindStoneConfig>["conf
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       builtinTools: config?.routing?.pi?.builtinTools,
       trustProjectResources: config?.routing?.pi?.trustProjectResources,
     });
@@ -486,6 +490,8 @@ function resolveTuiRunner(config: ReturnType<typeof loadMindStoneConfig>["config
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
+    // Data classification on (#324 PR 3): no discovered extensions or context files.
+    ...classificationPiResourceOverrides(classificationPolicyFor(config)),
     builtinTools: config?.routing?.pi?.builtinTools,
     trustProjectResources: config?.routing?.pi?.trustProjectResources,
   });

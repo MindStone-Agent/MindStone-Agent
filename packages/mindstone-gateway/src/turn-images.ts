@@ -305,7 +305,7 @@ export function visionModelDescriber(input: {
       if (error instanceof ClassificationCallRefusedError) {
         const scope = currentClassificationScope();
         if (scope && scope.refused === error.refusal) scope.refused = undefined;
-        throw new VisionDescribeError(`it isn't cleared for this conversation's data (${error.refusal.level})`);
+        throw new VisionDescribeError("it isn't cleared for this conversation's data");
       }
       throw new VisionDescribeError(controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : "the call failed");
     } finally {

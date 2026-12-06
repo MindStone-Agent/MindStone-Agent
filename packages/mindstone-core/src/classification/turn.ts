@@ -278,3 +278,12 @@ export function backgroundClassification(input: {
   }
   return { scope: { loaded: classified.loaded, level: () => level, reasons: [...classified.ledger.reasons], purpose: input.purpose, sessionKey: input.sessionKey } };
 }
+
+/**
+ * Pi's resources with classification on (§3.1): no discovered extensions (arbitrary code with network
+ * and model access), no configured extension paths and no context files (unlabelled system prompt).
+ * MindStone's own extension factories still load. Off: nothing, so the options stay as configured.
+ */
+export function classificationPiResourceOverrides(loaded: LoadedClassificationPolicy): { noDiscoveredExtensions?: true; additionalExtensionPaths?: string[]; noContextFiles?: true } {
+  return loaded.enabled ? { noDiscoveredExtensions: true, additionalExtensionPaths: [], noContextFiles: true } : {};
+}

@@ -24,7 +24,7 @@
  *   holds the models' prose.
  */
 import type { ClassificationCallScope, MindStoneConfig, TranscriptEntry } from "@mindstone-agent/core";
-import { withClassificationScope } from "@mindstone-agent/core";
+import { isClassificationRefusal, withClassificationScope } from "@mindstone-agent/core";
 import {
   DECISION_NOT_CALIBRATED,
   DecisionError,
@@ -303,6 +303,11 @@ export class MemoryLearningQueue {
       }));
     } catch (error) {
       this.#lastAnswered.delete(decisionModel);
+      // Data classification refused the call (nothing sent): a skip, never a failure that pauses learning.
+      if (isClassificationRefusal(error)) {
+        this.#record(turn, "skipped_classification", { model: decisionModel, reason: error instanceof Error ? error.message : "refused" });
+        return;
+      }
       if (error instanceof DecisionError && (error.kind === "invalid_input" || error.kind === "too_large")) {
         // Refused locally, before anything was sent: asking again would fail the same way, so nothing is kept and
         // nothing pauses. A server's own 413 (server_too_large) is a failure like any other: recorded and paused.
@@ -369,6 +374,10 @@ export class MemoryLearningQueue {
         timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
       }));
     } catch (error) {
+      if (isClassificationRefusal(error)) {
+        this.#record(turn, "skipped_classification", { ...decisionCall, decision, model: writer, reason: error instanceof Error ? error.message : "refused" });
+        return;
+      }
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
       // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
       this.#lastAnswered.delete(writer);
