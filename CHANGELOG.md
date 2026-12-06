@@ -61,6 +61,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **The price table has its own admin route** (#323): `GET`/`PUT /admin/usage/prices` read and save it whole, unmasked, with a strong `If-Match` etag (a second editor gets `412`) and an audit entry. A save that adds or changes a source holding a credential is refused, and one stored before is shown hidden. The masked `GET /admin/config` no longer carries `usage.prices`, and `PATCH /admin/config/usage` refuses a `prices` key, so saving one price can't write masked text over other entries' sources.
 - **The host updater says `running` as soon as it takes a request** (#322), before it resolves the release, so the gateway refuses a second request for the whole run. Until now there were a few seconds in which a second request was accepted and later overwrote the first run's result.
 
+### Security
+- **Patched shell-quote and node-forge in the vendored Pi** (`vendor/pi`): shell-quote 1.10.0 to 1.12.0 and node-forge 1.4.0 to 1.4.4. Both are used only by Pi's example sandbox and gondolin extensions, which MindStone does not load. zod 3.25.76, which the example sandbox extension's `@anthropic-ai/sandbox-runtime` uses, has no fixed 3.x release and stays; MindStone never loads that code.
+
 ## [0.2.0-beta] - 2026-12-06
 
 The second beta, and the first published as a GitHub release. Tested with **MindStone Console 0.1.0-beta** (the stack journey on this pair).
