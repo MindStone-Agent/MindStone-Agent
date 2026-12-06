@@ -96,7 +96,7 @@ function Install-MindStoneStack {
     $CreatedFiles = @('compose.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'search.env', 'admin-password', '.admin-created', $Marker)
     # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env
     # only: the installer's own docker compose commands run without them.
-    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_INSTALLER|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID)$'
+    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID)$'
     $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     $PathComparison = [StringComparison]::Ordinal
@@ -1311,6 +1311,12 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-EnvValue $S.EnvFile 'MINDSTONE_REF' $agentGitRef
         # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
         Write-EnvValue $S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'
+        # Which half is built from a local checkout (#375): both, msa, console, or 0 (none). A half from a checkout
+        # ignores its ref, a half from GitHub doesn't, so the Updates card gives each case its own command. Only which
+        # half: the gateway is never told the paths.
+        $localSource = '0'
+        if ($msaCheckout -and $consoleCheckout) { $localSource = 'both' } elseif ($msaCheckout) { $localSource = 'msa' } elseif ($consoleCheckout) { $localSource = 'console' }
+        Write-EnvValue $S.EnvFile 'MINDSTONE_LOCAL_SOURCE' $localSource
         # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
         if (-not $consoleClone) { Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef }
         Write-EnvValue $S.EnvFile 'CONSOLE_PORT' $consolePort
@@ -1597,10 +1603,19 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($dirArg) { $updateCommand = "$runCommand$dirArg" }
         $updateNote = '(the same refs and ports as now; secrets and data are kept)'
         $uninstallCommand = "$runCommand$dirArg -Uninstall"
+        $updatesNote = "MindStone settings shows when a newer release is out. To install it, run this`n              again with its versions: -Ref <tag> -ConsoleRef <tag>. (Updating from the`n              Console needs the host updater, which isn't available on Windows yet.)"
         if ($msaCheckout -or $consoleCheckout) {
+            $updatesNote = "MindStone settings shows when a newer release is out, and how to install it here."
             $updateCommand = "git pull in your checkout(s), then run install-stack.ps1 again$dirArg"
             $updateNote = "(it builds from the same checkouts; secrets and data are kept;`n              -FromGitHub goes back to GitHub)"
-            $uninstallCommand = "powershell -ExecutionPolicy Bypass -File .\install-stack.ps1$dirArg -Uninstall   (from your checkout)"
+            if (-not $consoleCheckout) {
+                $updateCommand = "git pull in your checkout, then run install-stack.ps1 again$dirArg -ConsoleRef <the Console's release tag>"
+                $updateNote = "(the Console is cloned at its ref; secrets and data are kept;`n              -FromGitHub goes back to GitHub)"
+            } elseif (-not $msaCheckout) {
+                $updateCommand = "git pull in your Console checkout, then run this installer again$dirArg -Ref <the release tag>"
+                $updateNote = '(MindStone-Agent comes from GitHub at its ref; secrets and data are kept)'
+            }
+            if ($msaCheckout) { $uninstallCommand = "powershell -ExecutionPolicy Bypass -File .\install-stack.ps1$dirArg -Uninstall   (from your checkout)" }
         }
         Write-Host @"
 
@@ -1615,9 +1630,7 @@ COMPOSE_* or OLLAMA_BASE_URL set in this session overrides it, so remove those f
   Stop:       Set-Location -LiteralPath $dirQ; docker compose stop
   Start:      Set-Location -LiteralPath $dirQ; docker compose up -d
   Customise:  put your changes in $([IO.Path]::Combine($S.InstallDir, 'compose.override.yml')) (never overwritten)
-  Updates:    MindStone settings shows when a newer release is out. To install it, run this
-              again with its versions: -Ref <tag> -ConsoleRef <tag>. (Updating from the
-              Console needs the host updater, which isn't available on Windows yet.)
+  Updates:    $updatesNote
   Update:     $updateCommand
               $updateNote
   Uninstall:  $uninstallCommand
