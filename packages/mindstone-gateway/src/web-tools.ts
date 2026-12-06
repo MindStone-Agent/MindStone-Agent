@@ -269,9 +269,9 @@ export function htmlToText(html: string): { title: string; text: string } {
   const lower = asciiLower(html);
   const n = html.length;
   const noCloseAfter = new Map<string, number>();
-  /** Where `</name` (whole name) is at or after `from`, or -1. */
   /** The last close found per name, and the position its search started from (searches only move forward). */
   const lastFound = new Map<string, { from: number; at: number }>();
+  /** Where `</name` (whole name) is at or after `from`, or -1. */
   const closeAt = (name: string, from: number): number => {
     const known = noCloseAfter.get(name);
     if (known !== undefined && from >= known) return -1;
