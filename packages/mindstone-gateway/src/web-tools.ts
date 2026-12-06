@@ -233,8 +233,9 @@ function requestPinned(url: URL, address: string, signal: AbortSignal | undefine
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", mdash: "—", ndash: "–", hellip: "…", copy: "©", reg: "®", trade: "™", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“" };
 
 /**
- * Elements whose content is raw text, never read: skipped to their closing tag. A browser treats the rest
- * of the page as their content when that tag never comes, and so does this.
+ * Elements whose content is raw text, never read: skipped to their closing tag. One that never closes loses
+ * only its tag (its content is then read as text, inside the frame): a guess that shows a little more is
+ * better than one that drops a page a browser shows.
  */
 const RAW_TEXT_ELEMENTS = new Set(["script", "style", "title", "noscript", "iframe"]);
 /**
@@ -260,7 +261,7 @@ function endsName(lower: string, at: number): boolean {
 /**
  * A page's readable text: scripts, styles and markup gone, blocks on their own lines, entities decoded.
  * One pass, in time linear in the page (a page is the web's to write: no input may cost more than reading
- * it a few times). Every search moves forward; a closing tag searched for and not found is remembered as
+ * it a few times). Only an unclosed comment ends the text early. Every search moves forward; a closing tag searched for and not found is remembered as
  * absent from there on, so it is never searched for again.
  */
 export function htmlToText(html: string): { title: string; text: string } {
@@ -304,8 +305,8 @@ export function htmlToText(html: string): { title: string; text: string } {
     }
     const gt = html.indexOf(">", lt + 1);
     if (gt < 0) break;
-    // The whole name, hyphens included: <title-bar> is a custom element, not a title.
-    const name = /^\/?([a-z][a-z0-9-]*)/.exec(lower.slice(lt + 1, Math.min(gt, lt + 40)))?.[1] ?? "";
+    // The whole name, as HTML ends it: <title-bar>, <title_bar> and <script:x> aren't title or script.
+    const name = /^\/?([a-z][^\t\n\f\r />]*)/.exec(lower.slice(lt + 1, Math.min(gt + 1, lt + 41)))?.[1] ?? "";
     const closing = lower[lt + 1] === "/";
     // "/>" ends an element only where HTML lets it (foreign content, void elements); template ignores it.
     const selfClosed = lower[gt - 1] === "/" && name !== "template";
@@ -313,10 +314,14 @@ export function htmlToText(html: string): { title: string; text: string } {
       if (closing) foreignDepth = Math.max(0, foreignDepth - 1);
       else if (!selfClosed) foreignDepth += 1;
     }
-    // In foreign content "/>" closes any element: only the tag goes.
-    if (!closing && RAW_TEXT_ELEMENTS.has(name) && !(selfClosed && foreignDepth > 0)) {
+    // In svg or MathML nothing is raw text: their tags just go.
+    if (!closing && RAW_TEXT_ELEMENTS.has(name) && foreignDepth === 0) {
       const end = closeAt(name, gt + 1);
-      if (end < 0) break;
+      if (end < 0) {
+        parts.push(" ");
+        i = gt + 1;
+        continue;
+      }
       if (name === "title" && title === undefined && foreignDepth === 0) title = decodeEntities(html.slice(gt + 1, end)).replace(/\s+/g, " ").trim();
       const after = html.indexOf(">", end);
       parts.push(" ");

@@ -164,7 +164,10 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   const sample = web.htmlToText("<HTML><HEAD><TITLE>A &amp; B</TITLE><SCRIPT>bad()</SCRIPT></HEAD><BODY><!-- hidden --><P>One<BR>Two</P><Noscript>no</Noscript><div>Three &lt;3&gt; &#x41;&#66;</div><p>unclosed <b>bold");
   is("W4b upper-case markup", sample, { title: "A & B", text: "One\nTwo\n\nThree <3> AB\n\nunclosed bold" });
   is("W4b an unclosed comment ends the text", web.htmlToText("<p>kept</p><!-- never closed <p>dropped").text, "kept");
-  is("W4b an unclosed script ends the text", web.htmlToText("<p>kept</p><script>dropped").text, "kept");
+  is("W4b an unclosed script loses only its tag", web.htmlToText("<p>kept</p><script>after").text, "kept\nafter");
+  is("W4b an unclosed title in an svg doesn't hide the body", web.htmlToText("<title>R</title><svg><title>icon</svg><p>Body</p>"), { title: "R", text: "icon\nBody" });
+  is("W4b an unclosed style in an svg doesn't skip to a later </style>", web.htmlToText("<svg><style>.a{}</svg><p>Body</p><style>x</style><p>After</p>").text, ".a{}\nBody\n\nAfter");
+  is("W4b <title_bar> and <script:x> are other elements", web.htmlToText("<title>R</title><title_bar>Hi</title_bar><script:x>There</script:x><p>body text</p>"), { title: "R", text: "Hi There\nbody text" });
   // Valid pages a browser shows in full: an omitted </head>, a self-closed svg, a "<" in text, an svg's text.
   is("W4b an omitted </head>", web.htmlToText("<html><head><meta charset=utf-8><title>Prices</title><body><h1>Plan</h1><p>Pro costs $20 a month.</p>"), { title: "Prices", text: "Plan\n\nPro costs $20 a month." });
   is("W4b a self-closed svg", web.htmlToText("<p>Before</p><svg class=icon /><p>Important body text</p>").text, "Before\n\nImportant body text");
