@@ -30,7 +30,9 @@ Before you say the work is done, mark each item done, or say which ones aren't a
 </plan>
 ```
 
-The tools statement's when-to-use line for `todo`: a request with three or more steps, or a request for a plan; not for one-step questions.
+The tools statement's when-to-use line for `todo`: for work the agent will do itself in three or more steps, call `todo` first with the plan, then search or act, and mark each step done as it goes; not for one-step questions or the user's own plans or chores (those go in the reply).
+
+To probe the wording, the eval harness can replace or drop any tool's line for one run: `npm run eval:tool-use -- --tool-line todo="..."` or `--drop-tool-line mindstone_memory_search` (the output says PROBE).
 
 ## Edits and regenerates
 

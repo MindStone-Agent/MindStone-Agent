@@ -242,6 +242,23 @@ code=$?
 set -e
 [[ "${code}" == "2" ]] && grep -q 'list both or neither' "${TEMP}/one-memory.out" || { cat "${TEMP}/one-memory.out"; fail "a case the gateway can't offer exited ${code}, not 2 with the reason"; }
 
+# Probes (#342 item 3): --tool-line replaces a tool's when-to-use line for the run, --drop-tool-line leaves it out,
+# and the output says PROBE so a probe run can't be read as the product's.
+node scripts/eval-tool-use.mjs --set scripts/eval-sets/tool-use-smoke.json --case exact-call --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model --tool-line "mindstone_memory_search=PROBE-LINE-X" --json "${TEMP}/probe1.json" >"${TEMP}/probe1.out" 2>&1 || true
+node scripts/eval-tool-use.mjs --set scripts/eval-sets/tool-use-smoke.json --case exact-call --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model --drop-tool-line mindstone_memory_search --json "${TEMP}/probe2.json" >"${TEMP}/probe2.out" 2>&1 || true
+node --input-type=module - "${TEMP}" <<'JS' || fail "the probe flags"
+import fs from "node:fs";
+const dir = process.argv[2];
+const section = (n) => JSON.parse(fs.readFileSync(`${dir}/probe${n}.json`, "utf8")).results[0]?.toolsSection ?? "";
+const bad = [];
+if (!section(1).includes("- mindstone_memory_search: PROBE-LINE-X")) bad.push("--tool-line didn't replace the line: " + section(1));
+if (section(2).includes("- mindstone_memory_search:") || !section(2).includes("- mindstone_memory_read:")) bad.push("--drop-tool-line didn't drop only that line: " + section(2));
+for (const n of [1, 2]) if (!/^PROBE: /m.test(fs.readFileSync(`${dir}/probe${n}.out`, "utf8"))) bad.push(`probe run ${n} doesn't say PROBE`);
+if (JSON.stringify(JSON.parse(fs.readFileSync(`${dir}/probe2.json`, "utf8")).toolLines) !== JSON.stringify({ mindstone_memory_search: null })) bad.push("the probe isn't recorded in the results");
+if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
+console.log("probe flags ok");
+JS
+
 # A model that can't be reached makes every case an ERROR: exit 2, not a missed bar.
 DEAD_PORT="$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')"
 set +e
