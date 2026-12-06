@@ -39,6 +39,7 @@ import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
+import { checkForUpdates, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -3231,6 +3232,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, gate.status, { ok: false, error: gate.error });
     return;
   }
+  if (req.method === "GET" && url.pathname === "/admin/updates") {
+    // Release checks (#322): this install's version and the newest release the last check saw.
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir) });
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/admin/status") {
     // supervisor and startedAt (#90): whether the Console can restart this
     // gateway, and a way to see that a restart happened.
@@ -3712,6 +3718,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     appendAdminAudit(paths.dataDir, { userId, action: "refused", status, ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+
+  if (req.method === "POST" && url.pathname === "/admin/updates/check") {
+    // "Check now" (#322). Off with updates.check false: no request is made.
+    if (!gateConfig.config || gateConfig.error || !updatesSettings(gateConfig.config).check) {
+      refuse(409, { error: "update checks are off (updates.check is false in the gateway config)" }, { reason: "updates_check_off" });
+      return;
+    }
+    const state = await checkForUpdates({ config: gateConfig.config, dataDir: paths.dataDir });
+    appendAdminAudit(paths.dataDir, { userId, action: "updates_checked", latest: state.latest?.version ?? null, error: state.error });
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir) });
+    return;
+  }
 
   if (req.method === "PATCH" && url.pathname === "/admin/user") {
     // Replace the default agent's USER.md with the Console's text (#140). The
@@ -8655,7 +8673,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // Release checks (#322): read-only, off with updates.check false.
+  const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
   server.on("close", () => {
+    updateChecks.stop();
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
   });

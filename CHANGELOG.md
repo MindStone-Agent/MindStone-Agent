@@ -6,6 +6,15 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **The gateway checks for a newer release** (#322).
+  - **When:** two minutes after it starts, then every 24 hours (`updates.intervalHours`, 1 to 168), it asks GitHub's releases API for the newest MindStone-Agent release. Drafts are skipped; pre-releases count.
+  - **What it reports:** `GET /admin/updates` gives this install's version (the root `package.json`), the newest release with its notes and the Console version it was tested with, and whether it is newer. `POST /admin/updates/check` checks now and is audited.
+  - **Failures:** a failed check keeps the last good answer and says why.
+  - **Read-only:** it downloads and installs nothing.
+  - **Opt-out:** `updates.check: false` turns it off completely (no request at all, and Check now answers `409`), for air-gapped installs. Anything set but `true`, an `updates` that isn't an object, and a config that is missing or can't be read, count as off.
+  - Covered in `scripts/smoke-update-check.sh` (`npm run smoke:update-check`). Guide: `docs/operations/UPDATES.md`.
+
 ## [0.2.0-beta] - 2026-12-06
 
 The second beta, and the first published as a GitHub release. Tested with **MindStone Console 0.1.0-beta** (the stack journey on this pair).
