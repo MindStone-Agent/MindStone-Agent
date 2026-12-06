@@ -99,7 +99,7 @@ if (usagePriceTable({ prices: [{ ...good.prices[0], input: -1 }, good.prices[1]]
 for (const source of ["https://user:pass@example.com/pricing", "https://example.com/pricing?api_key=abc123", "https://bucket.example.com/p.pdf?X-Amz-Signature=deadbeef", "https://example.com/p?ACCESS_TOKEN=x", "https://example.com/p?api%5Fkey=x", "contract AKIAIOSFODNN7EXAMPLE",
   ...["api_token", "apiToken", "apitoken", "private_token", "x-api-key", "subscription-key", "secret_key", "client_key", "app_key", "application_key", "access_key_id", "AWSAccessKeyId", "jwt", "sig", "key", "client_secret", "Ocp-Apim-Subscription-Key",
     // One run of letters (review 3): judged as the words would be.
-    "accesskey", "ACCESSKEY", "sessiontoken", "refreshtoken", "idtoken", "authtoken", "clientsecret", "apisecret", "secretkey", "privatekey", "authkey", "appkey", "subscriptionkey", "signingkey", "masterkey", "jsessionid", "PHPSESSID", "consumer_key", "oauth_consumer_key", "shared_key", "license_key", "user_key", "oauth_consumerkey", "secretvalue", "passwordhash"].map((name) => `https://example.com/p?${name}=v`)]) {
+    "accesskey", "ACCESSKEY", "sessiontoken", "refreshtoken", "idtoken", "authtoken", "clientsecret", "apisecret", "secretkey", "privatekey", "authkey", "appkey", "subscriptionkey", "signingkey", "masterkey", "jsessionid", "PHPSESSID", "consumer_key", "oauth_consumer_key", "shared_key", "license_key", "user_key", "oauth_consumerkey", "secretvalue", "passwordhash", "pass_word", "Pass-Word"].map((name) => `https://example.com/p?${name}=v`)]) {
   if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
 }
 // Ordinary citations whose parameter names merely contain a credential word are accepted.
