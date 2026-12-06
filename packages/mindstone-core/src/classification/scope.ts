@@ -148,17 +148,27 @@ export function checkClassifiedPayload(model: string, payload: unknown): Classif
   const scope = storage.getStore();
   if (!scope || scope.exempt || !scope.loaded.enabled) return undefined;
   const policy = scope.loaded.policy;
-  let text: string;
-  try {
-    text = typeof payload === "string" ? payload : JSON.stringify(payload) ?? "";
-  } catch {
-    // A request that can't be read can't be checked: it isn't sent.
+  // Every string the request carries, each scanned as itself (no JSON escapes between a value and its text).
+  const strings: string[] = [];
+  const seen = new Set<object>();
+  const collect = (value: unknown, depth: number): boolean => {
+    if (typeof value === "string") {
+      strings.push(value);
+      return true;
+    }
+    if (!value || typeof value !== "object") return true;
+    if (seen.has(value) || depth > 64) return false;
+    seen.add(value);
+    for (const child of Array.isArray(value) ? value : Object.values(value as Record<string, unknown>)) if (!collect(child, depth + 1)) return false;
+    return true;
+  };
+  if (!collect(payload, 0)) {
+    // A request that can't be read whole can't be checked: it isn't sent.
     const refusal: ClassificationCallRefusal = { model, level: policy.order.top, reasons: [], why: "payload" };
     scope.refused = refusal;
     return refusal;
   }
-  // JSON escapes a newline inside a value: read the payload's own text as it would be sent.
-  text = text.replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"');
+  const text = strings.join("\n");
   const hits = detectClassified(text, policyDetectorOptions(policy));
   const detected = detectedLevel(policy, hits);
   if (!detected) return undefined;

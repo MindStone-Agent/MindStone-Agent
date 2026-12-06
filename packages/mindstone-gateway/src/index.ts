@@ -8635,6 +8635,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         summary = summaryClassification ? await withClassificationScope(summaryClassification.scope, run) : await run();
       } catch (error) {
         if (gone.signal.aborted) return;
+        // The routed model was refused at call time: refused with the notice, as at preflight.
+        if (summaryClassification && isClassificationRefusal(error)) {
+          sendJson(res, 409, openAiError(`Not summarised. This conversation holds data that ${summaryClassification.outcome.outcome === "route" ? summaryClassification.outcome.model : "the model"} isn't cleared for at the moment it was asked.`, "classification_refused", "classification_refused"));
+          return;
+        }
         console.warn(`[mindstone] no conversation summary: ${error instanceof Error ? error.message : String(error)}`);
         sendJson(res, 502, openAiError("no summary could be written", "summary_error", "summary_error"));
         return;
@@ -9732,7 +9737,25 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   }
   // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
   // checked against the config as it is then; with classification on it has no ticket and is refused.
-  setClassificationConfigSource(() => classificationPolicyFor(loadGatewayConfig().config));
+  // Cached by the file's size and change time, so a call doesn't read the config each time; a config that
+  // can't be read keeps the last one that could (a moment mid-edit never turns the check off).
+  {
+    let cached: { stamp: string; loaded: ReturnType<typeof classificationPolicyFor> } | undefined;
+    setClassificationConfigSource(() => {
+      try {
+        const path = resolveConfigPath(process.env, runtimePathsFromEnv());
+        const stat = statSync(path);
+        const stamp = `${stat.size}:${stat.mtimeMs}`;
+        if (cached?.stamp === stamp) return cached.loaded;
+        const loaded = loadMindStoneConfig(path);
+        if (loaded.error) return cached?.loaded ?? classificationPolicyFor(undefined);
+        cached = { stamp, loaded: classificationPolicyFor(loaded.config) };
+        return cached.loaded;
+      } catch {
+        return cached?.loaded ?? classificationPolicyFor(undefined);
+      }
+    });
+  }
   // The usage ledger (#323): every model call from here on is counted.
   startUsageLedger(() => loadGatewayConfig().config);
   const server = createServer((req, res) => {

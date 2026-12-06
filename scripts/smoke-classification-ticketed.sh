@@ -125,6 +125,7 @@ const ticketFor = async (model, level = "public") => (await preflightTurn({ load
   const refusal = withClassificationScope(scope, () => checkClassifiedPayload("openai/gpt-5", { messages: [{ role: "tool", content: `out:\n${TOKEN}\n` }] }));
   eq([refusal?.why, refusal?.level, refusal?.reasons], ["payload", "restricted", ["credential"]], "a credential anywhere in the request is caught against the model actually called");
   eq(withClassificationScope(scope, () => checkClassifiedPayload("local/big", { messages: [{ role: "tool", content: TOKEN }] })), undefined, "a model cleared for it passes");
+  eq(withClassificationScope(scope, () => checkClassifiedPayload("openai/gpt-5", { messages: [{ role: "tool", content: `progress 100%\r${TOKEN}` }] }))?.why, "payload", "a token right after a carriage return is still found (each string scanned as itself)");
   eq(checkClassifiedPayload("openai/gpt-5", { messages: [{ content: TOKEN }] }), undefined, "outside a scope (off) the backstop reads nothing");
 }
 
