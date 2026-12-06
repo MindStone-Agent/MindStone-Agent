@@ -208,19 +208,46 @@ if (resourceOptions.additionalThemePaths?.[0] !== '/tmp/themes') throw new Error
 if (!resourceOptions.noExtensions || !resourceOptions.noSkills || !resourceOptions.noPromptTemplates || !resourceOptions.noThemes || !resourceOptions.noContextFiles) throw new Error('resource loader disable flags missing');
 if (!Array.isArray(resourceOptions.extensionFactories) || resourceOptions.extensionFactories.length !== 1) throw new Error('resource loader extension factories missing');
 
+// Unless noExtensions is set, every MindStone factory list starts with the earlier-images extension
+// (#295, #228: earlier user messages' images become a note before each model call), whatever the context
+// policy; the policy and the compaction safeguard add theirs after it.
+const baseFactories = buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' } });
+if (baseFactories.length !== 1) throw new Error('auto-compact policy should create only the earlier-images extension, no context-pruning one');
 const contextPruningFactories = buildMindStonePiExtensionFactories({
   contextManagement: { mode: 'sliding_window', ceilingPercent: 2, floorPercent: 1, minRecentMessages: 1 },
 });
-if (contextPruningFactories.length !== 1) throw new Error('sliding-window context policy did not create Pi extension factory');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' } }).length !== 0) throw new Error('auto-compact policy should not create context-pruning extension by default');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 1) throw new Error('compaction safeguard fallback did not create Pi extension factory');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('context pruning plus compaction safeguard should create two Pi extension factories');
+if (contextPruningFactories.length !== 2) throw new Error('sliding-window context policy did not add its pruning factory after the earlier-images one');
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('compaction safeguard fallback did not create Pi extension factory');
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 3) throw new Error('context pruning plus compaction safeguard should create two Pi extension factories besides the earlier-images one');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true }, noExtensions: true }).length !== 0) throw new Error('noExtensions should suppress MindStone inline factories');
-const contextHandlers = [];
-contextPruningFactories[0]({ on(event, handler) { if (event === 'context') contextHandlers.push(handler); } });
-if (contextHandlers.length !== 1) throw new Error('context pruning factory did not register context handler');
+// Run a factory list's context handlers in order, as Pi's emitContext does (vendor/pi coding-agent
+// core/extensions/runner.ts): on a copy of the messages, each handler sees what the one before it left,
+// without the system messages; its result is the list it returns, or the list it edited in place; an
+// unchanged result changes nothing, and a changed one gets the system message put back in front.
+const sameList = (a, b) => a.length === b.length && a.every((message, index) => message === b[index]);
+const contextChain = (factories) => {
+  const handlers = [];
+  for (const factory of factories) factory({ on(event, handler) { if (event === 'context') handlers.push(handler); } });
+  return { handlers, run: async (event, ctx) => {
+    let messages = structuredClone(event.messages);
+    let changed = false;
+    for (const handler of handlers) {
+      const visible = messages.filter((message) => message.role !== 'system');
+      const snapshot = visible.slice();
+      const result = await handler({ ...event, messages: visible }, ctx);
+      const returned = result?.messages ?? (sameList(visible, snapshot) ? undefined : visible);
+      if (!returned || sameList(returned, snapshot)) continue;
+      const head = messages.find((message) => message.role === 'system');
+      messages = head ? [head, ...returned] : returned;
+      changed = true;
+    }
+    return changed ? { messages } : undefined;
+  } };
+};
+const contextHandlers = contextChain(contextPruningFactories).handlers;
+if (contextHandlers.length !== 2) throw new Error('the sliding-window factory list should register two context handlers (earlier-images, then pruning)');
 const bulky = 'x'.repeat(900);
-const prunedContext = await contextHandlers[0]({
+const bulkyEvent = {
   type: 'context',
   messages: [
     { role: 'system', content: 'preserve system context' },
@@ -228,10 +255,34 @@ const prunedContext = await contextHandlers[0]({
     { role: 'assistant', content: bulky },
     { role: 'user', content: 'preserve latest user' },
   ],
-}, { model: { contextWindow: 1000 } });
+};
+const smallWindow = { model: { contextWindow: 1000 } };
+// Control: without the sliding-window policy the same messages are left as they are.
+if ((await contextChain(baseFactories).run(bulkyEvent, smallWindow)) !== undefined) throw new Error('the earlier-images extension changed a context with no earlier images');
+const prunedContext = await contextChain(contextPruningFactories).run(bulkyEvent, smallWindow);
 if (!prunedContext || prunedContext.messages.length >= 4) throw new Error('context pruning extension did not prune live context');
-if (prunedContext.messages[0].role !== 'system') throw new Error('context pruning extension pruned system context');
+if (prunedContext.messages[0].role !== 'system') throw new Error('the context chain lost the system message');
 if (prunedContext.messages.at(-1)?.content !== 'preserve latest user') throw new Error('context pruning extension pruned latest user message');
+// The pruning handler's own guarantee, with the system message in front of it (as a caller other than
+// Pi's emitContext could pass it): it is kept.
+const directPrune = await contextHandlers[1](structuredClone(bulkyEvent), smallWindow);
+if (!directPrune?.messages || directPrune.messages.length >= 4 || directPrune.messages[0].role !== 'system') throw new Error('context pruning extension pruned system context');
+// The order: the first handler is the earlier-images one (an earlier user image becomes the note), the
+// second is pruning (it leaves the image alone).
+const imageEvent = {
+  type: 'context',
+  messages: [
+    { role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }] },
+    { role: 'assistant', content: 'a picture' },
+    { role: 'user', content: 'and now?' },
+  ],
+};
+const bigWindow = { model: { contextWindow: 1_000_000 } };
+const imagesFirst = await contextHandlers[0](structuredClone(imageEvent), bigWindow);
+if (!imagesFirst?.messages || JSON.stringify(imagesFirst.messages[0].content).includes('"image"') || !JSON.stringify(imagesFirst.messages[0].content).includes('not sent again')) throw new Error('the first context handler is not the earlier-images extension');
+if ((await contextHandlers[1](structuredClone(imageEvent), bigWindow))?.messages?.some((message) => JSON.stringify(message.content).includes('not sent again'))) throw new Error('the second context handler replaced an image: it is not the pruning one');
+const chained = await contextChain(contextPruningFactories).run(imageEvent, bigWindow);
+if (!chained || !JSON.stringify(chained.messages[0].content).includes('not sent again') || chained.messages.length !== 3) throw new Error('the chain did not replace the earlier image, or pruned within a large window');
 
 const safeguardFactory = createMindStoneCompactionSafeguardExtension({ safeguardFallback: true });
 if (!safeguardFactory) throw new Error('compaction safeguard factory missing');

@@ -64,7 +64,18 @@ export type MindStoneMemoryConfig = {
   recall?: MemoryRecallConfig;
   files?: MindStoneFileMemoryConfig;
   /**
-   * Learning from conversations (#317 phase 2). After the owner's own unscoped pi-session turns,
+   * Implicit learning (#317): the background decisions, learning from the owner's turns and the working
+   * note's maintainer. Off unless `enabled` is true: it is opt-in and unmeasured until it passes the
+   * labelled probe set (scripts/probe-sets/learning.json). Both also need `routing.backgroundDecisionModel`;
+   * `learning.enabled` and `workingNote.enabled` false still turn them off. Turning it on needs the
+   * advanced-settings permission.
+   */
+  implicitLearning?: {
+    /** On only when true. */
+    enabled?: boolean;
+  };
+  /**
+   * Learning from conversations (#317 phase 2), with implicit learning on. After the owner's own unscoped pi-session turns,
    * `routing.backgroundDecisionModel` decides whether the turn holds a fact, preference, decision,
    * correction, lesson or open thread worth keeping; if so, the writer writes it as a memory file
    * under `<memoryDir>/learned/YYYY/MM/`, indexed at once, listed by GET /admin/memory/learned and
@@ -73,8 +84,8 @@ export type MindStoneMemoryConfig = {
    */
   learning?: {
     /**
-     * Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel`
-     * is set: choosing that model is the opt-in, and this switch turns it off without losing it.
+     * Off when false. Absent means on, but nothing runs until `memory.implicitLearning.enabled` is true
+     * and `routing.backgroundDecisionModel` is set; this switch turns it off without losing either.
      */
     enabled?: boolean;
   };
@@ -86,7 +97,19 @@ export type MindStoneMemoryConfig = {
    * under `<dataDir>/working-notes/`, never indexed; read by GET /admin/memory/working-note.
    */
   workingNote?: {
-    /** Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel` is set. */
+    /**
+     * Off when false (no note in the prompt, no background updates). Absent means on: a note is placed in the
+     * prompt whenever one exists; its background maintainer runs only with implicit learning on and a decision
+     * model set.
+     */
+    enabled?: boolean;
+  };
+  /**
+   * The agent saves what it is told (#342 PR B): `memory_save` and `working_note_add` on the owner's own Console
+   * turns. Off when false (neither tool is offered); absent means on. Memory files, the working note and recall
+   * are untouched either way.
+   */
+  agentSaves?: {
     enabled?: boolean;
   };
   /** Transcript backfill into the memory index (#62). */

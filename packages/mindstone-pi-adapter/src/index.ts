@@ -18,6 +18,7 @@ import {
   recallMindStoneMemory,
   resolveConfigPath,
   runMindStoneConfigWizard,
+  ollamaDecisionSetupOptions,
   runtimePathsFromEnv,
   skillsDirFromConfig,
   buildMindStoneSkillsPrompt,
@@ -645,7 +646,8 @@ function parseConfigWizardCommandArgs(args: string): { sections?: MindStoneConfi
 async function runConfigWizardCommand(args: string, ctx: PiCommandContext): Promise<void> {
   try {
     const parsed = parseConfigWizardCommandArgs(args);
-    const result = await runMindStoneConfigWizard(piPrompter(ctx), parsed);
+    // The decision model's default (#317 phase 2): tev1 when the local Ollama lists it.
+    const result = await runMindStoneConfigWizard(piPrompter(ctx), { ...(await ollamaDecisionSetupOptions()), ...parsed });
     ctx.ui.notify(
       [
         result.wrote ? "MindStone-Agent config updated." : "MindStone-Agent config unchanged.",

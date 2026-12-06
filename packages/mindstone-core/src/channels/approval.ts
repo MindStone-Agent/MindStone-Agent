@@ -401,7 +401,7 @@ function boundedList(value: unknown): string[] | undefined {
  * bidi embeddings, overrides and isolates, line and paragraph separators,
  * and tag characters (#125 review).
  */
-const PROPOSAL_UNSAFE_TEXT = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u2028\u2029\u{E0000}-\u{E007F}]/u;
+export const PROPOSAL_UNSAFE_TEXT = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u2028\u2029\u{E0000}-\u{E007F}]/u;
 /** A name (a memory path, a mutation resource) is one line too: a line break would draw a line of its own (#125 review). */
 // The characters that act on a terminal or reorder or hide text. Zero-width
 // joiners (U+200C, U+200D) and the Mongolian vowel separator stay allowed:

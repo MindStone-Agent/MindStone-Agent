@@ -33,8 +33,10 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
+import { agentSaveToolsForTurn } from "./agent-saves.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
+import { DecisionModelGate } from "./decision-model.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
@@ -235,6 +237,10 @@ import {
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
+  memoryLearningSettings,
+  implicitLearningOn,
+  workingNoteFile,
+  DECISION_NOT_CALIBRATED,
   workingNoteUpdateDue,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
@@ -1636,10 +1642,72 @@ function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[]
 }
 
 /**
+ * The decision model (#317 phase 2, decision-model.ts): one gate for learning and the working note. It
+ * validates a model before its first decision (a chat, cloud or remote model is refused) and runs each
+ * Definition over Ollama's /v1/systemone.
+ */
+const decisionGate = new DecisionModelGate();
+
+/**
+ * Decision-model status for the admin read routes: the model, whether it is refused (by config or by the
+ * gate's probe), and its calibration state, which is "not calibrated" until a calibration exists.
+ */
+function decisionModelStatus(config: MindStoneConfig | undefined): Record<string, unknown> {
+  const settings = memoryLearningSettings(config);
+  const refused = settings.refused ?? decisionGate.refusal(settings.decision);
+  return {
+    ...(settings.decisionModel ? { name: settings.decisionModel } : {}),
+    calibrated: false,
+    calibration: DECISION_NOT_CALIBRATED,
+    ...(refused ? { refused: { reason: refused.reason, ...(refused.fix ? { fix: refused.fix } : {}) } } : {}),
+  };
+}
+
+/** The gate's own state for doctor, when the doctor's probe can't finish in time. */
+function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false } {
+  const settings = memoryLearningSettings(config);
+  const held = decisionGate.refusal(settings.decision);
+  if (held) return { ok: false, refused: true, error: held.reason, ...(held.fix ? { fix: held.fix } : {}), calibrated: false };
+  if (decisionGate.validated(settings.decision)) return { ok: true, fromGateway: true, calibrated: false };
+  return { ok: false, notChecked: true, calibrated: false };
+}
+
+/** Conversations whose working-note queue already logged passing its ceiling in this process (logged once each). */
+const workingNoteCeilingLogged = new Set<string>();
+
+/** Whether the working note's background maintainer may ask its decision model: on (implicit learning included), and the model not refused (by config or the gate). */
+function workingNoteOn(config: MindStoneConfig | undefined): boolean {
+  const settings = workingNoteSettings(config);
+  return settings.on && !decisionGate.refusal(settings.decision);
+}
+
+/**
+ * Whether the note's background maintainer is on in the config whatever the decision model's state: implicit
+ * learning on, learning and the note not turned off, and a decision model set. Recording trusted owner messages
+ * follows this; retraction also runs whenever a note file exists, so a refusal held for a while never skips one;
+ * only asking the model waits for the refusal to lift. Placement in the prompt depends on neither.
+ */
+function workingNoteConfiguredOn(config: MindStoneConfig | undefined): boolean {
+  const decisionModel = config?.routing?.backgroundDecisionModel;
+  return implicitLearningOn(config) && config?.memory?.learning?.enabled !== false && config?.memory?.workingNote?.enabled !== false && typeof decisionModel === "string" && decisionModel.trim() !== "";
+}
+
+/**
+ * Whether a conversation's note is placed in its turns' prompts: whenever one exists and the note isn't switched
+ * off (memory.workingNote.enabled false). Independent of implicit learning and the decision model, so a note
+ * written another way (the agent's own tool, PR B) works with the background maintainer off.
+ */
+function workingNotePlacementOn(config: MindStoneConfig | undefined): boolean {
+  return config?.memory?.workingNote?.enabled !== false;
+}
+
+/**
  * Learning from the owner's turns (#317 phase 2, memory-learning.ts): after the reply, one queue for
- * the gateway. The background models are called by exact name; the learned file is indexed at once.
+ * the gateway. The decision goes to the decision model (decisionGate); the writer is called by exact
+ * name; the learned file is indexed at once.
  */
 const memoryLearning = new MemoryLearningQueue({
+  decide: decisionGate.decide,
   call: async (input) => {
     const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
@@ -1657,6 +1725,7 @@ const memoryLearning = new MemoryLearningQueue({
  * the learning queue with the same timeouts and backoff, called by exact name.
  */
 const workingNoteMaintainer = new WorkingNoteMaintainer({
+  decide: decisionGate.decide,
   call: async (input) => {
     const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
@@ -1674,7 +1743,7 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
  * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
  */
 function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
-  if (!eligible || !workingNoteSettings(config).on) return undefined;
+  if (!eligible || !workingNotePlacementOn(config)) return undefined;
   try {
     const text = renderWorkingNote(readWorkingNote(sessionKey));
     return text ? { promptText: text } : undefined;
@@ -1923,6 +1992,18 @@ function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: stri
  *   owner sessions, and without a conversation id gets its own session
  *   rather than the owner's main one.
  */
+/**
+ * Marks a turn the Console sent for its logged-in admin (#342 PR B): the forwarded user id and the admin role
+ * headers. A symbol value: a request's JSON metadata can't hold one, so no caller can mark its own turn, and
+ * metadata written as JSON leaves it out. Only such a turn is offered the agent's save tools.
+ */
+const CONSOLE_OWNER_METADATA_KEY = "mindstoneConsoleOwner";
+const CONSOLE_OWNER_TOKEN = Symbol("mindstone-console-owner");
+
+function isConsoleOwnerTurn(metadata: Record<string, unknown> | undefined): boolean {
+  return metadata?.[CONSOLE_OWNER_METADATA_KEY] === CONSOLE_OWNER_TOKEN;
+}
+
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
   | { error: string }
   | {
@@ -1942,7 +2023,13 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const metadata0 = audience === "owner"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
-  const metadata: Record<string, unknown> = { ...metadata0, ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}), ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}) };
+  const metadata: Record<string, unknown> = {
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY)),
+    ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
+    ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
+    // The Console's logged-in admin (#342 PR B): both headers, never the body.
+    ...(audience === "owner" && forwarded.userId && forwarded.userRole?.toLowerCase() === "admin" ? { [CONSOLE_OWNER_METADATA_KEY]: CONSOLE_OWNER_TOKEN } : {}),
+  };
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
   const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
@@ -2740,6 +2827,24 @@ async function runConfiguredRouteUncounted(input: {
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
+      // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
+      ...agentSaveToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        entries,
+        rewindRequested: rewindRequest !== undefined,
+        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        indexWritten: (config) => indexMemoryNow(config),
+      }),
     ];
     const { route, streamEvents } = await runGatewayRunner({
       runner,
@@ -3090,8 +3195,11 @@ async function runConfiguredRouteUncounted(input: {
       // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
       const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
       const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
-      // The working note (#201): the same gate decides which owner messages it may read. Fails open.
-      if (workingNoteSettings(input.config).on) {
+      // The working note (#201): the same gate decides which owner messages it may read. Fails open. Retraction
+      // runs whenever the note is on in the config or a note file exists (a refused decision model never skips it);
+      // only asking the decision model waits for a refusal to lift.
+      const noteConfigured = workingNoteConfiguredOn(input.config);
+      if (noteConfigured || existsSync(workingNoteFile(input.sessionKey))) {
         try {
           // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
           // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
@@ -3113,17 +3221,25 @@ async function runConfiguredRouteUncounted(input: {
                   text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
                   runId: run.id,
                   source,
-                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+                  metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
                 });
               }
             }
           }
           let noteState: ReturnType<typeof readWorkingNote>;
           // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
-          if (ownerWordsOnly && userEntry && !movedToThisTurn) {
+          // Owner messages are recorded whenever the note is on in the config, refused model or not: a refusal can
+          // clear with no config change (models.json fixed, the provider added), and they are read once it does.
+          // While nothing reads them the queue is capped at its ceiling, and that is logged once per conversation.
+          if (!noteConfigured) {
+            noteState = readWorkingNote(input.sessionKey);
+          } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
             const added = addWorkingNotePending(input.sessionKey, userEntry.id);
             noteState = added.state;
-            if (added.dropped) console.warn(`[mindstone] the working note's queue passed its ceiling: ${added.dropped} unread owner message(s) dropped (they stay recallable)`);
+            if (added.dropped && !workingNoteCeilingLogged.has(input.sessionKey)) {
+              workingNoteCeilingLogged.add(input.sessionKey);
+              console.warn(`[mindstone] the working note's queue passed its ceiling: the oldest unread owner messages are dropped as new ones arrive (they stay recallable; logged once per conversation)`);
+            }
           } else {
             noteState = readWorkingNote(input.sessionKey);
           }
@@ -3131,7 +3247,7 @@ async function runConfiguredRouteUncounted(input: {
             pending: noteState.pending,
             prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
           });
-          if (due) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
+          if (due && noteConfigured && workingNoteOn(input.config)) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
         } catch (error) {
           console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -3789,7 +3905,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const page = listLearnedMemories({ config: gateConfig.config, paths, limit, before });
-    sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}) });
+    sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}), decisionModel: decisionModelStatus(gateConfig.config) });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
@@ -3814,7 +3930,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sessionKey,
       exists: peek.exists,
       ...(peek.corrupt ? { corrupt: true } : {}),
-      enabled: workingNoteSettings(gateConfig.config).on,
+      enabled: workingNotePlacementOn(gateConfig.config),
+      backgroundUpdates: workingNoteOn(gateConfig.config),
+      implicitLearning: implicitLearningOn(gateConfig.config),
+      decisionModel: decisionModelStatus(gateConfig.config),
       items: state.items,
       pending: state.pending.length,
       ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
@@ -3951,7 +4070,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         ? withTimeout(probeMemoryEmbeddingProvider(gateConfig.config), DOCTOR_PROBE_MS, { providerId: String(gateConfig.config.memory.embeddingProvider), model: "", baseUrl: "", error: timedOut })
         : Promise.resolve(undefined),
       // The background decision model (#317 phase 2), capped like the others.
-      withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
+      // Its probe can take up to 120 s cold, more than this answer can wait: on a timeout the report gives the
+      // gateway's own validation state (validated, or a refusal it holds), else "not checked yet".
+      withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, decisionGateDoctorState(gateConfig.config)),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults });

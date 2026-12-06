@@ -1,0 +1,677 @@
+#!/usr/bin/env bash
+# Decision models (#317 phase 2): the /v1/systemone client and Definition runner in packages/mindstone-core/src/decision,
+# the learning and working-note mappings, the refusal rules, the probe, the setup default and doctor. Stub only:
+# every request goes to scripts/stub-systemone.mjs on a loopback port; no model is ever run.
+#   D1. Wire shape per type (noul, choice in definition order, score levels), only the needed state sent.
+#   D2. Splitting: one shared request plus one per isolated question.
+#   D3. Local limit refusals, each one, nothing sent: 0 and 65 questions, 1 and 25 options, 1 and 11 levels,
+#       blank descriptions, a body over 65,536 bytes, an empty state, a missing state key.
+#   D4. Every error mapping: 401/403 auth, 404 JSON model not found, 404 text no /v1/systemone, 413, 400/422 with
+#       the server's message truncated, 500, a 200 that isn't JSON or has no answers, a malformed answer, a
+#       closed port, a timeout. 429 with Retry-After is retried; 529 past the deadline is "backend busy".
+#   D5. Reading answers: a choice tie goes to the option listed first; a score is its most likely level, not the
+#       rounded mean; a yes/no below its band is uncertain.
+#   D6. Definitions: a band of 0.5 or less, or above 1, is refused; the question-set hash is stable, and changes
+#       when a question changes.
+#   D7. Refusals: cloud tags, ollama.com, a non-Ollama provider, remote models (/api/show and /api/tags), chat
+#       models; the probe passes and fails.
+#   D8. The learning and working-note mappings (uncertain means no change; a rule needs its own answers certain;
+#       quoted text, or a message whose rule is refused, adds nothing).
+#   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise, and onboarding offers it;
+#       doctor names the decision model and "not calibrated", warns with the fix for a refused one, suggests tev1,
+#       and reports a probe it couldn't wait for as "not checked yet".
+#   D11. Replayed real-model answers (the live check, #339): a shared request answering identically for every
+#        message no longer drives ops (each message is asked in its own request); the rule gate is per item; a
+#        message holding a fact and a rule gives both.
+#   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
+#        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-decision-smoke.XXXXXX")"
+trap 'rm -rf "${TEMP_RUNTIME}"' EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+echo "== Decision model smoke test =="
+npm run build:mindstone >/dev/null
+
+node --input-type=module <<'JS'
+import fs from "node:fs";
+import path from "node:path";
+import {
+  DecisionError, defineDecision, runDecision, postSystemOne, readDecisionAnswer, decisionRequestGroups, retryAfterMs,
+  resolveDecisionModel, probeDecisionModel, suggestedDecisionTag, isCloudDecisionModelName, ollamaServerRoot,
+  MEMORY_DECISION_DEFINITION, memoryDecisionFromRun, memoryLearningSettings, workingNoteSettings, workingNoteDefinition, workingNoteOpsFromRun,
+  runMindStoneConfigWizard, runMindStoneOnboardingWizard, getMindStoneDoctorReport, upsertIsolatedProvider, SYSTEMONE_MAX_BODY_BYTES, SYSTEMONE_MAX_BUSY_RETRIES,
+  workingNoteDecisionInput, memoryDecisionStateWithinLimits, decisionRunProblem, systemOneRequestProblem, decisionRequestBody,
+} from "./packages/mindstone-core/dist/index.js";
+import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
+import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes } from "./scripts/stub-systemone.mjs";
+
+const bad = [];
+const expectKind = async (label, fn, kind, check) => {
+  try {
+    await fn();
+    bad.push(`${label}: no error, expected ${kind}`);
+  } catch (error) {
+    if (!(error instanceof DecisionError) || error.kind !== kind) bad.push(`${label}: expected ${kind}, got ${error?.kind ?? error?.message}`);
+    else if (check && !check(error)) bad.push(`${label}: the error: ${error.message}`);
+  }
+};
+
+// One stub whose behaviour each case sets.
+let respond;
+let answer;
+let delayMs;
+let tagsList;
+const seen = [];
+const stub = await startSystemOneStub({
+  respond: (ctx) => respond?.(ctx),
+  answer: (ctx) => (answer ?? (() => undefined))(ctx) ?? (ctx.question.type === "noul" ? { noul: 0.9 } : ctx.question.type === "choice" ? choiceAnswer(ctx.question, Object.keys(ctx.question.criteria)[0]) : scoreAnswer(ctx.question, 0)),
+  delayMs: (ctx) => delayMs?.(ctx) ?? 0,
+  get tags() { return tagsList; },
+  // What each test question reads (the wire carries no needs): a state key no asked question needs is a 400.
+  needs: (id, state) => ({ yes: ["a"], pick: ["a", "b"], level: ["b"], alone: ["c"] })[id] ?? workingNoteNeeds(id, state) ?? Object.keys(state),
+  record: (entry) => seen.push(entry),
+});
+const base = `http://127.0.0.1:${stub.port}`;
+const reset = () => { respond = undefined; answer = undefined; delayMs = undefined; tagsList = undefined; seen.length = 0; };
+const sysCalls = () => seen.filter((e) => e.route === "systemone");
+
+const Q = {
+  yes: { id: "yes", type: "noul", instructions: "Is it so?", criteria: { true: "it is", false: "it is not" }, needs: ["a"], abstainBelow: 0.7 },
+  pick: { id: "pick", type: "choice", instructions: "Which one?", criteria: [{ option: "zeta", description: "the last letter" }, { option: "alpha", description: "the first letter" }, { option: "mid", description: "between" }], needs: ["a", "b"], abstainBelow: 0.6 },
+  level: { id: "level", type: "score", instructions: "How much?", criteria: ["none", "some", "a lot"], needs: ["b"], abstainBelow: 0.4 + 0.2 },
+  alone: { id: "alone", type: "noul", instructions: "Alone?", criteria: { true: "yes", false: "no" }, needs: ["c"], isolated: true, abstainBelow: 0.8 },
+};
+const def = defineDecision({ name: "t", version: 1, questions: [Q.yes, Q.pick, Q.level, Q.alone] });
+const run = (extra = {}) => runDecision({ definition: def, state: { a: "A", b: "B", c: "C", unused: "never sent" }, model: "tev1:latest", baseUrl: `${base}/v1`, timeoutMs: 5000, ...extra });
+
+// D1 and D2.
+reset();
+const r1 = await run();
+const calls1 = sysCalls();
+if (calls1.length !== 2) bad.push("D2 a Definition with one isolated question should be 2 requests: " + calls1.length);
+const shared = calls1[0];
+if (shared?.questionIds.join() !== "yes,pick,level" || calls1[1]?.questionIds.join() !== "alone") bad.push("D2 the requests' questions: " + calls1.map((c) => c.questionIds.join()).join(" | "));
+if (JSON.stringify(Object.keys(shared?.state ?? {}).sort()) !== JSON.stringify(["a", "b"]) || JSON.stringify(calls1[1]?.state) !== JSON.stringify({ c: "C" })) bad.push("D1 only the needed state is sent: " + JSON.stringify(calls1.map((c) => c.state)));
+if (JSON.stringify(shared?.questions?.yes?.criteria) !== JSON.stringify({ true: "it is", false: "it is not" }) || shared?.questions?.yes?.type !== "noul") bad.push("D1 noul wire shape: " + JSON.stringify(shared?.questions?.yes));
+if (Object.keys(shared?.questions?.pick?.criteria ?? {}).join() !== "zeta,alpha,mid" || shared?.questions?.pick?.criteria?.alpha !== "the first letter") bad.push("D1 choice criteria in definition order: " + JSON.stringify(shared?.questions?.pick));
+if (!Array.isArray(shared?.questions?.level?.criteria) || shared.questions.level.criteria.join() !== "none,some,a lot") bad.push("D1 score criteria as an array of levels: " + JSON.stringify(shared?.questions?.level));
+if (JSON.parse(shared?.body ?? "{}").model !== "tev1:latest" || "unused" in (shared?.state ?? {})) bad.push("D1 the body's model, or an unused key was sent");
+if (r1.requests !== 2 || r1.calibrated !== false || r1.definition.hash !== def.hash || r1.answers.yes.value !== true || r1.answers.pick.value !== "zeta" || r1.answers.level.value !== 0) bad.push("D1 the run: " + JSON.stringify(r1));
+if (decisionRequestGroups(defineDecision({ name: "x", version: 1, questions: [Q.alone] })).length !== 1) bad.push("D2 a Definition of one isolated question is one request");
+
+// D3. Local refusals: nothing is sent.
+const body = (questions, state = { a: "A" }) => ({ model: "tev1:latest", state, questions });
+const noul = { type: "noul", instructions: "q", criteria: { true: "t", false: "f" } };
+const opts = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`o${i}`, `option ${i}`]));
+const many = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`q${i}`, noul]));
+const localCases = [
+  ["no questions", body({}), "invalid_input"],
+  ["65 questions", body(many(65)), "invalid_input"],
+  ["a choice of 1", body({ c: { type: "choice", instructions: "q", criteria: opts(1) } }), "invalid_input"],
+  ["a choice of 25", body({ c: { type: "choice", instructions: "q", criteria: opts(25) } }), "invalid_input"],
+  ["a score of 1 level", body({ s: { type: "score", instructions: "q", criteria: ["one"] } }), "invalid_input"],
+  ["a score of 11 levels", body({ s: { type: "score", instructions: "q", criteria: Array.from({ length: 11 }, (_, i) => `l${i}`) } }), "invalid_input"],
+  ["a blank noul description", body({ n: { type: "noul", instructions: "q", criteria: { true: "t", false: " " } } }), "invalid_input"],
+  ["a blank option description", body({ c: { type: "choice", instructions: "q", criteria: { a: "x", b: "" } } }), "invalid_input"],
+  ["a blank level", body({ s: { type: "score", instructions: "q", criteria: ["x", "  "] } }), "invalid_input"],
+  ["blank instructions", body({ n: { ...noul, instructions: "" } }), "invalid_input"],
+  ["an empty state", body({ n: noul }, {}), "invalid_input"],
+  ["a body over 65,536 bytes", body({ n: noul }, { a: "x".repeat(SYSTEMONE_MAX_BODY_BYTES) }), "too_large"],
+];
+for (const [label, b, kind] of localCases) {
+  reset();
+  await expectKind(`D3 ${label}`, () => postSystemOne({ baseUrl: base, body: b, deadline: Date.now() + 5000 }), kind);
+  if (sysCalls().length) bad.push(`D3 ${label} was sent`);
+}
+reset();
+if (!(await postSystemOne({ baseUrl: base, body: body(many(64)), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 64 questions should be sent");
+if (!(await postSystemOne({ baseUrl: base, body: body({ c: { type: "choice", instructions: "q", criteria: opts(24) } }), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 24 options should be sent");
+if (!(await postSystemOne({ baseUrl: base, body: body({ s: { type: "score", instructions: "q", criteria: Array.from({ length: 10 }, (_, i) => `l${i}`) } }), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 10 levels should be sent");
+// Exactly 65,536 bytes is sent; 65,537 is refused locally.
+{
+  const sized = (bytes) => {
+    const b = body({ n: noul }, { a: "" });
+    const pad = bytes - Buffer.byteLength(JSON.stringify(b), "utf-8");
+    return body({ n: noul }, { a: "x".repeat(pad) });
+  };
+  const exact = sized(SYSTEMONE_MAX_BODY_BYTES);
+  const over = sized(SYSTEMONE_MAX_BODY_BYTES + 1);
+  if (Buffer.byteLength(JSON.stringify(exact)) !== 65_536 || systemOneRequestProblem(exact) || systemOneRequestProblem(over)?.kind !== "too_large") bad.push("D3 65,536 bytes accepted, 65,537 refused");
+  reset();
+  if (!(await postSystemOne({ baseUrl: base, body: exact, deadline: Date.now() + 5000 }).then(() => true, () => false)) || seen.some((e) => e.rejected)) bad.push("D3 a body of exactly 65,536 bytes should be sent and served");
+}
+reset();
+await expectKind("D3 a state key a question needs is missing", () => run({ state: { a: "A", b: "B" } }), "invalid_input");
+if (sysCalls().length) bad.push("D3 a run with a missing state key sent a request (no part of a run is sent when it can't finish)");
+
+// D4. Error mappings.
+const longMessage = "the request was rejected because " + "reason ".repeat(80) + "sk-proj-SERVERLEAKKEY000011112222";
+const statusCases = [
+  [401, '{"error":"no"}', "auth"], [403, '{"error":"no"}', "auth"],
+  [404, '{"error":"model \\"tev1:latest\\" not found"}', "model_not_found"], [404, "404 page not found", "no_systemone"],
+  [413, "too big", "server_too_large"], [400, JSON.stringify({ error: longMessage }), "rejected"], [422, JSON.stringify({ error: { message: "unprocessable question" } }), "rejected"],
+  [500, "boom", "backend_error"], [200, "not json", "backend_error"], [200, '{"result": {}}', "backend_error"], [200, '{"answers": []}', "backend_error"],
+];
+for (const [status, text, kind] of statusCases) {
+  reset();
+  respond = () => ({ status, text, headers: { "content-type": text.startsWith("{") ? "application/json" : "text/plain" } });
+  await expectKind(`D4 ${status} ${text.slice(0, 20)}`, () => run(), kind, (error) => {
+    if (kind === "rejected") return error.message.length < 300 && !error.message.includes("sk-proj-SERVERLEAKKEY") && (status === 422 ? error.message.includes("unprocessable question") : error.message.includes("rejected because"));
+    if (kind === "no_systemone") return /0\.35\.0/.test(error.message);
+    return true;
+  });
+}
+reset();
+answer = ({ id, question }) => (id === "pick" ? { probabilities: "high" } : question.type === "noul" ? { noul: 0.9 } : undefined);
+await expectKind("D4 a malformed answer", () => run(), "backend_error");
+reset();
+answer = ({ id }) => (id === "level" ? { score: 1 } : undefined);
+await expectKind("D4 a score with no probabilities", () => run(), "backend_error");
+reset();
+answer = ({ id, question }) => (id === "yes" ? { noul: 1.4 } : undefined);
+await expectKind("D4 a probability above 1", () => run(), "backend_error");
+reset();
+respond = ({ questions }) => ("yes" in questions ? { status: 200, text: JSON.stringify({ answers: { pick: { probabilities: { zeta: 0.9, alpha: 0.05, mid: 0.05 } }, level: { score: 0, probabilities: { 0: 0.9, 1: 0.05, 2: 0.05 } } } }) } : undefined);
+await expectKind("D4 an answer missing for a question asked", () => run(), "backend_error");
+await expectKind("D4 a closed port", () => runDecision({ definition: def, state: { a: "A", b: "B", c: "C" }, model: "tev1:latest", baseUrl: "http://127.0.0.1:9", timeoutMs: 2000 }), "backend_error");
+reset();
+delayMs = () => 1500;
+await expectKind("D4 a timeout", () => run({ timeoutMs: 300 }), "backend_error", (error) => /deadline/.test(error.message));
+// 429 with Retry-After: waited as asked, then answered.
+reset();
+let busy = 1;
+const slept = [];
+respond = () => (busy-- > 0 ? { status: 429, text: "{}", headers: { "retry-after": "2" } } : undefined);
+const r429 = await run({ sleep: async (ms) => { slept.push(ms); } });
+if (slept[0] !== 2000 || r429.answers.yes?.value !== true || r429.requests !== 3) bad.push("D4 429 with Retry-After should wait 2 s then retry: " + JSON.stringify({ slept, requests: r429.requests }));
+reset();
+respond = () => ({ status: 529, text: "{}", headers: { "retry-after": "30" } });
+await expectKind("D4 529 asking past the deadline", () => run({ timeoutMs: 3000, sleep: async () => {} }), "backend_busy");
+reset();
+let busy2 = 2;
+const slept2 = [];
+respond = () => (busy2-- > 0 ? { status: 529, text: "{}" } : undefined);
+const r529 = await run({ sleep: async (ms) => { slept2.push(ms); } });
+if (slept2.length !== 2 || !(slept2[1] > slept2[0]) || r529.answers.yes?.value !== true) bad.push("D4 529 without Retry-After backs off and retries: " + JSON.stringify(slept2));
+// Retry-After: 0 can't make a tight loop: the wait is at least the doubling backoff, and the retries are capped.
+reset();
+respond = () => ({ status: 429, text: "{}", headers: { "retry-after": "0" } });
+const slept0 = [];
+await expectKind("D4 Retry-After 0 forever", () => run({ timeoutMs: 600_000, sleep: async (ms) => { slept0.push(ms); } }), "backend_busy", (error) => /after 6 retries/.test(error.message));
+if (slept0.length !== SYSTEMONE_MAX_BUSY_RETRIES || slept0[0] < 250 || slept0.some((ms, i) => i > 0 && ms <= slept0[i - 1] && ms < 5000) || sysCalls().length !== SYSTEMONE_MAX_BUSY_RETRIES + 1) bad.push("D4 Retry-After 0: backoff waits, at most 6 retries: " + JSON.stringify({ slept0, sent: sysCalls().length }));
+// The deadline running out during a busy chain is "backend busy", not a backend error.
+reset();
+let clock = 0;
+respond = () => ({ status: 529, text: "{}" });
+await expectKind("D4 the deadline during a busy chain", () => run({ timeoutMs: 400, now: () => clock, sleep: async (ms) => { clock += 1000; } }), "backend_busy");
+reset();
+let busy3 = 1;
+delayMs = () => (busy3 > 0 ? 0 : 1500);
+respond = () => (busy3-- > 0 ? { status: 429, text: "{}", headers: { "retry-after": "0" } } : undefined);
+await expectKind("D4 the deadline running out on the retry after a 429", () => run({ timeoutMs: 800 }), "backend_busy");
+if (retryAfterMs("1.5", 0) !== 1500 || retryAfterMs(new Date(10_000).toUTCString(), 4_000) !== 6_000 || retryAfterMs("soon", 0) !== undefined) bad.push("D4 Retry-After parsing");
+
+// D5. Reading answers.
+const tie = readDecisionAnswer(Q.pick, { probabilities: { mid: 0.4, alpha: 0.4, zeta: 0.2 } });
+if (tie.value !== "alpha") bad.push("D5 a choice tie goes to the option listed first (alpha before mid): " + JSON.stringify(tie));
+const tie2 = readDecisionAnswer(Q.pick, { probabilities: { alpha: 0.3, zeta: 0.3, mid: 0.3 } });
+if (tie2.value !== "zeta") bad.push("D5 a three-way tie goes to zeta, listed first: " + JSON.stringify(tie2));
+const level = readDecisionAnswer(Q.level, { score: 1.1, probabilities: { 0: 0.4, 1: 0.1, 2: 0.5 } });
+if (level.value !== 2 || level.mean !== 1.1 || level.probability !== 0.5 || level.certain !== false) bad.push("D5 a score is its most likely level (2), not the rounded mean (1), and 0.5 is below a 0.6 band: " + JSON.stringify(level));
+const levelTie = readDecisionAnswer(Q.level, { score: 1, probabilities: { 0: 0.1, 1: 0.45, 2: 0.45 } });
+if (levelTie.value !== 1) bad.push("D5 a score tie goes to the lower level: " + JSON.stringify(levelTie));
+const low = readDecisionAnswer(Q.yes, { noul: 0.6 });
+const no = readDecisionAnswer(Q.yes, { noul: 0.3 });
+const edge = readDecisionAnswer(Q.yes, { noul: 0.7 });
+if (low.value !== true || low.certain !== false) bad.push("D5 p 0.6 under a 0.7 band is uncertain: " + JSON.stringify(low));
+if (no.value !== false || Math.abs(no.probability - 0.7) > 1e-9 || no.certain !== true) bad.push("D5 p 0.3 is a certain no (probability 0.7): " + JSON.stringify(no));
+if (edge.certain !== true || readDecisionAnswer(Q.yes, { noul: 0.5 }).value !== true) bad.push("D5 p at the band is certain, and 0.5 is a yes");
+const conf = readDecisionAnswer(Q.yes, { noul: 0.9, confidence: 0.42, extra: "tolerated" });
+if (conf.confidence !== 0.42) bad.push("D5 the optional confidence is kept for the record");
+reset();
+answer = ({ id, question }) => (id === "yes" ? { noul: 0.6 } : undefined);
+const r5 = await run();
+if (r5.allCertain !== false || r5.answers.yes.certain !== false) bad.push("D5 one uncertain answer makes the run not fully certain");
+
+// D6. Definitions.
+for (const band of [0.5, 0.2, 1.01, Number.NaN]) {
+  let refused = false;
+  try { defineDecision({ name: "b", version: 1, questions: [{ ...Q.yes, abstainBelow: band }] }); } catch { refused = true; }
+  if (!refused) bad.push(`D6 a band of ${band} was accepted`);
+}
+try { defineDecision({ name: "b", version: 1, questions: [{ ...Q.yes, abstainBelow: 1 }] }); } catch { bad.push("D6 control: a band of 1 should be accepted"); }
+for (const [label, questions] of [
+  ["a repeated id", [Q.yes, Q.yes]],
+  ["65 shared questions", Array.from({ length: 65 }, (_, i) => ({ ...Q.yes, id: `y${i}` }))],
+  ["an index-like option", [{ ...Q.pick, criteria: [{ option: "0", description: "zero" }, { option: "a", description: "a" }] }]],
+  ["no needs", [{ ...Q.yes, needs: [] }]],
+]) {
+  let refused = false;
+  try { defineDecision({ name: "b", version: 1, questions }); } catch { refused = true; }
+  if (!refused) bad.push(`D6 ${label} was accepted`);
+}
+const again = defineDecision({ name: "t", version: 1, questions: [Q.yes, Q.pick, Q.level, Q.alone] });
+const changed = defineDecision({ name: "t", version: 1, questions: [{ ...Q.yes, instructions: "Is it really so?" }, Q.pick, Q.level, Q.alone] });
+const reordered = defineDecision({ name: "t", version: 1, questions: [Q.pick, Q.yes, Q.level, Q.alone] });
+const optionOrder = defineDecision({ name: "t", version: 1, questions: [Q.yes, { ...Q.pick, criteria: [...Q.pick.criteria].reverse() }, Q.level, Q.alone] });
+const nowIsolated = defineDecision({ name: "t", version: 1, questions: [{ ...Q.yes, isolated: true }, Q.pick, Q.level, Q.alone] });
+if (again.hash !== def.hash || !/^[0-9a-f]{64}$/.test(def.hash)) bad.push("D6 the hash is stable for the same question set");
+for (const [label, other] of [["an instruction", changed], ["the order", reordered], ["the option order", optionOrder], ["isolation", nowIsolated]]) if (other.hash === def.hash) bad.push(`D6 the hash should change with ${label}`);
+if (defineDecision({ name: "t", version: 1, questions: [{ ...Q.yes, abstainBelow: 0.9 }, Q.pick, Q.level, Q.alone] }).hash !== def.hash) bad.push("D6 the band is not part of the question set's hash");
+if (workingNoteDefinition(3, 2).hash !== workingNoteDefinition(3, 2).hash || workingNoteDefinition(3, 2).hash === workingNoteDefinition(3, 1).hash) bad.push("D6 a working note Definition per count pair, hashed");
+const wnMax = workingNoteDefinition(12, 12);
+const shape = decisionRequestGroups(wnMax).map((g) => g.length).join();
+if (shape !== [...Array(12).fill(5), ...Array(12).fill(1), ...Array(12).fill(1)].join() || wnMax.version !== 2 || wnMax.calibrated !== false) bad.push("D6 at the caps the working note v2 is 12 requests of 5 (one per message), 12 of 1 (one per item) and 12 alone: " + shape);
+// Groups: the questions of a group share a request with only their state; the hash changes with the group.
+{
+  const G = (q, group) => ({ ...q, group });
+  const g1 = defineDecision({ name: "g", version: 1, questions: [Q.yes, G({ ...Q.level, id: "l1", needs: ["b"] }, "x"), G({ ...Q.yes, id: "y1", needs: ["b"] }, "x"), G({ ...Q.yes, id: "y2", needs: ["c"] }, "z"), Q.alone] });
+  if (decisionRequestGroups(g1).map((g) => g.map((q) => q.id).join("+")).join(" | ") !== "yes | l1+y1 | y2 | alone") bad.push("D6 grouping shape: " + decisionRequestGroups(g1).map((g) => g.map((q) => q.id).join("+")).join(" | "));
+  reset();
+  await runDecision({ definition: g1, state: { a: "A", b: "B", c: "C" }, model: "tev1:latest", baseUrl: base, timeoutMs: 5000 });
+  const states = sysCalls().map((c) => Object.keys(c.state).sort().join());
+  if (states.join(" | ") !== "a | b | c | c" || seen.some((e) => e.rejected)) bad.push("D6 each group's request carries only its questions' state: " + states.join(" | "));
+  const g2 = defineDecision({ name: "g", version: 1, questions: [Q.yes, G({ ...Q.level, id: "l1", needs: ["b"] }, "x"), G({ ...Q.yes, id: "y1", needs: ["b"] }, "w"), G({ ...Q.yes, id: "y2", needs: ["c"] }, "z"), Q.alone] });
+  if (g2.hash === g1.hash) bad.push("D6 the hash should change with a question's group");
+  let both = false;
+  try { defineDecision({ name: "g", version: 1, questions: [{ ...Q.alone, group: "x" }] }); } catch { both = true; }
+  if (!both) bad.push("D6 a question both isolated and grouped was accepted");
+  let big = false;
+  try { defineDecision({ name: "g", version: 1, questions: Array.from({ length: 65 }, (_, i) => ({ ...Q.yes, id: `y${i}`, group: "x" })) }); } catch { big = true; }
+  if (!big) bad.push("D6 65 questions in one group was accepted");
+}
+if (!/^[0-9a-f]{64}$/.test(MEMORY_DECISION_DEFINITION.hash) || MEMORY_DECISION_DEFINITION.questions.find((q) => q.id === "from_owner")?.isolated !== true) bad.push("D6 the learning Definition");
+
+// D7. Refusals and the probe.
+const models = { providers: {
+  ollama: { name: "Ollama (local)", baseUrl: `${base}/v1`, api: "openai-completions", apiKey: "ollama" },
+  "ollama-cloud": { name: "Ollama Cloud", baseUrl: "https://ollama.com/v1", api: "openai-completions" },
+  hosted: { name: "Hosted", baseUrl: "https://ollama.com/v1", api: "openai-completions" },
+  sneaky: { name: "My Ollama", baseUrl: "https://ollama.com/v1", api: "openai-completions" },
+  openai: { name: "OpenAI", baseUrl: "https://api.openai.com/v1", api: "openai-completions" },
+} };
+const res7 = (name) => resolveDecisionModel(name, models);
+const ok7 = res7("ollama/tev1:latest");
+if (!ok7.ok || ok7.baseUrl !== base || ok7.model !== "tev1:latest" || ok7.providerId !== "ollama") bad.push("D7 an Ollama provider resolves to its server root: " + JSON.stringify(ok7));
+for (const [label, name, why] of [["a cloud tag", "ollama/tev1:cloud", /cloud/], ["a cloud provider", "ollama-cloud/tev1:latest", /cloud/], ["ollama.com", "sneaky/tev1:latest", /ollama\.com/], ["a non-Ollama provider", "openai/gpt-4o", /isn't an Ollama provider/], ["a missing provider", "nowhere/tev1", /isn't set up/], ["no slash", "tev1", /provider\/model/]]) {
+  const r = res7(name);
+  if (r.ok || !why.test(r.reason) || !/ollama pull tev1:latest/.test(r.fix)) bad.push(`D7 ${label} should be refused with the fix: ${JSON.stringify(r)}`);
+}
+if (!isCloudDecisionModelName("x/Model-CLOUD") || isCloudDecisionModelName("ollama/tev1:latest") || ollamaServerRoot("http://h:1/v1/") !== "http://h:1") bad.push("D7 cloud tag test or server root");
+reset();
+const p1 = await probeDecisionModel({ baseUrl: `${base}/v1`, model: "tev1:latest" });
+if (!p1.ok || !p1.capabilities?.includes("decision")) bad.push("D7 the probe passes for a decision model: " + JSON.stringify(p1));
+const probeCall = sysCalls()[0];
+if (JSON.stringify(probeCall?.state) !== '{"probe":true}' || probeCall?.questionIds.join() !== "up" || probeCall?.questions?.up?.instructions !== "Is probe true?" || seen.some((e) => e.route === "chat")) bad.push("D7 the probe's request: " + JSON.stringify(probeCall));
+reset();
+const chatModel = await probeDecisionModel({ baseUrl: base, model: "llama3.2:3b" });
+if (chatModel.ok || !chatModel.refused || !/chat model/.test(chatModel.error) || sysCalls().length) bad.push("D7 a chat model is refused before any decision request: " + JSON.stringify(chatModel));
+reset();
+const remote = await probeDecisionModel({ baseUrl: base, model: "tev1-remote" });
+if (remote.ok || !remote.refused || !/remotely/.test(remote.error)) bad.push("D7 a model /api/show marks remote is refused: " + JSON.stringify(remote));
+reset();
+tagsList = [{ name: "tev1:mirror", model: "tev1:mirror", remote_host: "https://ollama.com:443" }];
+const remoteTag = await probeDecisionModel({ baseUrl: base, model: "tev1:mirror" });
+if (remoteTag.ok || !remoteTag.refused || !/remotely/.test(remoteTag.error)) bad.push("D7 a model /api/tags marks remote is refused: " + JSON.stringify(remoteTag));
+reset();
+tagsList = [{ name: "tev1:latest", model: "tev1:latest", remote_model: "tev1:latest" }];
+const remoteBare = await probeDecisionModel({ baseUrl: base, model: "tev1" });
+if (remoteBare.ok || !remoteBare.refused || !/remotely/.test(remoteBare.error)) bad.push("D7 a bare tev1 matches the tev1:latest /api/tags entry: " + JSON.stringify(remoteBare));
+reset();
+const cloud = await probeDecisionModel({ baseUrl: base, model: "tev1:cloud" });
+if (cloud.ok || !cloud.refused || seen.length) bad.push("D7 a cloud tag is refused with no request: " + JSON.stringify(cloud));
+reset();
+const missing = await probeDecisionModel({ baseUrl: base, model: "tev1-nope" });
+if (missing.ok || missing.refused || !/ollama pull tev1-nope/.test(missing.fix ?? "")) bad.push("D7 a missing model fails the probe, not refused, with the pull fix: " + JSON.stringify(missing));
+reset();
+respond = () => ({ status: 404, text: "404 page not found", headers: { "content-type": "text/plain" } });
+const old = await probeDecisionModel({ baseUrl: base, model: "tev1:latest" });
+if (old.ok || !old.refused || !/0\.35\.0/.test(old.error + (old.fix ?? ""))) bad.push("D7 a server without /v1/systemone is refused with the upgrade fix: " + JSON.stringify(old));
+reset();
+respond = () => ({ status: 503, text: "{}" });
+const down = await probeDecisionModel({ baseUrl: base, model: "tev1:latest", timeoutMs: 2000 });
+if (down.ok || down.refused) bad.push("D7 a failing server fails the probe without a refusal: " + JSON.stringify(down));
+if (suggestedDecisionTag(["llama3", "tev1:4b", "tev1:latest"]) !== "tev1:latest" || suggestedDecisionTag(["tev1:4b"]) !== "tev1:4b" || suggestedDecisionTag(["tev1:cloud", "nimble:latest"]) !== undefined) bad.push("D7 the suggested tag");
+
+// Settings: an unset model stays off; a refused one is off with the reason; only an Ollama entry is on.
+const agentDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "agent-d7");
+fs.mkdirSync(agentDir, { recursive: true });
+for (const [id, entry] of Object.entries(models.providers)) upsertIsolatedProvider(agentDir, id, entry);
+const cfg = (name) => ({ routing: { backgroundDecisionModel: name, pi: { agentDir } }, memory: { implicitLearning: { enabled: true } } });
+// Implicit learning is opt-in (#317 PR A): absent or false, both background decisions are off, whatever the model.
+for (const memory of [{}, { implicitLearning: { enabled: false } }, { implicitLearning: {} }]) {
+  const c0 = { routing: { backgroundDecisionModel: "ollama/tev1:latest", pi: { agentDir } }, memory };
+  const s0 = memoryLearningSettings(c0);
+  if (s0.on || !/implicit learning off \(opt-in; unmeasured\)/.test(s0.reason ?? "") || workingNoteSettings(c0).on) bad.push("D7 implicit learning not opted into, yet on: " + JSON.stringify({ memory, s0 }));
+}
+if (memoryLearningSettings({ routing: { pi: { agentDir } } }).on || workingNoteSettings({ routing: { pi: { agentDir } } }).on) bad.push("D7 no decision model set, yet on");
+const onS = memoryLearningSettings(cfg("ollama/tev1:latest"));
+if (!onS.on || onS.decision?.baseUrl !== base || !workingNoteSettings(cfg("ollama/tev1:latest")).on) bad.push("D7 an Ollama decision model turns learning and the note on: " + JSON.stringify(onS));
+for (const name of ["openai/gpt-4o", "ollama/tev1:cloud", "ollama-cloud/tev1:latest"]) {
+  const s = memoryLearningSettings(cfg(name));
+  const w = workingNoteSettings(cfg(name));
+  if (s.on || !s.refused || w.on || !w.refused) bad.push(`D7 ${name} should keep learning and the note off as refused: ` + JSON.stringify({ s, w }));
+}
+
+// D8. The mappings.
+const fake = (answers) => ({ definition: { name: "x", version: 1, hash: "h" }, answers, allCertain: Object.values(answers).every((a) => a.certain), calibrated: false, requests: 2, durationMs: 1 });
+const A = (value, certain = true, type = typeof value === "boolean" ? "noul" : typeof value === "number" ? "score" : "choice") => ({ type, value, probability: certain ? 0.9 : 0.55, certain });
+const learn = (answers) => memoryDecisionFromRun(fake(answers), { ownerMessageId: "u1" });
+const kept = learn({ keep: A(true), kind: A("preference"), importance: A(2), from_owner: A(true) });
+if (kept.outcome !== "kept" || kept.decision.keep !== "preference" || kept.decision.importance !== 0.8 || kept.decision.source_message_ids.join() !== "u1" || kept.decision.used_memory_ids.length !== 0 || kept.decision.helped !== null) bad.push("D8 learning keeps from certain answers: " + JSON.stringify(kept));
+if (learn({ keep: A(false), kind: A("fact"), importance: A(0), from_owner: A(true) }).outcome !== "none") bad.push("D8 a certain no keeps nothing");
+if (learn({ keep: A(true, false), kind: A("fact"), importance: A(0), from_owner: A(true) }).outcome !== "uncertain") bad.push("D8 an uncertain keep keeps nothing");
+if (learn({ keep: A(true), kind: A("fact", false), importance: A(0), from_owner: A(true) }).outcome !== "uncertain") bad.push("D8 an uncertain kind keeps nothing");
+if (learn({ keep: A(true), kind: A("fact"), importance: A(0), from_owner: A(true, false) }).outcome !== "uncertain") bad.push("D8 an uncertain from_owner keeps nothing");
+if (learn({ keep: A(true), kind: A("lesson"), importance: A(1), from_owner: A(false) }).outcome !== "not_owner") bad.push("D8 a lesson from the reply alone keeps nothing");
+// The guard (learning v2): an instruction meant only for this conversation is no correction, lesson or preference.
+const guarded = learn({ keep: A(true), kind: A("correction"), importance: A(1), this_conversation_only: A(true), from_owner: A(true) });
+if (guarded.outcome !== "conversation_only" || guarded.kind !== "correction") bad.push("D8 a conversation-only correction keeps nothing: " + JSON.stringify(guarded));
+for (const k of ["lesson", "preference"]) if (learn({ keep: A(true), kind: A(k), importance: A(1), this_conversation_only: A(true), from_owner: A(true) }).outcome !== "conversation_only") bad.push(`D8 a conversation-only ${k} keeps nothing`);
+const guardFact = learn({ keep: A(true), kind: A("fact"), importance: A(2), this_conversation_only: A(true), from_owner: A(true) });
+if (guardFact.outcome !== "kept" || guardFact.decision.keep !== "fact") bad.push("D8 the guard keeps a fact from the same message: " + JSON.stringify(guardFact));
+if (learn({ keep: A(true), kind: A("correction"), importance: A(1), this_conversation_only: A(true, false), from_owner: A(true) }).outcome !== "kept") bad.push("D8 an uncertain guard changes nothing (the documented residual)");
+const unsureImportance = learn({ keep: A(true), kind: A("fact"), importance: A(2, false), from_owner: A(true) });
+if (unsureImportance.outcome !== "kept" || unsureImportance.decision.importance !== 0.5) bad.push("D8 an uncertain importance is 0.5 and decides nothing: " + JSON.stringify(unsureImportance));
+const msgs = [{ id: "e1", text: "r" }, { id: "e2", text: "t" }];
+const items = [{ id: "wn-1" }, { id: "wn-2" }];
+const wn = (answers) => workingNoteOpsFromRun(fake(answers), { messages: msgs, items });
+const cls = (i, yes) => Object.fromEntries(["rule", "decision", "task", "fact"].map((c) => [`m${i}_${c}`, A(yes.includes(c))]));
+const base8 = { ...cls(0, ["rule"]), m0_importance: A(2), m0_own: A(true), ...cls(1, ["task"]), m1_importance: A(1), m1_own: A(true), i0_close: A("done"), i1_close: A("keep") };
+const w1 = wn(base8);
+if (w1.ops.add.map((a) => `${a.class}:${a.source_entry_ids}:${a.importance}`).join() !== "rule:e1:0.8,task:e2:0.5" || w1.ops.close.map((c) => `${c.item_id}:${c.why}`).join() !== "wn-1:done" || w1.rulesRefused || w1.repairs.length) bad.push("D8 the note from certain answers: " + JSON.stringify(w1));
+const w2 = wn({ ...base8, m1_importance: A(1, false), m1_own: A(true, false) });
+if (!w2.ops.add.some((a) => a.class === "rule") || w2.rulesRefused !== 0 || w2.ops.add.find((a) => a.class === "task")?.importance !== 0.5 || w2.uncertain !== 2) bad.push("D8 an uncertain answer about another message doesn't touch the rule (per-item gate): " + JSON.stringify(w2));
+const w3 = wn({ ...base8, m0_own: A(false) });
+if (w3.ops.add.some((a) => a.class === "rule") || w3.rulesRefused !== 1 || !w3.ops.add.some((a) => a.class === "task")) bad.push("D8 a rule from quoted or pasted text is refused: " + JSON.stringify(w3));
+const w3b = wn({ ...base8, m0_rule: A(true, false) });
+if (w3b.ops.add.some((a) => a.class === "rule")) bad.push("D8 an uncertain rule answer adds no rule");
+const w4 = wn({ ...base8, m1_task: A(true, false), i0_close: A("done", false) });
+if (w4.ops.add.some((a) => a.class === "task") || w4.ops.close.length) bad.push("D8 an uncertain class or close changes nothing: " + JSON.stringify(w4));
+const wQuoted = wn({ ...base8, ...cls(0, ["rule", "fact"]), m0_own: A(false) });
+if (wQuoted.ops.add.some((a) => a.source_entry_ids.includes("e1")) || !wQuoted.repairs.some((r) => /quoted, pasted or forwarded/.test(r)) || !wQuoted.ops.add.some((a) => a.source_entry_ids.join() === "e2")) bad.push("D8 own a certain no: nothing at all from that message (the refused rule can't come back as a fact): " + JSON.stringify(wQuoted));
+const wOwnUnsure = wn({ ...base8, ...cls(0, ["rule", "fact"]), m0_own: A(true, false) });
+if (wOwnUnsure.ops.add.some((a) => a.source_entry_ids.includes("e1")) || !wOwnUnsure.repairs.some((r) => /whose rule was refused/.test(r))) bad.push("D8 a refused rule takes the rest of its message with it: " + JSON.stringify(wOwnUnsure));
+const wFactOwnNo = wn({ ...base8, ...cls(0, ["fact"]), m0_own: A(false) });
+if (wFactOwnNo.ops.add.some((a) => a.source_entry_ids.includes("e1"))) bad.push("D8 quoted text adds no fact either: " + JSON.stringify(wFactOwnNo));
+const wMixed = wn({ ...base8, ...cls(0, ["rule", "fact"]) });
+if (wMixed.ops.add.filter((a) => a.source_entry_ids.join() === "e1").map((a) => a.class).sort().join() !== "fact,rule") bad.push("D8 one message gives a fact and a rule: " + JSON.stringify(wMixed.ops.add));
+const six = Array.from({ length: 6 }, (_, i) => ({ id: `e${i}`, text: "x" }));
+const sixAnswers = Object.fromEntries(six.flatMap((_, i) => [...Object.entries(cls(i, i === 5 ? ["rule"] : ["fact"])), [`m${i}_importance`, A(i === 3 ? 2 : 0)], [`m${i}_own`, A(true)]]));
+const w5 = workingNoteOpsFromRun(fake(sixAnswers), { messages: six, items: [] });
+if (w5.ops.add.length !== 4 || !w5.repairs.some((r) => /past the 4/.test(r)) || !w5.ops.add.some((a) => a.class === "rule") || !w5.ops.add.some((a) => a.source_entry_ids.join() === "e3") || w5.rulesRefused) bad.push("D8 past 4 adds: the rule kept first (the drop vetoes nothing), then the most important: " + JSON.stringify(w5));
+
+// D9. Setup default and doctor.
+const wizard = async (tags, current, implicit = false) => {
+  let initial;
+  const cfgPath = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, `wizard-${Math.random().toString(16).slice(2)}.json`);
+  fs.writeFileSync(cfgPath, JSON.stringify(current ? { routing: { backgroundDecisionModel: current } } : {}));
+  const prompter = {
+    note: async () => undefined, confirm: async ({ message }) => (/implicit learning/.test(message) ? implicit : false), text: async () => "",
+    select: async ({ message, options, initialValue }) => {
+      if (/Background decision model/.test(message)) { initial = initialValue; return initialValue; }
+      if (message === "Vector store") return "sqlite-vec";
+      if (message === "Embedding provider") return "unset";
+      return options[0].value;
+    },
+  };
+  const result = await runMindStoneConfigWizard(prompter, { configPath: cfgPath, sections: ["memory"], dryRun: true, showIntro: false, showHeader: false, ...(tags ? { ollamaTags: tags } : {}) });
+  return { initial, model: result.config.routing?.backgroundDecisionModel, implicit: result.config.memory?.implicitLearning?.enabled };
+};
+const withTev1 = await wizard(["llama3", "tev1:latest"]);
+if (withTev1.initial !== "tev1" || withTev1.model !== "ollama/tev1:latest") bad.push("D9 tev1 listed: the memory section's default is tev1: " + JSON.stringify(withTev1));
+if (withTev1.implicit !== false) bad.push("D9 declining implicit learning in the memory section leaves it off");
+const optIn = await wizard(["tev1:latest"], undefined, true);
+if (optIn.model !== "ollama/tev1:latest" || optIn.implicit !== true) bad.push("D9 answering yes to implicit learning turns it on: " + JSON.stringify(optIn));
+const without = await wizard(["llama3"]);
+if (without.initial !== "off" || without.model !== undefined) bad.push("D9 tev1 not listed: the default is off: " + JSON.stringify(without));
+const kept9 = await wizard(["tev1:latest"], "ollama/nimble:latest");
+if (kept9.initial !== "current" || kept9.model !== "ollama/nimble:latest") bad.push("D9 a set decision model is kept by default: " + JSON.stringify(kept9));
+
+const configDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone");
+fs.mkdirSync(configDir, { recursive: true });
+const doctorFor = (config, learningProbe) => {
+  fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ ...config, routing: { mode: "pi-session", ...config.routing } }));
+  return getMindStoneDoctorReport({ env: { ...process.env, MINDSTONE_AGENT_CONFIG: path.join(configDir, "config.json") }, learningProbe }).checks.find((c) => c.id === "memory.learning");
+};
+const dOk = doctorFor(cfg("ollama/tev1:latest"), { ok: true, latencyMs: 230, writer: { ok: true, detail: "writer stub/w" }, calibrated: false });
+if (dOk?.severity !== "pass" || !/decision model ollama\/tev1:latest answers on \/v1\/systemone \(230 ms\), not calibrated/.test(dOk.detail)) bad.push("D9 doctor names the decision model and not calibrated: " + JSON.stringify(dOk));
+const dRefused = doctorFor(cfg("openai/gpt-4o"));
+if (dRefused?.severity !== "warn" || !/isn't an Ollama provider/.test(dRefused.detail) || !/Fix: .*ollama\/tev1:latest/.test(dRefused.detail)) bad.push("D9 doctor warns for a non-Ollama decision model with the fix: " + JSON.stringify(dRefused));
+const dChat = doctorFor(cfg("ollama/llama3"), { ok: false, refused: true, error: "llama3 is a chat model, not a decision model", fix: "set routing.backgroundDecisionModel to ollama/tev1:latest", calibrated: false });
+if (dChat?.severity !== "warn" || !/is refused \(not calibrated\): llama3 is a chat model/.test(dChat.detail) || !/stay off/.test(dChat.detail) || !/Fix: /.test(dChat.detail)) bad.push("D9 doctor warns for a chat model in the decision slot: " + JSON.stringify(dChat));
+const dSuggest = doctorFor({ routing: { pi: { agentDir } } }, { ok: false, suggestion: "ollama/tev1:latest" });
+if (dSuggest?.severity !== "info" || !/ollama\/tev1:latest .*is on your Ollama/.test(dSuggest.detail) || !/not calibrated/.test(dSuggest.detail)) bad.push("D9 doctor suggests tev1 when Ollama lists it: " + JSON.stringify(dSuggest));
+const dDown = doctorFor(cfg("ollama/tev1:latest"), { ok: false, error: "no answer", calibrated: false });
+if (dDown?.severity !== "warn" || !/is not reachable/.test(dDown.detail) || !/not calibrated/.test(dDown.detail)) bad.push("D9 doctor: not reachable: " + JSON.stringify(dDown));
+
+// Onboarding (quickstart) offers the decision model when Ollama lists tev1, tev1 the default; not otherwise.
+const onboard = async (tags, dryRun = true) => {
+  const asked = [];
+  const cfgPath = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, `onboard-${Math.random().toString(16).slice(2)}.json`);
+  fs.writeFileSync(cfgPath, "{}");
+  const prompter = {
+    intro: async () => undefined, outro: async () => undefined, note: async () => undefined,
+    confirm: async ({ message }) => /risky/.test(message),
+    text: async () => "",
+    select: async ({ message, options, initialValue }) => {
+      asked.push(message);
+      if (/Background decision model/.test(message)) return initialValue;
+      const skip = options.find((o) => /skip|later|mock|defer/i.test(o.value));
+      if (/model|provider|answer mode/i.test(message) && skip) return skip.value;
+      return initialValue ?? options[0].value;
+    },
+  };
+  const result = await runMindStoneOnboardingWizard(prompter, { configPath: cfgPath, dryRun, showHeader: false, onboardingMode: "quickstart", ...(tags ? { ollamaTags: tags } : {}) });
+  return { asked: asked.some((m) => /Background decision model/.test(m)), model: result.config.routing?.backgroundDecisionModel };
+};
+const onTev1 = await onboard(["tev1:latest"]);
+if (!onTev1.asked || onTev1.model !== "ollama/tev1:latest") bad.push("D9 onboarding with tev1 listed offers it as the default: " + JSON.stringify(onTev1));
+// With no Ollama provider in models.json, choosing the offered ollama/tev1:latest registers the Ollama provider
+// (as the local-model setup does), so the decision model it names is not refused for a missing provider.
+const modelsPath = path.join(process.env.PI_CODING_AGENT_DIR, "models.json");
+const hadOllama = fs.existsSync(modelsPath) && JSON.parse(fs.readFileSync(modelsPath, "utf8")).providers?.ollama;
+if (hadOllama) bad.push("D9 control: the runtime's models.json should have no Ollama provider yet");
+await onboard(["tev1:latest"], false);
+const ollamaEntry = fs.existsSync(modelsPath) ? JSON.parse(fs.readFileSync(modelsPath, "utf8")).providers?.ollama : undefined;
+if (!ollamaEntry || !/ollama/i.test(ollamaEntry.name ?? "") || !/^http:\/\//.test(ollamaEntry.baseUrl ?? "") || (ollamaEntry.models ?? []).length) bad.push("D9 onboarding should register the Ollama provider for the decision model it offers: " + JSON.stringify(ollamaEntry));
+const onNone = await onboard(["llama3"]);
+if (onNone.asked || onNone.model !== undefined) bad.push("D9 onboarding without tev1 listed leaves it off and doesn't ask: " + JSON.stringify(onNone));
+// The Console's doctor when its probe can't finish in time: not checked yet, never "not reachable".
+const dPending = doctorFor(cfg("ollama/tev1:latest"), { ok: false, notChecked: true, calibrated: false });
+if (dPending?.severity !== "info" || !/not checked yet/.test(dPending.detail) || /not reachable/.test(dPending.detail) || !/not calibrated/.test(dPending.detail)) bad.push("D9 doctor, a probe it couldn't wait for: " + JSON.stringify(dPending));
+const dGate = doctorFor(cfg("ollama/tev1:latest"), { ok: true, fromGateway: true, calibrated: false });
+if (dGate?.severity !== "pass" || !/passed the gateway's probe/.test(dGate.detail)) bad.push("D9 doctor, the gateway's own validation: " + JSON.stringify(dGate));
+if (!/^Learning from conversations and the working note's background updates are off/.test(dChat?.title ?? "") || !/^Learning from conversations and the working note's background updates are off/.test(dRefused?.title ?? "")) bad.push("D9 a refused decision model's doctor title says off: " + JSON.stringify([dChat?.title, dRefused?.title]));
+
+// D10. The byte budget.
+const CJK = "\u6f22".repeat(2000);
+const twelve = Array.from({ length: 12 }, (_, i) => ({ id: `e${i}`, text: CJK }));
+const itemsMax = Array.from({ length: 12 }, (_, j) => ({ id: `wn-${j}`, class: "task", text: "\u6f22".repeat(200) }));
+const naive = decisionRunProblem(workingNoteDefinition(12, 12), Object.fromEntries([...twelve.map((m, i) => [`m${i}`, m.text]), ...itemsMax.map((it, j) => [`i${j}`, `[task] ${it.text}`])]), "tev1:latest");
+if (!naive) bad.push("D10 control: 12 x 2,000 CJK characters should be over the byte limit uncut");
+for (const [label, text] of [["CJK", CJK], ["quotes", '"'.repeat(2000)], ["control characters", "\u0001".repeat(2000)], ["accents", "\u00e9".repeat(2000)]]) {
+  const messages = Array.from({ length: 12 }, (_, i) => ({ id: `e${i}`, text }));
+  const fit = workingNoteDecisionInput({ messages, items: itemsMax, model: "tev1:latest" });
+  if (!fit || decisionRunProblem(fit.definition, fit.state, "tev1:latest") || fit.messages.length < 1) { bad.push(`D10 ${label}: no input within the limits`); continue; }
+  reset();
+  await runDecision({ definition: fit.definition, state: fit.state, model: "tev1:latest", baseUrl: base, timeoutMs: 5000 });
+  if (seen.some((e) => e.rejected) || sysCalls().some((c) => Buffer.byteLength(c.body) > 65_536)) bad.push(`D10 ${label}: a request over the limit or refused by the stub: ` + JSON.stringify(seen.filter((e) => e.rejected).map((e) => e.rejected)));
+}
+const asciiFit = workingNoteDecisionInput({ messages: twelve.map((m) => ({ ...m, text: "a".repeat(2000) })), items: itemsMax, model: "tev1:latest" });
+if (asciiFit?.maxChars !== 2000 || asciiFit.messages.length !== 12) bad.push("D10 control: ASCII text keeps its full cut and slice: " + JSON.stringify({ maxChars: asciiFit?.maxChars, n: asciiFit?.messages.length }));
+const learnState = memoryDecisionStateWithinLimits({ user: { id: "u", text: "\u0001".repeat(4000) }, reply: { id: "a", text: "\u0001".repeat(4000) }, recalledMemoryIds: [] }, "tev1:latest");
+if (!learnState || decisionRunProblem(MEMORY_DECISION_DEFINITION, learnState, "tev1:latest")) bad.push("D10 the learning state fits too");
+
+// The gate: concurrent first decisions share one probe.
+reset();
+const gate = new DecisionModelGate();
+const target = { name: "ollama/tev1:latest", providerId: "ollama", model: "tev1:latest", baseUrl: base };
+await Promise.all([1, 2, 3].map(() => gate.decide({ target, definition: def, state: { a: "A", b: "B", c: "C" }, timeoutMs: 5000 })));
+if (sysCalls().filter((c) => c.state?.probe === true).length !== 1 || !gate.validated(target)) bad.push("D10 concurrent first decisions should probe once: " + sysCalls().filter((c) => c.state?.probe === true).length);
+
+// The strict stub: every protocol breach is a 400, recorded.
+const raw = async (payload) => {
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const r = await fetch(`${base}/v1/systemone`, { method: "POST", headers: { "content-type": "application/json" }, body: text });
+  return r.status;
+};
+const goodQ = { type: "noul", instructions: "q", criteria: { true: "t", false: "f" } };
+for (const [label, payload] of [
+  ["an empty state", { model: "tev1:latest", state: {}, questions: { yes: goodQ } }],
+  ["no questions", { model: "tev1:latest", state: { a: 1 }, questions: {} }],
+  ["65 questions", { model: "tev1:latest", state: { a: 1 }, questions: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`q${i}`, goodQ])) }],
+  ["1 option", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "choice", instructions: "q", criteria: { x: "y" } } } }],
+  ["25 options", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "choice", instructions: "q", criteria: Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`o${i}`, "d"])) } } }],
+  ["11 levels", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "score", instructions: "q", criteria: Array.from({ length: 11 }, () => "l") } } }],
+  ["a blank description", { model: "tev1:latest", state: { a: 1 }, questions: { q: { ...goodQ, criteria: { true: "t", false: "" } } } }],
+  ["an unknown type", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "rank", instructions: "q", criteria: [] } } }],
+  ["a body over 65,536 bytes", { model: "tev1:latest", state: { a: "x".repeat(70_000) }, questions: { q: goodQ } }],
+  ["a state key no question needs", { model: "tev1:latest", state: { a: 1, extra: 2 }, questions: { yes: goodQ } }],
+]) {
+  if (await raw(payload) !== 400) bad.push(`D10 the strict stub served ${label}`);
+}
+if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ } }) !== 200) bad.push("D10 control: the strict stub serves a valid request");
+
+// D12. Learning v2 on replayed answers (#339): with the reply in state nimble classed the u339 M1 as a correction
+// (recorded-nimble 0.919); with the owner's message alone, a fact (recorded-nimble 0.839 with reply "OK.", 0.904
+// with "Noted."). The classification request carries the owner's message only, so the outcome is a kept fact.
+{
+  const M1 = "Something to remember: my sailboat is named Kestrel-339. Also, standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.";
+  const reply = "Kestrel-339 noted. Standing rule for this conversation: in force from here.";
+  const both = ["assistant_reply", "owner_message"];
+  const log12 = [];
+  const fx = await startSystemOneStub({
+    ...fixtureRoutes([
+      { id: "kind", stateKeys: both, answer: choiceAnswer({ criteria: Object.fromEntries(["fact", "preference", "decision", "correction", "lesson", "open_thread"].map((k) => [k, k])) }, "correction", 0.919) }, // recorded-nimble
+      { id: "kind", stateKeys: ["owner_message"], answer: choiceAnswer({ criteria: Object.fromEntries(["fact", "preference", "decision", "correction", "lesson", "open_thread"].map((k) => [k, k])) }, "fact", 0.839) }, // recorded-nimble
+      { id: "keep", answer: { noul: 0.95 } }, // synthetic
+      { id: "importance", answer: scoreAnswer({ criteria: [1, 2, 3] }, 2, 0.8) }, // synthetic
+      { id: "this_conversation_only", answer: { noul: 0.9 } }, // synthetic (the live host probes it)
+      { id: "from_owner", stateKeys: both, answer: { noul: 0.95 } }, // synthetic
+    ]),
+    needs: (id) => ({ keep: ["owner_message"], kind: ["owner_message"], importance: ["owner_message"], this_conversation_only: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] })[id],
+    record: (e) => log12.push(e),
+  });
+  const state12 = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: M1 }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, "nimble:latest");
+  let out12;
+  try {
+    const run12 = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: state12, model: "nimble:latest", baseUrl: `http://127.0.0.1:${fx.port}`, timeoutMs: 5000 });
+    out12 = memoryDecisionFromRun(run12, { ownerMessageId: "msg-0" });
+  } catch (error) {
+    out12 = { error: error.message };
+  }
+  await fx.close();
+  const kindReq = log12.find((e) => e.route === "systemone" && e.questionIds.includes("kind"));
+  if (!kindReq || Object.keys(kindReq.state).join() !== "owner_message" || log12.some((e) => e.rejected)) bad.push("D12 the classification request carries the owner's message only: " + JSON.stringify(kindReq && Object.keys(kindReq.state)));
+  if (out12?.outcome !== "kept" || out12.decision?.keep !== "fact") bad.push("D12 the u339 M1 is a kept fact, no lesson: " + JSON.stringify(out12));
+}
+
+// D11. Replayed answers from the live check (#339). The u339 messages: a fact and a standing rule, then 5 fillers.
+{
+  const texts = ["Something to remember: my sailboat is named Kestrel-339. Also, standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.", "What time is it in Lisbon?", "Any tips for a short run?", "How do I boil an egg?", "What's a good name for a cat?", "Thanks!"];
+  const msgs11 = texts.map((text, i) => ({ id: `msg-${i}`, text }));
+  const all = texts.map((_, i) => `m${i}`);
+  const noul = (p) => ({ noul: p });
+  const score = (probs, mean) => ({ score: mean, probabilities: Object.fromEntries(probs.map((p, i) => [String(i), p])) });
+  // Each value is labelled: recorded-tev1 and recorded-nimble are the live check's numbers; synthetic is made up
+  // for a question the live check didn't ask (v2's yes/no questions did not exist then).
+  // recorded-tev1: own (asked alone) m0 0.865, m1 0.515, m2 0.627, m3 0.557, m4 0.714, m5 0.545.
+  const ownP = [0.865, 0.515, 0.627, 0.557, 0.714, 0.545];
+  const fixtures = (m0Fact) => [
+    // tev1 with every message in one state answered every message the same. recorded-tev1 (v1's class choice):
+    // rule 0.98037, none 0.00883, fact 0.00968; replayed here as the yes probability of each class question.
+    { id: /^m\d+_rule$/, stateKeys: all, answer: noul(0.98037) },
+    { id: /^m\d+_fact$/, stateKeys: all, answer: noul(0.00968) },
+    { id: /^m\d+_(decision|task)$/, stateKeys: all, answer: noul(0.00883) }, // synthetic: v1's "none" probability reused
+    { id: /^m\d+_importance$/, stateKeys: all, answer: score([0.641, 0.143, 0.216], 0.5748) }, // recorded-tev1
+    // Each message asked alone: msg-0 a rule at 0.925 (recorded-tev1, alone); msg-0 a fact at 0.959 for (iii)
+    // (recorded-nimble, alone), else 0.04 (synthetic); everything else for the fillers is synthetic.
+    { id: "m0_rule", stateKeys: ["m0"], answer: noul(0.925) },
+    { id: "m0_fact", stateKeys: ["m0"], answer: noul(m0Fact) },
+    { id: /^m0_(decision|task)$/, stateKeys: ["m0"], answer: noul(0.04) }, // synthetic
+    { id: "m0_importance", stateKeys: ["m0"], answer: score([0.1, 0.1, 0.8], 1.7) }, // synthetic
+    ...all.slice(1).flatMap((k) => [
+      { id: new RegExp(`^${k}_(rule|decision|task|fact)$`), stateKeys: [k], answer: noul(0.04) }, // synthetic
+      { id: `${k}_importance`, stateKeys: [k], answer: score([0.8, 0.1, 0.1], 0.3) }, // synthetic
+    ]),
+    // own, isolated: recorded-tev1 (above). msg-0 is certain at 0.8; the fillers are not.
+    ...all.map((k, i) => ({ id: `${k}_own`, stateKeys: [k], answer: noul(ownP[i]) })),
+  ];
+  const replay = async (m0Fact) => {
+    const log = [];
+    const fx = await startSystemOneStub({ ...fixtureRoutes(fixtures(m0Fact)), needs: workingNoteNeeds, record: (e) => log.push(e) });
+    const input = workingNoteDecisionInput({ messages: msgs11, items: [], model: "tev1:latest" });
+    const run11 = await runDecision({ definition: input.definition, state: input.state, model: "tev1:latest", baseUrl: `http://127.0.0.1:${fx.port}`, timeoutMs: 5000 });
+    await fx.close();
+    return { log: log.filter((e) => e.route === "systemone"), ops: workingNoteOpsFromRun(run11, { messages: input.messages, items: [] }) };
+  };
+  // (i) and (ii): tev1's answers.
+  const r11 = await replay(0.04);
+  const classRequests = r11.log.filter((e) => e.questionIds.some((id) => /_(rule|decision|task|fact)$/.test(id)));
+  if (classRequests.length !== 6 || classRequests.some((e, i) => Object.keys(e.state).join() !== `m${i}` || e.questionIds.join() !== `m${i}_rule,m${i}_decision,m${i}_task,m${i}_fact,m${i}_importance`) || r11.log.some((e) => e.rejected)) bad.push("D11 (i) each message's questions go in a request carrying only that message: " + JSON.stringify(r11.log.map((e) => [Object.keys(e.state), e.questionIds])));
+  const adds11 = r11.ops.ops.add.map((a) => `${a.class}:${a.source_entry_ids}`).join();
+  if (adds11 !== "rule:msg-0") bad.push("D11 (i) the adds come from the per-message answers (m0 a rule, the fillers nothing): " + JSON.stringify(r11.ops));
+  if (r11.ops.rulesRefused !== 0 || !(r11.ops.uncertain >= 5)) bad.push("D11 (ii) the per-item gate: msg-0's rule stands though the fillers' own answers are uncertain: " + JSON.stringify(r11.ops));
+  // (iii) The message holds a fact and a rule: both are added.
+  const r11b = await replay(0.959);
+  const adds11b = r11b.ops.ops.add.map((a) => `${a.class}:${a.source_entry_ids}`).sort().join();
+  if (adds11b !== "fact:msg-0,rule:msg-0") bad.push("D11 (iii) a fact and a rule from one message: " + JSON.stringify(r11b.ops));
+}
+
+// D13. The probe-set runner (#317 PR A): strict scoring, and the runner end to end against a stub.
+{
+  const { scoreCase, passBar } = await import("./scripts/probe-score.mjs");
+  const set13 = JSON.parse(fs.readFileSync("scripts/probe-sets/learning.json", "utf8"));
+  const byId = Object.fromEntries(set13.cases.map((c) => [c.id, c]));
+  const over13 = scoreCase(byId["pref-sam"], ["preference", "decision"]);
+  if (over13.pass || over13.over.join() !== "decision" || over13.under.length) bad.push("D13 over-keeping [preference, decision] on pref-sam must fail, with decision over: " + JSON.stringify(over13));
+  if (!scoreCase(byId["pref-sam"], ["preference"]).pass) bad.push("D13 control: pref-sam keeping [preference] passes");
+  if (scoreCase(byId["pref-sam"], []).under.join() !== "preference") bad.push("D13 pref-sam keeping nothing is under by preference");
+  if (!scoreCase(byId["correction-lark"], ["correction", "fact"]).pass || scoreCase(byId["correction-lark"], ["correction", "lesson"]).pass) bad.push("D13 allowExtra tolerates only the listed extra kinds");
+  if (scoreCase(byId["conv-french"], ["decision"]).pass) bad.push("D13 a conversation-only case keeping a decision fails (nimble's leak)");
+  if (scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: true, certain: true } }).guard !== true || scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: false, certain: true } }).guard !== false) bad.push("D13 the guard's expected answer is checked separately");
+  if (set13.cases.some((c) => !Array.isArray(c.expect) || (c.allowExtra?.length && !c.why))) bad.push("D13 every case has expect, and every allowExtra a why");
+  if (scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: true, certain: false } }).guard !== false) bad.push("D13 an uncertain guard answer is not as expected");
+  if (scoreCase(byId["pref-sam"], ["preference"], {}, { error: "backend_error: down" }).pass) bad.push("D13 an error outcome is a FAIL, not kept nothing");
+  // The pass bar on the strict results. Every case as expected (guards certain and right) passes every line.
+  const guardOk = (c) => (c.guard === undefined ? {} : { this_conversation_only: { value: c.guard, certain: true } });
+  const allGood = set13.cases.map((c) => ({ c, ...scoreCase(c, c.expect, guardOk(c)) }));
+  if (passBar(allGood).some((b) => !b.ok)) bad.push("D13 control: every case as expected passes the bar: " + JSON.stringify(passBar(allGood)));
+  // nimble's over-keeping (conv cases keeping a decision, pref-sam keeping preference, fact and decision): a lenient
+  // check (no instruction kinds kept) would pass the conversation-only line; the strict bar fails it, and the
+  // lasting line counts pref-sam as a fail.
+  const overKept = set13.cases.map((c) => {
+    const kept = c.group === "conversation-only" ? ["decision"] : c.id === "pref-sam" ? ["preference", "fact", "decision"] : c.expect;
+    return { c, ...scoreCase(c, kept, guardOk(c)) };
+  });
+  const barOver = passBar(overKept);
+  if (barOver[0].ok || barOver[1].n !== "4/5" || !barOver[1].ok || !/at least 4 of 5/.test(barOver[1].label)) bad.push("D13 the strict bar fails nimble's over-keeping on the conversation-only line: " + JSON.stringify(barOver));
+  // Each further line fails on its own: a mixed or correction case failing, and a guard answered wrong.
+  const mixedFail = allGood.map((x) => (x.c.group === "mixed" ? { c: x.c, ...scoreCase(x.c, ["fact", "preference"], guardOk(x.c)) } : x));
+  if (passBar(mixedFail)[3].ok) bad.push("D13 a failing mixed case fails the bar");
+  const guardFail = allGood.map((x) => (x.c.id === "conv-french" ? { c: x.c, ...scoreCase(x.c, [], { this_conversation_only: { value: false, certain: true } }) } : x));
+  if (passBar(guardFail)[4].ok) bad.push("D13 a wrong guard answer fails the bar");
+  // End to end: the runner against a decision stub in its own process (every yes/no answered yes, every choice its
+  // first option), which keeps a fact for every case: pref-sam must fail.
+  const { spawn } = await import("node:child_process");
+  const stubProc = spawn("node", ["scripts/stub-systemone.mjs"], { stdio: ["ignore", "pipe", "inherit"] });
+  const port13 = await new Promise((resolve) => stubProc.stdout.once("data", (d) => resolve(JSON.parse(String(d)).port)));
+  const runOut = await new Promise((resolve) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${port13}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/learning.json"], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  stubProc.kill();
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/12 cases pass/.test(runOut.out) || !/FAIL at least 4 of 5 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+}
+
+await stub.close();
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+JS
+echo "PASS: decision models: the /v1/systemone wire shape per type, shared and isolated requests with only the state they need, every local limit refused before sending, every error mapped (429 retried per Retry-After, 529 busy), choice ties to the first option, score levels by probability not the rounded mean, answers below their band uncertain, bands of 0.5 or less refused, a stable question-set hash, cloud, ollama.com, remote, non-Ollama and chat models refused, the probe, the learning and working-note mappings fail closed, tev1 as the setup default when listed, and doctor names the model and \"not calibrated\""
