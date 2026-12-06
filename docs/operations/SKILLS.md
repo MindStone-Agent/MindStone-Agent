@@ -8,9 +8,13 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Two skills ship with MindStone. Neither is in the agent's prompt until an admin
-makes a draft from it and installs it (installing needs advanced settings turned
-on): on the Console's Skills page (build one from a built-in skill), or `mindstone skill build --from-builtin <id>` then
+Two skills ship with MindStone. **`qa` is installed by default** (#342 item 4): the
+gateway installs it the first time it starts on an install, once, and remembers that
+in `<skills dir>/defaults-seeded.json`. Uninstalling or disabling it afterwards sticks,
+and a skill already installed under the id `qa` is never replaced. `integration-builder`
+is in the agent's prompt only after an admin makes a draft from it and installs it
+(installing needs advanced settings turned on): on the Console's Skills page (build one
+from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 `mindstone skill install <id>`.
 
 | Id | What it is for | Size in the prompt |

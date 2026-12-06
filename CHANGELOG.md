@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **Check before claiming, and QA by default** (#342 item 4). Every turn with a tool ends its when-to-use section with a check-before-you-claim line: before saying something is done, fixed or true, check it with a tool when possible and say what was checked; a tool's or another agent's report is a claim until then; when something is broken, find the cause before changing anything. The built-in `qa` skill is installed on every install the first time the gateway starts (remembered in `<skills dir>/defaults-seeded.json`, so uninstalling it sticks; a skill already installed as `qa` is never replaced). Six eval cases (`verify-*`) where the check is a different tool from the action. `npm run smoke:default-skills`.
+
 ## [0.3.0-beta] - 2026-12-06
 
 Tested with **MindStone Console 0.2.0-beta**.
