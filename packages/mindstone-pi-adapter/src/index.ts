@@ -403,10 +403,11 @@ async function buildPiAdapterRecallContext(event: PiBeforeAgentStartEvent): Prom
  * agent proposes is held for the owner's approval; nothing installs itself.
  */
 export function buildPiAdapterSkillsContext(): { text: string; details: Record<string, unknown> } {
-  // The same section the gateway and core chat put in the owner's prompt (#104).
+  // The same section core chat puts in the owner's prompt (#104), in full: the adapter has no skill_load, so it
+  // never gets the catalog form the gateway's pi-session turns load from (#342 item 5).
   const { config } = defaultAgentAndSession();
-  const skills = buildMindStoneSkillsPrompt(skillsDirFromConfig(config, runtimePathsFromEnv()));
-  return { text: skills.promptText, details: { installed: skills.installed, inPrompt: skills.inPrompt.length, listedOnly: skills.listedOnly.length } };
+  const skills = buildMindStoneSkillsPrompt(skillsDirFromConfig(config, runtimePathsFromEnv()), { loadOnDemand: false });
+  return { text: skills.promptText, details: { installed: skills.installed, mode: skills.mode, inPrompt: skills.inPrompt.length, listedOnly: skills.listedOnly.length } };
 }
 
 async function injectPiAdapterPromptContext(event: PiBeforeAgentStartEvent): Promise<PiBeforeAgentStartResult | undefined> {
