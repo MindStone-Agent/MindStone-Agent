@@ -110,6 +110,8 @@ export type MindStoneRouteInput = {
    * the same for the prompt cache.
    */
   workingNote?: { promptText: string };
+  /** The conversation's plan (#342 item 3), the agent's own todo list: placed beside the working note. */
+  todoPlan?: { promptText: string };
   /** Installed skills (#104): the owner's turns only. */
   skills?: {
     enabled?: boolean;
@@ -221,11 +223,12 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
       });
   const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only }) : undefined;
   const workingNoteText = input.workingNote?.promptText?.trim() ? input.workingNote.promptText.trim() : undefined;
+  const todoPlanText = input.todoPlan?.promptText?.trim() ? input.todoPlan.promptText.trim() : undefined;
   const promptWindow = buildPromptWindow({
     entries: input.entries,
     contextWindowTokens,
     policy: input.contextManagement,
-    reservedTokens: (input.reservedTokens ?? 0) + (identityContext?.tokenEstimate ?? 0) + (personaContext?.tokenEstimate ?? 0) + (input.memoryRecall?.promptTokens ?? 0) + (invariants?.tokens ?? 0) + (memoryIndex?.tokens ?? 0) + (skills?.tokens ?? 0) + (input.handoffReplay?.tokenEstimate ?? 0) + (input.connectorContext?.promptText ? estimatePromptTokens(input.connectorContext.promptText) : 0) + (input.identityFormation?.enabled ? estimatePromptTokens(input.identityFormation.promptText) : 0) + (input.ownerInstructions ? estimatePromptTokens(input.ownerInstructions) : 0) + (workingNoteText ? estimatePromptTokens(workingNoteText) : 0),
+    reservedTokens: (input.reservedTokens ?? 0) + (identityContext?.tokenEstimate ?? 0) + (personaContext?.tokenEstimate ?? 0) + (input.memoryRecall?.promptTokens ?? 0) + (invariants?.tokens ?? 0) + (memoryIndex?.tokens ?? 0) + (skills?.tokens ?? 0) + (input.handoffReplay?.tokenEstimate ?? 0) + (input.connectorContext?.promptText ? estimatePromptTokens(input.connectorContext.promptText) : 0) + (input.identityFormation?.enabled ? estimatePromptTokens(input.identityFormation.promptText) : 0) + (input.ownerInstructions ? estimatePromptTokens(input.ownerInstructions) : 0) + (workingNoteText ? estimatePromptTokens(workingNoteText) : 0) + (todoPlanText ? estimatePromptTokens(todoPlanText) : 0),
     protectedEntryIds: input.protectedEntryIds,
   });
   const messages = promptWindow.promptEntries.map(transcriptEntryToChatMessage).filter((message): message is MindStoneChatMessage => Boolean(message));
@@ -251,6 +254,10 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
   // The working note sits after everything stable and before recall (#201).
   if (workingNoteText) {
     messages.unshift({ role: "system", text: workingNoteText });
+  }
+  // The plan sits just before the working note: both are the conversation's live state, after the stable prefix.
+  if (todoPlanText) {
+    messages.unshift({ role: "system", text: todoPlanText });
   }
   if (input.handoffReplay?.text) {
     messages.unshift({

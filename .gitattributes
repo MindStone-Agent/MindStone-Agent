@@ -1,0 +1,4 @@
+# LF line endings in every checkout, Windows included: the shell scripts run in the stack's
+# Linux containers, and a CRLF checkout (git's core.autocrlf, on by default in Git for Windows)
+# breaks them. Binary files are detected and left alone.
+* text=auto eol=lf

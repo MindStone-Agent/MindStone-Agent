@@ -20,6 +20,7 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "web_fetch",
   "memory_save",
   "working_note_add",
+  "todo",
 ]);
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -99,7 +100,7 @@ export function validateEvalSet(set) {
   set.cases.forEach((c, index) => {
     const at = `case ${typeof c?.id === "string" ? c.id : `#${index + 1}`}`;
     if (!c || typeof c !== "object") return errors.push(`${at}: not an object`);
-    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "maxRounds", "note"]);
+    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "finalTodo", "maxRounds", "note"]);
     for (const key of Object.keys(c)) if (!known.has(key)) errors.push(`${at}: unknown field ${key}`);
     if (typeof c.id !== "string" || !CASE_ID.test(c.id)) errors.push(`${at}: id must be lower-case letters, digits and dashes`);
     else if (ids.has(c.id)) errors.push(`${at}: duplicate id`);
@@ -152,6 +153,11 @@ export function validateEvalSet(set) {
       }
     }
     if (c.maxRounds !== undefined && !(Number.isInteger(c.maxRounds) && c.maxRounds >= 1 && c.maxRounds <= MAX_CASE_ROUNDS)) errors.push(`${at}: maxRounds must be a whole number from 1 to ${MAX_CASE_ROUNDS}`);
+    // finalTodo (#342 item 3): a check on the arguments of the turn's last todo call, not only which tools were called.
+    if (c.finalTodo !== undefined) {
+      if (c.finalTodo !== "all_done") errors.push(`${at}: finalTodo must be "all_done"`);
+      else if (!targets.length || targets.some((t) => !t.includes("todo"))) errors.push(`${at}: finalTodo needs every expected set to call todo`);
+    }
     if (c.note !== undefined && typeof c.note !== "string") errors.push(`${at}: note must be text`);
   });
   return errors;
@@ -162,8 +168,9 @@ export function validateEvalSet(set) {
  * `target` is the expected set the precision and recall count against: the one that matched, or else
  * the closest (fewest differences; the primary expected set on a tie).
  */
-export function scoreCase(testCase, calledNames) {
+export function scoreCase(testCase, calledNames, calls = []) {
   const called = toolSet(calledNames);
+  const finalTodo = testCase.finalTodo === "all_done" ? finalTodoVerdict(calls) : undefined;
   const allowed = toolSet(testCase.allowExtra?.tools ?? []);
   const effective = called.filter((name) => !allowed.includes(name));
   const targets = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)];
@@ -175,13 +182,33 @@ export function scoreCase(testCase, calledNames) {
     for (const candidate of targets.slice(1)) if (distance(candidate) < distance(target)) target = candidate;
   }
   return {
-    pass: matched !== undefined,
+    pass: matched !== undefined && (finalTodo === undefined || finalTodo.ok),
+    ...(finalTodo ? { finalTodo } : {}),
     called,
     target,
     extra: effective.filter((name) => !target.includes(name)),
     missing: target.filter((name) => !effective.includes(name)),
     allowedExtra: called.filter((name) => allowed.includes(name)),
   };
+}
+
+/**
+ * finalTodo "all_done": the plan the turn leaves (its last write the todo tool saved) is non-empty with every
+ * step done. Each todo call carries the tool's own judgement (`todo`: { reached, saved, items, reason }), made by
+ * scripts/eval-tool-use.mjs with the tool's code (Pi's parser and schema check, its per-turn cap, core's
+ * checkTodoItems); this file copies none of those rules. A call with no judgement counts as not saved.
+ */
+export function finalTodoVerdict(calls) {
+  const todoCalls = calls.filter((call) => call?.name === "todo");
+  if (todoCalls.length === 0) return { ok: false, reason: "no todo call" };
+  const saved = todoCalls.filter((call) => call.todo?.saved === true);
+  const last = saved.at(-1);
+  if (!last) return { ok: false, reason: `no todo call was saved by the tool (${todoCalls.map((call) => call.todo?.reason ?? "not judged").join("; ")})` };
+  const items = Array.isArray(last.todo.items) ? last.todo.items : [];
+  if (items.length === 0) return { ok: false, reason: "the plan the turn leaves is empty" };
+  const open = items.filter((item) => item?.status !== "done");
+  if (open.length) return { ok: false, reason: `the plan the turn leaves has ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
+  return { ok: true };
 }
 
 function ratio(numerator, denominator) {

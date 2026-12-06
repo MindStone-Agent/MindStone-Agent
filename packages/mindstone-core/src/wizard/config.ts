@@ -7,6 +7,7 @@ import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { DECISION_MODEL_LARGER, DECISION_MODEL_SUGGESTED, suggestedDecisionTag } from "../decision/model.js";
 import { usageConfigIssues } from "../usage/prices.js";
 import { webToolsConfigIssues } from "../tools/web-config.js";
+import { todoConfigIssues } from "../tools/todo.js";
 import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
@@ -256,6 +257,8 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
 
   // The web tools (#342 item 2).
   issues.push(...webToolsConfigIssues(config.tools));
+  // The todo tool (#342 item 3).
+  issues.push(...todoConfigIssues(config.tools));
   {
     // A ceiling the policy has: an unknown level would silently mean the lowest.
     const ceiling = (config.tools as { web?: { maxLevel?: unknown } } | undefined)?.web?.maxLevel;

@@ -70,7 +70,7 @@ It installs a small script, `<dir>/updater/mindstone-updater.sh`, that runs ever
 - **macOS:** a launchd agent (`~/Library/LaunchAgents/com.mindstone.mindstone-updater-<project>.plist`).
 - **Linux:** a systemd user timer (`mindstone-updater-<project>.timer`). To keep it running while you are logged out, run `loginctl enable-linger $USER`.
 
-It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without-updater` (or `--uninstall`) removes it. Windows (`install-stack.ps1`) has no updater yet.
+It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without-updater` (or `--uninstall`) removes it. Windows (`install-stack.ps1`) has no updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): `-WithUpdater` there says so and installs without it.
 
 ### What an update does
 
@@ -116,4 +116,4 @@ The updater's settings (`<dir>/updater/updater.conf`, `KEY=VALUE`):
 ## Not yet
 
 - **Console button:** an Update button in the Console's Updates card (a separate mindstone-console change). Until then, the request is `POST /admin/updates/apply`.
-- **Windows:** a scheduled task for `install-stack.ps1`.
+- **Windows:** a scheduled task for `install-stack.ps1` (#357).
