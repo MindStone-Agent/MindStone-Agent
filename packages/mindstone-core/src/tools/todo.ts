@@ -11,8 +11,8 @@
  *
  * Rewinds: each write is kept as a snapshot naming the user message of the turn that wrote it (its
  * transcript entry id). The plan is the newest snapshot whose message is still in the conversation: an edit
- * or a regenerate takes back messages, and the snapshots their turns wrote go with them, so the plan never
- * describes work that, from the user's side, never happened. One version per turn, at most TODO_SNAPSHOTS_MAX.
+ * or a regenerate takes back messages, and once that rewind stands, the snapshots their turns wrote go with them.
+ * (A regenerate that writes the plan and then fails, so the old reply is put back, keeps its write: a known gap.) One version per turn, at most TODO_SNAPSHOTS_MAX.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -160,7 +160,7 @@ export function currentTodoItems(state: TodoState, takenBack: readonly string[] 
 
 /** One item's text as kept: one line, control characters out, secrets redacted. */
 export function cleanTodoText(text: string): string {
-  return redactSecrets(text.replace(/[\r\n\u2028\u2029]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim());
+  return redactSecrets(text.replace(/[\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/\s+/g, " ").trim());
 }
 
 export type TodoCheck = { ok: true; items: TodoItem[] } | { ok: false; reason: string };

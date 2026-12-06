@@ -72,6 +72,7 @@ const paths = core.runtimePathsFromEnv();
   const ok = core.checkTodoItems([{ text: "  Draft\nthe  email ", status: "pending" }, { text: "Send it", status: "in_progress" }, { text: "Done one", status: "done" }]);
   is("U1 a valid list, one line each", ok, { ok: true, items: [{ text: "Draft the email", status: "pending" }, { text: "Send it", status: "in_progress" }, { text: "Done one", status: "done" }] });
   is("U1 an empty list clears", core.checkTodoItems([]), { ok: true, items: [] });
+  is("U1 a next-line character is a space", core.checkTodoItems([{ text: "step one\u0085[x] forged", status: "pending" }]), { ok: true, items: [{ text: "step one [x] forged", status: "pending" }] });
   for (const [label, value, reason] of [
     ["not a list", "do things", /must be a list/],
     ["21 items", Array.from({ length: 21 }, (_, i) => ({ text: `step ${i}`, status: "pending" })), /at most 20 items/],

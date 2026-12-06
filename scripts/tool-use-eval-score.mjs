@@ -147,7 +147,10 @@ export function scoreCase(testCase, calledNames, calls = []) {
  * done. `calls` are {name, arguments} with arguments as the model sent them (JSON text).
  */
 export function finalTodoVerdict(calls) {
-  const last = [...calls].reverse().find((call) => call?.name === "todo");
+  // The tool refuses every call past its tenth in a turn (TODO_MAX_CALLS_PER_TURN), whatever the harness answered:
+  // the last call that counts is the last of the first ten.
+  const counted = calls.filter((call) => call?.name === "todo").slice(0, 10);
+  const last = counted.at(-1);
   if (!last) return { ok: false, reason: "no todo call" };
   let args;
   try {
@@ -159,7 +162,10 @@ export function finalTodoVerdict(calls) {
   if (!items || items.length === 0) return { ok: false, reason: "the last todo call leaves no plan" };
   // The tool's own rules (core's checkTodoItems): a call it would refuse saves nothing, whatever the harness answered.
   if (items.length > 20) return { ok: false, reason: "the last todo call has more than 20 items, which the tool refuses" };
-  if (items.some((item) => typeof item?.text !== "string" || !item.text.trim() || item.text.trim().length > 200)) return { ok: false, reason: "the last todo call has an item with no text or over 200 characters, which the tool refuses" };
+  // Cleaned as core's cleanTodoText does (line breaks and control characters out, whitespace collapsed, trimmed),
+  // then measured; its secret redaction can't be mirrored here.
+  const clean = (text) => text.replace(/[\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/\s+/g, " ").trim();
+  if (items.some((item) => typeof item?.text !== "string" || !clean(item.text) || clean(item.text).length > 200)) return { ok: false, reason: "the last todo call has an item with no text or over 200 characters, which the tool refuses" };
   if (items.some((item) => !["pending", "in_progress", "done"].includes(item?.status))) return { ok: false, reason: "the last todo call has an item with a status the tool refuses" };
   const open = items.filter((item) => item?.status !== "done");
   if (open.length) return { ok: false, reason: `the last todo call leaves ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };

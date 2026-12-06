@@ -34,7 +34,7 @@ The tools statement's when-to-use line for `todo`: a request with three or more 
 
 ## Edits and regenerates
 
-Each turn's last write is kept as a version that names the turn's user message (the last 10 turns' versions). An edit or a regenerate takes messages back, and once the rewind stands (not when an empty or failed reply puts the messages back), the versions their turns wrote go with them: the turn that follows sees the plan as it was before those messages, and that is the plan afterwards. A plan never describes work that, from the user's side, never happened.
+Each turn's last write is kept as a version that names the turn's user message (the last 10 turns' versions). An edit or a regenerate takes messages back, and once the rewind stands (not when an empty or failed reply puts the messages back), the versions their turns wrote go with them: the turn that follows sees the plan as it was before those messages, and that is the plan afterwards. A regenerate or edit whose new turn writes the plan and then fails (the old reply is put back) keeps that write: a known gap.
 
 ## Storage
 

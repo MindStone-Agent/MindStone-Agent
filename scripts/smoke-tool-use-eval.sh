@@ -114,6 +114,10 @@ if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !=
   if (scoreCase(T, ["todo"], [call(Array.from({ length: 21 }, () => ({ text: "s", status: "done" })))]).pass) bad.push("finalTodo: a last call of 21 items (the tool refuses it) passes");
   if (scoreCase(T, ["todo"], [call([{ text: "x".repeat(201), status: "done" }])]).pass) bad.push("finalTodo: a last call with a step over 200 characters passes");
   if (scoreCase(T, ["todo"], [call([{ text: "a", status: "finished" }])]).pass) bad.push("finalTodo: a status the tool refuses passes");
+  const eleven = [...Array.from({ length: 10 }, () => call([{ text: "a", status: "in_progress" }])), call([{ text: "a", status: "done" }])];
+  if (scoreCase(T, eleven.map(() => "todo"), eleven).pass) bad.push("finalTodo: an all-done 11th call (the tool refuses it) passes");
+  if (!scoreCase(T, ["todo"], [call([{ text: "a" + " ".repeat(250) + "b", status: "done" }])]).pass) bad.push("finalTodo: a step core shortens to fit (whitespace collapsed) is refused");
+  if (scoreCase(T, ["todo"], [call([{ text: "\u0001\u0002", status: "done" }])]).pass) bad.push("finalTodo: a step core cleans to nothing passes");
   const v2 = scoreCase(T, ["todo"], [call([{ text: "a", status: "in_progress" }])]);
   if (!/in_progress/.test(v2.finalTodo?.reason ?? "")) bad.push("finalTodo: the reason doesn't name what was left: " + JSON.stringify(v2.finalTodo));
   if (!scoreCase({ ...T, finalTodo: undefined }, ["todo"], [call([{ text: "a", status: "pending" }])]).pass) bad.push("a case without finalTodo checks arguments");
