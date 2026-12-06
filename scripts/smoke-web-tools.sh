@@ -146,11 +146,19 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
 {
   const two = 2 * 1024 * 1024;
   const fill = (unit) => unit.repeat(Math.ceil(two / unit.length)).slice(0, two);
-  for (const [label, html] of [["<!--", fill("<!--")], ["<script", fill("<script")], ["<", fill("<")], ["<title", fill("<title")], ["&a", fill("&a")], ["&#", fill("&#1")], ["<a>", fill("<a>")], ["<p x='>", fill("<p x='")], ["</", fill("</")], ["<script></scrip", "<script>" + fill("</scrip")], ["<script>", fill("<script>")], ["<style>x", fill("<style>x")], ["<title>x", "<title>" + fill("x<")]]) {
-    const started = performance.now();
-    web.htmlToText(html);
-    const took = performance.now() - started;
-    if (took > 1500) bad.push(`W4b htmlToText on 2 MB of ${label} took ${Math.round(took)} ms`);
+  // Each case runs in a worker with a deadline: a quadratic scanner on 2 MB doesn't finish (it would hold
+  // this smoke forever), so a worker that doesn't answer in time is the named failure.
+  const { Worker } = await import("node:worker_threads");
+  const webUrl = new URL("./packages/mindstone-gateway/dist/web-tools.js", `file://${process.cwd()}/`).href;
+  const cases = [["<!--", fill("<!--")], ["<script", fill("<script")], ["<", fill("<")], ["<title", fill("<title")], ["&a", fill("&a")], ["&#", fill("&#1")], ["<a>", fill("<a>")], ["<p x='>", fill("<p x='")], ["</", fill("</")], ["<script></scrip", "<script>" + fill("</scrip")], ["<script>", fill("<script>")], ["<style>x", fill("<style>x")], ["<title>x", "<title>" + fill("x<")]];
+  for (const [label, html] of cases) {
+    const worker = new Worker(`import { parentPort, workerData } from "node:worker_threads"; const web = await import(workerData.webUrl); const t = performance.now(); web.htmlToText(workerData.html); parentPort.postMessage(performance.now() - t);`, { eval: true, workerData: { webUrl, html } });
+    const took = await new Promise((done) => {
+      const timer = setTimeout(() => { void worker.terminate(); done(Infinity); }, 5000);
+      worker.once("message", (ms) => { clearTimeout(timer); void worker.terminate(); done(ms); });
+      worker.once("error", (error) => { clearTimeout(timer); done(`error: ${error.message}`); });
+    });
+    if (typeof took !== "number" || took > 1500) bad.push(`W4b htmlToText on 2 MB of ${label}: ${took === Infinity ? "no answer in 5 s" : typeof took === "number" ? `${Math.round(took)} ms` : took}`);
   }
   // ...and still reads ordinary pages as before.
   const sample = web.htmlToText("<HTML><HEAD><TITLE>A &amp; B</TITLE><SCRIPT>bad()</SCRIPT></HEAD><BODY><!-- hidden --><P>One<BR>Two</P><Noscript>no</Noscript><div>Three &lt;3&gt; &#x41;&#66;</div><p>unclosed <b>bold");
@@ -230,8 +238,11 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   // a failure, not as a shorter page.
   routes.set("/drip", (req, res) => { res.setHeader("content-type", "text/plain"); res.write("a"); const timer = setInterval(() => res.write("a"), 100); res.on("close", () => clearInterval(timer)); });
   const dripStart = performance.now();
-  try { const got = await web.guardedFetch("http://site.example.com/drip", { fetchAllow: null, resolve, connectTo: () => ({ address: "127.0.0.1", port: site.port }), totalMs: 700 }); bad.push(`W5 a dripping site was returned as a page of ${got.body.length} bytes`); }
-  catch (error) { if (!/took too long/.test(error.message)) bad.push("W5 the dripping site: " + error.message); }
+  const dripAbort = new AbortController();
+  const dripCap = setTimeout(() => dripAbort.abort(new Error("NO-DEADLINE")), 5000);
+  try { const got = await web.guardedFetch("http://site.example.com/drip", { fetchAllow: null, resolve, signal: dripAbort.signal, connectTo: () => ({ address: "127.0.0.1", port: site.port }), totalMs: 700 }); bad.push(`W5 a dripping site was returned as a page of ${got.body.length} bytes`); }
+  catch (error) { if (dripAbort.signal.aborted || !/took too long/.test(error.message)) bad.push(`W5 the dripping site: ${dripAbort.signal.aborted ? "the 700 ms deadline didn't end it (stopped by the smoke's own 5 s cap)" : error.message}`); }
+  clearTimeout(dripCap);
   if (performance.now() - dripStart > 3000) bad.push(`W5 the deadline took ${Math.round(performance.now() - dripStart)} ms`);
   // A site that hangs up mid-page is a failure too.
   routes.set("/hangup", (req, res) => { res.setHeader("content-type", "text/plain"); res.setHeader("content-length", "1000"); res.write("partial"); setTimeout(() => res.socket.destroy(), 50); });
