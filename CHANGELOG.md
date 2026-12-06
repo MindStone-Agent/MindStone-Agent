@@ -7,6 +7,17 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Added
+- **An admin can update the stack from the Console, through a host updater** (#322 part C).
+  - **The host updater:** `install-stack.sh --with-updater` installs `<dir>/updater/mindstone-updater.sh`, run every minute by launchd (macOS) or a systemd user timer (Linux). Each run it checks for an admin's request (`POST /admin/updates/apply`, which needs the advanced-settings permission, a running updater and the newer release the last check found, and is audited).
+  - **What it does with one:**
+    - takes only exactly `{version, requestedBy, at}`;
+    - resolves the release, and the Console release its notes name, to commits from the repositories in its own settings;
+    - backs up the config, secrets and the gateway's data volumes to `<dir>/backups/`;
+    - runs that release's installer with both commits and health-checks the gateway and the Console;
+    - runs the previous version's installer with the previous refs if the new one doesn't come up.
+  - **Safeguards:** one update at a time, a 30-minute cooldown, and the request is removed as it is read.
+  - **Status:** written to `<dir>/data/update-status/`, mounted read-only into the gateway and shown in `GET /admin/updates` (`updater`). `DELETE /admin/updates/request` withdraws a waiting request. `--without-updater` and `--uninstall` remove the updater.
+  - Covered in `scripts/smoke-updater.sh` and `scripts/smoke-update-check.sh`. Guide: "Updating from the Console" in `docs/operations/UPDATES.md`.
 - **The gateway checks for a newer release** (#322).
   - **When:** two minutes after it starts, then every 24 hours (`updates.intervalHours`, 1 to 168), it asks GitHub's releases API for the newest MindStone-Agent release. Drafts are skipped; pre-releases count.
   - **What it reports:** `GET /admin/updates` gives this install's version (the root `package.json`), the newest release with its notes and the Console version it was tested with, and whether it is newer. `POST /admin/updates/check` checks now and is audited.
