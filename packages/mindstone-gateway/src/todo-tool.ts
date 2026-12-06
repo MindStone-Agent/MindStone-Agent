@@ -133,7 +133,7 @@ export function todoToolsForTurn(turn: TodoTurn, deps: TodoDeps): MemoryToolDefi
   return [{
     name: TODO_TOOL_NAME,
     label: "Plan",
-    description: "Write your plan for this conversation: the whole list of steps, each pending, in_progress or done. Each call replaces the plan. The user sees it beside the chat.",
+    description: "Call this first, before searching or answering, when the request asks for three or more things you will produce or do yourself: write the whole plan (each step pending, in_progress or done), then work through it and call todo again to mark each step done. Each call replaces the plan; the user sees it beside the chat. Not for one-step requests or the user's own plans or chores.",
     parameters: TODO_PARAMETERS,
     async execute(toolCallId, params) {
       calls += 1;
