@@ -105,6 +105,7 @@
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
     "smoke:usage": "./scripts/smoke-usage.sh",
     "smoke:web-tools": "./scripts/smoke-web-tools.sh",
+    "smoke:todo": "./scripts/smoke-todo.sh",
     "smoke:embedding-memory": "./scripts/smoke-embedding-memory.sh",
     "smoke:scri-recall": "./scripts/smoke-scri-recall.sh",
     "smoke:auto-compact": "./scripts/smoke-auto-compact.sh",
