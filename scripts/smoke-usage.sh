@@ -263,13 +263,16 @@ ledger.close();
   if (pdf.problems.length) bad.push("U6 the PDF structure: " + pdf.problems.join(", "));
   if (!pdf.shown.includes("Usage and cost report") || !pdf.shown.includes("Zo\u00eb???") || !pdf.shown.includes('shown as "?"') || !pdf.shown.includes("\x85")) bad.push("U6 the PDF text: " + pdf.shown.slice(0, 400));
   if (pdf.shown.split("\n").some((line) => line.length > 136)) bad.push("U6 a PDF line is wider than the page");
+  const wide = pdfCheck(renderPdf({ ...doc, tables: [{ title: "Wide", columns: Array.from({ length: 30 }, (_, i) => ({ label: `Column ${i}` })), rows: [Array.from({ length: 30 }, (_, i) => `value ${i}`)] }] }));
+  if (wide.shown.split("\n").some((line) => line.length > 136)) bad.push("U6 a table too wide to fit was not cut to the page");
   const plain = pdfCheck(renderPdf({ ...doc, lines: [], tables: [] }));
   if (plain.shown.includes('shown as "?"')) bad.push("U6 the PDF said characters were lost when none were");
   const long = pdfCheck(renderPdf({ ...doc, tables: [{ title: "Many", columns: [{ label: "K" }], rows: Array.from({ length: 200 }, (_, i) => [`row ${i}`]) }] }));
   if (long.pages < 3 || !long.shown.includes("row 199") || (long.shown.match(/^K\s*$/gm) ?? []).length < long.pages - 1) bad.push(`U6 a long table: ${long.pages} pages, header repeated ${(long.shown.match(/^K\s*$/gm) ?? []).length} times`);
   if (reportCost({ pricing: "none", cost: null, unpricedCalls: 0 }) !== "-" || reportCost({ pricing: "unpriced", cost: null, unpricedCalls: 2 }) !== "Unpriced" || reportCost({ pricing: "partial", cost: 1.5, unpricedCalls: 2 }) !== "$1.50 + 2 unpriced calls" || reportCost({ pricing: "partial", cost: null, unpricedCalls: 2 }) !== "+ 2 unpriced calls" || reportCost({ pricing: "priced", cost: 0.01234, unpricedCalls: 0 }) !== "$0.0123") bad.push("U6 reportCost");
   const day = (key, calls, cost, unpriced) => ({ key, calls, inputTokens: calls, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: calls, estimatedCalls: 0, cost, referenceCost: null, unpricedCalls: unpriced, pricing: "priced" });
-  const weeks = rollUpDays([day("2026-11-30", 1, 1, 0), day("2026-12-06", 2, null, 2), day("2026-12-07", 4, 0.5, 0), day(null, 9, 9, 0)], "week");
+  let weeks = [];
+  try { weeks = rollUpDays([day("2026-11-30", 1, 1, 0), day("2026-12-06", 2, null, 2), day("2026-12-07", 4, 0.5, 0), day(null, 9, 9, 0)], "week"); } catch (error) { bad.push("U6 a day with no key broke the roll-up: " + error.message); }
   if (weeks.length !== 2 || weeks[0].key !== "2026-12-07" || weeks[1].key !== "2026-11-30" || weeks[1].calls !== 3 || weeks[1].cost !== 1 || weeks[1].pricing !== "partial") bad.push("U6 weeks: " + JSON.stringify(weeks));
   const months = rollUpDays([day("2026-11-30", 1, null, 1), day("2026-12-01", 1, null, 1)], "month");
   if (months.length !== 2 || months[0].key !== "2026-12" || months[0].cost !== null || months[0].pricing !== "unpriced") bad.push("U6 months: " + JSON.stringify(months));

@@ -254,16 +254,16 @@ export function buildUsageReport(input: UsageReportInput): { document: ReportDoc
   // as on the price table route; a non-admin gets no source or date, as on /admin/usage/models.
   const models = ledger.models(filter, prices);
   const priceRows = models.map((model) => {
-    if (!model.price) return [model.model, count(model.calls), "Unpriced", "", ""];
+    if (!model.price) return input.admin ? [model.model, count(model.calls), "Unpriced", "", ""] : [model.model, count(model.calls), "Unpriced"];
     const shown = priceTableForDisplay([model.price])[0] as UsagePrice;
     const price = `${reportMoney(shown.input)} in, ${reportMoney(shown.output)} out${shown.referencePrice ? " (reference)" : ""}`;
-    return [model.model, count(model.calls), price, input.admin ? shown.source : "", input.admin ? shown.asOf : ""];
+    return input.admin ? [model.model, count(model.calls), price, shown.source, shown.asOf] : [model.model, count(model.calls), price];
   });
   add(
     {
       title: "Prices used (USD per million tokens)",
       columns: [{ label: "Model" }, { label: "Calls", align: "right" }, { label: "Price" }, ...(input.admin ? [{ label: "Source" }, { label: "As of" }] : [])],
-      rows: priceRows.map((row) => (input.admin ? row : row.slice(0, 3))),
+      rows: priceRows,
     },
     false,
   );
