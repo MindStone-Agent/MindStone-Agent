@@ -6,6 +6,8 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+- **Working note: an undone edit or regenerate no longer retracts note items (#355).** The retraction ran whenever the turn carried a rewind, including one the session put back after a reply with no text (for example, one that ended in a tool call). It now runs only when the session reports the rewind stood (`onRewound`), which an undone rewind never does.
+
 ## [0.3.0-beta] - 2026-12-06
 
 Tested with **MindStone Console 0.2.0-beta**.
