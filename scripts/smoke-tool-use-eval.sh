@@ -10,7 +10,8 @@
 #   - a set that is not valid is refused (no reason for an extra, a tool not offered, a duplicate id, ...)
 #   - no tool runs: the delegated child never reaches the model, the stand-in sandbox gets no
 #     connection (natively; in a container the gateway refuses a loopback sandbox anyway), and the case's canned result is what the model is given back
-#   - a turn that called a tool and then said nothing is still scored; a model's refusal (HTTP 400)
+#   - a model slower than the keepalive delay still answers through a streamed reply that started
+#     early; a turn that called a tool and then said nothing is still scored; a model's refusal (HTTP 400)
 #     and a 503 (which Pi would retry with its retries on) are each an ERROR, asked once; an
 #     unreachable model or a case the gateway can't offer exits 2
 #   - the turn goes through the gateway: the tools it offered match the case, earlier exchanges are
@@ -95,15 +96,16 @@ if (!/offered mindstone_memory_search, but the case lists/.test(offerProblem([as
 if (!/never asked/.test(offerProblem([], MEM) ?? "")) bad.push("a turn that never asked the model with tools is not caught");
 if (!/2 times/.test(offerProblem([asked(MEM), asked(MEM)], MEM) ?? "")) bad.push("a turn that asked twice (a retry) is not caught");
 // Errors are printed and saved without the key, or anything shaped like one.
-const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijklmnopq {\"api_key\": \"hunter2\"} Basic dXNlcjpwYXNz AIzaSyA1234567890abcdefghij", "s3cr3t-value-123");
-if (/s3cr3t|abc\.def|abcdefghijklmnopq|hunter2|dXNlcjpwYXNz|AIzaSyA1234567890/.test(red)) bad.push("redact left a secret: " + red);
-if (redact("max-token-countexceeded api-key-missingheader") !== "max-token-countexceeded api-key-missingheader") bad.push("redact changed text that holds no secret");
+const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijklmnopq {\"api_key\": \"hunter2\"} Basic dXNlcjpwYXNz AIzaSyA1234567890abcdefghij token=tok123 password: pw456", "s3cr3t-value-123");
+if (/s3cr3t|abc\.def|abcdefghijklmnopq|hunter2|dXNlcjpwYXNz|AIzaSyA1234567890|tok123|pw456/.test(red)) bad.push("redact left a secret: " + red);
+if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !== "max-token-countexceeded api-key-missingheader. Basic idea: none") bad.push("redact changed text that holds no secret");
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("scorer checks passed");
 JS
 
 # The stub model, recording what it is sent.
-export STUB_OPENAI_RECORD="${TEMP}/stub.jsonl" STUB_OPENAI_SENTINELS="PRIOR-TURN-MARK,PRIOR-REPLY-MARK"
+# Q-SLOW answers after 2 s; the recorder starts a streamed answer and pings after 0.5 s.
+export STUB_OPENAI_RECORD="${TEMP}/stub.jsonl" STUB_OPENAI_SENTINELS="PRIOR-TURN-MARK,PRIOR-REPLY-MARK" STUB_OPENAI_SLOW_MS=2000 TOOL_USE_EVAL_KEEPALIVE_MS=500
 node scripts/stub-openai-tool-turns.mjs >"${TEMP}/stub.port" &
 stub_pid=$!
 for _ in $(seq 1 40); do [[ -s "${TEMP}/stub.port" ]] && break; sleep 0.25; done
@@ -130,7 +132,7 @@ for (const c of set.cases) {
   else if (got.status !== want) bad.push(c.id + ": " + got.status + ", expected " + want + (got.error ? " (" + got.error + ")" : ""));
 }
 const s = run.summary;
-if (s.total !== 14 || s.passed !== 7 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
+if (s.total !== 15 || s.passed !== 8 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
 const row = (name) => s.tools.find((r) => r.tool === name) ?? {};
 const counts = (name) => { const r = row(name); return [r.tp, r.fp, r.fn, r.allowedExtra].join(","); };
 // By hand: search is expected in exact-call, under-call, wrong-tool, allowed-extra and over-call-extra
@@ -143,8 +145,9 @@ if (s.precision !== 7 / 11 || s.recall !== 7 / 9) bad.push("overall precision/re
 const text = fs.readFileSync(out, "utf8");
 if (!/^FAIL  over-call-none: called mindstone_memory_search\(.*over-call mindstone_memory_search/m.test(text)) bad.push("the over-call line does not show the call and the over-call");
 if (!/^FAIL  under-call: called no calls; expected mindstone_memory_search; missed mindstone_memory_search/m.test(text)) bad.push("the under-call line does not show what was missed");
-if (!/^overall: 7\/14 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
+if (!/^overall: 8\/15 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
 if (!/^ERROR model-refuses: .*HTTP 400/m.test(text)) bad.push("the refused case does not say the model answered 400");
+if (run.results.find((r) => r.id === "slow-model-keepalive")?.finalText !== "SLOW-ANSWER") bad.push("the slow model's text did not arrive after the keepalive started");
 if (run.results.find((r) => r.id === "silent-after-call")?.finalText !== "(eval: no text after the tool calls)") bad.push("a turn with no text after its calls did not get the placeholder");
 // No tool ran: the recorder answered every call, so no delegated child reached the model.
 const rows = fs.readFileSync(record, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.trigger !== undefined);
@@ -168,11 +171,11 @@ JS
 
 # The passing cases alone meet the bar: exit 0.
 set +e
-"${EVAL[@]}" --case exact-call --case none-correct --case alternative --case allowed-extra --case sandbox-share --case prior-turns --case silent-after-call >"${TEMP}/pass.out" 2>&1
+"${EVAL[@]}" --case exact-call --case none-correct --case alternative --case allowed-extra --case sandbox-share --case prior-turns --case silent-after-call --case slow-model-keepalive >"${TEMP}/pass.out" 2>&1
 code=$?
 set -e
 [[ "${code}" == "0" ]] || { cat "${TEMP}/pass.out"; fail "a run at the pass bar exited ${code}, not 0"; }
-grep -q '^overall: 7/7 passed .*: MET' "${TEMP}/pass.out" || { cat "${TEMP}/pass.out"; fail "the passing run's overall line"; }
+grep -q '^overall: 8/8 passed .*: MET' "${TEMP}/pass.out" || { cat "${TEMP}/pass.out"; fail "the passing run's overall line"; }
 
 # A set that is not valid is refused before anything runs: exit 2.
 node -e 'const s = JSON.parse(require("fs").readFileSync("scripts/eval-sets/tool-use-smoke.json", "utf8")); delete s.cases.find((c) => c.id === "allowed-extra").allowExtra.reason; require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/bad.json"

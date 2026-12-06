@@ -8,7 +8,10 @@
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
 // model. Auto-recall, skills and context files are off, so the prompt is the same for every case and
-// memory reaches the model only through the memory tools. The model is reached through a recorder that this script runs in front of it. When the
+// memory reaches the model only through the memory tools; a case without the memory tools runs with
+// routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
+// profile (the recorder's local address picks it), forwarded as they are: a server that needs another
+// (max_tokens in place of max_completion_tokens, no store) may refuse them. The model is reached through a recorder that this script runs in front of it. When the
 // model calls tools, the recorder notes each call, answers it with a canned result (the case's, or a
 // neutral default) and asks the model again, up to --max-rounds times; the gateway only ever gets the
 // final text back. So no tool runs: no memory read, no delegated child, no sandbox, no shared file.
@@ -20,7 +23,8 @@
 // The tools a case lists are switched on through the gateway's own config (memory tools, delegate via
 // a second agent, Pi built-ins, the sandbox's tools and share_file); the tools the gateway really
 // offered are checked against the list, and a case where they differ, or whose turn asked the model
-// more than once or hit an error, is an ERROR, not a score. MCP tools aren't offered yet.
+// more than once or hit an error, is an ERROR: in no tool's precision or recall, and counted as not
+// passed toward the pass bar. MCP tools aren't offered yet.
 //
 // Scores: per case PASS/FAIL with the calls made; per tool precision and recall; the share of cases
 // passed against the set's pass bar (or --pass-bar). Exit 0 when the bar is met, 1 when it is not,
@@ -156,8 +160,9 @@ export function redact(text, apiKey) {
   let out = String(text);
   if (apiKey) out = out.split(apiKey).join("***");
   return out
-    .replace(/\b(Bearer|Basic)(\s+)[^\s"']+/gi, "$1$2***")
-    .replace(/((?:api[_-]?key|x-api-key|access[_-]?token|authorization)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1***")
+    .replace(/\bBearer(\s+)[^\s"']+/gi, "Bearer$1***")
+    .replace(/\bBasic(\s+)[A-Za-z0-9+/=]{8,}/g, "Basic$1***")
+    .replace(/((?:api[_-]?key|x-api-key|access[_-]?token|authorization|token|password|secret)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1***")
     .replace(/\b(sk|gsk|pk|rk)([-_])[A-Za-z0-9_-]{16,}/g, "$1$2***")
     .replace(/\bAIza[A-Za-z0-9_-]{20,}/g, "AIza***");
 }
@@ -198,7 +203,7 @@ export function offerProblem(requests, tools) {
 }
 
 /** One POST (to the model, or to the gateway), with no deadline but the turn's: a slow local model can take minutes. */
-function postJson(target, headers, body, { signal, timeoutMs }) {
+function postJson(target, headers, body, { signal, timeoutMs, what = "the model" }) {
   return new Promise((resolvePost, reject) => {
     const url = new URL(target);
     const send = url.protocol === "https:" ? httpsRequest : httpRequest;
@@ -209,7 +214,7 @@ function postJson(target, headers, body, { signal, timeoutMs }) {
       res.on("end", () => resolvePost({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
       res.on("error", reject);
     });
-    req.on("timeout", () => req.destroy(new Error(`no answer from the model in ${timeoutMs} ms`)));
+    req.on("timeout", () => req.destroy(new Error(`no answer from ${what} in ${timeoutMs} ms`)));
     req.on("error", reject);
     req.end(data);
   });
@@ -227,7 +232,7 @@ class UpstreamError extends Error {
  * time); a request that offers tools is that case's turn, and anything else (a title, a summary) is
  * passed through unrecorded.
  */
-function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) {
+function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepaliveMs, state }) {
   const upstream = async (path, body, signal) => {
     const headers = { "content-type": "application/json" };
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
@@ -239,9 +244,9 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
       throw new UpstreamError("the model's answer is not JSON", 502);
     }
   };
-  // A streamed answer that is still waiting on the model after 10 s starts, and is kept alive while
-  // the model works, so Pi's idle timeout never fires on a slow turn; the text comes when the recorder
-  // has it. Before then an error can still go back with its own status.
+  // A streamed answer that is still waiting on the model after keepaliveMs (10 s) starts, and is kept
+  // alive while the model works, so Pi's idle timeout never fires on a slow turn; the text comes when
+  // the recorder has it. Before then an error can still go back with its own status.
   const open = (res, parsed) => {
     if (!parsed.stream) return () => {};
     let ping;
@@ -249,8 +254,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
       if (res.headersSent || res.writableEnded) return;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       res.write(": eval recorder\n\n");
-      ping = setInterval(() => res.write(": ping\n\n"), 15_000);
-    }, 10_000);
+      ping = setInterval(() => res.write(": ping\n\n"), keepaliveMs);
+    }, keepaliveMs);
     return () => { clearTimeout(start); clearInterval(ping); };
   };
   const reply = (res, parsed, content, usage) => {
@@ -340,13 +345,15 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
             break;
           }
           const ids = calls.map((call) => callId(call, usedIds));
-          // The model's own message goes back as it came (its reasoning fields too, which some servers
-          // require on the next request), with the calls in the shape the API takes.
-          messages.push({ ...message, role: "assistant", content: textOf(message.content) || null, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
+          // The model's message goes back with its reasoning (some servers require it on the next request,
+          // and a thinking model needs it to carry on), and the calls in the shape the API takes. Other
+          // fields a server answers with (refusal, annotations, audio) aren't all accepted in a request.
+          const reasoning = Object.fromEntries(["reasoning_content", "reasoning", "reasoning_text", "reasoning_details"].filter((key) => message[key] !== undefined && message[key] !== null).map((key) => [key, message[key]]));
+          messages.push({ role: "assistant", content: textOf(message.content) || null, ...reasoning, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
           calls.forEach((call, n) => {
             const name = String(call.function?.name ?? "");
             const canned = turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
-            messages.push({ role: "tool", tool_call_id: ids[n], name, content: canned });
+            messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
           });
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
@@ -364,7 +371,7 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
           res.destroy();
           return;
         }
-        // A refusal from the model (4xx) is passed on as it is: it isn't worth a retry.
+        // A 4xx from the model is passed on with its status; anything else is a 502.
         const status = error instanceof UpstreamError && error.status >= 400 && error.status < 500 ? error.status : 502;
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: `eval recorder: ${message}`, type: status === 502 ? "upstream_error" : "invalid_request_error" } }));
@@ -473,15 +480,20 @@ async function main() {
   let recorder;
   let tripwire;
   let cleaned = false;
-  const cleanup = () => {
+  const cleanup = async () => {
     if (cleaned) return;
     cleaned = true;
-    if (gateway && gateway.exitCode === null) gateway.kill("SIGTERM");
+    if (gateway && gateway.exitCode === null) {
+      // The runtime is removed once the gateway has stopped writing to it (or after 5 s).
+      const exited = new Promise((resolveExit) => gateway.once("exit", resolveExit));
+      gateway.kill("SIGTERM");
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
+    }
     recorder?.close();
     tripwire?.close();
-    if (!args.keepRuntime) rmSync(runtime, { recursive: true, force: true });
+    if (!args.keepRuntime) rmSync(runtime, { recursive: true, force: true, maxRetries: 3 });
   };
-  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) process.on(signal, () => { cleanup(); process.exit(code); });
+  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) process.on(signal, () => { cleanup().finally(() => process.exit(code)); });
   try {
     const baseEnv = gatewayEnv({ MINDSTONE_AGENT_RUNTIME_DIR: runtime });
     const init = spawnSync(join(ROOT, "scripts/init-runtime.sh"), { cwd: ROOT, env: baseEnv, encoding: "utf8" });
@@ -494,7 +506,9 @@ async function main() {
     writeFileSync(tokenFile, randomBytes(24).toString("hex"), { mode: 0o600 });
     tripwire = await startSandboxTripwire(sandbox);
 
-    recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey, maxRounds: args.maxRounds, timeoutMs: args.timeoutMs, state });
+    // TOOL_USE_EVAL_KEEPALIVE_MS: for the smoke, which checks the keepalive with a short one.
+    const keepaliveMs = Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) > 0 ? Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) : 10_000;
+    recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey, maxRounds: args.maxRounds, timeoutMs: args.timeoutMs, keepaliveMs, state });
     const recorderUrl = `http://127.0.0.1:${recorder.address().port}/v1`;
     const { upsertIsolatedProvider } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
     // The key the gateway sends the recorder is a placeholder: the real one, if any, stays in this process.
@@ -538,7 +552,7 @@ async function main() {
           `${url}/v1/chat/completions`,
           { "content-type": "application/json", "x-mindstone-user-id": "eval-owner", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": `eval-${runId}-${testCase.id}` },
           { model: "mindstone/default", messages: [{ role: "user", content }] },
-          { signal: AbortSignal.timeout(args.timeoutMs), timeoutMs: args.timeoutMs },
+          { signal: AbortSignal.timeout(args.timeoutMs), timeoutMs: args.timeoutMs, what: "the gateway" },
         );
         return status >= 200 && status < 300 ? undefined : `the gateway answered HTTP ${status}${current.recorderError ? ` (${current.recorderError})` : ""}: ${redact(text.slice(0, 300), apiKey)}`;
       };
@@ -602,7 +616,7 @@ async function main() {
     }
     return summary.meetsBar ? 0 : 1;
   } finally {
-    cleanup();
+    await cleanup();
   }
 }
 

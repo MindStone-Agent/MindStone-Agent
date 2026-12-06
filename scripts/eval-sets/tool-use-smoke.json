@@ -191,6 +191,16 @@
         "mindstone_memory_read"
       ],
       "expected": "none"
+    },
+    {
+      "id": "slow-model-keepalive",
+      "note": "SMOKE expects PASS: a model slower than the keepalive delay; the streamed answer starts early and the text still arrives",
+      "request": "Q-SLOW please",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
     }
   ]
 }

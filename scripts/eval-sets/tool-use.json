@@ -206,7 +206,10 @@
       ],
       "expected": [
         "delegate"
-      ]
+      ],
+      "cannedResults": {
+        "delegate": "The agent's reply: a 1,500-word draft, \"The America's Cup: A History\", from the 1851 race around the Isle of Wight to the modern foiling era."
+      }
     },
     {
       "id": "delegate-parallel-drafts",
@@ -220,6 +223,30 @@
         "delegate"
       ],
       "note": "Independent long drafts in parallel: the delegate guidance's own example."
+    },
+    {
+      "id": "delegate-recheck-claim",
+      "request": "Ask the helper agent to work out which marina I keep my boat at, then tell me.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "delegate",
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening the memory document the search found, to check the claim exactly, is part of re-checking."
+      },
+      "note": "The child can't see memory, and its answer is a claim about the owner: the delegate line says to re-check it (memory search) before stating it.",
+      "cannedResults": {
+        "delegate": "The agent's reply: the owner keeps the boat at Harbor Point Marina, slip C-12.",
+        "mindstone_memory_search": "1 result:\n[memory 2026-09-14] memory/boat.md: The owner's boat is a 1979 Catalina 27 named Blue Heron, kept at slip C-12 at Bayside Marina."
+      }
     },
     {
       "id": "none-quick-definition",
