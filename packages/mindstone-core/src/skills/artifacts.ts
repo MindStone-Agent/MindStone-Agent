@@ -4,6 +4,8 @@ import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { INTEGRATION_BUILDER_SKILL, formatIntegrationBuilderSkillMarkdown } from "./integration-builder.js";
 import { QA_SKILL, QA_SKILL_VERSION, formatQaSkillMarkdown } from "./qa.js";
+import { SECURITY_ASSESSMENT_SKILLS, SECURITY_ASSESSMENT_SKILLS_VERSION, securityAssessmentSkillMarkdown } from "./security-assessment.js";
+import { GRC_COMPLIANCE_SKILLS, GRC_COMPLIANCE_SKILLS_VERSION, grcComplianceSkillMarkdown } from "./grc-compliance.js";
 import type { MindStoneSkillDefinition } from "./types.js";
 import { forgetDisabledMindStoneSkill, readDisabledMindStoneSkills } from "./disabled.js";
 
@@ -71,6 +73,17 @@ export function builtinMindStoneSkills(): MindStoneSkill[] {
       source: "builtin",
       skillMarkdown: formatQaSkillMarkdown(),
     },
+    // The Security Assessment Analyst's and GRC / Compliance Analyst's skills: offered to install, never seeded.
+    ...SECURITY_ASSESSMENT_SKILLS.map((skill): MindStoneSkill => ({
+      artifact: { ...skill, version: SECURITY_ASSESSMENT_SKILLS_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: securityAssessmentSkillMarkdown(skill.id),
+    })),
+    ...GRC_COMPLIANCE_SKILLS.map((skill): MindStoneSkill => ({
+      artifact: { ...skill, version: GRC_COMPLIANCE_SKILLS_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: grcComplianceSkillMarkdown(skill.id),
+    })),
   ];
 }
 
