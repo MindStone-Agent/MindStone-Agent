@@ -4,8 +4,9 @@
 #   - GET /admin/config/classification: the block as stored, whether it is on and valid, its errors
 #     and warnings, fail-open, levels and the doctor's lines; GET /admin/config shows it too
 #   - PATCH /admin/config/classification: advanced-settings permission (403 without, audited), a block
-#     that doesn't validate is refused (422, nothing written, audited), an invalid `enabled: true`
-#     is never stored, a valid one is written and audited (config_patched), warnings are returned
+#     that doesn't validate can't be turned on (422, nothing written, audited) while one that is off
+#     is stored with its problems as warnings; a valid one is written and audited (config_patched);
+#     problems never quote the offending value
 #   - the detector named "credential" is shown and edited like any setting, not masked as a secret
 #   - a round trip of what GET returned changes nothing; `null` removes a key; the next turn uses it
 #   - a non-admin role is refused
@@ -81,11 +82,11 @@ same((await patch(on, "user")).status, 403, "a non-admin role can't PATCH");
 check(audit().some((line) => line.action === "refused" && line.section === "classification" && line.reason === "advanced"), "the refusal is audited");
 same((await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" })).status, 200, "advanced settings granted");
 
-// An invalid block is refused at write, on or off; an invalid enabled: true is never stored.
+// An invalid block can't be turned on (an invalid enabled: true is never stored); one that is off is stored with warnings.
 r = await patch({ enabled: true, defaultLevel: "nope" });
 same([r.status, stored()], [422, undefined], "an invalid enabled block: 422, not stored");
 check(r.body.errors.some((issue) => issue.error.includes("classification.defaultLevel must name a level")), `the 422 names the problem: ${JSON.stringify(r.body.errors)}`);
-check(audit().some((line) => line.action === "refused" && line.section === "classification" && line.reason === "invalid"), "the invalid write is audited");
+check(audit().some((line) => line.action === "refused" && line.section === "classification" && line.reason === "classification_invalid"), "the invalid write is audited");
 r = await patch({ enabled: false, levels: [{ id: "only", name: "Only" }] });
 check(r.status === 200 && r.body.warnings?.some((warning) => warning.startsWith("not valid (classification is off")), `an invalid block that is off is stored, its problems as warnings: ${JSON.stringify(r.body)}`);
 same((await patch({ enabled: true })).status, 422, "and it can't be turned on while it doesn't validate");
@@ -139,15 +140,19 @@ same((await patch({ enabled: true })).status, 403, "turning it back on needs the
 // A block edited on the host that is invalid and on (every turn refused) can be turned off through the API,
 // and GET's problems mask what they quote.
 const hostEdit = JSON.parse(fs.readFileSync(configFile, "utf8"));
-hostEdit.classification = { enabled: true, levels: [{ id: "DB_PASSWORD=supersecretvalue123", name: "x" }, { id: "b", name: "B" }] };
+// A bare value under a masked key (no NAME=value shape to catch): only leaving the value out hides it.
+hostEdit.classification = { enabled: true, detectors: { credential: { level: "supersecretvalue123", note: "x" } }, levels: [{ id: "DB_PASSWORD=supersecretvalue123", name: "x" }, { id: "b", name: "B" }] };
 fs.writeFileSync(configFile, JSON.stringify(hostEdit, null, 2));
 same((await chat("hello")).classification?.outcome, "refuse", "control: an invalid enabled block on disk refuses every turn");
 same((await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" })).status, 200, "granted again");
 r = await call("GET", "/admin/config/classification");
-check(r.body.valid === false && r.body.errors.length > 0 && !JSON.stringify(r.body).includes("supersecretvalue123"), `GET masks what an error quotes: ${JSON.stringify(r.body.errors)}`);
+check(r.body.valid === false && r.body.errors.length > 0 && !JSON.stringify(r.body).includes("supersecretvalue123"), `GET shows no value an error quotes: ${JSON.stringify(r.body.errors)}`);
+check(r.body.errors.some((issue) => issue.includes("a value that isn't shown")), "the problem still says what is wrong, without the value");
 check(r.body.doctor.some((line) => line.id === "classification.config" && line.severity === "fail"), "the doctor line fails");
 r = await patch({ enabled: false });
 same([r.status, stored().enabled], [200, false], "an invalid enabled block can be turned off");
+r = await patch({ enabled: true });
+check(r.status === 422 && !JSON.stringify(r.body).includes("supersecretvalue123"), "a 422 doesn't quote the value either");
 check(!JSON.stringify(r.body).includes("supersecretvalue123"), "the answer masks what it quotes");
 check(!("classification" in (await chat("hello again"))), "and turns run as before");
 console.log(`classification config assertions passed (${count})`);

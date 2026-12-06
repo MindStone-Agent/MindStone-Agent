@@ -8,7 +8,7 @@
 #   them: core's own refuse and route, the raise, the detectors, a required rewind, invalid config,
 #   approval refusing, the context-window fit, the reset's permission and a connector's rotation.
 # The working tree is never changed: mutants are built in a temporary copy that links node_modules
-# and vendor. Binds base+75..77 (the preflight smoke's ports), one mutant at a time. Takes a while.
+# and vendor. Binds base+75..78 (the preflight and config smokes' ports), one mutant at a time. Takes a while.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -80,7 +80,7 @@ a reset connector conversation uses its fresh session|packages/mindstone-gateway
 classification is an editable config section|packages/mindstone-gateway/src/admin-api.ts|  "classification",\n  "contextManagement",|  "contextManagement",
 a classification block that doesn't validate can't be turned on|packages/mindstone-gateway/src/index.ts|        if (!resolved.ok && turnsOn) {|        if (!resolved.ok && turnsOn && (false as boolean)) {
 classification's permission is checked before validation|packages/mindstone-gateway/src/index.ts|        if (!readAdminPermissions(paths.dataDir).advancedSettings) {\n          refuse(403, {\n            error: "these settings need the advanced-settings permission",\n            errors: changed.map(|        if ((false as boolean) && !readAdminPermissions(paths.dataDir).advancedSettings) {\n          refuse(403, {\n            error: "these settings need the advanced-settings permission",\n            errors: changed.map(
-classification problems are masked|packages/mindstone-gateway/src/index.ts|      errors: resolved.errors.map((issue) => maskInlineSecrets(issue)),|      errors: resolved.errors,
+classification problems don't quote the value|packages/mindstone-gateway/src/index.ts|  return maskInlineSecrets(issue.replace(/([,;] got )|  return maskInlineSecrets(issue.replace(/(DISABLED)
 the credential detector isn't masked as a secret|packages/mindstone-gateway/src/admin-api.ts|  if (isDetectorSettings(key, value)) return false;|  void isDetectorSettings;
 the credential detector can be written|packages/mindstone-gateway/src/admin-api.ts|  const secretSlot = !detectorSlot && (|  const secretSlot = (detectorSlot \|\| true) && (
 classification warnings are returned|packages/mindstone-gateway/src/index.ts|...(classificationWarnings.length ? { warnings: classificationWarnings } : {})|...({})

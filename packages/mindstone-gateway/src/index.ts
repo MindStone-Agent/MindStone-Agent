@@ -2440,6 +2440,15 @@ function refuseClassifiedTurn(params: {
   };
 }
 
+/**
+ * A data-classification problem as the admin API shows it (#324): core quotes the offending value
+ * ("…, got <value>"), which may be one the config masks (a misplaced secret), so that part is left out,
+ * and anything else that reads like a credential is masked.
+ */
+function classificationIssueText(issue: string): string {
+  return maskInlineSecrets(issue.replace(/([,;] got )[\s\S]*?(?=\. Fix: |$)/, "$1a value that isn't shown"));
+}
+
 /** True for a route result that data classification refused (the entry is the gateway's notice, not a reply). */
 function classificationRefused(body: unknown): boolean {
   const field = (body as { classification?: { outcome?: unknown } } | undefined)?.classification;
@@ -3789,13 +3798,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       enabled: resolved.ok ? resolved.policy.enabled : (typeof raw === "object" && raw !== null && (raw as { enabled?: unknown }).enabled === true),
       valid: resolved.ok,
       // Problems quote config values: masked like any other text that could hold a credential.
-      errors: resolved.errors.map((issue) => maskInlineSecrets(issue)),
-      warnings: resolved.warnings.map((issue) => maskInlineSecrets(issue)),
+      errors: resolved.errors.map((issue) => classificationIssueText(issue)),
+      warnings: resolved.warnings.map((issue) => classificationIssueText(issue)),
       ...(resolved.ok ? { failsOpen: classificationFailsOpen(resolved.policy), levels: resolved.policy.order.levels.map((level) => ({ id: level.id, name: level.name })) } : {}),
       doctor: classificationDoctorChecks({
         raw,
         agentModels: Object.fromEntries(Object.keys(gateConfig.config?.agents ?? {}).map((id) => [id, resolveAgentModelId({ config: gateConfig.config, agentId: id })])),
-      }).map((check) => ({ ...check, ...(check.detail ? { detail: maskInlineSecrets(check.detail) } : {}) })),
+      }).map((check) => ({ ...check, ...(check.detail ? { detail: check.detail.split("; ").map((part) => classificationIssueText(part)).join("; ") } : {}) })),
     });
     return;
   }
@@ -6168,10 +6177,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const resolved = resolveClassificationPolicy(merged);
         const turnsOn = typeof merged === "object" && merged !== null && (merged as { enabled?: unknown }).enabled === true;
         if (!resolved.ok && turnsOn) {
-          refuse(422, { error: "the classification settings don't validate, so they can't be turned on", errors: resolved.errors.map((issue) => ({ error: maskInlineSecrets(issue) })) }, { section, reason: "invalid" });
+          refuse(422, { error: "the classification settings don't validate, so they can't be turned on", errors: resolved.errors.map((issue) => ({ error: classificationIssueText(issue) })) }, { section, reason: "classification_invalid" });
           return;
         }
-        classificationWarnings = [...(resolved.ok ? [] : resolved.errors.map((issue) => `not valid (classification is off, so nothing is refused): ${issue}`)), ...resolved.warnings].map((issue) => maskInlineSecrets(issue));
+        classificationWarnings = [...(resolved.ok ? [] : resolved.errors.map((issue) => `not valid (classification is off, so nothing is refused): ${issue}`)), ...resolved.warnings].map((issue) => classificationIssueText(issue));
       }
       let issues: string[];
       try {

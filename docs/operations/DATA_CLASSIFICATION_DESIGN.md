@@ -162,7 +162,7 @@ behaviour. That keeps every PR in §9 shippable on its own.
   **Built (pulled forward from C1's gateway half):** `classification` is an editable section of
   `PATCH /admin/config/<section>`, with `GET /admin/config/classification` for the block, whether it
   is on and valid, its errors and warnings, fail-open, the levels and the doctor's lines. Every change needs
-  the advanced-settings permission, checked first. A block that doesn't validate can't be turned on
+  the advanced-settings permission, checked before the block is validated. A block that doesn't validate can't be turned on
   (`422`, not written), so an invalid `enabled: true` is never stored from the API; an invalid block
   that is off is stored with its problems as warnings, so a broken block can always be turned off. The detector named `credential` is shown and edited like any
   setting (the admin API's secret masking would otherwise hide it). Not yet: refusing the removal or
