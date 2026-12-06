@@ -552,6 +552,13 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "memory.recallCheck.enabled", value: optInOffOrUnchanged },
   // How the recall check asks (#317 PR C): which Definition, not whether anything is sent, so it is free.
   { pattern: "memory.recallCheck.framing", value: oneOf("direct", "useful", "two_question") },
+  // Experiential weighting (#188, #199 part 1): the automatic use check is opt-in like the recall check (it sends the
+  // owner's messages, replies and recalled memories to the decision model); off is free, on needs the permission.
+  { pattern: "memory.experientialWeighting.enabled", value: optInOffOrUnchanged },
+  // The default-on writers (a memory read counts as a use; the agent's memory_feedback tool) send nothing anywhere:
+  // changing either is free.
+  { pattern: "memory.experientialWeighting.readCounts", value: isBool },
+  { pattern: "memory.experientialWeighting.agentFeedback", value: isBool },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

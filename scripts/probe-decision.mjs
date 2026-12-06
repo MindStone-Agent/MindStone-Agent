@@ -10,6 +10,7 @@
 //   node scripts/probe-decision.mjs --base ... --model ... --set scripts/probe-sets/learning.json [--reply-for <id>=<text>]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json [--framing direct|useful|two_question|all]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."] [--framing direct|useful|two_question]
+//   node scripts/probe-decision.mjs --base ... --model ... --definition experiential-weighting --set scripts/probe-sets/experiential-weighting.json
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
@@ -19,6 +20,10 @@
 // request with only the owner's message and that memory (as the gateway asks it), its answer, p and certainty, whether
 // it is kept (anything but a certain no), then KEEP precision and recall against gold, the relevant memories wrongly
 // dropped (the key safety number: 0 on tev1) and the distractors dropped, by kind, and the pass bar.
+//
+// --definition experiential-weighting --set runs the automatic use check's labelled set (#199 part 1): each case's memory
+// asked as the gateway asks it, read as a use only on a certain yes to both used and depended; then the false uses (the
+// key safety number: 0), the uses found (recall), and the pass bar.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { readFileSync } from "node:fs";
@@ -111,6 +116,52 @@ if (arg("set") && which === "recall-relevance") {
     console.log(`  ${"pass bar".padEnd(26)}${runs.map((r) => col(r.ok ? "PASS" : "FAIL")).join("")}`);
   }
   process.exit(runs.every((r) => r.ok) ? 0 : 1);
+}
+
+if (arg("set") && which === "experiential-weighting") {
+  // The automatic use check (#199 part 1): each case's memory asked as the gateway asks it (the owner's typed words,
+  // that memory with its label, the reply), read with readWeightingAnswers. A "use" (both a certain yes) where gold
+  // says it was not used-and-depended is a FALSE USE: it would inflate a memory, so the bar is 0. An error is a FAIL.
+  const { EXPERIENTIAL_WEIGHTING_DEFINITION: def, experientialWeightingState, readWeightingAnswers, readWeightingContradicted, quotableOwnerText } = await import("../packages/mindstone-core/dist/index.js");
+  const { AGENT_SAVE_STAND_INS } = await import("../packages/mindstone-gateway/dist/agent-saves.js");
+  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const pct = (x) => `${(x * 100).toFixed(1)}%`;
+  let falseUses = 0, goldUses = 0, foundUses = 0, notUses = 0, errors = 0, uncertain = 0, contradictedHits = 0, contradictedGold = 0;
+  const byKind = {};
+  for (const c of set.cases) {
+    const gold = c.used && c.depended;
+    const k = (byKind[c.kind] ??= { n: 0, uses: 0, falseUses: 0 });
+    k.n += 1;
+    if (gold) goldUses += 1; else notUses += 1;
+    if (c.contradicted) contradictedGold += 1;
+    const quotable = quotableOwnerText(c.owner, { standIns: AGENT_SAVE_STAND_INS });
+    const owner = quotable.ok ? quotable.text.replace(/\n{3,}/g, "\n\n").trim() : "";
+    if (!owner) { console.log(`skip ${c.id}: no typed words (the gateway asks nothing)`); continue; }
+    try {
+      const r = await runDecision({ definition: def, state: experientialWeightingState(owner, c.memory.text, c.memory.title, c.reply), model, baseUrl: base, timeoutMs: 120_000 });
+      const reading = readWeightingAnswers(r);
+      const use = reading === "used";
+      if (use) { k.uses += 1; if (gold) foundUses += 1; else { falseUses += 1; k.falseUses += 1; } }
+      if (reading === "uncertain") uncertain += 1;
+      if (reading === "error") errors += 1;
+      if (readWeightingContradicted(r) && c.contradicted) contradictedHits += 1;
+      console.log(`${use && !gold ? "FAIL" : "ok  "} ${c.id} [${c.kind}] gold=${gold ? "use" : "no"} ${showAnswers(def, r)} ${reading}${use && !gold ? "  <-- FALSE USE" : ""}`);
+    } catch (error) {
+      errors += 1;
+      console.log(`ERROR ${c.id} [${c.kind}] ${error.message}`);
+    }
+  }
+  const recall = goldUses ? foundUses / goldUses : 1;
+  console.log(`\nsummary (${model}, ${def.name} v${def.version} ${def.hash.slice(0, 12)}, not calibrated): ${set.cases.length} cases, ${goldUses} gold uses, ${notUses} not`);
+  console.log(`  false uses ${falseUses} of ${notUses}; uses found ${foundUses} of ${goldUses} (recall ${pct(recall)}); uncertain ${uncertain}; errors ${errors}; contradicted flagged ${contradictedHits} of ${contradictedGold} (recorded only)`);
+  for (const [kind, k] of Object.entries(byKind)) console.log(`  ${kind.padEnd(16)} ${k.n} cases, counted as uses ${k.uses}, false uses ${k.falseUses}`);
+  const bar = [
+    { ok: falseUses === 0, label: "no false use (a false use inflates a memory)", n: `${falseUses}/${notUses}` },
+    { ok: errors === 0, label: "no errors", n: errors },
+    { ok: recall >= 0.5, label: "at least half the gold uses found", n: pct(recall) },
+  ];
+  for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+  process.exit(bar.every((b) => b.ok) ? 0 : 1);
 }
 
 if (arg("set")) {

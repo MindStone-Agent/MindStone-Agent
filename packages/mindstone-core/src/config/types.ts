@@ -94,6 +94,22 @@ export type MindStoneMemoryConfig = {
     framing?: "direct" | "useful" | "two_question";
   };
   /**
+   * Experiential weighting (#188, #199 part 1). The agent's `memory_feedback` tool and a `mindstone_memory_read`
+   * counting as a use are always on (owner turns only). `enabled` true adds the automatic use check: after an owner's
+   * reply, the decision model (`routing.backgroundDecisionModel`) is asked of each memory auto-recall injected whether
+   * the reply used it and depended on it; a certain yes to both counts as a use (hits +1, last_applied now, capped).
+   * Off unless true: opt-in and unmeasured until it passes scripts/probe-sets/experiential-weighting.json. Turning it
+   * on needs the advanced-settings permission; off is free.
+   */
+  experientialWeighting?: {
+    /** The automatic use check: on only when true. */
+    enabled?: boolean;
+    /** A `mindstone_memory_read` counts as a use (hits +1, last_applied now): on unless false. */
+    readCounts?: boolean;
+    /** The agent's `memory_feedback` tool on the owner's own Console turns: on unless false. */
+    agentFeedback?: boolean;
+  };
+  /**
    * Learning from conversations (#317 phase 2), with implicit learning on. After the owner's own unscoped pi-session turns,
    * `routing.backgroundDecisionModel` decides whether the turn holds a fact, preference, decision,
    * correction, lesson or open thread worth keeping; if so, the writer writes it as a memory file

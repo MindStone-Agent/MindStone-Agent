@@ -17,6 +17,7 @@
  */
 import {
   createMemoryTools,
+  MEMORY_READ_TOOL_NAME,
   createSqliteMemoryRecallProvider,
   discoverFileMemoryDocuments,
   selectMemoryRecallProvider,
@@ -32,6 +33,12 @@ export function memoryToolsForTurn(input: {
   audience: MemoryToolsAudience;
   scope?: Record<string, string>;
   agentId: string;
+  /**
+   * Experiential weighting (#188): called with the id of each memory document `mindstone_memory_read` opened (found),
+   * after its result is made. A read counts as a use (the caller applies the cap and the owner rule). Never throws
+   * into the tool: a failure here is logged and the read's result stands.
+   */
+  onRead?: (documentId: string) => void;
 }): MemoryToolDefinition[] {
   const { config } = input;
   if (config?.routing?.mode !== "pi-session") return [];
@@ -44,7 +51,7 @@ export function memoryToolsForTurn(input: {
   const localDocuments = memory?.localDocuments ?? [];
   // No memory to search: no memory tools (a turn with no tools is told so, #290).
   if (!sqlite && !files && localDocuments.length === 0) return [];
-  return createMemoryTools({
+  const tools = createMemoryTools({
     provider: () => selectMemoryRecallProvider({
       sqlite: sqlite ? createSqliteMemoryRecallProvider({ config }) : undefined,
       localDocuments,
@@ -52,5 +59,22 @@ export function memoryToolsForTurn(input: {
     }),
     documents: () => [...localDocuments, ...discoverFileMemoryDocuments({ config })],
     agentId: input.agentId,
+  });
+  const onRead = input.onRead;
+  if (!onRead) return tools;
+  return tools.map((tool) => tool.name !== MEMORY_READ_TOOL_NAME ? tool : {
+    ...tool,
+    execute: async (toolCallId, params) => {
+      const result = await tool.execute(toolCallId, params);
+      const details = result.details as { found?: unknown; id?: unknown } | undefined;
+      if (details?.found === true && typeof details.id === "string") {
+        try {
+          onRead(details.id);
+        } catch (error) {
+          console.warn(`[mindstone] counting a memory read as a use failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return result;
+    },
   });
 }

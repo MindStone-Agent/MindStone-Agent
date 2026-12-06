@@ -119,6 +119,9 @@ export const TOOL_WHEN_TO_USE: Readonly<Record<string, string>> = {
   // masking rules in code (agent-saves.ts); these lines say when a save is wanted.
   memory_save:
     "the owner states a fact about themselves, a preference, a correction, or a rule with no limit to this chat (\"from now on\", \"always\", \"every time\"); quote their whole sentence.",
+  // Experiential weighting (#188): the owner's wording for when the agent records that a memory mattered.
+  memory_feedback:
+    "with prevented only when you can name the specific wrong thing you would otherwise have done; with helped when the memory changed your answer or action, not merely because it was recalled or relevant. Never ask the user whether a memory helped, and never call it just because the user said thanks.",
   working_note_add:
     "only when the owner limits a rule to this conversation (\"for this chat\", \"for now\", \"for the rest of this conversation\", \"just today\"); quote their whole sentence.",
 };

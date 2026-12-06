@@ -867,6 +867,9 @@ const BOOKKEEPING_EVENTS = new Set([
   "memory_decision",
   // The working note's update record (#201): ops, item ids and models, about the conversation, not said in it.
   "working_note_update",
+  // Experiential weighting (#188): the agent's feedback call and the use check's record, ids and labels only.
+  "agent_memory_feedback",
+  "memory_experiential_weighting",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */
@@ -1652,6 +1655,34 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
     chunksRejected,
     dimensions,
   };
+}
+
+/**
+ * One indexed source by its exact id, read only (experiential weighting, #188): its kind and stored metadata, never
+ * its text. Undefined when the index is absent, can't be read, or holds no such source.
+ */
+export function lookupSqliteMemorySource(id: string, paths: MindStoneRuntimePaths = runtimePathsFromEnv()): { id: string; kind: string; metadata: Record<string, unknown> } | undefined {
+  const databasePath = sqliteMemoryDatabasePath(paths);
+  if (!existsSync(databasePath)) return undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(databasePath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000");
+    const row = db.prepare("SELECT id, kind, metadata_json FROM memory_sources WHERE id = ?").get(id) as { id: string; kind: string; metadata_json?: string | null } | undefined;
+    if (!row) return undefined;
+    let metadata: Record<string, unknown> = {};
+    try {
+      const parsed = row.metadata_json ? JSON.parse(row.metadata_json) : {};
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) metadata = parsed as Record<string, unknown>;
+    } catch {
+      // Unreadable metadata: treated as none.
+    }
+    return { id: row.id, kind: row.kind, metadata };
+  } catch {
+    return undefined;
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
+  }
 }
 
 export function getSqliteMemoryIndexStats(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): SqliteMemoryIndexStats {

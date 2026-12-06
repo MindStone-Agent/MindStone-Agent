@@ -143,6 +143,9 @@ function readMarkdownDocument(params: {
       hits: parsed.frontmatter.hits,
       prevented: parsed.frontmatter.prevented,
       last_applied: parsed.frontmatter.last_applied,
+      // Recency's half-life and fallback date (#188): the ranker reads both, and before this nothing passed them on.
+      half_life_days: parsed.frontmatter.half_life_days,
+      created: parsed.frontmatter.created,
       ...(learned ? { learned: "true", learnedKind: parsed.frontmatter.kind } : {}),
     },
   };

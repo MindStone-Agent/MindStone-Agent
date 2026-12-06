@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS } from "../memory/index.js";
+import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
@@ -524,6 +524,22 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     // Measured (2c52655): tev1 can't filter both safely and usefully; nimble with the useful framing came closest.
     const tev1 = /tev1/i.test(recallCheck.decisionModel ?? "") ? "; measured on its probe set, tev1 can't filter both safely and usefully: nimble with the useful framing came closest" : "";
     check(checks, autoRecall || refusedByProbe ? "warn" : "pass", "memory.recallCheck", "The recall check is on", `decision model ${recallCheck.decisionModel}, framing ${recallCheckFraming(config)}, ${calibration}; each auto-recalled memory is asked on its own, a certain no is left out, anything else is kept, within ${RECALL_CHECK_BUDGET_MS} ms a turn${autoRecall}${refusedByProbe}${tev1}`);
+  }
+
+  // Experiential weighting (#188, #199 part 1): what writes the fields SCRI ranking reads, and whether the opt-in use check runs.
+  const weighting = experientialWeightingSettings(config, paths);
+  const writers = [
+    config?.memory?.experientialWeighting?.readCounts !== false ? "a mindstone_memory_read counts as a use" : undefined,
+    config?.memory?.experientialWeighting?.agentFeedback !== false ? "the agent's memory_feedback tool is offered on the owner's own Console turns" : undefined,
+  ].filter(Boolean).join("; ");
+  const writersText = writers ? `${writers}; at most one use per memory per conversation per day` : "the memory-read count and the agent's memory_feedback tool are both turned off";
+  if (weighting.refused) {
+    check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, the decision model is refused", `${writersText}. Decision model ${weighting.decisionModel} (${calibration}): ${weighting.refused.reason}. Fix: ${weighting.refused.fix}`);
+  } else if (!weighting.on) {
+    check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. ${weighting.reason ?? "off"}${experientialWeightingOn(config) ? "" : "; it needs memory.experientialWeighting.enabled true (the advanced-settings permission) and a decision model; no decision model has passed its probe set (scripts/probe-sets/experiential-weighting.json) yet"}`);
+  } else {
+    const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so nothing is counted by it until it is fixed` : "";
+    check(checks, refusedByProbe ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel}, ${calibration}; after an owner's reply each injected memory is asked whether the reply used it and depended on it, and only a certain yes to both counts as a use${refusedByProbe}`);
   }
 
   const routingMode = config?.routing?.mode ?? "placeholder";

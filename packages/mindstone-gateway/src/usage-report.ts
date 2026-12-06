@@ -44,6 +44,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   working_note_decision: "Working note: what to keep",
   working_note_writer: "Working note: writing it",
   recall_relevance: "Recall check: is a memory relevant",
+  experiential_weighting: "Use check: did the reply use and depend on a memory",
   vision_describe: "Image description",
   provider_test: "Provider test",
   skill_builder: "Skill Builder",
