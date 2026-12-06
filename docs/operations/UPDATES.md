@@ -55,8 +55,11 @@ Both endpoints are admin-only, behind the same credential and role as the rest o
   - `checkedAt`;
   - `latest`: `version`, `tag`, `url`, `publishedAt`, `prerelease`, the release `notes`, and `consoleVersion` (the Console version the notes name);
   - `updateAvailable`: true when `latest` is newer than this install;
-  - `error`.
+  - `error`;
+  - `installer`: `sh` or `ps1`, the installer that made the install (#357), absent when unknown.
 - `POST /admin/updates/check` checks now and answers the same, and it is audited (`updates_checked`). With `check` false it answers `409`, and that refusal is audited.
+
+**Which installer made the install (#357).** `install-stack.sh` and `install-stack.ps1` each write `MINDSTONE_INSTALLER` (`sh` or `ps1`) to the stack's `.env`, and compose passes it to the gateway, which reports it as `installer` in `GET /admin/updates`. Without the host updater, the Console's Updates card shows that installer's command for the newer release: `install-stack.sh --ref <tag> --console-ref <tag>` on macOS and Linux, `install-stack.ps1 -Ref <tag> -ConsoleRef <tag>` on Windows. For a stack started another way (no `MINDSTONE_INSTALLER`), it points at the README's update steps instead of a command. An install made before this change has no `MINDSTONE_INSTALLER` until the installer runs again.
 
 ## Updating from the Console (host updater)
 

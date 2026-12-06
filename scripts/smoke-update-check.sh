@@ -16,6 +16,8 @@
 #     requested: not by the timer, not by Check now (409); the same with
 #     "check": "false" (a string) and with a config that can't be read
 #   - a configured repo is the one asked
+#   - which installer made the install (#357): MINDSTONE_INSTALLER ps1 or sh is reported as `installer`, anything
+#     else or unset is not; both installers write it to .env and compose passes it in
 # Binds gateway port base+69 and a releases API stub on base+70; serialize per
 # smoke protocol. Synthetic secrets only.
 set -euo pipefail
@@ -143,6 +145,8 @@ field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1]
 want() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "$3: ${1} is ${got}, expected $2: $(cat "${BODY}")" >&2; exit 1; }; }
 
 # --- 1. Checks on, with the timer's first check two seconds after start, and a configured repo.
+# Started without MINDSTONE_INSTALLER (a stack not made by an installer): the installer is unknown (#357).
+unset MINDSTONE_INSTALLER
 configure true acme/fork-agent
 export MINDSTONE_UPDATES_FIRST_CHECK_MS=2000
 start_gateway
@@ -153,6 +157,7 @@ want latest null "no release yet"
 want updateAvailable false "no update before a check"
 want check.check true "checks are on"
 want check.repo acme/fork-agent "the configured repo"
+want installer undefined "no installer named: none reported"
 # The timer's own check.
 for _ in $(seq 1 20); do [[ "$(stub_requests)" -ge 1 ]] && break; sleep 0.5; done
 [[ "$(stub_requests)" -ge 1 ]] || { echo "the timer should check on its own" >&2; exit 1; }
@@ -287,5 +292,21 @@ expect "$(get /admin/updates)" 200 "updates with an unknown state"
 want updater.status null "a status of an unknown state is not shown"
 stop_gateway
 unset MINDSTONE_UPDATE_STATUS_DIR
+
+# Which installer made the install (#357): install-stack.ps1 writes ps1 to .env, compose passes it in, and the
+# Updates view reports it, so the Console shows the PowerShell command; anything else is unknown.
+for kind in ps1 sh windows; do
+  configure true
+  MINDSTONE_INSTALLER="${kind}" start_gateway
+  expect "$(get /admin/updates)" 200 "updates with MINDSTONE_INSTALLER=${kind}"
+  case "${kind}" in
+    ps1|sh) want installer "${kind}" "the installer that made the install" ;;
+    *) want installer undefined "an unknown installer name is not reported" ;;
+  esac
+  stop_gateway
+done
+grep -qF 'MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}' deploy/docker/compose.yml || { echo "compose must pass MINDSTONE_INSTALLER to the gateway" >&2; exit 1; }
+grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'" install-stack.ps1 || { echo "install-stack.ps1 must write MINDSTONE_INSTALLER=ps1 to .env" >&2; exit 1; }
+grep -qF 'env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"' install-stack.sh || { echo "install-stack.sh must write MINDSTONE_INSTALLER=sh to .env" >&2; exit 1; }
 
 echo "Update check smoke test passed."
