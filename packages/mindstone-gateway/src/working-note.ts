@@ -12,47 +12,52 @@
  *   policy. One update at a time; a conversation already waiting is not queued twice; nothing is queued
  *   during a pause. Each update checks the live config first: a note or learning turned off since makes
  *   no call.
- * - The decision: one structured call to `routing.backgroundDecisionModel` (core's
- *   WORKING_NOTE_OPS_SCHEMA), parsed by parseWorkingNoteOps. The writer (`routing.backgroundWriterModel`,
- *   else the turn's chat model, else the decision model) writes one line per added item from the cited
- *   owner messages only.
+ * - The decision: typed questions (core's workingNoteDefinition) answered by the decision model over
+ *   /v1/systemone, through the gateway's DecisionModelGate, turned into ops in code (workingNoteOpsFromRun):
+ *   an uncertain answer is no change, and a rule needs a fully certain answer set. The writer
+ *   (`routing.backgroundWriterModel`, else the turn's chat model; never the decision model, which can't
+ *   write) writes one line per added item from the cited owner message only.
  * - Timeouts, backoff: PR 1's (60 s warm, 120 s cold, a pause from 30 s doubling to 30 min after a
  *   failure). No retry and no loop.
  * - Fail open for the turn: nothing here blocks or delays a reply, and a fault leaves the note in place
  *   as it was. Fail closed for rules: a fault adds no rule.
- * - The record: one `working_note_update` event in the transcript with the outcome, ops, item ids and
- *   models, and no prose.
+ * - The record: one `working_note_update` event in the transcript with the outcome, ops, item ids, models,
+ *   the answers (values and probabilities), the Definition's name, version and hash, and "not calibrated";
+ *   no prose.
  */
 import type { MindStoneConfig, MindStoneRuntimePaths, TranscriptEntry } from "@mindstone-agent/core";
 import {
-  WORKING_NOTE_DECISION_SYSTEM_PROMPT,
-  WORKING_NOTE_OPS_SCHEMA,
+  DECISION_NOT_CALIBRATED,
   WORKING_NOTE_SLICE_MAX,
   applyWorkingNoteUpdate,
   cleanWorkingNoteLine,
+  decisionAnswersRecord,
   liveWorkingNoteItems,
-  parseWorkingNoteOps,
   readWorkingNote,
   redactSecrets,
-  workingNoteDecisionPrompt,
+  workingNoteDecisionState,
+  workingNoteDefinition,
+  workingNoteOpsFromRun,
   workingNoteSettings,
   workingNoteWriterPrompt,
   workingNoteWriterSystemPrompt,
   writeWorkingNote,
+  type DecisionModelTarget,
   type WorkingNoteAddition,
   type WorkingNoteMessage,
   withUsagePurpose,
 } from "@mindstone-agent/core";
+import { DecisionModelRefusedError, type DecideResult, type DecisionCall } from "./decision-model.js";
 import {
   LEARNING_BACKOFF_BASE_MS,
   LEARNING_BACKOFF_MAX_MS,
   LEARNING_COLD_TIMEOUT_MS,
-  LEARNING_DECISION_MAX_TOKENS,
   LEARNING_DECISION_TIMEOUT_MS,
   LEARNING_QUEUE_MAX,
   LEARNING_WARM_FOR_MS,
   LEARNING_WRITER_MAX_TOKENS,
   LEARNING_WRITER_TIMEOUT_MS,
+  decisionErrorText,
   type BackgroundCall,
 } from "./memory-learning.js";
 
@@ -68,7 +73,10 @@ export type WorkingNoteJob = {
 };
 
 export type WorkingNoteDeps = {
+  /** The writer's call (a chat model). */
   call: BackgroundCall;
+  /** The decision: a Definition run on the decision model (DecisionModelGate.decide). */
+  decide: DecisionCall;
   appendEvent: (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown> }) => void;
   /** The conversation's transcript, to read the pending owner messages' text. */
   readEntries: (sessionKey: string) => TranscriptEntry[];
@@ -78,7 +86,7 @@ export type WorkingNoteDeps = {
   now?: () => number;
 };
 
-type Outcome = "updated" | "unchanged" | "invalid" | "failed" | "writer_failed" | "write_failed" | "skipped_backoff" | "skipped_queue" | "nothing_to_read";
+type Outcome = "updated" | "unchanged" | "refused" | "failed" | "no_writer" | "writer_failed" | "write_failed" | "skipped_backoff" | "skipped_queue" | "nothing_to_read";
 
 export class WorkingNoteMaintainer {
   readonly #deps: WorkingNoteDeps;
@@ -90,6 +98,8 @@ export class WorkingNoteMaintainer {
   /** The pause a skipped_backoff event was already recorded for: at most one per pause. */
   #skipRecordedFor = 0;
   readonly #lastAnswered = new Map<string, number>();
+  /** The refusal last recorded: a refused model is recorded once, not on every update. */
+  #refusalRecorded: string | undefined;
 
   constructor(deps: WorkingNoteDeps) {
     this.#deps = deps;
@@ -118,8 +128,8 @@ export class WorkingNoteMaintainer {
 
   /** Never throws and never waits: the turn's reply goes out whatever happens here. */
   enqueue(job: WorkingNoteJob): void {
-    const settings = workingNoteSettings(job.config);
-    if (!settings.on || !settings.decisionModel) return;
+    const settings = workingNoteSettings(job.config, this.#deps.paths?.());
+    if (!settings.on || !settings.decisionModel || !settings.decision) return;
     // In a pause nothing is queued, and the pause is recorded once, not on every turn.
     if (this.#now() < this.#pausedUntil) {
       this.#recordSkip(job, settings.decisionModel);
@@ -139,9 +149,9 @@ export class WorkingNoteMaintainer {
         this.#queued.delete(job.sessionKey);
         // Settings as they are now, not when the turn queued this: turned off since means no call.
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : job.config;
-        const live = workingNoteSettings(config);
-        if (!live.on || !live.decisionModel) return;
-        await this.#update({ ...job, config }, live.decisionModel, live.writerModel);
+        const live = workingNoteSettings(config, this.#deps.paths?.());
+        if (!live.on || !live.decisionModel || !live.decision) return;
+        await this.#update({ ...job, config }, live.decision, live.writerModel);
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the working note update failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -160,9 +170,13 @@ export class WorkingNoteMaintainer {
 
   #record(job: WorkingNoteJob, outcome: Outcome, detail: Record<string, unknown>): void {
     const ops = detail.ops as { added?: unknown[]; closed?: unknown[] } | undefined;
-    const text = outcome === "updated"
+    const base = outcome === "updated"
       ? `Working note updated: ${ops?.added?.length ?? 0} added, ${ops?.closed?.length ?? 0} closed.`
-      : `Working note: ${outcome.replace(/_/g, " ")}.`;
+      : outcome === "refused"
+        ? "Working note: the decision model is refused, so the note stays off until it is fixed (see doctor)."
+        : `Working note: ${outcome.replace(/_/g, " ")}.`;
+    // Every decision that ran says plainly that its bands are not calibrated.
+    const text = detail.calibration === DECISION_NOT_CALIBRATED ? `${base} The decision model is not calibrated.` : base;
     try {
       this.#deps.appendEvent({ sessionKey: job.sessionKey, agentId: job.agentId, runId: job.runId, source: job.source, text, metadata: { event: "working_note_update", outcome, ...detail } });
     } catch (error) {
@@ -170,7 +184,8 @@ export class WorkingNoteMaintainer {
     }
   }
 
-  async #update(job: WorkingNoteJob, decisionModel: string, writerModel: string | undefined): Promise<void> {
+  async #update(job: WorkingNoteJob, target: DecisionModelTarget, writerModel: string | undefined): Promise<void> {
+    const decisionModel = target.name;
     if (this.#now() < this.#pausedUntil) {
       this.#recordSkip(job, decisionModel);
       return;
@@ -197,50 +212,62 @@ export class WorkingNoteMaintainer {
     const liveItems = liveWorkingNoteItems(before.items, new Date(this.#now()));
     const itemsShown = liveItems.map((item) => ({ id: item.id, class: item.class, text: item.text }));
     const started = this.#now();
-    let answer: Awaited<ReturnType<BackgroundCall>>;
+    let run: DecideResult;
     try {
-      answer = await withUsagePurpose("working_note_decision", () => this.#deps.call({
-        config: job.config,
-        model: decisionModel,
-        system: WORKING_NOTE_DECISION_SYSTEM_PROMPT,
-        user: workingNoteDecisionPrompt({ messages, items: itemsShown }),
-        maxTokens: LEARNING_DECISION_MAX_TOKENS,
+      run = await withUsagePurpose("working_note_decision", () => this.#deps.decide({
+        target,
+        definition: workingNoteDefinition(messages.length, itemsShown.length),
+        state: workingNoteDecisionState({ messages, items: itemsShown }),
         timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
-        jsonSchema: { name: "working_note_ops", schema: WORKING_NOTE_OPS_SCHEMA as unknown as Record<string, unknown> },
       }));
     } catch (error) {
-      const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
       this.#lastAnswered.delete(decisionModel);
+      if (error instanceof DecisionModelRefusedError) {
+        // Refused: no pause and no retry; the gate holds the refusal, and it is recorded once. The pending
+        // messages stay; the note stays as it was.
+        const key = `${decisionModel}|${error.message}`;
+        if (this.#refusalRecorded !== key) {
+          this.#refusalRecorded = key;
+          console.warn(`[mindstone] the working note's decision model ${decisionModel} is refused (${redactSecrets(error.message).slice(0, 300)}); the note stays off until it is fixed`);
+          this.#record(job, "refused", { model: decisionModel, purpose: "working_note_decision", error: redactSecrets(error.message).slice(0, 300), ...(error.fix ? { fix: error.fix } : {}), sliceEntryIds: sliceIds });
+        }
+        return;
+      }
+      const message = decisionErrorText(error);
       const pause = this.#failed();
       console.warn(`[mindstone] the working note's decision model ${decisionModel} failed (${message}); updates pause for ${Math.round(pause / 1000)} s`);
       // The pending messages stay for the next update; the note stays as it was.
       this.#record(job, "failed", { model: decisionModel, purpose: "working_note_decision", durationMs: this.#now() - started, error: message, pausedForMs: pause, sliceEntryIds: sliceIds });
       return;
     }
+    this.#refusalRecorded = undefined;
     this.#lastAnswered.set(decisionModel, this.#now());
-    const decisionCall: Record<string, unknown> = { model: answer.model, purpose: "working_note_decision", durationMs: this.#now() - started, usage: answer.usage, structured: answer.structured };
+    const decisionCall: Record<string, unknown> = {
+      model: run.model,
+      purpose: "working_note_decision",
+      durationMs: this.#now() - started,
+      requests: run.requests,
+      definition: run.definition,
+      answers: decisionAnswersRecord(run),
+      calibrated: false,
+      calibration: DECISION_NOT_CALIBRATED,
+    };
     const readIds = messages.map((message) => message.id);
-    const parsed = parseWorkingNoteOps(answer.text, { ownerMessageIds: readIds, itemIds: liveItems.map((item) => item.id) });
-    if (!parsed.ok) {
-      this.#failures = 0;
-      console.warn(`[mindstone] the working note's decision was invalid (${parsed.error}); the note is unchanged`);
-      // Read, and nothing came of it: the messages leave the queue (they stay recallable).
-      try {
-        const fresh = readWorkingNote(job.sessionKey, paths);
-        writeWorkingNote({ ...fresh, pending: fresh.pending.filter((id) => !sliceIds.includes(id)) }, paths);
-      } catch {
-        // The queue is tidied on the next update.
-      }
-      this.#record(job, "invalid", { ...decisionCall, error: parsed.error, sliceEntryIds: sliceIds });
-      return;
-    }
+    const parsed = workingNoteOpsFromRun(run, { messages, items: liveItems });
     if (parsed.repairs.length) {
-      // Names and counts only, never the answer's text.
+      // Names and counts only, never text.
       console.warn(`[mindstone] the working note's decision was repaired (${parsed.repairs.join("; ")}); the rest stands`);
       decisionCall.repairs = parsed.repairs;
     }
-    // The writer: one line per added item, from the cited owner messages only.
-    const writer = writerModel ?? job.chatModel ?? decisionModel;
+    const writer = writerModel ?? job.chatModel;
+    if (!writer && parsed.ops.add.length) {
+      // No chat model known to write the lines: nothing is applied, the messages stay pending.
+      this.#failures = 0;
+      this.#record(job, "no_writer", { ...decisionCall, sliceEntryIds: sliceIds });
+      return;
+    }
+    // The writer: one line per added item, from the cited owner messages only (set whenever there is an add).
+    const writerId = writer ?? "";
     const additions: WorkingNoteAddition[] = [];
     const writers: Array<Record<string, unknown>> = [];
     let writerEmpty = 0;
@@ -252,29 +279,29 @@ export class WorkingNoteMaintainer {
       try {
         written = await withUsagePurpose("working_note_writer", () => this.#deps.call({
           config: job.config,
-          model: writer,
+          model: writerId,
           system: workingNoteWriterSystemPrompt(add.class),
           user: workingNoteWriterPrompt(cited),
           maxTokens: LEARNING_WRITER_MAX_TOKENS,
-          timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
+          timeoutMs: this.#timeout(writerId, LEARNING_WRITER_TIMEOUT_MS),
         }));
       } catch (error) {
         const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
-        this.#lastAnswered.delete(writer);
+        this.#lastAnswered.delete(writerId);
         const pause = this.#failed();
-        console.warn(`[mindstone] the working note's writer ${writer} failed (${message}); the note is unchanged, and updates pause for ${Math.round(pause / 1000)} s`);
+        console.warn(`[mindstone] the working note's writer ${writerId} failed (${message}); the note is unchanged, and updates pause for ${Math.round(pause / 1000)} s`);
         // Nothing of this update is applied: the note stays the last good one, the messages stay pending.
-        this.#record(job, "writer_failed", { ...decisionCall, writer: { model: writer, purpose: "working_note_writer", durationMs: this.#now() - writerStarted, error: message }, pausedForMs: pause, sliceEntryIds: sliceIds });
+        this.#record(job, "writer_failed", { ...decisionCall, writer: { model: writerId, purpose: "working_note_writer", durationMs: this.#now() - writerStarted, error: message }, pausedForMs: pause, sliceEntryIds: sliceIds });
         return;
       }
-      this.#lastAnswered.set(writer, this.#now());
+      this.#lastAnswered.set(writerId, this.#now());
       writers.push({ model: written.model, purpose: "working_note_writer", durationMs: this.#now() - writerStarted, usage: written.usage });
       const line = cleanWorkingNoteLine(written.text);
       if (!line) {
         writerEmpty += 1;
         continue;
       }
-      additions.push({ class: add.class, text: line, source_entry_ids: add.source_entry_ids, importance: add.importance, models: { decision: answer.model, writer: written.model } });
+      additions.push({ class: add.class, text: line, source_entry_ids: add.source_entry_ids, importance: add.importance, models: { decision: run.model, writer: written.model } });
     }
     this.#failures = 0;
     let report: ReturnType<typeof applyWorkingNoteUpdate>["report"];
@@ -322,10 +349,10 @@ export class WorkingNoteMaintainer {
     this.#record(job, changed ? "updated" : "unchanged", {
       ...decisionCall,
       writers,
-      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused + rulesRefusedLate },
+      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused + rulesRefusedLate, uncertain: parsed.uncertain },
       itemIds,
       sliceEntryIds: readIds,
-      models: { decision: answer.model, writer: writers.length ? writers[0]!.model : undefined },
+      models: { decision: run.model, writer: writers.length ? writers[0]!.model : undefined },
     });
   }
 }

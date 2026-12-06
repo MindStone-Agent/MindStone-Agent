@@ -173,7 +173,7 @@ export STUB_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(p
 export EMBEDDER_BASE_URL="http://127.0.0.1:${STUB_PORT}/v1"
 node --input-type=module -e '
 import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
-const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
+const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { name: "Ollama stub", baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
 if (!result.wrote) { console.error("could not register the stub provider: " + result.error); process.exit(1); }'
 mkdir -p "${TEMP_RUNTIME}/work"
 echo "README-FILE-BODY-SENTINEL" >"${TEMP_RUNTIME}/work/README.md"
@@ -181,7 +181,7 @@ node -e '
 const fs = require("fs"); const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR; const p = root + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "USAGE_TOKEN" }, admin: { tokenEnv: "USAGE_ADMIN_TOKEN" }, http: { chatCompletions: { enabled: true } } };
-c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/m1", backgroundDecisionModel: "stub/m1", pi: { agentDir: root + "/pi-agent", gatewayBuiltinTools: ["read"], noSkills: true, noContextFiles: true } };
+c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/m1", backgroundDecisionModel: "stub/tev1:latest", pi: { agentDir: root + "/pi-agent", gatewayBuiltinTools: ["read"], noSkills: true, noContextFiles: true } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? {}), id: "default", defaultModel: "stub/m1" }, helper: { id: "helper", defaultModel: "stub/m1", description: "Answers delegated questions" } };
 c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
 c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", embeddingProvider: "openai-compatible:stub-embed", autoRecall: true };
@@ -234,8 +234,12 @@ if (!r1 || r1.user_id !== "smoke-admin" || r1.audience !== "owner" || r1.agent_i
 if (!String(r1?.session_key ?? "").endsWith(":u-chat")) bad.push("G1 the session key: " + r1?.session_key);
 const embed1 = await waitRows("conversation_id = ? AND purpose = 'memory_embed'", ["u-chat"], 1);
 if (!embed1.length || embed1[0].user_id !== "smoke-admin" || embed1[0].input_tokens % 7 !== 0) bad.push("G1 the index update's embedding row: " + JSON.stringify(embed1));
-const decision1 = await waitRows("conversation_id = ? AND purpose = 'memory_decision'", ["u-chat"], 1);
-if (!decision1.length || decision1[0].run_id !== r1?.run_id || decision1[0].user_id !== "smoke-admin") bad.push("G1 the background decision row: " + JSON.stringify(decision1));
+const decision1 = await waitRows("conversation_id = ? AND purpose = 'memory_decision'", ["u-chat"], 2);
+// The decision model (#317 phase 2): one row per /v1/systemone request (the shared one and from_owner alone),
+// its model and latency, and no tokens (the protocol reports none, and none are estimated).
+if (decision1.length < 2 || decision1.some((d) => d.run_id !== r1?.run_id || d.user_id !== "smoke-admin" || d.provider !== "stub" || d.model !== "tev1:latest" || d.input_tokens !== 0 || d.output_tokens !== 0 || d.estimated !== 0 || typeof d.duration_ms !== "number")) bad.push("G1 the background decision rows: " + JSON.stringify(decision1));
+const probeRows = rowsWhere("purpose = 'provider_test' AND model = 'tev1:latest'");
+if (probeRows.length !== 1) bad.push("G1 the decision model's probe should be one provider_test row: " + JSON.stringify(probeRows));
 
 // G2. A tool round.
 const reply2 = await chat("admin", "smoke-admin", "u-tool", `Q-TOOL-TURN ${P} read the readme`);

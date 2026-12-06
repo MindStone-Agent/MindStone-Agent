@@ -2,6 +2,8 @@
 // check what a connector posts when a turn has text between tool calls.
 // Serves GET /v1/models and POST /v1/chat/completions (SSE and JSON).
 // Prints {"port": N} on stdout once listening; keeps running until killed.
+// Also serves the decision routes (/v1/systemone, /api/show, /api/tags; scripts/stub-systemone.mjs) for a
+// "tev1..." decision model: every yes/no is no (so learning keeps nothing) and the probe answers.
 //
 // The reply depends on the latest user message and on how many tool results
 // follow it:
@@ -31,6 +33,7 @@
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { handleOllamaDecisionRoutes, defaultAnswer } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_OPENAI_RECORD;
 // Comma-separated strings; the record says which ones each request carried anywhere.
@@ -129,6 +132,7 @@ const server = createServer((req, res) => {
     body += chunk;
   });
   req.on("end", () => {
+    if (handleOllamaDecisionRoutes(req, body, res, { answer: (ctx) => (ctx.question.type === "noul" ? { noul: 0.05 } : defaultAnswer(ctx)) })) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));

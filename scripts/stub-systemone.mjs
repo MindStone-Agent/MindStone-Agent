@@ -1,0 +1,113 @@
+// A stub of the Ollama routes a decision model is reached on (#317 phase 2, decision models), for the smokes.
+// No real model is ever run: every answer is scripted by the smoke.
+//   POST /v1/systemone   the decision protocol: { model, state, questions } -> { answers }
+//   POST /api/show       a model's description: capabilities ["decision"] for a decision-model name, else
+//                        ["completion"] (a chat model); a name with "remote" in it is marked remote
+//   GET  /api/tags       the listed models (tev1:latest and nimble:latest by default)
+// Import handleOllamaDecisionRoutes(req, body, res, options) into a stub server that also serves chat, or run
+// this file directly for a decision-only server (prints {"port": N}; answers every question with the default
+// answers below, and the probe "up" with yes).
+//
+// options:
+//   answer(ctx)   -> one question's wire answer ({noul}, {probabilities}, {score, probabilities}); ctx is
+//                    { model, state, questions, id, question }. Default: defaultAnswer.
+//   respond(ctx)  -> a whole response { status, headers?, text } in place of the answers (errors, delays):
+//                    ctx is { model, state, questions }. Return undefined to answer normally.
+//   delayMs(ctx)  -> how long to wait before answering.
+//   isDecisionModel(model) -> whether /api/show says "decision". Default: DECISION_MODEL_NAME.
+//   missing(model)         -> whether the model is not on this server (404 with a JSON body). Default: names
+//                             containing "nope".
+//   tags                   -> the /api/tags model list.
+//   record(entry)          -> called for every request: { route, model, state, questionIds, questions, body }.
+import { createServer } from "node:http";
+import { pathToFileURL } from "node:url";
+
+export const DECISION_MODEL_NAME = /^(?:tev1|nimble|decider|decision)/i;
+
+export function defaultAnswer({ question }) {
+  if (question.type === "noul") return { noul: 0.95 };
+  if (question.type === "choice") {
+    const options = Object.keys(question.criteria);
+    return { probabilities: Object.fromEntries(options.map((option, i) => [option, i === 0 ? 0.9 : 0.1 / (options.length - 1)])) };
+  }
+  const levels = question.criteria.length;
+  return { score: 0.1, probabilities: Object.fromEntries(Array.from({ length: levels }, (_, i) => [String(i), i === 0 ? 0.9 : 0.1 / (levels - 1)])) };
+}
+
+/** A choice answer: `option` at probability p, the rest sharing what is left. */
+export function choiceAnswer(question, option, p = 0.9) {
+  const options = Object.keys(question.criteria);
+  return { probabilities: Object.fromEntries(options.map((o) => [o, o === option ? p : (1 - p) / (options.length - 1)])) };
+}
+
+/** A score answer: `level` at probability p. */
+export function scoreAnswer(question, level, p = 0.9) {
+  const levels = question.criteria.length;
+  return { score: level, probabilities: Object.fromEntries(Array.from({ length: levels }, (_, i) => [String(i), i === level ? p : (1 - p) / (levels - 1)])) };
+}
+
+function send(res, status, text, headers = {}) {
+  res.writeHead(status, { "content-type": "application/json", ...headers });
+  res.end(text);
+}
+
+/** Handles the decision routes; returns false for any other route (the caller serves it). */
+export function handleOllamaDecisionRoutes(req, body, res, options = {}) {
+  const url = req.url ?? "";
+  const isDecision = options.isDecisionModel ?? ((model) => DECISION_MODEL_NAME.test(model));
+  const missing = options.missing ?? ((model) => /nope/.test(model));
+  let parsed = {};
+  try {
+    parsed = JSON.parse(body || "{}");
+  } catch {
+    parsed = {};
+  }
+  if (req.method === "POST" && url.startsWith("/api/show")) {
+    const model = String(parsed.model ?? "");
+    options.record?.({ route: "show", model });
+    if (missing(model)) return send(res, 404, JSON.stringify({ error: `model '${model}' not found` })), true;
+    return send(res, 200, JSON.stringify({ capabilities: isDecision(model) ? ["decision"] : ["completion", "tools"], ...(/remote/.test(model) ? { remote_host: "https://ollama.com:443", remote_model: model } : {}) })), true;
+  }
+  if (req.method === "GET" && url.startsWith("/api/tags")) {
+    options.record?.({ route: "tags" });
+    const models = options.tags ?? [{ name: "tev1:latest", model: "tev1:latest" }, { name: "nimble:latest", model: "nimble:latest" }];
+    return send(res, 200, JSON.stringify({ models })), true;
+  }
+  if (!(req.method === "POST" && url.startsWith("/v1/systemone"))) return false;
+  const model = String(parsed.model ?? "");
+  const state = parsed.state ?? {};
+  const questions = parsed.questions ?? {};
+  options.record?.({ route: "systemone", model, state, questionIds: Object.keys(questions), questions, body });
+  const finish = () => {
+    const override = options.respond?.({ model, state, questions });
+    if (override) return send(res, override.status, override.text, override.headers ?? {});
+    if (missing(model)) return send(res, 404, JSON.stringify({ error: `model '${model}' not found` }));
+    if (!isDecision(model)) return send(res, 400, JSON.stringify({ error: `${model} does not support systemone` }));
+    const answers = {};
+    for (const [id, question] of Object.entries(questions)) {
+      answers[id] = id === "up" && state.probe === true ? { noul: 0.97 } : (options.answer ?? defaultAnswer)({ model, state, questions, id, question });
+    }
+    return send(res, 200, JSON.stringify({ answers }));
+  };
+  const delay = options.delayMs?.({ model, state, questions }) ?? 0;
+  if (delay) setTimeout(finish, delay);
+  else finish();
+  return true;
+}
+
+/** A decision-only server on a free loopback port. */
+export function startSystemOneStub(options = {}) {
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      if (!handleOllamaDecisionRoutes(req, body, res, options)) send(res, 404, "404 page not found", { "content-type": "text/plain" });
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, port: server.address().port, close: () => new Promise((r) => server.close(r)) })));
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const { port } = await startSystemOneStub();
+  process.stdout.write(`${JSON.stringify({ port })}\n`);
+}

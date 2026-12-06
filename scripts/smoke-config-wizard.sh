@@ -44,6 +44,7 @@ const selects = [
   "sqlite-vec",
   "ollama",
   "nomic-embed-text",
+  "tev1",
   "keep",
   "keep",
   "keep",
@@ -90,6 +91,7 @@ if (config.contextManagement?.mode !== "sliding_window") throw new Error("Contex
 if (config.contextManagement?.ceilingPercent !== 91) throw new Error("Context ceiling was not written");
 if (config.memory?.autoRecall !== true) throw new Error("Memory autoRecall was not written");
 if (config.memory?.embeddingProvider !== "ollama:nomic-embed-text") throw new Error("Embedding provider was not written");
+if (config.routing?.backgroundDecisionModel !== "ollama/tev1:latest") throw new Error("The decision model chosen in the memory section was not written: " + config.routing?.backgroundDecisionModel);
 if (config.agents?.default?.identityPath !== "agents/default/IDENTITY.md") throw new Error("Identity path was not written");
 
 console.log(`config wizard smoke passed: ${result.path}`);

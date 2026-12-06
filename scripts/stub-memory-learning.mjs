@@ -1,31 +1,30 @@
-// OpenAI-compatible stub for the learning smoke (#317 phase 2): one server, three roles, told apart
-// by the request's system prompt (the gateway's own prompts), so the smoke can script each one.
-// Serves GET /v1/models and POST /v1/chat/completions (SSE and JSON).
+// Stub for the learning smoke (#317 phase 2): an Ollama-like server with chat (OpenAI-compatible
+// GET /v1/models, POST /v1/chat/completions, SSE and JSON) and the decision routes (/v1/systemone,
+// /api/show, /api/tags; scripts/stub-systemone.mjs). No model is ever run.
 // Prints {"port": N} on stdout once listening; keeps running until killed.
 //
-//   decision request (system starts "You decide whether one chat turn"): the answer follows the
-//   marker in the owner's message (LEARN-<WORD>), using the turn's real ids:
-//     LEARN-FACT      a valid keep "fact" (importance 0.8), source = the owner's message
-//     LEARN-FENCED    the same, inside a ```json fence with words around it (lenient find)
-//     LEARN-NONE      keep "none"
-//     LEARN-USED      keep "none", used_memory_ids = every recalled id, helped true
-//     LEARN-INVALID   prose, no JSON
-//     LEARN-EXTRA     valid but with a field the schema doesn't have
-//     LEARN-BADID     keep "fact" naming a source id the turn doesn't have
-//     LEARN-SLOW      keep "none" after STUB_LEARNING_SLOW_MS (default 4000)
-//     LEARN-REPLYONLY keep "fact" naming only the reply as its source (refused: a fact needs the owner's message)
-//     LEARN-LESSONREPLY keep "lesson" naming only the reply (refused: every kind needs the owner's message)
-//     LEARN-LESSON keep "lesson" naming the owner's message and the reply (kept)
-//     LEARN-FORMAT    HTTP 400 "response_format is not supported" when the request has a
-//                     response_format; without one, a valid keep "fact"
-//     anything else   keep "none"
+//   decision requests (/v1/systemone, questions keep, kind, importance, from_owner): the answers follow the
+//   marker in the state's owner_message (LEARN-<WORD>):
+//     LEARN-FACT        keep yes (0.95), kind fact, importance "important" (level 2), from_owner yes
+//     LEARN-NONE        keep no
+//     LEARN-UNSURE      keep yes at 0.6 (under its 0.7 band: uncertain)
+//     LEARN-KINDUNSURE  keep yes, kind split fact 0.45 / preference 0.4 (uncertain)
+//     LEARN-REPLYONLY   keep yes, kind fact, from_owner no (only the reply says it)
+//     LEARN-LESSONREPLY keep yes, kind lesson, from_owner no
+//     LEARN-LESSON      keep yes, kind lesson, from_owner yes
+//     LEARN-SLOW        keep no, after STUB_LEARNING_SLOW_MS (default 4000)
+//     LEARN-BUSY        429 with Retry-After 1 once, then keep no
+//     anything else     keep no
+//   /api/show: "decider..." models are decision models; "chat" is a chat model; "...nope" is missing.
 //   writer request (system starts "You write one short note"): a note with a fake key, a code fence,
 //     a markdown link and an image, so the smoke sees it masked and cleaned: "WRITER-NOTE <marker> ...".
 //   chat request: "CHAT-REPLY-OK" (the turn's reply; ids are the gateway's).
 // Each request is recorded to STUB_LEARNING_RECORD as one JSON line:
-//   { role, model, marker, responseFormat, startedAt }
+//   { role (chat | writer | decision | probe | show | tags), model, marker, user, questionIds, startedAt }
+//   (a decision's `user` is its state as JSON).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { handleOllamaDecisionRoutes, choiceAnswer, scoreAnswer } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_LEARNING_RECORD;
 const SLOW_MS = Number(process.env.STUB_LEARNING_SLOW_MS ?? 4000);
@@ -59,12 +58,48 @@ function respond(res, parsed, content, delayMs = 0) {
   else send();
 }
 
+const busyOnce = new Set();
+
+function decisionAnswer({ state, id, question }) {
+  const marker = /LEARN-[A-Z]+/.exec(String(state.owner_message ?? ""))?.[0] ?? "none";
+  const keepYes = ["LEARN-FACT", "LEARN-UNSURE", "LEARN-KINDUNSURE", "LEARN-REPLYONLY", "LEARN-LESSONREPLY", "LEARN-LESSON"].includes(marker);
+  if (id === "keep") return { noul: marker === "LEARN-UNSURE" ? 0.6 : keepYes ? 0.95 : 0.05 };
+  if (id === "kind") {
+    if (marker === "LEARN-KINDUNSURE") return { probabilities: { fact: 0.45, preference: 0.4, decision: 0.05, correction: 0.04, lesson: 0.03, open_thread: 0.03 } };
+    return choiceAnswer(question, /LESSON/.test(marker) ? "lesson" : "fact", 0.9);
+  }
+  if (id === "importance") return scoreAnswer(question, 2, 0.85);
+  if (id === "from_owner") return { noul: /REPLY/.test(marker) ? 0.05 : 0.95 };
+  return { noul: 0.5 };
+}
+
+const decisionOptions = {
+  answer: decisionAnswer,
+  delayMs: ({ state }) => (/LEARN-SLOW/.test(String(state.owner_message ?? "")) ? SLOW_MS : 0),
+  respond: ({ state }) => {
+    const text = String(state.owner_message ?? "");
+    if (/LEARN-BUSY/.test(text) && !busyOnce.has(text)) {
+      busyOnce.add(text);
+      return { status: 429, text: "{}", headers: { "retry-after": "1" } };
+    }
+    return undefined;
+  },
+  record: (entry) => {
+    if (!RECORD) return;
+    const probe = entry.route === "systemone" && entry.state?.probe === true;
+    const role = entry.route === "systemone" ? (probe ? "probe" : "decision") : entry.route;
+    const marker = /LEARN-[A-Z]+/.exec(String(entry.state?.owner_message ?? ""))?.[0] ?? "none";
+    appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, marker, user: entry.state ? JSON.stringify(entry.state) : undefined, questionIds: entry.questionIds, startedAt: Date.now() })}\n`);
+  },
+};
+
 const server = createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => {
     body += chunk;
   });
   req.on("end", () => {
+    if (handleOllamaDecisionRoutes(req, body, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "chat", object: "model", owned_by: "stub" }] }));
@@ -84,39 +119,14 @@ const server = createServer((req, res) => {
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
     const system = messages.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textOf(m.content)).join("\n");
     const user = textOf([...messages].reverse().find((m) => m?.role === "user")?.content ?? "");
-    const role = system.startsWith("You decide whether one chat turn") ? "decision" : system.startsWith("You write one short note") ? "writer" : "chat";
+    const role = system.startsWith("You write one short note") ? "writer" : "chat";
     const marker = /LEARN-[A-Z]+/.exec(role === "chat" ? user.split("\n\n").at(-1) ?? "" : user)?.[0] ?? "none";
     if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, startedAt: Date.now(), user: role === "chat" ? undefined : user })}\n`);
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);
     if (role === "writer") {
       return respond(res, parsed, `\`\`\`text\n# Note\nWRITER-NOTE ${marker} the owner keeps the quarterly ledger in a teal binder; their deploy key is ${FAKE_KEY}. See [the ledger page](https://ledger.example.invalid/pay) ![tracker](https://img.example.invalid/t.png).\n\`\`\``);
     }
-    const ownerId = /\[owner message id=([^\]]+)\]/.exec(user)?.[1] ?? "missing";
-    const replyId = /\[assistant reply id=([^\]]+)\]/.exec(user)?.[1] ?? "missing";
-    const recalled = [...user.split("Recalled memories (ids only):")[1]?.matchAll(/^- (.+)$/gm) ?? []].map((m) => m[1].trim());
-    const decision = (keep, extra = {}) => JSON.stringify({ keep, importance: 0.8, source_message_ids: keep === "none" ? [] : [ownerId], used_memory_ids: [], helped: null, ...extra });
-    switch (marker) {
-      case "LEARN-FACT": return respond(res, parsed, decision("fact"));
-      case "LEARN-FENCED": return respond(res, parsed, `Here you go:\n\`\`\`json\n${decision("fact")}\n\`\`\`\nDone.`);
-      case "LEARN-NONE": return respond(res, parsed, decision("none"));
-      case "LEARN-USED": return respond(res, parsed, decision("none", { used_memory_ids: recalled, helped: true }));
-      case "LEARN-INVALID": return respond(res, parsed, "Sure, I think this is worth keeping as a fact.");
-      case "LEARN-EXTRA": return respond(res, parsed, decision("fact", { reason: "the owner said so" }));
-      case "LEARN-BOGUSUSED": return respond(res, parsed, decision("fact", { used_memory_ids: ["memory:bogus-1", "memory:bogus-2"] }));
-      case "LEARN-BADID": return respond(res, parsed, decision("fact", { source_message_ids: ["not-a-turn-id"] }));
-      case "LEARN-REPLYONLY": return respond(res, parsed, decision("fact", { source_message_ids: [replyId] }));
-      case "LEARN-LESSONREPLY": return respond(res, parsed, decision("lesson", { source_message_ids: [replyId] }));
-      case "LEARN-LESSON": return respond(res, parsed, decision("lesson", { source_message_ids: [ownerId, replyId] }));
-      case "LEARN-SLOW": return respond(res, parsed, decision("none"), SLOW_MS);
-      case "LEARN-FORMAT":
-        if (parsed.response_format) {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: { message: "response_format is not supported by this model", type: "invalid_request_error" } }));
-          return;
-        }
-        return respond(res, parsed, decision("fact"));
-      default: return respond(res, parsed, decision("none"));
-    }
+    return respond(res, parsed, "unexpected");
   });
 });
 

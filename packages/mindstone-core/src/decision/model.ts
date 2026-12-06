@@ -1,0 +1,221 @@
+/**
+ * Which model may sit in the decision slot, and whether it answers (#317 phase 2, decision models).
+ *
+ * Wire-compatible with the Arbiter engine's /v1/systemone protocol as of arbiter commit 2df5e65; independent implementation.
+ * MindStone-Agent ships its own Definition runner.
+ *
+ * - The decision model is named `provider/model` in `routing.backgroundDecisionModel`, and the provider must
+ *   be an Ollama entry in Pi's models.json (its id or name says Ollama; the setup's Ollama preset registers as
+ *   `ollama`, "Ollama (local)"). Its baseUrl is where /v1/systemone is asked.
+ * - Refused in every mode: a name matching /cloud/i, a provider served from ollama.com, a model Ollama marks as
+ *   remote (`remote_host` or `remote_model` in /api/show or /api/tags), and a chat model (its /api/show
+ *   capabilities list "completion" and not "decision"). A model the probe can't get an answer from is not a
+ *   decision model either.
+ * - The probe: one yes/no question on /v1/systemone with a 120 s timeout (a cold load can take about 34 s).
+ *   A decision model has no chat, so /api/chat is never a health check.
+ */
+import type { IsolatedModelsConfig, IsolatedProviderConfig } from "../provider/local-models.js";
+import { DecisionError, ollamaServerRoot, postSystemOne, type SystemOneAttempt } from "./client.js";
+
+export const DECISION_PROBE_TIMEOUT_MS = 120_000;
+/** The suggested decision model (about 4.6 GB), and the larger one (about 9.5 GB). */
+export const DECISION_MODEL_SUGGESTED = "tev1:latest";
+export const DECISION_MODEL_LARGER = "nimble:latest";
+export const DECISION_PROBE_BODY_STATE = { probe: true } as const;
+
+/** The fix doctor and the events name for any refused decision model. */
+export const DECISION_MODEL_FIX = `set routing.backgroundDecisionModel to a decision model on a local Ollama provider, for example ollama/${DECISION_MODEL_SUGGESTED} (on the Ollama host: ollama pull ${DECISION_MODEL_SUGGESTED}), or clear it to leave learning and the working note off`;
+
+export type DecisionModelTarget = { name: string; providerId: string; model: string; baseUrl: string };
+export type DecisionModelResolution = ({ ok: true } & DecisionModelTarget) | { ok: false; reason: string; fix: string };
+
+/** A cloud tag, in the model's name or its provider's. */
+export function isCloudDecisionModelName(name: string): boolean {
+  return /cloud/i.test(name);
+}
+
+export function isOllamaProviderEntry(providerId: string, entry: IsolatedProviderConfig | undefined): boolean {
+  if (!entry) return false;
+  return /ollama/i.test(providerId) || (typeof entry.name === "string" && /ollama/i.test(entry.name));
+}
+
+function hostOf(baseUrl: string): string | undefined {
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.hostname.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The decision model a setting names, checked without a network call: a provider/model name, no cloud tag,
+ * an Ollama provider entry with an http(s) base URL that isn't ollama.com.
+ */
+export function resolveDecisionModel(name: string, models: IsolatedModelsConfig): DecisionModelResolution {
+  const refuse = (reason: string) => ({ ok: false as const, reason, fix: DECISION_MODEL_FIX });
+  const slash = name.indexOf("/");
+  if (slash <= 0 || slash === name.length - 1) return refuse(`${name} isn't named as provider/model`);
+  if (isCloudDecisionModelName(name)) return refuse(`${name} is a cloud model; decision models run locally only`);
+  const providerId = name.slice(0, slash);
+  const model = name.slice(slash + 1);
+  const entry = models.providers?.[providerId];
+  if (!entry) return refuse(`the provider ${providerId} isn't set up (models.json has no such provider)`);
+  if (!isOllamaProviderEntry(providerId, entry)) return refuse(`the provider ${providerId} isn't an Ollama provider; a decision model is asked on Ollama's /v1/systemone`);
+  const baseUrl = typeof entry.baseUrl === "string" ? entry.baseUrl.trim() : "";
+  const host = hostOf(baseUrl);
+  if (!host) return refuse(`the provider ${providerId} has no http(s) base URL`);
+  if (host === "ollama.com" || host.endsWith(".ollama.com")) return refuse(`the provider ${providerId} is served from ollama.com; decision models run locally only`);
+  return { ok: true, name, providerId, model, baseUrl: ollamaServerRoot(baseUrl) };
+}
+
+export type DecisionProbe =
+  | { ok: true; latencyMs: number; capabilities?: string[] }
+  | { ok: false; refused: boolean; error: string; fix?: string; latencyMs?: number };
+
+type ProbeOptions = { baseUrl: string; model: string; timeoutMs?: number; fetchImpl?: typeof fetch; now?: () => number; onAttempt?: (attempt: SystemOneAttempt) => void };
+
+const SHOW_MAX_BYTES = 2 * 1024 * 1024;
+
+async function getJson(fetchImpl: typeof fetch, url: string, init: RequestInit, signal: AbortSignal): Promise<{ status: number; body: unknown }> {
+  const response = await fetchImpl(url, { ...init, redirect: "error", signal });
+  const reader = response.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (reader) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > SHOW_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return { status: response.status, body: undefined };
+      }
+      chunks.push(value);
+    }
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+  } catch {
+    body = undefined;
+  }
+  return { status: response.status, body };
+}
+
+/** Whether Ollama marks a model description (from /api/show or an /api/tags entry) as served remotely. */
+export function ollamaMarksRemote(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const record = entry as Record<string, unknown>;
+  const filled = (value: unknown) => typeof value === "string" && value.trim() !== "";
+  return filled(record.remote_host) || filled(record.remote_model) || record.remote === true;
+}
+
+/**
+ * Whether a model can sit in the decision slot and answers there: /api/show (remote? a chat model?), the
+ * /api/tags entry (remote?), then the /v1/systemone probe. `refused` marks a model that will never answer as a
+ * decision model as configured (cloud or remote, a chat model, a server without /v1/systemone, a model the
+ * server rejects); a model that is missing or a server that is down is not refused, only not answering.
+ */
+export async function probeDecisionModel(options: ProbeOptions): Promise<DecisionProbe> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? DECISION_PROBE_TIMEOUT_MS;
+  const started = now();
+  const deadline = started + timeoutMs;
+  const root = ollamaServerRoot(options.baseUrl);
+  const refused = (error: string, fix = DECISION_MODEL_FIX): DecisionProbe => ({ ok: false, refused: true, error, fix });
+  if (isCloudDecisionModelName(options.model)) return refused(`${options.model} is a cloud model; decision models run locally only`);
+  let capabilities: string[] | undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 15_000));
+  try {
+    try {
+      const show = await getJson(fetchImpl, `${root}/api/show`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: options.model }) }, controller.signal);
+      if (show.status === 200 && show.body && typeof show.body === "object") {
+        if (ollamaMarksRemote(show.body)) return refused(`Ollama serves ${options.model} remotely; decision models run locally only`);
+        const list = (show.body as { capabilities?: unknown }).capabilities;
+        if (Array.isArray(list)) {
+          capabilities = list.filter((value): value is string => typeof value === "string");
+          if ((capabilities.includes("completion") || capabilities.includes("chat")) && !capabilities.includes("decision")) {
+            return refused(`${options.model} is a chat model, not a decision model (Ollama lists ${capabilities.join(", ") || "no capabilities"})`);
+          }
+        }
+      }
+    } catch {
+      // No description: the probe below decides.
+    }
+    try {
+      const tags = await getJson(fetchImpl, `${root}/api/tags`, { method: "GET" }, controller.signal);
+      const listed = tags.status === 200 && Array.isArray((tags.body as { models?: unknown } | undefined)?.models) ? (tags.body as { models: unknown[] }).models : [];
+      const entry = listed.find((m) => m && typeof m === "object" && ((m as { name?: unknown }).name === options.model || (m as { model?: unknown }).model === options.model));
+      if (entry && ollamaMarksRemote(entry)) return refused(`Ollama serves ${options.model} remotely; decision models run locally only`);
+    } catch {
+      // No listing: the probe below decides.
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  try {
+    await postSystemOne({
+      baseUrl: root,
+      body: { model: options.model, state: { ...DECISION_PROBE_BODY_STATE }, questions: { up: { type: "noul", instructions: "Is probe true?", criteria: { true: "yes", false: "no" } } } },
+      deadline,
+      fetchImpl,
+      now,
+      ...(options.onAttempt ? { onAttempt: options.onAttempt } : {}),
+    });
+    return { ok: true, latencyMs: now() - started, ...(capabilities ? { capabilities } : {}) };
+  } catch (error) {
+    const latencyMs = now() - started;
+    if (!(error instanceof DecisionError)) return { ok: false, refused: false, error: "the probe failed", latencyMs };
+    switch (error.kind) {
+      case "no_systemone":
+        return { ...refused(error.message, "upgrade the Ollama host to 0.35.0 or later, then pull a decision model"), latencyMs } as DecisionProbe;
+      case "rejected":
+        return { ...refused(`${options.model} is not a decision model: ${error.message}`), latencyMs } as DecisionProbe;
+      case "model_not_found":
+        return { ok: false, refused: false, error: `${options.model} is not on that Ollama server`, fix: `on the Ollama host: ollama pull ${options.model}`, latencyMs };
+      default:
+        return { ok: false, refused: false, error: error.message, latencyMs };
+    }
+  }
+}
+
+/** The model tags an Ollama server lists (/api/tags), or [] when it can't be asked. */
+export async function ollamaTagNames(options: { baseUrl: string; timeoutMs?: number; fetchImpl?: typeof fetch }): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 3_000);
+  try {
+    const tags = await getJson(options.fetchImpl ?? fetch, `${ollamaServerRoot(options.baseUrl)}/api/tags`, { method: "GET" }, controller.signal);
+    const models = tags.status === 200 ? (tags.body as { models?: unknown } | undefined)?.models : undefined;
+    if (!Array.isArray(models)) return [];
+    return models
+      .filter((m) => m && typeof m === "object" && !ollamaMarksRemote(m))
+      .map((m) => (m as { name?: unknown }).name)
+      .filter((name): name is string => typeof name === "string" && name.length > 0 && name.length <= 200);
+  } catch {
+    return [];
+  }
+  finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The tev1 tag a listing holds (tev1:latest first), or undefined. Never a cloud tag. */
+export function suggestedDecisionTag(tags: readonly string[]): string | undefined {
+  const tev1 = tags.filter((tag) => /^tev1(?::|$)/i.test(tag) && !isCloudDecisionModelName(tag));
+  return tev1.find((tag) => tag === DECISION_MODEL_SUGGESTED) ?? tev1[0];
+}
+
+/** The first local Ollama provider entry in models.json, for a suggestion when no decision model is set. */
+export function firstOllamaProvider(models: IsolatedModelsConfig): { providerId: string; baseUrl: string } | undefined {
+  for (const [providerId, entry] of Object.entries(models.providers ?? {})) {
+    if (!isOllamaProviderEntry(providerId, entry) || isCloudDecisionModelName(providerId)) continue;
+    const baseUrl = typeof entry.baseUrl === "string" ? entry.baseUrl.trim() : "";
+    const host = hostOf(baseUrl);
+    if (!host || host === "ollama.com" || host.endsWith(".ollama.com")) continue;
+    return { providerId, baseUrl };
+  }
+  return undefined;
+}

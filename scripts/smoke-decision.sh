@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# Decision models (#317 phase 2): the /v1/systemone client and Definition runner in packages/mindstone-core/src/decision,
+# the learning and working-note mappings, the refusal rules, the probe, the setup default and doctor. Stub only:
+# every request goes to scripts/stub-systemone.mjs on a loopback port; no model is ever run.
+#   D1. Wire shape per type (noul, choice in definition order, score levels), only the needed state sent.
+#   D2. Splitting: one shared request plus one per isolated question.
+#   D3. Local limit refusals, each one, nothing sent: 0 and 65 questions, 1 and 25 options, 1 and 11 levels,
+#       blank descriptions, a body over 65,536 bytes, an empty state, a missing state key.
+#   D4. Every error mapping: 401/403 auth, 404 JSON model not found, 404 text no /v1/systemone, 413, 400/422 with
+#       the server's message truncated, 500, a 200 that isn't JSON or has no answers, a malformed answer, a
+#       closed port, a timeout. 429 with Retry-After is retried; 529 past the deadline is "backend busy".
+#   D5. Reading answers: a choice tie goes to the option listed first; a score is its most likely level, not the
+#       rounded mean; a yes/no below its band is uncertain.
+#   D6. Definitions: a band of 0.5 or less, or above 1, is refused; the question-set hash is stable, and changes
+#       when a question changes.
+#   D7. Refusals: cloud tags, ollama.com, a non-Ollama provider, remote models (/api/show and /api/tags), chat
+#       models; the probe passes and fails.
+#   D8. The learning and working-note mappings (uncertain means no change; a rule needs a fully certain set).
+#   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise; doctor names the
+#       decision model and "not calibrated", warns with the fix for a refused one, and suggests tev1.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-decision-smoke.XXXXXX")"
+trap 'rm -rf "${TEMP_RUNTIME}"' EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+echo "== Decision model smoke test =="
+npm run build:mindstone >/dev/null
+
+node --input-type=module <<'JS'
+import fs from "node:fs";
+import path from "node:path";
+import {
+  DecisionError, defineDecision, runDecision, postSystemOne, readDecisionAnswer, decisionRequestGroups, retryAfterMs,
+  resolveDecisionModel, probeDecisionModel, suggestedDecisionTag, isCloudDecisionModelName, ollamaServerRoot,
+  MEMORY_DECISION_DEFINITION, memoryDecisionFromRun, memoryLearningSettings, workingNoteSettings, workingNoteDefinition, workingNoteOpsFromRun,
+  runMindStoneConfigWizard, getMindStoneDoctorReport, upsertIsolatedProvider, SYSTEMONE_MAX_BODY_BYTES,
+} from "./packages/mindstone-core/dist/index.js";
+import { startSystemOneStub, choiceAnswer, scoreAnswer } from "./scripts/stub-systemone.mjs";
+
+const bad = [];
+const expectKind = async (label, fn, kind, check) => {
+  try {
+    await fn();
+    bad.push(`${label}: no error, expected ${kind}`);
+  } catch (error) {
+    if (!(error instanceof DecisionError) || error.kind !== kind) bad.push(`${label}: expected ${kind}, got ${error?.kind ?? error?.message}`);
+    else if (check && !check(error)) bad.push(`${label}: the error: ${error.message}`);
+  }
+};
+
+// One stub whose behaviour each case sets.
+let respond;
+let answer;
+let delayMs;
+let tagsList;
+const seen = [];
+const stub = await startSystemOneStub({
+  respond: (ctx) => respond?.(ctx),
+  answer: (ctx) => (answer ?? (() => undefined))(ctx) ?? (ctx.question.type === "noul" ? { noul: 0.9 } : ctx.question.type === "choice" ? choiceAnswer(ctx.question, Object.keys(ctx.question.criteria)[0]) : scoreAnswer(ctx.question, 0)),
+  delayMs: (ctx) => delayMs?.(ctx) ?? 0,
+  get tags() { return tagsList; },
+  record: (entry) => seen.push(entry),
+});
+const base = `http://127.0.0.1:${stub.port}`;
+const reset = () => { respond = undefined; answer = undefined; delayMs = undefined; tagsList = undefined; seen.length = 0; };
+const sysCalls = () => seen.filter((e) => e.route === "systemone");
+
+const Q = {
+  yes: { id: "yes", type: "noul", instructions: "Is it so?", criteria: { true: "it is", false: "it is not" }, needs: ["a"], abstainBelow: 0.7 },
+  pick: { id: "pick", type: "choice", instructions: "Which one?", criteria: [{ option: "zeta", description: "the last letter" }, { option: "alpha", description: "the first letter" }, { option: "mid", description: "between" }], needs: ["a", "b"], abstainBelow: 0.6 },
+  level: { id: "level", type: "score", instructions: "How much?", criteria: ["none", "some", "a lot"], needs: ["b"], abstainBelow: 0.4 + 0.2 },
+  alone: { id: "alone", type: "noul", instructions: "Alone?", criteria: { true: "yes", false: "no" }, needs: ["c"], isolated: true, abstainBelow: 0.8 },
+};
+const def = defineDecision({ name: "t", version: 1, questions: [Q.yes, Q.pick, Q.level, Q.alone] });
+const run = (extra = {}) => runDecision({ definition: def, state: { a: "A", b: "B", c: "C", unused: "never sent" }, model: "tev1:latest", baseUrl: `${base}/v1`, timeoutMs: 5000, ...extra });
+
+// D1 and D2.
+reset();
+const r1 = await run();
+const calls1 = sysCalls();
+if (calls1.length !== 2) bad.push("D2 a Definition with one isolated question should be 2 requests: " + calls1.length);
+const shared = calls1[0];
+if (shared?.questionIds.join() !== "yes,pick,level" || calls1[1]?.questionIds.join() !== "alone") bad.push("D2 the requests' questions: " + calls1.map((c) => c.questionIds.join()).join(" | "));
+if (JSON.stringify(Object.keys(shared?.state ?? {}).sort()) !== JSON.stringify(["a", "b"]) || JSON.stringify(calls1[1]?.state) !== JSON.stringify({ c: "C" })) bad.push("D1 only the needed state is sent: " + JSON.stringify(calls1.map((c) => c.state)));
+if (JSON.stringify(shared?.questions?.yes?.criteria) !== JSON.stringify({ true: "it is", false: "it is not" }) || shared?.questions?.yes?.type !== "noul") bad.push("D1 noul wire shape: " + JSON.stringify(shared?.questions?.yes));
+if (Object.keys(shared?.questions?.pick?.criteria ?? {}).join() !== "zeta,alpha,mid" || shared?.questions?.pick?.criteria?.alpha !== "the first letter") bad.push("D1 choice criteria in definition order: " + JSON.stringify(shared?.questions?.pick));
+if (!Array.isArray(shared?.questions?.level?.criteria) || shared.questions.level.criteria.join() !== "none,some,a lot") bad.push("D1 score criteria as an array of levels: " + JSON.stringify(shared?.questions?.level));
+if (JSON.parse(shared?.body ?? "{}").model !== "tev1:latest" || "unused" in (shared?.state ?? {})) bad.push("D1 the body's model, or an unused key was sent");
+if (r1.requests !== 2 || r1.calibrated !== false || r1.definition.hash !== def.hash || r1.answers.yes.value !== true || r1.answers.pick.value !== "zeta" || r1.answers.level.value !== 0) bad.push("D1 the run: " + JSON.stringify(r1));
+if (decisionRequestGroups(defineDecision({ name: "x", version: 1, questions: [Q.alone] })).length !== 1) bad.push("D2 a Definition of one isolated question is one request");
+
+// D3. Local refusals: nothing is sent.
+const body = (questions, state = { a: "A" }) => ({ model: "tev1:latest", state, questions });
+const noul = { type: "noul", instructions: "q", criteria: { true: "t", false: "f" } };
+const opts = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`o${i}`, `option ${i}`]));
+const many = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`q${i}`, noul]));
+const localCases = [
+  ["no questions", body({}), "invalid_input"],
+  ["65 questions", body(many(65)), "invalid_input"],
+  ["a choice of 1", body({ c: { type: "choice", instructions: "q", criteria: opts(1) } }), "invalid_input"],
+  ["a choice of 25", body({ c: { type: "choice", instructions: "q", criteria: opts(25) } }), "invalid_input"],
+  ["a score of 1 level", body({ s: { type: "score", instructions: "q", criteria: ["one"] } }), "invalid_input"],
+  ["a score of 11 levels", body({ s: { type: "score", instructions: "q", criteria: Array.from({ length: 11 }, (_, i) => `l${i}`) } }), "invalid_input"],
+  ["a blank noul description", body({ n: { type: "noul", instructions: "q", criteria: { true: "t", false: " " } } }), "invalid_input"],
+  ["a blank option description", body({ c: { type: "choice", instructions: "q", criteria: { a: "x", b: "" } } }), "invalid_input"],
+  ["a blank level", body({ s: { type: "score", instructions: "q", criteria: ["x", "  "] } }), "invalid_input"],
+  ["blank instructions", body({ n: { ...noul, instructions: "" } }), "invalid_input"],
+  ["an empty state", body({ n: noul }, {}), "invalid_input"],
+  ["a body over 65,536 bytes", body({ n: noul }, { a: "x".repeat(SYSTEMONE_MAX_BODY_BYTES) }), "too_large"],
+];
+for (const [label, b, kind] of localCases) {
+  reset();
+  await expectKind(`D3 ${label}`, () => postSystemOne({ baseUrl: base, body: b, deadline: Date.now() + 5000 }), kind);
+  if (sysCalls().length) bad.push(`D3 ${label} was sent`);
+}
+reset();
+if (!(await postSystemOne({ baseUrl: base, body: body(many(64)), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 64 questions should be sent");
+if (!(await postSystemOne({ baseUrl: base, body: body({ c: { type: "choice", instructions: "q", criteria: opts(24) } }), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 24 options should be sent");
+if (!(await postSystemOne({ baseUrl: base, body: body({ s: { type: "score", instructions: "q", criteria: Array.from({ length: 10 }, (_, i) => `l${i}`) } }), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 10 levels should be sent");
+reset();
+await expectKind("D3 a state key a question needs is missing", () => run({ state: { a: "A", b: "B" } }), "invalid_input");
+if (sysCalls().length) bad.push("D3 a run with a missing state key sent a request (no part of a run is sent when it can't finish)");
+
+// D4. Error mappings.
+const longMessage = "the request was rejected because " + "reason ".repeat(80) + "sk-proj-SERVERLEAKKEY000011112222";
+const statusCases = [
+  [401, '{"error":"no"}', "auth"], [403, '{"error":"no"}', "auth"],
+  [404, '{"error":"model \\"tev1:latest\\" not found"}', "model_not_found"], [404, "404 page not found", "no_systemone"],
+  [413, "too big", "too_large"], [400, JSON.stringify({ error: longMessage }), "rejected"], [422, JSON.stringify({ error: { message: "unprocessable question" } }), "rejected"],
+  [500, "boom", "backend_error"], [200, "not json", "backend_error"], [200, '{"result": {}}', "backend_error"], [200, '{"answers": []}', "backend_error"],
+];
+for (const [status, text, kind] of statusCases) {
+  reset();
+  respond = () => ({ status, text, headers: { "content-type": text.startsWith("{") ? "application/json" : "text/plain" } });
+  await expectKind(`D4 ${status} ${text.slice(0, 20)}`, () => run(), kind, (error) => {
+    if (kind === "rejected") return error.message.length < 300 && !error.message.includes("sk-proj-SERVERLEAKKEY") && (status === 422 ? error.message.includes("unprocessable question") : error.message.includes("rejected because"));
+    if (kind === "no_systemone") return /0\.35\.0/.test(error.message);
+    return true;
+  });
+}
+reset();
+answer = ({ id, question }) => (id === "pick" ? { probabilities: "high" } : question.type === "noul" ? { noul: 0.9 } : undefined);
+await expectKind("D4 a malformed answer", () => run(), "backend_error");
+reset();
+answer = ({ id }) => (id === "level" ? { score: 1 } : undefined);
+await expectKind("D4 a score with no probabilities", () => run(), "backend_error");
+reset();
+answer = ({ id, question }) => (id === "yes" ? { noul: 1.4 } : undefined);
+await expectKind("D4 a probability above 1", () => run(), "backend_error");
+reset();
+respond = ({ questions }) => ("yes" in questions ? { status: 200, text: JSON.stringify({ answers: { pick: { probabilities: { zeta: 0.9, alpha: 0.05, mid: 0.05 } }, level: { score: 0, probabilities: { 0: 0.9, 1: 0.05, 2: 0.05 } } } }) } : undefined);
+await expectKind("D4 an answer missing for a question asked", () => run(), "backend_error");
+await expectKind("D4 a closed port", () => runDecision({ definition: def, state: { a: "A", b: "B", c: "C" }, model: "tev1:latest", baseUrl: "http://127.0.0.1:9", timeoutMs: 2000 }), "backend_error");
+reset();
+delayMs = () => 1500;
+await expectKind("D4 a timeout", () => run({ timeoutMs: 300 }), "backend_error", (error) => /deadline/.test(error.message));
+// 429 with Retry-After: waited as asked, then answered.
+reset();
+let busy = 1;
+const slept = [];
+respond = () => (busy-- > 0 ? { status: 429, text: "{}", headers: { "retry-after": "2" } } : undefined);
+const r429 = await run({ sleep: async (ms) => { slept.push(ms); } });
+if (slept[0] !== 2000 || r429.answers.yes?.value !== true || r429.requests !== 3) bad.push("D4 429 with Retry-After should wait 2 s then retry: " + JSON.stringify({ slept, requests: r429.requests }));
+reset();
+respond = () => ({ status: 529, text: "{}", headers: { "retry-after": "30" } });
+await expectKind("D4 529 asking past the deadline", () => run({ timeoutMs: 3000, sleep: async () => {} }), "backend_busy");
+reset();
+let busy2 = 2;
+const slept2 = [];
+respond = () => (busy2-- > 0 ? { status: 529, text: "{}" } : undefined);
+const r529 = await run({ sleep: async (ms) => { slept2.push(ms); } });
+if (slept2.length !== 2 || !(slept2[1] > slept2[0]) || r529.answers.yes?.value !== true) bad.push("D4 529 without Retry-After backs off and retries: " + JSON.stringify(slept2));
+if (retryAfterMs("1.5", 0) !== 1500 || retryAfterMs(new Date(10_000).toUTCString(), 4_000) !== 6_000 || retryAfterMs("soon", 0) !== undefined) bad.push("D4 Retry-After parsing");
+
+// D5. Reading answers.
+const tie = readDecisionAnswer(Q.pick, { probabilities: { mid: 0.4, alpha: 0.4, zeta: 0.2 } });
+if (tie.value !== "alpha") bad.push("D5 a choice tie goes to the option listed first (alpha before mid): " + JSON.stringify(tie));
+const tie2 = readDecisionAnswer(Q.pick, { probabilities: { alpha: 0.3, zeta: 0.3, mid: 0.3 } });
+if (tie2.value !== "zeta") bad.push("D5 a three-way tie goes to zeta, listed first: " + JSON.stringify(tie2));
+const level = readDecisionAnswer(Q.level, { score: 1.1, probabilities: { 0: 0.4, 1: 0.1, 2: 0.5 } });
+if (level.value !== 2 || level.mean !== 1.1 || level.probability !== 0.5 || level.certain !== false) bad.push("D5 a score is its most likely level (2), not the rounded mean (1), and 0.5 is below a 0.6 band: " + JSON.stringify(level));
+const levelTie = readDecisionAnswer(Q.level, { score: 1, probabilities: { 0: 0.1, 1: 0.45, 2: 0.45 } });
+if (levelTie.value !== 1) bad.push("D5 a score tie goes to the lower level: " + JSON.stringify(levelTie));
+const low = readDecisionAnswer(Q.yes, { noul: 0.6 });
+const no = readDecisionAnswer(Q.yes, { noul: 0.3 });
+const edge = readDecisionAnswer(Q.yes, { noul: 0.7 });
+if (low.value !== true || low.certain !== false) bad.push("D5 p 0.6 under a 0.7 band is uncertain: " + JSON.stringify(low));
+if (no.value !== false || Math.abs(no.probability - 0.7) > 1e-9 || no.certain !== true) bad.push("D5 p 0.3 is a certain no (probability 0.7): " + JSON.stringify(no));
+if (edge.certain !== true || readDecisionAnswer(Q.yes, { noul: 0.5 }).value !== true) bad.push("D5 p at the band is certain, and 0.5 is a yes");
+const conf = readDecisionAnswer(Q.yes, { noul: 0.9, confidence: 0.42, extra: "tolerated" });
+if (conf.confidence !== 0.42) bad.push("D5 the optional confidence is kept for the record");
+reset();
+answer = ({ id, question }) => (id === "yes" ? { noul: 0.6 } : undefined);
+const r5 = await run();
+if (r5.allCertain !== false || r5.answers.yes.certain !== false) bad.push("D5 one uncertain answer makes the run not fully certain");
+
+// D6. Definitions.
+for (const band of [0.5, 0.2, 1.01, Number.NaN]) {
+  let refused = false;
+  try { defineDecision({ name: "b", version: 1, questions: [{ ...Q.yes, abstainBelow: band }] }); } catch { refused = true; }
+  if (!refused) bad.push(`D6 a band of ${band} was accepted`);
+}
+try { defineDecision({ name: "b", version: 1, questions: [{ ...Q.yes, abstainBelow: 1 }] }); } catch { bad.push("D6 control: a band of 1 should be accepted"); }
+for (const [label, questions] of [
+  ["a repeated id", [Q.yes, Q.yes]],
+  ["65 shared questions", Array.from({ length: 65 }, (_, i) => ({ ...Q.yes, id: `y${i}` }))],
+  ["an index-like option", [{ ...Q.pick, criteria: [{ option: "0", description: "zero" }, { option: "a", description: "a" }] }]],
+  ["no needs", [{ ...Q.yes, needs: [] }]],
+]) {
+  let refused = false;
+  try { defineDecision({ name: "b", version: 1, questions }); } catch { refused = true; }
+  if (!refused) bad.push(`D6 ${label} was accepted`);
+}
+const again = defineDecision({ name: "t", version: 1, questions: [Q.yes, Q.pick, Q.level, Q.alone] });
+const changed = defineDecision({ name: "t", version: 1, questions: [{ ...Q.yes, instructions: "Is it really so?" }, Q.pick, Q.level, Q.alone] });
+const reordered = defineDecision({ name: "t", version: 1, questions: [Q.pick, Q.yes, Q.level, Q.alone] });
+const optionOrder = defineDecision({ name: "t", version: 1, questions: [Q.yes, { ...Q.pick, criteria: [...Q.pick.criteria].reverse() }, Q.level, Q.alone] });
+const nowIsolated = defineDecision({ name: "t", version: 1, questions: [{ ...Q.yes, isolated: true }, Q.pick, Q.level, Q.alone] });
+if (again.hash !== def.hash || !/^[0-9a-f]{64}$/.test(def.hash)) bad.push("D6 the hash is stable for the same question set");
+for (const [label, other] of [["an instruction", changed], ["the order", reordered], ["the option order", optionOrder], ["isolation", nowIsolated]]) if (other.hash === def.hash) bad.push(`D6 the hash should change with ${label}`);
+if (defineDecision({ name: "t", version: 1, questions: [{ ...Q.yes, abstainBelow: 0.9 }, Q.pick, Q.level, Q.alone] }).hash !== def.hash) bad.push("D6 the band is not part of the question set's hash");
+if (workingNoteDefinition(3, 2).hash !== workingNoteDefinition(3, 2).hash || workingNoteDefinition(3, 2).hash === workingNoteDefinition(3, 1).hash) bad.push("D6 a working note Definition per count pair, hashed");
+const wnMax = workingNoteDefinition(12, 12);
+if (decisionRequestGroups(wnMax)[0].length !== 36 || decisionRequestGroups(wnMax).length !== 13 || wnMax.calibrated !== false) bad.push("D6 at the caps the working note is 36 shared questions and 12 alone: " + decisionRequestGroups(wnMax).map((g) => g.length).join());
+if (!/^[0-9a-f]{64}$/.test(MEMORY_DECISION_DEFINITION.hash) || MEMORY_DECISION_DEFINITION.questions.find((q) => q.id === "from_owner")?.isolated !== true) bad.push("D6 the learning Definition");
+
+// D7. Refusals and the probe.
+const models = { providers: {
+  ollama: { name: "Ollama (local)", baseUrl: `${base}/v1`, api: "openai-completions", apiKey: "ollama" },
+  "ollama-cloud": { name: "Ollama Cloud", baseUrl: "https://ollama.com/v1", api: "openai-completions" },
+  hosted: { name: "Hosted", baseUrl: "https://ollama.com/v1", api: "openai-completions" },
+  sneaky: { name: "My Ollama", baseUrl: "https://ollama.com/v1", api: "openai-completions" },
+  openai: { name: "OpenAI", baseUrl: "https://api.openai.com/v1", api: "openai-completions" },
+} };
+const res7 = (name) => resolveDecisionModel(name, models);
+const ok7 = res7("ollama/tev1:latest");
+if (!ok7.ok || ok7.baseUrl !== base || ok7.model !== "tev1:latest" || ok7.providerId !== "ollama") bad.push("D7 an Ollama provider resolves to its server root: " + JSON.stringify(ok7));
+for (const [label, name, why] of [["a cloud tag", "ollama/tev1:cloud", /cloud/], ["a cloud provider", "ollama-cloud/tev1:latest", /cloud/], ["ollama.com", "sneaky/tev1:latest", /ollama\.com/], ["a non-Ollama provider", "openai/gpt-4o", /isn't an Ollama provider/], ["a missing provider", "nowhere/tev1", /isn't set up/], ["no slash", "tev1", /provider\/model/]]) {
+  const r = res7(name);
+  if (r.ok || !why.test(r.reason) || !/ollama pull tev1:latest/.test(r.fix)) bad.push(`D7 ${label} should be refused with the fix: ${JSON.stringify(r)}`);
+}
+if (!isCloudDecisionModelName("x/Model-CLOUD") || isCloudDecisionModelName("ollama/tev1:latest") || ollamaServerRoot("http://h:1/v1/") !== "http://h:1") bad.push("D7 cloud tag test or server root");
+reset();
+const p1 = await probeDecisionModel({ baseUrl: `${base}/v1`, model: "tev1:latest" });
+if (!p1.ok || !p1.capabilities?.includes("decision")) bad.push("D7 the probe passes for a decision model: " + JSON.stringify(p1));
+const probeCall = sysCalls()[0];
+if (JSON.stringify(probeCall?.state) !== '{"probe":true}' || probeCall?.questionIds.join() !== "up" || probeCall?.questions?.up?.instructions !== "Is probe true?" || seen.some((e) => e.route === "chat")) bad.push("D7 the probe's request: " + JSON.stringify(probeCall));
+reset();
+const chatModel = await probeDecisionModel({ baseUrl: base, model: "llama3.2:3b" });
+if (chatModel.ok || !chatModel.refused || !/chat model/.test(chatModel.error) || sysCalls().length) bad.push("D7 a chat model is refused before any decision request: " + JSON.stringify(chatModel));
+reset();
+const remote = await probeDecisionModel({ baseUrl: base, model: "tev1-remote" });
+if (remote.ok || !remote.refused || !/remotely/.test(remote.error)) bad.push("D7 a model /api/show marks remote is refused: " + JSON.stringify(remote));
+reset();
+tagsList = [{ name: "tev1:mirror", model: "tev1:mirror", remote_host: "https://ollama.com:443" }];
+const remoteTag = await probeDecisionModel({ baseUrl: base, model: "tev1:mirror" });
+if (remoteTag.ok || !remoteTag.refused || !/remotely/.test(remoteTag.error)) bad.push("D7 a model /api/tags marks remote is refused: " + JSON.stringify(remoteTag));
+reset();
+const cloud = await probeDecisionModel({ baseUrl: base, model: "tev1:cloud" });
+if (cloud.ok || !cloud.refused || seen.length) bad.push("D7 a cloud tag is refused with no request: " + JSON.stringify(cloud));
+reset();
+const missing = await probeDecisionModel({ baseUrl: base, model: "tev1-nope" });
+if (missing.ok || missing.refused || !/ollama pull tev1-nope/.test(missing.fix ?? "")) bad.push("D7 a missing model fails the probe, not refused, with the pull fix: " + JSON.stringify(missing));
+reset();
+respond = () => ({ status: 404, text: "404 page not found", headers: { "content-type": "text/plain" } });
+const old = await probeDecisionModel({ baseUrl: base, model: "tev1:latest" });
+if (old.ok || !old.refused || !/0\.35\.0/.test(old.error + (old.fix ?? ""))) bad.push("D7 a server without /v1/systemone is refused with the upgrade fix: " + JSON.stringify(old));
+reset();
+respond = () => ({ status: 503, text: "{}" });
+const down = await probeDecisionModel({ baseUrl: base, model: "tev1:latest", timeoutMs: 2000 });
+if (down.ok || down.refused) bad.push("D7 a failing server fails the probe without a refusal: " + JSON.stringify(down));
+if (suggestedDecisionTag(["llama3", "tev1:4b", "tev1:latest"]) !== "tev1:latest" || suggestedDecisionTag(["tev1:4b"]) !== "tev1:4b" || suggestedDecisionTag(["tev1:cloud", "nimble:latest"]) !== undefined) bad.push("D7 the suggested tag");
+
+// Settings: an unset model stays off; a refused one is off with the reason; only an Ollama entry is on.
+const agentDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "agent-d7");
+fs.mkdirSync(agentDir, { recursive: true });
+for (const [id, entry] of Object.entries(models.providers)) upsertIsolatedProvider(agentDir, id, entry);
+const cfg = (name) => ({ routing: { backgroundDecisionModel: name, pi: { agentDir } } });
+if (memoryLearningSettings({ routing: { pi: { agentDir } } }).on || workingNoteSettings({ routing: { pi: { agentDir } } }).on) bad.push("D7 no decision model set, yet on");
+const onS = memoryLearningSettings(cfg("ollama/tev1:latest"));
+if (!onS.on || onS.decision?.baseUrl !== base || !workingNoteSettings(cfg("ollama/tev1:latest")).on) bad.push("D7 an Ollama decision model turns learning and the note on: " + JSON.stringify(onS));
+for (const name of ["openai/gpt-4o", "ollama/tev1:cloud", "ollama-cloud/tev1:latest"]) {
+  const s = memoryLearningSettings(cfg(name));
+  const w = workingNoteSettings(cfg(name));
+  if (s.on || !s.refused || w.on || !w.refused) bad.push(`D7 ${name} should keep learning and the note off as refused: ` + JSON.stringify({ s, w }));
+}
+
+// D8. The mappings.
+const fake = (answers) => ({ definition: { name: "x", version: 1, hash: "h" }, answers, allCertain: Object.values(answers).every((a) => a.certain), calibrated: false, requests: 2, durationMs: 1 });
+const A = (value, certain = true, type = typeof value === "boolean" ? "noul" : typeof value === "number" ? "score" : "choice") => ({ type, value, probability: certain ? 0.9 : 0.55, certain });
+const learn = (answers) => memoryDecisionFromRun(fake(answers), { ownerMessageId: "u1" });
+const kept = learn({ keep: A(true), kind: A("preference"), importance: A(2), from_owner: A(true) });
+if (kept.outcome !== "kept" || kept.decision.keep !== "preference" || kept.decision.importance !== 0.8 || kept.decision.source_message_ids.join() !== "u1" || kept.decision.used_memory_ids.length !== 0 || kept.decision.helped !== null) bad.push("D8 learning keeps from certain answers: " + JSON.stringify(kept));
+if (learn({ keep: A(false), kind: A("fact"), importance: A(0), from_owner: A(true) }).outcome !== "none") bad.push("D8 a certain no keeps nothing");
+if (learn({ keep: A(true, false), kind: A("fact"), importance: A(0), from_owner: A(true) }).outcome !== "uncertain") bad.push("D8 an uncertain keep keeps nothing");
+if (learn({ keep: A(true), kind: A("fact", false), importance: A(0), from_owner: A(true) }).outcome !== "uncertain") bad.push("D8 an uncertain kind keeps nothing");
+if (learn({ keep: A(true), kind: A("fact"), importance: A(0), from_owner: A(true, false) }).outcome !== "uncertain") bad.push("D8 an uncertain from_owner keeps nothing");
+if (learn({ keep: A(true), kind: A("lesson"), importance: A(1), from_owner: A(false) }).outcome !== "not_owner") bad.push("D8 a lesson from the reply alone keeps nothing");
+const unsureImportance = learn({ keep: A(true), kind: A("fact"), importance: A(2, false), from_owner: A(true) });
+if (unsureImportance.outcome !== "kept" || unsureImportance.decision.importance !== 0.5) bad.push("D8 an uncertain importance is 0.5 and decides nothing: " + JSON.stringify(unsureImportance));
+const msgs = [{ id: "e1", text: "r" }, { id: "e2", text: "t" }];
+const items = [{ id: "wn-1" }, { id: "wn-2" }];
+const wn = (answers) => workingNoteOpsFromRun(fake(answers), { messages: msgs, items });
+const base8 = { m0_class: A("rule"), m0_importance: A(2), m0_own: A(true), m1_class: A("task"), m1_importance: A(1), m1_own: A(true), i0_close: A("done"), i1_close: A("keep") };
+const w1 = wn(base8);
+if (w1.ops.add.map((a) => `${a.class}:${a.source_entry_ids}:${a.importance}`).join() !== "rule:e1:0.8,task:e2:0.5" || w1.ops.close.map((c) => `${c.item_id}:${c.why}`).join() !== "wn-1:done" || w1.rulesRefused || w1.repairs.length) bad.push("D8 the note from certain answers: " + JSON.stringify(w1));
+const w2 = wn({ ...base8, m1_importance: A(1, false) });
+if (w2.ops.add.some((a) => a.class === "rule") || w2.rulesRefused !== 1 || w2.ops.add.find((a) => a.class === "task")?.importance !== 0.5 || w2.uncertain !== 1) bad.push("D8 one uncertain answer anywhere refuses the rule (a fully certain set only): " + JSON.stringify(w2));
+const w3 = wn({ ...base8, m0_own: A(false) });
+if (w3.ops.add.some((a) => a.class === "rule") || w3.rulesRefused !== 1 || !w3.ops.add.some((a) => a.class === "task")) bad.push("D8 a rule from quoted or pasted text is refused: " + JSON.stringify(w3));
+const w4 = wn({ ...base8, m1_class: A("task", false), i0_close: A("done", false) });
+if (w4.ops.add.some((a) => a.class === "task") || w4.ops.close.length) bad.push("D8 an uncertain class or close changes nothing: " + JSON.stringify(w4));
+const six = Array.from({ length: 6 }, (_, i) => ({ id: `e${i}`, text: "x" }));
+const sixAnswers = Object.fromEntries(six.flatMap((_, i) => [[`m${i}_class`, A("fact")], [`m${i}_importance`, A(0)], [`m${i}_own`, A(true)]]));
+const w5 = workingNoteOpsFromRun(fake(sixAnswers), { messages: six, items: [] });
+if (w5.ops.add.length !== 4 || !w5.repairs.some((r) => /past the 4/.test(r))) bad.push("D8 adds past 4 are dropped as a repair: " + JSON.stringify(w5));
+
+// D9. Setup default and doctor.
+const wizard = async (tags, current) => {
+  let initial;
+  const cfgPath = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, `wizard-${Math.random().toString(16).slice(2)}.json`);
+  fs.writeFileSync(cfgPath, JSON.stringify(current ? { routing: { backgroundDecisionModel: current } } : {}));
+  const prompter = {
+    note: async () => undefined, confirm: async () => false, text: async () => "",
+    select: async ({ message, options, initialValue }) => {
+      if (/Background decision model/.test(message)) { initial = initialValue; return initialValue; }
+      if (message === "Vector store") return "sqlite-vec";
+      if (message === "Embedding provider") return "unset";
+      return options[0].value;
+    },
+  };
+  const result = await runMindStoneConfigWizard(prompter, { configPath: cfgPath, sections: ["memory"], dryRun: true, showIntro: false, showHeader: false, ...(tags ? { ollamaTags: tags } : {}) });
+  return { initial, model: result.config.routing?.backgroundDecisionModel };
+};
+const withTev1 = await wizard(["llama3", "tev1:latest"]);
+if (withTev1.initial !== "tev1" || withTev1.model !== "ollama/tev1:latest") bad.push("D9 tev1 listed: the memory section's default is tev1: " + JSON.stringify(withTev1));
+const without = await wizard(["llama3"]);
+if (without.initial !== "off" || without.model !== undefined) bad.push("D9 tev1 not listed: the default is off: " + JSON.stringify(without));
+const kept9 = await wizard(["tev1:latest"], "ollama/nimble:latest");
+if (kept9.initial !== "current" || kept9.model !== "ollama/nimble:latest") bad.push("D9 a set decision model is kept by default: " + JSON.stringify(kept9));
+
+const configDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone");
+fs.mkdirSync(configDir, { recursive: true });
+const doctorFor = (config, learningProbe) => {
+  fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ ...config, routing: { mode: "pi-session", ...config.routing } }));
+  return getMindStoneDoctorReport({ env: { ...process.env, MINDSTONE_AGENT_CONFIG: path.join(configDir, "config.json") }, learningProbe }).checks.find((c) => c.id === "memory.learning");
+};
+const dOk = doctorFor(cfg("ollama/tev1:latest"), { ok: true, latencyMs: 230, writer: { ok: true, detail: "writer stub/w" }, calibrated: false });
+if (dOk?.severity !== "pass" || !/decision model ollama\/tev1:latest answers on \/v1\/systemone \(230 ms\), not calibrated/.test(dOk.detail)) bad.push("D9 doctor names the decision model and not calibrated: " + JSON.stringify(dOk));
+const dRefused = doctorFor(cfg("openai/gpt-4o"));
+if (dRefused?.severity !== "warn" || !/isn't an Ollama provider/.test(dRefused.detail) || !/Fix: .*ollama\/tev1:latest/.test(dRefused.detail)) bad.push("D9 doctor warns for a non-Ollama decision model with the fix: " + JSON.stringify(dRefused));
+const dChat = doctorFor(cfg("ollama/llama3"), { ok: false, refused: true, error: "llama3 is a chat model, not a decision model", fix: "set routing.backgroundDecisionModel to ollama/tev1:latest", calibrated: false });
+if (dChat?.severity !== "warn" || !/is refused: llama3 is a chat model/.test(dChat.detail) || !/stay off/.test(dChat.detail) || !/Fix: /.test(dChat.detail)) bad.push("D9 doctor warns for a chat model in the decision slot: " + JSON.stringify(dChat));
+const dSuggest = doctorFor({ routing: { pi: { agentDir } } }, { ok: false, suggestion: "ollama/tev1:latest" });
+if (dSuggest?.severity !== "info" || !/ollama\/tev1:latest .*is on your Ollama/.test(dSuggest.detail) || !/not calibrated/.test(dSuggest.detail)) bad.push("D9 doctor suggests tev1 when Ollama lists it: " + JSON.stringify(dSuggest));
+const dDown = doctorFor(cfg("ollama/tev1:latest"), { ok: false, error: "no answer", calibrated: false });
+if (dDown?.severity !== "warn" || !/is not reachable/.test(dDown.detail) || !/not calibrated/.test(dDown.detail)) bad.push("D9 doctor: not reachable: " + JSON.stringify(dDown));
+
+await stub.close();
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+JS
+echo "PASS: decision models: the /v1/systemone wire shape per type, shared and isolated requests with only the state they need, every local limit refused before sending, every error mapped (429 retried per Retry-After, 529 busy), choice ties to the first option, score levels by probability not the rounded mean, answers below their band uncertain, bands of 0.5 or less refused, a stable question-set hash, cloud, ollama.com, remote, non-Ollama and chat models refused, the probe, the learning and working-note mappings fail closed, tev1 as the setup default when listed, and doctor names the model and \"not calibrated\""

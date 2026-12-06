@@ -35,6 +35,7 @@ import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
+import { DecisionModelGate } from "./decision-model.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
@@ -202,6 +203,8 @@ import {
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
+  memoryLearningSettings,
+  DECISION_NOT_CALIBRATED,
   workingNoteUpdateDue,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
@@ -1586,10 +1589,40 @@ function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[]
 }
 
 /**
+ * The decision model (#317 phase 2, decision-model.ts): one gate for learning and the working note. It
+ * validates a model before its first decision (a chat, cloud or remote model is refused) and runs each
+ * Definition over Ollama's /v1/systemone.
+ */
+const decisionGate = new DecisionModelGate();
+
+/**
+ * Decision-model status for the admin read routes: the model, whether it is refused (by config or by the
+ * gate's probe), and its calibration state, which is "not calibrated" until a calibration exists.
+ */
+function decisionModelStatus(config: MindStoneConfig | undefined): Record<string, unknown> {
+  const settings = memoryLearningSettings(config);
+  const refused = settings.refused ?? decisionGate.refusal(settings.decision);
+  return {
+    ...(settings.decisionModel ? { name: settings.decisionModel } : {}),
+    calibrated: false,
+    calibration: DECISION_NOT_CALIBRATED,
+    ...(refused ? { refused: { reason: refused.reason, ...(refused.fix ? { fix: refused.fix } : {}) } } : {}),
+  };
+}
+
+/** Whether the working note is on for this turn: on in the config, and its decision model not held as refused. */
+function workingNoteOn(config: MindStoneConfig | undefined): boolean {
+  const settings = workingNoteSettings(config);
+  return settings.on && !decisionGate.refusal(settings.decision);
+}
+
+/**
  * Learning from the owner's turns (#317 phase 2, memory-learning.ts): after the reply, one queue for
- * the gateway. The background models are called by exact name; the learned file is indexed at once.
+ * the gateway. The decision goes to the decision model (decisionGate); the writer is called by exact
+ * name; the learned file is indexed at once.
  */
 const memoryLearning = new MemoryLearningQueue({
+  decide: decisionGate.decide,
   call: async (input) => {
     const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
@@ -1607,6 +1640,7 @@ const memoryLearning = new MemoryLearningQueue({
  * the learning queue with the same timeouts and backoff, called by exact name.
  */
 const workingNoteMaintainer = new WorkingNoteMaintainer({
+  decide: decisionGate.decide,
   call: async (input) => {
     const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
     return new PiMindStoneProvider({ agentDir }).completeExact(input);
@@ -1624,7 +1658,7 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
  * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
  */
 function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
-  if (!eligible || !workingNoteSettings(config).on) return undefined;
+  if (!eligible || !workingNoteOn(config)) return undefined;
   try {
     const text = renderWorkingNote(readWorkingNote(sessionKey));
     return text ? { promptText: text } : undefined;
@@ -2903,7 +2937,7 @@ async function runConfiguredRouteUncounted(input: {
       const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
       const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
       // The working note (#201): the same gate decides which owner messages it may read. Fails open.
-      if (workingNoteSettings(input.config).on) {
+      if (workingNoteOn(input.config)) {
         try {
           // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
           // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
@@ -3436,7 +3470,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const page = listLearnedMemories({ config: gateConfig.config, paths, limit, before });
-    sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}) });
+    sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}), decisionModel: decisionModelStatus(gateConfig.config) });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
@@ -3461,7 +3495,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sessionKey,
       exists: peek.exists,
       ...(peek.corrupt ? { corrupt: true } : {}),
-      enabled: workingNoteSettings(gateConfig.config).on,
+      enabled: workingNoteOn(gateConfig.config),
+      decisionModel: decisionModelStatus(gateConfig.config),
       items: state.items,
       pending: state.pending.length,
       ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),

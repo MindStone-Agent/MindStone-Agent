@@ -95,6 +95,10 @@ import {
   type MindStonePrompter,
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
+  firstOllamaProvider,
+  readIsolatedModelsConfig,
+  ollamaBaseUrl,
+  ollamaTagNames,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -161,6 +165,20 @@ function parseCommand(argv: string[]): Command {
   if (raw === "--help" || raw === "-h") return "help";
   if (raw === "chat" || raw === "tui" || raw === "config" || raw === "onboard" || raw === "reset" || raw === "auth" || raw === "gateway" || raw === "identity" || raw === "persona" || raw === "skill" || raw === "kb" || raw === "packs" || raw === "channels" || raw === "approvals" || raw === "calendar" || raw === "status" || raw === "doctor" || raw === "memory" || raw === "help") return raw;
   throw new Error(`Unknown command: ${raw}\n\n${usage()}`);
+}
+
+/**
+ * What the local Ollama lists (/api/tags), for the memory section's decision-model default (#317 phase 2):
+ * the first Ollama provider in Pi's models.json, else OLLAMA_BASE_URL. A short timeout; [] when it can't ask.
+ */
+async function ollamaDecisionSetupOptions(): Promise<{ ollamaTags: string[]; ollamaProviderId?: string }> {
+  try {
+    const ollama = firstOllamaProvider(readIsolatedModelsConfig(runtimePathsFromEnv().piAgentDir).config);
+    const ollamaTags = await ollamaTagNames({ baseUrl: ollama?.baseUrl ?? ollamaBaseUrl(), timeoutMs: 3_000 });
+    return { ollamaTags, ...(ollama ? { ollamaProviderId: ollama.providerId } : {}) };
+  } catch {
+    return { ollamaTags: [] };
+  }
 }
 
 async function discoverPiModels(): Promise<{ models: MindStoneModelInfo[]; providers: MindStoneProviderInfo[]; error?: string }> {
@@ -2293,6 +2311,7 @@ async function main(): Promise<void> {
       });
     } else {
       await runMindStoneConfigWizard(prompter, {
+        ...(await ollamaDecisionSetupOptions()),
         configPath: optionValue(process.argv, "--config"),
         sections: parseConfigWizardSections(process.argv),
         dryRun: hasOption(process.argv, "--dry-run"),

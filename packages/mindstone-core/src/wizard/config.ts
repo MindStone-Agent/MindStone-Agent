@@ -4,6 +4,7 @@ import { formatMindStoneChannelCatalog } from "../channels/index.js";
 import { resolveContextManagementPolicy, type ContextManagementMode } from "../context/index.js";
 import { isInitializerPlaceholderIdentity, synthesizeMindStoneIdentityActivation } from "../identity/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { DECISION_MODEL_LARGER, DECISION_MODEL_SUGGESTED, suggestedDecisionTag } from "../decision/model.js";
 import { usageConfigIssues } from "../usage/prices.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
@@ -63,6 +64,14 @@ export type MindStoneConfigWizardOptions = {
   availableProviders?: MindStoneProviderInfo[];
   modelDiscoveryError?: string;
   setupProviderAuth?: (request: MindStoneProviderAuthSetupRequest) => Promise<string | undefined> | string | undefined;
+  /**
+   * The model tags the local Ollama server lists (/api/tags), when the caller could ask (#317 phase 2): a
+   * tev1 tag among them makes it the decision model the memory section offers first. Nothing is turned on
+   * without the owner choosing it.
+   */
+  ollamaTags?: string[];
+  /** The Ollama provider id in Pi's models.json the decision model is named under; default "ollama". */
+  ollamaProviderId?: string;
 };
 
 export type MindStoneConfigWizardResult = {
@@ -1422,7 +1431,41 @@ async function chooseEmbeddingProvider(prompter: MindStonePrompter, current?: st
   return `openai-compatible:${trimOrUndefined(model) ?? "nomic-embed-text"}`;
 }
 
-async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {
+/**
+ * The background decision model (#317 phase 2): learning and the working note run only once one is chosen.
+ * A decision model (tev1, nimble) answers typed questions over Ollama's /v1/systemone; a chat model is
+ * refused in this slot. tev1 is offered first, and is the default when the local Ollama lists it.
+ */
+async function chooseDecisionModel(prompter: MindStonePrompter, current: string | undefined, options: MindStoneConfigWizardOptions): Promise<string | undefined> {
+  const provider = options.ollamaProviderId ?? "ollama";
+  const tev1Tag = suggestedDecisionTag(options.ollamaTags ?? []);
+  const tev1 = `${provider}/${tev1Tag ?? DECISION_MODEL_SUGGESTED}`;
+  const nimble = `${provider}/${DECISION_MODEL_LARGER}`;
+  const nimbleListed = (options.ollamaTags ?? []).includes(DECISION_MODEL_LARGER);
+  type Choice = "off" | "current" | "tev1" | "nimble" | "custom";
+  const choices: Array<MindStoneSelectOption<Choice>> = [
+    { value: "off", label: "Off", hint: "no learning from conversations and no working note" },
+  ];
+  if (current) choices.push({ value: "current", label: `Keep current: ${current}` });
+  choices.push(
+    { value: "tev1", label: tev1, hint: tev1Tag ? "found on your Ollama; suggested (about 4.6 GB)" : `suggested (about 4.6 GB); on the Ollama host: ollama pull ${DECISION_MODEL_SUGGESTED}` },
+    { value: "nimble", label: nimble, hint: nimbleListed ? "found on your Ollama (about 9.5 GB)" : `larger (about 9.5 GB); on the Ollama host: ollama pull ${DECISION_MODEL_LARGER}` },
+    { value: "custom", label: "Another decision model", hint: "provider/model on a local Ollama provider; chat and cloud models are refused" },
+  );
+  const choice = await prompter.select<Choice>({
+    message: "Background decision model (learning from conversations and the working note; not calibrated)",
+    options: choices,
+    initialValue: current ? "current" : tev1Tag ? "tev1" : "off",
+  });
+  if (choice === "off") return undefined;
+  if (choice === "current") return current;
+  if (choice === "tev1") return tev1;
+  if (choice === "nimble") return nimble;
+  const value = await prompter.text({ message: "Decision model (provider/model)", placeholder: tev1, initialValue: current ?? tev1 });
+  return trimOrUndefined(value);
+}
+
+async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter, options: MindStoneConfigWizardOptions = {}): Promise<MindStoneConfig> {
   const memory = config.memory ?? {};
   const autoRecall = await prompter.confirm({
     message: "Enable automatic memory recall in prompt assembly? (With the sqlite-vec store, either way, each turn is indexed and, with an embedding provider, embedded: its text goes to that provider.)",
@@ -1438,7 +1481,11 @@ async function configureMemory(config: MindStoneConfig, prompter: MindStonePromp
     initialValue: memory.vectorStore ?? "sqlite-vec",
   });
   const embeddingProvider = await chooseEmbeddingProvider(prompter, memory.embeddingProvider);
-  return { ...config, memory: { ...memory, autoRecall, vectorStore, embeddingProvider } };
+  const backgroundDecisionModel = await chooseDecisionModel(prompter, config.routing?.backgroundDecisionModel, options);
+  const routing = { ...config.routing };
+  if (backgroundDecisionModel) routing.backgroundDecisionModel = backgroundDecisionModel;
+  else delete routing.backgroundDecisionModel;
+  return { ...config, routing, memory: { ...memory, autoRecall, vectorStore, embeddingProvider } };
 }
 
 async function configureIdentity(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {
@@ -1499,7 +1546,7 @@ async function configureSection(
     case "context":
       return configureContext(config, prompter);
     case "memory":
-      return configureMemory(config, prompter);
+      return configureMemory(config, prompter, options);
     case "identity":
       return configureIdentity(config, prompter);
     case "channels":

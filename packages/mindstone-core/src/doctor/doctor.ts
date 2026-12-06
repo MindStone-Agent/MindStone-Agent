@@ -60,10 +60,11 @@ export type MindStoneDoctorOptions = {
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
   embeddingProbe?: MindStoneDoctorEmbeddingProbe;
   /**
-   * A live test of `routing.backgroundDecisionModel` (#317 phase 2), made by the caller when learning
-   * is on: the CLI runs the Console's provider Test against exactly that model.
+   * A live check of `routing.backgroundDecisionModel` (#317 phase 2), made by the caller: whether the
+   * decision model is refused, whether it answers on /v1/systemone, and the writer. With no decision model
+   * set, `suggestion` names a tev1 tag the Ollama provider lists.
    */
-  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string } };
+  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string }; refused?: boolean; fix?: string; calibrated?: false; suggestion?: string; suggestionNeedsProvider?: boolean };
   /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
   containerMarkerPath?: string;
   /**
@@ -447,22 +448,31 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     check(checks, "info", "memory.embedding", "Embedding provider is unset", "fine until autoRecall is enabled");
   }
 
-  // Learning from conversations (#317 phase 2): on or off, the decision model, and whether it answers.
+  // Learning from conversations and the working note (#317 phase 2): on or off, the decision model, whether it
+  // is refused or answers on /v1/systemone, and its calibration state ("not calibrated" until one exists).
   const learning = memoryLearningSettings(config, paths);
-  if (!learning.on) {
-    check(checks, "info", "memory.learning", "Learning from conversations is off", learning.reason ?? "off");
+  const probe = options.learningProbe;
+  const calibration = `not calibrated`;
+  if (learning.refused) {
+    check(checks, "warn", "memory.learning", "Learning from conversations and the working note are off: the decision model is refused", `decision model ${learning.decisionModel}: ${learning.refused.reason}. Fix: ${learning.refused.fix}`);
+  } else if (!learning.on) {
+    const suggestion = probe?.suggestion
+      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion} to turn learning on${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}`
+      : "";
+    check(checks, "info", "memory.learning", "Learning from conversations is off", `${learning.reason ?? "off"}${suggestion}`);
   } else {
-    const probe = options.learningProbe;
     // The writer as the caller found it in Pi's registry (the probe), else as configured.
     const writer = probe?.writer?.detail ?? (learning.writerModel ? `writer ${learning.writerModel}` : "writer: the model each turn runs on");
     const writerBroken = probe?.writer?.ok === false;
     const where = (config?.routing?.mode ?? "placeholder") === "pi-session" ? "" : "; it runs on pi-session turns only, and routing.mode is not pi-session";
     if (!probe) {
-      check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${writer}${where}`);
+      check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${calibration}, ${writer}${where}`);
     } else if (probe.ok) {
-      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is reachable${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${writer}${where}`);
+      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} answers on /v1/systemone${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${calibration}, ${writer}${where}`);
+    } else if (probe.refused) {
+      check(checks, "warn", "memory.learning", "Learning from conversations is on, but the decision model is refused", `decision model ${learning.decisionModel} is refused: ${probe.error ?? "not a decision model"}. Learning and the working note stay off until it is fixed. Fix: ${probe.fix ?? "set routing.backgroundDecisionModel to a decision model on a local Ollama provider, or clear it"}; ${writer}`);
     } else {
-      check(checks, "warn", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is not reachable: ${probe.error ?? "no answer"}; turns are not learned from until it answers, ${writer}${where}`);
+      check(checks, "warn", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is not reachable: ${probe.error ?? "no answer"}${probe.fix ? ` (${probe.fix})` : ""}; turns are not learned from until it answers, ${calibration}, ${writer}${where}`);
     }
   }
 
