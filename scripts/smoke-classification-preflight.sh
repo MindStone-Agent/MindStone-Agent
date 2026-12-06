@@ -683,6 +683,7 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
     a = await turn("c-pi-unknown", [U(`pi route ${TOKEN}`)], { body: { model: "stub/m9" } });
     same(stubCalls().length, before + 1, "pi route: an unknown model's fallback to the default gets nothing");
     check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1"), `pi route: refused naming the model it would have reached: ${a.reply}`);
+    same(events().filter((event) => event.outcome === "refuse").at(-1).ruleId, "model_check", "pi route: stopped by the provider's last check (the runtime's guard is the next line)");
   } finally {
     fs.writeFileSync(file, original);
   }

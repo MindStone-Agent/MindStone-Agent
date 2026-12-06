@@ -281,8 +281,12 @@ const U = (content) => ({ role: "user", content });
   same(calls().at(-1).model, "m2", "control: the Confidential turn ran on the cleared model");
   let r = await title("c-title", [...conf, { role: "assistant", content: t.reply }]);
   same([r.status, calls().at(-1).model], [200, "m2"], "a title for a Confidential conversation is written by the cleared model");
-  // A fresh conversation id for the old messages: their level comes from the content index.
-  r = await title("c-fresh", [...conf, { role: "assistant", content: t.reply }]);
+  // A fresh conversation id for old messages: their level comes from the content index. The message
+  // holds nothing a detector finds; it is Confidential by the user's pick.
+  const picked = [U("the quarterly plan for the merger")];
+  const pickedTurn = await post("c-picked", { model: "mindstone/default", messages: picked, mindstone: { classification: "confidential" } });
+  same(calls().at(-1).model, "m2", "control: the picked-Confidential turn ran on the cleared model");
+  r = await title("c-fresh", [...picked, { role: "assistant", content: pickedTurn.body.choices?.[0]?.message?.content ?? "" }]);
   same([r.status, calls().at(-1).model], [200, "m2"], "a fresh conversation id for old messages still gets their level");
   const before = calls().length;
   r = await title("c-secret", [U(`deploy with ${TOKEN} today please`)]);
