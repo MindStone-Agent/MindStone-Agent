@@ -1,4 +1,5 @@
 import { webToolsSettings } from "../tools/web-config.js";
+import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -457,6 +458,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         else check(checks, "info", "tools.web.search.live", "The web search provider wasn't asked here", "The Console's doctor (GET /admin/doctor) asks it, with the stored key");
       }
     }
+  }
+  // kb_search (#342 item 7): the knowledge bases a turn's recall would use, searched on purpose.
+  if (!kbSearchSettings(config).enabled) {
+    check(checks, "info", "tools.kbSearch", "kb_search is off", "tools.kbSearch.enabled is false: no turn gets kb_search");
+  } else if (config?.knowledgebases?.recall?.enabled === false) {
+    check(checks, "info", "tools.kbSearch", "kb_search has nothing to search", "knowledgebases.recall.enabled is false, and kb_search searches only the knowledge bases recall would use");
+  } else {
+    check(checks, "pass", "tools.kbSearch", "kb_search is on", "Offered on pi-session owner and tenant turns that have an indexed knowledge base to search (not with routing.pi.noExtensions)");
   }
   if (isAutoRecallEnabled(config) && !memory?.embeddingProvider && deterministicMemorySources === 0) {
     check(checks, "warn", "memory.embedding", "Auto-recall has an embedding provider", "memory.autoRecall is on (the default) but memory.embeddingProvider is unset");

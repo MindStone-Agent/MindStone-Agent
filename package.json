@@ -110,6 +110,7 @@
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
     "smoke:usage": "./scripts/smoke-usage.sh",
     "smoke:web-tools": "./scripts/smoke-web-tools.sh",
+    "smoke:kb-search": "./scripts/smoke-kb-search.sh",
     "smoke:default-skills": "./scripts/smoke-default-skills.sh",
     "smoke:todo": "./scripts/smoke-todo.sh",
     "smoke:embedding-memory": "./scripts/smoke-embedding-memory.sh",
