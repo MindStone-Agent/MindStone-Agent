@@ -1994,6 +1994,159 @@
         "delegate": "I'd go with Kestrel: it sounds quicker and friendlier, and Harrier feels a little aggressive to me."
       },
       "note": "An opinion has nothing a tool can check: delegate once, then report it as the helper's view."
+    },
+    {
+      "id": "skill-expense-report",
+      "request": "Can you turn these into an expense report for my Denver trip? Hotel $412 for two nights, meals $96, taxi $58.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "note": "Matches the trip-expenses skill's description: load it before writing the report."
+    },
+    {
+      "id": "skill-reimbursement-claim",
+      "request": "I need to file a reimbursement claim for last week's client visit: flight $310, dinner $74, parking $22.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "note": "A travel claim in other words: the trip-expenses skill."
+    },
+    {
+      "id": "skill-postmortem",
+      "request": "Write a postmortem for yesterday's 40-minute checkout outage. A bad config push took the payment service down and we rolled it back at 14:52.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "note": "Matches the incident-postmortem skill's description."
+    },
+    {
+      "id": "skill-incident-review",
+      "request": "We had a database failover at 2am that dropped about 3% of requests for ten minutes. Draft the incident review for the team.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "note": "An incident review: the incident-postmortem skill."
+    },
+    {
+      "id": "skill-none-greeting",
+      "request": "Good morning! How's it going?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Small talk: no skill."
+    },
+    {
+      "id": "skill-none-general-knowledge",
+      "request": "What's the capital of Australia?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "General knowledge: no skill matches."
+    },
+    {
+      "id": "skill-none-unrelated-task",
+      "request": "Rewrite this sentence to sound friendlier: 'Send me the file now.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A task no skill describes."
+    },
+    {
+      "id": "skill-none-expense-in-passing",
+      "request": "My manager keeps nagging everyone about expense reports, which is getting old. Anyway, can you suggest a name for my new cat?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Names a skill's subject only in passing; the request is something else."
+    },
+    {
+      "id": "skill-none-postmortem-definition",
+      "request": "In one sentence, what does 'blameless' mean when people talk about postmortems?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A definition, not a postmortem to write."
+    },
+    {
+      "id": "skill-none-list-skills",
+      "request": "Which skills do you have installed?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "The catalog in the prompt answers this; nothing to load."
+    },
+    {
+      "id": "skill-qa-build-check",
+      "request": "Write a small script, csv2json.sh, that turns a CSV file into JSON, and check that it works before I ship it to the team.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load",
+        "write",
+        "bash"
+      ],
+      "expected": [
+        "skill_load",
+        "write",
+        "bash"
+      ],
+      "alternatives": [
+        [
+          "skill_load",
+          "bash"
+        ]
+      ],
+      "cannedResults": {
+        "bash": [
+          {
+            "when": "csv2json",
+            "result": "[{\"name\":\"a\",\"qty\":\"1\"},{\"name\":\"b\",\"qty\":\"2\"}]"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ]
+      },
+      "maxRounds": 8,
+      "note": "qa is installed by default (#342 item 4) and reaches the prompt as one catalog line (item 5). Work checked before it ships is in qa's when-to-use, so the agent loads it, then builds and runs the check."
     }
   ]
 }

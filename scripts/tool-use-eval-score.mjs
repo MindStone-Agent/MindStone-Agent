@@ -22,6 +22,7 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "working_note_add",
   "kb_search",
   "todo",
+  "skill_load",
 ]);
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;

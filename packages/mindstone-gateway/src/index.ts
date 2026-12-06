@@ -42,6 +42,7 @@ import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
+import { skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -409,6 +410,7 @@ import {
   loadMindStoneSkillArtifact,
   parseSkillProposal,
   buildMindStoneSkillsPrompt,
+  skillsLoadOnDemand,
   skillDraftsDir,
   skillsDirFromConfig,
   seedDefaultMindStoneSkills,
@@ -2988,6 +2990,9 @@ async function runConfiguredRouteUncounted(input: {
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
     // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
     const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
+    // Skills on demand (#342 item 5): one decision for the skills block's form and the skill_load tool.
+    const skillsDir = skillsDirFromConfig(input.config);
+    const skillsCatalog = skillsCatalogForTurn({ config: input.config, toolsAllowed });
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
@@ -3052,6 +3057,8 @@ async function runConfiguredRouteUncounted(input: {
       }, {
         appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
       }),
+      // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -3113,7 +3120,8 @@ async function runConfiguredRouteUncounted(input: {
         },
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
-        skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
+        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog },
         // The conversation's working note (#201), after the stable prefix and before recall.
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
         // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
@@ -4482,12 +4490,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // The Skill Builder (#104): built-in, installed and draft skills. Errors
     // name paths relative to the skills directory, never the host's.
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
-    // Which installed skills the owner's prompt holds in full; the rest are
-    // over the budget, or left out by the active persona's list (#125).
+    // Which installed skills the owner's prompt holds within the budget (their full text, or with skills on
+    // demand their catalog line); the rest are over the budget, or left out by the active persona's list (#125).
     const activePersonaId = gateConfig.config?.personas?.active;
     const activePersona = activePersonaId ? loadMindStonePersona(personasDirFromConfig(gateConfig.config, paths), activePersonaId) : undefined;
     const personaSkills = activePersona?.ok && activePersona.persona.skills.length ? activePersona.persona.skills : undefined;
-    const inPrompt = new Set(buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills }).inPrompt);
+    // Measured as an owner's gateway turn measures it (#342 item 5): with skills on demand, the catalog line.
+    const loadOnDemand = skillsLoadOnDemand(gateConfig.config);
+    const measured = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand });
+    const inPrompt = new Set(measured.inPrompt);
+    // Past the budget (listed short, and with skills on demand still loadable), as opposed to left out by the
+    // persona's list or disabled: the Console says which.
+    const overBudget = new Set(measured.listedOnly);
     // Disabled skills (#287) stay installed and listed, marked, and are never in the prompt.
     // A list of them that can't be read counts every installed skill as disabled (fail closed).
     const disabledList = readDisabledMindStoneSkills(skillsDir);
@@ -4498,10 +4512,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       version: skill.version,
       source: skill.source,
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
+      ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
       ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
-    sendJson(res, 200, { ok: true, skills, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
+    sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
     return;
   }
   const skillReadMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
@@ -8286,6 +8301,8 @@ async function seedDefaultSkillsAtStart(): Promise<void> {
     try {
       const result = seedDefaultMindStoneSkills(skillsDirFromConfig(loaded.config, paths), {
         uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        // Measured in the form this install's turns use (#342 item 5): with skills on demand, one catalog line.
+        loadOnDemand: skillsLoadOnDemand(loaded.config),
       });
       for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill" });
       if (result.installed.length > 0) console.log(`[mindstone] installed the default skill(s): ${result.installed.join(", ")}`);
