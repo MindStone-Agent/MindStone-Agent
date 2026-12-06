@@ -138,6 +138,30 @@ export function judgeTarget(rawHost, port, kind, list) {
   return { host, port };
 }
 
+/**
+ * The gateway's own web fetches (#342, `web_fetch`): the same rules as the sandbox's, run in the
+ * gateway process with this module imported there, never through this proxy. The difference is the
+ * list: any public name (`fetchAllow` null), or only the names on the admin's `tools.web.fetchAllow`
+ * (a parsed allow-list). Local and internal names (LOCAL_SUFFIXES) are refused either way, and the
+ * port must be the scheme's own (80 for http, 443 for https). Returns `{ host, port }` or `{ refused }`.
+ * The sandbox's path (`judgeTarget`) never calls this, and this never reads the sandbox's list.
+ */
+export function judgeGatewayTarget(rawHost, port, scheme, fetchAllow) {
+  const wantPort = scheme === "https" ? TUNNEL_PORT : scheme === "http" ? HTTP_PORT : undefined;
+  if (wantPort === undefined) return { refused: `${String(scheme).slice(0, 20)} is not allowed (http and https only)` };
+  if (port !== wantPort) return { refused: `port ${port} is not allowed (${scheme} goes to port ${wantPort})` };
+  const host = normalHost(rawHost);
+  if (!host) return { refused: `${shownTarget(rawHost)} is not a public domain name (addresses, single names and local names are never fetched)` };
+  if (!proposable(host)) return { refused: `${host} names a local or internal network, which is never fetched` };
+  if (fetchAllow && !hostAllowed(host, fetchAllow)) return { refused: `${host} is not on the admin's list of sites the agent may fetch (tools.web.fetchAllow)` };
+  return { host, port };
+}
+
+/** A name's addresses as the proxy resolves them: the name made absolute, every address, as answered. */
+export function resolveAddresses(name) {
+  return lookup(`${name}.`, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address));
+}
+
 /** A refused target as the refusal and the log show it: itself if it is an address or name-like, else "the target". */
 export function shownTarget(raw) {
   const text = String(raw ?? "");
@@ -196,7 +220,7 @@ export function parseUpstream(raw) {
   return { host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 80) };
 }
 
-export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = (name) => lookup(`${name}.`, { all: true, verbatim: true }).then((rows) => rows.map((row) => row.address)), connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256, upstreamNames = false } = {}) {
+export function startProxy({ port = 3128, host = "0.0.0.0", allowFile, upstream, resolve = resolveAddresses, connectTimeoutMs = 15_000, idleMs = 120_000, maxConnections = 256, upstreamNames = false } = {}) {
   const readAllowList = makeAllowListReader(allowFile);
   // Open requests of both kinds (tunnels and plain HTTP), counted from the moment one is taken on,
   // before any await, so a burst can't all pass the check while their lookups are pending.

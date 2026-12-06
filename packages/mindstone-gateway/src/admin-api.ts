@@ -407,6 +407,7 @@ export const EDITABLE_SECTIONS = [
   "sandbox",
   "session",
   "skills",
+  "tools",
   "usage",
   "workflows",
   "workspace",
@@ -519,6 +520,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Implicit learning (#317): the background decisions, opt-in and off when absent. Off is free; turning it on
   // needs the permission (it sends the owner's turns to the decision model in the background).
   { pattern: "memory.implicitLearning.enabled", value: optInOffOrUnchanged },
+  // The web tools (#342): the Console's switch turns them off freely; on again, other audiences, the
+  // provider, the list and the level are default-deny (advanced).
+  { pattern: "tools.web.enabled", value: optInOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

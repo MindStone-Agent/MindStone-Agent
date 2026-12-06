@@ -33,6 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
+import { webToolsForTurn } from "./web-tools.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
@@ -2808,6 +2809,25 @@ async function runConfiguredRouteUncounted(input: {
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
+      // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
+      ...webToolsForTurn({
+        config: input.config,
+        audience: input.audience,
+        scope: input.scope,
+        ...(classified ? { classified } : {}),
+        sessionKey: input.sessionKey,
+        surface: classificationSurface,
+        runId: run.id,
+        readSecret: (name) => {
+          // Read at call time with the same guards as a provider key: the config may have changed since.
+          const paths = runtimePathsFromEnv();
+          const configPath = resolveConfigPath(process.env, paths);
+          const loaded = loadMindStoneConfig(configPath);
+          if (loaded.error) return { error: "the config can't be read" };
+          const read = readProviderSecret(name, loaded.config, configPath, paths);
+          return "error" in read ? { error: String(read.error) } : { value: read.value };
+        },
+      }),
     ];
     const { route, streamEvents } = await runGatewayRunner({
       runner,

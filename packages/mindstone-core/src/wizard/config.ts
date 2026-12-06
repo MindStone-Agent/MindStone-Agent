@@ -6,6 +6,7 @@ import { isInitializerPlaceholderIdentity, synthesizeMindStoneIdentityActivation
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { DECISION_MODEL_LARGER, DECISION_MODEL_SUGGESTED, suggestedDecisionTag } from "../decision/model.js";
 import { usageConfigIssues } from "../usage/prices.js";
+import { webToolsConfigIssues } from "../tools/web-config.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
   GatewayAuthConfig,
@@ -251,6 +252,9 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
 
   // The usage price table and retention (#323).
   issues.push(...usageConfigIssues(config.usage));
+
+  // The web tools (#342 item 2).
+  issues.push(...webToolsConfigIssues(config.tools));
 
   const context = resolveContextManagementPolicy(config.contextManagement);
   if (context.mode === "sliding_window" && context.floorPercent >= context.ceilingPercent) {

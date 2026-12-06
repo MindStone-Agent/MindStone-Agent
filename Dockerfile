@@ -10,6 +10,8 @@ COPY vendor/pi ./vendor/pi
 COPY scripts ./scripts
 COPY docs ./docs
 COPY packages ./packages
+# The egress proxy's rules, which the gateway's web_fetch imports (#342): one module for both.
+COPY sandbox/egress/proxy.mjs ./sandbox/egress/proxy.mjs
 COPY README.md TASK_STATUS.md package.json package-lock.json tsconfig.json tsconfig.base.json .gitignore ./
 
 ENV PI_CODING_AGENT_DIR=/home/node/.pi/agent \
