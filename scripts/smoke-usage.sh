@@ -107,7 +107,7 @@ for (const source of ["https://user:pass@example.com/pricing", "https://example.
     // An s after the credential that does not end its word (review 6), and the start rule on each word.
     "tokensig", "jwtsig", "apikeysig", "pwdsalt", "tokensha256", "webhooksecretsha256", "sessionidsalt", "tokensize", "passwords", "passwds", "passphrases", "my_passwords", "jwtlegacy", "secret_keynote_x",
     // Split or plural, whatever follows (review 7): a credential is refused however the name is split.
-    "passWords", "pass_words", "passPhrases", "pass_phrases", "pass_wds", "PassWordsHash", "passWdsSalt", "session_id_legacy", "SessionIdLegacy", "session_id_len", "sessionid_le", "access_tokens", "api_keys", "clientsecrets", "my_passWords", "client_tokens2", "AccessTokens", "maxtokens_secret", "tokenizer_key_api_key"].map((name) => `https://example.com/p?${name}=v`)]) {
+    "passWords", "pass_words", "passPhrases", "pass_phrases", "pass_wds", "PassWordsHash", "passWdsSalt", "session_id_legacy", "SessionIdLegacy", "session_id_len", "sessionid_le", "access_tokens", "api_keys", "clientsecrets", "my_passWords", "client_tokens2", "AccessTokens", "accesstokens", "jwtidle", "max_tokens_token", "maxtokens_secret", "tokenizer_key_api_key"].map((name) => `https://example.com/p?${name}=v`)]) {
   if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
 }
 // Ordinary citations whose parameter names merely contain a credential word are accepted.
