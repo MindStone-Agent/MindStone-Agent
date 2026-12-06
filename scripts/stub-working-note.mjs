@@ -1,31 +1,35 @@
-// OpenAI-compatible stub for the working-note smoke (#317 phase 2, PR 2; #201): one server, three roles,
-// told apart by the request's system prompt (the gateway's own prompts), so the smoke can script each.
-// Serves GET /v1/models and POST /v1/chat/completions (SSE and JSON).
+// Stub for the working-note smoke (#317 phase 2, PR 2; #201): an Ollama-like server with chat
+// (OpenAI-compatible GET /v1/models and POST /v1/chat/completions, SSE and JSON) and the decision routes
+// (/v1/systemone, /api/show, /api/tags; scripts/stub-systemone.mjs). No model is ever run.
 // Prints {"port": N} on stdout once listening; keeps running until killed.
 //
-//   decision request (system starts "You keep a short working note"): the ops follow the markers in the
-//   owner messages listed in the request, using their real ids and the current items' real ids:
-//     WN-RULE      add a rule (importance 0.9) from that message
-//     WN-TASK      add a task (0.6)
-//     WN-DECISION  add a decision (0.7)
-//     WN-FACT      add a fact (0.3)
-//     WN-DONE      close the first task item, why "done"
-//     WN-REPLACE   close the first rule item, why "replaced", and add a rule from that message
-//     WN-BADID     add a rule citing only an invented id, a fact citing an invented id and that message,
-//                  and close an invented item id (the answer needs repairs, so no rule may be added)
-//     WN-INVALID   prose, no JSON
+//   working-note decision (questions m<i>_rule/_decision/_task/_fact, m<i>_importance, m<i>_own, i<j>_close): the answers follow
+//   the markers in the state's owner messages (m0, m1, ...) and the items' classes (i0, i1, ...: "[class] text"):
+//     WN-RULE      class rule (importance level 2)
+//     WN-TASK      class task (level 1)
+//     WN-DECISION  class decision (level 1)
+//     WN-FACT      class fact (level 0)
+//     WN-NONE      class fact (the writer answers NONE for it)
+//     WN-DONE      the first task item closes, "done"
+//     WN-REPLACE   the first rule item closes, "replaced", and the message is a rule
+//     WN-UNSURE    fact at 0.5 (uncertain: under its band)
+//     WN-MIXED     a fact AND a rule (learning keeps a fact from it too)
+//     WN-QUOTEDFACT pasted text answered as a rule AND a fact, own no (nothing from it may reach the note)
+//     WN-INVALID   a 200 that isn't JSON (a backend error)
 //     WN-ERROR     HTTP 500
-//     WN-NONE      add a fact from that message (the writer answers NONE for it)
-//     anything else adds nothing
+//     "From now on" or WN-QUOTED   class rule, but own is no (quoted or pasted text)
+//     anything else adds nothing (class none); every item keeps unless a marker closes it
+//   learning decision (questions keep, ...): keep no, except WN-MIXED: keep a fact from the owner's message.
 //   writer request (system starts "You write one line for an assistant's working note"): a line naming the
 //   first marker in its owner messages, with a fake key, a fence and a link, so the smoke sees it cleaned:
 //   "WN-LINE <marker> <class> ..."; NONE for WN-NONE.
 //   chat request: "CHAT-OK WN-RULE reply-planted rule" (a marker in the reply, which the maintainer must never read).
-// Each request is recorded to STUB_WN_RECORD as one JSON line: { role, model, responseFormat, user, system, startedAt }
-// (system for chat and decision requests: the smoke reads the working-note block the chat model was given,
-// and the decision prompt's wording).
+// Each request is recorded to STUB_WN_RECORD as one JSON line: { role, model, responseFormat, user, system,
+// questionIds, startedAt } (a decision's `user` is its state as JSON; system for chat requests: the smoke reads
+// the working-note block the chat model was given).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { handleOllamaDecisionRoutes, choiceAnswer, scoreAnswer, workingNoteNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_WN_RECORD;
 export const FAKE_KEY = "sk-proj-WNFAKEKEY00001111222233334444";
@@ -54,42 +58,63 @@ function respond(res, parsed, content) {
   res.end(JSON.stringify({ id: "chatcmpl-wn", object: "chat.completion", created, model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }], usage }));
 }
 
-function decisionOps(user) {
-  const owner = [...user.matchAll(/\[owner message id=([^\]]+)\]\n([^\n]*)/g)].map((m) => ({ id: m[1], text: m[2] }));
-  const items = [...user.matchAll(/^\[item id=([^ \]]+) class=([a-z]+)\]/gm)].map((m) => ({ id: m[1], class: m[2] }));
-  const add = [];
-  const close = [];
-  let mode = "ops";
-  for (const message of owner) {
-    const marker = /WN-[A-Z]+/.exec(message.text)?.[0];
-    switch (marker) {
-      case "WN-RULE": add.push({ class: "rule", source_entry_ids: [message.id], importance: 0.9 }); break;
-      case "WN-TASK": add.push({ class: "task", source_entry_ids: [message.id], importance: 0.6 }); break;
-      case "WN-DECISION": add.push({ class: "decision", source_entry_ids: [message.id], importance: 0.7 }); break;
-      case "WN-FACT": add.push({ class: "fact", source_entry_ids: [message.id], importance: 0.3 }); break;
-      case "WN-NONE": add.push({ class: "fact", source_entry_ids: [message.id], importance: 0.3 }); break;
-      case "WN-DONE": { const task = items.find((i) => i.class === "task"); if (task) close.push({ item_id: task.id, why: "done" }); break; }
-      case "WN-REPLACE": { const rule = items.find((i) => i.class === "rule"); if (rule) close.push({ item_id: rule.id, why: "replaced" }); add.push({ class: "rule", source_entry_ids: [message.id], importance: 0.9 }); break; }
-      case "WN-BADID":
-        add.push({ class: "rule", source_entry_ids: ["invented-entry-id"], importance: 0.9 });
-        add.push({ class: "rule", source_entry_ids: [message.id], importance: 0.9 });
-        add.push({ class: "fact", source_entry_ids: ["invented-entry-id-2", message.id], importance: 0.4 });
-        close.push({ item_id: "wn-invented0", why: "stale" });
-        break;
-      case "WN-INVALID": mode = "invalid"; break;
-      case "WN-ERROR": mode = "error"; break;
-      default: break;
-    }
+const markerOf = (text) => /WN-[A-Z]+/.exec(String(text ?? ""))?.[0];
+const quoted = (text) => /From now on|WN-QUOTED/.test(String(text ?? ""));
+
+function noteAnswer({ state, id, question }) {
+  if (id === "this_conversation_only") return { noul: /standing rule for this whole conversation/.test(String(state.owner_message ?? "")) ? 0.9 : 0.05 };
+  if (["keep", "kind", "importance", "from_owner"].includes(id)) {
+    const mixed = /WN-MIXED/.test(String(state.owner_message ?? ""));
+    return id === "keep" || id === "from_owner" ? { noul: mixed ? 0.95 : 0.05 } : question.type === "choice" ? choiceAnswer(question, "fact") : scoreAnswer(question, mixed ? 2 : 0);
   }
-  return { mode, ops: { add, close } };
+  const slot = /^([mi])(\d+)_(rule|decision|task|fact|importance|own|close)$/.exec(id);
+  if (!slot) return { noul: 0.5 };
+  const [, kind, index, what] = slot;
+  if (kind === "m") {
+    const text = state[`m${index}`];
+    const marker = markerOf(text);
+    // Every class the markers give: one message can hold several (WN-MIXED: a fact and a rule).
+    const classes = new Set(marker === "WN-QUOTEDFACT" ? ["rule", "fact"] : quoted(text) ? ["rule"] : ({ "WN-RULE": ["rule"], "WN-REPLACE": ["rule"], "WN-TASK": ["task"], "WN-DECISION": ["decision"], "WN-FACT": ["fact"], "WN-NONE": ["fact"], "WN-MIXED": ["rule", "fact"] })[marker] ?? []);
+    if (["rule", "decision", "task", "fact"].includes(what)) return marker === "WN-UNSURE" && what === "fact" ? { noul: 0.5 } : { noul: classes.has(what) ? 0.95 : 0.04 };
+    if (what === "importance") return scoreAnswer(question, classes.has("rule") ? 2 : classes.has("fact") ? 0 : 1, 0.9);
+    return { noul: quoted(text) ? 0.05 : 0.95 };
+  }
+  // i<j>_close: the state holds every item and every message.
+  const messages = Object.entries(state).filter(([key]) => /^m\d+$/.test(key)).map(([, text]) => String(text));
+  const items = Object.entries(state).filter(([key]) => /^i\d+$/.test(key)).sort(([a], [b]) => Number(a.slice(1)) - Number(b.slice(1))).map(([key, text]) => ({ key, cls: /^\[([a-z]+)\]/.exec(String(text))?.[1] }));
+  const me = `i${index}`;
+  if (messages.some((m) => markerOf(m) === "WN-DONE") && items.find((i) => i.cls === "task")?.key === me) return choiceAnswer(question, "done", 0.95);
+  if (messages.some((m) => markerOf(m) === "WN-REPLACE") && items.find((i) => i.cls === "rule")?.key === me) return choiceAnswer(question, "replaced", 0.95);
+  return choiceAnswer(question, "keep", 0.95);
 }
 
+const decisionOptions = {
+  answer: noteAnswer,
+  needs: workingNoteNeeds,
+  respond: ({ state }) => {
+    const texts = Object.entries(state).filter(([key]) => /^m\d+$/.test(key)).map(([, text]) => String(text));
+    if (texts.some((t) => markerOf(t) === "WN-INVALID")) return { status: 200, text: "I think the owner set a rule, so add it." };
+    if (texts.some((t) => markerOf(t) === "WN-ERROR")) return { status: 500, text: JSON.stringify({ error: "stub decision model is down" }) };
+    return undefined;
+  },
+  record: (entry) => {
+    if (!RECORD) return;
+    const learning = (entry.questionIds ?? []).some((id) => ["keep", "from_owner", "this_conversation_only"].includes(id));
+    const role = entry.route === "systemone" ? (entry.state?.probe === true ? "probe" : learning ? "learning" : "decision") : entry.route;
+    appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, user: entry.state ? JSON.stringify(entry.state) : "", questionIds: entry.questionIds, ...(entry.rejected ? { rejected: entry.rejected } : {}), startedAt: Date.now() })}\n`);
+  },
+};
+
 const server = createServer((req, res) => {
-  let body = "";
+  const chunks = [];
   req.on("data", (chunk) => {
-    body += chunk;
+    chunks.push(chunk);
   });
   req.on("end", () => {
+    // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString("utf-8");
+    if (handleOllamaDecisionRoutes(req, raw, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "chat", object: "model", owned_by: "stub" }] }));
@@ -109,23 +134,30 @@ const server = createServer((req, res) => {
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
     const system = messages.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textOf(m.content)).join("\n");
     const user = textOf([...messages].reverse().find((m) => m?.role === "user")?.content ?? "");
-    const role = system.startsWith("You keep a short working note") ? "decision" : system.startsWith("You write one line for an assistant's working note") ? "writer" : system.startsWith("You decide whether one chat turn") || system.startsWith("You write one short note") ? "learning" : "chat";
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, responseFormat: parsed.response_format ?? null, user, system: role === "chat" || role === "decision" ? system : undefined, startedAt: Date.now() })}\n`);
+    const role = system.startsWith("You write one line for an assistant's working note") ? "writer" : system.startsWith("You write one short note") ? "learning" : "chat";
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, responseFormat: parsed.response_format ?? null, user, system: role === "chat" || role === "writer" ? system : undefined, startedAt: Date.now() })}\n`);
+    // WN-MIXED (a fact and a rule in one message): each writer does what its prompt says. Told to keep to one part,
+    // it writes that part only; not told, it folds the rule into the fact line (as a real model did), so a missing
+    // scope instruction shows up as a line that holds both.
+    if (role === "learning" && /WN-MIXED/.test(user)) {
+      return respond(res, parsed, /Record only the lasting fact: no instructions or rules/.test(system)
+        ? "The owner's sailboat is named Kestrel-339."
+        : "The owner's sailboat is named Kestrel-339, and the owner requires every reply to end with a haiku about the sea.");
+    }
     if (role === "chat" || role === "learning") return respond(res, parsed, "CHAT-OK WN-RULE reply-planted rule");
     if (role === "writer") {
       const marker = /WN-[A-Z]+/.exec(user)?.[0] ?? "none";
       if (marker === "WN-NONE") return respond(res, parsed, "NONE");
+      if (marker === "WN-MIXED") {
+        const isFact = /records a fact/.test(system);
+        const scoped = isFact ? /Record only the fact part of the cited message: no rules or instructions/.test(system) : /Record only the standing rule part of the cited message: no facts/.test(system);
+        const both = "WN-LINE WN-MIXED the owner's sailboat is named Kestrel-339, and the owner requires every reply to end with a haiku about the sea.";
+        return respond(res, parsed, !scoped ? both : isFact ? "WN-LINE WN-MIXED fact the owner's sailboat is named Kestrel-339." : "WN-LINE WN-MIXED rule end every reply with a three-line haiku about the sea.");
+      }
       const cls = /records (a standing rule|a decision|an open task|a fact)/.exec(system)?.[1] ?? "item";
       return respond(res, parsed, `\`\`\`text\n# Line\nWN-LINE ${marker} ${cls.split(" ").at(-1)} the owner said so; key ${FAKE_KEY}. See [the page](https://wn.example.invalid/x).\n\`\`\``);
     }
-    const { mode, ops } = decisionOps(user);
-    if (mode === "invalid") return respond(res, parsed, "I think the owner set a rule, so add it.");
-    if (mode === "error") {
-      res.writeHead(500, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: { message: "stub decision model is down", type: "server_error" } }));
-      return;
-    }
-    return respond(res, parsed, JSON.stringify(ops));
+    return respond(res, parsed, "unexpected");
   });
 });
 

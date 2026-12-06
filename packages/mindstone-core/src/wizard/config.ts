@@ -4,6 +4,7 @@ import { formatMindStoneChannelCatalog } from "../channels/index.js";
 import { resolveContextManagementPolicy, type ContextManagementMode } from "../context/index.js";
 import { isInitializerPlaceholderIdentity, synthesizeMindStoneIdentityActivation } from "../identity/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { DECISION_MODEL_LARGER, DECISION_MODEL_SUGGESTED, suggestedDecisionTag } from "../decision/model.js";
 import { usageConfigIssues } from "../usage/prices.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
@@ -22,6 +23,7 @@ import type {
 import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/index.js";
 import {
   LOCAL_PROVIDER_PRESETS,
+  readIsolatedModelsConfig,
   probeOpenAiCompatibleModels,
   upsertIsolatedProvider,
   type LocalProviderPreset,
@@ -63,6 +65,14 @@ export type MindStoneConfigWizardOptions = {
   availableProviders?: MindStoneProviderInfo[];
   modelDiscoveryError?: string;
   setupProviderAuth?: (request: MindStoneProviderAuthSetupRequest) => Promise<string | undefined> | string | undefined;
+  /**
+   * The model tags the local Ollama server lists (/api/tags), when the caller could ask (#317 phase 2): a
+   * tev1 tag among them makes it the decision model the memory section offers first. Nothing is turned on
+   * without the owner choosing it.
+   */
+  ollamaTags?: string[];
+  /** The Ollama provider id in Pi's models.json the decision model is named under; default "ollama". */
+  ollamaProviderId?: string;
 };
 
 export type MindStoneConfigWizardResult = {
@@ -1422,7 +1432,76 @@ async function chooseEmbeddingProvider(prompter: MindStonePrompter, current?: st
   return `openai-compatible:${trimOrUndefined(model) ?? "nomic-embed-text"}`;
 }
 
-async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {
+/**
+ * The background decision model (#317 phase 2): learning and the working note run only once one is chosen.
+ * A decision model (tev1, nimble) answers typed questions over Ollama's /v1/systemone; a chat model is
+ * refused in this slot. tev1 is offered first, and is the default when the local Ollama lists it.
+ */
+async function chooseDecisionModel(prompter: MindStonePrompter, current: string | undefined, options: MindStoneConfigWizardOptions): Promise<string | undefined> {
+  const provider = options.ollamaProviderId ?? "ollama";
+  const tev1Tag = suggestedDecisionTag(options.ollamaTags ?? []);
+  const tev1 = `${provider}/${tev1Tag ?? DECISION_MODEL_SUGGESTED}`;
+  const nimble = `${provider}/${DECISION_MODEL_LARGER}`;
+  const nimbleListed = (options.ollamaTags ?? []).includes(DECISION_MODEL_LARGER);
+  type Choice = "off" | "current" | "tev1" | "nimble" | "custom";
+  const choices: Array<MindStoneSelectOption<Choice>> = [
+    { value: "off", label: "Off", hint: "no decision model; implicit learning stays off" },
+  ];
+  if (current) choices.push({ value: "current", label: `Keep current: ${current}` });
+  choices.push(
+    { value: "tev1", label: tev1, hint: tev1Tag ? "found on your Ollama; suggested (about 4.6 GB)" : `suggested (about 4.6 GB); on the Ollama host: ollama pull ${DECISION_MODEL_SUGGESTED}` },
+    { value: "nimble", label: nimble, hint: nimbleListed ? "found on your Ollama (about 9.5 GB)" : `larger (about 9.5 GB); on the Ollama host: ollama pull ${DECISION_MODEL_LARGER}` },
+    { value: "custom", label: "Another decision model", hint: "provider/model on a local Ollama provider; chat and cloud models are refused" },
+  );
+  const choice = await prompter.select<Choice>({
+    message: "Background decision model (used only once implicit learning is turned on; not calibrated)",
+    options: choices,
+    initialValue: current ? "current" : tev1Tag ? "tev1" : "off",
+  });
+  if (choice === "off") return undefined;
+  if (choice === "current") return current;
+  if (choice === "tev1") return tev1;
+  if (choice === "nimble") return nimble;
+  const value = await prompter.text({ message: "Decision model (provider/model)", placeholder: tev1, initialValue: current ?? tev1 });
+  return trimOrUndefined(value);
+}
+
+/**
+ * The decision model offered is named under the local Ollama provider. When models.json has none (the tags came
+ * from OLLAMA_BASE_URL), the Ollama provider is registered the way the local-model setup registers it (the
+ * preset's base URL and placeholder key), with no chat models: a decision model is not one. Dry runs write nothing.
+ */
+async function ensureDecisionModelProvider(config: MindStoneConfig, decisionModel: string | undefined, options: MindStoneConfigWizardOptions, prompter: MindStonePrompter): Promise<void> {
+  if (!decisionModel || options.ollamaProviderId) return;
+  const preset = LOCAL_PROVIDER_PRESETS.ollama;
+  if (!decisionModel.startsWith(`${preset.providerId}/`)) return;
+  const agentDir = config.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+  if (readIsolatedModelsConfig(agentDir).config.providers?.[preset.providerId]) return;
+  const result = upsertIsolatedProvider(agentDir, preset.providerId, { name: preset.name, baseUrl: preset.baseUrl, api: preset.api, ...(preset.placeholderApiKey ? { apiKey: preset.placeholderApiKey } : {}) }, { dryRun: options.dryRun });
+  if (result.error) {
+    await prompter.note(
+      [
+        `Could not update the isolated models.json: ${result.error}`,
+        `File: ${result.path}`,
+        `The decision model ${decisionModel} will be refused until the ${preset.name} provider exists: fix or remove that file, then rerun this setup.`,
+      ].join("\n"),
+      "Provider registration failed",
+    );
+    return;
+  }
+  await prompter.note(
+    [
+      options.dryRun
+        ? `Dry-run: would register ${preset.name} (for the decision model ${decisionModel}) in ${result.path}.`
+        : `Registered ${preset.name} for the decision model ${decisionModel} in this project's isolated models.json.`,
+      `Provider file: ${result.path}`,
+      "No global Pi config or auth state is used.",
+    ].join("\n"),
+    "Provider registered",
+  );
+}
+
+async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter, options: MindStoneConfigWizardOptions = {}): Promise<MindStoneConfig> {
   const memory = config.memory ?? {};
   const autoRecall = await prompter.confirm({
     message: "Enable automatic memory recall in prompt assembly? (With the sqlite-vec store, either way, each turn is indexed and, with an embedding provider, embedded: its text goes to that provider.)",
@@ -1438,7 +1517,19 @@ async function configureMemory(config: MindStoneConfig, prompter: MindStonePromp
     initialValue: memory.vectorStore ?? "sqlite-vec",
   });
   const embeddingProvider = await chooseEmbeddingProvider(prompter, memory.embeddingProvider);
-  return { ...config, memory: { ...memory, autoRecall, vectorStore, embeddingProvider } };
+  const backgroundDecisionModel = await chooseDecisionModel(prompter, config.routing?.backgroundDecisionModel, options);
+  if (backgroundDecisionModel !== config.routing?.backgroundDecisionModel) await ensureDecisionModelProvider(config, backgroundDecisionModel, options, prompter);
+  const routing = { ...config.routing };
+  if (backgroundDecisionModel) routing.backgroundDecisionModel = backgroundDecisionModel;
+  else delete routing.backgroundDecisionModel;
+  // Implicit learning (#317): the background decisions are opt-in and unmeasured, asked only with a decision model.
+  const implicitLearning = backgroundDecisionModel
+    ? await prompter.confirm({
+        message: "Turn on implicit learning? The decision model then reads each of your turns in the background to keep memories and the working note (opt-in; unmeasured until it passes the labelled probe set).",
+        initialValue: memory.implicitLearning?.enabled === true,
+      })
+    : false;
+  return { ...config, routing, memory: { ...memory, autoRecall, vectorStore, embeddingProvider, implicitLearning: { ...memory.implicitLearning, enabled: implicitLearning } } };
 }
 
 async function configureIdentity(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {
@@ -1499,7 +1590,7 @@ async function configureSection(
     case "context":
       return configureContext(config, prompter);
     case "memory":
-      return configureMemory(config, prompter);
+      return configureMemory(config, prompter, options);
     case "identity":
       return configureIdentity(config, prompter);
     case "channels":
@@ -2315,7 +2406,15 @@ export async function runMindStoneOnboardingWizard(
     const defaulted = withDefaultOnboardingConfig(
       applyOnboardingIdentity(applyOnboardingPreferences(applySelectedProfile(before, selectedProfile), selectedPreferences), selectedIdentity),
     );
-    const after = await configureOnboardingModel(defaulted, prompter, options);
+    let after = await configureOnboardingModel(defaulted, prompter, options);
+    // The decision model (#317 phase 2): offered when the local Ollama lists a tev1 tag (tev1 is the default);
+    // otherwise left for `mindstone config --section memory`. QuickStart never turns implicit learning on: the
+    // model is used only once the owner opts in (the memory section, or the admin settings with the permission).
+    if (suggestedDecisionTag(options.ollamaTags ?? []) && !after.routing?.backgroundDecisionModel) {
+      const backgroundDecisionModel = await chooseDecisionModel(prompter, undefined, options);
+      await ensureDecisionModelProvider(after, backgroundDecisionModel, options, prompter);
+      if (backgroundDecisionModel) after = { ...after, routing: { ...after.routing, backgroundDecisionModel } };
+    }
     await prompter.note(formatConfigSummary(after), loaded.exists ? "QuickStart existing/defaulted config" : "QuickStart config");
     const issues = validateMindStoneConfig(after);
     if (issues.length > 0) {

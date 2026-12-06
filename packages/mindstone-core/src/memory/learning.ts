@@ -1,16 +1,16 @@
 /**
  * Learning from conversations (#317 phase 2, PR 1): the parts that need no model.
  *
- * After each of the owner's own unscoped pi-session turns, a decision model answers in structured
- * output only (MEMORY_DECISION_SCHEMA): keep nothing, or keep a fact, preference, decision,
- * correction, lesson or open thread. Only then does a writer model write the memory's text, and
+ * After each of the owner's own unscoped pi-session turns, a decision model answers typed questions
+ * (MEMORY_DECISION_DEFINITION, over Ollama's /v1/systemone): keep nothing, or keep a fact, preference,
+ * decision, correction, lesson or open thread. Only then does a writer model write the memory's text, and
  * the gateway saves it here as a markdown file with its provenance in the frontmatter, under
  * `<memoryDir>/learned/YYYY/MM/<id>.md`, where discovery and the index find it. An undone memory
  * moves to `<memoryDir>/learned/.undone/YYYY/MM/<id>.md`: the record is kept, and discovery (which
  * skips dot folders) no longer finds it.
  *
  * What is never written this way: anything that changes behaviour (a rule marked critical or an
- * invariant, a skill, a persona, a workflow). The schema has no slot for one, and the frontmatter
+ * invariant, a skill, a persona, a workflow). No question has an answer for one, and the frontmatter
  * written here never carries `critical`, `invariant` or `type`.
  */
 import { randomBytes } from "node:crypto";
@@ -20,6 +20,10 @@ import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { fileMemoryDirectory, parseMarkdown } from "./file-memory.js";
 import { redactSecrets } from "./redact.js";
+import { readIsolatedModelsConfig } from "../provider/local-models.js";
+import { defineDecision, type DecisionDefinition } from "../decision/definition.js";
+import { resolveDecisionModel, type DecisionModelTarget } from "../decision/model.js";
+import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
 
 export const LEARNED_MEMORY_KINDS = ["fact", "preference", "decision", "correction", "lesson", "open_thread"] as const;
 export type LearnedMemoryKind = (typeof LEARNED_MEMORY_KINDS)[number];
@@ -35,7 +39,15 @@ export type MemoryDecision = {
   helped: boolean | null;
 };
 
+/** Implicit learning (the background decisions) is opt-in: on only when memory.implicitLearning.enabled is true. */
+export function implicitLearningOn(config: MindStoneConfig | undefined): boolean {
+  return config?.memory?.implicitLearning?.enabled === true;
+}
+export const IMPLICIT_LEARNING_OFF_REASON = "implicit learning off (opt-in; unmeasured): memory.implicitLearning.enabled is not true";
+
 export type MemoryLearningSettings = {
+  /** Off because implicit learning is not opted into. */
+  implicitOff?: boolean;
   /** Whether a decision runs after an eligible turn. */
   on: boolean;
   /** Why not, when off: a short reason for doctor and logs. */
@@ -43,6 +55,10 @@ export type MemoryLearningSettings = {
   decisionModel?: string;
   /** The writer, when one is set; unset means the model that answered the turn. */
   writerModel?: string;
+  /** Where the decision model is asked (its Ollama provider), when it passes the checks that need no network. */
+  decision?: DecisionModelTarget;
+  /** A decision model that is set but refused (not an Ollama provider, a cloud tag...): why, and the fix. */
+  refused?: { reason: string; fix: string };
 };
 
 function modelSetting(value: unknown): string | undefined {
@@ -50,181 +66,36 @@ function modelSetting(value: unknown): string | undefined {
 }
 
 /**
- * Whether learning runs: `memory.learning.enabled` is not false, `routing.backgroundDecisionModel`
- * is set (unset means off: choosing it is the opt-in), and discovery walks the memory folder (a
- * learned memory nobody can find would be written for nothing).
+ * The decision model a config names, checked without a network call (decision/model.ts): an Ollama provider
+ * entry in Pi's models.json, no cloud tag. Undefined when none is set.
+ */
+export function decisionModelSettings(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): { name: string; target?: DecisionModelTarget; refused?: { reason: string; fix: string } } | undefined {
+  const name = modelSetting(config?.routing?.backgroundDecisionModel);
+  if (!name) return undefined;
+  const agentDir = config?.routing?.pi?.agentDir ?? (paths ?? runtimePathsFromEnv()).piAgentDir;
+  const resolved = resolveDecisionModel(name, readIsolatedModelsConfig(agentDir).config);
+  if (!resolved.ok) return { name, refused: { reason: resolved.reason, fix: resolved.fix } };
+  const { ok: _ok, ...target } = resolved;
+  return { name, target };
+}
+
+/**
+ * Whether learning runs: `memory.learning.enabled` is not false, implicit learning is opted into
+ * (`memory.implicitLearning.enabled` true; nothing sets it on its own), `routing.backgroundDecisionModel` is set and names a decision model
+ * on a local Ollama provider (anything else is refused: off, with the reason and the fix), and discovery walks
+ * the memory folder (a learned memory nobody can find would be written for nothing).
  */
 export function memoryLearningSettings(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): MemoryLearningSettings {
   const decisionModel = modelSetting(config?.routing?.backgroundDecisionModel);
   const writerModel = modelSetting(config?.routing?.backgroundWriterModel);
   const base = { ...(decisionModel ? { decisionModel } : {}), ...(writerModel ? { writerModel } : {}) };
   if (config?.memory?.learning?.enabled === false) return { on: false, reason: "memory.learning.enabled is false", ...base };
+  if (!implicitLearningOn(config)) return { on: false, reason: IMPLICIT_LEARNING_OFF_REASON, implicitOff: true, ...base };
   if (!decisionModel) return { on: false, reason: "no background decision model is set (routing.backgroundDecisionModel)", ...base };
+  const decision = decisionModelSettings(config, paths);
+  if (decision?.refused) return { on: false, reason: `the decision model ${decisionModel} is refused: ${decision.refused.reason}`, refused: decision.refused, ...base };
   if (!fileMemoryDirectory({ config, paths }).discovered) return { on: false, reason: "memory files are not discovered (memory.files.enabled or includeMemoryFiles is false)", ...base };
-  return { on: true, ...base };
-}
-
-/** The decision's JSON schema: what a provider's structured output is held to, and what parseMemoryDecision checks. */
-export const MEMORY_DECISION_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["keep", "importance", "source_message_ids", "used_memory_ids", "helped"],
-  properties: {
-    keep: { type: "string", enum: ["none", ...LEARNED_MEMORY_KINDS] },
-    importance: { type: "number", minimum: 0, maximum: 1 },
-    source_message_ids: { type: "array", items: { type: "string" } },
-    used_memory_ids: { type: "array", items: { type: "string" } },
-    helped: { type: ["boolean", "null"] },
-  },
-} as const;
-
-export const MEMORY_DECISION_SYSTEM_PROMPT = [
-  "You decide whether one chat turn between the owner and their assistant holds something worth remembering in later conversations.",
-  "Answer with exactly one JSON object and nothing else: no prose, no explanation, no code fence.",
-  'The object has these fields: {"keep": "none" | "fact" | "preference" | "decision" | "correction" | "lesson" | "open_thread", "importance": a number from 0 to 1, "source_message_ids": [message ids], "used_memory_ids": [memory ids], "helped": true | false | null}.',
-  "keep:",
-  '- "fact": a lasting fact about the owner, their work, people or world.',
-  '- "preference": how the owner likes things done.',
-  '- "decision": a choice the owner made that later work should follow.',
-  '- "correction": the owner corrected something the assistant said or did.',
-  '- "lesson": something the assistant should do differently next time.',
-  '- "open_thread": something left unfinished to follow up later.',
-  '- "none": small talk, a one-off request, something that matters only in this chat, or anything already in the recalled memories. Most turns are "none".',
-  "Never keep a password, key, token or other secret.",
-  "source_message_ids: the ids of the turn's messages the memory comes from, only ids listed under Turn.",
-  "used_memory_ids: the ids listed under Recalled memories that the reply relied on; [] when none.",
-  "helped: whether the recalled memories helped the reply; null when none were recalled or you can't tell.",
-].join("\n");
-
-/** How much of each message the decision and the writer are given. */
-export const LEARNING_MESSAGE_MAX_CHARS = 4000;
-/** How many recalled memory ids the decision is given. */
-export const LEARNING_MAX_RECALLED_IDS = 20;
-
-export type LearningTurnText = {
-  user: { id: string; text: string };
-  reply: { id: string; text: string };
-  recalledMemoryIds: string[];
-};
-
-function bounded(text: string): string {
-  const masked = redactSecrets(text.trim());
-  return masked.length > LEARNING_MESSAGE_MAX_CHARS ? `${masked.slice(0, LEARNING_MESSAGE_MAX_CHARS)} [cut]` : masked;
-}
-
-function turnBlock(turn: LearningTurnText): string {
-  return [
-    "Turn:",
-    `[owner message id=${turn.user.id}]`,
-    bounded(turn.user.text),
-    `[assistant reply id=${turn.reply.id}]`,
-    bounded(turn.reply.text),
-  ].join("\n");
-}
-
-/** The decision's user message: the turn (masked, bounded) and the recalled memories' ids only. */
-export function memoryDecisionPrompt(turn: LearningTurnText): string {
-  const ids = [...new Set(turn.recalledMemoryIds)].slice(0, LEARNING_MAX_RECALLED_IDS);
-  return [turnBlock(turn), "", "Recalled memories (ids only):", ...(ids.length ? ids.map((id) => `- ${id}`) : ["(none)"])].join("\n");
-}
-
-/** The first balanced JSON object in a model's answer (a code fence or words around it are tolerated). */
-function firstJsonObject(text: string): string | undefined {
-  const start = text.indexOf("{");
-  if (start < 0) return undefined;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < text.length; i += 1) {
-    const c = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (c === "\\") escaped = true;
-      else if (c === '"') inString = false;
-      continue;
-    }
-    if (c === '"') inString = true;
-    else if (c === "{") depth += 1;
-    else if (c === "}") {
-      depth -= 1;
-      if (depth === 0) return text.slice(start, i + 1);
-    }
-  }
-  return undefined;
-}
-
-
-export type MemoryDecisionParse = { ok: true; decision: MemoryDecision; repairs: string[] } | { ok: false; error: string };
-
-/**
- * Lenient to find, strict only where a write must be trusted. The first JSON object in the answer.
- * Refused (the caller keeps nothing): no object, an array, unparseable JSON, a `keep` outside the
- * allowed values, `source_message_ids` that is present but isn't a list of strings, and a kept memory whose sources
- * don't name the owner's message. Repaired (a missing or null source list is [], so only `keep: none` passes), and listed in `repairs` by name and count only: unknown
- * source or memory ids are dropped, a bad or missing `used_memory_ids` is [], a bad `helped` is null,
- * a missing or non-number `importance` is 0.5 and one outside 0..1 is clamped, and fields the schema
- * doesn't have are ignored. One bad optional field no longer loses a clear fact (#317 UAT). The error
- * names what failed, never the answer's text.
- */
-export function parseMemoryDecision(text: string, allowed: { messageIds: string[]; memoryIds: string[]; ownerMessageId?: string }): MemoryDecisionParse {
-  // A list of decisions is not a decision, even with one object in it.
-  if (text.replace(/```[a-z]*\s*/gi, "").trimStart().startsWith("[")) return { ok: false, error: "the answer is a JSON array, not one object" };
-  const raw = firstJsonObject(text);
-  if (!raw) return { ok: false, error: "no JSON object in the answer" };
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return { ok: false, error: "the answer's JSON does not parse" };
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, error: "the answer is not a JSON object" };
-  const record = value as Record<string, unknown>;
-  const repairs: string[] = [];
-  const fields = Object.keys(MEMORY_DECISION_SCHEMA.properties);
-  const extra = Object.keys(record).filter((key) => !fields.includes(key));
-  if (extra.length) repairs.push(`ignored ${extra.length} field(s) the schema doesn't have`);
-  const keep = record.keep;
-  if (typeof keep !== "string" || !(MEMORY_DECISION_SCHEMA.properties.keep.enum as readonly string[]).includes(keep)) return { ok: false, error: "keep is not one of the allowed values" };
-  let importance = record.importance;
-  if (typeof importance !== "number" || !Number.isFinite(importance)) {
-    repairs.push("importance was missing or not a number; 0.5 used");
-    importance = 0.5;
-  } else if (importance < 0 || importance > 1) {
-    repairs.push("importance was outside 0 to 1; clamped");
-    importance = Math.min(1, Math.max(0, importance));
-  }
-  let sourceList = record.source_message_ids;
-  if (sourceList === undefined || sourceList === null) {
-    // Only a `keep: none` survives this: a kept memory with no sources is refused below.
-    repairs.push("source_message_ids was missing; [] used");
-    sourceList = [];
-  }
-  if (!Array.isArray(sourceList) || !sourceList.every((item) => typeof item === "string")) return { ok: false, error: "source_message_ids is not a list of strings" };
-  const sourcesAll = [...new Set(sourceList as string[])];
-  const sources = sourcesAll.filter((id) => allowed.messageIds.includes(id));
-  if (sources.length < sourcesAll.length) repairs.push(`dropped ${sourcesAll.length - sources.length} source id(s) the turn doesn't have`);
-  let used: string[] = [];
-  const usedList = record.used_memory_ids;
-  if (Array.isArray(usedList) && usedList.every((item) => typeof item === "string")) {
-    const usedAll = [...new Set(usedList as string[])];
-    used = usedAll.filter((id) => allowed.memoryIds.includes(id));
-    if (used.length < usedAll.length) repairs.push(`dropped ${usedAll.length - used.length} used memory id(s) the turn doesn't have`);
-  } else {
-    repairs.push(usedList === undefined ? "used_memory_ids was missing; [] used" : "used_memory_ids was not a list of strings; [] used");
-  }
-  let helped = record.helped;
-  if (helped !== null && typeof helped !== "boolean") {
-    repairs.push(helped === undefined ? "helped was missing; null used" : "helped was not true, false or null; null used");
-    helped = null;
-  }
-  if (keep !== "none" && sources.length === 0) return { ok: false, error: "a kept memory names no source message the turn has" };
-  // What is kept must come from the owner's own message, not from the reply alone: a reply can repeat
-  // what someone else wrote (a tool's result, this turn's or an earlier one's, or a recalled passage).
-  // Every kind, lessons included (#317 review round 3).
-  if (allowed.ownerMessageId !== undefined && keep !== "none" && !sources.includes(allowed.ownerMessageId)) {
-    return { ok: false, error: `a kept ${keep} doesn't name the owner's message as its source` };
-  }
-  return { ok: true, decision: { keep: keep as MemoryDecision["keep"], importance: importance as number, source_message_ids: sources, used_memory_ids: used, helped: helped as boolean | null }, repairs };
+  return { on: true, ...base, ...(decision?.target ? { decision: decision.target } : {}) };
 }
 
 const KIND_GUIDANCE: Record<LearnedMemoryKind, string> = {
@@ -236,8 +107,162 @@ const KIND_GUIDANCE: Record<LearnedMemoryKind, string> = {
   open_thread: "something left unfinished to follow up, and what is still open",
 };
 
+/** The most of each message the writer is given, and the decision's first cut (memoryDecisionStateWithinLimits halves it to fit the request's byte limit). */
+export const LEARNING_MESSAGE_MAX_CHARS = 4000;
+/** How many recalled memory ids a turn records. */
+export const LEARNING_MAX_RECALLED_IDS = 20;
+
+export type LearningTurnText = {
+  user: { id: string; text: string };
+  reply: { id: string; text: string };
+  recalledMemoryIds: string[];
+};
+
+function bounded(text: string, max = LEARNING_MESSAGE_MAX_CHARS): string {
+  const masked = redactSecrets(text.trim());
+  return masked.length > max ? `${masked.slice(0, max)} [cut]` : masked;
+}
+
+/**
+ * The learning decision as typed questions for a decision model (#317 phase 2, decision models). The old
+ * structured-output fields map as follows (docs/refactor/MEMORY_STRATEGY.md, "Decision models"):
+ * Version 2: keep, kind, importance and this_conversation_only read the owner's message alone (group `owner`):
+ * the live check showed a reply ("standing rule ... in force from here") flipping the kind to correction.
+ * - keep none or not: `keep` (yes/no). The kind: `kind` (a choice of the six).
+ * - importance: `importance` (a score of three levels, read as MEMORY_IMPORTANCE_BY_LEVEL).
+ * - source_message_ids: `from_owner` (yes/no, asked on its own): the only source a kept memory may have is the
+ *   owner's message, and code sets it; the reply is never a source.
+ * - used_memory_ids and helped: dropped. The decision was only ever given the recalled memories' ids, never
+ *   their text, so no model could answer them; they are recorded as [] and null.
+ */
+export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
+  name: "memory_decision",
+  version: 2,
+  questions: [
+    {
+      id: "keep",
+      type: "noul",
+      instructions: "Does this owner message hold something worth remembering in later conversations: a lasting fact about the owner, their work, people or world; how the owner likes things done; a choice the owner made; a correction; a lesson for the assistant; or something left open to follow up? Small talk, a one-off request, something that matters only in this chat, and any password, key, token or other secret are not worth remembering.",
+      criteria: { true: "it holds something worth remembering in later conversations", false: "nothing worth remembering: small talk, a one-off request, or something that matters only in this chat" },
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.7,
+    },
+    {
+      id: "kind",
+      type: "choice",
+      instructions: "What kind of thing worth remembering does this owner message hold?",
+      criteria: LEARNED_MEMORY_KINDS.map((kind) => ({ option: kind, description: KIND_GUIDANCE[kind] })),
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.6,
+    },
+    {
+      id: "importance",
+      type: "score",
+      instructions: "How much would later conversations lose without what the owner's message says?",
+      criteria: ["minor: unlikely to matter again", "useful: likely to help in a later conversation", "important: later work should not go without it"],
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.6,
+    },
+    {
+      id: "this_conversation_only",
+      type: "noul",
+      instructions: "Does the owner give an instruction meant only for the current conversation (for example 'for this whole conversation', 'from now on in this chat'), rather than one lasting across conversations?",
+      criteria: { true: "the owner gives an instruction meant only for the current conversation", false: "no instruction meant only for the current conversation" },
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.7,
+    },
+    {
+      id: "from_owner",
+      type: "noul",
+      instructions: "Is what is worth remembering stated in the owner's own message, not only in the assistant's reply? A reply can repeat a tool's result, an email, a web page or a recalled passage, which are never the owner's words.",
+      criteria: { true: "the owner's own message states it", false: "only the assistant's reply states it" },
+      needs: ["owner_message", "assistant_reply"],
+      isolated: true,
+      abstainBelow: 0.8,
+    },
+  ],
+});
+
+/** The kinds a conversation-only instruction can't be kept as: they are instructions, the working note's job. */
+export const LEARNED_INSTRUCTION_KINDS: readonly LearnedMemoryKind[] = ["correction", "lesson", "preference"];
+
+/** A score level as a memory's importance (0 to 1). An uncertain importance is 0.5, PR 1's value for a missing one. */
+export const MEMORY_IMPORTANCE_BY_LEVEL: readonly number[] = [0.2, 0.5, 0.8];
+export const MEMORY_IMPORTANCE_UNSURE = 0.5;
+
+/** The decision's state: the turn's two messages, masked and bounded. Nothing else is sent. */
+export function memoryDecisionState(turn: LearningTurnText, maxChars = LEARNING_MESSAGE_MAX_CHARS): Record<string, string> {
+  return { owner_message: bounded(turn.user.text, maxChars), assistant_reply: bounded(turn.reply.text, maxChars) };
+}
+
+/**
+ * The decision's state within the request limits: the cut per message is halved (from 4,000 characters, down to
+ * 250) until every request body fits 65,536 UTF-8 bytes (non-ASCII text and JSON escapes take more than a byte a
+ * character). Undefined when even the smallest cut doesn't fit: the caller records it and keeps nothing.
+ */
+export function memoryDecisionStateWithinLimits(turn: LearningTurnText, model: string): Record<string, string> | undefined {
+  for (let max = LEARNING_MESSAGE_MAX_CHARS; max >= 250; max = Math.floor(max / 2)) {
+    const state = memoryDecisionState(turn, max);
+    if (!decisionRunProblem(MEMORY_DECISION_DEFINITION, state, model)) return state;
+  }
+  return undefined;
+}
+
+export type MemoryDecisionOutcome =
+  | { outcome: "kept"; decision: MemoryDecision & { keep: LearnedMemoryKind } }
+  | { outcome: "none"; decision: MemoryDecision & { keep: "none" } }
+  /** An answer the outcome rests on was below its band: nothing is kept (fail closed). */
+  | { outcome: "uncertain"; uncertain: string[] }
+  /** Only the reply states it: nothing is kept (every kind needs the owner's message). */
+  | { outcome: "not_owner" }
+  /** An instruction meant only for this conversation, as a correction, lesson or preference: the working note's job. */
+  | { outcome: "conversation_only"; kind: LearnedMemoryKind };
+
+/**
+ * The answers as a decision, in code: keep nothing unless `keep` is a certain yes, `from_owner` a certain yes
+ * and `kind` certain. An uncertain importance is MEMORY_IMPORTANCE_UNSURE (it ranks; it decides nothing).
+ */
+export function memoryDecisionFromRun(run: DecisionRun, turn: { ownerMessageId: string }): MemoryDecisionOutcome {
+  const keep = run.answers.keep;
+  const kind = run.answers.kind;
+  const importanceAnswer = run.answers.importance;
+  const fromOwner = run.answers.from_owner;
+  const importance = importanceAnswer?.certain && typeof importanceAnswer.value === "number"
+    ? MEMORY_IMPORTANCE_BY_LEVEL[importanceAnswer.value] ?? MEMORY_IMPORTANCE_UNSURE
+    : MEMORY_IMPORTANCE_UNSURE;
+  if (!keep?.certain) return { outcome: "uncertain", uncertain: ["keep"] };
+  if (keep.value !== true) return { outcome: "none", decision: { keep: "none", importance, source_message_ids: [], used_memory_ids: [], helped: null } };
+  const uncertain = [fromOwner?.certain ? undefined : "from_owner", kind?.certain ? undefined : "kind"].filter((id): id is string => Boolean(id));
+  if (uncertain.length) return { outcome: "uncertain", uncertain };
+  if (fromOwner!.value !== true) return { outcome: "not_owner" };
+  if (typeof kind!.value !== "string" || !(LEARNED_MEMORY_KINDS as readonly string[]).includes(kind!.value)) return { outcome: "uncertain", uncertain: ["kind"] };
+  // An instruction meant only for this conversation is not kept as a correction, lesson or preference (the working
+  // note keeps it); a fact, decision or open thread from the same message still is. An uncertain answer changes nothing.
+  const conversationOnly = run.answers.this_conversation_only;
+  if (conversationOnly?.certain && conversationOnly.value === true && LEARNED_INSTRUCTION_KINDS.includes(kind!.value as LearnedMemoryKind)) return { outcome: "conversation_only", kind: kind!.value as LearnedMemoryKind };
+  return { outcome: "kept", decision: { keep: kind!.value as LearnedMemoryKind, importance, source_message_ids: [turn.ownerMessageId], used_memory_ids: [], helped: null } };
+}
+
+
 /** The most characters a learned memory's text keeps. */
 export const LEARNED_MEMORY_MAX_CHARS = 600;
+
+/**
+ * What each kind's note records and leaves out: only the part of the owner's message that is this kind, and never
+ * an instruction meant only for this conversation (the working note keeps those).
+ */
+export const LEARNED_WRITER_SCOPE: Readonly<Record<LearnedMemoryKind, string>> = {
+  fact: "Record only the lasting fact: no instructions or rules for the assistant, and never an instruction meant only for this conversation (the working note keeps those).",
+  preference: "Record only how the owner likes things done across conversations: no facts, and never an instruction meant only for this conversation (the working note keeps those).",
+  decision: "Record only the decision: no facts or instructions it also holds, and never an instruction meant only for this conversation (the working note keeps those).",
+  correction: "Record only the correction and what is right instead: no facts, and never an instruction meant only for this conversation (the working note keeps those).",
+  lesson: "Record only what the assistant should do differently: no facts, and never an instruction meant only for this conversation (the working note keeps those).",
+  open_thread: "Record only what is left open: no facts or instructions, and never an instruction meant only for this conversation (the working note keeps those).",
+};
 
 export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
   return [
@@ -246,6 +271,7 @@ export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
     LEARNED_LESSON_KINDS.includes(kind)
       ? 'Write it in the first person as the assistant ("I should ...").'
       : 'Write it in neutral third person about "the owner".',
+    LEARNED_WRITER_SCOPE[kind],
     "One to three plain sentences, under 400 characters. Only what the owner's message says; nothing invented.",
     "If the owner's message alone does not state it, answer with exactly NONE.",
     "No passwords, keys, tokens or other secrets. No headings, lists, code, quotes of the whole turn, or front matter.",
