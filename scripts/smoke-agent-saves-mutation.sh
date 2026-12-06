@@ -39,15 +39,29 @@ echo "unmutated copy: smoke passes"
 # name | file | text to find (exactly once; \n is a line break; no "|" in any field) | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-quote check removed (any quote is accepted)|packages/mindstone-core/src/memory/agent-saves.ts|  if (!normalizeQuoteText(ownerText).includes(wanted)) return { ok: false, reason: "quote_not_in_message" };|  void ownerText;
+quote check removed (any quote is accepted)|packages/mindstone-core/src/memory/agent-saves.ts|  if (found === "absent") return { ok: false, reason: "quote_not_in_message" };|  if (found === "absent") return { ok: true, quote: wanted };
+clause boundaries removed (a fragment passes)|packages/mindstone-core/src/memory/agent-saves.ts|    if (startsClause(owner.text, owner.breaks, at) && endsClause(owner.text, owner.breaks, quote, at + quote.length)) return "clause";|    return "clause";
+invisible characters allowed|packages/mindstone-core/src/memory/agent-saves.ts|return { ok: false, reason: "quote_invisible" };|void PERSONA_TEXT_INVISIBLE;
+attached-file text not taken out|packages/mindstone-core/src/memory/agent-saves.ts|    text = `${text.slice(0, start)}|    void `${text.slice(0, start)}
+quoted excerpts not taken out|packages/mindstone-core/src/memory/agent-saves.ts|.filter((line) => !/^\s*>/.test(line))|.filter((line) => line === line)
+an unparsable file block is parsed anyway|packages/mindstone-core/src/memory/agent-saves.ts|text.indexOf(FENCE_CLOSE, close + 1) >= 0|false
 owner-turn gate removed|packages/mindstone-gateway/src/agent-saves.ts|  if (!agentSaveTurnTrusted(turn)) return [];|  void agentSaveTurnTrusted;
-source id taken from the model, not the turn|packages/mindstone-gateway/src/agent-saves.ts|            ownerMessageId,\n            sessionKey: turn.sessionKey,|            ownerMessageId: typeof params.source_message_id === "string" ? params.source_message_id : ownerMessageId,\n            sessionKey: turn.sessionKey,
-per-turn cap removed (memory_save)|packages/mindstone-gateway/src/agent-saves.ts|        if (calls > AGENT_SAVE_MAX_PER_TURN) return refuse("over_cap");\n        const kind|        const kind
-tool-result injection path saves (the quote may come from anything in the conversation)|packages/mindstone-gateway/src/agent-saves.ts|  const ownerText = owner.text ?? "";|  const ownerText = turn.entries.map((entry) => entry.text ?? "").join(" ");
-dedupe removed (memory)|packages/mindstone-core/src/memory/agent-saves.ts|  if (existing) return { outcome: "duplicate", id: existing, storedKind, masked: input.masked, text };|  void existing;
-an edit or regenerate gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  return !turn.rewindRequested;|  return true;
+a bare service-token caller gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (turn.consoleOwner !== true) return false;|  void turn.consoleOwner;
 a connector turn gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (!learningSourceAllowed(owner.source)) return false;|  void learningSourceAllowed;
-a quote that is only a secret is saved|packages/mindstone-core/src/memory/agent-saves.ts|  if (masked && normalizeQuoteText(text.split(REDACTED_SECRET).join(" ")).length < AGENT_SAVE_QUOTE_MIN_CHARS) return { ok: false, reason: "quote_only_secret" };|  void REDACTED_SECRET;
+someone else's words as the owner's message (learningTurnHasOutsideText)|packages/mindstone-gateway/src/agent-saves.ts|  if (learningTurnHasOutsideText(turn.entries, owner)) return false;|  void learningTurnHasOutsideText;
+an edit or regenerate gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  return !turn.rewindRequested;|  return true;
+memory.agentSaves.enabled false ignored|packages/mindstone-gateway/src/agent-saves.ts|  if (config?.memory?.agentSaves?.enabled === false) return [];|  void config?.memory?.agentSaves;
+source id taken from the model, not the turn|packages/mindstone-gateway/src/agent-saves.ts|            ownerMessageId,\n            sessionKey: turn.sessionKey,|            ownerMessageId: typeof params.source_message_id === "string" ? params.source_message_id : ownerMessageId,\n            sessionKey: turn.sessionKey,
+kind check removed|packages/mindstone-gateway/src/agent-saves.ts|!(AGENT_MEMORY_SAVE_KINDS as readonly string[]).includes(kind)) return refuse("bad_kind");|false) return refuse("bad_kind");
+per-turn cap removed (memory_save)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_memory_save", calls,|check("agent_memory_save", 1,
+per-turn cap removed (working_note_add)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_working_note_add", calls,|check("agent_working_note_add", 1,
+tool-result injection path saves (the quote may come from anything in the conversation)|packages/mindstone-gateway/src/agent-saves.ts|  const quotable = quotableOwnerText(owner.text ?? "");|  const quotable = quotableOwnerText(turn.entries.map((entry) => entry.text ?? "").join(" "));
+credential (token-shape) detector removed|packages/mindstone-core/src/memory/agent-saves.ts|  const hit = detectClassified(text)[0];|  const hit = detectClassified(text, { categories: { credential: false } })[0];
+labelled secrets allowed|packages/mindstone-core/src/memory/agent-saves.ts|  if (LABELLED_SECRET.test(text) |  if (false 
+dedupe removed (memory)|packages/mindstone-core/src/memory/agent-saves.ts|  if (existing) return { outcome: "duplicate", id: existing.id, storedKind: existing.kind, text };|  void existing;
+dedupe removed (note)|packages/mindstone-core/src/memory/agent-saves.ts|  if (same) return { outcome: "duplicate", itemId: same.id, line };|  void same;
+a rule the full note drops still rewrites the note|packages/mindstone-core/src/memory/agent-saves.ts|  if (!added) return { outcome: "not_kept", line };\n  writeWorkingNote(applied.state, input.paths);|  writeWorkingNote(applied.state, input.paths);\n  if (!added) return { outcome: "not_kept", line };
+audit events not emitted|packages/mindstone-gateway/src/agent-saves.ts|      deps.appendEvent({ sessionKey: turn.sessionKey,|      void ({ sessionKey: turn.sessionKey,
 the saving and proposing lines are not added to the prompt|packages/mindstone-gateway/src/pi-tools-statement-extension.ts|lines.push(...SAVE_TOOLS_WHEN_TO_USE);|void SAVE_TOOLS_WHEN_TO_USE;
 EOT
 

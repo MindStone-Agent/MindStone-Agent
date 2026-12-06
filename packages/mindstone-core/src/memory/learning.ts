@@ -482,11 +482,11 @@ function learnedMemoryIds(root: string): string[] {
 }
 
 /**
- * The id of a learned memory still in memory whose text is exactly `text` (after the same cleaning a write
+ * The id and kind of a learned memory still in memory whose text is exactly `text` (after the same cleaning a write
  * applies), or undefined (#342 PR B: the agent's own saves are deduplicated by exact text, as the working note's
  * items are). Only plain files marked `learned: true` count; an undone memory doesn't.
  */
-export function findLearnedMemoryByText(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; text: string }): string | undefined {
+export function findLearnedMemoryByText(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; text: string }): { id: string; kind: string } | undefined {
   const wanted = cleanLearnedMemoryText(options.text);
   if (!wanted) return undefined;
   const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
@@ -495,7 +495,7 @@ export function findLearnedMemoryByText(options: { config: MindStoneConfig | und
     try {
       if (!lstatSync(file).isFile()) continue;
       const parsed = parseMarkdown(readFileSync(file, "utf-8"));
-      if (parsed.frontmatter.learned === "true" && parsed.body.trim() === wanted) return id;
+      if (parsed.frontmatter.learned === "true" && parsed.body.trim() === wanted) return { id, kind: parsed.frontmatter.kind ?? "unknown" };
     } catch {
       // Unreadable: not a match.
     }
