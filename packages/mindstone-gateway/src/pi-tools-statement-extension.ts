@@ -105,6 +105,9 @@ export const TOOL_WHEN_TO_USE: Readonly<Record<string, string>> = {
   mindstone_memory_search:
     "search before you answer or act on anything about the owner (preferences, people, plans, what they told you, past decisions) not already in this conversation. Not for general knowledge or small talk.",
   mindstone_memory_read: "open a memory document that a search found or the conversation names, when its exact text matters.",
+  // kb_search (#342 item 7): the statement can't name the knowledge bases (it is per tool name); the tool's description does.
+  kb_search:
+    "search when the user asks about a topic the knowledge bases cover (the tool's description names them). Not for general knowledge or things about the owner (memory search).",
   delegate:
     "hand off self-contained work (research, a long draft, parallel parts); do quick requests yourself. Treat its result as a hypothesis: re-check it before stating it as fact.",
   share_file: "give the user a sandbox file when they want a file or download (a report, a deck, an archive).",
