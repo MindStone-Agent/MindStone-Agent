@@ -92,6 +92,8 @@ function parseSidecar(text: string): ConversationSidecar | undefined {
     const parsed = JSON.parse(text) as Partial<ConversationSidecar>;
     if (parsed.schema !== 1 || typeof parsed.sessionKey !== "string" || !Array.isArray(parsed.raises)) return undefined;
     const raises = parsed.raises.filter((raise): raise is ConversationRaise => typeof raise === "object" && raise !== null && typeof (raise as ConversationRaise).level === "string");
+    // A raise that can't be read makes the whole record unreadable (the top level), never a lower one.
+    if (raises.length !== parsed.raises.length) return undefined;
     return { ...(parsed as ConversationSidecar), raises };
   } catch {
     return undefined;
@@ -146,8 +148,10 @@ export function raiseConversationLevel(
   input: { sessionKey: string; level: string; reasons: readonly string[]; userTextHash?: string; runId?: string; surface?: string; rotationBase?: string },
   options: Options = {},
 ): void {
-  const above = levelRank(policy.order, input.level) > levelRank(policy.order, policy.defaultLevel);
+  let above = levelRank(policy.order, input.level) > levelRank(policy.order, policy.defaultLevel);
   const read: { sidecar?: ConversationSidecar; damaged: boolean } = above || input.rotationBase ? readConversationSidecar(input.sessionKey, options) : { damaged: false };
+  // A raise no rewind lowers (no message hash) at or above this level already holds it: nothing to add.
+  if (above && !input.userTextHash && read.sidecar?.raises.some((raise) => !raise.userTextHash && levelRank(policy.order, raise.level) >= levelRank(policy.order, input.level))) above = false;
   if (!above && (!input.rotationBase || (read.sidecar?.rotationBase === input.rotationBase && !read.damaged))) return;
   const conversation = conversationHmac(input.sessionKey, options);
   const now = new Date().toISOString();

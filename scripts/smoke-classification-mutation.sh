@@ -68,6 +68,8 @@ a turn records only what it adds|packages/mindstone-core/src/classification/turn
 a late refusal drops the turn's raise|packages/mindstone-gateway/src/index.ts|        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken });|        void raiseToken;
 a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!classificationRefused(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
 the last check on the model Pi resolved (pi route)|packages/mindstone-gateway/src/pi-provider.ts|    if (typeof classificationCheck === "function") (classificationCheck|    if (typeof classificationCheck === "function" && (false as boolean)) (classificationCheck
+a handoff is recorded at the level of its whole tail|packages/mindstone-core/src/classification/ledger.ts|  return maxLevel(policy.order, entries.filter((entry) => entry.role !== "event").map((entry) => ledgerEntryLabel(policy, entry).level), turnLevel);|  return maxLevel(policy.order, [], turnLevel);
+an unreadable raise makes the sidecar unreadable|packages/mindstone-core/src/classification/sidecar.ts|    if (raises.length !== parsed.raises.length) return undefined;|    void raises;
 a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
 EOF
 
@@ -105,7 +107,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 24 ]]; then echo "only ${total} mutants were read; expected 24"; exit 1; fi
+if [[ "${total}" -lt 26 ]]; then echo "only ${total} mutants were read; expected 26"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"

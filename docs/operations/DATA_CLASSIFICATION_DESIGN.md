@@ -64,6 +64,10 @@ PR 2 settles these:
   context-window fit yet, and a routed turn keeps the agent's window setting.
 - **Unlabelled entries on `pi-session`** (stored before classification was on) are scanned by the
   detectors every turn, since the conversation level holds no raise for them.
+- **On the `pi` route a refused or edited-away message stays in the transcript**, so it holds that
+  conversation at its level for good (the Console's "edit the message" helps only on `pi-session`).
+- **An auto-compact handoff is recorded at the level of every entry its tail can copy**, refused and
+  taken-back messages included, never below the turn's level.
 - **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
   memory learning and the working note (M8) still call models without a check, and on the `pi` route
   the route note stays in the stored reply the model reads back next turn. A delegated child's task

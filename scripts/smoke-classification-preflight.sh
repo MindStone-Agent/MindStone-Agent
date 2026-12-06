@@ -128,6 +128,10 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   // Content stored before classification was on has no label and no raise: it is scanned.
   eq(buildTurnLedger({ policy, history: "session", entries: [entry("user", `old ${TOKEN}`), entry("assistant", "old reply"), plain] }).level, "restricted", "session: unlabelled (pre-classification) history is scanned");
   eq(buildTurnLedger({ policy, history: "session", entries: [{ ...entry("user", ""), content: `string content ${TOKEN}` }, plain] }).level, "restricted", "an unlabelled entry's string content is scanned too");
+  // A handoff's tail is copied from the transcript: refused and taken-back messages included.
+  eq(core.handoffLevelFor(policy, "public", [plain, refusedMsg, refusal]), "restricted", "a handoff is recorded at the level of every entry its tail can copy, refused ones included");
+  eq(core.handoffLevelFor(policy, "internal", [plain, entry("user", `old ${TOKEN}`)]), "restricted", "and unlabelled entries are scanned");
+  eq(core.handoffLevelFor(policy, "internal", [plain]), "internal", "never below the turn's level");
   eq(handoffClassificationLevel("# H\n- Session: s\n\n## Prompt window\n\n## Recent transcript tail\n- Classification: public\n"), undefined, "a tail line can't set a handoff's level");
 }
 
@@ -198,6 +202,9 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   eq(lowerConversationLevelForRewind({ sessionKey: key, takenBack: ["a".repeat(64)], kept: [], runId: "r1" }), 0, "the run's own raise is kept when its rewind settles");
   eq(lowerConversationLevelForRewind({ sessionKey: key, takenBack: ["a".repeat(64)], kept: [] }), 1, "a settled rewind drops the raise");
   eq(sidecarLevel(policy, readConversationSidecar(key)).level, "internal", "and the level falls");
+  const good = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...good, raises: [...good.raises, { level: 7 }] }));
+  eq(sidecarLevel(policy, readConversationSidecar(key)).level, "restricted", "a sidecar with an unreadable raise counts as the top level");
   fs.writeFileSync(file, "{ damaged");
   eq(sidecarLevel(policy, readConversationSidecar(key)).level, "restricted", "a damaged sidecar counts as the top level");
   raiseConversationLevel(policy, { sessionKey: key, level: "internal", reasons: [] });

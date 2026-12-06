@@ -108,6 +108,15 @@ function ledgerEntryLabel(policy: ClassificationPolicy, entry: TranscriptEntry):
   return labelEntry(policy, { text, floor: policy.legacyLevel }) ?? { level: policy.legacyLevel, by: "default" };
 }
 
+/**
+ * The level an auto-compact handoff is recorded at (§2.3): the turn's level before any rewind, raised
+ * to every entry its tail can copy. The tail is copied from the transcript, which still holds refused
+ * and taken-back messages that the conversation's level on `pi-session` no longer counts.
+ */
+export function handoffLevelFor(policy: ClassificationPolicy, turnLevel: string, entries: readonly TranscriptEntry[]): string {
+  return maxLevel(policy.order, entries.filter((entry) => entry.role !== "event").map((entry) => ledgerEntryLabel(policy, entry).level), turnLevel);
+}
+
 /** The level a handoff was written at (its "- Classification: …" line), if it records one. */
 export function handoffClassificationLevel(text: string): string | undefined {
   // Only the handoff's own Trigger section: a line in the transcript tail below must not set it.

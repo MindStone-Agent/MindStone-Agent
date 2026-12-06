@@ -65,6 +65,7 @@ import {
   classificationModelCheck,
   ClassificationModelCheckError,
   dropConversationRaise,
+  handoffLevelFor,
   CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
   type PreflightOutcome,
   type TurnClassification,
@@ -2899,7 +2900,8 @@ async function runConfiguredRouteUncounted(input: {
         runner,
         model,
         signal: run.abortController.signal,
-        ...(classified ? { classificationLevel: classified.ledger.level } : {}),
+        // The handoff's tail is copied from the transcript (refused and taken-back messages included): its level covers them.
+        ...(classified ? { classificationLevel: handoffLevelFor(classified.loaded.policy, classified.fullLedger.level, route.promptWindow.entries) } : {}),
       });
     }
 
@@ -8407,7 +8409,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (!text) return;
       recordConversationPath(text);
       try {
-        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true } });
+        const stoppedLabel = labelEntry(chatClassification.policy, { text });
+        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true }, ...(stoppedLabel ? { classification: stoppedLabel } : {}) });
       } catch {
         // The transcript line is for whoever reads it later; the stop goes on without it.
       }
