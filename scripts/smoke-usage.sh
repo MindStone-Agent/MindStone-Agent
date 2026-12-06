@@ -51,7 +51,7 @@ export USAGE_TOKEN="usage-smoke-service-token-0001" USAGE_ADMIN_TOKEN="usage-smo
 unset MINDSTONE_EMBEDDING_PROVIDER EMBEDDING_PROVIDER EMBEDDER_MODEL || true
 cd "${PROJECT_ROOT}"
 echo "== Usage ledger smoke test =="
-npm run build:mindstone >/dev/null
+npm run build:mindstone >"${TEMP_RUNTIME}/build.log" 2>&1 || { tail -n 40 "${TEMP_RUNTIME}/build.log" >&2; fail "the build (see above)"; }
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 
 # --- Units.
