@@ -119,6 +119,9 @@ const logLines = () => fs.existsSync(experientialLogPath(paths)) ? fs.readFileSy
   const crlfHead = "---\r\nname: Crlf\r\ncritical: true\r\n---\r\nBody line\nSecond line\n";
   const outCrlf = rewriteFrontmatterFields(crlfHead, { hits: 1 });
   if (!outCrlf.startsWith("---\r\nname: Crlf\r\ncritical: true\r\nhits: 1\r\n---\r\n") || !outCrlf.endsWith("Body line\nSecond line\n") || parseMarkdown(outCrlf).frontmatter.critical !== "true") bad.push("U1 CRLF front matter, LF body: " + JSON.stringify(outCrlf));
+  // CRLF front matter gaining two lines: both added lines end in CRLF.
+  const outCrlf2 = rewriteFrontmatterFields("---\r\nname: Two\r\n---\r\nBody\r\n", { hits: 1, last_applied: "2026-12-06T00:00:00.000Z" });
+  if (outCrlf2 !== "---\r\nname: Two\r\nhits: 1\r\nlast_applied: 2026-12-06T00:00:00.000Z\r\n---\r\nBody\r\n") bad.push("U1 CRLF front matter gaining two lines: " + JSON.stringify(outCrlf2));
   // A byte-order mark stays first, and the front matter after it is the one rewritten.
   const bomFile = "\uFEFF---\nname: Bom\ncritical: true\n---\nBom body.\n";
   const outBom = rewriteFrontmatterFields(bomFile, { hits: 2 });
@@ -188,6 +191,14 @@ if (!mayWeighMemory(r(ids[0]), consoleUserOwnerKey("admin-b"))) bad.push("U3 a s
   const linkIds = ["memory:memory/ew-link.md", "memory:memory/ew-linkdir/inner.md", "memory:memory/ew-link-in.md"];
   const discovered = new Set(discoverFileMemoryDocuments({ paths }).map((d) => d.id));
   if (!linkIds.every((id) => discovered.has(id))) bad.push("U3 discovery should find the linked files (the precondition): " + [...discovered].filter((d) => d.includes("link")));
+  // A hard link to a store file: both names are refused (a rename would split them).
+  fs.writeFileSync(path.join(paths.memoryDir, "ew-hard-a.md"), "Hard linked note.\n");
+  fs.linkSync(path.join(paths.memoryDir, "ew-hard-a.md"), path.join(paths.memoryDir, "ew-hard-b.md"));
+  const hard = resolveWeightableMemories(["memory:memory/ew-hard-a.md", "memory:memory/ew-hard-b.md"], { paths });
+  if (hard.size !== 0) bad.push("U3 a hard-linked file should not be weighable: " + JSON.stringify([...hard.keys()]));
+  fs.unlinkSync(path.join(paths.memoryDir, "ew-hard-b.md"));
+  if (!resolveWeightableMemories(["memory:memory/ew-hard-a.md"], { paths }).size) bad.push("U3 the file left alone after its second link goes should be weighable again");
+  fs.unlinkSync(path.join(paths.memoryDir, "ew-hard-a.md"));
   const linked = resolveWeightableMemories(linkIds, { paths });
   if (linked.size !== 0) bad.push("U3 a symlinked file or folder should not be weighable: " + JSON.stringify([...linked.keys()]));
   // Even handed a resolved memory by mistake, the writer never writes through a link.
@@ -674,6 +685,16 @@ const hitsBefore5 = fm(learnedFileRel).hits;
 const bareTurn = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true });
 if (bareTurn.tools.includes("memory_feedback") || fm(learnedFileRel).hits !== hitsBefore5) bad.push("G5b a service-token read of admin A's memory: " + JSON.stringify([bareTurn.tools, fm(learnedFileRel).hits, hitsBefore5]));
 if (!bareTurn.toolMessages.some((m) => /orange/.test(m))) bad.push("G5b the precondition: the service-token turn read the memory");
+// Test 1 (service-token spoof): a service-token turn whose metadata.sessionKey names admin A's session reads A's learned
+// memory; A's hits stay unchanged (who the turn is for never comes from the session key).
+const hitsBeforeSpoof = fm(learnedFileRel).hits;
+const spoofRead = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true, metadata: { sessionKey: aSession } });
+if (!spoofRead.toolMessages.some((m) => /orange/.test(m))) bad.push("G5b service-token spoof: the precondition, the turn read the memory");
+if (fm(learnedFileRel).hits !== hitsBeforeSpoof) bad.push("G5b service-token spoof: a service-token turn naming admin A's session bumped A's memory: " + JSON.stringify([hitsBeforeSpoof, fm(learnedFileRel).hits]));
+// Test 2: admin A reads their own learned memory through the gateway: hits +1.
+const hitsBeforeOwn = Number(fm(learnedFileRel).hits ?? 0);
+await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { conv: "ew-g5own-read" });
+if (Number(fm(learnedFileRel).hits ?? 0) !== hitsBeforeOwn + 1) bad.push("G5b admin A's own read of their memory should count: " + JSON.stringify([hitsBeforeOwn, fm(learnedFileRel).hits]));
 // Undo of admin A's memory by admin B is refused like an unknown id.
 const undo = (id, user) => fetch(`${process.env.BASE}/admin/memory/learned/${id}/undo`, { method: "POST", headers: adminAs(user), body: "{}" }).then(async (r) => ({ status: r.status, body: await r.json() }));
 const undoB = await undo(savedEvent.learnedId, "admin-b");
@@ -725,6 +746,34 @@ if (!decisionLine || decisionLine.source !== "auto" || decisionLine.definitionHa
 if (!(await waitFor(() => ledger("experiential_weighting") > ledgerBefore, 3000))) bad.push("G7 usage ledger rows under experiential_weighting");
 const rawLog = fs.readFileSync(experientialLogPath(paths), "utf8");
 for (const word of ["arina", "lacier", "mooring", "orange", "thanks", "EW-"]) if (rawLog.includes(word)) bad.push(`G7 the log holds text: ${word}`);
+
+// G7b. The use check's owner (trusted, never the session key): admin A's learned memory, injected.
+const kayakSave = await chat(`My kayak paddle EW-BOTH is blue.\nM-CALL memory_save {"kind":"fact","quote":"My kayak paddle EW-BOTH is blue."}`, { conv: "ew-g7kayak" });
+const kayakEvent = eventsOf("ew-g7kayak", "agent_memory_save").at(-1);
+if (kayakEvent?.metadata?.outcome !== "saved") bad.push("G7b the save: " + JSON.stringify(kayakEvent?.metadata) + " " + JSON.stringify(kayakSave.toolMessages));
+const kayakList = await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: adminAs("admin-a") }).then((r) => r.json());
+const KAYAK = kayakList.items?.find((i) => i.id === kayakEvent?.metadata?.learnedId)?.memoryId;
+const kayakRel = KAYAK ? path.relative(paths.memoryDir, path.join(paths.dataDir, KAYAK.slice("learned:".length))) : "";
+await waitFor(() => eventsOf("ew-g7kayak", "memory_experiential_weighting").length > 0, 10000);
+const kayakChecksBefore = eventsOf("ew-g7kayak", "memory_experiential_weighting").length;
+// Admin B's turn written into admin A's session (metadata.sessionKey): B is the caller, so A's memory is not weighable.
+await chat("Tell me about the kayak paddle", { user: "admin-b", conv: "ew-g7b-spoof", metadata: { sessionKey: kayakEvent?.sessionKey } });
+await waitFor(() => eventsOf("ew-g7kayak", "memory_experiential_weighting").length > kayakChecksBefore, 10000);
+const eSpoof = eventsOf("ew-g7kayak", "memory_experiential_weighting").at(-1)?.metadata;
+if (eSpoof?.memories?.find((m) => m.memoryId === KAYAK)?.outcome !== "not_weightable") bad.push("G7b admin B's turn naming admin A's session: A's memory should be not_weightable: " + JSON.stringify(eSpoof?.memories));
+if (fm(kayakRel).hits !== undefined) bad.push("G7b admin B's turn bumped admin A's memory: " + JSON.stringify(fm(kayakRel)));
+// Admin A's own turn: counted.
+await chat("Tell me about the kayak paddle", { conv: "ew-g7kayak-own" });
+await waitFor(() => eventsOf("ew-g7kayak-own", "memory_experiential_weighting").length > 0, 10000);
+const eOwn = eventsOf("ew-g7kayak-own", "memory_experiential_weighting").at(-1)?.metadata;
+if (eOwn?.memories?.find((m) => m.memoryId === KAYAK)?.outcome !== "counted" || fm(kayakRel).hits !== "1") bad.push("G7b admin A's own turn should count A's memory: " + JSON.stringify([eOwn?.memories, fm(kayakRel)]));
+// Undo: A undoes it; then B's undo of the undone id is the unknown-id 404; A's second undo is a 409.
+const undoAs = (id, user) => fetch(`${process.env.BASE}/admin/memory/learned/${id}/undo`, { method: "POST", headers: adminAs(user), body: "{}" }).then(async (r) => ({ status: r.status, body: await r.json() }));
+const undoA1 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-a");
+const undoB2 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-b");
+const undoUnknown = await undoAs("20260101T000000000Z-00000001", "admin-b");
+const undoA2 = await undoAs(kayakEvent?.metadata?.learnedId, "admin-a");
+if (undoA1.status !== 200 || undoB2.status !== 404 || undoB2.body.error !== undoUnknown.body.error || undoA2.status !== 409) bad.push("G7b undo of an undone memory: " + JSON.stringify([undoA1, undoB2, undoUnknown, undoA2]));
 
 // G8. The admin API and doctor.
 const patch = (body) => fetch(`${process.env.BASE}/admin/config/memory`, { method: "PATCH", headers: adminAs("admin-a"), body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));

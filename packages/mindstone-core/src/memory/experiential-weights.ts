@@ -213,6 +213,8 @@ export function resolveWeightableMemories(ids: readonly string[], options: { con
       const path = resolve(doc.path);
       // A symlinked file is never weighted: a write would replace the link with a copy, or reach outside the store.
       try { if (!lstatSync(path).isFile()) return undefined; } catch { return undefined; }
+      // A hard-linked file neither: the atomic rename would split the link, leaving the other name with the old text.
+      try { if (lstatSync(path).nlink > 1) return undefined; } catch { return undefined; }
       // Only a file in the memory or journal folder, judged on the real path (a symlinked folder can point
       // anywhere), never the memory index (MEMORY.md) and never LOG.md.
       const realPath = real(path);
@@ -486,7 +488,9 @@ function applyPatch(memory: WeightableMemory, patch: FieldPatch, ctx: { paths: M
   let file: string | undefined;
   if (memory.store === "frontmatter" && memory.path) {
     // Never through a link: a symlink would be replaced by a copy (the resolver already refuses one).
-    if (lstatSync(memory.path).isSymbolicLink()) throw new ExperientialStoreError("the memory file is a symbolic link; it is not weighted");
+    const linkStat = lstatSync(memory.path);
+    if (linkStat.isSymbolicLink()) throw new ExperientialStoreError("the memory file is a symbolic link; it is not weighted");
+    if (linkStat.nlink > 1) throw new ExperientialStoreError("the memory file has other hard links; it is not weighted");
     const raw = readFileSync(memory.path, "utf-8");
     const fm: Partial<Record<ExperientialField, string | number | boolean | null>> = {};
     for (const field of changed) fm[field] = (after as Record<string, unknown>)[field] === undefined ? null : (after as Record<string, string | number | boolean>)[field]!;
