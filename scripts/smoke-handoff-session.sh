@@ -6,7 +6,7 @@
 # Now core checks the session too, with or without a `classification` block:
 #   - another session's handoff is not replayed, and the model is not sent its tail
 #   - the session that wrote it still gets it, once
-#   - a handoff with no "- Session:" line (none written since #38 lacks one) is replayed nowhere
+#   - a handoff with no "- Session:" line (only a hand-made one) is replayed nowhere
 #   - a non-owner (scoped) turn still never gets one
 # No config block involved; binds no port. Synthetic data only.
 set -euo pipefail
@@ -41,8 +41,10 @@ const own = await turn("agent:default:writer");
 ok(own.handoffReplay !== undefined && sent().includes("TAIL-CANARY"), "the session that wrote it still gets it");
 const again = await turn("agent:default:writer");
 ok(again.handoffReplay === undefined, "once");
-const scoped = await turn("app:a1:agent:default", { ownerContext: false, scope: { appId: "a1", agentId: "default" } });
-ok(scoped.handoffReplay === undefined && !sent().includes("TAIL-CANARY"), "a scoped (non-owner) turn never gets one");
+// A non-owner turn in the very session that wrote it still gets none: the owner gate, on its own.
+writeAutoCompactHandoff({ sessionKey: "agent:default:writer2", agentId: "default", event, entries: [{ ...entry, id: "e2", sessionKey: "agent:default:writer2" }] });
+const scoped = await turn("agent:default:writer2", { ownerContext: false, scope: { appId: "a1", agentId: "default" } });
+ok(scoped.handoffReplay === undefined && !sent().includes("TAIL-CANARY"), "a non-owner turn never gets one, even in the writing session");
 
 // A handoff with no session line: nothing says whose it is, so it goes nowhere.
 fs.writeFileSync(currentHandoffPath(), "# MindStone-Agent Auto-Compact Handoff\n\n## Recent transcript tail\n\nTAIL-CANARY legacy\n");
