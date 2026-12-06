@@ -102,7 +102,7 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
  */
 export const TOOL_WHEN_TO_USE: Readonly<Record<string, string>> = {
   mindstone_memory_search:
-    "search before you answer or act on anything about the owner (preferences, people, plans, what they told you, past decisions). Not for general knowledge or small talk.",
+    "search before you answer or act on anything about the owner (preferences, people, plans, what they told you, past decisions) that isn't already in this conversation. Not for general knowledge or small talk.",
   mindstone_memory_read: "open a document mindstone_memory_search found when its snippet isn't enough.",
   delegate:
     "hand off self-contained work (research, a long draft, parallel parts); do quick requests yourself. Treat its result as a hypothesis: re-check it before stating it as fact.",

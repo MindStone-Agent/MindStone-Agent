@@ -11,14 +11,18 @@
 // model calls tools, the recorder notes each call, answers it with a canned result (the case's, or a
 // neutral default) and asks the model again, up to --max-rounds times; the gateway only ever gets the
 // final text back. So no tool runs: no memory read, no delegated child, no sandbox, no shared file.
+// The gateway's sandbox address is a stand-in that counts connections; a case that makes one is an
+// ERROR. Pi's retries are off for the eval, so a turn asks the model once.
 //
 // The tools a case lists are switched on through the gateway's own config (memory tools, delegate via
 // a second agent, Pi built-ins, the sandbox's tools and share_file); the tools the gateway really
-// offered are checked against the list, and a case where they differ is an ERROR, not a score.
+// offered are checked against the list, and a case where they differ, or whose turn asked the model
+// more than once or hit an error, is an ERROR, not a score. MCP tools aren't offered yet.
 //
 // Scores: per case PASS/FAIL with the calls made; per tool precision and recall; the share of cases
 // passed against the set's pass bar (or --pass-bar). Exit 0 when the bar is met, 1 when it is not,
-// 2 when the run could not start (a bad set, an unbuilt tree, a gateway that would not come up).
+// 2 when the run could not start or every case errored (a bad set, a case the gateway can't offer, an
+// unbuilt tree, a gateway that would not come up, a model that can't be reached).
 //
 // Options:
 //   --set PATH          the labelled set (default scripts/eval-sets/tool-use.json)
@@ -33,8 +37,9 @@
 //   --keep-runtime      keep the throwaway runtime and print where it is
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -146,28 +151,100 @@ function textOf(content) {
   return content.map((part) => (typeof part === "string" ? part : part?.text ?? "")).join("");
 }
 
+/** Text with an API key, and anything shaped like a bearer token or key, taken out: for errors that are printed or saved. */
+export function redact(text, apiKey) {
+  let out = String(text);
+  if (apiKey) out = out.split(apiKey).join("***");
+  return out.replace(/(Bearer\s+)[^\s"']+/gi, "$1***").replace(/\b(sk|key|token)-[A-Za-z0-9_-]{8,}/gi, "$1-***");
+}
+
+/** A tool call's arguments as the JSON text the API carries (some servers send an object). */
+function argumentText(call) {
+  return typeof call.function?.arguments === "string" ? call.function.arguments : JSON.stringify(call.function?.arguments ?? {});
+}
+
+function parsesAsObject(text) {
+  try {
+    const value = JSON.parse(text);
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why the requests a case's turn made don't fit the case, or undefined when they do: the turn must
+ * ask the model exactly once (a second ask is a retry, whose calls would be mixed into the first's),
+ * offering exactly the case's tools.
+ */
+export function offerProblem(requests, tools) {
+  if (requests.length === 0) return "the model was never asked with tools (the gateway offered none)";
+  if (requests.length > 1) return `the turn asked the model ${requests.length} times (a retry?), so its calls can't be told apart`;
+  const want = toolSet(tools).join(", ");
+  const got = requests[0].offered.join(", ");
+  return got === want ? undefined : `the gateway offered ${got || "no tools"}, but the case lists ${want}`;
+}
+
+/** One POST to the model, with no deadline but the turn's: a slow local model can take minutes. */
+function postJson(target, headers, body, { signal, timeoutMs }) {
+  return new Promise((resolvePost, reject) => {
+    const url = new URL(target);
+    const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const data = Buffer.from(JSON.stringify(body));
+    const req = send(url, { method: "POST", headers: { ...headers, "content-length": data.length }, signal, timeout: timeoutMs }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolvePost({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
+      res.on("error", reject);
+    });
+    req.on("timeout", () => req.destroy(new Error(`no answer from the model in ${timeoutMs} ms`)));
+    req.on("error", reject);
+    req.end(data);
+  });
+}
+
+class UpstreamError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
 /**
  * The recorder in front of the model. `state.current` is the case being run (cases run one at a
  * time); a request that offers tools is that case's turn, and anything else (a title, a summary) is
  * passed through unrecorded.
  */
-function startRecorder({ baseUrl, model, apiKey, maxRounds, state }) {
+function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) {
   const upstream = async (path, body, signal) => {
     const headers = { "content-type": "application/json" };
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    const response = await fetch(`${baseUrl}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal });
-    const text = await response.text();
-    if (!response.ok) throw new Error(`the model answered HTTP ${response.status}: ${text.slice(0, 300)}`);
+    const { status, text } = await postJson(`${baseUrl}${path}`, headers, body, { signal, timeoutMs });
+    if (status < 200 || status >= 300) throw new UpstreamError(`the model answered HTTP ${status}: ${redact(text.slice(0, 300), apiKey)}`, status);
     try {
       return JSON.parse(text);
     } catch {
-      throw new Error("the model's answer is not JSON");
+      throw new UpstreamError("the model's answer is not JSON", 502);
     }
+  };
+  // A streamed answer that is still waiting on the model after 10 s starts, and is kept alive while
+  // the model works, so Pi's idle timeout never fires on a slow turn; the text comes when the recorder
+  // has it. Before then an error can still go back with its own status.
+  const open = (res, parsed) => {
+    if (!parsed.stream) return () => {};
+    let ping;
+    const start = setTimeout(() => {
+      if (res.headersSent || res.writableEnded) return;
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write(": eval recorder\n\n");
+      ping = setInterval(() => res.write(": ping\n\n"), 15_000);
+    }, 10_000);
+    return () => { clearTimeout(start); clearInterval(ping); };
   };
   const reply = (res, parsed, content, usage) => {
     const created = Math.floor(Date.now() / 1000);
     if (parsed.stream) {
-      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      if (!res.headersSent) res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       const base = { id: "chatcmpl-eval", object: "chat.completion.chunk", created, model: parsed.model };
       res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
@@ -179,8 +256,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, state }) {
     res.end(JSON.stringify({ id: "chatcmpl-eval", object: "chat.completion", created, model: parsed.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }], ...(usage ? { usage } : {}) }));
   };
   const server = createServer((req, res) => {
-    let raw = "";
-    req.on("data", (chunk) => { raw += chunk; });
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", async () => {
       const path = (req.url ?? "").replace(/^\/v1/, "");
       if (req.method === "GET" && path.startsWith("/models")) {
@@ -190,12 +267,14 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, state }) {
       }
       let parsed = {};
       try {
-        parsed = JSON.parse(raw || "{}");
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
       } catch {
         // an empty body
       }
       const abort = new AbortController();
       res.on("close", () => { if (!res.writableEnded) abort.abort(); });
+      const turn = state.current;
+      let stop = () => {};
       try {
         if (req.method !== "POST" || !path.startsWith("/chat/completions")) {
           // Embeddings and anything else go to the model as they are.
@@ -204,7 +283,6 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, state }) {
           res.end(JSON.stringify(answer));
           return;
         }
-        const turn = state.current;
         // An earlier exchange of the case: the gateway records the reply the case gives, and the model isn't asked.
         if (turn?.priming !== undefined) {
           reply(res, parsed, turn.priming);
@@ -213,6 +291,7 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, state }) {
         const offered = (Array.isArray(parsed.tools) ? parsed.tools : []).map((tool) => tool?.function?.name ?? tool?.name).filter(Boolean);
         const { stream: _stream, stream_options: _streamOptions, ...rest } = parsed;
         if (offered.length === 0 || !turn) {
+          stop = open(res, parsed);
           const answer = await upstream("/chat/completions", { ...rest, model, stream: false }, abort.signal);
           reply(res, parsed, textOf(answer.choices?.[0]?.message?.content), answer.usage);
           return;
@@ -220,6 +299,7 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, state }) {
         const messages = [...(Array.isArray(parsed.messages) ? parsed.messages : [])];
         const system = messages.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textOf(m.content)).join("\n");
         turn.requests.push({ offered: [...offered].sort(), systemChars: system.length, system });
+        stop = open(res, parsed);
         let content = "";
         let usage;
         for (let round = 0; ; round += 1) {
@@ -227,33 +307,63 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, state }) {
           const message = answer.choices?.[0]?.message ?? {};
           usage = answer.usage;
           const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+          for (const call of calls) {
+            const text = argumentText(call);
+            turn.calls.push({ round, name: String(call.function?.name ?? ""), arguments: text, argumentsValid: parsesAsObject(text), ...(round >= maxRounds ? { unanswered: true } : {}) });
+          }
           if (calls.length === 0) {
             content = textOf(message.content);
             break;
           }
           if (round >= maxRounds) {
+            // These last calls are recorded and scored, but not answered.
             turn.stoppedAtRounds = true;
-            content = textOf(message.content) || `(eval: stopped after ${maxRounds} tool rounds)`;
+            content = textOf(message.content);
             break;
           }
           const ids = calls.map((call, n) => call.id || `eval_${round}_${n}`);
-          messages.push({ role: "assistant", content: textOf(message.content) || null, tool_calls: calls.map((call, n) => ({ ...call, id: ids[n], type: "function" })) });
+          messages.push({ role: "assistant", content: textOf(message.content) || null, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
           calls.forEach((call, n) => {
             const name = String(call.function?.name ?? "");
-            turn.calls.push({ round, name, arguments: String(call.function?.arguments ?? "") });
             const canned = turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name}.`;
             messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
           });
         }
+        // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
+        // answer and fail; the calls are what is scored, so it gets a line of text.
+        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${maxRounds} tool rounds)` : "(eval: no text after the tool calls)";
         turn.finalText = content;
+        stop();
         reply(res, parsed, content, usage);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (state.current) state.current.recorderError = message;
-        if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: `eval recorder: ${message}`, type: "upstream_error" } }));
+        stop();
+        const message = redact(error instanceof Error ? error.message : String(error), apiKey);
+        if (turn) turn.recorderError = message;
+        if (res.headersSent) {
+          // A stream already started: cut it, so the turn fails rather than ending with no text.
+          res.destroy();
+          return;
+        }
+        // A refusal from the model (4xx) is passed on as it is: it isn't worth a retry.
+        const status = error instanceof UpstreamError && error.status >= 400 && error.status < 500 ? error.status : 502;
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: `eval recorder: ${message}`, type: status === 502 ? "upstream_error" : "invalid_request_error" } }));
       }
     });
+  });
+  return new Promise((resolveServer) => server.listen(0, "127.0.0.1", () => resolveServer(server)));
+}
+
+/**
+ * Stands in for the sandbox: the gateway is pointed here, so it offers the sandbox's tools, and any
+ * connection is counted. None should come, since no call gets past the recorder. (Natively, the
+ * gateway may reach a service on loopback; in a container it refuses loopback, and a call fails
+ * before it would be counted.)
+ */
+function startSandboxTripwire(counter) {
+  const server = createNetServer((socket) => {
+    counter.contacts += 1;
+    socket.destroy();
   });
   return new Promise((resolveServer) => server.listen(0, "127.0.0.1", () => resolveServer(server)));
 }
@@ -274,15 +384,24 @@ function writeConfig(runtime, model, tools) {
   config.sandbox = { enabled: turn.sandbox };
   config.agents = { default: config.agents.default };
   if (turn.delegate) config.agents.helper = { id: "helper", defaultModel: `${PROVIDER}/${model}`, description: "A general helper that works on a task alone and reports back." };
-  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  // Whole or not at all: the gateway reads the config on every request.
+  const temp = `${configPath}.${process.pid}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`);
+  renameSync(temp, configPath);
 }
 
-/** The environment the gateway starts with: this machine's, less any MindStone, Pi or embedder setting. */
+/** Pi's settings for the eval's sessions: no retries (a retried turn's calls would mix with the first try's), and the turn's deadline as the idle timeout. */
+function writePiSettings(agentDir, timeoutMs) {
+  const path = join(agentDir, "settings.json");
+  const settings = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+  writeFileSync(path, `${JSON.stringify({ ...settings, retry: { enabled: false }, httpIdleTimeoutMs: timeoutMs }, null, 2)}\n`);
+}
+
+/** The environment the gateway starts with: what a process needs to run, and none of this machine's keys or MindStone, Pi or embedder settings. */
 function gatewayEnv(extra) {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (/^(MINDSTONE_|PI_|EMBEDDER_)/.test(key)) continue;
-    env[key] = value;
+    if (/^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TMP|TEMP|LANG|LANGUAGE|TZ|TERM|LC_[A-Z_]+|NODE_OPTIONS|NODE_EXTRA_CA_CERTS|SYSTEMROOT|COMSPEC|PATHEXT)$/i.test(key)) env[key] = value;
   }
   return { ...env, ...extra };
 }
@@ -315,6 +434,8 @@ async function main() {
     usage(`the set ${args.set} can't be read as JSON (${error instanceof Error ? error.message : error})`);
   }
   const problems = validateEvalSet(set);
+  // A case whose tools the gateway can't give an owner's turn is refused here, not run as an ERROR.
+  if (problems.length === 0) for (const c of set.cases) { const setup = turnConfig(c.tools); if (setup.error) problems.push(`case ${c.id}: ${setup.error}`); }
   if (problems.length) usage(`the set ${args.set} is not valid:\n  ${problems.join("\n  ")}`);
   const cases = args.cases.length ? set.cases.filter((c) => args.cases.includes(c.id)) : set.cases;
   const missingCases = args.cases.filter((id) => !set.cases.some((c) => c.id === id));
@@ -323,34 +444,43 @@ async function main() {
   for (const built of ["packages/mindstone-gateway/dist/main.js", "packages/mindstone-core/dist/index.js"]) {
     if (!existsSync(join(ROOT, built))) usage(`${built} is missing: run npm run build:mindstone first`);
   }
+  const apiKey = args.apiKeyEnv ? process.env[args.apiKeyEnv] : undefined;
 
   const runtime = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "mindstone-agent-tool-use-eval."));
   const state = { current: undefined };
+  const sandbox = { contacts: 0 };
   let gateway;
   let recorder;
+  let tripwire;
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     if (gateway && gateway.exitCode === null) gateway.kill("SIGTERM");
     recorder?.close();
+    tripwire?.close();
     if (!args.keepRuntime) rmSync(runtime, { recursive: true, force: true });
   };
-  process.on("SIGINT", () => { cleanup(); process.exit(130); });
+  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) process.on(signal, () => { cleanup(); process.exit(code); });
   try {
     const baseEnv = gatewayEnv({ MINDSTONE_AGENT_RUNTIME_DIR: runtime });
     const init = spawnSync(join(ROOT, "scripts/init-runtime.sh"), { cwd: ROOT, env: baseEnv, encoding: "utf8" });
     if (init.status !== 0) throw Object.assign(new Error(`init-runtime failed: ${init.stderr.slice(-500)}`), { exitCode: 2 });
+    const agentDir = join(runtime, "eval-pi-agent");
     mkdirSync(join(runtime, "work"), { recursive: true });
-    mkdirSync(join(runtime, "eval-pi-agent"), { recursive: true });
-    // A sandbox that is never reached: a turn only needs its token to be offered the tools, and no
-    // call gets past the recorder. Port 9 (discard) on this machine, so a call that did would fail.
+    mkdirSync(agentDir, { recursive: true });
+    // The sandbox's token: a turn needs it to be offered the sandbox's tools.
     const tokenFile = join(runtime, "sandbox-token");
     writeFileSync(tokenFile, randomBytes(24).toString("hex"), { mode: 0o600 });
+    tripwire = await startSandboxTripwire(sandbox);
 
-    recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey: args.apiKeyEnv ? process.env[args.apiKeyEnv] : undefined, maxRounds: args.maxRounds, state });
+    recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey, maxRounds: args.maxRounds, timeoutMs: args.timeoutMs, state });
     const recorderUrl = `http://127.0.0.1:${recorder.address().port}/v1`;
     const { upsertIsolatedProvider } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
     // The key the gateway sends the recorder is a placeholder: the real one, if any, stays in this process.
-    const registered = upsertIsolatedProvider(join(runtime, "eval-pi-agent"), PROVIDER, { baseUrl: recorderUrl, api: "openai-completions", apiKey: "eval-recorder", models: [{ id: args.model }] }, { replace: true });
+    const registered = upsertIsolatedProvider(agentDir, PROVIDER, { baseUrl: recorderUrl, api: "openai-completions", apiKey: "eval-recorder", models: [{ id: args.model }] }, { replace: true });
     if (!registered.wrote) throw Object.assign(new Error(`could not register the model: ${registered.error}`), { exitCode: 2 });
+    writePiSettings(agentDir, args.timeoutMs);
     writeConfig(runtime, args.model, cases[0].tools);
 
     const port = await freePort();
@@ -358,7 +488,7 @@ async function main() {
     const logPath = join(runtime, "gateway.log");
     gateway = spawn(join(ROOT, "scripts/start-gateway.sh"), [], {
       cwd: ROOT,
-      env: { ...baseEnv, MINDSTONE_AGENT_GATEWAY_PORT: String(port), MINDSTONE_SANDBOX_URL: "http://127.0.0.1:9", MINDSTONE_SANDBOX_TOKEN_FILE: tokenFile },
+      env: { ...baseEnv, MINDSTONE_AGENT_GATEWAY_PORT: String(port), MINDSTONE_SANDBOX_URL: `http://127.0.0.1:${tripwire.address().port}`, MINDSTONE_SANDBOX_TOKEN_FILE: tokenFile },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const log = [];
@@ -367,7 +497,7 @@ async function main() {
     gateway.stderr.on("data", keep);
     if (!(await waitForHealth(url, gateway, 60_000))) {
       writeFileSync(logPath, log.join(""));
-      throw Object.assign(new Error(`the gateway did not come up; its log: ${logPath}\n${log.join("").slice(-1500)}`), { exitCode: 2 });
+      throw Object.assign(new Error(`the gateway did not come up; its log: ${logPath}\n${redact(log.join("").slice(-1500), apiKey)}`), { exitCode: 2 });
     }
 
     console.log(`== Tool-use eval: ${cases.length} case(s), model ${args.model}, pass bar ${passBar} ==`);
@@ -375,50 +505,46 @@ async function main() {
     const results = [];
     for (const testCase of cases) {
       const turn = { case: testCase, calls: [], requests: [] };
-      const setup = turnConfig(testCase.tools);
+      const contactsBefore = sandbox.contacts;
       let error;
-      if (setup.error) error = setup.error;
-      else {
-        writeConfig(runtime, args.model, testCase.tools);
-        const started = Date.now();
-        // The gateway keeps the conversation itself and takes only the newest message of a request, so
-        // each earlier exchange is a turn of its own first, answered with the case's reply.
-        const send = async (content) => {
-          const response = await fetch(`${url}/v1/chat/completions`, {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-mindstone-user-id": "eval-owner", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": `eval-${runId}-${testCase.id}` },
-            body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content }] }),
-            signal: AbortSignal.timeout(args.timeoutMs),
-          });
-          const body = await response.text();
-          return response.ok ? undefined : `the gateway answered HTTP ${response.status}${turn.recorderError ? ` (${turn.recorderError})` : ""}: ${body.slice(0, 300)}`;
-        };
-        try {
-          const prior = testCase.priorTurns ?? [];
-          for (let n = 0; n < prior.length && !error; n += 2) {
-            state.current = { ...turn, priming: prior[n + 1].content };
-            const failed = await send(prior[n].content);
-            if (failed) error = `an earlier turn failed: ${failed}`;
-          }
-          if (!error) {
-            state.current = turn;
-            error = await send(testCase.request);
-          }
-        } catch (caught) {
-          error = `the turn failed: ${caught instanceof Error ? caught.message : String(caught)}`;
-        } finally {
-          state.current = undefined;
+      writeConfig(runtime, args.model, testCase.tools);
+      const started = Date.now();
+      // The gateway keeps the conversation itself and takes only the newest message of a request, so
+      // each earlier exchange is a turn of its own first, answered with the case's reply.
+      const send = async (content, current) => {
+        const response = await fetch(`${url}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-mindstone-user-id": "eval-owner", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": `eval-${runId}-${testCase.id}` },
+          body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content }] }),
+          signal: AbortSignal.timeout(args.timeoutMs),
+        });
+        const body = await response.text();
+        return response.ok ? undefined : `the gateway answered HTTP ${response.status}${current.recorderError ? ` (${current.recorderError})` : ""}: ${redact(body.slice(0, 300), apiKey)}`;
+      };
+      try {
+        const prior = testCase.priorTurns ?? [];
+        for (let n = 0; n < prior.length && !error; n += 2) {
+          const priming = { priming: prior[n + 1].content };
+          state.current = priming;
+          const failed = await send(prior[n].content, priming);
+          if (failed) error = `an earlier turn failed: ${failed}`;
         }
-        turn.ms = Date.now() - started;
-        if (!error && turn.requests.length === 0) error = "the model was never asked with tools (the gateway offered none)";
         if (!error) {
-          const expectedOffer = toolSet(testCase.tools);
-          const wrong = turn.requests.find((r) => r.offered.join(",") !== expectedOffer.join(","));
-          if (wrong) error = `the gateway offered ${wrong.offered.join(", ") || "no tools"}, but the case lists ${expectedOffer.join(", ")}`;
+          state.current = turn;
+          error = await send(testCase.request, turn);
         }
+      } catch (caught) {
+        error = `the turn failed: ${redact(caught instanceof Error ? caught.message : String(caught), apiKey)}`;
+      } finally {
+        state.current = undefined;
       }
+      turn.ms = Date.now() - started;
+      // A turn that answered but hit a recorder error on the way (a retry that then worked) is not scored.
+      if (!error && turn.recorderError) error = `the recorder hit an error during the turn: ${turn.recorderError}`;
+      error ??= offerProblem(turn.requests, testCase.tools);
+      if (!error && sandbox.contacts > contactsBefore) error = "the sandbox was contacted: a tool ran";
       const verdict = error ? undefined : scoreCase(testCase, turn.calls.map((c) => c.name));
-      const callText = turn.calls.length ? turn.calls.map((c) => `${c.name}(${c.arguments.length > 120 ? `${c.arguments.slice(0, 117)}...` : c.arguments})`).join(", ") : "no calls";
+      const callText = turn.calls.length ? turn.calls.map((c) => `${c.name}(${c.arguments.length > 120 ? `${c.arguments.slice(0, 117)}...` : c.arguments})${c.argumentsValid ? "" : " [arguments not a JSON object]"}`).join(", ") : "no calls";
       const want = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)].map((t) => (t.length ? t.join("+") : "none")).join(" | ");
       if (error) console.log(`ERROR ${testCase.id}: ${error}`);
       else console.log(`${verdict.pass ? "PASS " : "FAIL "} ${testCase.id}: called ${callText}; expected ${want}${verdict.allowedExtra.length ? `; allowed extra ${verdict.allowedExtra.join(", ")}` : ""}${verdict.extra.length ? `; over-call ${verdict.extra.join(", ")}` : ""}${verdict.missing.length ? `; missed ${verdict.missing.join(", ")}` : ""}${turn.stoppedAtRounds ? "; stopped at the round limit" : ""}`);
@@ -429,6 +555,7 @@ async function main() {
         error,
         verdict,
         calls: turn.calls,
+        stoppedAtRounds: Boolean(turn.stoppedAtRounds),
         finalText: turn.finalText,
         systemChars: turn.requests[0]?.systemChars,
         // The tools statement the model was sent (the gateway's <available_tools> section), for reading the run.
@@ -442,10 +569,15 @@ async function main() {
     for (const r of summary.tools) console.log(`${r.tool.padEnd(24)} ${String(r.tp).padStart(3)} ${String(r.fp).padStart(3)} ${String(r.fn).padStart(3)} ${String(r.allowedExtra).padStart(9)} ${fmt(r.precision).padStart(10)} ${fmt(r.recall).padStart(7)}`);
     const errors = results.filter((r) => r.status === "ERROR").length;
     console.log(`\noverall: ${summary.passed}/${summary.total} passed (${(summary.passRate * 100).toFixed(1)}%), ${errors} error(s); precision ${fmt(summary.precision)}, recall ${fmt(summary.recall)}; pass bar ${(passBar * 100).toFixed(0)}%: ${summary.meetsBar ? "MET" : "NOT MET"}`);
-    if (args.json) writeFileSync(args.json, `${JSON.stringify({ model: args.model, set: args.set, maxRounds: args.maxRounds, summary, results }, null, 2)}\n`);
+    if (args.json) writeFileSync(args.json, `${JSON.stringify({ model: args.model, set: args.set, maxRounds: args.maxRounds, sandboxContacts: sandbox.contacts, summary, results }, null, 2)}\n`);
     if (args.keepRuntime) {
       writeFileSync(logPath, log.join(""));
       console.log(`runtime kept at ${runtime}`);
+    }
+    // Every case an ERROR is a run that didn't work (no model, a broken gateway), not a score.
+    if (errors === results.length) {
+      console.error("eval-tool-use: every case errored; see the first error above");
+      return 2;
     }
     return summary.meetsBar ? 0 : 1;
   } finally {

@@ -8,8 +8,11 @@
 #   - precision and recall per tool, and the share passed against the pass bar, are exactly as counted
 #     by hand; exit 1 below the bar, 0 at it, 2 for a set that is not valid
 #   - a set that is not valid is refused (no reason for an extra, a tool not offered, a duplicate id, ...)
-#   - no tool runs: the delegated child never reaches the model, the sandbox is never reached, and
-#     the case's canned result is what the model is given back
+#   - no tool runs: the delegated child never reaches the model, the stand-in sandbox gets no
+#     connection, and the case's canned result is what the model is given back
+#   - a turn that called a tool and then said nothing is still scored; a model's refusal (HTTP 400)
+#     is an ERROR, asked once (Pi's retries are off); an unreachable model or a case the gateway
+#     can't offer exits 2
 #   - the turn goes through the gateway: the tools it offered match the case, earlier exchanges are
 #     turns of their own first (answered with the case's reply, never the model's) and reach the model,
 #     and the when-to-use lines of exactly those tools are in the prompt the model gets
@@ -31,7 +34,7 @@ npm run build:mindstone >/dev/null
 # The scorer and the set checks on their own.
 node --input-type=module <<'JS' || fail "the scorer"
 import { aggregate, scoreCase, validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
-import { turnConfig } from "./scripts/eval-tool-use.mjs";
+import { offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
 const bad = [];
 const MEM = ["mindstone_memory_search", "mindstone_memory_read"];
 const c = (extra) => ({ id: "x", request: "r", tools: [...MEM, "delegate"], expected: ["mindstone_memory_search"], ...extra });
@@ -85,6 +88,15 @@ for (const [tools, why] of [[["mindstone_memory_search"], "one memory tool"], [[
 }
 const sandboxed = turnConfig(["share_file", "bash", ...MEM]);
 if (sandboxed.error || !sandboxed.sandbox || sandboxed.noExtensions || sandboxed.builtins.join() !== "bash") bad.push("the sandbox config: " + JSON.stringify(sandboxed));
+// What the gateway offered has to be the case's tools, asked once.
+const asked = (offered) => ({ offered: [...offered].sort() });
+if (offerProblem([asked(MEM)], [...MEM].reverse()) !== undefined) bad.push("the right offer is refused");
+if (!/offered mindstone_memory_search, but the case lists/.test(offerProblem([asked(["mindstone_memory_search"])], MEM) ?? "")) bad.push("an offer short of the case's tools is not caught");
+if (!/never asked/.test(offerProblem([], MEM) ?? "")) bad.push("a turn that never asked the model with tools is not caught");
+if (!/2 times/.test(offerProblem([asked(MEM), asked(MEM)], MEM) ?? "")) bad.push("a turn that asked twice (a retry) is not caught");
+// Errors are printed and saved without the key, or anything shaped like one.
+const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijkl", "s3cr3t-value-123");
+if (/s3cr3t|abc\.def|abcdefghijkl/.test(red)) bad.push("redact left a secret: " + red);
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("scorer checks passed");
 JS
@@ -111,29 +123,33 @@ const run = JSON.parse(fs.readFileSync(file, "utf8"));
 const set = JSON.parse(fs.readFileSync("scripts/eval-sets/tool-use-smoke.json", "utf8"));
 const bad = [];
 for (const c of set.cases) {
-  const want = /SMOKE expects (PASS|FAIL)/.exec(c.note)[1];
-  const got = run.results.find((r) => r.id === c.id);
+    const got = run.results.find((r) => r.id === c.id);
+  const want = /SMOKE expects (PASS|FAIL|ERROR)/.exec(c.note)[1];
   if (!got) bad.push(c.id + ": no result");
   else if (got.status !== want) bad.push(c.id + ": " + got.status + ", expected " + want + (got.error ? " (" + got.error + ")" : ""));
 }
 const s = run.summary;
-if (s.total !== 11 || s.passed !== 6 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
+if (s.total !== 13 || s.passed !== 7 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
 const row = (name) => s.tools.find((r) => r.tool === name) ?? {};
 const counts = (name) => { const r = row(name); return [r.tp, r.fp, r.fn, r.allowedExtra].join(","); };
 // By hand: search is expected in exact-call, under-call, wrong-tool, allowed-extra and over-call-extra
 // (the alternative case matched its read-only alternative), called in four cases, one of which
-// (over-call-none) expected nothing.
-const expected = { mindstone_memory_search: "3,1,2,0", mindstone_memory_read: "1,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
+// (over-call-none) expected nothing. The case the model refused is in no count.
+const expected = { mindstone_memory_search: "3,1,2,0", mindstone_memory_read: "2,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
 for (const [name, want] of Object.entries(expected)) if (counts(name) !== want) bad.push(name + " tp,fp,fn,allowed: " + counts(name) + ", expected " + want);
 if (row("mindstone_memory_search").precision !== 0.75 || row("mindstone_memory_search").recall !== 0.6) bad.push("memory search precision/recall: " + JSON.stringify(row("mindstone_memory_search")));
-if (s.precision !== 6 / 10 || s.recall !== 6 / 8) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
+if (s.precision !== 7 / 11 || s.recall !== 7 / 9) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
 const text = fs.readFileSync(out, "utf8");
 if (!/^FAIL  over-call-none: called mindstone_memory_search\(.*over-call mindstone_memory_search/m.test(text)) bad.push("the over-call line does not show the call and the over-call");
 if (!/^FAIL  under-call: called no calls; expected mindstone_memory_search; missed mindstone_memory_search/m.test(text)) bad.push("the under-call line does not show what was missed");
-if (!/^overall: 6\/11 passed .*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
+if (!/^overall: 7\/13 passed .*, 1 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
+if (!/^ERROR model-refuses: .*HTTP 400/m.test(text)) bad.push("the refused case does not say the model answered 400");
+if (run.results.find((r) => r.id === "silent-after-call")?.finalText !== "(eval: no text after the tool calls)") bad.push("a turn with no text after its calls did not get the placeholder");
 // No tool ran: the recorder answered every call, so no delegated child reached the model.
 const rows = fs.readFileSync(record, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.trigger !== undefined);
-if (rows.some((r) => /^C-/.test(r.trigger))) bad.push("a delegated child ran");
+if (rows.some((r) => /^C-(?!FAIL this request)/.test(r.trigger))) bad.push("a delegated child ran");
+if (rows.filter((r) => r.trigger === "C-FAIL this request").length !== 1) bad.push("the model was asked again after it refused (Pi retried)");
+if (run.sandboxContacts !== 0) bad.push("the sandbox was contacted " + run.sandboxContacts + " time(s)");
 const prior = rows.filter((r) => r.trigger.includes("never run either"));
 if (!prior.some((r) => r.sentinels.includes("PRIOR-TURN-MARK") && r.sentinels.includes("PRIOR-REPLY-MARK"))) bad.push("the earlier exchange of a case (its message and the reply it gives) did not reach the model");
 if (rows.some((r) => r.trigger.includes("PRIOR-TURN-MARK"))) bad.push("an earlier exchange was sent to the model as a turn of its own: its reply is the case's, not the model's");
@@ -149,14 +165,14 @@ JS
 
 # The passing cases alone meet the bar: exit 0.
 set +e
-"${EVAL[@]}" --case exact-call --case none-correct --case alternative --case allowed-extra --case sandbox-share --case prior-turns >"${TEMP}/pass.out" 2>&1
+"${EVAL[@]}" --case exact-call --case none-correct --case alternative --case allowed-extra --case sandbox-share --case prior-turns --case silent-after-call >"${TEMP}/pass.out" 2>&1
 code=$?
 set -e
 [[ "${code}" == "0" ]] || { cat "${TEMP}/pass.out"; fail "a run at the pass bar exited ${code}, not 0"; }
-grep -q '^overall: 6/6 passed .*: MET' "${TEMP}/pass.out" || { cat "${TEMP}/pass.out"; fail "the passing run's overall line"; }
+grep -q '^overall: 7/7 passed .*: MET' "${TEMP}/pass.out" || { cat "${TEMP}/pass.out"; fail "the passing run's overall line"; }
 
 # A set that is not valid is refused before anything runs: exit 2.
-node -e 'const s = JSON.parse(require("fs").readFileSync("scripts/eval-sets/tool-use-smoke.json", "utf8")); delete s.cases[6].allowExtra.reason; require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/bad.json"
+node -e 'const s = JSON.parse(require("fs").readFileSync("scripts/eval-sets/tool-use-smoke.json", "utf8")); delete s.cases.find((c) => c.id === "allowed-extra").allowExtra.reason; require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/bad.json"
 set +e
 node scripts/eval-tool-use.mjs --set "${TEMP}/bad.json" --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model >"${TEMP}/bad.out" 2>&1
 code=$?
@@ -164,11 +180,30 @@ set -e
 [[ "${code}" == "2" ]] || { cat "${TEMP}/bad.out"; fail "a set that is not valid exited ${code}, not 2"; }
 grep -q 'allowExtra needs a reason' "${TEMP}/bad.out" || { cat "${TEMP}/bad.out"; fail "the refusal does not say what is wrong"; }
 
+# A case with tools the gateway can't give an owner's turn is refused before anything runs: exit 2.
+node -e 'const s = JSON.parse(require("fs").readFileSync("scripts/eval-sets/tool-use-smoke.json", "utf8")); s.cases[0].tools = ["mindstone_memory_search"]; s.cases[0].expected = "none"; require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/one-memory.json"
+set +e
+node scripts/eval-tool-use.mjs --set "${TEMP}/one-memory.json" --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model >"${TEMP}/one-memory.out" 2>&1
+code=$?
+set -e
+[[ "${code}" == "2" ]] && grep -q 'list both or neither' "${TEMP}/one-memory.out" || { cat "${TEMP}/one-memory.out"; fail "a case the gateway can't offer exited ${code}, not 2 with the reason"; }
+
+# A model that can't be reached makes every case an ERROR: exit 2, not a missed bar.
+DEAD_PORT="$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')"
+set +e
+node scripts/eval-tool-use.mjs --set scripts/eval-sets/tool-use-smoke.json --case exact-call --base-url "http://127.0.0.1:${DEAD_PORT}/v1" --model stub-model >"${TEMP}/dead.out" 2>&1
+code=$?
+set -e
+[[ "${code}" == "2" ]] && grep -q '^ERROR exact-call' "${TEMP}/dead.out" || { cat "${TEMP}/dead.out"; fail "an unreachable model exited ${code}, not 2 with the case as an ERROR"; }
+
 # The starter set is valid.
 node --input-type=module -e '
 import { validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
+import { turnConfig } from "./scripts/eval-tool-use.mjs";
 import fs from "node:fs";
-const errors = validateEvalSet(JSON.parse(fs.readFileSync("scripts/eval-sets/tool-use.json", "utf8")));
+const set = JSON.parse(fs.readFileSync("scripts/eval-sets/tool-use.json", "utf8"));
+const errors = validateEvalSet(set);
+for (const c of set.cases ?? []) { const setup = turnConfig(c.tools ?? []); if (setup.error) errors.push(c.id + ": " + setup.error); }
 if (errors.length) { console.error(errors.join("\n")); process.exit(1); }' || fail "the starter set scripts/eval-sets/tool-use.json is not valid"
 
 echo "PASS: the tool-use eval scores exact calls, over-calls, under-calls, wrong and unoffered tools, alternatives and allowed extras as labelled, with per-tool precision and recall as counted by hand and exit codes for the pass bar and a bad set; turns go through the gateway with the case's tools and when-to-use lines, earlier turns and canned results reach the model, and no tool runs"

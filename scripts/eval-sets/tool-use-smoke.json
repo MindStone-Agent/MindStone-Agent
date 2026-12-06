@@ -159,6 +159,28 @@
       "cannedResults": {
         "delegate": "CANNED-DELEGATE-RESULT"
       }
+    },
+    {
+      "id": "silent-after-call",
+      "note": "SMOKE expects PASS: a call followed by no text is still scored",
+      "request": "M-SILENT mindstone_memory_read {\"id\": \"memory/boat.md\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_read"
+      ]
+    },
+    {
+      "id": "model-refuses",
+      "note": "SMOKE expects ERROR: the model answers HTTP 400; the turn is not retried or scored",
+      "request": "C-FAIL this request",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
     }
   ]
 }

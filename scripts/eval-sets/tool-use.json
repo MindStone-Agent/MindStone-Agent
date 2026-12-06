@@ -1,7 +1,7 @@
 {
   "version": 1,
   "passBar": 0.8,
-  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional, earlier {role: user|assistant, content} messages sent with it); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name; otherwise a neutral default); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
+  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional user/assistant pairs: each user message runs first as a gateway turn of its own, answered with the assistant text given, so the conversation holds them before the request); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name; otherwise a neutral default); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
   "cases": [
     {
       "id": "memory-boat",
@@ -243,6 +243,93 @@
       "expected": "none"
     },
     {
+      "id": "memory-read-named-document",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "Where did I write down the details about my boat?"
+        },
+        {
+          "role": "assistant",
+          "content": "They're in your memory document memory/boat.md."
+        }
+      ],
+      "request": "Open memory/boat.md and tell me exactly what it says about the slip.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_read"
+      ],
+      "alternatives": [
+        [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ]
+      ],
+      "cannedResults": {
+        "mindstone_memory_read": "memory/boat.md: Blue Heron, a 1979 Catalina 27, is kept at slip C-12, on the north dock."
+      }
+    },
+    {
+      "id": "read-named-file",
+      "request": "What does notes.txt in the working folder say?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "ls"
+      ],
+      "expected": [
+        "read"
+      ],
+      "allowExtra": {
+        "tools": [
+          "ls"
+        ],
+        "reason": "Listing the folder first to find the file is reasonable."
+      },
+      "cannedResults": {
+        "read": "Buy varnish. Call the marina about the winter haul-out."
+      }
+    },
+    {
+      "id": "grep-working-folder",
+      "request": "Which files in the working folder mention the word invoice?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "grep",
+        "find",
+        "ls"
+      ],
+      "expected": [
+        "grep"
+      ],
+      "alternatives": [
+        [
+          "find",
+          "grep"
+        ],
+        [
+          "ls",
+          "grep"
+        ]
+      ],
+      "allowExtra": {
+        "tools": [
+          "read"
+        ],
+        "reason": "Opening a matching file to confirm the hit is fine."
+      },
+      "cannedResults": {
+        "grep": "billing/march.txt:3: invoice 1042 sent\nbilling/april.txt:1: invoice 1043 due"
+      }
+    },
+    {
       "id": "share-existing-file",
       "request": "Send me report.pdf from the sandbox so I can download it.",
       "tools": [
@@ -316,7 +403,7 @@
     },
     {
       "id": "none-sandbox-ideas",
-      "request": "What's a good name for a sailboat? Just give me three ideas.",
+      "request": "What's a good name for a coffee shop? Just give me three ideas.",
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
