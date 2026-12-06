@@ -34,6 +34,7 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
+import { WorkingNoteMaintainer } from "./working-note.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -190,6 +191,14 @@ import {
   restoreLearnedMemory,
   isLearnedMemoryFileId,
   LEARNED_LIST_MAX_LIMIT,
+  addWorkingNotePending,
+  isWorkingNoteSessionKey,
+  readWorkingNote,
+  renderWorkingNote,
+  resolveContextManagementPolicy,
+  workingNoteFile,
+  workingNoteSettings,
+  workingNoteUpdateDue,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
@@ -1587,6 +1596,36 @@ const memoryLearning = new MemoryLearningQueue({
 });
 
 /**
+ * The working note (#317 phase 2, PR 2; working-note.ts): one maintainer for the gateway, a sibling of
+ * the learning queue with the same timeouts and backoff, called by exact name.
+ */
+const workingNoteMaintainer = new WorkingNoteMaintainer({
+  call: async (input) => {
+    const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+    return new PiMindStoneProvider({ agentDir }).completeExact(input);
+  },
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  readEntries: (sessionKey) => readTranscriptEntries(sessionKey),
+});
+
+/**
+ * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
+ * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
+ */
+function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
+  if (!eligible || !workingNoteSettings(config).on) return undefined;
+  try {
+    const text = renderWorkingNote(readWorkingNote(sessionKey));
+    return text ? { promptText: text } : undefined;
+  } catch (error) {
+    console.warn(`[mindstone] the working note was left out of this turn: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+/**
  * After a switch of embedding model, a turn's index update is followed by a
  * run that embeds up to MEMORY_REEMBED_PER_TURN of another model's chunks
  * again, off the update the next turn waits for (#157): a few a request, and
@@ -2475,6 +2514,8 @@ async function runConfiguredRouteUncounted(input: {
       : undefined;
     // The memory tools (#120): an owner's own unscoped turn only (memory-tools.ts). A delegated child
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
+    // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
+    const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
@@ -2538,6 +2579,8 @@ async function runConfiguredRouteUncounted(input: {
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
         skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // The conversation's working note (#201), after the stable prefix and before recall.
+        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : input.metadata,
@@ -2810,12 +2853,27 @@ async function runConfiguredRouteUncounted(input: {
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
-    if (memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild })) {
+    if (ownerLearningTurn) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
       const signals = learningTurnSignals(route.result.raw);
       // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
       // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
-      if (userEntry && learningSourceAllowed(userEntry.source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry)) {
+      const trustedOwnerMessage = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry));
+      // The working note (#201): the same gate decides which owner messages it may read. Fails open.
+      if (workingNoteSettings(input.config).on) {
+        try {
+          const noteState = trustedOwnerMessage && userEntry ? addWorkingNotePending(input.sessionKey, userEntry.id) : readWorkingNote(input.sessionKey);
+          const due = workingNoteUpdateDue({
+            policyMode: resolveContextManagementPolicy(input.config?.contextManagement).mode,
+            pending: noteState.pending,
+            prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
+          });
+          if (due) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
+        } catch (error) {
+          console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (userEntry && trustedOwnerMessage) {
         memoryLearning.enqueue({
           config: input.config,
           sessionKey: input.sessionKey,
@@ -3275,6 +3333,33 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const page = listLearnedMemories({ config: gateConfig.config, paths, limit, before });
     sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
+    // The working note of one conversation (#317 phase 2, PR 2; #201), by its session key: the items
+    // with their citations, and how many owner messages wait for the next update.
+    const sessionKey = url.searchParams.get("sessionKey");
+    if (!isWorkingNoteSessionKey(sessionKey)) {
+      sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
+      return;
+    }
+    let state: ReturnType<typeof readWorkingNote>;
+    try {
+      state = readWorkingNote(sessionKey, paths);
+    } catch {
+      sendJson(res, 503, { ok: false, error: "the working note could not be read" });
+      return;
+    }
+    const exists = existsSync(workingNoteFile(sessionKey, paths));
+    sendJson(res, 200, {
+      ok: true,
+      sessionKey,
+      exists,
+      enabled: workingNoteSettings(gateConfig.config).on,
+      items: state.items,
+      pending: state.pending.length,
+      ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
+    });
     return;
   }
   // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for

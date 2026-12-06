@@ -76,6 +76,17 @@ export type MindStoneMemoryConfig = {
      */
     enabled?: boolean;
   };
+  /**
+   * The working note (#317 phase 2, PR 2; #201): a short note per conversation of its live state
+   * (standing rules, decisions, open tasks, facts), kept in the background by
+   * `routing.backgroundDecisionModel` from the owner's own messages and placed in each of the owner's
+   * pi-session turns for that conversation, after the stable prompt prefix and before recall. Stored
+   * under `<dataDir>/working-notes/`, never indexed; read by GET /admin/memory/working-note.
+   */
+  workingNote?: {
+    /** Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel` is set. */
+    enabled?: boolean;
+  };
   /** Transcript backfill into the memory index (#62). */
   transcripts?: {
     /**
