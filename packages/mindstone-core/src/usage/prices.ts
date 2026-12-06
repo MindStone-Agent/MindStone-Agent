@@ -15,6 +15,8 @@
  *   corrects past rows too; the price's `asOf` is shown with it.
  */
 
+import { redactSecrets } from "../memory/redact.js";
+
 export type UsagePrice = {
   model: string;
   /** USD per million input tokens (not read from a cache). */
@@ -47,6 +49,118 @@ const AS_OF = /^\d{4}-\d{2}-\d{2}$/;
 
 const isPrice = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= PRICE_CAP;
 const isOneLine = (value: unknown, max: number): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\r\n\u0000-\u001f\u007f]/.test(value);
+
+/**
+ * A price's `source` is a citation (a price page, a contract name), shown unmasked to admins by the price
+ * table route, so a save must never put a credential there. Refused, never masked: a URL with userinfo
+ * (`user:pass@`), a query parameter named as a credential (a credential word such as token, secret or
+ * signature anywhere in its name; a key or token after api, secret, client, access and the like; a
+ * session id; not `max_tokens=`, `tokenizer=`, `sortKey=` or `keyword=`), or anything the secret redactor
+ * would change.
+ * Checked by the price table route on the entries a save adds or changes (priceTableSourceIssues), not
+ * by the whole-config check: a source stored before the check existed must not block other settings.
+ */
+const URL_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i;
+/** Words that make a parameter a credential wherever they appear in its name. */
+const CREDENTIAL_WORDS = ["token", "secret", "password", "passwd", "passphrase", "pwd", "signature", "credential", "credentials", "jwt"];
+/** Words after which "key" or "token" names a credential (`api_key`, `x-api-key`, `access_tokens`), but not `sortKey`. */
+const KEY_PREFIXES = [
+  "api", "secret", "client", "app", "application", "access", "private", "subscription", "signing", "master",
+  "account", "auth", "consumer", "shared", "license", "licence", "user", "session", "encryption", "storage",
+];
+/** Whole names that are credentials on their own. */
+const CREDENTIAL_NAMES = new Set(["key", "sig", "auth", "authorization", "pass", "apikey", "sessionid", "jsessionid", "phpsessid", "sas"]);
+const QUERY_PARAM = /[?&;#]([^=&;#\s]+)=/g;
+
+/** A parameter name's words: split at separators and case changes (`AWSAccessKeyId` is aws, access, key, id). */
+function nameWords(name: string): string[] {
+  return name
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Token counts a price page names (`tokens`, `max_tokens`, `outputtokens1m`) and tokenizers. */
+const TOKEN_COUNT_WORD =
+  /^(?:(?:max|min|input|output|total|cached|prompt|completion|reasoning|context|per)?tokens\d*[km]?|tokeni[sz](?:e|er|ers|ation|ing))$/;
+/** Words that only look like part of a credential, set aside before a name is judged. */
+const LOOKALIKE_WORD = /^(?:keywords?|keynotes?|idle)$/;
+/** What makes a name a credential anywhere in it, however it is split or cased. */
+const CREDENTIALS_IN_NAME = [
+  ...CREDENTIAL_WORDS,
+  ...KEY_PREFIXES.flatMap((prefix) => [`${prefix}key`, `${prefix}token`]),
+  "sessionid",
+];
+
+/**
+ * A parameter name is a credential when it is one by its whole name (`key`, `sig`, `PHPSESSID`), or when
+ * its words written together hold a credential word, a key or token after a key prefix, or sessionid,
+ * anywhere and whatever follows (`apikeyv2`, `pass_words_hash`, `SessionIdLegacy`, `access_tokens`).
+ * Two exceptions, both whole words: `keyword`, `keynote` and `idle` are set aside first (`user_keyword`,
+ * `session_idle`); and a credential found entirely inside a token count or tokenizer word (`max_tokens`,
+ * `tokens2`, `tokenizer`) does not count, though one that reaches into it from the word before does.
+ */
+function isCredentialName(name: string): boolean {
+  const words = nameWords(name);
+  if (words.length === 0) return false;
+  if (CREDENTIAL_NAMES.has(words.join(""))) return true;
+  let joined = "";
+  const tokenCounts: Array<[number, number]> = [];
+  for (const word of words) {
+    if (LOOKALIKE_WORD.test(word)) continue;
+    if (TOKEN_COUNT_WORD.test(word)) tokenCounts.push([joined.length, joined.length + word.length]);
+    joined += word;
+  }
+  for (const credential of CREDENTIALS_IN_NAME) {
+    for (let at = joined.indexOf(credential); at !== -1; at = joined.indexOf(credential, at + 1)) {
+      const end = at + credential.length;
+      if (!tokenCounts.some(([start, stop]) => at >= start && end <= stop)) return true;
+    }
+  }
+  return false;
+}
+export const PRICE_SOURCE_CREDENTIAL = "a price source is a citation; remove the credential";
+/** What the price table route shows instead of a stored source that holds a credential. */
+export const PRICE_SOURCE_HIDDEN = "[hidden: this source held a credential; replace it with a citation]";
+
+export function priceSourceHasCredential(source: string): boolean {
+  if (URL_USERINFO.test(source) || redactSecrets(source) !== source) return true;
+  for (const match of source.matchAll(QUERY_PARAM)) {
+    let name = match[1]!;
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      // not valid percent-encoding: judge it as written
+    }
+    if (isCredentialName(name)) return true;
+  }
+  return false;
+}
+
+/**
+ * The credential refusals for a price table save: only the entries that differ from the stored table
+ * (added, or changed in any field) are judged, so a stored entry sent back unchanged never blocks a save.
+ */
+export function priceTableSourceIssues(next: unknown[], stored: unknown[]): string[] {
+  const kept = new Set(stored.map((entry) => JSON.stringify(entry)));
+  const issues: string[] = [];
+  next.forEach((entry, index) => {
+    if (kept.has(JSON.stringify(entry))) return;
+    const source = (entry as { source?: unknown } | null)?.source;
+    if (typeof source === "string" && priceSourceHasCredential(source)) issues.push(`usage.prices[${index}].source: ${PRICE_SOURCE_CREDENTIAL}`);
+  });
+  return issues;
+}
+
+/** The table as the route shows it: a stored source that holds a credential is hidden, never sent. */
+export function priceTableForDisplay(prices: unknown[]): unknown[] {
+  return prices.map((entry) => {
+    const source = (entry as { source?: unknown } | null)?.source;
+    return typeof source === "string" && priceSourceHasCredential(source) ? { ...(entry as object), source: PRICE_SOURCE_HIDDEN } : entry;
+  });
+}
 
 function validDate(value: string): boolean {
   if (!AS_OF.test(value)) return false;

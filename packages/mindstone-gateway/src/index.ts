@@ -401,6 +401,9 @@ import {
   mindStoneKbStatus,
   workflowIdsInUse,
   sandboxEgressAllowList,
+  usageConfigIssues,
+  priceTableSourceIssues,
+  priceTableForDisplay,
 } from "@mindstone-agent/core";
 
 export type GatewayOptions = {
@@ -3361,6 +3364,141 @@ function handleGatewayUpgrade(req: IncomingMessage, socket: Socket): void {
   attachGatewayRpcWebSocket(socket);
 }
 
+/**
+ * The masked config without the usage price table (#323). The table is read and saved whole through
+ * /admin/usage/prices, unmasked (a price source is a citation, refused at write when it holds a
+ * credential). Sent here masked, a whole-section round trip would write masked text back over other
+ * entries' sources, since a merge patch replaces a list whole.
+ */
+function withoutPriceTable(masked: unknown): unknown {
+  if (!masked || typeof masked !== "object" || Array.isArray(masked)) return masked;
+  const config = masked as Record<string, unknown>;
+  const usage = config.usage;
+  if (!usage || typeof usage !== "object" || Array.isArray(usage) || !("prices" in usage)) return masked;
+  const { prices: _prices, ...rest } = usage as Record<string, unknown>;
+  return { ...config, usage: rest };
+}
+
+type PriceEntry = { model?: unknown } & Record<string, unknown>;
+
+/** A strong etag for the price table alone, so other config edits don't conflict with it. */
+function priceTableEtag(prices: unknown[]): string {
+  return `"${createHash("sha256").update(JSON.stringify(prices)).digest("hex").slice(0, 32)}"`;
+}
+
+function priceTableOf(config: unknown): unknown[] {
+  const usage = (config as { usage?: { prices?: unknown } } | undefined)?.usage;
+  return Array.isArray(usage?.prices) ? usage.prices : [];
+}
+
+/** How a save changes the table, by model: added, changed (any field), removed. Counts only, for the audit. */
+function priceTableChanges(before: unknown[], after: unknown[]): { added: number; changed: number; removed: number } {
+  const byModel = (list: unknown[]) => {
+    const map = new Map<string, string>();
+    for (const entry of list) {
+      const model = (entry as PriceEntry | null)?.model;
+      if (typeof model === "string") map.set(model, JSON.stringify(entry));
+    }
+    return map;
+  };
+  const was = byModel(before);
+  const now = byModel(after);
+  let added = 0;
+  let changed = 0;
+  let removed = 0;
+  for (const [model, text] of now) {
+    if (!was.has(model)) added += 1;
+    else if (was.get(model) !== text) changed += 1;
+  }
+  for (const model of was.keys()) if (!now.has(model)) removed += 1;
+  return { added, changed, removed };
+}
+
+/**
+ * GET /admin/usage/prices: `{ ok, prices, etag }`, the table as stored (a price source is a citation,
+ * shown as written, except one stored before the credential check that holds a credential: hidden). PUT /admin/usage/prices `{ prices }`: replaces the table whole, with the strong
+ * etag the GET gave as If-Match (428 without one, with `*` or a weak one; 412 when the table changed
+ * since), checked entry by entry (422, a source holding a credential included), audited with counts.
+ */
+async function handlePriceTableRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  where: { configPath: string; dataDir: string; userId: string | undefined },
+): Promise<void> {
+  if (req.method === "GET") {
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const prices = priceTableOf(loaded.config);
+    // The etag is the stored table's; a stored source that holds a credential is shown hidden, so a save
+    // of the table as shown replaces it.
+    const etag = priceTableEtag(prices);
+    res.setHeader("ETag", etag);
+    sendJson(res, 200, { ok: true, prices: priceTableForDisplay(prices), etag });
+    return;
+  }
+  if (req.method !== "PUT") {
+    sendJson(res, 405, { ok: false, error: "the price table is read with GET and saved with PUT" });
+    return;
+  }
+  if (!where.userId) {
+    sendJson(res, 400, { ok: false, error: "saving the price table needs x-mindstone-user-id" });
+    return;
+  }
+  const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : "";
+  if (!/^"[0-9a-f]{32}"$/.test(ifMatch)) {
+    sendJson(res, 428, { ok: false, error: "saving the price table needs the etag it was read with (If-Match)" });
+    return;
+  }
+  const body = await readAdminBody(req, res);
+  if (!body) return;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== "prices" || !Array.isArray(body.prices)) {
+    sendJson(res, 400, { ok: false, error: "the body must be exactly { prices: [...] }" });
+    return;
+  }
+  const nextPrices = body.prices as unknown[];
+  await withAdminWriteLock(() => {
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const current = (loaded.config ?? {}) as Record<string, unknown>;
+    const before = priceTableOf(current);
+    if (ifMatch !== priceTableEtag(before)) {
+      sendJson(res, 412, { ok: false, error: "the price table changed since you read it; reload and try again" });
+      return;
+    }
+    const usage = current.usage && typeof current.usage === "object" && !Array.isArray(current.usage) ? (current.usage as Record<string, unknown>) : {};
+    const nextUsage = { ...usage, prices: nextPrices };
+    const priceIssues = [...usageConfigIssues(nextUsage), ...priceTableSourceIssues(nextPrices, before)];
+    if (priceIssues.length > 0) {
+      sendJson(res, 422, { ok: false, error: "the price table doesn't validate", errors: priceIssues.map((issue) => ({ error: issue })) });
+      return;
+    }
+    const next = { ...current, usage: nextUsage } as MindStoneConfig;
+    let issues: string[];
+    try {
+      issues = validateMindStoneConfig(next);
+    } catch {
+      issues = ["the new config has a value of the wrong type"];
+    }
+    if (issues.length > 0) {
+      sendJson(res, 422, { ok: false, error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) });
+      return;
+    }
+    const counts = priceTableChanges(before, nextPrices);
+    const nextText = `${JSON.stringify(next, null, 2)}\n`;
+    const configTarget = realConfigPath(where.configPath);
+    writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
+    appendAdminAudit(where.dataDir, { userId: where.userId, action: "usage_prices_saved", ...counts, entries: nextPrices.length });
+    sendJson(res, 200, { ok: true, etag: priceTableEtag(nextPrices), ...counts });
+  });
+}
+
 /** The Console's admin API (#38, P2): status, masked config, section patches, secrets, the advanced permission. */
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
@@ -3378,6 +3516,16 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     if (!usageGate.admin && !userId) {
       sendJson(res, 400, { ok: false, error: "a non-admin's usage needs x-mindstone-user-id" });
+      return;
+    }
+    // The price table (#323): read and saved whole, unmasked, by admins only (the Console reaches it
+    // through its admin proxy, which needs the config read or write permission). No advanced permission.
+    if (url.pathname === "/admin/usage/prices") {
+      if (!usageGate.admin) {
+        sendJson(res, 403, { ok: false, error: "the price table is for admins" });
+        return;
+      }
+      await handlePriceTableRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
       return;
     }
     handleUsageAdminRequest({
@@ -3426,7 +3574,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
-    sendJson(res, 200, { ok: true, etag, config: maskConfig(gateConfig.config ?? {}) });
+    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/permissions") {
@@ -5701,6 +5849,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const patch = await readAdminBody(req, res);
     if (!patch) return;
+    // The price table has its own route (#323): read and saved whole there, unmasked, with its own etag.
+    // Merged here it would meet the masked copy, and a list is replaced whole.
+    if (section === "usage" && Object.prototype.hasOwnProperty.call(patch, "prices")) {
+      sendJson(res, 400, { ok: false, error: "the price table is saved with PUT /admin/usage/prices, not here" });
+      return;
+    }
     if (jsonDepth(patch) > MAX_PATCH_DEPTH) {
       sendJson(res, 400, { ok: false, error: "the patch is nested too deeply" });
       return;
