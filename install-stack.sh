@@ -183,7 +183,7 @@ dc() {
   # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env only.
   for name in $(compgen -e); do
     case "${name}" in
-      COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | \
+      COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
         MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
     esac
   done
@@ -780,6 +780,13 @@ MSG
   env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
   # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
   env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"
+  # Built from a local checkout (#375): the Updates card then says to pull and run the installer again,
+  # since --ref isn't used with a local source. A flag only: the gateway is never told the paths.
+  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
+    env_set "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE <<<"1"
+  else
+    env_set "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE <<<"0"
+  fi
   # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
   [[ "${console_clone}" == "1" ]] || env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
   env_set "${ENV_FILE}" CONSOLE_PORT <<<"${CONSOLE_PORT}"

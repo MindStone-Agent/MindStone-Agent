@@ -63,6 +63,8 @@ services:
       # Which installer made the install (#357, written to .env by install-stack.sh or install-stack.ps1): the
       # Console's Updates card shows that installer's update command. Empty for a stack started another way.
       MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}
+      # 1 when the installer built from local checkouts (#375): the card then says to pull and run it again.
+      MINDSTONE_LOCAL_SOURCE: ${MINDSTONE_LOCAL_SOURCE:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # The DNS search domain is pinned: the host's search domain is never added to the stack's

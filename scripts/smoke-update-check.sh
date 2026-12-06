@@ -146,7 +146,7 @@ want() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "$3: $
 
 # --- 1. Checks on, with the timer's first check two seconds after start, and a configured repo.
 # Started without MINDSTONE_INSTALLER (a stack not made by an installer): the installer is unknown (#357).
-unset MINDSTONE_INSTALLER
+unset MINDSTONE_INSTALLER MINDSTONE_LOCAL_SOURCE
 configure true acme/fork-agent
 export MINDSTONE_UPDATES_FIRST_CHECK_MS=2000
 start_gateway
@@ -158,6 +158,7 @@ want updateAvailable false "no update before a check"
 want check.check true "checks are on"
 want check.repo acme/fork-agent "the configured repo"
 want installer undefined "no installer named: none reported"
+want localSource undefined "no local-source flag: not reported (#375)"
 # The timer's own check.
 for _ in $(seq 1 20); do [[ "$(stub_requests)" -ge 1 ]] && break; sleep 0.5; done
 [[ "$(stub_requests)" -ge 1 ]] || { echo "the timer should check on its own" >&2; exit 1; }
@@ -305,6 +306,22 @@ for kind in ps1 sh windows; do
   esac
   stop_gateway
 done
+# Built from local checkouts (#375): the installers write MINDSTONE_LOCAL_SOURCE=1 (0 otherwise), compose passes it
+# in, and the Updates view reports localSource: true, so the Console says to pull and run the installer again.
+for flag in 1 0 true yes; do
+  configure true
+  MINDSTONE_INSTALLER=sh MINDSTONE_LOCAL_SOURCE="${flag}" start_gateway
+  expect "$(get /admin/updates)" 200 "updates with MINDSTONE_LOCAL_SOURCE=${flag}"
+  case "${flag}" in
+    1) want localSource true "a local-source install is reported" ;;
+    *) want localSource undefined "only 1 is a local source" ;;
+  esac
+  want installer sh "the installer is still reported"
+  stop_gateway
+done
+grep -qF 'MINDSTONE_LOCAL_SOURCE: ${MINDSTONE_LOCAL_SOURCE:-}' deploy/docker/compose.yml || { echo "compose must pass MINDSTONE_LOCAL_SOURCE to the gateway" >&2; exit 1; }
+# install-stack.sh's decision is run by smoke-docker-stack.sh; install-stack.ps1's is checked here by its text.
+grep -qF "if (\$msaCheckout -or \$consoleCheckout) {" install-stack.ps1 && grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_LOCAL_SOURCE' '1'" install-stack.ps1 && grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_LOCAL_SOURCE' '0'" install-stack.ps1 || { echo "install-stack.ps1 must write MINDSTONE_LOCAL_SOURCE from its checkouts" >&2; exit 1; }
 grep -qF 'MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}' deploy/docker/compose.yml || { echo "compose must pass MINDSTONE_INSTALLER to the gateway" >&2; exit 1; }
 grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'" install-stack.ps1 || { echo "install-stack.ps1 must write MINDSTONE_INSTALLER=ps1 to .env" >&2; exit 1; }
 grep -qF 'env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"' install-stack.sh || { echo "install-stack.sh must write MINDSTONE_INSTALLER=sh to .env" >&2; exit 1; }

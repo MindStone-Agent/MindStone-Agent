@@ -225,6 +225,7 @@ export function updatesView(config: MindStoneConfig | undefined, dataDir: string
     updateAvailable,
     error: state.error,
     ...(installerKind() ? { installer: installerKind() } : {}),
+    ...(localSourceInstall() ? { localSource: true } : {}),
   };
 }
 
@@ -236,6 +237,16 @@ export function updatesView(config: MindStoneConfig | undefined, dataDir: string
 export function installerKind(env: NodeJS.ProcessEnv = process.env): "sh" | "ps1" | undefined {
   const value = env.MINDSTONE_INSTALLER?.trim();
   return value === "sh" || value === "ps1" ? value : undefined;
+}
+
+/**
+ * Whether the install was built from local checkouts (#375): `install-stack.sh --source/--console-source` or
+ * `install-stack.ps1 -Source/-ConsoleSource`, which write MINDSTONE_LOCAL_SOURCE=1 to the stack's .env (0 otherwise).
+ * The installer ignores a ref with a local source, so the Console says to pull and run the installer again instead of
+ * giving the release command. Only "1" counts.
+ */
+export function localSourceInstall(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.MINDSTONE_LOCAL_SOURCE?.trim() === "1";
 }
 
 export type UpdateChecks = { stop: () => void };
