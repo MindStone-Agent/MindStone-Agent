@@ -1089,11 +1089,18 @@ and can be revised.
      and `legacyLevel` follow it).
    - Every model is allowed until the admin restricts it (an unmatched model gets the top level,
      §4.1).
-   - Turning classification on therefore refuses nothing by itself. Enforcement begins as the
-     admin adds clearance rules, zones, and upload or detector labels.
+   - Turning classification on refuses no model call by itself. Enforcement of model clearance
+     begins as the admin adds clearance rules. Some safety caps do apply at once to content a
+     detector, an upload label or a zone marks: memory above `memory.maxLevel` (default
+     Confidential) isn't learned or indexed as text, turns above `sandbox.maxLevel` (default
+     Internal) get no sandbox tools, turns above Public get the shell only while no egress domain
+     is approved, and the gateway's unsandboxed built-in tools and Pi's discovered extensions and
+     context files are off whenever classification is on.
    - The enable step and the model-table editor keep the warning list: the agents whose model
      would be refused at the configured levels, and the zones and detector categories that no
      cleared model can read.
    - **The risk this accepts:** until an admin restricts models, Confidential and Restricted labels
-     are recorded and monitored but don't stop anything. Doctor reports
-     `classification.fail_open` as a warning while no clearance rule below the top level exists.
+     are recorded and monitored but don't stop any model call. Doctor reports
+     `classification.fail_open` as a warning while no clearance rule below the top level exists,
+     and its message lists the safety caps above that are already enforced, so the warning
+     doesn't imply nothing is.
