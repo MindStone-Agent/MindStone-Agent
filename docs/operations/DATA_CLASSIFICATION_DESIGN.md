@@ -1,8 +1,20 @@
 # Data classification, model-per-classification, data zones and leak monitoring: implementation design (#324)
 
-Status: **DESIGN / NOT IMPLEMENTED.** Nothing here is built. Every statement about how the
-gateway behaves today names the file and function it comes from; everything else is proposed.
-Not for the Monday evaluation: this is roadmap work.
+Status: **DESIGN; PR 1 BUILT, NOT ENFORCED.** PR 1 (§9: the policy core in
+`packages/mindstone-core/src/classification/`, with its doctor checks and
+`scripts/smoke-classification.sh`) is built. Nothing calls it yet, so no turn, read or tool is
+checked, and with the `classification` block absent nothing changes. PRs 2 onwards are not built.
+Every statement about how the gateway behaves today names the file and function it comes from;
+everything else is proposed. Not for the Monday evaluation: this is roadmap work.
+
+PR 1 settles three points this design left open:
+- **Monotone table.** The clearance list is monotone by construction (the level → models view
+  lists a rule at its level and every level below). Validation instead refuses a rule an earlier
+  one shadows, since a first-match list would never reach it and the table would not say what applies.
+- **Unknown level ids** count as the top level: an unknown label is treated as the most sensitive,
+  never as unlabelled. Content with no label at all takes `defaultLevel` (fail-open, D5).
+- **A level with no outcome** refuses an uncleared destination. Under fail-open no destination is
+  uncleared until an admin adds a rule, so this changes nothing by itself.
 
 Companion and prior docs:
 

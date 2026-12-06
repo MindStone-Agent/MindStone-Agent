@@ -1,4 +1,5 @@
 import type { MindStoneUsageConfig } from "../usage/prices.js";
+import type { MindStoneClassificationConfig } from "../classification/types.js";
 import type { ContextManagementPolicy } from "../context/index.js";
 import type { MemoryDocument, MemoryRecallConfig } from "../memory/index.js";
 import type { MindStonePacksConfigSection } from "../packs/types.js";
@@ -431,4 +432,10 @@ export type MindStoneConfig = {
     /** The repository whose releases are checked, owner/name. Default MindStone-Agent/MindStone-Agent. */
     repo?: string;
   };
+  /**
+   * Data classification (#324, docs/operations/DATA_CLASSIFICATION_DESIGN.md). Off unless
+   * `enabled` is true, and off changes nothing. Checked by resolveClassificationPolicy and reported
+   * by `mindstone doctor`; not yet enforced anywhere (PR 1 is the policy core only).
+   */
+  classification?: MindStoneClassificationConfig;
 };
