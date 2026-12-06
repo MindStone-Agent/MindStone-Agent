@@ -146,7 +146,7 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
 {
   const two = 2 * 1024 * 1024;
   const fill = (unit) => unit.repeat(Math.ceil(two / unit.length)).slice(0, two);
-  for (const [label, html] of [["<!--", fill("<!--")], ["<script", fill("<script")], ["<", fill("<")], ["<title", fill("<title")], ["&a", fill("&a")], ["&#", fill("&#1")], ["<a>", fill("<a>")], ["<p x='>", fill("<p x='")], ["</", fill("</")], ["<script></scrip", "<script>" + fill("</scrip")], ["<title>x", "<title>" + fill("x<")]]) {
+  for (const [label, html] of [["<!--", fill("<!--")], ["<script", fill("<script")], ["<", fill("<")], ["<title", fill("<title")], ["&a", fill("&a")], ["&#", fill("&#1")], ["<a>", fill("<a>")], ["<p x='>", fill("<p x='")], ["</", fill("</")], ["<script></scrip", "<script>" + fill("</scrip")], ["<script>", fill("<script>")], ["<style>x", fill("<style>x")], ["<title>x", "<title>" + fill("x<")]]) {
     const started = performance.now();
     web.htmlToText(html);
     const took = performance.now() - started;
@@ -316,6 +316,17 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   const [masker] = web.webToolsForTurn({ config, audience: "owner", classified: classified(policy.order.bottom), sessionKey: "agent:default:mask", surface: "smoke", readSecret: () => ({ error: "none" }), resolve: async () => ["93.184.216.34"], connectTo: () => ({ address: "127.0.0.1", port: keyPage.port }) });
   const maskedPage = (await masker.execute("m1", { url: "http://keys.example.com/" })).content[0].text;
   if (maskedPage.includes("AKIAIOSFODNN7EXAMPLE") || !maskedPage.includes("the key is")) bad.push("W10 the tool's result was not masked: " + maskedPage.slice(-200));
+  // ...the title too: it is inside the frame and masked like the text.
+  const keyTitle = await stub((req, res) => { res.setHeader("content-type", "text/html"); res.end("<title>key AKIAIOSFODNN7EXAMPLE</title><p>body</p>"); });
+  const [titleMasker] = web.webToolsForTurn({ config, audience: "owner", classified: classified(policy.order.bottom), sessionKey: "agent:default:mask", surface: "smoke", readSecret: () => ({ error: "none" }), resolve: async () => ["93.184.216.34"], connectTo: () => ({ address: "127.0.0.1", port: keyTitle.port }) });
+  const maskedTitle = (await titleMasker.execute("m2", { url: "http://keys.example.com/" })).content[0].text;
+  if (maskedTitle.includes("AKIAIOSFODNN7EXAMPLE") || !maskedTitle.includes("Title: key")) bad.push("W10 the page's title was not masked: " + maskedTitle.slice(0, 400));
+  await close(keyTitle);
+  // The gateway passes the delegated-child flag into webToolsForTurn (index.ts's turn tools).
+  const gatewaySource = fs.readFileSync("packages/mindstone-gateway/src/index.ts", "utf8");
+  const at = gatewaySource.indexOf("...webToolsForTurn({");
+  const call = at < 0 ? "" : gatewaySource.slice(at, gatewaySource.indexOf("readSecret", at));
+  if (!/\bdelegateChild\b/.test(call)) bad.push("W10 index.ts doesn't pass delegateChild to webToolsForTurn: " + call.replace(/\s+/g, " "));
   await close(keyPage);
 }
 
