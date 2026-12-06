@@ -101,6 +101,7 @@
     "smoke:memory-learning": "./scripts/smoke-memory-learning.sh",
     "smoke:working-note": "./scripts/smoke-working-note.sh",
     "smoke:usage": "./scripts/smoke-usage.sh",
+    "smoke:web-tools": "./scripts/smoke-web-tools.sh",
     "smoke:embedding-memory": "./scripts/smoke-embedding-memory.sh",
     "smoke:scri-recall": "./scripts/smoke-scri-recall.sh",
     "smoke:auto-compact": "./scripts/smoke-auto-compact.sh",
