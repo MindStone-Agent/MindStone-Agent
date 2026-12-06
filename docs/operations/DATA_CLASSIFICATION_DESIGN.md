@@ -1,8 +1,25 @@
 # Data classification, model-per-classification, data zones and leak monitoring: implementation design (#324)
 
-Status: **DESIGN / NOT IMPLEMENTED.** Nothing here is built. Every statement about how the
-gateway behaves today names the file and function it comes from; everything else is proposed.
-Not for the Monday evaluation: this is roadmap work.
+Status: **DESIGN; PR 1 BUILT, NOT ENFORCED.** PR 1 (§9: the policy core in
+`packages/mindstone-core/src/classification/`, with its doctor checks and
+`scripts/smoke-classification.sh`) is built. Nothing calls it yet, so no turn, read or tool is
+checked, and with the `classification` block absent nothing changes. PRs 2 onwards are not built.
+Every statement about how the gateway behaves today names the file and function it comes from;
+everything else is proposed. Not for the Monday evaluation: this is roadmap work.
+
+PR 1 settles three points this design left open:
+- **Monotone table.** The clearance list is monotone by construction (the level → models view
+  lists a rule at its level and every level below). Validation instead refuses a rule an earlier
+  one shadows, since a first-match list would never reach it and the table would not say what applies.
+- **Unknown level ids** count as the top level: an unknown label is treated as the most sensitive,
+  never as unlabelled. Content with no label at all takes `defaultLevel` (fail-open, D5).
+- **A level with no outcome** refuses an uncleared destination. Under fail-open no destination is
+  uncleared until an admin adds a rule, so this changes nothing by itself.
+- **Over-long model ids fail closed (accepted exception to D5).** The matcher doesn't read an id
+  over 512 characters, which no registry id reaches but a client-supplied id can. Such an id takes
+  the top level when there are no rules (fail-open holds), the catch-all's level when one covers
+  every `provider/model` id (`*` or `*/*`), and the lowest level when rules exist but none covers
+  every id, since it can't be checked against the rules that would restrict it (§4.1).
 
 Companion and prior docs:
 
@@ -614,7 +631,9 @@ every level below. That keeps the table monotone by construction.
 
 - **Matching.** Rules match the `provider/model` id the registry uses (`resolveAgentModelId`, core),
   first match wins, and `*` is the catch-all. Embedders match `embedding:<memoryEmbeddingSpec>`.
-- **An unmatched model gets the top level (fail-open, decided D5).** Every model is allowed until
+- **An unmatched model gets the top level (fail-open, decided D5).** The one exception is an id
+  over 512 characters while rules exist and none covers every id: it gets the lowest level (see the
+  status notes at the top). Every model is allowed until
   an admin restricts it. Restricting means adding rules: a model or pattern at a lower level, or a
   catch-all such as `{ "match": "*", "level": "public" }` that turns the install fail-closed. The
   example above is a restricted install.
@@ -1017,7 +1036,7 @@ the Console repo.
 |---|---|---|
 | **1. Core policy, levels, detectors** | `packages/mindstone-core/src/classification/`: config types and validation, level ordering, the clearance matcher, `decide()`, `PolicyTicket`, `detectClassified()` (reusing `redactSecrets` patterns, plus Luhn, IBAN and SSN), doctor checks (including the `classification.fail_open` warning). Defaults are fail-open (D5). No call sites | Unit: ordering, monotone table, first-match, unmatched → top level (fail-open), a catch-all rule restricts, each outcome, ticket can't be forged (type test), detectors' true and false positives, linear-time timing joins `smoke-redact.sh` |
 | **2. Ledger, preflight, notices** | The turn ledger (a core helper called by `runConfiguredRouteUncounted` and `runMindStoneChatTurn`); `labelEntry` at every append site, the gateway-only `classification` field, `requestBodyMetadata` stripping it, `/chat/inject` at `injectLevel`; core handoff replay gets the session check; conversation sidecar, rewind by turn hash, and level reset; route and refuse at preflight (approval lands in PR 10; until then `approval` behaves as `refuse`); notices via the approvals-note mechanism; `mindstone.classification` in API responses; a **stub event writer** (same schema as PR 8, file only) so every later PR can assert its events | Route tests with the mock provider: allowed, routed (model replaced, agent setting unchanged, context-window fit), refused (no provider call, event written, nothing in the Pi session), sticky conversation, rewind lowers it and `undo()` restores it, reset rotates a connector session, a client-sent `classification` is ignored, CLI chat no longer replays another session's handoff, notice text per surface (Console, connector, REST) |
-| **3. Ticketed entry points and backstop** | Tickets (type and `WeakSet` runtime check; `completeChat`'s ticket in `MindStoneChatRequest`); the wrapped Pi `ModelRuntime` (`completeSimple`, `streamSimple`, checking the actual model's clearance); the `onPayload` backstop with detectors, the actual model, and raising the sidecar; Pi fallback model refused; `noDiscoveredExtensions`/`noContextFiles` when on; M6/M7 sidecar lookup in the chat handler; the inventory test over every package | Pi fallback to an uncleared model aborts and raises the sidecar; a credential in user text aborts on a Public model; a forged `as PolicyTicket` is refused at runtime; a `streamSimple` without a ticket (cache warming on) is refused; inventory test fails on an unguarded call in any package; titles fall back to non-model text; a fresh session key for an old conversation still gets its level from the content-hash index (M6/M7); compaction on an uncleared model is refused by the runtime wrapper (M4) with auto-compaction on; M5, M7 and M8 behaviour |
+| **3. Ticketed entry points and backstop** | **Requirement from PR 1:** a ticket is bound to the exact `ClassificationPolicy` object that minted it (`verifyPolicyTicket` returns `wrong_policy` otherwise), so resolve one policy per loaded config and pass that same object to `decide()` and to every guarded entry point; a policy resolved again, even with classification off, would refuse every send. Tickets carry no flow or turn binding yet: add the "turn in scope" binding here. Tickets (type and `WeakSet` runtime check; `completeChat`'s ticket in `MindStoneChatRequest`); the wrapped Pi `ModelRuntime` (`completeSimple`, `streamSimple`, checking the actual model's clearance); the `onPayload` backstop with detectors, the actual model, and raising the sidecar; Pi fallback model refused; `noDiscoveredExtensions`/`noContextFiles` when on; M6/M7 sidecar lookup in the chat handler; the inventory test over every package | Pi fallback to an uncleared model aborts and raises the sidecar; a credential in user text aborts on a Public model; a forged `as PolicyTicket` is refused at runtime; a `streamSimple` without a ticket (cache warming on) is refused; inventory test fails on an unguarded call in any package; titles fall back to non-model text; a fresh session key for an old conversation still gets its level from the content-hash index (M6/M7); compaction on an uncleared model is refused by the runtime wrapper (M4) with auto-compaction on; M5, M7 and M8 behaviour |
 | **4. Embedders** | E1 to E5 checks; per-chunk and per-entry skip with word match | An embedder cleared for Internal never receives a Confidential chunk or query (stub embedder records inputs); word-match recall still finds it for a cleared model |
 | **5. Recall carry-through** | `memory_search.level_rank` migration (direct write, not through the rewrite trigger); chunk labels from entries and `classification_raised` overlays; learned-memory frontmatter; `memory.maxLevel`, `skipped_classification` and placeholder chunks above it; proposals carry their turn's level and approval refuses above the limit; invariants as required, memory index filtered per document; file-memory frontmatter; `above_clearance` recall stage; memory tools filter; KB entry labels (extending `sensitivity`) | Restricted fact never recalled into an Internal-model turn and doesn't use up top-k; recalled Confidential fact raises the turn; learning skipped above `maxLevel`; migration on an existing index |
 | **6. Zones, uploads and ingest** | Zone config; upload route `classification` field with floor and detector checks; KB ingest stamping; connector zone on inbound; `kb.json` level | 422 below floor; missing field → floor; detector raises an upload; ingest stamps entries; connector inbound labelled |

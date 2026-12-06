@@ -137,7 +137,7 @@ stop_gateway() { kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_
 
 ADMIN=(-H "Authorization: Bearer ${UPD_TOKEN}" -H "x-mindstone-admin-token: ${UPD_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
 get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
-post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d '{}' "${BASE}$1"; }
+post() { local body="${2:-}"; [[ -n "${body}" ]] || body='{}'; curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "${body}" "${BASE}$1"; }
 expect() { local got="$1" want="$2" label="$3"; [[ "${got}" == "${want}" ]] || { echo "${label}: expected ${want}, got ${got}: $(cat "${BODY}")" >&2; exit 1; }; }
 field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); let v=b; for (const k of process.argv[2].split(".")) v=v?.[k]; console.log(typeof v==="object"&&v!==null?JSON.stringify(v):String(v))' "${BODY}" "$1"; }
 want() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "$3: ${1} is ${got}, expected $2: $(cat "${BODY}")" >&2; exit 1; }; }
@@ -221,11 +221,71 @@ export MINDSTONE_UPDATES_FIRST_CHECK_MS=6000
 before="$(stub_requests)"
 start_gateway
 CFG="${MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json"
+cp "${CFG}" "${CFG}.good"
 python3 -c 'import sys; p=sys.argv[1]; t=open(p).read(); open(p,"w").write(t[:-3])' "${CFG}"
 python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${CFG}" 2>/dev/null && { echo "the smoke should have broken the config" >&2; exit 1; }
 sleep 8  # past the timer's first check
 curl -sf "${BASE}/health" >/dev/null || { echo "the gateway should still be running with a broken config" >&2; exit 1; }
 [[ "$(stub_requests)" == "${before}" ]] || { echo "a config that can't be read should make no request: $(tail -2 "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
 stop_gateway
+mv "${CFG}.good" "${CFG}"
+
+# --- 8. Apply (#322 part C): an admin's update request for the host updater.
+#   - refused without the advanced-settings permission, without a running updater (no status
+#     folder, or a stale heartbeat), and for anything but the newer release the check found
+#   - recorded as exactly {version, requestedBy, at}, audited; a second one is refused while it
+#     waits, and it can be withdrawn
+#   - the updater's status is shown, its known fields only; a status of an unknown state is not
+#   - an update under way refuses a new one
+STATUS="${TEMP_RUNTIME}/update-status"
+mkdir -p "${STATUS}"
+export MINDSTONE_UPDATE_STATUS_DIR="${STATUS}"
+configure true
+echo newer > "${TEMP_RUNTIME}/mode.txt"
+start_gateway
+apply() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$1" "${BASE}/admin/updates/apply"; }
+REQ_FILE="${DATA}/admin/update-request.json"
+heartbeat() { node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ lastSeen: new Date(Date.now() - Number(process.argv[2]) * 60000).toISOString() }))' "${STATUS}/updater.json" "$1"; }
+expect "$(post /admin/updates/check)" 200 "check before apply"
+want updateAvailable true "a newer release is there to apply"
+want updater.installed false "no heartbeat: no updater"
+expect "$(apply '{"version":"0.3.0-beta"}')" 403 "apply without the advanced permission"
+expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "grant advanced"
+expect "$(apply '{"version":"0.3.0-beta"}')" 409 "apply with no updater"
+want error "no host updater is running for this install; run install-stack.sh --with-updater on the host, or update with install-stack.sh" "no updater"
+heartbeat 30
+expect "$(apply '{"version":"0.3.0-beta"}')" 409 "apply with a stale heartbeat"
+heartbeat 1
+expect "$(get /admin/updates)" 200 "updates with a fresh heartbeat"
+want updater.installed true "a fresh heartbeat is a running updater"
+for bad in '{"version":"v0.3.0-beta"}' '{"version":"0.3"}' '{"version":7}' '{}'; do
+  expect "$(apply "${bad}")" 400 "apply ${bad}"
+done
+expect "$(apply '{"version":"0.2.9"}')" 409 "apply a version that isn't the newer release"
+[[ ! -f "${REQ_FILE}" ]] || { echo "a refused apply should write no request" >&2; exit 1; }
+expect "$(apply '{"version":"0.3.0-beta"}')" 202 "apply"
+want updater.pending.version 0.3.0-beta "the request is pending"
+node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const k=Object.keys(d).sort().join(","); if (k!=="at,requestedBy,version"||d.version!=="0.3.0-beta"||d.requestedBy!=="smoke-admin") { console.error("the request should be exactly version, requestedBy, at: "+JSON.stringify(d)); process.exit(1); }' "${REQ_FILE}"
+[[ "$(stat -f '%Lp' "${REQ_FILE}" 2>/dev/null || stat -c '%a' "${REQ_FILE}")" == 600 ]] || { echo "the request should be mode 600" >&2; exit 1; }
+grep -q '"action":"update_requested","version":"0.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "apply should be audited" >&2; exit 1; }
+expect "$(apply '{"version":"0.3.0-beta"}')" 409 "a second apply while one waits"
+code="$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/updates/request")"
+expect "${code}" 200 "withdraw"
+[[ ! -f "${REQ_FILE}" ]] || { echo "withdrawing should remove the request" >&2; exit 1; }
+grep -q '"action":"update_request_withdrawn"' "${DATA}/admin/audit.jsonl" || { echo "withdrawing should be audited" >&2; exit 1; }
+code="$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/updates/request")"
+expect "${code}" 404 "withdraw with nothing waiting"
+# The updater's status: known fields only, as text.
+printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x/backups/1","secret":"leak","error":"e"}' > "${STATUS}/status.json"
+expect "$(get /admin/updates)" 200 "updates with a status"
+want updater.status.state running "the updater's state"
+want updater.status.backup /x/backups/1 "the backup's path"
+want updater.status.secret undefined "an unknown field is not passed on"
+expect "$(apply '{"version":"0.3.0-beta"}')" 409 "apply while an update is under way"
+printf '%s' '{"state":"pwned","version":"x"}' > "${STATUS}/status.json"
+expect "$(get /admin/updates)" 200 "updates with an unknown state"
+want updater.status null "a status of an unknown state is not shown"
+stop_gateway
+unset MINDSTONE_UPDATE_STATUS_DIR
 
 echo "Update check smoke test passed."

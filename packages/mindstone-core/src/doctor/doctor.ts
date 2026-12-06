@@ -30,6 +30,8 @@ import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSa
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import type { MindStoneConfig } from "../config/types.js";
+import { classificationDoctorChecks } from "../classification/doctor.js";
+import { resolveAgentModelId } from "../chat/run.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
 
 /**
@@ -976,6 +978,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         ...(unindexedKbs.length ? [`not indexed (run mindstone kb ingest): ${unindexedKbs.map((kb) => kb.id).join(", ")}`] : []),
       ].join(" · "),
     );
+  }
+
+  // Data classification (#324): no checks at all unless the block is in the config.
+  if (config?.classification !== undefined && config?.classification !== null) {
+    const agentModels: Record<string, string> = {};
+    for (const id of Object.keys(config.agents ?? {})) agentModels[id] = resolveAgentModelId({ config, agentId: id });
+    checks.push(...classificationDoctorChecks({ raw: config.classification, agentModels }));
   }
 
   check(
