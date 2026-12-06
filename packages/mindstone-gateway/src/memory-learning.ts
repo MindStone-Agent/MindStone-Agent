@@ -227,7 +227,7 @@ export class MemoryLearningQueue {
       : outcome === "none"
         ? "Memory decision: nothing to keep."
         : outcome === "invalid"
-          ? "Memory decision: the turn could not be sent to the decision model within its limits, so nothing was kept."
+          ? "Memory decision: the request was refused locally (it broke the decision protocol's limits), so it was not sent and nothing was kept."
           : outcome === "uncertain"
           ? "Memory decision: the decision model was unsure, so nothing was kept."
           : outcome === "not_owner"
@@ -286,7 +286,8 @@ export class MemoryLearningQueue {
     } catch (error) {
       this.#lastAnswered.delete(decisionModel);
       if (error instanceof DecisionError && (error.kind === "invalid_input" || error.kind === "too_large")) {
-        // Refused locally: asking again would fail the same way, so nothing is kept and nothing pauses.
+        // Refused locally, before anything was sent: asking again would fail the same way, so nothing is kept and
+        // nothing pauses. A server's own 413 (server_too_large) is a failure like any other: recorded and paused.
         console.warn(`[mindstone] the memory decision request could not be sent (${decisionErrorText(error)}); nothing was kept from this turn`);
         this.#record(turn, "invalid", { model: decisionModel, purpose: "memory_decision", error: decisionErrorText(error) });
         return;

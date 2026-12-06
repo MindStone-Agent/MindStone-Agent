@@ -127,12 +127,15 @@ function embed(text) {
 }
 
 const server = createServer((req, res) => {
-  let body = "";
+  const chunks = [];
   req.on("data", (chunk) => {
-    body += chunk;
+    chunks.push(chunk);
   });
   req.on("end", () => {
-    if (handleOllamaDecisionRoutes(req, body, res, { needs: learningNeeds, answer: (ctx) => (ctx.question.type === "noul" ? { noul: 0.05 } : defaultAnswer(ctx)) })) return;
+    // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString("utf-8");
+    if (handleOllamaDecisionRoutes(req, raw, res, { needs: learningNeeds, answer: (ctx) => (ctx.question.type === "noul" ? { noul: 0.05 } : defaultAnswer(ctx)) })) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));

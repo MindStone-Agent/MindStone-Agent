@@ -181,14 +181,15 @@ export class WorkingNoteMaintainer {
   }
 
   #record(job: WorkingNoteJob, outcome: Outcome, detail: Record<string, unknown>): void {
-    const ops = detail.ops as { added?: unknown[]; closed?: unknown[] } | undefined;
+    const ops = detail.ops as { added?: unknown[]; closed?: unknown[]; noWriterDropped?: number } | undefined;
     const base = outcome === "updated"
       ? `Working note updated: ${ops?.added?.length ?? 0} added, ${ops?.closed?.length ?? 0} closed.`
       : outcome === "refused"
         ? "Working note: the decision model is refused, so the note stays off until it is fixed (see doctor)."
         : `Working note: ${outcome.replace(/_/g, " ")}.`;
     // Every decision that ran says plainly that its bands are not calibrated.
-    const text = `${base} The decision model is not calibrated.`;
+    const dropped = ops?.noWriterDropped ? ` ${ops.noWriterDropped} add(s) dropped: no chat model is known to write them.` : "";
+    const text = `${base}${dropped} The decision model is not calibrated.`;
     try {
       this.#deps.appendEvent({ sessionKey: job.sessionKey, agentId: job.agentId, runId: job.runId, source: job.source, text, metadata: { event: "working_note_update", outcome, calibration: DECISION_NOT_CALIBRATED, ...detail } });
     } catch (error) {
@@ -242,8 +243,9 @@ export class WorkingNoteMaintainer {
     } catch (error) {
       this.#lastAnswered.delete(decisionModel);
       if (error instanceof DecisionError && (error.kind === "invalid_input" || error.kind === "too_large")) {
-        // Not a fault of the model or its server: asking again would fail the same way. This slice leaves the
-        // queue (it stays recallable), and nothing pauses.
+        // Refused locally, before anything was sent (invalid input, or over 65,536 bytes even after the budget):
+        // asking again would fail the same way. This slice leaves the queue (it stays recallable), and nothing
+        // pauses. A server's own 413 (server_too_large) is a failure like any other: recorded and paused.
         this.#dropUnsendable(job, decisionModel, messages.map((message) => message.id), decisionErrorText(error));
         return;
       }

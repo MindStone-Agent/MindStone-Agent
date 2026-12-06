@@ -99,12 +99,15 @@ const decisionOptions = {
 };
 
 const server = createServer((req, res) => {
-  let body = "";
+  const chunks = [];
   req.on("data", (chunk) => {
-    body += chunk;
+    chunks.push(chunk);
   });
   req.on("end", () => {
-    if (handleOllamaDecisionRoutes(req, body, res, decisionOptions)) return;
+    // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString("utf-8");
+    if (handleOllamaDecisionRoutes(req, raw, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "chat", object: "model", owned_by: "stub" }] }));

@@ -148,7 +148,7 @@ const longMessage = "the request was rejected because " + "reason ".repeat(80) +
 const statusCases = [
   [401, '{"error":"no"}', "auth"], [403, '{"error":"no"}', "auth"],
   [404, '{"error":"model \\"tev1:latest\\" not found"}', "model_not_found"], [404, "404 page not found", "no_systemone"],
-  [413, "too big", "too_large"], [400, JSON.stringify({ error: longMessage }), "rejected"], [422, JSON.stringify({ error: { message: "unprocessable question" } }), "rejected"],
+  [413, "too big", "server_too_large"], [400, JSON.stringify({ error: longMessage }), "rejected"], [422, JSON.stringify({ error: { message: "unprocessable question" } }), "rejected"],
   [500, "boom", "backend_error"], [200, "not json", "backend_error"], [200, '{"result": {}}', "backend_error"], [200, '{"answers": []}', "backend_error"],
 ];
 for (const [status, text, kind] of statusCases) {
@@ -399,7 +399,7 @@ const dDown = doctorFor(cfg("ollama/tev1:latest"), { ok: false, error: "no answe
 if (dDown?.severity !== "warn" || !/is not reachable/.test(dDown.detail) || !/not calibrated/.test(dDown.detail)) bad.push("D9 doctor: not reachable: " + JSON.stringify(dDown));
 
 // Onboarding (quickstart) offers the decision model when Ollama lists tev1, tev1 the default; not otherwise.
-const onboard = async (tags) => {
+const onboard = async (tags, dryRun = true) => {
   const asked = [];
   const cfgPath = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, `onboard-${Math.random().toString(16).slice(2)}.json`);
   fs.writeFileSync(cfgPath, "{}");
@@ -415,11 +415,19 @@ const onboard = async (tags) => {
       return initialValue ?? options[0].value;
     },
   };
-  const result = await runMindStoneOnboardingWizard(prompter, { configPath: cfgPath, dryRun: true, showHeader: false, onboardingMode: "quickstart", ...(tags ? { ollamaTags: tags } : {}) });
+  const result = await runMindStoneOnboardingWizard(prompter, { configPath: cfgPath, dryRun, showHeader: false, onboardingMode: "quickstart", ...(tags ? { ollamaTags: tags } : {}) });
   return { asked: asked.some((m) => /Background decision model/.test(m)), model: result.config.routing?.backgroundDecisionModel };
 };
 const onTev1 = await onboard(["tev1:latest"]);
 if (!onTev1.asked || onTev1.model !== "ollama/tev1:latest") bad.push("D9 onboarding with tev1 listed offers it as the default: " + JSON.stringify(onTev1));
+// With no Ollama provider in models.json, choosing the offered ollama/tev1:latest registers the Ollama provider
+// (as the local-model setup does), so the decision model it names is not refused for a missing provider.
+const modelsPath = path.join(process.env.PI_CODING_AGENT_DIR, "models.json");
+const hadOllama = fs.existsSync(modelsPath) && JSON.parse(fs.readFileSync(modelsPath, "utf8")).providers?.ollama;
+if (hadOllama) bad.push("D9 control: the runtime's models.json should have no Ollama provider yet");
+await onboard(["tev1:latest"], false);
+const ollamaEntry = fs.existsSync(modelsPath) ? JSON.parse(fs.readFileSync(modelsPath, "utf8")).providers?.ollama : undefined;
+if (!ollamaEntry || !/ollama/i.test(ollamaEntry.name ?? "") || !/^http:\/\//.test(ollamaEntry.baseUrl ?? "") || (ollamaEntry.models ?? []).length) bad.push("D9 onboarding should register the Ollama provider for the decision model it offers: " + JSON.stringify(ollamaEntry));
 const onNone = await onboard(["llama3"]);
 if (onNone.asked || onNone.model !== undefined) bad.push("D9 onboarding without tev1 listed leaves it off and doesn't ask: " + JSON.stringify(onNone));
 // The Console's doctor when its probe can't finish in time: not checked yet, never "not reachable".

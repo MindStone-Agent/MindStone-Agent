@@ -2990,8 +2990,10 @@ async function runConfiguredRouteUncounted(input: {
           }
           let noteState: ReturnType<typeof readWorkingNote>;
           // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
-          // Owner messages are recorded only while the note is on in the config.
-          if (!noteConfigured) {
+          // Owner messages are recorded only while the note is on in the config and the config doesn't itself refuse
+          // the model (another provider, a cloud tag): nothing would ever read them, and the queue would fill to its
+          // ceiling. A refusal the gate holds for a while still records them, for when it lifts.
+          if (!noteConfigured || workingNoteSettings(input.config).refused) {
             noteState = readWorkingNote(input.sessionKey);
           } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
             const added = addWorkingNotePending(input.sessionKey, userEntry.id);

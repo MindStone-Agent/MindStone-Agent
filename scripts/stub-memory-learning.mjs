@@ -15,6 +15,7 @@
 //     LEARN-SLOW        keep no, after STUB_LEARNING_SLOW_MS (default 4000)
 //     LEARN-BUSY        429 with Retry-After 1 once, then keep no
 //     anything else     keep no
+//   decider-slow: every probe hangs 20 s; decider-once: its first probe answers, later ones hang 20 s.
 //   /api/show: "decider..." models are decision models; "chat" is a chat model; "...nope" is missing.
 //   writer request (system starts "You write one short note"): a note with a fake key, a code fence,
 //     a markdown link and an image, so the smoke sees it masked and cleaned: "WRITER-NOTE <marker> ...".
@@ -59,6 +60,7 @@ function respond(res, parsed, content, delayMs = 0) {
 }
 
 const busyOnce = new Set();
+const probesSeen = new Map();
 
 function decisionAnswer({ state, id, question }) {
   const marker = /LEARN-[A-Z]+/.exec(String(state.owner_message ?? ""))?.[0] ?? "none";
@@ -76,7 +78,13 @@ function decisionAnswer({ state, id, question }) {
 const decisionOptions = {
   answer: decisionAnswer,
   needs: learningNeeds,
-  delayMs: ({ state }) => (/LEARN-SLOW/.test(String(state.owner_message ?? "")) ? SLOW_MS : 0),
+  delayMs: ({ model, state }) => {
+    // A probe that hangs past the Console doctor's timer: always for decider-slow; for decider-once, every probe
+    // after its first (the gateway's own validation answers, doctor's probe hangs).
+    if (state.probe === true && (model === "decider-slow" || (model === "decider-once" && probesSeen.get(model)))) return 20_000;
+    if (state.probe === true) probesSeen.set(model, (probesSeen.get(model) ?? 0) + 1);
+    return /LEARN-SLOW/.test(String(state.owner_message ?? "")) ? SLOW_MS : 0;
+  },
   respond: ({ state }) => {
     const text = String(state.owner_message ?? "");
     if (/LEARN-BUSY/.test(text) && !busyOnce.has(text)) {
@@ -95,12 +103,15 @@ const decisionOptions = {
 };
 
 const server = createServer((req, res) => {
-  let body = "";
+  const chunks = [];
   req.on("data", (chunk) => {
-    body += chunk;
+    chunks.push(chunk);
   });
   req.on("end", () => {
-    if (handleOllamaDecisionRoutes(req, body, res, decisionOptions)) return;
+    // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString("utf-8");
+    if (handleOllamaDecisionRoutes(req, raw, res, decisionOptions)) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "chat", object: "model", owned_by: "stub" }] }));

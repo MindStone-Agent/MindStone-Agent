@@ -23,6 +23,7 @@ import type {
 import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/index.js";
 import {
   LOCAL_PROVIDER_PRESETS,
+  readIsolatedModelsConfig,
   probeOpenAiCompatibleModels,
   upsertIsolatedProvider,
   type LocalProviderPreset,
@@ -1465,6 +1466,20 @@ async function chooseDecisionModel(prompter: MindStonePrompter, current: string 
   return trimOrUndefined(value);
 }
 
+/**
+ * The decision model offered is named under the local Ollama provider. When models.json has none (the tags came
+ * from OLLAMA_BASE_URL), the Ollama provider is registered the way the local-model setup registers it (the
+ * preset's base URL and placeholder key), with no chat models: a decision model is not one. Dry runs write nothing.
+ */
+function ensureDecisionModelProvider(config: MindStoneConfig, decisionModel: string | undefined, options: MindStoneConfigWizardOptions): void {
+  if (!decisionModel || options.ollamaProviderId) return;
+  const preset = LOCAL_PROVIDER_PRESETS.ollama;
+  if (!decisionModel.startsWith(`${preset.providerId}/`)) return;
+  const agentDir = config.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+  if (readIsolatedModelsConfig(agentDir).config.providers?.[preset.providerId]) return;
+  upsertIsolatedProvider(agentDir, preset.providerId, { name: preset.name, baseUrl: preset.baseUrl, api: preset.api, ...(preset.placeholderApiKey ? { apiKey: preset.placeholderApiKey } : {}) }, { dryRun: options.dryRun });
+}
+
 async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter, options: MindStoneConfigWizardOptions = {}): Promise<MindStoneConfig> {
   const memory = config.memory ?? {};
   const autoRecall = await prompter.confirm({
@@ -1482,6 +1497,7 @@ async function configureMemory(config: MindStoneConfig, prompter: MindStonePromp
   });
   const embeddingProvider = await chooseEmbeddingProvider(prompter, memory.embeddingProvider);
   const backgroundDecisionModel = await chooseDecisionModel(prompter, config.routing?.backgroundDecisionModel, options);
+  if (backgroundDecisionModel !== config.routing?.backgroundDecisionModel) ensureDecisionModelProvider(config, backgroundDecisionModel, options);
   const routing = { ...config.routing };
   if (backgroundDecisionModel) routing.backgroundDecisionModel = backgroundDecisionModel;
   else delete routing.backgroundDecisionModel;
@@ -2367,6 +2383,7 @@ export async function runMindStoneOnboardingWizard(
     // otherwise left for `mindstone config --section memory`, so learning stays off.
     if (suggestedDecisionTag(options.ollamaTags ?? []) && !after.routing?.backgroundDecisionModel) {
       const backgroundDecisionModel = await chooseDecisionModel(prompter, undefined, options);
+      ensureDecisionModelProvider(after, backgroundDecisionModel, options);
       if (backgroundDecisionModel) after = { ...after, routing: { ...after.routing, backgroundDecisionModel } };
     }
     await prompter.note(formatConfigSummary(after), loaded.exists ? "QuickStart existing/defaulted config" : "QuickStart config");

@@ -34,8 +34,8 @@ export const DECISION_MODEL_NAME = /^(?:tev1|nimble|decider|decision)/i;
 const blank = (value) => typeof value !== "string" || value.trim() === "";
 
 /** Why a /v1/systemone request breaks the protocol, or undefined. */
-export function systemOneViolation(body, parsed, needs) {
-  if (Buffer.byteLength(body ?? "", "utf-8") > 65_536) return "the body is over 65,536 bytes";
+export function systemOneViolation(body, parsed, needs, rawBytes = Buffer.byteLength(body ?? "", "utf-8")) {
+  if (rawBytes > 65_536) return "the body is over 65,536 bytes";
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "the body is not a JSON object";
   if (blank(parsed.model)) return "no model";
   const state = parsed.state;
@@ -105,7 +105,10 @@ function send(res, status, text, headers = {}) {
 }
 
 /** Handles the decision routes; returns false for any other route (the caller serves it). */
-export function handleOllamaDecisionRoutes(req, body, res, options = {}) {
+export function handleOllamaDecisionRoutes(req, rawBody, res, options = {}) {
+  // The body as read: a Buffer (its raw byte length is what the limit measures), or a string.
+  const raw = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody ?? "", "utf-8");
+  const body = raw.toString("utf-8");
   const url = req.url ?? "";
   const isDecision = options.isDecisionModel ?? ((model) => DECISION_MODEL_NAME.test(model));
   const missing = options.missing ?? ((model) => /nope/.test(model));
@@ -132,7 +135,7 @@ export function handleOllamaDecisionRoutes(req, body, res, options = {}) {
   const questions = parsed.questions ?? {};
   const probeNeeds = (id) => (id === "up" ? ["probe"] : undefined);
   const needs = options.needs ? (id) => probeNeeds(id) ?? options.needs(id, state) : undefined;
-  const violation = systemOneViolation(body, parsed, needs);
+  const violation = systemOneViolation(body, parsed, needs, raw.length);
   options.record?.({ route: "systemone", model, state, questionIds: Object.keys(questions), questions, body, ...(violation ? { rejected: violation } : {}) });
   if (violation) return send(res, 400, JSON.stringify({ error: violation })), true;
   const finish = () => {
@@ -155,9 +158,10 @@ export function handleOllamaDecisionRoutes(req, body, res, options = {}) {
 /** A decision-only server on a free loopback port. */
 export function startSystemOneStub(options = {}) {
   const server = createServer((req, res) => {
-    let body = "";
-    req.on("data", (chunk) => { body += chunk; });
+    const chunks = [];
+    req.on("data", (chunk) => { chunks.push(chunk); });
     req.on("end", () => {
+      const body = Buffer.concat(chunks);
       if (!handleOllamaDecisionRoutes(req, body, res, options)) send(res, 404, "404 page not found", { "content-type": "text/plain" });
     });
   });

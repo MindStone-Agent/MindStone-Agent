@@ -39,7 +39,10 @@ export type SystemOneRequestBody = {
 
 export type DecisionErrorKind =
   | "invalid_input"
+  /** Refused locally: over 65,536 bytes. Never sent. */
   | "too_large"
+  /** The server answered 413: a failure like any other (recorded, paused). */
+  | "server_too_large"
   | "backend_busy"
   | "auth"
   | "model_not_found"
@@ -212,7 +215,7 @@ export async function postSystemOne(options: SystemOneCallOptions): Promise<Reco
       if (parseJson(text) !== undefined) throw new DecisionError("model_not_found", "the decision model is not on that Ollama server", status);
       throw new DecisionError("no_systemone", "the server has no /v1/systemone: it needs Ollama 0.35.0 or later", status);
     }
-    if (status === 413) throw new DecisionError("too_large", "the server refused the request as too large", status);
+    if (status === 413) throw new DecisionError("server_too_large", "the server refused the request as too large (413)", status);
     if (status === 400 || status === 422) throw new DecisionError("rejected", `the server rejected the request (${status}): ${serverMessage(text)}`, status);
     throw new DecisionError("backend_error", `the decision model's server answered ${status}`, status);
   }

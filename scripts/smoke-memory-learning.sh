@@ -755,6 +755,18 @@ if (!/memory\.learning[^\n]*Learning from conversations is on[^\n]*decision mode
 const consoleDoctor = await fetch(`${process.env.BASE}/admin/doctor`, { headers: admin }).then((r) => r.json());
 const learningCheck = consoleDoctor.report?.checks?.find((c) => c.id === "memory.learning");
 if (learningCheck?.severity !== "pass" || !/decision model stub\/decider2 answers on \/v1\/systemone[^,]*, not calibrated/.test(learningCheck.detail ?? "")) bad.push("G11 the Console's doctor: " + JSON.stringify(learningCheck));
+// The Console's doctor can't wait for a cold probe (its timer is 8 s): on a timeout it reports the gateway's own
+// state, never "not reachable". A model the gateway never probed: not checked yet. One the gateway validated
+// (its probe answered; doctor's own probe hangs): passed the gateway's probe.
+const consoleLearning = async () => (await fetch(`${process.env.BASE}/admin/doctor`, { headers: admin }).then((r) => r.json())).report?.checks?.find((c) => c.id === "memory.learning");
+setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider-slow"; });
+const slowCheck = await consoleLearning();
+if (slowCheck?.severity !== "info" || !/decider-slow not checked yet/.test(slowCheck.detail ?? "") || /not reachable/.test(slowCheck.detail ?? "") || !/not calibrated/.test(slowCheck.detail ?? "")) bad.push("G11 the Console's doctor, a probe that hangs past its timer: " + JSON.stringify(slowCheck));
+setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider-once"; });
+const gOnce = await chat("LEARN-NONE the gateway validates decider-once");
+await waitDecision(gOnce.conv);
+const onceCheck = await consoleLearning();
+if (onceCheck?.severity !== "pass" || !/decider-once passed the gateway's probe/.test(onceCheck.detail ?? "")) bad.push("G11 the Console's doctor, the gateway's own validation: " + JSON.stringify(onceCheck));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/nope"; });
 out = doctor();
 if (!/Learning from conversations is on[^\n]*stub\/nope is not reachable/.test(out.replace(/\n\s+/g, " "))) bad.push("G11 doctor, not reachable: " + out.split("\n").filter((l) => l.includes("earning")).join(" | "));
