@@ -21,6 +21,7 @@ Slack, Discord, email, …) implements, plus the **loopback** reference connecto
 | Send policy / approvals (#21) | `defaultSendPolicy: "approval_required"` on the contract diverts routed replies into the durable `ApprovalStore` (ProposedAction) instead of the queue; `mindstone approvals approve` records the decision and then enqueues (a locked queue undoes the approval, so the action is pending again; the decision is written under the approvals file's own lock (#76) and read again under the queue's lock just before the send is queued, as a backstop: a record edited by hand or unreadable at that moment queues nothing, and the approve says so (#91); an approval records whether its queue entry was written; if an approve is killed in between, approving again queues it, and the check and the write share the queue's lock, so concurrent approves add one entry; approvals from before this was recorded are never re-queued; a second approve while the first is still running is refused; an approve's claim is believed for ten minutes, after which approving again completes it and rejecting undoes it (only if nothing was queued), so a claim left by a renamed host or a reused process id can't block for ever (#91)), `reject` archives (and refuses an action whose send is already queued) — both auditable via `approval_proposed`/`approval_decided` transcript events. Chat connectors stay `auto`; config `sendPolicy` overrides explicitly |
 | Action proposals / mutations (#22) | `applyActionProposalDiscipline` runs at BOTH assistant-reply finalization sites (core chat turn + Gateway configured-route): fenced `mindstone-memory-proposal`/`mindstone-calendar-proposal` blocks become pending ProposedActions (kind `connector_mutation` for mutations) and are stripped from the visible reply. On an owner turn that records one, the reply (stored and sent) ends with `(Waiting for your approval: open Approvals in the MindStone Console.)`, and the line is posted even for a reply that was only a proposal block, except on connectors whose sends wait for approval (`approval_required`, email's default), which add no line: there a proposal-only reply posts nothing and makes no send card. A non-owner turn gets no such line (#298). Approve enqueues the typed payload onto the target connector's queue; its `sendOutbound` applies it with apply-time fail-closed validation |
 | Status/doctor/TUI visibility | per-connector `status.json` (state/lastError/inbound/denied counts) written by the Gateway runtime, read anywhere; `getConnectorVisibilityStatuses` consolidates credential-presence (masked) + runtime + queue depth into `mindstone status [--json]` and the `connectors.catalog` doctor check |
+| Inbound HTTP (#32) | `ctx.registerHttpRoute({ method, path, maxBodyBytes, precheck?, handle })` adds one exact-path route under `/api/` to the Gateway's HTTP server for a platform that POSTs to you (Teams `/api/messages`). It is served **before** Gateway auth (the connector must authenticate every request itself), exists only while the connector runs, and is removed when it stops or fails to start; any path outside `/api/` is refused, so no connector route can shadow a Gateway route. `precheck` sees only the headers and can refuse before the body is read. `ctx.recordRejected(reason)` counts a refused request as `rejectedCount` in the runtime status, with the latest fixed reason label as `lastRejectReason` (never `lastError`) |
 | Tests/smokes | `npm run smoke:connector`, `npm run smoke:connector-queue`, `npm run smoke:channel-trust` |
 
 ## Gateway connector runtime
@@ -75,9 +76,36 @@ credential-unresolved connectors error in status/doctor while `/health` stays
 200). No live external-service claims — those are per-connector issues
 (#17–#22) with live legs in `LIVE_UAT_RUNBOOK.md`.
 
-## Designed, not implemented
+## Microsoft Teams (#32)
 
-- **Microsoft Teams (#20)** — design + MVP path in `TEAMS_CONNECTOR_DESIGN.md`
-  (Activity-protocol route, single-tenant Entra story, stub-Bot-Connector +
-  Agents Playground validation seams). Catalog status `planned`; implementation
-  deliberately sequenced after #21/#22.
+Implemented and smoke-tested non-live (`npm run smoke:teams`): the Activity-protocol connector from
+`TEAMS_CONNECTOR_DESIGN.md` (stages I1 + I2). It is the first connector that needs a **public
+HTTPS endpoint**: the Azure Bot Service POSTs activities to the Gateway's `/api/messages`, which a
+reverse proxy must expose. At the proxy:
+
+- expose that one path only (the rest of the Gateway stays private);
+- rate-limit it (it is reachable by anyone on the internet, and every request costs a token check);
+- never log the `Authorization` header (it carries a live Bot Connector token) or request bodies (they carry message text).
+
+Every request needs a valid Bot Connector JWT; the tenant must be the
+configured one and the serviceUrl on `allowedServiceUrls`; refusals are counted as
+`rejectedCount`. Replies go through the delivery queue to the serviceUrl remembered for the
+conversation. Reply-only: no proactive first contact.
+
+```jsonc
+// config.channels.teams
+{
+  "enabled": true,
+  "appIdEnv": "MINDSTONE_TEAMS_APP_ID",        // Entra app (client) id
+  "tokenEnv": "MINDSTONE_TEAMS_APP_PASSWORD",  // client secret (or tokenFile)
+  "tenantIdEnv": "MINDSTONE_TEAMS_TENANT_ID",  // directory (tenant) GUID; required
+  "allowedSenders": ["<Entra object id>"]      // lower-case GUIDs; empty = nobody
+  // optional: "allowedServiceUrls": ["https://smba.trafficmanager.net/"]
+}
+```
+
+`ownerChannels` names one Teams thread, not a whole channel: a channel conversation id carries
+`;messageid=<root post>`. A refused sender is dropped and counted (`deniedCount`) with no reply and
+no audit entry, as for every connector. The Agents Playground leg (I3) is dropped (the design's §7
+says why); the live tenant leg (L1) is pending. The design's §9 lists the deviations and the L1
+checklist.

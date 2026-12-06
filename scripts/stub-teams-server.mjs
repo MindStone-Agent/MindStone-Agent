@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+// Local stub Bot Connector for the Teams connector smoke (issue #32, design #20 stage I2).
+// It plays every Microsoft endpoint the connector talks to, with the URLs swapped:
+//   GET  /v1/.well-known/openidconfiguration  -> OpenID metadata (jwks_uri on this host)
+//   GET  /v1/.well-known/keys                 -> a TEST JWKS (RSA key generated at start, endorsed for msteams)
+//   POST /tenant/oauth2/v2.0/token            -> client-credentials token endpoint
+//   POST /teams/v3/conversations/:id/activities -> serviceUrl reply endpoint
+// and acts as the Bot Connector itself: it signs real RS256 JWTs and POSTs activities
+// to the connector's /api/messages endpoint.
+//
+// No real secret is involved: the signing keys are generated per run and never written.
+//
+// Test controls:
+//   POST /_test/send   {target, activity, jwt?: {aud, iss, exp, nbf, serviceUrl, kid, alg, rogue, none, omit}}
+//                      -> signs + POSTs the activity, answers {status}
+//   POST /_test/fail   {count}  -> fail the next N reply POSTs with HTTP 503
+//   GET  /_test/sent           -> reply activities accepted (with their path + auth check)
+//   GET  /_test/stats          -> token requests served / refused, signing-key fetches
+
+import { createServer } from "node:http";
+import { createSign, generateKeyPairSync } from "node:crypto";
+
+const PORT = Number(process.env.STUB_TEAMS_PORT ?? "19873");
+const APP_ID = process.env.STUB_TEAMS_APP_ID ?? "";
+const APP_PASSWORD = process.env.STUB_TEAMS_APP_PASSWORD ?? "";
+const BASE = `http://127.0.0.1:${PORT}`;
+const KID = "stub-key-1";
+
+const signing = generateKeyPairSync("rsa", { modulusLength: 2048 });
+// A second key that is NOT in the JWKS: tokens signed with it under the real kid must be refused.
+const rogue = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const publicJwk = signing.publicKey.export({ format: "jwk" });
+
+let issuedToken = "";
+let tokenRequests = 0;
+let tokenRefusals = 0;
+let jwksFetches = 0;
+let failNextReplies = 0;
+const sent = [];
+
+function json(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+async function readRaw(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks).toString("utf-8");
+}
+
+const b64url = (value) => Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
+
+function signJwt(activity, options = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: options.alg ?? "RS256", typ: "JWT", kid: options.kid ?? KID };
+  const claims = {
+    iss: options.iss ?? "https://api.botframework.com",
+    aud: options.aud ?? APP_ID,
+    exp: options.exp ?? now + 3600,
+    nbf: options.nbf ?? now - 60,
+    // The Bot Connector's claim name is lower-case `serviceurl`.
+    serviceurl: options.serviceUrl ?? activity.serviceUrl,
+  };
+  const input = `${b64url(header)}.${b64url(claims)}`;
+  if (options.none) return `${b64url({ alg: "none", typ: "JWT" })}.${b64url(claims)}.`;
+  const signer = createSign("RSA-SHA256");
+  signer.update(input);
+  const signature = signer.sign(options.rogue ? rogue.privateKey : signing.privateKey).toString("base64url");
+  return `${input}.${signature}`;
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", BASE);
+  try {
+    if (req.method === "GET" && url.pathname === "/v1/.well-known/openidconfiguration") {
+      return json(res, 200, { issuer: "https://api.botframework.com", jwks_uri: `${BASE}/v1/.well-known/keys`, id_token_signing_alg_values_supported: ["RS256"] });
+    }
+    if (req.method === "GET" && url.pathname === "/v1/.well-known/keys") {
+      jwksFetches += 1;
+      return json(res, 200, { keys: [{ ...publicJwk, kid: KID, use: "sig", endorsements: ["msteams"] }] });
+    }
+    if (req.method === "POST" && url.pathname === "/tenant/oauth2/v2.0/token") {
+      const form = new URLSearchParams(await readRaw(req));
+      tokenRequests += 1;
+      if (
+        form.get("grant_type") !== "client_credentials" ||
+        form.get("client_id") !== APP_ID ||
+        form.get("client_secret") !== APP_PASSWORD ||
+        form.get("scope") !== "https://api.botframework.com/.default"
+      ) {
+        tokenRefusals += 1;
+        return json(res, 401, { error: "invalid_client", error_description: "stub: bad client credentials" });
+      }
+      issuedToken = `stub-bot-token-${tokenRequests}-${Math.random().toString(36).slice(2)}`;
+      return json(res, 200, { token_type: "Bearer", expires_in: 3600, access_token: issuedToken });
+    }
+    const reply = /^\/teams\/v3\/conversations\/([^/]+)\/activities$/.exec(url.pathname);
+    if (req.method === "POST" && reply) {
+      const auth = req.headers.authorization ?? "";
+      if (!issuedToken || auth !== `Bearer ${issuedToken}`) return json(res, 401, { error: "stub: bad bearer" });
+      const body = JSON.parse((await readRaw(req)) || "{}");
+      if (failNextReplies > 0) {
+        failNextReplies -= 1;
+        return json(res, 503, { error: "stub: induced failure" });
+      }
+      sent.push({ conversationId: decodeURIComponent(reply[1]), body });
+      return json(res, 201, { id: `reply-${sent.length}` });
+    }
+
+    if (req.method === "POST" && url.pathname === "/_test/send") {
+      const { target, activity, jwt = {} } = JSON.parse((await readRaw(req)) || "{}");
+      const headers = { "Content-Type": "application/json" };
+      if (!jwt.omit) headers.Authorization = `Bearer ${signJwt(activity, jwt)}`;
+      const response = await fetch(target, { method: "POST", headers, body: JSON.stringify(activity) });
+      return json(res, 200, { status: response.status });
+    }
+    if (req.method === "POST" && url.pathname === "/_test/fail") {
+      const { count } = JSON.parse((await readRaw(req)) || "{}");
+      failNextReplies = Number(count) || 0;
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === "GET" && url.pathname === "/_test/sent") return json(res, 200, { sent });
+    if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches });
+    return json(res, 404, { error: "not found" });
+  } catch (error) {
+    return json(res, 500, { error: String(error) });
+  }
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  process.stdout.write(`stub teams bot connector on ${BASE}\n`);
+});

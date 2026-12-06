@@ -127,6 +127,7 @@
     "smoke:slack": "./scripts/smoke-slack.sh",
     "smoke:discord": "./scripts/smoke-discord.sh",
     "smoke:synapse": "./scripts/smoke-synapse.sh",
+    "smoke:teams": "./scripts/smoke-teams.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh",
     "smoke:update-check": "./scripts/smoke-update-check.sh"
