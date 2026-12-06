@@ -1206,6 +1206,7 @@ Current operational docs:
 - [Sandboxed shell and network approvals](docs/operations/SANDBOX.md) · [Files out](docs/operations/FILES.md)
 - [MCP servers](docs/operations/MCP.md) · [The deck service](docs/operations/DECKS.md)
 - [Delegation](docs/operations/DELEGATION.md)
+- [Releases and update checks](docs/operations/UPDATES.md)
 - [App Engine & Agent Mesh](docs/operations/APP_ENGINE.md)
 - [Live UAT Runbook](docs/operations/LIVE_UAT_RUNBOOK.md)
 - [Upstream Pi Strategy](docs/upstream/PI_BASE_STRATEGY.md)
