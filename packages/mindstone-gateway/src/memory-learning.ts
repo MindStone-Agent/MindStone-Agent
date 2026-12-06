@@ -16,7 +16,7 @@
  *   pause for a while that doubles with each failure in a row (LEARNING_BACKOFF_*), and a turn in
  *   that pause makes no call. No loop: nothing here ever calls again on its own.
  * - The record: one `memory_decision` event in the turn's transcript, with the decision, the model
- *   ids, how long each call took, its usage and its purpose (no usage ledger exists yet). It never
+ *   ids, how long each call took, its usage and its purpose (and the usage ledger, #323, counts each call). It never
  *   holds the models' prose.
  */
 import type { MindStoneConfig, TranscriptEntry } from "@mindstone-agent/core";
@@ -34,6 +34,7 @@ import {
   writeLearnedMemory,
   cleanLearnedMemoryText,
   redactSecrets,
+  withUsagePurpose,
   type LearnedMemoryKind,
   type MemoryDecision,
 } from "@mindstone-agent/core";
@@ -236,7 +237,8 @@ export class MemoryLearningQueue {
     const started = this.#now();
     let answer: Awaited<ReturnType<BackgroundCall>>;
     try {
-      answer = await this.#deps.call({
+      // The usage ledger (#323): this runs in the turn's context (queued from it), so it counts against that turn.
+      answer = await withUsagePurpose("memory_decision", () => this.#deps.call({
         config: turn.config,
         model: decisionModel,
         system: MEMORY_DECISION_SYSTEM_PROMPT,
@@ -244,7 +246,7 @@ export class MemoryLearningQueue {
         maxTokens: LEARNING_DECISION_MAX_TOKENS,
         timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
         jsonSchema: { name: "memory_decision", schema: MEMORY_DECISION_SCHEMA as unknown as Record<string, unknown> },
-      });
+      }));
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
       this.#lastAnswered.delete(decisionModel);
@@ -279,14 +281,14 @@ export class MemoryLearningQueue {
     const writerStarted = this.#now();
     let written: Awaited<ReturnType<BackgroundCall>>;
     try {
-      written = await this.#deps.call({
+      written = await withUsagePurpose("memory_writer", () => this.#deps.call({
         config: turn.config,
         model: writer,
         system: memoryWriterSystemPrompt(kind),
         user: memoryWriterPrompt(learningTurn),
         maxTokens: LEARNING_WRITER_MAX_TOKENS,
         timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
-      });
+      }));
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
       // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.

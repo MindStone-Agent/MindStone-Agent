@@ -1,6 +1,6 @@
 {
   "name": "mindstone-agent",
-  "version": "0.1.0-beta",
+  "version": "0.2.0-beta",
   "private": true,
   "license": "BUSL-1.1",
   "type": "module",
@@ -96,6 +96,7 @@
     "smoke:memory-index": "./scripts/smoke-memory-index.sh",
     "smoke:memory-learning": "./scripts/smoke-memory-learning.sh",
     "smoke:working-note": "./scripts/smoke-working-note.sh",
+    "smoke:usage": "./scripts/smoke-usage.sh",
     "smoke:embedding-memory": "./scripts/smoke-embedding-memory.sh",
     "smoke:scri-recall": "./scripts/smoke-scri-recall.sh",
     "smoke:auto-compact": "./scripts/smoke-auto-compact.sh",
@@ -126,7 +127,8 @@
     "smoke:discord": "./scripts/smoke-discord.sh",
     "smoke:synapse": "./scripts/smoke-synapse.sh",
     "smoke:email": "./scripts/smoke-email.sh",
-    "smoke:calendar": "./scripts/smoke-calendar.sh"
+    "smoke:calendar": "./scripts/smoke-calendar.sh",
+    "smoke:update-check": "./scripts/smoke-update-check.sh"
   },
   "engines": {
     "node": ">=22.19.0"

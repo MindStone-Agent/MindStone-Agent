@@ -15,6 +15,7 @@ import { discoverFileMemoryDocuments, isLearnedMemoryId } from "./file-memory.js
 import { memoryRecordDateMs, memoryRecordInRange, type MemoryDatable } from "./record-date.js";
 import { redactSecrets } from "./redact.js";
 import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider, MemorySearchFilter } from "./types.js";
+import { withUsagePurpose } from "../usage/attribution.js";
 
 export type SqliteMemoryBackfillOptions = {
   config?: MindStoneConfig;
@@ -1543,7 +1544,7 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
     return batch.filter((row) => still.get(row.chunk_id, row.text) !== undefined);
   };
   const embedAndStore = async (batch: Array<{ chunk_id: string; text: string }>) => {
-    const embeddings = await provider.embedTexts(batch.map((row) => row.text));
+    const embeddings = await withUsagePurpose("memory_embed", () => provider.embedTexts(batch.map((row) => row.text)));
     if (embeddings.length !== batch.length) {
       throw new Error(`embedding provider returned ${embeddings.length} vectors for ${batch.length} chunks`);
     }
@@ -1586,7 +1587,7 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
   const probeAccepted = async () => {
     await options.beforeBatch?.();
     try {
-      await provider.embedTexts([`${MEMORY_EMBED_PROBE_TEXT} ${randomUUID().slice(0, 8)}`]);
+      await withUsagePurpose("embed_probe", () => provider.embedTexts([`${MEMORY_EMBED_PROBE_TEXT} ${randomUUID().slice(0, 8)}`]));
       return true;
     } catch (error) {
       if (embeddingFailureCause(error) !== "rejected") throw error;
@@ -2028,7 +2029,8 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
    */
   async #embeddingSearch(query: MemoryQuery): Promise<MemoryHit[]> {
     if (!this.#embeddingProvider) return [];
-    const [queryEmbedding] = await this.#embeddingProvider.embedTexts([query.text]);
+    const provider = this.#embeddingProvider;
+    const [queryEmbedding] = await withUsagePurpose("memory_recall", () => provider.embedTexts([query.text]));
     if (!queryEmbedding) return [];
     const limit = query.limit ?? 8;
     const spec = memoryEmbeddingSpec(this.#embeddingProvider);

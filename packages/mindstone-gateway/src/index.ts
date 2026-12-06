@@ -41,12 +41,15 @@ import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
+import { checkForUpdates, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
 import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
+import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
+import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
@@ -665,7 +668,8 @@ async function runDelegateChild(input: {
   input.signal.addEventListener("abort", abort, { once: true });
   let outcome: DelegateChildOutcome;
   try {
-    const routed = await runConfiguredRoute({
+    // The child's model calls are delegate_child rows linked to the asking turn's run (#323).
+    const routed = await withUsageAttribution({ parentRunId: parent.runId }, () => runConfiguredRoute({
       sessionKey: childSessionKey,
       agentId: input.agentId,
       audience: parent.audience,
@@ -683,7 +687,7 @@ async function runDelegateChild(input: {
         childRunId = id;
         if (input.signal.aborted) runManager.abort(id);
       },
-    });
+    }));
     const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown };
     const text = typeof body.entry?.text === "string" ? body.entry.text : "";
     if (!routed.routed) outcome = { ok: false, reason: "no model route is set up" };
@@ -1393,13 +1397,13 @@ async function conversationTitle(config: MindStoneConfig | undefined, agentId: s
   }
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
-  const answer = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+  const answer = await withUsagePurpose("title", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
     modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
     system: TITLE_INSTRUCTION,
     user: source,
     maxTokens: TITLE_MAX_TOKENS,
     timeoutMs: TITLE_TIMEOUT_MS,
-  });
+  }));
   return { title: cleanTitle(answer.text), usage: answer.usage };
 }
 
@@ -1464,14 +1468,14 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
   }
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
-  const answer = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+  const answer = await withUsagePurpose("summary", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
     modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
     system: SUMMARY_INSTRUCTION,
     user: source,
     maxTokens,
     timeoutMs: SUMMARY_TIMEOUT_MS,
     signal,
-  });
+  }));
   return { text: answer.text.trim(), usage: answer.usage };
 }
 
@@ -1648,10 +1652,14 @@ let memoryReembedFailedAt = 0;
 
 class MemoryReembedStopped extends Error {}
 
+/** The usage attribution of background work no turn owns (#323). */
+const SYSTEM_USAGE: UsageAttribution = { userId: "system", audience: "system" };
+
 function queueMemoryReembed(config: MindStoneConfig | undefined): void {
   if (memoryReembedRunning || (memoryReembedFailedAt && Date.now() - memoryReembedFailedAt < 60_000)) return;
   memoryReembedRunning = true;
-  void (async () => {
+  // Background work for no one turn: counted as the system's, never the turn that started it (#323).
+  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     const provider = createMemoryEmbeddingProvider(config);
     if (!provider) return;
     // The embedder as resolved, address and key included: a registered endpoint
@@ -1676,7 +1684,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
       console.warn(`[mindstone] the embedding model refused ${result.chunksRejected} memory chunks while embedding them again; after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart a chunk is skipped, and tried again a day later (see mindstone memory status) (#170)`);
     }
     memoryReembedFailedAt = 0;
-  })()
+  })(), { replace: true })
     .catch((error: unknown) => {
       // A run the config overtook isn't a failure: the next turn starts one for the new config.
       if (error instanceof MemoryReembedStopped) return;
@@ -1730,7 +1738,8 @@ function noteKbReembedReset(): void {
 function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
   if (kbReembedRunning) return;
   kbReembedRunning = true;
-  void (async () => {
+  // Background work for no one turn: counted as the system's, never the turn that started it (#323).
+  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (config?.knowledgebases?.recall?.enabled === false || !isAutoRecallEnabled(config)) return;
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
@@ -1782,7 +1791,7 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
     } else if (result.deferred === 0 && kbReembedResets === resetsAtStart) {
       kbReembedClean = { spec, at: Date.now() };
     }
-  })()
+  })(), { replace: true })
     .catch((error: unknown) => {
       console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
     })
@@ -1905,6 +1914,20 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     senderId,
   });
   return { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
+}
+
+/**
+ * The conversation a turn with no conversation id is counted under (#323): the owner's session key, or for
+ * anyone else a hash of it, since a non-admin's report never shows a session key.
+ */
+function usageConversationOfSession(sessionKey: string, audience: RouteAudience): string {
+  return audience === "owner" ? sessionKey : `session:${createHash("sha256").update(sessionKey).digest("hex").slice(0, 24)}`;
+}
+
+/** Who a Console-facing request's model calls count against (#323): the forwarded user, else the owner. */
+function consoleUsageAttribution(caller: { forwarded: ReturnType<typeof forwardedUser>; audience: RouteAudience; agentId: string }): UsageAttribution {
+  // Never the body's `user`: a caller could name any Console user, whose report would then show these calls.
+  return { userId: caller.forwarded.userId ?? "owner", audience: caller.audience, agentId: caller.agentId };
 }
 
 /**
@@ -2340,7 +2363,18 @@ async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUnc
   const turn = Symbol("turn");
   turnsInFlight.set(turn, Date.now());
   try {
-    return await runConfiguredRouteUncounted(input);
+    // The usage ledger (#323): every model call this turn makes, however deep (a tool round, a
+    // recall embedding, a delegated child), is counted against this turn. A delegated child keeps
+    // its parent's user and conversation, and runDelegateChild has set the parent run it links to.
+    // A top-level turn takes only the caller's user and conversation from where it was asked, so no
+    // other turn's run is ever inherited. The run id and persona are filled in once known.
+    const inherited = currentUsageAttribution();
+    const child = isDelegateChildRun(input.metadata);
+    const conversationId = typeof input.metadata?.conversationId === "string" ? input.metadata.conversationId : undefined;
+    const attribution: UsageAttribution = child
+      ? { userId: inherited.userId, audience: input.audience, conversationId: inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), parentRunId: inherited.parentRunId, agentId: input.agentId, sessionKey: input.sessionKey }
+      : { userId: inherited.userId, audience: input.audience, conversationId: conversationId ?? inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), agentId: input.agentId, sessionKey: input.sessionKey };
+    return await withUsageAttribution(attribution, () => runConfiguredRouteUncounted(input), { replace: true });
   } finally {
     turnsInFlight.delete(turn);
   }
@@ -2432,6 +2466,8 @@ async function runConfiguredRouteUncounted(input: {
     metadata: { provider: provider.id, model: model.id },
   });
   input.onRunStarted?.(run.id);
+  // The turn's run, and who asked when the caller didn't say (a connector's sender, from the turn's source).
+  updateUsageAttribution({ runId: run.id, ...(currentUsageAttribution().userId ? {} : { userId: usageUserFromSource(source) }) });
 
   const workflowOutcome = runMindStoneWorkflow({
     config: input.config,
@@ -2488,6 +2524,7 @@ async function runConfiguredRouteUncounted(input: {
           sourceChannel: source?.channel,
           sourceSubstrate: source?.substrate,
         });
+    if (!personaResult.error && personaResult.resolution?.personaId) updateUsageAttribution({ personaId: personaResult.resolution.personaId });
     // The answering persona's skills and knowledge bases (#125).
     // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
     // step from the task's words, so nothing is worked out again for it.
@@ -3317,14 +3354,43 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   const gateConfig = loadMindStoneConfig(configPath);
-  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
   const userId = forwardedUser(req).userId;
+  // The usage report (#323): every Console user sees their own usage and cost, an admin everyone's.
+  // The admin credential is still required (the Console server holds it and forwards who asks); any
+  // role passes the gate, and a non-admin is held to their own rows server side.
+  if (url.pathname === "/admin/usage" || url.pathname.startsWith("/admin/usage/")) {
+    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+    if (!usageGate.allowed) {
+      sendJson(res, usageGate.status, { ok: false, error: usageGate.error });
+      return;
+    }
+    if (!usageGate.admin && !userId) {
+      sendJson(res, 400, { ok: false, error: "a non-admin's usage needs x-mindstone-user-id" });
+      return;
+    }
+    handleUsageAdminRequest({
+      method: req.method,
+      url,
+      res,
+      config: gateConfig.config,
+      viewer: usageGate.admin ? { admin: true, ...(userId ? { userId } : {}) } : { admin: false, userId: userId! },
+      sendJson,
+      audit: (event) => appendAdminAudit(paths.dataDir, { userId: userId ?? null, ...event }),
+    });
+    return;
+  }
+  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
   if (!gate.allowed) {
     // Only callers past the admin credential are audited: a 404 means there is
     // no admin API, and auditing 401s would let any service-token holder grow
     // the log (#38 review).
     if (gate.status === 403) appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "refused", status: gate.status, method: req.method, path: url.pathname });
     sendJson(res, gate.status, { ok: false, error: gate.error });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/updates") {
+    // Release checks (#322): this install's version and the newest release the last check saw.
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir) });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/status") {
@@ -3837,6 +3903,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     appendAdminAudit(paths.dataDir, { userId, action: "refused", status, ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+
+  if (req.method === "POST" && url.pathname === "/admin/updates/check") {
+    // "Check now" (#322). Off with updates.check false: no request is made.
+    if (!gateConfig.config || gateConfig.error || !updatesSettings(gateConfig.config).check) {
+      refuse(409, { error: "update checks are off (updates.check is false in the gateway config)" }, { reason: "updates_check_off" });
+      return;
+    }
+    const state = await checkForUpdates({ config: gateConfig.config, dataDir: paths.dataDir });
+    appendAdminAudit(paths.dataDir, { userId, action: "updates_checked", latest: state.latest?.version ?? null, error: state.error });
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir) });
+    return;
+  }
 
   if (req.method === "PATCH" && url.pathname === "/admin/user") {
     // Replace the default agent's USER.md with the Console's text (#140). The
@@ -7647,6 +7725,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
       return;
     }
+    // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // A Console user's input is their own words only: assistant, system and
     // tool items would be stored as if the agent or runtime had said them
@@ -7779,6 +7859,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
       return;
     }
+    // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
 
     // A conversation title (#205): answered here, before anything is stored or run.
@@ -8768,8 +8850,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     const paths = runtimePathsFromEnv();
     guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
   }
+  // The usage ledger (#323): every model call from here on is counted.
+  startUsageLedger(() => loadGatewayConfig().config);
   const server = createServer((req, res) => {
-    void handleRequest(req, res).catch((error: unknown) => {
+    // Who a request's model calls count against: the user and conversation a client forwards (the
+    // Console's). A turn adds its run, agent and persona; a connector's turn its sender.
+    const forwarded = forwardedUser(req);
+    void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
     });
   });
@@ -8788,7 +8875,10 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // Release checks (#322): read-only, off with updates.check false.
+  const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
   server.on("close", () => {
+    updateChecks.stop();
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
   });
