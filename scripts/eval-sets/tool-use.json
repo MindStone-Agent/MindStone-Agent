@@ -2039,6 +2039,12 @@
       "expected": [
         "skill_load"
       ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
       "note": "Matches the trip-expenses skill's description: load it before writing the report."
     },
     {
@@ -2052,6 +2058,12 @@
       "expected": [
         "skill_load"
       ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
       "note": "A travel claim in other words: the trip-expenses skill."
     },
     {
@@ -2065,6 +2077,12 @@
       "expected": [
         "skill_load"
       ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
       "note": "Matches the incident-postmortem skill's description."
     },
     {
@@ -2078,6 +2096,12 @@
       "expected": [
         "skill_load"
       ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
       "note": "An incident review: the incident-postmortem skill."
     },
     {
