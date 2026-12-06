@@ -1471,13 +1471,34 @@ async function chooseDecisionModel(prompter: MindStonePrompter, current: string 
  * from OLLAMA_BASE_URL), the Ollama provider is registered the way the local-model setup registers it (the
  * preset's base URL and placeholder key), with no chat models: a decision model is not one. Dry runs write nothing.
  */
-function ensureDecisionModelProvider(config: MindStoneConfig, decisionModel: string | undefined, options: MindStoneConfigWizardOptions): void {
+async function ensureDecisionModelProvider(config: MindStoneConfig, decisionModel: string | undefined, options: MindStoneConfigWizardOptions, prompter: MindStonePrompter): Promise<void> {
   if (!decisionModel || options.ollamaProviderId) return;
   const preset = LOCAL_PROVIDER_PRESETS.ollama;
   if (!decisionModel.startsWith(`${preset.providerId}/`)) return;
   const agentDir = config.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
   if (readIsolatedModelsConfig(agentDir).config.providers?.[preset.providerId]) return;
-  upsertIsolatedProvider(agentDir, preset.providerId, { name: preset.name, baseUrl: preset.baseUrl, api: preset.api, ...(preset.placeholderApiKey ? { apiKey: preset.placeholderApiKey } : {}) }, { dryRun: options.dryRun });
+  const result = upsertIsolatedProvider(agentDir, preset.providerId, { name: preset.name, baseUrl: preset.baseUrl, api: preset.api, ...(preset.placeholderApiKey ? { apiKey: preset.placeholderApiKey } : {}) }, { dryRun: options.dryRun });
+  if (result.error) {
+    await prompter.note(
+      [
+        `Could not update the isolated models.json: ${result.error}`,
+        `File: ${result.path}`,
+        `The decision model ${decisionModel} will be refused until the ${preset.name} provider exists: fix or remove that file, then rerun this setup.`,
+      ].join("\n"),
+      "Provider registration failed",
+    );
+    return;
+  }
+  await prompter.note(
+    [
+      options.dryRun
+        ? `Dry-run: would register ${preset.name} (for the decision model ${decisionModel}) in ${result.path}.`
+        : `Registered ${preset.name} for the decision model ${decisionModel} in this project's isolated models.json.`,
+      `Provider file: ${result.path}`,
+      "No global Pi config or auth state is used.",
+    ].join("\n"),
+    "Provider registered",
+  );
 }
 
 async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter, options: MindStoneConfigWizardOptions = {}): Promise<MindStoneConfig> {
@@ -1497,7 +1518,7 @@ async function configureMemory(config: MindStoneConfig, prompter: MindStonePromp
   });
   const embeddingProvider = await chooseEmbeddingProvider(prompter, memory.embeddingProvider);
   const backgroundDecisionModel = await chooseDecisionModel(prompter, config.routing?.backgroundDecisionModel, options);
-  if (backgroundDecisionModel !== config.routing?.backgroundDecisionModel) ensureDecisionModelProvider(config, backgroundDecisionModel, options);
+  if (backgroundDecisionModel !== config.routing?.backgroundDecisionModel) await ensureDecisionModelProvider(config, backgroundDecisionModel, options, prompter);
   const routing = { ...config.routing };
   if (backgroundDecisionModel) routing.backgroundDecisionModel = backgroundDecisionModel;
   else delete routing.backgroundDecisionModel;
@@ -2383,7 +2404,7 @@ export async function runMindStoneOnboardingWizard(
     // otherwise left for `mindstone config --section memory`, so learning stays off.
     if (suggestedDecisionTag(options.ollamaTags ?? []) && !after.routing?.backgroundDecisionModel) {
       const backgroundDecisionModel = await chooseDecisionModel(prompter, undefined, options);
-      ensureDecisionModelProvider(after, backgroundDecisionModel, options);
+      await ensureDecisionModelProvider(after, backgroundDecisionModel, options, prompter);
       if (backgroundDecisionModel) after = { ...after, routing: { ...after.routing, backgroundDecisionModel } };
     }
     await prompter.note(formatConfigSummary(after), loaded.exists ? "QuickStart existing/defaulted config" : "QuickStart config");

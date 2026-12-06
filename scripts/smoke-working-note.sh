@@ -922,11 +922,13 @@ setConfig((c) => { c.agents.default.contextWindowTokens = 1024; c.contextManagem
   setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
   const hAfter = await chatMany(H, [...base, U2("plain, no rule after all"), A2(hEdit.reply), U2("what now?")]);
   if (/\[rule\]/.test(blockOf(hAfter.system) ?? "")) bad.push("G12 after the refusal lifts the retracted rule must not be in the prompt: " + blockOf(hAfter.system));
-  // A model the config itself refuses (a cloud tag): owner messages are not queued for a note nothing would read.
+  // A model the config refuses (a cloud tag): owner messages are still queued (a refusal can clear with no config
+  // change), and the queue stays capped at its ceiling.
   setConfig((c) => { c.routing.backgroundDecisionModel = "stub/tev1:cloud"; });
   await chatMany(H, [...base, U2("plain, no rule after all"), A2(hEdit.reply), U2("what now?"), A2(hAfter.reply), U2("queued under a cloud tag?")]);
   const cloudEntry = userEntries(H).find((e) => /queued under a cloud tag/.test(e.text ?? ""));
-  if (!cloudEntry || readWorkingNote(sessionOf(H), paths).pending.includes(cloudEntry.id)) bad.push("G12 a config-refused model should queue nothing: " + JSON.stringify({ id: cloudEntry?.id, pending: readWorkingNote(sessionOf(H), paths).pending }));
+  const cloudPending = readWorkingNote(sessionOf(H), paths).pending;
+  if (!cloudEntry || !cloudPending.includes(cloudEntry.id) || cloudPending.length > 200) bad.push("G12 a config-refused model still queues, capped: " + JSON.stringify({ id: cloudEntry?.id, pending: cloudPending.length }));
   setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
 }
 // The strict stub served no 400: every decision request kept to the protocol.

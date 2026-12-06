@@ -1620,6 +1620,9 @@ function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boo
   return { ok: false, notChecked: true, calibrated: false };
 }
 
+/** Conversations whose working-note queue already logged passing its ceiling in this process (logged once each). */
+const workingNoteCeilingLogged = new Set<string>();
+
 /** Whether the working note may ask its decision model and be placed in the prompt: on, and the model not refused (by config or the gate). */
 function workingNoteOn(config: MindStoneConfig | undefined): boolean {
   const settings = workingNoteSettings(config);
@@ -2990,15 +2993,18 @@ async function runConfiguredRouteUncounted(input: {
           }
           let noteState: ReturnType<typeof readWorkingNote>;
           // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
-          // Owner messages are recorded only while the note is on in the config and the config doesn't itself refuse
-          // the model (another provider, a cloud tag): nothing would ever read them, and the queue would fill to its
-          // ceiling. A refusal the gate holds for a while still records them, for when it lifts.
-          if (!noteConfigured || workingNoteSettings(input.config).refused) {
+          // Owner messages are recorded whenever the note is on in the config, refused model or not: a refusal can
+          // clear with no config change (models.json fixed, the provider added), and they are read once it does.
+          // While nothing reads them the queue is capped at its ceiling, and that is logged once per conversation.
+          if (!noteConfigured) {
             noteState = readWorkingNote(input.sessionKey);
           } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
             const added = addWorkingNotePending(input.sessionKey, userEntry.id);
             noteState = added.state;
-            if (added.dropped) console.warn(`[mindstone] the working note's queue passed its ceiling: ${added.dropped} unread owner message(s) dropped (they stay recallable)`);
+            if (added.dropped && !workingNoteCeilingLogged.has(input.sessionKey)) {
+              workingNoteCeilingLogged.add(input.sessionKey);
+              console.warn(`[mindstone] the working note's queue passed its ceiling: the oldest unread owner messages are dropped as new ones arrive (they stay recallable; logged once per conversation)`);
+            }
           } else {
             noteState = readWorkingNote(input.sessionKey);
           }
