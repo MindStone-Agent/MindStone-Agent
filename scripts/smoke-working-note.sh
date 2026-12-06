@@ -935,9 +935,9 @@ if (!updF || ruleF?.source_entry_ids.join() !== de?.id) bad.push("G10 the German
 if (records().some((r) => (r.role === "decision" || r.role === "writer") && /answer in French/.test(r.user ?? ""))) bad.push("G10 the edited-away French message reached the maintainer");
 // G10b. An edit whose reply comes back empty fails (no text): the session puts the conversation back, so nothing
 // is taken back. The edited-away message stays queued and no retraction is recorded; the same edit answered
-// normally retracts it. (#355's own case, a reply that ends with only a tool call, is undone without failing the
-// turn; this stub can't produce it. The retraction now runs only from the session's onRewound, which an undo never
-// calls, so that case is covered by construction, not by this smoke.)
+// normally retracts it.
+// G10c. #355's own case: an edit whose reply is only a tool call (no text after the tool result). The turn returns
+// normally and the session undoes the rewind; the message must stay queued with no retraction.
 {
   const K = "wn-k";
   const kStart = U("hello again, a plain start");
@@ -950,6 +950,12 @@ if (records().some((r) => (r.role === "decision" || r.role === "writer") && /ans
   const stK = readWorkingNote(sessionOf(K), paths);
   if (!stK.pending.includes(brief?.id)) bad.push("G10b an undone edit (empty reply) must leave the edited-away message queued: " + JSON.stringify(stK.pending));
   if (noteEvents(K).some((e) => e.metadata.outcome === "retracted")) bad.push("G10b an undone edit must record no retraction");
+  {
+    await chatMany(K, [...kHeld, U("CHAT-TOOLONLY an edit whose reply is only a tool call")]);
+    const stT = readWorkingNote(sessionOf(K), paths);
+    if (!stT.pending.includes(brief?.id)) bad.push("G10c an undone edit (tool-only reply) must leave the edited-away message queued: " + JSON.stringify(stT.pending));
+    if (noteEvents(K).some((e) => e.metadata.outcome === "retracted")) bad.push("G10c an undone tool-only edit must record no retraction");
+  }
   // Control: the same edit answered normally does retract (the rewind settled).
   await chatMany(K, [...kHeld, U("an edit answered normally")]);
   if (readWorkingNote(sessionOf(K), paths).pending.includes(brief?.id)) bad.push("G10b control: a settled edit should take the message out of the queue");

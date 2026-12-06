@@ -2746,6 +2746,8 @@ async function runConfiguredRouteUncounted(input: {
   const delegateChildTurn = isDelegateChildRun(input.metadata);
   // Set when the session settles this turn's rewind (an edit or a regenerate that stood). A rewind the
   // session undoes (an empty or failed reply) never calls onRewound, so nothing taken back is retracted (#355).
+  // If the undo itself fails, the session stays on the new branch but onRewound is still not called: the note
+  // keeps those items (a kept item, never a wrongful retraction).
   let rewindSettled = false;
   const askedRewind = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
   const rewindRequest: unknown =
