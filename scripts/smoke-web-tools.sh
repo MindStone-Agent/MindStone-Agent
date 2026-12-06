@@ -206,7 +206,8 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
     if (req.headers["x-subscription-token"] !== "BRAVE-KEY") { res.statusCode = 401; return res.end(); }
     res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ web: { results: [{ title: "B", url: "https://b.example.com/", description: "bee" }] } }));
   });
-  is("W8 Brave rows", await web.runWebSearch({ provider: "brave", key: "BRAVE-KEY", query: "q", count: 3, braveBase: `http://127.0.0.1:${brave.port}/` }), [{ title: "B", url: "https://b.example.com/", snippet: "bee" }]);
+  try { is("W8 Brave rows", await web.runWebSearch({ provider: "brave", key: "BRAVE-KEY", query: "q", count: 3, braveBase: `http://127.0.0.1:${brave.port}/` }), [{ title: "B", url: "https://b.example.com/", snippet: "bee" }]); }
+  catch (error) { bad.push("W8 Brave with its key: " + error.message); }
   try { await web.runWebSearch({ provider: "brave", key: "WRONG", query: "q", count: 3, braveBase: `http://127.0.0.1:${brave.port}/` }); bad.push("W8 a refused key was taken"); } catch (error) { if (!/answered 401/.test(error.message)) bad.push("W8 the refusal: " + error.message); }
   const searchTools = web.webToolsForTurn({ config: { routing: { mode: "pi-session" }, tools: { web: { search: { provider: "searxng", url: `http://127.0.0.1:${searx.port}` } } } }, audience: "owner", sessionKey: "agent:default:s", surface: "smoke", readSecret: () => ({ error: "none" }) });
   is("W8 the tools with a provider", searchTools.map((t) => t.name), ["web_search", "web_fetch"]);
@@ -252,7 +253,9 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   turn.ledger.level = "confidential";
   const stopped = await tool.execute("c1", { url: "https://example.com/" });
   if (!/^Not sent: this conversation is now Confidential, above what the web tools may carry \(Public\)/.test(stopped.content[0].text)) bad.push("W10 the live refusal: " + stopped.content[0].text);
-  const events = fs.readFileSync(path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "admin", "classification-events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  let events = [];
+  try { events = fs.readFileSync(path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "mindstone", "admin", "classification-events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); }
+  catch { bad.push("W10 no classification event was written for the refusal"); }
   const last = events[events.length - 1];
   if (!last || last.flow !== "tool_egress" || last.outcome !== "refuse" || last.destination?.id !== "web_fetch" || last.ruleId !== "tools.web.maxLevel" || last.level !== "confidential") bad.push("W10 the event: " + JSON.stringify(last));
   // Masking: what the detectors find in a result is masked.
