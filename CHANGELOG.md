@@ -50,6 +50,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **The price table has its own admin route** (#323): `GET`/`PUT /admin/usage/prices` read and save it whole, unmasked, with a strong `If-Match` etag (a second editor gets `412`) and an audit entry. A save that adds or changes a source holding a credential is refused, and one stored before is shown hidden. The masked `GET /admin/config` no longer carries `usage.prices`, and `PATCH /admin/config/usage` refuses a `prices` key, so saving one price can't write masked text over other entries' sources.
 - **The host updater says `running` as soon as it takes a request** (#322), before it resolves the release, so the gateway refuses a second request for the whole run. Until now there were a few seconds in which a second request was accepted and later overwrote the first run's result.
 
+### Security
+- **Patched vulnerable dependencies under Pi's coding agent**: cross-spawn 7.1.2, undici 8.12.4, ws 8.23.1, brace-expansion 5.1.2 and minimatch 11.0.10 in the vendored Pi (`vendor/pi`), and the unused npm copy of `@earendil-works/pi-coding-agent` (a peer dependency of the Pi adapter, now optional) is no longer installed at the root, so `npm audit --omit=dev` is clean there.
+
 ## [0.2.0-beta] - 2026-12-06
 
 The second beta, and the first published as a GitHub release. Tested with **MindStone Console 0.1.0-beta** (the stack journey on this pair).
