@@ -2755,6 +2755,10 @@ async function runConfiguredRouteUncounted(input: {
   // If the undo itself fails, the session stays on the new branch but onRewound is still not called: the note
   // keeps those items (a kept item, never a wrongful retraction).
   let rewindSettled = false;
+  // The working note's retraction for this turn's settled rewind, set once the turn knows its owner context. A
+  // stopped turn that showed text keeps its rewind (the session settles it) but ends by throwing, so the catch
+  // runs this too (#359); a rewind the session undoes never settles, so nothing is retracted.
+  let retractWorkingNoteForSettledRewind: (() => boolean) | undefined;
   const askedRewind = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
   const rewindRequest: unknown =
     typeof askedRewind === "object" && askedRewind !== null
@@ -2988,6 +2992,39 @@ async function runConfiguredRouteUncounted(input: {
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
     // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
     const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
+    // The working note's retraction for a settled rewind (#201, #359), shared by the reply path and the catch: the
+    // taken-back owner messages leave the note's queue and an item made only from them closes. Returns whether a
+    // regenerate's citations moved to this turn's entry.
+    let workingNoteRetractionRan = false;
+    retractWorkingNoteForSettledRewind = ownerLearningTurn
+      ? () => {
+          // Once a turn: a failure after the reply path already retracted must not retract again.
+          if (!rewindSettled || workingNoteRetractionRan) return false;
+          workingNoteRetractionRan = true;
+          // The note is touched only when it is on in the config or already has a file (as on the reply path).
+          if (!workingNoteConfiguredOn(input.config) && !existsSync(workingNoteFile(input.sessionKey))) return false;
+          const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
+          if (!userEntry) return false;
+          const ownerWordsOnly = learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry);
+          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+          const droppedIds = change.retracted;
+          if (!droppedIds.length && !change.moved) return false;
+          const retracted = retractWorkingNoteSources(input.sessionKey, change);
+          if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
+            appendTranscriptEntry({
+              sessionKey: input.sessionKey,
+              agentId: input.agentId,
+              role: "event",
+              text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
+              runId: run.id,
+              source,
+              metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+            });
+          }
+          // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
+          return retracted.movedSources > 0;
+        }
+      : undefined;
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
@@ -3432,27 +3469,7 @@ async function runConfiguredRouteUncounted(input: {
           // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
           // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
           // The edited message itself is read like any other (learning still skips it).
-          let movedToThisTurn = false;
-          if (rewindSettled && userEntry) {
-            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
-            const droppedIds = change.retracted;
-            if (droppedIds.length || change.moved) {
-              const retracted = retractWorkingNoteSources(input.sessionKey, change);
-              // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
-              movedToThisTurn = retracted.movedSources > 0;
-              if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
-                appendTranscriptEntry({
-                  sessionKey: input.sessionKey,
-                  agentId: input.agentId,
-                  role: "event",
-                  text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
-                  runId: run.id,
-                  source,
-                  metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
-                });
-              }
-            }
-          }
+          const movedToThisTurn = retractWorkingNoteForSettledRewind?.() ?? false;
           let noteState: ReturnType<typeof readWorkingNote>;
           // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
           // Owner messages are recorded whenever the note is on in the config, refused model or not: a refusal can
@@ -3555,6 +3572,15 @@ async function runConfiguredRouteUncounted(input: {
     };
   } catch (error) {
     runManager.fail(run.id);
+    // A stopped edit or regenerate that showed text keeps its rewind, and the turn ends here (#359): the working
+    // note retracts the taken-back messages as a completed turn does. A rewind the session undid never settled.
+    if (rewindSettled && retractWorkingNoteForSettledRewind) {
+      try {
+        retractWorkingNoteForSettledRewind();
+      } catch (noteError) {
+        console.warn(`[mindstone] the working note was not updated after a stopped turn's rewind: ${noteError instanceof Error ? noteError.message : String(noteError)}`);
+      }
+    }
     // The turn was cleared only on the conversation as an edit would leave it, and the session didn't
     // move: nothing was sent, and the user is told as for any refusal (#324 PR 2, §3.3).
     // A model call the guarded runtime refused mid-turn (§3.4 M3, M4): Pi falling back to an uncleared

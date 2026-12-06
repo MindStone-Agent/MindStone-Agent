@@ -27,6 +27,8 @@
 //     CHAT-EMPTY in the owner's message: an empty reply (the turn fails; the session undoes the rewind, #355).
 //     CHAT-TOOLONLY: a `read` tool call with no text, then an empty reply after the tool result (the turn
 //     returns normally; the session undoes the rewind, #355).
+//     CHAT-SLOW (streamed): one word every 100 ms, 80 words, so a client can stop it after text was shown (#359).
+//     CHAT-HANG (streamed): headers, then nothing, so a client can stop it before any text was shown (#359).
 // Each request is recorded to STUB_WN_RECORD as one JSON line: { role, model, responseFormat, user, system,
 // questionIds, startedAt } (a decision's `user` is its state as JSON; system for chat requests: the smoke reads
 // the working-note block the chat model was given).
@@ -150,6 +152,25 @@ const server = createServer((req, res) => {
     }
     // CHAT-EMPTY in the owner's message: the chat model answers with nothing (the session undoes a rewind, #355).
     if (role === "chat" && /CHAT-EMPTY/.test(user)) return respond(res, parsed, "");
+    // CHAT-SLOW / CHAT-HANG (#359): a stream a client stops after some text, or before any.
+    if (role === "chat" && parsed.stream && /CHAT-SLOW|CHAT-HANG/.test(user)) {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+      if (/CHAT-HANG/.test(user)) return;
+      const base = { id: "chatcmpl-wn", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: parsed.model };
+      let n = 0;
+      const timer = setInterval(() => {
+        if (res.destroyed || res.writableEnded) return clearInterval(timer);
+        n += 1;
+        res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { ...(n === 1 ? { role: "assistant" } : {}), content: `word${n} ` }, finish_reason: null }] })}\n\n`);
+        if (n >= 80) {
+          clearInterval(timer);
+          res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+          res.end("data: [DONE]\n\n");
+        }
+      }, 100);
+      res.on("close", () => clearInterval(timer));
+      return;
+    }
     if (role === "chat" && /CHAT-TOOLONLY/.test(user)) {
       const afterTool = messages.some((m) => m?.role === "tool");
       return afterTool ? respond(res, parsed, "") : respond(res, parsed, "", [{ id: "call_t1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "README.md" }) } }]);
