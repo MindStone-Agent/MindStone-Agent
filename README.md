@@ -148,13 +148,13 @@ The installer asks for the Console admin's email, name and password (the passwor
 
 Don't run it with `sudo`: on Linux, add your user to the `docker` group instead.
 
-On Windows, run this in PowerShell (Windows PowerShell 5.1 or PowerShell 7), with [Docker Desktop](https://docs.docker.com/desktop/) running and, for local models, [Ollama for Windows](https://ollama.com):
+On Windows, run this in PowerShell (Windows PowerShell 5.1 or PowerShell 7), with [Docker Desktop](https://docs.docker.com/desktop/) running, [Git for Windows](https://git-scm.com/download/win) installed and, for local models, [Ollama for Windows](https://ollama.com):
 
 ```powershell
 irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.ps1 | iex
 ```
 
-It does what the bash installer does, into `%USERPROFILE%\.mindstone-stack`, with the Console's database in a Docker volume; it needs no WSL shell. For its options and checks, see [path A6](#a6-windows-powershell). Alternatively, run the bash command above in a WSL 2 terminal (Ubuntu, for example) with Docker Desktop's WSL integration turned on for that distribution; Ollama for Windows is reached the same way as on macOS. Neither Windows path has been tested on Windows yet.
+It does what the bash installer does, into `%USERPROFILE%\.mindstone-stack`, with the Console's database in a Docker volume; it needs no WSL shell. For its options and checks, see [path A6](#a6-windows-powershell). Alternatively, run the bash command above in a WSL 2 terminal (Ubuntu, for example) with Docker Desktop's WSL integration turned on for that distribution; Ollama for Windows is reached the same way as on macOS. The WSL 2 path has not been tested on Windows yet.
 
 Everything lives in `~/.mindstone-stack`. Running the same command again updates the stack and keeps your secrets and data. For the options, and a step-by-step with a check after each step, see [Install guide for AI agents](#install-guide-for-ai-agents), path A; for what runs where, see [Docker](#docker).
 
@@ -378,11 +378,12 @@ It prints `unchanged`, and `gateway` shows `(healthy)`.
 
 #### A6. Windows (PowerShell)
 
-`install-stack.ps1` is the same installer for Windows, in PowerShell, with no WSL shell. **It is not yet tested on Windows**: it has been checked with PowerShell's own analyzer for Windows PowerShell 5.1 and PowerShell 7, and run end to end with PowerShell 7 on macOS. Steps A2 to A5 apply, with the PowerShell commands below.
+`install-stack.ps1` is the same installer for Windows, in PowerShell, with no WSL shell. It has been run end to end on Windows 11 with Windows PowerShell 5.1 and Docker Desktop (a local-checkout install, a pinned-ref install, a re-run and an uninstall), and with PowerShell 7 on macOS. Steps A2 to A5 apply, with the PowerShell commands below.
 
 Requirements:
 - Windows 10 or 11 (x64 or arm64), with Windows PowerShell 5.1 (built in) or PowerShell 7, in FullLanguage mode (an AppLocker or WDAC policy that constrains PowerShell stops the installer, and it says so).
 - [Docker Desktop](https://docs.docker.com/desktop/) with Compose v2 or newer, running, and set to Linux containers (the default). Your account must be able to use it (the `docker-users` group).
+- [Git for Windows](https://git-scm.com/download/win) (or `winget install --id Git.Git -e`): the Console is cloned at its ref and built from that clone. Not needed with `-ConsoleSource`.
 - About 10 GB of free disk space. The first build takes 10 to 20 minutes.
 - Optional: [Ollama for Windows](https://ollama.com) on this machine. As on macOS, the gateway container reaches it at `http://host.docker.internal:11434/v1`, and nothing needs changing. Or use `-WithOllama` to run Ollama in the stack.
 - With Docker Desktop's Hyper-V backend (not WSL 2), the drive holding the install folder must be shared with Docker (Settings, Resources, File sharing).
@@ -399,7 +400,18 @@ irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/insta
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.ps1))) -AdminEmail <the person's email>
 ```
 
-The parameters match the bash options: `-Dir`, `-Ref`, `-ConsoleRef`, `-AdminEmail`, `-AdminName`, `-WithOllama`, `-WithoutOllama`, `-OllamaUrl`, `-Uninstall` and `-Help`. Their environment variables are `MINDSTONE_DIR`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_ADMIN_EMAIL`, `MINDSTONE_ADMIN_NAME`, `MINDSTONE_WITH_OLLAMA=1`, `MINDSTONE_WITHOUT_OLLAMA=1`, `MINDSTONE_OLLAMA_BASE_URL` and `MINDSTONE_UNINSTALL=1`; ports and the project name are `CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT` and `MINDSTONE_PROJECT`, as in A1. A `$env:` variable lasts until the PowerShell window closes and applies to every run in it, so remove one you no longer want (`Remove-Item Env:\MINDSTONE_UNINSTALL`). A person at the console can leave out the email and answer the prompts; the password isn't shown.
+**Install from local checkouts** (a fork, or a private copy cloned with your own credentials). Run the script from the MindStone-Agent checkout and point it at both; `-ExecutionPolicy Bypass` lets this one run start a local script, which Windows refuses by default:
+
+```powershell
+Set-Location <your MindStone-Agent checkout>
+powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleSource ..\mindstone-console -AdminEmail <the person's email>
+# a single repository with the Console in its console folder:
+powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleSource .\console -AdminEmail <the person's email>
+```
+
+The images are then built from the checkouts as they are, and the compose file and the Console's config come from them, as with `--source` in A1. The paths are kept in `.env`, so updating is a `git pull` in the checkouts and the same command again; `-FromGitHub` goes back to GitHub. A checkout's path may hold letters, digits, spaces and `. _ \ @ + -`, and must be on this computer (not a network folder). A checkout whose files have Windows (CRLF) line endings, from git's `core.autocrlf`, is refused with the commands that check it out again with LF: its shell scripts would fail in the Linux containers. This repository sets LF itself (`.gitattributes`), so a fresh clone is fine.
+
+The parameters match the bash options: `-Dir`, `-Ref`, `-ConsoleRef`, `-Source`, `-ConsoleSource`, `-FromGitHub`, `-AdminEmail`, `-AdminName`, `-WithOllama`, `-WithoutOllama`, `-OllamaUrl`, `-Uninstall` and `-Help`. `-WithUpdater` is accepted but the host updater isn't available on Windows yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): it says so, and the install goes on without it. Their environment variables are `MINDSTONE_DIR`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_ADMIN_EMAIL`, `MINDSTONE_ADMIN_NAME`, `MINDSTONE_WITH_OLLAMA=1`, `MINDSTONE_WITHOUT_OLLAMA=1`, `MINDSTONE_OLLAMA_BASE_URL` and `MINDSTONE_UNINSTALL=1`; ports and the project name are `CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT` and `MINDSTONE_PROJECT`, as in A1. A `$env:` variable lasts until the PowerShell window closes and applies to every run in it, so remove one you no longer want (`Remove-Item Env:\MINDSTONE_UNINSTALL`). A person at the console can leave out the email and answer the prompts; the password isn't shown.
 
 What differs from the bash installer:
 - The install folder is `%USERPROFILE%\.mindstone-stack` (`$HOME\.mindstone-stack`). The folder, the secrets files and `admin-password` can be read only by you (and SYSTEM): the Windows equivalent of modes 700 and 600, set with `icacls` and checked. The installer refuses a symbolic link or junction as the folder, your home folder, a drive's root, a folder that contains your home folder, and a network folder.
@@ -409,6 +421,8 @@ What differs from the bash installer:
 - After creating the admin, it signs in to the Console once with the new password (never shown). If the Console refuses the password, it stops with the reset command; if sign-in can't be checked (no answer, or another error), it warns and finishes the install.
 - Don't run `install-stack.sh --ref <a ref from before #180>` on a folder `install-stack.ps1` made: that older `compose.yml` doesn't know the volume and would start MongoDB on an empty `data/mongo`.
 - Before starting, it also checks that Docker Desktop runs Linux containers and that Windows hasn't reserved either port (`netsh interface ipv4 show excludedportrange protocol=tcp`).
+- The Console's clone (`console-src`) is made with no user or system git config (so Git for Windows' `core.autocrlf` doesn't change its line endings) and with long paths allowed. Its commit is printed and kept in `.env` as `CONSOLE_COMMIT`, as with the bash installer.
+- No host updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): the Console's Updates card shows when a newer release is out, with the bash command; on Windows, run this installer again with `-Ref <tag> -ConsoleRef <tag>`.
 
 **Check** (in PowerShell; they count and compare, and never show a value):
 
@@ -1101,7 +1115,7 @@ Your changes go in `compose.override.yml` beside `compose.yml`: the installer in
 
 Restarting the gateway from the Console works: the service declares `MINDSTONE_AGENT_SUPERVISOR=docker` and `restart: unless-stopped`, so the gateway exits with code 75 and Docker starts it again (`docs/operations/GATEWAY_RESTART.md`). The gateway's own port can't be changed from the Console's settings in this stack: it listens on 19789 inside the container, and `MINDSTONE_GATEWAY_PORT` moves the host port.
 
-The installer builds the gateway from its git URL and the Console from a shallow clone at its ref (`console-src` in the install folder). To build from local checkouts instead, run the installer with `--source` and `--console-source`; it keeps their paths in `.env` as `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT`. A build context set there by hand that isn't an absolute path (a git URL, say) is left as it is.
+The installer builds the gateway from its git URL and the Console from a shallow clone at its ref (`console-src` in the install folder). To build from local checkouts instead, run the installer with `--source` and `--console-source` (`-Source` and `-ConsoleSource` on Windows); it keeps their paths in `.env` as `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT`. A build context set there by hand that isn't an absolute path (a git URL, say) is left as it is.
 
 ### The Pi container
 

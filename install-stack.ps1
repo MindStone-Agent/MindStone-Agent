@@ -155,7 +155,7 @@ Options:
                       and the checkout is built as it is, local changes included
   -ConsoleSource PATH Build the MindStone Console from this local checkout
   -FromGitHub         Build both from GitHub again (undoes the two above)
-  -AdminEmail EMAIL  Create the Console admin without prompts: the password is
+  -AdminEmail EMAIL   Create the Console admin without prompts: the password is
                       generated into <dir>\admin-password (this user only), never printed
   -AdminName NAME     The admin's display name, 3 to 80 characters. Default: Admin
   -WithOllama         Also run Ollama in a container (no Ollama on this machine)
@@ -346,6 +346,19 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
             return
         }
         if (-not $S.Sid) { $S.Sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+        # Already this user's and SYSTEM's only (a re-run): left as it is. A reset would
+        # first bring back the folder's inherited rules, which may not let this user
+        # change them again (a folder made by an Administrator window).
+        $current = Get-Acl -LiteralPath $Path
+        if ($current.AreAccessRulesProtected) {
+            $others = @($current.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -ne 'Allow' -or ($_.IdentityReference.Value -ne $S.Sid -and $_.IdentityReference.Value -ne 'S-1-5-18') })
+            $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+            $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+            $mine = @($current.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+                    $_.IdentityReference.Value -eq $S.Sid -and $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band $full) -eq $full -and
+                    (-not $Directory -or ($_.InheritanceFlags -band $inherit) -eq $inherit) })
+            if ($others.Count -eq 0 -and $mine.Count -gt 0) { return }
+        }
         $rights = 'F'
         if ($Directory) { $rights = '(OI)(CI)F' }
         # /reset drops rules set on the item itself; /inheritance:r then drops the
@@ -711,7 +724,7 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 
     # Deletes a folder and everything in it (git's read-only object files included),
     # if it is there. A link or junction is removed itself, never what it points to.
-    function Remove-Tree([string]$Path) {
+    function Clear-Tree([string]$Path) {
         $kind = (Get-PathKind $Path).Kind
         if ($kind -eq 'missing') { return }
         if ($kind -eq 'link' -or $kind -eq 'file') {
@@ -723,34 +736,34 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 
     # A shallow clone of the Console at the ref, into the install folder, replacing
     # the one an earlier run made. Returns the commit it is at.
-    function Update-ConsoleClone([string]$GitRef) {
+    function Sync-ConsoleClone([string]$GitRef) {
         $dir = [IO.Path]::Combine($S.InstallDir, $ConsoleCloneName)
         $next = "$dir.new"
         if (-not (Test-CloneRef $GitRef)) { Exit-Install "Not a git ref the Console can be cloned at: $GitRef" }
-        Remove-Tree $next
+        Clear-Tree $next
         $result = Invoke-Git @('init', '-q', '--template=', $next)
         if ($result.ExitCode -ne 0) { Exit-Install "git could not make ${next}: $($result.Errors.Trim())" }
         $result = Invoke-Git @('-C', $next, 'fetch', '-q', '--depth', '1', '--no-tags', $ConsoleGitUrl, $GitRef)
         if ($result.ExitCode -ne 0) {
             $why = (@($result.Errors.Trim().Split("`n") | Select-Object -Last 2) -join ' ').Replace("`r", '')
-            Remove-Tree $next
+            Clear-Tree $next
             Exit-Install "The Console could not be fetched from $ConsoleGitUrl at $GitRef. $why"
         }
         $result = Invoke-Git @('-C', $next, '-c', 'advice.detachedHead=false', 'checkout', '-q', '--detach', 'FETCH_HEAD')
         if ($result.ExitCode -ne 0) {
-            Remove-Tree $next
+            Clear-Tree $next
             Exit-Install "The Console at $GitRef could not be checked out. $($result.Errors.Trim())"
         }
         $commit = (Invoke-Git @('-C', $next, 'rev-parse', 'HEAD')).Output.Trim()
         foreach ($file in @('Dockerfile', 'mindstone/librechat.yaml', 'mindstone/.env.example')) {
             if (-not [IO.File]::Exists([IO.Path]::Combine($next, $file))) {
-                Remove-Tree $next
+                Clear-Tree $next
                 Exit-Install "The Console at $GitRef is not a MindStone Console checkout (no Dockerfile or mindstone/ files)."
             }
         }
-        Remove-Tree $dir
+        Clear-Tree $dir
         if ((Get-PathKind $dir).Kind -ne 'missing') {
-            Remove-Tree $next
+            Clear-Tree $next
             Exit-Install "$dir could not be replaced (a file held open, or a folder you can't delete?). Remove it and run this again."
         }
         try { [IO.Directory]::Move($next, $dir) } catch { Exit-Install "The Console's clone could not be moved into ${dir}: $($_.Exception.Message)" }
@@ -760,6 +773,7 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 
     # How a local checkout is shown: its path, commit and whether it has local changes.
     function Get-SourceDescription([string]$Dir) {
+        if ($OnWindows) { $Dir = $Dir.Replace('/', '\') }
         $commit = ''
         if ($S.Git) {
             $result = Invoke-Native -FilePath $S.Git -ArgumentList @('-C', $Dir, 'rev-parse', '--short', 'HEAD') -Capture
@@ -1068,7 +1082,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         $S.Docker = $dockerCommand.Path
         $info = Invoke-Native -FilePath $S.Docker -ArgumentList @('info', '--format', '{{.OSType}}') -Capture
-        if ($info.ExitCode -ne 0) {
+        # Some Docker CLIs exit 0 with an empty answer when Docker Desktop isn't running.
+        if ($info.ExitCode -ne 0 -or -not $info.Output.Trim()) {
             Exit-Install "Docker isn't reachable (docker info failed). Start Docker Desktop and wait until it says it is running, then run this again. If it is running, your account may need to be in the docker-users group (then sign out and in again)."
         }
         $osType = $info.Output.Trim()
@@ -1095,6 +1110,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         if ($WithUpdater) {
             Write-InstallWarning '-WithUpdater: the host updater, which lets an admin update the stack from the Console, is not available on Windows yet (install-stack.sh has it on macOS and Linux). The install goes on without it; to update, run this installer again (see Update at the end).'
+        } elseif ($WithoutUpdater) {
+            Write-InstallLog '-WithoutUpdater: this installer never installs the host updater, so there is nothing to remove.'
         }
 
         # ---------------------------------------------------------------------
@@ -1115,42 +1132,42 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # the stack's files then come from GitHub as usual.
         $cloneDir = [IO.Path]::Combine($S.InstallDir, $ConsoleCloneName)
         $cloneContext = ConvertTo-ComposePath $cloneDir
-        $msaSource = ''
-        $consoleSource = ''
+        $msaCheckout = ''
+        $consoleCheckout = ''
         if ($FromGitHub) {
             if ($Source -or $ConsoleSource) { Exit-Install "-FromGitHub can't be combined with -Source or -ConsoleSource." }
         } else {
-            $msaSource = $Source
-            if (-not $msaSource) {
+            $msaCheckout = $Source
+            if (-not $msaCheckout) {
                 $saved = Get-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT'
-                if (Test-LocalContext $saved) { $msaSource = $saved }
+                if (Test-LocalContext $saved) { $msaCheckout = $saved }
             }
-            $consoleSource = $ConsoleSource
-            if (-not $consoleSource) {
+            $consoleCheckout = $ConsoleSource
+            if (-not $consoleCheckout) {
                 $saved = Get-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT'
                 # The clone an earlier run made (#174) is the installer's own, cloned again at the ref each run.
-                if ((Test-LocalContext $saved) -and -not (Test-SamePath (ConvertTo-ComposePath $saved) $cloneContext)) { $consoleSource = $saved }
+                if ((Test-LocalContext $saved) -and -not (Test-SamePath (ConvertTo-ComposePath $saved) $cloneContext)) { $consoleCheckout = $saved }
             }
         }
         $msaFlag = '-Source'
         if (-not $Source) { $msaFlag = "MINDSTONE_BUILD_CONTEXT in $($S.EnvFile) (from an earlier run; -FromGitHub clears it):" }
         $consoleFlag = '-ConsoleSource'
         if (-not $ConsoleSource) { $consoleFlag = "CONSOLE_BUILD_CONTEXT in $($S.EnvFile) (from an earlier run; -FromGitHub clears it):" }
-        if ($msaSource) {
-            $msaSource = Resolve-SourceDir $msaFlag $msaSource @('deploy/docker/compose.yml')
-            Assert-LfCheckout $msaFlag $msaSource
+        if ($msaCheckout) {
+            $msaCheckout = Resolve-SourceDir $msaFlag $msaCheckout @('deploy/docker/compose.yml')
+            Assert-LfCheckout $msaFlag $msaCheckout
         }
-        if ($consoleSource) { $consoleSource = Resolve-SourceDir $consoleFlag $consoleSource @('mindstone/librechat.yaml', 'mindstone/.env.example') }
+        if ($consoleCheckout) { $consoleCheckout = Resolve-SourceDir $consoleFlag $consoleCheckout @('mindstone/librechat.yaml', 'mindstone/.env.example') }
         # A build context set by hand that isn't a checkout path (a git URL), kept as it is.
         $msaOtherContext = ''
         $consoleOtherContext = ''
         if (-not $FromGitHub) {
-            if (-not $msaSource) { $msaOtherContext = Get-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT' }
-            if (-not $consoleSource) { $consoleOtherContext = Get-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' }
+            if (-not $msaCheckout) { $msaOtherContext = Get-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT' }
+            if (-not $consoleCheckout) { $consoleOtherContext = Get-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' }
             if ($consoleOtherContext -and (Test-SamePath (ConvertTo-ComposePath $consoleOtherContext) $cloneContext)) { $consoleOtherContext = '' }
         }
         # No checkout and no build context of your own: the Console is cloned at its ref (#174).
-        $consoleClone = -not $consoleSource -and -not $consoleOtherContext
+        $consoleClone = -not $consoleCheckout -and -not $consoleOtherContext
         if ($consoleClone) {
             if (-not $S.Git) {
                 Exit-Install 'git is required: the Console is cloned at its ref and built locally. Install Git for Windows (https://git-scm.com/download/win, or: winget install --id Git.Git -e), open a new PowerShell window, and run this again; or give a Console checkout with -ConsoleSource.'
@@ -1247,22 +1264,22 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # ---------------------------------------------------------------------
         # The install folder and its settings
         Write-InstallLog "Install dir:        $($S.InstallDir)"
-        if ($msaSource) {
-            Write-InstallLog "MindStone-Agent:    $(Get-SourceDescription $msaSource)"
+        if ($msaCheckout) {
+            Write-InstallLog "MindStone-Agent:    $(Get-SourceDescription $msaCheckout)"
         } elseif ($msaOtherContext) {
             Write-InstallLog "MindStone-Agent:    built from $msaOtherContext (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/$MsaRepo at $agentGitRef"
         } else {
             Write-InstallLog "MindStone-Agent:    github.com/$MsaRepo at $agentGitRef"
         }
-        if ($consoleSource) {
-            Write-InstallLog "MindStone Console:  $(Get-SourceDescription $consoleSource)"
+        if ($consoleCheckout) {
+            Write-InstallLog "MindStone Console:  $(Get-SourceDescription $consoleCheckout)"
         } elseif ($consoleOtherContext) {
             Write-InstallLog "MindStone Console:  built from $consoleOtherContext (CONSOLE_BUILD_CONTEXT in .env); files from github.com/$ConsoleRepo at $consoleGitRef"
         } else {
             Write-InstallLog "MindStone Console:  github.com/$ConsoleRepo at $consoleGitRef (a shallow clone in $cloneDir, built there)"
         }
         # Run from a checkout (a fork, say) without -Source: say it isn't what gets built.
-        if (-not $msaSource -and -not $msaOtherContext -and $ScriptCheckout) {
+        if (-not $msaCheckout -and -not $msaOtherContext -and $ScriptCheckout) {
             Write-InstallWarning "This installs from GitHub (github.com/$MsaRepo), not from this checkout ($ScriptCheckout). To install this checkout: -Source $(Format-Quoted $ScriptCheckout)"
         }
         Write-InstallLog "Console port:      127.0.0.1:$consolePort   gateway port: 127.0.0.1:$gatewayPort"
@@ -1297,21 +1314,21 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         Write-EnvValue $S.EnvFile 'CONSOLE_PORT' $consolePort
         Write-EnvValue $S.EnvFile 'MINDSTONE_GATEWAY_PORT' $gatewayPort
         Write-EnvValue $S.EnvFile 'OLLAMA_BASE_URL' $gatewayOllamaUrl
-        if ($msaSource) {
-            Write-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT' $msaSource
+        if ($msaCheckout) {
+            Write-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT' $msaCheckout
         } elseif ($FromGitHub) {
             Clear-EnvValue $S.EnvFile 'MINDSTONE_BUILD_CONTEXT'
         }
         $consoleCommit = ''
         if ($consoleClone) {
             Write-InstallLog "Cloning the Console at $consoleGitRef..."
-            $consoleCommit = Update-ConsoleClone $consoleGitRef
+            $consoleCommit = Sync-ConsoleClone $consoleGitRef
             Write-InstallLog "MindStone Console:  commit $consoleCommit"
             Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
             Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $cloneContext
             Write-EnvValue $S.EnvFile 'CONSOLE_COMMIT' $consoleCommit
-        } elseif ($consoleSource) {
-            Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $consoleSource
+        } elseif ($consoleCheckout) {
+            Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $consoleCheckout
             Clear-EnvValue $S.EnvFile 'CONSOLE_COMMIT'
         }
         $uid = '1000'
@@ -1348,8 +1365,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # Files, pinned to the refs, or from the local checkouts
         $msaFiles = "$RawMsa/$agentGitRef"
         $consoleFiles = "$RawConsole/$consoleGitRef"
-        if ($msaSource) { $msaFiles = $msaSource }
-        if ($consoleSource) { $consoleFiles = $consoleSource }
+        if ($msaCheckout) { $msaFiles = $msaCheckout }
+        if ($consoleCheckout) { $consoleFiles = $consoleCheckout }
         if ($consoleClone) { $consoleFiles = $cloneContext }
         Write-InstallLog "Getting the stack's files..."
         Save-Download "$msaFiles/deploy/docker/compose.yml" ([IO.Path]::Combine($S.InstallDir, 'compose.yml'))
@@ -1578,7 +1595,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($dirArg) { $updateCommand = "$runCommand$dirArg" }
         $updateNote = '(the same refs and ports as now; secrets and data are kept)'
         $uninstallCommand = "$runCommand$dirArg -Uninstall"
-        if ($msaSource -or $consoleSource) {
+        if ($msaCheckout -or $consoleCheckout) {
             $updateCommand = "git pull in your checkout(s), then run install-stack.ps1 again$dirArg"
             $updateNote = "(it builds from the same checkouts; secrets and data are kept;`n              -FromGitHub goes back to GitHub)"
             $uninstallCommand = "powershell -ExecutionPolicy Bypass -File .\install-stack.ps1$dirArg -Uninstall   (from your checkout)"

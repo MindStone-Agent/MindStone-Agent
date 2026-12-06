@@ -6,6 +6,17 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **`install-stack.ps1` builds from local checkouts: `-Source`, `-ConsoleSource`, `-FromGitHub`** (the PowerShell side of #207). The Windows installer builds MindStone-Agent and the Console from local folders, a fork or a private copy, as `install-stack.sh --source` / `--console-source` do: the compose file and the Console's config come from them, each checkout's commit is printed, both paths are kept in `.env` (with forward slashes, which Docker Desktop reads on Windows) for later runs, and `-FromGitHub` goes back. A single repository with the Console in a `console` folder installs with `-Source . -ConsoleSource .\console`. A path may hold spaces (a Windows home folder often does) but not a network folder. A MindStone-Agent checkout with CRLF line endings (git's `core.autocrlf`, on in Git for Windows) is refused with the commands that check it out again with LF, since its shell scripts would fail in the Linux containers. Run from a checkout without `-Source`, it warns that it installs from GitHub.
+- **`.gitattributes`: LF line endings in every checkout**, Windows included, so a clone made with Git for Windows' defaults builds.
+
+### Changed
+- **`install-stack.ps1` builds the Console from a local clone at its ref** (#264, the PowerShell side of #174). Like `install-stack.sh`, it fetches the Console at `-ConsoleRef` as a shallow clone into `console-src` in the install folder, builds the image there, prints the commit and records it in `.env` as `CONSOLE_COMMIT`; a re-run fetches it again at the ref. The ref is checked before any fetch (no leading `-`, `..`, `//`, trailing `/` or `.lock`, no pull-request refs) and written to `.env` only once the clone worked. The clone runs with no user or system git config (so `core.autocrlf` can't change it) and with long paths allowed. Git is now required on Windows unless `-ConsoleSource` is given; without it the installer says how to install Git for Windows. `-Ref` gets the same stricter check. The printed delete commands remove `console-src`.
+- **`install-stack.ps1 -WithUpdater` / `-WithoutUpdater`** are accepted: the host updater (#322 part C) isn't available on Windows yet (#357), so `-WithUpdater` says so and the install goes on without it. The closing summary says how to update instead (`-Ref <tag> -ConsoleRef <tag>`).
+
+### Fixed
+- **`install-stack.ps1`:** makes `data\update-status` (the host updater's status folder, mounted read-only into the gateway) as `install-stack.sh` does, so Docker doesn't create it; treats an empty `docker info` answer (some Docker CLIs exit 0 when Docker Desktop is stopped) as Docker not running, instead of "running  containers"; and leaves a file or folder that is already this user's and SYSTEM's only as it is on a re-run, instead of resetting it first, which failed with "Access is denied" on a folder first made from an Administrator window.
+
 ## [0.3.0-beta] - 2026-12-06
 
 Tested with **MindStone Console 0.2.0-beta**.
