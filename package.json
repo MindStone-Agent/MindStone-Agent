@@ -108,6 +108,8 @@
     "smoke:working-note": "./scripts/smoke-working-note.sh",
     "smoke:agent-saves": "./scripts/smoke-agent-saves.sh",
     "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
+    "smoke:experiential-weighting": "./scripts/smoke-experiential-weighting.sh",
+    "smoke:experiential-weighting-mutation": "./scripts/smoke-experiential-weighting-mutation.sh",
     "smoke:usage": "./scripts/smoke-usage.sh",
     "smoke:web-tools": "./scripts/smoke-web-tools.sh",
     "smoke:kb-search": "./scripts/smoke-kb-search.sh",

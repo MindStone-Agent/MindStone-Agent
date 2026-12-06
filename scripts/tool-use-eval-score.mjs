@@ -20,6 +20,7 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "web_fetch",
   "memory_save",
   "working_note_add",
+  "memory_feedback",
   "kb_search",
   "todo",
   "skill_load",

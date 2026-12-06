@@ -34,6 +34,7 @@ export const USAGE_PURPOSES = [
   "working_note_decision",
   "working_note_writer",
   "recall_relevance",
+  "experiential_weighting",
   "vision_describe",
   "provider_test",
   "skill_builder",

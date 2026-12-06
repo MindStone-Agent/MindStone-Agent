@@ -14,6 +14,7 @@ import { logRecallUsage } from "./recall-usage.js";
 import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
 import { isLearnedMemoryId } from "./file-memory.js";
 import { recallCandidateLabel, recallCheckProtected, type MemoryRecallCheck, type RecallCheckSummary } from "./recall-check.js";
+import { overlayExperientialFields } from "./experiential-weights.js";
 
 export type MemoryRecallInput = {
   agentId: string;
@@ -35,6 +36,12 @@ export type MemoryRecallInput = {
    * exactly as before. A check that throws changes nothing (fail open).
    */
   check?: MemoryRecallCheck;
+  /**
+   * Experiential weighting (#188): auto-recall ranks with each memory's hits, prevented, last_applied, critical,
+   * evergreen and half_life_days read live from where the memory keeps them (overlayExperientialFields). False leaves
+   * the hits' stored metadata as it is. Manual search never comes through here, so it stays raw-ranked.
+   */
+  weights?: false;
 };
 
 const DEFAULT_MAX_RESULTS = 8;
@@ -220,7 +227,9 @@ function formatHit(hit: MemoryHit, index: number): string {
   const providerScore = typeof metadata.providerScore === "number" ? `, provider ${metadata.providerScore.toFixed(2)}` : "";
   const scri = metadata.scri as { reasons?: unknown } | undefined;
   const reasons = Array.isArray(scri?.reasons) ? ` — ${(scri.reasons as string[]).join(", ")}` : "";
-  return [`${index + 1}. ${title} (SCRI ${hit.score.toFixed(2)}${providerScore})${reasons}`, hit.text.trim()].join("\n");
+  // The memory's id (#188): what the agent names in memory_feedback or mindstone_memory_read.
+  const id = hit.sourceId || hit.id;
+  return [`${index + 1}. ${title} (SCRI ${hit.score.toFixed(2)}${providerScore})${reasons}`, `id: ${id}`, hit.text.trim()].join("\n");
 }
 
 export function buildMemoryRecallPrompt(hits: MemoryHit[], maxPromptTokens = DEFAULT_MAX_PROMPT_TOKENS): { text?: string; tokens: number; hits: MemoryHit[] } {
@@ -334,11 +343,14 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
   });
   // A quota hit met its own threshold (knowledgebases.recall.minSimilarity), on its own scale (#125 §5).
   const thresholdHits = freshHits.filter((hit) => hit.score >= minScore || isQuotaHit(hit));
-  const ranked = rankMemoryHitsWithScri(thresholdHits, {
+  const weightedHits = input.weights === false ? thresholdHits : overlayExperientialFields(thresholdHits);
+  const ranked = rankMemoryHitsWithScri(weightedHits, {
     activeEntries: input.entries,
     dedupAgainstActiveContext: input.config?.dedupAgainstActiveContext,
     maxActiveEntriesForDedup: input.config?.maxActiveEntriesForDedup,
   });
+  // Each candidate's final SCRI rank (#188, read-only): the recall event shows it per injected memory.
+  ranked.hits.forEach((hit, index) => { hit.metadata = { ...(hit.metadata ?? {}), scriRank: index + 1 }; });
   const hits = selectRecallHits(ranked.hits, limit);
   if (hits.length === 0) {
     return {

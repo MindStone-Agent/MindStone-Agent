@@ -15,10 +15,10 @@
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
-import { fileMemoryDirectory, parseMarkdown } from "./file-memory.js";
+import { fileMemoryDirectory, LEARNED_MEMORY_ID_PREFIX, parseMarkdown } from "./file-memory.js";
 import { redactSecrets } from "./redact.js";
 import { readIsolatedModelsConfig } from "../provider/local-models.js";
 import { defineDecision, type DecisionDefinition } from "../decision/definition.js";
@@ -426,13 +426,30 @@ export type LearnedMemoryItem = {
   conversationId: string | null;
   /** `agent_save` when the agent saved it with its own tool (#342 PR B); `learned` when implicit learning kept it. */
   source: "agent_save" | "learned";
+  /** Its id in memory and recall (`learned:<path from the data folder>`), what weighting and the recall event name (#188). */
+  memoryId: string;
+  /** The fields SCRI ranking reads, from its front matter (#188): absent ones are left out. */
+  weights: { hits?: number; prevented?: number; last_applied?: string; critical?: boolean; evergreen?: boolean; half_life_days?: number };
 };
 
-function readLearnedFile(file: string, id: string): LearnedMemoryItem | undefined {
+function learnedWeights(fm: Record<string, string>): LearnedMemoryItem["weights"] {
+  const num = (v: string | undefined) => (v !== undefined && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : undefined);
+  const out: LearnedMemoryItem["weights"] = {};
+  if (num(fm.hits) !== undefined) out.hits = num(fm.hits);
+  if (num(fm.prevented) !== undefined) out.prevented = num(fm.prevented);
+  if (fm.last_applied && fm.last_applied !== "null") out.last_applied = fm.last_applied;
+  if (fm.critical === "true" || fm.critical === "false") out.critical = fm.critical === "true";
+  if (fm.evergreen === "true" || fm.evergreen === "false") out.evergreen = fm.evergreen === "true";
+  if (num(fm.half_life_days) !== undefined) out.half_life_days = num(fm.half_life_days);
+  return out;
+}
+
+function readLearnedFile(file: string, id: string, dataDir: string, include?: (meta: { sessionKey?: string; id: string }) => boolean): LearnedMemoryItem | undefined {
   try {
     if (!lstatSync(file).isFile()) return undefined;
     const parsed = parseMarkdown(readFileSync(file, "utf-8"));
     if (parsed.frontmatter.learned !== "true") return undefined;
+    if (include && !include({ id, ...(parsed.frontmatter.session_key ? { sessionKey: parsed.frontmatter.session_key } : {}) })) return undefined;
     const importance = Number(parsed.frontmatter.importance);
     const excerpt = redactSecrets(parsed.body.replace(/\s+/g, " ").trim());
     return {
@@ -444,6 +461,8 @@ function readLearnedFile(file: string, id: string): LearnedMemoryItem | undefine
       created: parsed.frontmatter.created ?? null,
       conversationId: parsed.frontmatter.conversation ?? null,
       source: parsed.frontmatter.source === "agent_save" ? "agent_save" : "learned",
+      memoryId: `${LEARNED_MEMORY_ID_PREFIX}${relative(dataDir, file) || file}`,
+      weights: learnedWeights(parsed.frontmatter),
     };
   } catch {
     return undefined;
@@ -511,8 +530,16 @@ export const LEARNED_LIST_MAX_LIMIT = 100;
  * id of the previous page; `next` is given when more remain. Only files named by a valid id and
  * marked `learned: true` are listed.
  */
-export function listLearnedMemories(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; limit?: number; before?: string }): { items: LearnedMemoryItem[]; next?: string } {
-  const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
+export function listLearnedMemories(options: {
+  config: MindStoneConfig | undefined;
+  paths?: MindStoneRuntimePaths;
+  limit?: number;
+  before?: string;
+  /** Only the memories this accepts (by the session key it was learned in): the gateway's owner rule (#188). */
+  include?: (meta: { sessionKey?: string; id: string }) => boolean;
+}): { items: LearnedMemoryItem[]; next?: string } {
+  const paths = options.paths ?? runtimePathsFromEnv();
+  const root = learnedMemoryRoot(options.config, paths);
   const limit = Math.min(Math.max(1, Math.floor(options.limit ?? LEARNED_LIST_DEFAULT_LIMIT)), LEARNED_LIST_MAX_LIMIT);
   const ids = learnedMemoryIds(root);
   const items: LearnedMemoryItem[] = [];
@@ -523,7 +550,7 @@ export function listLearnedMemories(options: { config: MindStoneConfig | undefin
       next = items[items.length - 1]!.id;
       break;
     }
-    const item = readLearnedFile(join(root, relativeFileFor(id)), id);
+    const item = readLearnedFile(join(root, relativeFileFor(id)), id, paths.dataDir, options.include);
     if (item) items.push(item);
   }
   return { items, ...(next ? { next } : {}) };
@@ -539,10 +566,29 @@ export type LearnedMemoryUndo =
  * the index (indexSqliteMemorySources with removedFiles) and audits it; `restoreLearnedMemory` puts
  * it back if that fails.
  */
-export function undoLearnedMemory(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; id: string }): LearnedMemoryUndo {
+export function undoLearnedMemory(options: {
+  config: MindStoneConfig | undefined;
+  paths?: MindStoneRuntimePaths;
+  id: string;
+  /** Only a memory this accepts (by the session key it was learned in); any other is answered as no such memory (#188). */
+  include?: (meta: { sessionKey?: string; id: string }) => boolean;
+}): LearnedMemoryUndo {
   if (!isLearnedMemoryFileId(options.id)) return { ok: false, status: 400, error: "not a learned memory id" };
   const { file, undone } = learnedMemoryFiles(options.config, options.id, options.paths);
-  const item = existsSync(file) ? readLearnedFile(file, options.id) : undefined;
+  if (options.include) {
+    // Whoever may not see it gets the same answer as for no such memory, the undone copy included.
+    const accepted = (path: string) => {
+      try {
+        const sessionKey = parseMarkdown(readFileSync(path, "utf-8")).frontmatter.session_key;
+        return options.include!({ id: options.id, ...(sessionKey ? { sessionKey } : {}) });
+      } catch {
+        return false;
+      }
+    };
+    const seen = existsSync(file) ? accepted(file) : existsSync(undone) ? accepted(undone) : true;
+    if (!seen) return { ok: false, status: 404, error: "no such learned memory" };
+  }
+  const item = existsSync(file) ? readLearnedFile(file, options.id, (options.paths ?? runtimePathsFromEnv()).dataDir) : undefined;
   if (!item) {
     if (existsSync(undone)) return { ok: false, status: 409, error: "that learned memory was already undone" };
     return { ok: false, status: 404, error: "no such learned memory" };

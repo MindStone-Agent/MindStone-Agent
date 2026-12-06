@@ -13,4 +13,6 @@ export * from "./learning.js";
 export * from "./working-note.js";
 export * from "./agent-saves.js";
 export * from "./recall-check.js";
+export * from "./experiential-weights.js";
+export * from "./experiential-weighting.js";
 export { redactSecrets, REDACTED_SECRET, findSecretSpans } from "./redact.js";

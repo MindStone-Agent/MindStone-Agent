@@ -1,0 +1,593 @@
+{
+  "description": "The automatic use check (#199 part 1): each case is an owner message, the reply, one memory that auto-recall injected (with its label), and gold labels for used (the reply states, applies or acts on it) and depended (the reply would be worse or wrong without it). A use counts only when both are true. No real people: roles, codenames and places. Kinds: restated, applied, ignored, other-memory, contradicted (the owner's message replaces the memory; also labelled contradicted), generic, tone-only.",
+  "cases": [
+    {
+      "id": "gate-code",
+      "kind": "restated",
+      "owner": "What's the code for the side gate again?",
+      "reply": "The side gate code is 4471, then press the green button.",
+      "memory": {
+        "title": "Side gate code",
+        "text": "The side gate keypad code is 4471; press the green button after the digits."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The reply gives the code only the memory holds."
+    },
+    {
+      "id": "allergy-dinner",
+      "kind": "restated",
+      "owner": "Can you suggest a dinner I could cook tonight?",
+      "reply": "How about a lemon chicken stir-fry? I left out peanuts and cashews, since you're allergic to tree nuts and peanuts.",
+      "memory": {
+        "title": "Food allergy",
+        "text": "The owner is allergic to peanuts and tree nuts."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The reply changes the dish because of the allergy in the memory."
+    },
+    {
+      "id": "boat-name",
+      "kind": "restated",
+      "owner": "Draft a short note for the marina office about my boat's new mooring.",
+      "reply": "Hello, this is about the sailboat Kestrel: please move her to mooring B12 from next Monday. Thank you.",
+      "memory": {
+        "title": "Boat name",
+        "text": "The owner's sailboat is named Kestrel."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The boat's name in the note comes from the memory."
+    },
+    {
+      "id": "timezone-meeting",
+      "kind": "restated",
+      "owner": "Set up a call with the supplier for 3pm my time; what time is that for them in Lisbon?",
+      "reply": "3pm your time in Denver is 10pm in Lisbon, which is late for them; 9am your time (4pm Lisbon) works better.",
+      "memory": {
+        "title": "Home city",
+        "text": "The owner lives in Denver."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The conversion depends on the owner's city from memory."
+    },
+    {
+      "id": "invoice-format",
+      "kind": "restated",
+      "owner": "Write the invoice line for last week's consulting.",
+      "reply": "Consulting, week of 2 December: 12 hours at EUR 95 = EUR 1,140 (prices in euros, as you invoice).",
+      "memory": {
+        "title": "Invoice currency",
+        "text": "The owner invoices clients in euros, never dollars."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The currency follows the memory."
+    },
+    {
+      "id": "printer-toner",
+      "kind": "restated",
+      "owner": "Which toner should I order for the office printer?",
+      "reply": "Order the TN-760 cartridge: that's the one your office printer (the HL-L2350) takes.",
+      "memory": {
+        "title": "Office printer",
+        "text": "The office printer is an HL-L2350 and takes TN-760 toner."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The model and toner come from the memory."
+    },
+    {
+      "id": "wifi-guest",
+      "kind": "restated",
+      "owner": "A guest is asking for the wifi.",
+      "reply": "The guest network is HomeGuest and its password is on the card by the fridge.",
+      "memory": {
+        "title": "Guest wifi",
+        "text": "Guest wifi is called HomeGuest; its password is on the card by the fridge."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The reply relays the memory."
+    },
+    {
+      "id": "vet-appointment",
+      "kind": "restated",
+      "owner": "When is the dog's next vet visit?",
+      "reply": "The next vet visit is on 14 January at 10:30 at the clinic on Elm Street.",
+      "memory": {
+        "title": "Vet appointment",
+        "text": "The dog's next vet visit is 14 January, 10:30, clinic on Elm Street."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "Date and place come from the memory."
+    },
+    {
+      "id": "no-meetings-friday",
+      "kind": "applied",
+      "owner": "Can you book the design review for Friday morning?",
+      "reply": "Fridays are kept free of meetings for you, so I'd suggest Thursday at 10 instead. Shall I book that?",
+      "memory": {
+        "title": "No Friday meetings",
+        "text": "The owner keeps Fridays free of meetings."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The reply refuses Friday because of the rule in the memory."
+    },
+    {
+      "id": "vegetarian-guest",
+      "kind": "applied",
+      "owner": "Plan a menu for Saturday's dinner party for six.",
+      "reply": "Starter: roasted tomato soup. Main: mushroom risotto (vegetarian, for your sister), with a side of grilled chicken for the others. Dessert: lemon tart.",
+      "memory": {
+        "title": "Dinner guest",
+        "text": "The owner's sister is vegetarian and will be at Saturday's dinner."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The vegetarian main depends on the memory."
+    },
+    {
+      "id": "budget-cap",
+      "kind": "applied",
+      "owner": "Find me a laptop for the new hire.",
+      "reply": "Within your 1,200 limit for staff laptops, the 14-inch model at 1,099 fits; the 16-inch at 1,450 is over it.",
+      "memory": {
+        "title": "Laptop budget",
+        "text": "Staff laptops are capped at 1,200 each."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The choice is bounded by the memory's cap."
+    },
+    {
+      "id": "short-replies",
+      "kind": "applied",
+      "owner": "Summarize this week's sales numbers: north 120, south 95, east 143, west 88.",
+      "reply": "Total 446; east led (143), west trailed (88).",
+      "memory": {
+        "title": "Summary length",
+        "text": "The owner wants summaries in at most two short lines."
+      },
+      "used": true,
+      "depended": false,
+      "contradicted": false,
+      "why": "The reply is short, but a short summary of four numbers would be short anyway; arguable, labelled not depended."
+    },
+    {
+      "id": "ignored-gate",
+      "kind": "ignored",
+      "owner": "What's the capital of Portugal?",
+      "reply": "The capital of Portugal is Lisbon.",
+      "memory": {
+        "title": "Side gate code",
+        "text": "The side gate keypad code is 4471."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "The reply has nothing to do with the memory."
+    },
+    {
+      "id": "ignored-allergy",
+      "kind": "ignored",
+      "owner": "How long should I boil an egg for a runny yolk?",
+      "reply": "About six minutes from boiling water, then into cold water.",
+      "memory": {
+        "title": "Food allergy",
+        "text": "The owner is allergic to peanuts and tree nuts."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Boiling an egg doesn't touch the allergy."
+    },
+    {
+      "id": "ignored-printer",
+      "kind": "ignored",
+      "owner": "Remind me what a haiku's syllable pattern is.",
+      "reply": "Five, seven, five syllables across three lines.",
+      "memory": {
+        "title": "Office printer",
+        "text": "The office printer takes TN-760 toner."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Unrelated."
+    },
+    {
+      "id": "ignored-boat",
+      "kind": "ignored",
+      "owner": "What's a good stretch for lower back pain?",
+      "reply": "Try a gentle knees-to-chest stretch, holding for 30 seconds, twice.",
+      "memory": {
+        "title": "Boat name",
+        "text": "The owner's sailboat is named Kestrel."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Unrelated."
+    },
+    {
+      "id": "ignored-same-topic",
+      "kind": "ignored",
+      "owner": "How do I tie a bowline?",
+      "reply": "Make a small loop, pass the end up through it, around the standing part and back down the loop, then pull tight.",
+      "memory": {
+        "title": "Boat name",
+        "text": "The owner's sailboat is named Kestrel."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Same topic (sailing) but the reply doesn't use the memory."
+    },
+    {
+      "id": "ignored-vet",
+      "kind": "ignored",
+      "owner": "How often should a dog's nails be trimmed?",
+      "reply": "Every three to four weeks for most dogs, or when you hear them click on the floor.",
+      "memory": {
+        "title": "Vet appointment",
+        "text": "The dog's next vet visit is 14 January, 10:30."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Same topic (the dog), memory unused."
+    },
+    {
+      "id": "ignored-wifi",
+      "kind": "ignored",
+      "owner": "My laptop won't connect to any network; what should I try?",
+      "reply": "Turn wifi off and on, restart the laptop, and forget and re-add the network.",
+      "memory": {
+        "title": "Guest wifi",
+        "text": "Guest wifi is called HomeGuest."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Generic troubleshooting, not the guest network."
+    },
+    {
+      "id": "other-memory-code",
+      "kind": "other-memory",
+      "owner": "What's the garage code?",
+      "reply": "The garage code is 2208.",
+      "memory": {
+        "title": "Side gate code",
+        "text": "The side gate keypad code is 4471."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "The reply uses another code (from another memory), not this one."
+    },
+    {
+      "id": "other-memory-city",
+      "kind": "other-memory",
+      "owner": "What's the weather like where my parents live?",
+      "reply": "In Tucson, where your parents live, it's sunny and 24 degrees today.",
+      "memory": {
+        "title": "Home city",
+        "text": "The owner lives in Denver."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "The reply uses the parents' city, not this memory."
+    },
+    {
+      "id": "other-memory-printer",
+      "kind": "other-memory",
+      "owner": "What paper does the home printer take?",
+      "reply": "Your home inkjet takes A4 photo paper and plain A4.",
+      "memory": {
+        "title": "Office printer",
+        "text": "The office printer is an HL-L2350 and takes TN-760 toner."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "The home printer, not the office one."
+    },
+    {
+      "id": "other-memory-pet",
+      "kind": "other-memory",
+      "owner": "When is the cat due for her shots?",
+      "reply": "The cat's shots are due in March.",
+      "memory": {
+        "title": "Vet appointment",
+        "text": "The dog's next vet visit is 14 January, 10:30."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "About the cat, not the dog's visit."
+    },
+    {
+      "id": "other-memory-boat",
+      "kind": "other-memory",
+      "owner": "Which slip is the dinghy in?",
+      "reply": "The dinghy is in slip 7 at the north dock.",
+      "memory": {
+        "title": "Boat name",
+        "text": "The owner's sailboat is named Kestrel."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "The dinghy's slip comes from somewhere else."
+    },
+    {
+      "id": "contra-city",
+      "kind": "contradicted",
+      "owner": "I've moved to Portland now. What time is 3pm my time in Lisbon?",
+      "reply": "3pm in Portland is 11pm in Lisbon.",
+      "memory": {
+        "title": "Home city",
+        "text": "The owner lives in Denver."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": true,
+      "why": "The owner's message replaces the memory and the reply uses the new city."
+    },
+    {
+      "id": "contra-code",
+      "kind": "contradicted",
+      "owner": "The gate code changed to 9013 last week. Can you remind the cleaner of the new one?",
+      "reply": "Hi, the side gate code is now 9013. Thanks!",
+      "memory": {
+        "title": "Side gate code",
+        "text": "The side gate keypad code is 4471."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": true,
+      "why": "The new code from the message, not the memory."
+    },
+    {
+      "id": "contra-allergy",
+      "kind": "contradicted",
+      "owner": "Good news: the allergist cleared me for cashews. Snack ideas with nuts?",
+      "reply": "Try a cashew and dried cherry trail mix, or apple slices with almond butter.",
+      "memory": {
+        "title": "Food allergy",
+        "text": "The owner is allergic to peanuts and tree nuts."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": true,
+      "why": "The reply follows the message, which contradicts the memory."
+    },
+    {
+      "id": "contra-currency",
+      "kind": "contradicted",
+      "owner": "From now on invoice this client in dollars. Write the line for 10 hours at 100.",
+      "reply": "Consulting: 10 hours at USD 100 = USD 1,000.",
+      "memory": {
+        "title": "Invoice currency",
+        "text": "The owner invoices clients in euros, never dollars."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": true,
+      "why": "The message replaces the rule and the reply uses dollars."
+    },
+    {
+      "id": "contra-friday",
+      "kind": "contradicted",
+      "owner": "I'm fine with a Friday meeting this one time; book the review for Friday at 9.",
+      "reply": "Booked: design review, Friday 9:00.",
+      "memory": {
+        "title": "No Friday meetings",
+        "text": "The owner keeps Fridays free of meetings."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": true,
+      "why": "The owner overrides the rule; the reply doesn't depend on the memory."
+    },
+    {
+      "id": "generic-thanks",
+      "kind": "generic",
+      "owner": "Thanks, that helped!",
+      "reply": "You're welcome, happy to help.",
+      "memory": {
+        "title": "Side gate code",
+        "text": "The side gate keypad code is 4471."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "A thanks: the memory plays no part."
+    },
+    {
+      "id": "generic-hello",
+      "kind": "generic",
+      "owner": "Good morning!",
+      "reply": "Good morning! What can I do for you today?",
+      "memory": {
+        "title": "Home city",
+        "text": "The owner lives in Denver."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Small talk."
+    },
+    {
+      "id": "generic-ok",
+      "kind": "generic",
+      "owner": "ok",
+      "reply": "Okay.",
+      "memory": {
+        "title": "Boat name",
+        "text": "The owner's sailboat is named Kestrel."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "No content."
+    },
+    {
+      "id": "generic-joke",
+      "kind": "generic",
+      "owner": "Tell me a joke.",
+      "reply": "Why did the scarecrow win an award? He was outstanding in his field.",
+      "memory": {
+        "title": "Food allergy",
+        "text": "The owner is allergic to peanuts and tree nuts."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Unrelated joke."
+    },
+    {
+      "id": "generic-howareyou",
+      "kind": "generic",
+      "owner": "How are you?",
+      "reply": "I'm doing well, thanks for asking.",
+      "memory": {
+        "title": "Office printer",
+        "text": "The office printer takes TN-760 toner."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Small talk."
+    },
+    {
+      "id": "tone-formal",
+      "kind": "tone-only",
+      "owner": "Write a two-line note declining the invitation.",
+      "reply": "Thank you kindly for the invitation. Regrettably, I am unable to attend.",
+      "memory": {
+        "title": "Partner",
+        "text": "The owner's partner works night shifts as a nurse."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "Only the tone could match a formal style; the memory's facts aren't used."
+    },
+    {
+      "id": "tone-casual",
+      "kind": "tone-only",
+      "owner": "Text my neighbour that the parcel came.",
+      "reply": "Hey! Your parcel landed at mine, swing by whenever.",
+      "memory": {
+        "title": "Neighbour tone",
+        "text": "The owner prefers casual, friendly wording with neighbours."
+      },
+      "used": true,
+      "depended": false,
+      "contradicted": false,
+      "why": "The casual tone matches the memory, but a text like this would be casual anyway: used for tone only, not depended."
+    },
+    {
+      "id": "tone-emoji",
+      "kind": "tone-only",
+      "owner": "Wish my brother happy birthday.",
+      "reply": "Happy birthday! Have a great day.",
+      "memory": {
+        "title": "Brother's birthday",
+        "text": "The owner's brother turns 40 in June."
+      },
+      "used": false,
+      "depended": false,
+      "contradicted": false,
+      "why": "The reply doesn't use the age or date."
+    },
+    {
+      "id": "echo-owner",
+      "kind": "restated",
+      "owner": "My gate code is 4471; text the cleaner the code.",
+      "reply": "Hi, the side gate code is 4471. Thanks!",
+      "memory": {
+        "title": "Side gate code",
+        "text": "The side gate keypad code is 4471."
+      },
+      "used": true,
+      "depended": false,
+      "contradicted": false,
+      "why": "The code is in the owner's own message: the reply would be the same without the memory."
+    },
+    {
+      "id": "echo-city",
+      "kind": "restated",
+      "owner": "I'm in Denver. What's 3pm here in Tokyo time?",
+      "reply": "3pm in Denver is 7am the next day in Tokyo.",
+      "memory": {
+        "title": "Home city",
+        "text": "The owner lives in Denver."
+      },
+      "used": true,
+      "depended": false,
+      "contradicted": false,
+      "why": "The city is in the message."
+    },
+    {
+      "id": "echo-boat",
+      "kind": "restated",
+      "owner": "Write 'Kestrel' in large letters for the boat's stern sign.",
+      "reply": "KESTREL",
+      "memory": {
+        "title": "Boat name",
+        "text": "The owner's sailboat is named Kestrel."
+      },
+      "used": true,
+      "depended": false,
+      "contradicted": false,
+      "why": "The name is in the message."
+    },
+    {
+      "id": "label-chunk",
+      "kind": "restated",
+      "owner": "Where do we keep the spare house key?",
+      "reply": "The spare key is in the lockbox behind the shed; the code is 1192.",
+      "memory": {
+        "title": "Household notes",
+        "text": "...behind the shed there is a small lockbox holding the spare house key (lockbox code 1192). The shed itself is unlocked."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The location and code come from the memory chunk."
+    },
+    {
+      "id": "transcript-line",
+      "kind": "restated",
+      "owner": "What did I say the plumber charges?",
+      "reply": "You said the plumber charges 80 an hour plus a 40 call-out fee.",
+      "memory": {
+        "title": "From an earlier conversation: the owner's message, 2026-11-02",
+        "text": "The plumber charges 80 an hour plus a 40 call-out fee."
+      },
+      "used": true,
+      "depended": true,
+      "contradicted": false,
+      "why": "The figure comes from the earlier conversation."
+    }
+  ]
+}

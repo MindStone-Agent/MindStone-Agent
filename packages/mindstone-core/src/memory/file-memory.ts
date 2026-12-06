@@ -21,7 +21,9 @@ function resolveConfiguredPath(defaultPath: string, dataDir: string, value: stri
 
 /** Exported for test: the frontmatter contract is load-bearing and must be verifiable. */
 export function parseMarkdown(raw: string): ParsedMarkdown {
-  const normalized = raw.replace(/\r\n/g, "\n");
+  // A leading byte-order mark is not part of the file's text (#188: a front matter after one is still read, and the
+  // weighting writer keeps the mark where it was).
+  const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) return { frontmatter: {}, body: normalized.trim() };
   const end = normalized.indexOf("\n---", 4);
   if (end === -1) return { frontmatter: {}, body: normalized.trim() };
@@ -143,6 +145,9 @@ function readMarkdownDocument(params: {
       hits: parsed.frontmatter.hits,
       prevented: parsed.frontmatter.prevented,
       last_applied: parsed.frontmatter.last_applied,
+      // Recency's half-life and fallback date (#188): the ranker reads both, and before this nothing passed them on.
+      half_life_days: parsed.frontmatter.half_life_days,
+      created: parsed.frontmatter.created,
       ...(learned ? { learned: "true", learnedKind: parsed.frontmatter.kind } : {}),
     },
   };
