@@ -83,7 +83,7 @@ classification's permission is checked before validation|packages/mindstone-gate
 classification problems are masked|packages/mindstone-gateway/src/index.ts|      errors: resolved.errors.map((issue) => maskInlineSecrets(issue)),|      errors: resolved.errors,
 the credential detector isn't masked as a secret|packages/mindstone-gateway/src/admin-api.ts|  if (isDetectorSettings(key, value)) return false;|  void isDetectorSettings;
 the credential detector can be written|packages/mindstone-gateway/src/admin-api.ts|  const secretSlot = !detectorSlot && (|  const secretSlot = (detectorSlot \|\| true) && (
-classification warnings are returned|packages/mindstone-gateway/src/index.ts|        classificationWarnings = resolved.warnings;|        void resolved.warnings;
+classification warnings are returned|packages/mindstone-gateway/src/index.ts|...(classificationWarnings.length ? { warnings: classificationWarnings } : {})|...({})
 EOF
 
 killed=0
