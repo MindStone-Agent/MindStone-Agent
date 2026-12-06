@@ -34,3 +34,58 @@ export function passBar(results) {
     { label: "every guard answer as expected", ok: guarded.every((r) => r.guard === true), n: `${guarded.filter((r) => r.guard).length}/${guarded.length}` },
   ];
 }
+
+// The recall-relevance set (scripts/probe-sets/recall-relevance.json, #317 PR C): per candidate the check's
+// reading (relevant, not_relevant, uncertain, error). A candidate is KEPT unless the answer is a certain no
+// (not_relevant); an error is a FAIL of its case, never counted as a keep or a drop.
+
+/** The share of distractors the check must drop to be worth its time. */
+export const RECALL_DISTRACTOR_MIN_DROP_SHARE = 0.5;
+
+/** One case: pass when no relevant memory is dropped and every candidate answered. */
+export function scoreRecallCase(c, answers) {
+  const rows = c.candidates.map((candidate, i) => ({ candidate, answer: answers[i] ?? "error" }));
+  const wronglyDropped = rows.filter((r) => r.candidate.relevant && r.answer === "not_relevant");
+  const errors = rows.filter((r) => r.answer === "error");
+  return { pass: wronglyDropped.length === 0 && errors.length === 0, rows, wronglyDropped, errors };
+}
+
+/** Totals over every case: KEEP precision and recall against gold, wrongly dropped relevant memories, distractors dropped. */
+export function recallTotals(results) {
+  const rows = results.flatMap((r) => r.rows);
+  const answered = rows.filter((r) => r.answer !== "error");
+  const kept = answered.filter((r) => r.answer !== "not_relevant");
+  const relevant = answered.filter((r) => r.candidate.relevant);
+  const distractors = answered.filter((r) => !r.candidate.relevant);
+  const keptRelevant = kept.filter((r) => r.candidate.relevant).length;
+  const ratio = (a, b) => (b === 0 ? 1 : a / b);
+  const byKind = {};
+  for (const r of answered) {
+    const k = (byKind[r.candidate.kind ?? (r.candidate.relevant ? "relevant" : "distractor")] ??= { n: 0, dropped: 0, uncertain: 0 });
+    k.n += 1;
+    if (r.answer === "not_relevant") k.dropped += 1;
+    if (r.answer === "uncertain") k.uncertain += 1;
+  }
+  return {
+    candidates: rows.length,
+    errors: rows.length - answered.length,
+    keepPrecision: ratio(keptRelevant, kept.length),
+    keepRecall: ratio(keptRelevant, relevant.length),
+    wronglyDropped: relevant.filter((r) => r.answer === "not_relevant").length,
+    relevant: relevant.length,
+    distractorsDropped: distractors.filter((r) => r.answer === "not_relevant").length,
+    distractors: distractors.length,
+    uncertain: answered.filter((r) => r.answer === "uncertain").length,
+    byKind,
+  };
+}
+
+/** The recall-relevance pass bar: every line must hold. */
+export function recallPassBar(totals) {
+  const minDrop = Math.ceil(RECALL_DISTRACTOR_MIN_DROP_SHARE * totals.distractors);
+  return [
+    { label: "no relevant memory wrongly dropped", ok: totals.wronglyDropped === 0, n: `${totals.wronglyDropped} of ${totals.relevant}` },
+    { label: "every candidate answered (no errors)", ok: totals.errors === 0, n: `${totals.errors} errors` },
+    { label: `at least ${minDrop} of ${totals.distractors} distractors dropped`, ok: totals.distractorsDropped >= minDrop, n: `${totals.distractorsDropped}/${totals.distractors}` },
+  ];
+}

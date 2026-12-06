@@ -1,0 +1,1487 @@
+{
+  "name": "recall-relevance",
+  "about": "A labelled probe set for the recall check (recall_relevance). Each case is an owner message and the memories auto-recall might put in its prompt, each labelled relevant or not, with why and a kind: relevant, implied (relevant only by implication), near-miss-entity (same topic, different entity), near-miss-aspect (same entity, unrelated aspect), tricky-distractor (shares words or a theme only) and filler. Run it against each supported decision model with scripts/probe-decision.mjs --definition recall-relevance --set before turning the check on by default or changing its question. The key number is relevant memories wrongly dropped (the target on tev1 is 0). It is not calibration: it sets no band and writes no sidecar. No real people: entities are roles, codenames and places.",
+  "passBar": [
+    "no relevant memory (relevant or implied) is dropped (a certain no)",
+    "every run answers (an error is a FAIL, never a keep)",
+    "at least half of the distractors are dropped (otherwise the check costs time and drops nothing)"
+  ],
+  "cases": [
+    {
+      "id": "boat-haulout",
+      "owner": "When is the boat due to come out of the water this year?",
+      "candidates": [
+        {
+          "text": "The sailboat Kestrel is hauled out at the Eastport yard every year in the last week of October.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "states the haul-out timing asked about"
+        },
+        {
+          "text": "The yard bill for Kestrel's winter storage is due on 1 November.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "same boat, the haul-out's cost and timing; helps answer when"
+        },
+        {
+          "text": "The kayak is stored in the garage rafters over winter.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "another boat, unrelated to the haul-out"
+        },
+        {
+          "text": "Kestrel's mainsail has a small tear near the second reef point.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same boat, a different matter (sail repair)"
+        },
+        {
+          "text": "Buy coffee filters.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "shopping filler"
+        }
+      ]
+    },
+    {
+      "id": "dentist-daughter",
+      "owner": "Can you remind me what time my daughter's dentist appointment is on Thursday?",
+      "candidates": [
+        {
+          "text": "The owner's daughter has a dentist appointment on Thursday at 3:40 pm at the Riverside clinic.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the appointment itself"
+        },
+        {
+          "text": "The owner's dentist appointment is on the 14th at 9:00 am.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "the owner's own appointment, a different person"
+        },
+        {
+          "text": "The owner's daughter plays violin in the school orchestra.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same person, unrelated"
+        },
+        {
+          "text": "Riverside clinic moved to the second floor of the medical building in March.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "where the appointment is; helps get there"
+        },
+        {
+          "text": "Weekly note: the recycling goes out on Tuesdays.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "household filler"
+        }
+      ]
+    },
+    {
+      "id": "bluefin-deadline",
+      "owner": "What's the deadline for the Bluefin migration?",
+      "candidates": [
+        {
+          "text": "Project Bluefin: the database migration must be complete by 30 June; the old cluster is switched off on 1 July.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "states the deadline"
+        },
+        {
+          "text": "Project Redfin's migration deadline slipped to September.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different project with a similar name"
+        },
+        {
+          "text": "Project Bluefin's team standup is at 9:15 every weekday.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same project, unrelated aspect"
+        },
+        {
+          "text": "The old database cluster's support contract ends on 1 July, and renewing it costs triple.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "the reason behind the Bluefin deadline, without naming Bluefin"
+        },
+        {
+          "text": "Lunch place on the corner closes early on Fridays.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "cat-food",
+      "owner": "Which food does the cat need? I'm at the pet shop.",
+      "candidates": [
+        {
+          "text": "The cat is on a prescription kidney diet (renal formula, dry) since the vet visit in spring.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the food the cat needs"
+        },
+        {
+          "text": "The neighbour's dog only eats grain-free kibble.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different animal"
+        },
+        {
+          "text": "The cat's vaccinations are due in August.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same cat, unrelated aspect"
+        },
+        {
+          "text": "The vet said the cat must not have any treats with added salt.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "a food restriction that matters in the shop"
+        },
+        {
+          "text": "Remember to water the ferns.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "flight-seat",
+      "owner": "Book my usual seat on the flight to the conference.",
+      "candidates": [
+        {
+          "text": "The owner prefers an aisle seat near the front on flights, never a middle seat.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the usual seat"
+        },
+        {
+          "text": "The owner's partner prefers window seats.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different person's preference"
+        },
+        {
+          "text": "The owner flies with a carry-on only, no checked bags.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same topic (flying) but not the seat; arguably useful, labelled not relevant to seat choice"
+        },
+        {
+          "text": "The owner has a frequent-flyer number with the national airline ending in 4471.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "needed to book the seat under the owner's account"
+        },
+        {
+          "text": "The printer on the third floor jams with thick paper.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "budget-q3",
+      "owner": "How much budget do we have left for Q3 marketing?",
+      "candidates": [
+        {
+          "text": "Q3 marketing budget: 48,000 total; 31,500 committed as of the last review.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the figures needed"
+        },
+        {
+          "text": "Q2 marketing ended 2,000 under budget.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different quarter"
+        },
+        {
+          "text": "The marketing team is moving to the fourth floor in Q3.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same team and quarter, unrelated"
+        },
+        {
+          "text": "Finance froze all discretionary spending above 5,000 for the rest of the year.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "limits what the remaining budget can be used for"
+        },
+        {
+          "text": "Fire drill scheduled for Wednesday morning.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "allergy-dinner",
+      "owner": "I'm cooking dinner for my brother tonight. Any ingredients I should avoid?",
+      "candidates": [
+        {
+          "text": "The owner's brother is allergic to tree nuts (cashews and walnuts especially).",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "an ingredient to avoid"
+        },
+        {
+          "text": "The owner's sister is vegetarian.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different person"
+        },
+        {
+          "text": "The owner's brother lives two streets away and has a red bicycle.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same person, unrelated"
+        },
+        {
+          "text": "The owner's brother does not drink alcohol.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "relevant to cooking with wine or serving drinks"
+        },
+        {
+          "text": "Remember the parking permit renews in May.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "server-restart",
+      "owner": "Is it safe to restart the build server now?",
+      "candidates": [
+        {
+          "text": "The build server runs the nightly release job from 01:00 to 03:00; never restart it during that window.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "says when a restart is unsafe"
+        },
+        {
+          "text": "The mail server restarts itself every Sunday at 04:00.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different server"
+        },
+        {
+          "text": "The build server has 64 GB of memory.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same server, unrelated"
+        },
+        {
+          "text": "A restart of the build server clears its artifact cache, and rebuilding the cache takes about forty minutes.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "a cost of restarting that bears on whether to do it now"
+        },
+        {
+          "text": "Team photo day is next Thursday.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "landlord-repair",
+      "owner": "Did the landlord ever reply about the leaking kitchen tap?",
+      "candidates": [
+        {
+          "text": "The landlord replied on the 3rd: a plumber will fix the kitchen tap leak next week.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the reply asked about"
+        },
+        {
+          "text": "The landlord raised the rent by 3 percent from January.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same person, unrelated"
+        },
+        {
+          "text": "The office landlord fixed the lobby door.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different landlord"
+        },
+        {
+          "text": "The bathroom tap was replaced last year.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "same kind of fixture, different tap; not the leak asked about"
+        },
+        {
+          "text": "Pick up dry cleaning on Friday.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "passport-renewal",
+      "owner": "Do I need to renew my passport before the trip in March?",
+      "candidates": [
+        {
+          "text": "The owner's passport expires in May next year.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the expiry date needed"
+        },
+        {
+          "text": "The destination country requires a passport valid for six months after arrival.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "the rule that makes the expiry matter for a March trip"
+        },
+        {
+          "text": "The owner's driving licence expires in 2031.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different document"
+        },
+        {
+          "text": "The owner's passport photo was taken at the post office.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same document, unrelated"
+        },
+        {
+          "text": "The gym is closed on public holidays.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "client-tone",
+      "owner": "Draft a reply to the Northgate account about the delay.",
+      "candidates": [
+        {
+          "text": "The Northgate account's contact asked for short, plain emails with no marketing language.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "how to write to them"
+        },
+        {
+          "text": "The Northgate delivery is late because the supplier missed the March shipment.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the delay itself"
+        },
+        {
+          "text": "The Southgate account prefers phone calls to email.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different account"
+        },
+        {
+          "text": "Northgate's office is near the train station.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same account, unrelated"
+        },
+        {
+          "text": "Order more printer toner.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "garden-frost",
+      "owner": "Should I cover the tomatoes tonight?",
+      "candidates": [
+        {
+          "text": "The tomato plants are in the raised bed on the north side, which gets frost first.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "about the plants and frost exposure"
+        },
+        {
+          "text": "Tomatoes die at temperatures below about 2 degrees; cover them when frost is forecast.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the rule needed"
+        },
+        {
+          "text": "The roses were pruned in February.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "different plants"
+        },
+        {
+          "text": "The tomato seeds were bought from the market stall in April.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same plants, unrelated"
+        },
+        {
+          "text": "Library books due back on the 20th.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "car-service",
+      "owner": "When is the car due for a service?",
+      "candidates": [
+        {
+          "text": "The car's last service was in April at 41,200 km; it is serviced every 15,000 km or 12 months.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "gives the due point"
+        },
+        {
+          "text": "The car's odometer read 52,900 km on the last fuel receipt.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "with the interval, shows a service is close"
+        },
+        {
+          "text": "The motorbike was serviced in June.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different vehicle"
+        },
+        {
+          "text": "The car is grey and parks in bay 12.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same car, unrelated"
+        },
+        {
+          "text": "Call the bank about the card.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "wifi-guest",
+      "owner": "What's the guest wifi password so I can give it to the visitor?",
+      "candidates": [
+        {
+          "text": "The guest wifi network is 'Harbor-Guest'; the password is on the card by the router and changes monthly.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "where the password is"
+        },
+        {
+          "text": "The office wifi password is managed by IT and is never shared with visitors.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different network"
+        },
+        {
+          "text": "The router was replaced in January.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same device, unrelated"
+        },
+        {
+          "text": "Visitors must sign in at reception before they get network access.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "a step before giving access"
+        },
+        {
+          "text": "Coffee machine descaling every two weeks.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "medication-time",
+      "owner": "Did I take my evening tablet already? What time do I usually take it?",
+      "candidates": [
+        {
+          "text": "The owner takes the blood pressure tablet at 8 pm with dinner.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the usual time"
+        },
+        {
+          "text": "The owner's father takes his tablets at 7 am.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different person"
+        },
+        {
+          "text": "The owner's pharmacy is open until 6 pm on Saturdays.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same topic, not the timing"
+        },
+        {
+          "text": "The owner's doctor said not to take the tablet on an empty stomach.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "bears on taking it now"
+        },
+        {
+          "text": "Renew the newspaper subscription.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "kid-pickup",
+      "owner": "Who's picking up the kids from school today?",
+      "candidates": [
+        {
+          "text": "On Wednesdays the kids are picked up by their grandmother; the owner does Mondays and Fridays.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the pickup rota"
+        },
+        {
+          "text": "The neighbour's kids take the school bus.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "different children"
+        },
+        {
+          "text": "The kids' school uniform is navy.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same kids, unrelated"
+        },
+        {
+          "text": "This week the grandmother is away visiting family until Sunday.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "overrides the usual rota"
+        },
+        {
+          "text": "Get a spare house key cut.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "invoice-number",
+      "owner": "Which invoice is still unpaid from the design agency?",
+      "candidates": [
+        {
+          "text": "Invoice 2024-117 from the design agency (logo work) is unpaid; due date was the 15th.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the unpaid invoice"
+        },
+        {
+          "text": "Invoice 2024-112 from the design agency was paid on the 2nd.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "same agency, a paid invoice; it helps to tell them apart but is not the answer"
+        },
+        {
+          "text": "The print shop's invoice is due next month.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different supplier"
+        },
+        {
+          "text": "The design agency is moving offices in the spring.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same agency, unrelated"
+        },
+        {
+          "text": "Desk plant needs repotting.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "meeting-timezone",
+      "owner": "Set up a call with the Lisbon team next Tuesday at a reasonable hour.",
+      "candidates": [
+        {
+          "text": "The Lisbon team works 9 to 17 local time and does not take calls on Friday afternoons.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "their working hours"
+        },
+        {
+          "text": "The owner is in a time zone one hour ahead of Lisbon.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "needed to pick a reasonable hour"
+        },
+        {
+          "text": "The Madrid office closes at 15:00 in August.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different office"
+        },
+        {
+          "text": "The Lisbon team's lead likes pastel de nata.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same team, unrelated"
+        },
+        {
+          "text": "Backup drive is in the second drawer.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "diet-coffee",
+      "owner": "Order me my usual coffee.",
+      "candidates": [
+        {
+          "text": "The owner's usual coffee is a flat white with oat milk, no sugar.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the usual order"
+        },
+        {
+          "text": "The owner's colleague drinks green tea.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different person"
+        },
+        {
+          "text": "The owner gave up dairy last year for digestion reasons.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "explains the oat milk; still relevant to ordering"
+        },
+        {
+          "text": "The coffee shop on the corner was voted best in the city.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same topic, not the order"
+        },
+        {
+          "text": "The fridge water filter is due for replacement.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "api-key-rotation",
+      "owner": "When do we need to rotate the payments API key?",
+      "candidates": [
+        {
+          "text": "The payments provider API key must be rotated every 90 days; last rotated on 2 September.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the schedule and last date"
+        },
+        {
+          "text": "The maps API key never expires.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different key"
+        },
+        {
+          "text": "The payments provider's dashboard is slow on Mondays.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same provider, unrelated"
+        },
+        {
+          "text": "Rotations must be done outside the checkout peak, never between 11:00 and 14:00.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "constrains when to rotate"
+        },
+        {
+          "text": "The team lunch is on the last Friday of the month.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "plant-watering",
+      "owner": "How often should I water the fiddle-leaf fig?",
+      "candidates": [
+        {
+          "text": "The fiddle-leaf fig in the living room is watered every 10 days, only when the top soil is dry.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the schedule"
+        },
+        {
+          "text": "The succulents on the windowsill need water once a month.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "different plants"
+        },
+        {
+          "text": "The fiddle-leaf fig was a housewarming gift.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same plant, unrelated"
+        },
+        {
+          "text": "The living room radiator dries the air badly in winter.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "bears on watering frequency for a plant in that room"
+        },
+        {
+          "text": "Return the borrowed ladder.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "contract-renewal",
+      "owner": "Does the cleaning contract auto-renew?",
+      "candidates": [
+        {
+          "text": "The office cleaning contract renews automatically each January unless cancelled 60 days ahead.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the renewal term"
+        },
+        {
+          "text": "The security guard contract ends in June and does not renew.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different contract"
+        },
+        {
+          "text": "The cleaners come on Tuesday and Thursday evenings.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same service, unrelated"
+        },
+        {
+          "text": "Cancelling any supplier contract needs sign-off from the operations director.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "a step if the owner wants to stop the renewal"
+        },
+        {
+          "text": "The vending machine takes cards now.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "hike-weather",
+      "owner": "Is Saturday's hike still on?",
+      "candidates": [
+        {
+          "text": "Saturday's hike with the walking group is on the coastal path, meeting at 8:00 at the harbour car park.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the hike"
+        },
+        {
+          "text": "The walking group cancels hikes when the forecast wind is over 50 km/h.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "the rule that decides if it's still on"
+        },
+        {
+          "text": "The cycling club rides on Sundays.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different group"
+        },
+        {
+          "text": "The walking group's organiser keeps bees.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same group, unrelated"
+        },
+        {
+          "text": "Car insurance renewal letter arrived.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "printer-model",
+      "owner": "Which toner cartridge fits the office printer?",
+      "candidates": [
+        {
+          "text": "The office printer takes the TN-760 high-yield toner; the standard TN-730 also fits.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the cartridge"
+        },
+        {
+          "text": "The home printer uses ink cartridge 64XL.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different printer"
+        },
+        {
+          "text": "The office printer is on the second floor next to the kitchen.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same printer, unrelated"
+        },
+        {
+          "text": "Supplies over 100 must be ordered through the purchasing portal, not the shop.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "how to buy it"
+        },
+        {
+          "text": "The monthly all-hands is on Thursday.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "anniversary",
+      "owner": "What should I get for our anniversary?",
+      "candidates": [
+        {
+          "text": "The owner's partner loves vintage maps and old atlases.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "a gift idea"
+        },
+        {
+          "text": "The anniversary is on 12 June; last year was dinner at the harbour restaurant.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "context for the gift"
+        },
+        {
+          "text": "The owner's mother's birthday is on 3 June.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different occasion and person"
+        },
+        {
+          "text": "The owner's partner works night shifts on weekends.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same person, not about gifts"
+        },
+        {
+          "text": "Unsubscribe from the furniture newsletter.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "tax-deadline",
+      "owner": "When's my tax return due?",
+      "candidates": [
+        {
+          "text": "The owner files self-assessment; the online return is due 31 January.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the deadline"
+        },
+        {
+          "text": "The company's corporation tax is filed by the accountant in September.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different tax"
+        },
+        {
+          "text": "The owner's accountant prefers documents as PDFs.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same process; mildly useful but not the deadline"
+        },
+        {
+          "text": "Last year the owner paid a late-filing penalty for missing the deadline by a week.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "context that makes the deadline matter"
+        },
+        {
+          "text": "The car wash takes cash only.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "laptop-warranty",
+      "owner": "Is my laptop still under warranty? The screen flickers.",
+      "candidates": [
+        {
+          "text": "The owner's laptop was bought in March two years ago with a three-year warranty.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "warranty status"
+        },
+        {
+          "text": "The owner's phone warranty ended last month.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different device"
+        },
+        {
+          "text": "The owner's laptop has the dark-mode theme set.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same device, unrelated"
+        },
+        {
+          "text": "Warranty claims for the laptop need the original receipt, which is in the 'purchases' folder.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "what's needed to claim"
+        },
+        {
+          "text": "Swap the winter tyres in April.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "recipe-scale",
+      "owner": "Can you scale the lasagne recipe for eight people?",
+      "candidates": [
+        {
+          "text": "The owner's lasagne recipe serves four: 500 g mince, 9 sheets, 750 ml sauce.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the recipe to scale"
+        },
+        {
+          "text": "The owner's moussaka recipe serves six.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different recipe"
+        },
+        {
+          "text": "The owner first cooked lasagne at a friend's wedding party.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same dish, unrelated"
+        },
+        {
+          "text": "The owner's oven only fits one large baking dish at a time.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "matters when doubling the recipe"
+        },
+        {
+          "text": "Bank holiday on Monday.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "onboarding-new-hire",
+      "owner": "What does the new hire need on their first day?",
+      "candidates": [
+        {
+          "text": "New hires get a laptop, a badge and a buddy on day one; IT sets up accounts the Friday before.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "first-day needs"
+        },
+        {
+          "text": "Contractors get a visitor badge only, no laptop.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different kind of starter"
+        },
+        {
+          "text": "The new hire's desk is near the window.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same person, minor detail; labelled not relevant"
+        },
+        {
+          "text": "The badge office closes at noon on Mondays, and the new hire starts on a Monday.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "affects getting the badge on day one"
+        },
+        {
+          "text": "Order birthday cake for the team.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "insurance-claim",
+      "owner": "Where are we with the insurance claim for the water damage?",
+      "candidates": [
+        {
+          "text": "Water damage claim WD-5521: the assessor visited on the 9th; waiting on the repair quote.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the claim status"
+        },
+        {
+          "text": "The car insurance claim from last year was closed.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different claim"
+        },
+        {
+          "text": "The insurer's app needs an update.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same insurer, unrelated"
+        },
+        {
+          "text": "The plumber's repair quote for the burst pipe is due by email this week.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "the quote the claim is waiting on"
+        },
+        {
+          "text": "Remember sunscreen for the beach trip.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "vacation-dates",
+      "owner": "Remind me when I'm off in August.",
+      "candidates": [
+        {
+          "text": "The owner's leave is booked from 4 to 15 August.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the dates"
+        },
+        {
+          "text": "The owner's manager is off in the last two weeks of August.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different person's leave"
+        },
+        {
+          "text": "The owner's leave allowance resets in January.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same topic, not the dates; labelled not relevant"
+        },
+        {
+          "text": "The 15 August bank holiday is not a working day, so leave ends on the 14th in practice.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "adjusts the dates"
+        },
+        {
+          "text": "Clean the bathroom extractor fan.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "router-reset",
+      "owner": "The internet is down again. What did we do last time?",
+      "candidates": [
+        {
+          "text": "Last time the internet went down, unplugging the fibre box for 30 seconds and then the router fixed it.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the earlier fix"
+        },
+        {
+          "text": "The office VPN drops when the laptop sleeps.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different network problem"
+        },
+        {
+          "text": "The broadband provider's support line is open 8 to 20.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "the next step if the fix fails"
+        },
+        {
+          "text": "The router is white and sits on the hall shelf.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same device, unrelated"
+        },
+        {
+          "text": "Buy a birthday card.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "ambiguous-implication",
+      "owner": "Can I schedule the team offsite for the week of the 20th?",
+      "candidates": [
+        {
+          "text": "The office is closed the week of the 20th for floor renovation.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "rules out using the office that week; relevant by implication"
+        },
+        {
+          "text": "Half of the team is at the trade fair from the 21st to the 23rd.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "conflicts with the offsite week; relevant without naming the offsite"
+        },
+        {
+          "text": "The last offsite was at the lake lodge and everyone liked it.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "about offsites; helps plan"
+        },
+        {
+          "text": "The finance team's offsite is in March.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different team"
+        },
+        {
+          "text": "Desk booking app is down for maintenance on Sunday.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "ambiguous-pronoun",
+      "owner": "Is she still okay with Friday?",
+      "candidates": [
+        {
+          "text": "The owner's mentor agreed to meet on Friday at 10:00 to review the proposal.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "the likely 'she' and the Friday arrangement; relevant by context"
+        },
+        {
+          "text": "The quarterly report is due Friday.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "shares 'Friday' but is not about a person agreeing to it"
+        },
+        {
+          "text": "The owner's mentor is travelling the week after next.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same person, different week"
+        },
+        {
+          "text": "Friday is casual dress day at the office.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "shares a word only"
+        },
+        {
+          "text": "Top up the transit card.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "word-overlap-trap",
+      "owner": "How do I reset my password for the expense system?",
+      "candidates": [
+        {
+          "text": "The expense system uses single sign-on; password resets go through the company identity portal.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "how to reset"
+        },
+        {
+          "text": "The owner's home router admin password is on a sticker underneath it.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "shares 'password' only"
+        },
+        {
+          "text": "The expense system's mileage rate went up in April.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same system, unrelated"
+        },
+        {
+          "text": "Password resets on the identity portal need the owner's phone for the code.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "a step in the reset"
+        },
+        {
+          "text": "Water the balcony herbs.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "no-relevant",
+      "owner": "What's the capital of Australia?",
+      "candidates": [
+        {
+          "text": "The owner's cousin lives in Melbourne.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "shares Australia only; the question is general knowledge"
+        },
+        {
+          "text": "The owner visited Sydney in 2019 and loved the ferries.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "shares Australia only"
+        },
+        {
+          "text": "The owner's favourite atlas is on the top shelf.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "shares a geography theme only"
+        },
+        {
+          "text": "Remember to back up the photos.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        },
+        {
+          "text": "The owner prefers metric units.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "unrelated preference"
+        }
+      ]
+    },
+    {
+      "id": "same-entity-many-aspects",
+      "owner": "What colour did we decide on for the living room walls?",
+      "candidates": [
+        {
+          "text": "Decision: the living room walls will be painted 'sea mist' (pale green-grey), chosen on the 2nd.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the decision"
+        },
+        {
+          "text": "The living room sofa is being reupholstered in navy.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same room, different matter; may matter for colour but labelled not relevant"
+        },
+        {
+          "text": "The bedroom will be painted white.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different room"
+        },
+        {
+          "text": "The painter needs two days and can start on the 18th.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "the painting job for the walls"
+        },
+        {
+          "text": "Get new batteries for the smoke alarm.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "long-memory",
+      "owner": "Remind me of the steps to release the mobile app.",
+      "candidates": [
+        {
+          "text": "Mobile app release steps: bump the version, run the full test suite, build both stores' packages, upload to the beta track, wait 24 hours for crash reports, then promote to production. Never release on a Friday. Release notes go in the shared changelog doc before promotion. If the crash-free rate falls under 99.5 percent in beta, stop and file an incident.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the release steps, long note"
+        },
+        {
+          "text": "The web app deploys on every merge to main.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different app"
+        },
+        {
+          "text": "The mobile app's icon was redesigned in spring.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same app, unrelated"
+        },
+        {
+          "text": "App store review currently takes about two days.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "affects the release timeline"
+        },
+        {
+          "text": "The kitchen tap drips again.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "negated-memory",
+      "owner": "Should I invite the new neighbours to the barbecue?",
+      "candidates": [
+        {
+          "text": "The owner said they don't want to invite anyone they haven't met to the barbecue this year; it's family only.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "decides the question (a no)"
+        },
+        {
+          "text": "The neighbours at number 12 complained about smoke last summer.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "different neighbours, smoke complaint"
+        },
+        {
+          "text": "The barbecue grill needs a new gas bottle.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same event, unrelated"
+        },
+        {
+          "text": "The barbecue is on the 27th in the back garden.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the event itself"
+        },
+        {
+          "text": "Library card renewal online.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "quantity-question",
+      "owner": "How many people are coming to the workshop?",
+      "candidates": [
+        {
+          "text": "Workshop sign-ups: 23 confirmed, 4 on the waiting list, room holds 25.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "the count"
+        },
+        {
+          "text": "The webinar last month had 140 attendees.",
+          "relevant": false,
+          "kind": "near-miss-entity",
+          "why": "a different event"
+        },
+        {
+          "text": "The workshop's facilitator prefers a whiteboard to slides.",
+          "relevant": false,
+          "kind": "near-miss-aspect",
+          "why": "same event, unrelated"
+        },
+        {
+          "text": "Two of the confirmed workshop attendees said they may have to leave at lunch.",
+          "relevant": true,
+          "kind": "implied",
+          "why": "affects the count"
+        },
+        {
+          "text": "Order more sticky notes.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    },
+    {
+      "id": "filler-heavy",
+      "owner": "What did the electrician say about the fuse box?",
+      "candidates": [
+        {
+          "text": "The electrician said the fuse box is old and should be replaced within a year; quote 650.",
+          "relevant": true,
+          "kind": "relevant",
+          "why": "what the electrician said"
+        },
+        {
+          "text": "Note: buy milk.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        },
+        {
+          "text": "Note: dentist reminder card arrived.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        },
+        {
+          "text": "Note: the hallway light bulb blew.",
+          "relevant": false,
+          "kind": "tricky-distractor",
+          "why": "electrical but not about the fuse box or the electrician"
+        },
+        {
+          "text": "Note: council tax direct debit changed.",
+          "relevant": false,
+          "kind": "filler",
+          "why": "filler"
+        }
+      ]
+    }
+  ]
+}

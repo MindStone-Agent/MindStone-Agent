@@ -132,6 +132,15 @@ export class DecisionModelGate {
     throw new Error(`the decision model ${target.name} did not answer the probe: ${probe.error}`);
   }
 
+  /**
+   * Starts the model's validation (the probe, shared with any already in flight) without waiting for it: the
+   * recall check (#317 PR C) runs on the reply path and can't wait up to 120 s for a cold probe, so a turn that
+   * finds the model not yet validated asks nothing, and a later turn finds it validated. Never throws.
+   */
+  warm(target: DecisionModelTarget): void {
+    this.#validate(target).catch(() => undefined);
+  }
+
   /** Validates the model (once, until a failure), then runs the Definition. Usage is counted per request under the caller's purpose. */
   decide: DecisionCall = async (input) => {
     await this.#validate(input.target);

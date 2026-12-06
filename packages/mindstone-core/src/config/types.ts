@@ -75,6 +75,18 @@ export type MindStoneMemoryConfig = {
     enabled?: boolean;
   };
   /**
+   * The recall check (#317 PR C): before an owner's turn, the decision model (`routing.backgroundDecisionModel`)
+   * is asked of each auto-recalled memory whether it is relevant to the owner's message, one request per memory,
+   * and a certain no leaves it out of the prompt. Fails open (anything else keeps it) under a hard per-turn budget.
+   * Off unless `enabled` is true: opt-in and unmeasured until it passes the labelled probe set
+   * (scripts/probe-sets/recall-relevance.json). Turning it on needs the advanced-settings permission; off is free.
+   * The agent's own memory search tool is never filtered.
+   */
+  recallCheck?: {
+    /** On only when true. */
+    enabled?: boolean;
+  };
+  /**
    * Learning from conversations (#317 phase 2), with implicit learning on. After the owner's own unscoped pi-session turns,
    * `routing.backgroundDecisionModel` decides whether the turn holds a fact, preference, decision,
    * correction, lesson or open thread worth keeping; if so, the writer writes it as a memory file

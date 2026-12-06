@@ -13,6 +13,7 @@ import { rankMemoryHitsWithScri } from "./scri-ranking.js";
 import { logRecallUsage } from "./recall-usage.js";
 import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
 import { isLearnedMemoryId } from "./file-memory.js";
+import type { MemoryRecallCheck, RecallCheckSummary } from "./recall-check.js";
 
 export type MemoryRecallInput = {
   agentId: string;
@@ -28,6 +29,12 @@ export type MemoryRecallInput = {
   scope?: Record<string, string>;
   /** Not the owner's turn: the owner's chat transcripts are left out (#106 review). */
   excludeOwnerTranscripts?: boolean;
+  /**
+   * The recall check (#317 PR C), when on for this turn: asked of the memories about to be injected (after
+   * ranking, selection and the prompt budget); a candidate it drops is left out of the prompt. Absent: recall is
+   * exactly as before. A check that throws changes nothing (fail open).
+   */
+  check?: MemoryRecallCheck;
 };
 
 const DEFAULT_MAX_RESULTS = 8;
@@ -347,7 +354,24 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
     };
   }
 
-  const prompt = buildMemoryRecallPrompt(hits, maxPromptTokens);
+  let prompt = buildMemoryRecallPrompt(hits, maxPromptTokens);
+  // The recall check (#317 PR C): the memories about to be injected, each asked on its own; a certain no is left
+  // out. Fail open: no check, a check that throws, or no drops leave the prompt exactly as built above.
+  const checkRejected: Array<{ id: string; chunkId: string; reason: string }> = [];
+  let check: RecallCheckSummary | undefined;
+  if (input.check && prompt.hits.length > 0) {
+    try {
+      const checked = await input.check({ query, candidates: prompt.hits.map((hit) => ({ key: hit.chunkId, text: hit.text })) });
+      check = checked.summary;
+      if (checked.drop.size > 0) {
+        const kept = prompt.hits.filter((hit) => !checked.drop.has(hit.chunkId));
+        for (const hit of prompt.hits) if (checked.drop.has(hit.chunkId)) checkRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "not_relevant" });
+        prompt = kept.length ? buildMemoryRecallPrompt(kept, maxPromptTokens) : { text: undefined, tokens: 0, hits: [] };
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the recall check failed; recall is unfiltered this turn: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   // Usage instrumentation (#36): log every ranked candidate with its injected
   // flag. This is the AUTO path by definition (per-turn recall); logging is
   // NOT weighting and the logger is fail-open, so recall never breaks on it.
@@ -361,7 +385,8 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
       rawHitCount: rawHits.length,
       rankedHitCount: ranked.hits.length,
       selectedHitCount: prompt.hits.length,
-      rejected: [...scopeRejected, ...repeatRejected, ...ranked.rejected],
+      rejected: [...scopeRejected, ...repeatRejected, ...ranked.rejected, ...checkRejected],
     },
+    ...(check ? { check } : {}),
   };
 }

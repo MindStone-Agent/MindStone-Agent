@@ -79,6 +79,8 @@ export type MemoryRecallResult = {
     selectedHitCount: number;
     rejected: MemoryRecallRejectedHit[];
   };
+  /** The recall check's record for this turn (#317 PR C), when it ran: counts only, never a memory's text. */
+  check?: import("./recall-check.js").RecallCheckSummary;
 };
 
 export interface MemoryRecallProvider {

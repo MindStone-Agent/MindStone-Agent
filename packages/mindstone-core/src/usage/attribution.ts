@@ -33,6 +33,7 @@ export const USAGE_PURPOSES = [
   "memory_writer",
   "working_note_decision",
   "working_note_writer",
+  "recall_relevance",
   "vision_describe",
   "provider_test",
   "skill_builder",

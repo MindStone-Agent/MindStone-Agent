@@ -8,15 +8,25 @@
 //        --definition working-note --messages messages.json [--items items.json] [--per-message]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition learning --owner "..." --reply "..."
 //   node scripts/probe-decision.mjs --base ... --model ... --set scripts/probe-sets/learning.json [--reply-for <id>=<text>]
+//   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json
+//   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..."
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
 // kinds over and under, then the pass bar. --reply-for replaces one case's reply.
 //
+// --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
+// request with only the owner's message and that memory (as the gateway asks it), its answer, p and certainty, whether
+// it is kept (anything but a certain no), then KEEP precision and recall against gold, the relevant memories wrongly
+// dropped (the key safety number: 0 on tev1) and the distractors dropped, by kind, and the pass bar.
+//
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { readFileSync } from "node:fs";
 import {
   MEMORY_DECISION_DEFINITION,
+  RECALL_RELEVANCE_DEFINITION,
+  readRecallRelevance,
+  recallRelevanceState,
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
   runDecision,
@@ -33,6 +43,40 @@ const base = arg("base", "http://127.0.0.1:11434");
 const model = arg("model");
 const which = arg("definition", "working-note");
 if (!model) throw new Error("--model is required");
+
+if (arg("set") && which === "recall-relevance") {
+  const { scoreRecallCase, recallTotals, recallPassBar } = await import("./probe-score.mjs");
+  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const def = RECALL_RELEVANCE_DEFINITION;
+  const results = [];
+  for (const c of set.cases) {
+    const answers = [];
+    const lines = [];
+    for (const candidate of c.candidates) {
+      try {
+        const r = await runDecision({ definition: def, state: recallRelevanceState(c.owner, candidate.text), model, baseUrl: base, timeoutMs: 120_000 });
+        const a = r.answers.relevant;
+        const reading = readRecallRelevance(r);
+        answers.push(reading);
+        lines.push(`  ${reading === "not_relevant" ? "DROP" : "keep"} gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${JSON.stringify(a.value)}${a.certain ? "" : "?"} p=${a.probability.toFixed(3)} ${reading}${candidate.relevant && reading === "not_relevant" ? "  <-- WRONGLY DROPPED" : ""}`);
+      } catch (error) {
+        answers.push("error");
+        lines.push(`  ERROR gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${error.message}`);
+      }
+    }
+    const score = scoreRecallCase(c, answers);
+    results.push(score);
+    console.log(`${score.pass ? "PASS" : "FAIL"} ${c.id}: ${score.wronglyDropped.length} relevant wrongly dropped, ${score.errors.length} errors\n${lines.join("\n")}`);
+  }
+  const t = recallTotals(results);
+  const pct = (x) => `${(x * 100).toFixed(1)}%`;
+  console.log(`\nsummary (${model}, ${def.name} v${def.version} ${def.hash.slice(0, 12)}, not calibrated): ${results.filter((r) => r.pass).length}/${results.length} cases pass; ${t.candidates} candidates`);
+  console.log(`  KEEP precision ${pct(t.keepPrecision)}, KEEP recall ${pct(t.keepRecall)}; relevant wrongly dropped ${t.wronglyDropped} of ${t.relevant}; distractors dropped ${t.distractorsDropped} of ${t.distractors}; uncertain ${t.uncertain}; errors ${t.errors}`);
+  for (const [kind, k] of Object.entries(t.byKind)) console.log(`  ${kind.padEnd(18)} ${k.n} candidates, dropped ${k.dropped}, uncertain ${k.uncertain}`);
+  const bar = recallPassBar(t);
+  for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+  process.exit(bar.every((b) => b.ok) ? 0 : 1);
+}
 
 if (arg("set")) {
   const { scoreCase, passBar } = await import("./probe-score.mjs");
@@ -90,8 +134,12 @@ if (which === "working-note") {
   if (!state) throw new Error("the turn does not fit the protocol's limits");
   definition = MEMORY_DECISION_DEFINITION;
   derive = (run) => memoryDecisionFromRun(run, { ownerMessageId: "msg-0" });
+} else if (which === "recall-relevance") {
+  state = recallRelevanceState(arg("owner", ""), arg("memory", ""));
+  definition = RECALL_RELEVANCE_DEFINITION;
+  derive = (run) => ({ reading: readRecallRelevance(run), kept: readRecallRelevance(run) !== "not_relevant" });
 } else {
-  throw new Error("--definition is working-note or learning");
+  throw new Error("--definition is working-note, learning or recall-relevance");
 }
 
 if (which === "working-note" && args.includes("--per-message")) {
