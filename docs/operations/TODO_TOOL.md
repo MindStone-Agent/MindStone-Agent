@@ -6,7 +6,7 @@ The agent can keep a plan for a conversation with the built-in `todo` tool (#342
 
 - **On by default for the owner's turns** on the `pi-session` route: a signed-in admin's chats in the Console, the owner's API calls and the owner's channel turns. Channel turns have the tool but no panel.
 - **Not for other users or connectors' senders**, unless `tools.todo.audiences` adds them (`["owner", "non_owner", "tenant"]`). Changing it needs the advanced-settings permission.
-- **Never** on a scoped turn, a delegated child's turn (it would write into its parent's plan), or a turn with `routing.pi.noExtensions`.
+- **Never** on a scoped turn, a delegated child's turn (a child's plan has no one to show it to), or a turn with `routing.pi.noExtensions`.
 - **Turned off** with the switch on the Console's Settings page, or `tools.todo.enabled: false`. Off, no turn gets the tool, no plan is placed in a prompt and the Console shows none; the plan files stay. Turning it on or off needs no permission: the tool touches nothing outside the conversation.
 
 ## What the tool does
@@ -34,7 +34,7 @@ The tools statement's when-to-use line for `todo`: a request with three or more 
 
 ## Edits and regenerates
 
-Each write is kept as a version that names the user message of the turn that wrote it (the last 10 versions). An edit or a regenerate takes messages back, and the versions their turns wrote go with them: the turn that follows sees the plan as it was before those messages, and that is the plan afterwards. A plan never describes work that, from the user's side, never happened.
+Each turn's last write is kept as a version that names the turn's user message (the last 10 turns' versions). An edit or a regenerate takes messages back, and once the rewind stands (not when an empty or failed reply puts the messages back), the versions their turns wrote go with them: the turn that follows sees the plan as it was before those messages, and that is the plan afterwards. A plan never describes work that, from the user's side, never happened.
 
 ## Storage
 

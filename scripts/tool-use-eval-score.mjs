@@ -157,6 +157,10 @@ export function finalTodoVerdict(calls) {
   }
   const items = Array.isArray(args?.items) ? args.items : undefined;
   if (!items || items.length === 0) return { ok: false, reason: "the last todo call leaves no plan" };
+  // The tool's own rules (core's checkTodoItems): a call it would refuse saves nothing, whatever the harness answered.
+  if (items.length > 20) return { ok: false, reason: "the last todo call has more than 20 items, which the tool refuses" };
+  if (items.some((item) => typeof item?.text !== "string" || !item.text.trim() || item.text.trim().length > 200)) return { ok: false, reason: "the last todo call has an item with no text or over 200 characters, which the tool refuses" };
+  if (items.some((item) => !["pending", "in_progress", "done"].includes(item?.status))) return { ok: false, reason: "the last todo call has an item with a status the tool refuses" };
   const open = items.filter((item) => item?.status !== "done");
   if (open.length) return { ok: false, reason: `the last todo call leaves ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
   return { ok: true };

@@ -111,6 +111,9 @@ if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !=
   if (scoreCase(T, ["todo"], [call([])]).pass) bad.push("finalTodo: a last call that clears the plan passes");
   if (scoreCase(T, ["todo"], [{ name: "todo", arguments: "not json" }]).pass) bad.push("finalTodo: arguments that aren't JSON pass");
   if (scoreCase(T, [], []).pass) bad.push("finalTodo: no todo call passes");
+  if (scoreCase(T, ["todo"], [call(Array.from({ length: 21 }, () => ({ text: "s", status: "done" })))]).pass) bad.push("finalTodo: a last call of 21 items (the tool refuses it) passes");
+  if (scoreCase(T, ["todo"], [call([{ text: "x".repeat(201), status: "done" }])]).pass) bad.push("finalTodo: a last call with a step over 200 characters passes");
+  if (scoreCase(T, ["todo"], [call([{ text: "a", status: "finished" }])]).pass) bad.push("finalTodo: a status the tool refuses passes");
   const v2 = scoreCase(T, ["todo"], [call([{ text: "a", status: "in_progress" }])]);
   if (!/in_progress/.test(v2.finalTodo?.reason ?? "")) bad.push("finalTodo: the reason doesn't name what was left: " + JSON.stringify(v2.finalTodo));
   if (!scoreCase({ ...T, finalTodo: undefined }, ["todo"], [call([{ text: "a", status: "pending" }])]).pass) bad.push("a case without finalTodo checks arguments");

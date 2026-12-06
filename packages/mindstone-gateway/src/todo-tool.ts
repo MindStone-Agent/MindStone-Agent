@@ -4,7 +4,7 @@
  *
  * Enforced here, in code, whatever the model is told:
  * - Offered on the pi-session route only, never with routing.pi.noExtensions, never on a scoped turn, never
- *   on a delegated child's turn (it would write into its parent's plan), and only to `tools.todo.audiences`
+ *   on a delegated child's turn (its level doesn't carry its parent's, and a child's plan has no one to show it to), and only to `tools.todo.audiences`
  *   (the owner by default). `tools.todo.enabled` false takes it away.
  * - Each call replaces the whole list (at most TODO_MAX_ITEMS items of TODO_ITEM_MAX_CHARS); text is one line,
  *   secrets redacted, and with data classification on, what the detectors find is masked. The same masking is

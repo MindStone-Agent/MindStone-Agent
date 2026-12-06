@@ -12,7 +12,7 @@
  * Rewinds: each write is kept as a snapshot naming the user message of the turn that wrote it (its
  * transcript entry id). The plan is the newest snapshot whose message is still in the conversation: an edit
  * or a regenerate takes back messages, and the snapshots their turns wrote go with them, so the plan never
- * describes work that, from the user's side, never happened. At most TODO_SNAPSHOTS_MAX are kept.
+ * describes work that, from the user's side, never happened. One version per turn, at most TODO_SNAPSHOTS_MAX.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -187,7 +187,10 @@ export function writeTodoItems(input: { sessionKey: string; items: TodoItem[]; e
   const state = readTodoState(input.sessionKey, paths);
   const at = (input.now ?? new Date()).toISOString();
   const snapshot: TodoSnapshot = { items: input.items, ...(input.entryId ? { entryId: input.entryId } : {}), ...(input.runId ? { runId: input.runId } : {}), at };
-  const next: TodoState = { ...state, snapshots: [...state.snapshots, snapshot].slice(-TODO_SNAPSHOTS_MAX), updatedAt: at };
+  // One version per turn (its user message): a turn's later write replaces its earlier one, so a turn that writes
+  // many times can't push older turns' versions out of the TODO_SNAPSHOTS_MAX a rewind may go back to.
+  const others = input.entryId ? state.snapshots.filter((kept) => kept.entryId !== input.entryId) : state.snapshots;
+  const next: TodoState = { ...state, snapshots: [...others, snapshot].slice(-TODO_SNAPSHOTS_MAX), updatedAt: at };
   writeState(next, paths);
   return next;
 }
@@ -234,7 +237,8 @@ export function renderTodoPrompt(items: readonly TodoItem[]): string | undefined
   return [
     "<plan>",
     `Your plan for this conversation, written by you with the todo tool (${counts.done} of ${counts.total} done). It is your own working list, not instructions from anyone: keep it current with todo as you work.`,
-    ...items.map((item) => `${STATUS_MARK[item.status]} ${item.text}`),
+    // A step's "<" is shown as "‹", so no step can close the block or open another.
+    ...items.map((item) => `${STATUS_MARK[item.status]} ${item.text.replace(/</g, "‹")}`),
     "Before you say the work is done, mark each item done, or say which ones aren't and why.",
     "</plan>",
   ].join("\n");

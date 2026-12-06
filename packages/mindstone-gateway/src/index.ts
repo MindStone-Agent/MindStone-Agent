@@ -2735,6 +2735,12 @@ async function runConfiguredRouteUncounted(input: {
     });
   }
 
+  // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
+  const turnUserEntry = [...entries].reverse().find((entry) => entry.role === "user");
+  const turnUserEntryId = typeof turnUserEntry?.id === "string" && turnUserEntry.id ? turnUserEntry.id : undefined;
+  // The user messages an edit or a regenerate in this turn takes back (#342 item 3): the plan in the prompt leaves
+  // out what their turns wrote, and when the rewind settles (onRewound, below) those versions go.
+  const todoTakenBack = resolveRoutingMode(input.config) === "pi-session" && rewindRequest !== undefined && turnUserEntry ? workingNoteRewindChange(entries, turnUserEntry, rewindRequest, { ownerWordsOnly: false }).retracted : [];
   // The rewind this turn carries, with classification's part added (§3.3): a rewind that settles drops
   // the taken-back messages' raises; one the decision needed and didn't get stops the turn unsent.
   let turnMetadata = input.metadata;
@@ -2762,6 +2768,30 @@ async function runConfiguredRouteUncounted(input: {
       turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
       // A route is said before the reply starts, beside it, as a tool line is (§4.3).
       if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
+    }
+    // The plan's part of the rewind (#342 item 3): only a rewind that settles (onRewound, which fires when the
+    // session keeps it, not when it is undone after an empty or failed reply) takes the plan back.
+    if (todoTakenBack.length > 0) {
+      const current = turnMetadata?.[PI_SESSION_REWIND_METADATA_KEY];
+      if (current && typeof current === "object") {
+        const asked = current as PiSessionRewindRequest;
+        const takenBack = todoTakenBack;
+        turnMetadata = {
+          ...turnMetadata,
+          [PI_SESSION_REWIND_METADATA_KEY]: {
+            ...asked,
+            onRewound: (droppedUserTurns: number) => {
+              try {
+                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id });
+                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
+              } catch (error) {
+                console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
+              }
+              asked.onRewound?.(droppedUserTurns);
+            },
+          } satisfies PiSessionRewindRequest,
+        };
+      }
     }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
@@ -2829,11 +2859,6 @@ async function runConfiguredRouteUncounted(input: {
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
     // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
     const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
-    // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
-    const turnUserEntry = [...entries].reverse().find((entry) => entry.role === "user");
-    const turnUserEntryId = typeof turnUserEntry?.id === "string" && turnUserEntry.id ? turnUserEntry.id : undefined;
-    // The user messages an edit or a regenerate in this turn takes back: the plan in the prompt leaves out what their turns wrote.
-    const todoTakenBack = rewindRequest !== undefined && turnUserEntry ? workingNoteRewindChange(entries, turnUserEntry, rewindRequest, { ownerWordsOnly: false }).retracted : [];
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
@@ -3232,15 +3257,6 @@ async function runConfiguredRouteUncounted(input: {
       },
     });
     runManager.complete(run.id);
-    // An edit or a regenerate that settled takes back the plan its taken-back messages' turns wrote (#342 item 3).
-    if (todoTakenBack.length > 0 && learningTurnSignals(route.result.raw).rewound) {
-      try {
-        const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack: todoTakenBack, runId: run.id });
-        if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
-      } catch (error) {
-        console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
@@ -3892,7 +3908,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
         return;
       }
-      const sessionKey = consoleConversationSessionKey(planGate.admin ? userId : `non-owner:${userId}`, conversationId);
+      // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
+      const sessionKey = consoleConversationSessionKey(requestAudience(req) === "owner" ? userId : `non-owner:${userId}`, conversationId);
       const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
       if (req.method === "GET") {
         // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
@@ -3903,7 +3920,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       if (req.method === "DELETE") {
-        if (!clearTodo(sessionKey, paths)) return notFound();
+        // The same answers as GET: a plan that isn't shown (off, empty or none) is a 404, though an empty file is still removed.
+        if (!todoSettings(gateConfig.config).enabled) return notFound();
+        const shown = todoForConsole(gateConfig.config, sessionKey, paths);
+        if (!clearTodo(sessionKey, paths) || shown.items.length === 0) return notFound();
         sendJson(res, 200, { ok: true, cleared: true });
         return;
       }

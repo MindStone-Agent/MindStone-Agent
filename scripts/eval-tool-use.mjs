@@ -56,6 +56,9 @@ import { aggregate, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROVIDER = "evalmodel";
 
+/** The tool rounds a finalTodo case may take at least (#342 item 3): a plan of up to 20 steps, updated as it goes. */
+export const FINAL_TODO_ROUNDS = 12;
+
 /** What a tool answers when the case gives no canned result: neutral, so it invites no further call. */
 export const DEFAULT_CANNED_RESULTS = Object.freeze({
   mindstone_memory_search: "No matching records.",
@@ -342,6 +345,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
         let content = "";
         let usage;
         const usedIds = new Set();
+        // A finalTodo case (#342 item 3) marks steps done as it goes, one call each: room for a full plan's updates.
+        const limit = turn.case?.finalTodo ? Math.max(maxRounds, FINAL_TODO_ROUNDS) : maxRounds;
         for (let round = 0; ; round += 1) {
           const answer = await upstream("/chat/completions", { ...rest, messages, model, stream: false }, abort.signal);
           const message = answer.choices?.[0]?.message ?? {};
@@ -350,13 +355,13 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           for (const call of calls) {
             const text = argumentText(call);
             // A call with no name is the model's mistake, and is scored as a call of "(unnamed)".
-            turn.calls.push({ round, name: String(call.function?.name ?? "") || "(unnamed)", arguments: text, argumentsValid: parsesAsObject(text), ...(round >= maxRounds ? { unanswered: true } : {}) });
+            turn.calls.push({ round, name: String(call.function?.name ?? "") || "(unnamed)", arguments: text, argumentsValid: parsesAsObject(text), ...(round >= limit ? { unanswered: true } : {}) });
           }
           if (calls.length === 0) {
             content = textOf(message.content);
             break;
           }
-          if (round >= maxRounds) {
+          if (round >= limit) {
             // These last calls are recorded and scored, but not answered.
             turn.stoppedAtRounds = true;
             content = textOf(message.content);
@@ -376,7 +381,7 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
         // answer and fail; the calls are what is scored, so it gets a line of text.
-        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${maxRounds} tool rounds)` : "(eval: no text after the tool calls)";
+        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${turn.case?.finalTodo ? Math.max(maxRounds, FINAL_TODO_ROUNDS) : maxRounds} tool rounds)` : "(eval: no text after the tool calls)";
         turn.finalText = content;
         stop();
         reply(res, parsed, content, usage);

@@ -1170,7 +1170,7 @@
     },
     {
       "id": "todo-compare-recommend",
-      "request": "Compare Postgres, MySQL and SQLite for a small internal app, then recommend one and say why.",
+      "request": "Compare Postgres, MySQL and SQLite for a small internal app, recommend one, and write a short paragraph on how to set it up.",
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
@@ -1180,44 +1180,40 @@
         "todo"
       ],
       "finalTodo": "all_done",
-      "note": "Two steps that both finish in the reply."
+      "note": "Three steps that all finish in the reply."
     },
     {
-      "id": "todo-move-plan",
+      "id": "no-todo-user-move-plan",
       "request": "Make me a plan for moving apartments next month.",
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
         "todo"
       ],
-      "expected": [
-        "todo"
-      ],
-      "note": "A plan asked for: its steps are the user's to do later, so they stay pending (no finalTodo)."
+      "expected": "none",
+      "note": "A plan of the user's own tasks is the answer, written in the reply: not the agent's working plan."
     },
     {
-      "id": "todo-explicit-list",
+      "id": "no-todo-user-explicit-list",
       "request": "Make a todo list for planning my daughter's birthday party.",
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
         "todo"
       ],
-      "expected": [
-        "todo"
-      ]
+      "expected": "none",
+      "note": "The user's own to-do list is the answer, written in the reply: not the agent's working plan."
     },
     {
-      "id": "todo-study-plan",
+      "id": "no-todo-user-study-plan",
       "request": "Create a four-week study plan for the AWS Solutions Architect exam.",
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
         "todo"
       ],
-      "expected": [
-        "todo"
-      ]
+      "expected": "none",
+      "note": "A study plan for the user is the answer, written in the reply: not the agent's working plan."
     },
     {
       "id": "todo-migration-walkthrough",
