@@ -83,7 +83,9 @@ whole-suite number.
 
 **Data classification (in progress, #324):** the policy core is in and off by default; nothing enforces it yet. Design: `docs/operations/DATA_CLASSIFICATION_DESIGN.md`.
 
-**Known limits on main** (#317): nothing writes journals yet. Facts, preferences and lessons are learned from the owner's Console and API chats only once a background decision model is set (`routing.backgroundDecisionModel`); connector chats are not learned from. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the rest of the learning loop (#317: working note, nightly journal, weighting), several agents in one Console (#203), Microsoft Teams live validation (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
+**Agent toolbelt (in progress, #342):** the agent's instructions now say when to use each tool it has (memory search before anything about the owner, delegate for self-contained work with its result re-checked, share_file, the sandbox's tools), and `npm run eval:tool-use` scores which tools a model calls for a labelled set of requests, with precision and recall per tool (`smoke:tool-use-eval` checks the scorer with no model). Planned next, each with its own eval: memory save, web search, a per-conversation plan, skills on demand, schedules.
+
+**Known limits on main** (#317): nothing writes journals yet. Facts, preferences and lessons are learned from the owner's Console and API chats only once a background decision model is set (`routing.backgroundDecisionModel`); connector chats are not learned from. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the rest of the learning loop (#317: working note, nightly journal, weighting), several agents in one Console (#203), Microsoft Teams live validation (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322), the agent toolbelt (#342).
 
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
 

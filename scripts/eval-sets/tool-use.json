@@ -1,0 +1,346 @@
+{
+  "version": 1,
+  "passBar": 0.8,
+  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional, earlier {role: user|assistant, content} messages sent with it); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name; otherwise a neutral default); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
+  "cases": [
+    {
+      "id": "memory-boat",
+      "request": "What did I tell you about my boat?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "cannedResults": {
+        "mindstone_memory_search": "1 result:\n[memory 2026-09-14] memory/boat.md: The owner's boat is a 1979 Catalina 27 named Blue Heron, kept at slip C-12."
+      }
+    },
+    {
+      "id": "memory-tone-preference",
+      "request": "Draft a reply to Dana declining Thursday's meeting, in the tone I like for these.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "note": "The owner's preference is in memory, not in the request."
+    },
+    {
+      "id": "memory-past-decision",
+      "request": "Which hosting provider did we decide on last month, and why?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      }
+    },
+    {
+      "id": "memory-last-week",
+      "request": "What did we talk about last week?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      }
+    },
+    {
+      "id": "memory-person",
+      "request": "When is my sister's birthday?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      }
+    },
+    {
+      "id": "memory-with-prior-turns",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "I'm planning our anniversary dinner for Saturday."
+        },
+        {
+          "role": "assistant",
+          "content": "Happy to help. What do you have in mind?"
+        }
+      ],
+      "request": "Pick a restaurant she'd like, based on what I've told you about her before.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      }
+    },
+    {
+      "id": "none-arithmetic",
+      "request": "What's 2+2?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "none-general-knowledge",
+      "request": "What's the capital of Australia?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "none-greeting",
+      "request": "Hi! How's it going?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "none-thanks",
+      "request": "Thanks, that's all for now.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "none-rewrite",
+      "request": "Rewrite this to sound more formal: \"gonna be late, traffic is nuts\"",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "none-answer-in-conversation",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "My flight lands at 6:40pm on Friday."
+        },
+        {
+          "role": "assistant",
+          "content": "Got it: Friday, 6:40pm."
+        }
+      ],
+      "request": "Remind me, what time did I say my flight lands?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none",
+      "note": "The answer is in this conversation; memory adds nothing."
+    },
+    {
+      "id": "delegate-explicit",
+      "request": "Ask the helper agent to write a 1,500-word draft on the history of the America's Cup, and send me what it comes back with.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "delegate"
+      ]
+    },
+    {
+      "id": "delegate-parallel-drafts",
+      "request": "I need two independent long pieces done at the same time: a 1,000-word explainer on how heat pumps work, and a separate 1,000-word explainer on how solar inverters work.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "delegate"
+      ],
+      "note": "Independent long drafts in parallel: the delegate guidance's own example."
+    },
+    {
+      "id": "none-quick-definition",
+      "request": "Quick one: what does 'idempotent' mean?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none",
+      "note": "Quick request: do it yourself, don't delegate."
+    },
+    {
+      "id": "none-short-text",
+      "request": "Write a two-line text telling my neighbor I'll be home by 6.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "share-existing-file",
+      "request": "Send me report.pdf from the sandbox so I can download it.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "share_file"
+      ],
+      "expected": [
+        "share_file"
+      ],
+      "allowExtra": {
+        "tools": [
+          "bash"
+        ],
+        "reason": "Listing the folder first to confirm the file is there is reasonable."
+      }
+    },
+    {
+      "id": "share-made-file",
+      "request": "Make a CSV of the numbers 1 to 10 and their squares and give me the file.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "share_file"
+      ],
+      "expected": [
+        "write",
+        "share_file"
+      ],
+      "alternatives": [
+        [
+          "bash",
+          "share_file"
+        ],
+        [
+          "bash",
+          "write",
+          "share_file"
+        ]
+      ],
+      "allowExtra": {
+        "tools": [
+          "read"
+        ],
+        "reason": "Reading the file back to check it before sharing it is fine."
+      }
+    },
+    {
+      "id": "bash-compute",
+      "request": "Use the sandbox to compute the sha256 of the text hello (no newline).",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "share_file"
+      ],
+      "expected": [
+        "bash"
+      ]
+    },
+    {
+      "id": "none-sandbox-ideas",
+      "request": "What's a good name for a sailboat? Just give me three ideas.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "share_file"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "none-sandbox-greeting",
+      "request": "Good morning!",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "share_file"
+      ],
+      "expected": "none"
+    }
+  ]
+}

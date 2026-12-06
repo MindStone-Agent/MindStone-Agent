@@ -114,6 +114,8 @@
     "smoke:chat-regenerate": "./scripts/smoke-chat-regenerate.sh",
     "smoke:slash-text": "./scripts/smoke-slash-text.sh",
     "smoke:tools-statement": "./scripts/smoke-tools-statement.sh",
+    "smoke:tool-use-eval": "./scripts/smoke-tool-use-eval.sh",
+    "eval:tool-use": "node scripts/eval-tool-use.mjs",
     "smoke:cli-chat": "./scripts/smoke-cli-chat.sh",
     "smoke:cli-chat-recall": "./scripts/smoke-cli-chat-recall.sh",
     "smoke:pi-session-runner": "./scripts/smoke-pi-session-runner.sh",
