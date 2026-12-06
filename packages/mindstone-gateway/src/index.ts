@@ -55,6 +55,7 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -71,11 +72,32 @@ import {
   ClassificationModelCheckError,
   dropConversationRaise,
   handoffLevelFor,
+  withClassificationScope,
+  withClassificationExempt,
+  isClassificationRefusal,
+  classificationPiResourceOverrides,
+  setClassificationConfigSource,
+  backgroundClassification,
+  raiseConversationLevel,
+  readConversationSidecar,
+  sidecarLevel,
+  maxLevel,
+  recordContentLevels,
+  lookupContentLevel,
+  buildTurnLedger,
+  preflightTurn,
+  detectClassified,
+  maskDetectorHits,
+  policyDetectorOptions,
+  appendClassificationEvent,
+  conversationHmac,
+  type ClassificationCallScope,
+  type PolicyTicket,
   CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
   type PreflightOutcome,
   type TurnClassification,
 } from "@mindstone-agent/core";
-import { pickedLevel, resetClassificationSession, rewindHashes, routeTargetFits, withoutClientClassification } from "./classification-gate.js";
+import { classifyBrief, pickedLevel, resetClassificationSession, rewindHashes, routeTargetFits, titleWithoutModel, withoutClientClassification } from "./classification-gate.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
@@ -1004,6 +1026,8 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
       builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
       // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
@@ -1190,6 +1214,14 @@ export function piSessionRunnerOptions(
     // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
     trustProjectResources: false,
   };
+  // Data classification on (#324 PR 3, §3.1): no turn loads Pi's discovered extensions (arbitrary code
+  // with network and model access) or context files (AGENTS.md and the like, unlabelled system prompt).
+  // MindStone's own extension factories still load.
+  if (classificationPolicyFor(config).enabled) {
+    options.noDiscoveredExtensions = true;
+    options.additionalExtensionPaths = [];
+    options.noContextFiles = true;
+  }
   // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
   const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
   if (sandbox) options.builtinTools = [];
@@ -1450,7 +1482,7 @@ function openAiUsage(usage: unknown): Record<string, number> | undefined {
   return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: count(record.totalTokens) || prompt + completion };
 }
 
-async function conversationTitle(config: MindStoneConfig | undefined, agentId: string, source: string): Promise<{ title: string; usage?: unknown }> {
+async function conversationTitle(config: MindStoneConfig | undefined, agentId: string, source: string, modelId?: string): Promise<{ title: string; usage?: unknown }> {
   const mode = resolveRoutingMode(config);
   if (mode === "mock") {
     // Smoke tests: a fixed shape from the text, so a test can tell it from a routed reply.
@@ -1459,7 +1491,8 @@ async function conversationTitle(config: MindStoneConfig | undefined, agentId: s
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
   const answer = await withUsagePurpose("title", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
-    modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
+    // A classification route names the cleared model (#324 PR 3); otherwise the agent's.
+    modelId: modelId ?? resolveAgentModelId({ config, agentId, requested: undefined }),
     system: TITLE_INSTRUCTION,
     user: source,
     maxTokens: TITLE_MAX_TOKENS,
@@ -1521,7 +1554,7 @@ export function summarySourceText(messages: unknown[], options: { includeSystem?
   return dropped > 0 ? `(the ${dropped} oldest entr${dropped === 1 ? "y was" : "ies were"} left out for length)\n\n${body}` : body;
 }
 
-async function conversationSummary(config: MindStoneConfig | undefined, agentId: string, source: string, maxTokens: number, signal?: AbortSignal): Promise<{ text: string; usage?: unknown }> {
+async function conversationSummary(config: MindStoneConfig | undefined, agentId: string, source: string, maxTokens: number, signal?: AbortSignal, modelId?: string): Promise<{ text: string; usage?: unknown }> {
   const mode = resolveRoutingMode(config);
   if (mode === "mock") {
     // Smoke tests: a fixed shape, so a test can tell it from a routed reply.
@@ -1530,7 +1563,8 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
   const answer = await withUsagePurpose("summary", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
-    modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
+    // A classification route names the cleared model (#324 PR 3); otherwise the agent's.
+    modelId: modelId ?? resolveAgentModelId({ config, agentId, requested: undefined }),
     system: SUMMARY_INSTRUCTION,
     user: source,
     maxTokens,
@@ -2513,6 +2547,7 @@ function refuseClassifiedTurn(params: {
 }): { routed: true; status: number; body: unknown } {
   const { input, classified, outcome } = params;
   recordTurnClassification({ classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}), ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+  recordClassifiedContent(classified, params.entries, params.source);
   const field = classificationResponseField(outcome);
   const entry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
@@ -2529,6 +2564,61 @@ function refuseClassifiedTurn(params: {
     status: 200,
     body: { ok: true, ...(params.runId ? { runId: params.runId } : {}), provider: params.provider, model: outcome.requestedModel, classification: field, entry },
   };
+}
+
+/**
+ * Remembers the levels of a classified turn's labelled text by hash, for its user (#324 PR 3, M6/M7):
+ * a title or summary request that resends these messages under another session key is judged at the
+ * level they were stored at. Never fails the turn.
+ */
+function recordClassifiedContent(classified: TurnClassification, entries: readonly TranscriptEntry[], source: TranscriptEntry["source"], extra: readonly { text: string; level: string }[] = []): void {
+  try {
+    const policy = classified.loaded.policy;
+    const items = [
+      ...entries.filter((entry) => entry.role !== "event" && entry.classification && typeof entry.text === "string" && entry.text.trim()).map((entry) => ({ hash: conversationTextHash(entry.text!), level: entry.classification!.level })),
+      ...extra.filter((item) => item.text.trim()).map((item) => ({ hash: conversationTextHash(item.text), level: item.level })),
+    ];
+    recordContentLevels(policy, source?.senderId ?? "owner", items);
+  } catch (error) {
+    console.warn(`[mindstone] the classified content index could not be updated: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** A title or summary classification routed or refused (#324 PR 3, M6/M7): one leak-monitoring event. */
+function recordBriefRefusal(classified: { outcome: PreflightOutcome }, sessionKey: string, purpose: "title" | "summary", audience: RouteAudience, userKey: string): void {
+  const outcome = classified.outcome;
+  if (outcome.outcome === "allow") return;
+  try {
+    appendClassificationEvent({
+      flow: "model_call",
+      outcome: outcome.outcome,
+      level: outcome.level,
+      reasons: [...outcome.reasons],
+      labelSources: ["inherited"],
+      destination: { kind: "model", id: outcome.outcome === "refuse" ? outcome.requestedModel : outcome.model },
+      ...(outcome.outcome === "route" ? { requestedModel: outcome.requestedModel } : {}),
+      purpose,
+      actor: { audience, agentId: "default", surface: "openai", senderId: userKey },
+      conversation: conversationHmac(sessionKey),
+      ruleId: outcome.ruleId,
+    });
+  } catch (error) {
+    console.warn(`[mindstone] a classification event could not be written: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** The ticket a preflight outcome carries (none for a refusal). */
+function ticketOfOutcome(outcome: PreflightOutcome): PolicyTicket | undefined {
+  return outcome.outcome === "refuse" ? undefined : outcome.ticket;
+}
+
+/**
+ * A data-classification problem as the admin API shows it (#324): core quotes the offending value
+ * ("…, got <value>"), which may be one the config masks (a misplaced secret), so that part is left out,
+ * and anything else that reads like a credential is masked.
+ */
+function classificationIssueText(issue: string): string {
+  return maskInlineSecrets(issue.replace(/([,;] got )[\s\S]*?(?=\. Fix: |$)/, "$1a value that isn't shown"));
 }
 
 /** True for a route result that data classification refused (the entry is the gateway's notice, not a reply). */
@@ -2741,6 +2831,27 @@ async function runConfiguredRouteUncounted(input: {
   // The user messages an edit or a regenerate in this turn takes back (#342 item 3): the plan in the prompt leaves
   // out what their turns wrote, and when the rewind settles (onRewound, below) those versions go.
   const todoTakenBack = resolveRoutingMode(input.config) === "pi-session" && rewindRequest !== undefined && turnUserEntry ? workingNoteRewindChange(entries, turnUserEntry, rewindRequest, { ownerWordsOnly: false }).retracted : [];
+  // The scope every model call of this turn runs in (#324 PR 3, §3.1): the ticket preflight minted and
+  // the turn's level, read again on each call (a concurrent turn may raise the conversation). The guarded
+  // Pi runtime checks each call's actual model against it; it closes when the turn ends, so a call made
+  // after that (a cache-warming timer) has no ticket.
+  const callScope: ClassificationCallScope | undefined = classified
+    ? {
+        loaded: classification,
+        ...(ticketOfOutcome(classified.outcome) ? { ticket: ticketOfOutcome(classified.outcome) } : {}),
+        level: () => {
+          // A turn cleared only by its rewind runs once the session has moved (or not at all): the
+          // taken-back messages' raises, not yet dropped (that happens as the rewind settles), don't count.
+          const takenBack = classified.rewindRequired ? rewindHashes(rewindRequest) : undefined;
+          const now = classified.history === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey), takenBack) : undefined;
+          return maxLevel(classification.policy.order, [classified.ledger.level, ...(now ? [now.level] : [])], classification.policy.defaultLevel);
+        },
+        reasons: classified.ledger.reasons,
+        purpose: "chat_reply",
+        sessionKey: input.sessionKey,
+      }
+    : undefined;
+  const inCallScope = <T,>(fn: () => T): T => (callScope ? withClassificationScope(callScope, fn) : fn());
   // The rewind this turn carries, with classification's part added (§3.3): a rewind that settles drops
   // the taken-back messages' raises; one the decision needed and didn't get stops the turn unsent.
   let turnMetadata = input.metadata;
@@ -2916,7 +3027,7 @@ async function runConfiguredRouteUncounted(input: {
         appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
       }),
     ];
-    const { route, streamEvents } = await runGatewayRunner({
+    const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
       streamOptions,
       onReplyStream: input.onReplyStream,
@@ -2988,7 +3099,7 @@ async function runConfiguredRouteUncounted(input: {
           metadata: input.metadata,
         },
       },
-    });
+    }));
 
     // A model that finished and returned nothing gave no answer (#260): a failed turn, as when its call
     // failed (#147), so nothing empty is stored. The Pi session decides for itself (it knows a turn
@@ -3069,14 +3180,15 @@ async function runConfiguredRouteUncounted(input: {
         metadata: route.promptWindow.pruneEvent,
       });
     }
-    if (route.promptWindow.autoCompactEvent) {
-      await appendAutoCompactTranscriptEvent({
+    const autoCompactEvent = route.promptWindow.autoCompactEvent;
+    if (autoCompactEvent) {
+      await inCallScope(() => appendAutoCompactTranscriptEvent({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         // A non-owner session never writes the shared handoff file (#61).
         event: input.audience === "owner"
-          ? route.promptWindow.autoCompactEvent
-          : { ...route.promptWindow.autoCompactEvent, emergencyAutoHandoff: false },
+          ? autoCompactEvent
+          : { ...autoCompactEvent, emergencyAutoHandoff: false },
         entries: route.promptWindow.entries,
         runId: run.id,
         source,
@@ -3086,7 +3198,7 @@ async function runConfiguredRouteUncounted(input: {
         signal: run.abortController.signal,
         // The handoff's tail is copied from the transcript (refused and taken-back messages included): its level covers them.
         ...(classified ? { classificationLevel: handoffLevelFor(classified.loaded.policy, classified.fullLedger.level, route.promptWindow.entries) } : {}),
-      });
+      }));
     }
 
     if (route.invariants && route.invariants.total > 0) {
@@ -3257,6 +3369,7 @@ async function runConfiguredRouteUncounted(input: {
       },
     });
     runManager.complete(run.id);
+    if (classified) recordClassifiedContent(classified, entries, source, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
@@ -3319,7 +3432,12 @@ async function runConfiguredRouteUncounted(input: {
             pending: noteState.pending,
             prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
           });
-          if (due && noteConfigured && workingNoteOn(input.config)) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
+          if (due && noteConfigured && workingNoteOn(input.config)) {
+            // Data classification (#324 PR 3, M11): the decision model and the writer must be cleared for the conversation.
+            const noteSettings = workingNoteSettings(input.config);
+            const noteClassification = classified ? backgroundClassification({ classified, models: [noteSettings.decisionModel, noteSettings.writerModel ?? route.result.model?.id], purpose: "working_note", sessionKey: input.sessionKey, memoryCap: true }) : undefined;
+            workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id, ...(noteClassification ? { classification: noteClassification } : {}) });
+          }
         } catch (error) {
           console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -3336,6 +3454,8 @@ async function runConfiguredRouteUncounted(input: {
           // The model the executor actually ran on: it can differ from the configured one (#317 review).
           chatModel: route.result.model?.id,
           source,
+          // Data classification (#324 PR 3, M8): skipped above memory.maxLevel or what its models are cleared for.
+          ...(classified ? { classification: backgroundClassification({ classified, models: [memoryLearningSettings(input.config).decisionModel, memoryLearningSettings(input.config).writerModel ?? route.result.model?.id], purpose: "memory_decision", sessionKey: input.sessionKey, memoryCap: true }) } : {}),
         });
       }
     }
@@ -3395,6 +3515,22 @@ async function runConfiguredRouteUncounted(input: {
     runManager.fail(run.id);
     // The turn was cleared only on the conversation as an edit would leave it, and the session didn't
     // move: nothing was sent, and the user is told as for any refusal (#324 PR 2, §3.3).
+    // A model call the guarded runtime refused mid-turn (§3.4 M3, M4): Pi falling back to an uncleared
+    // model, its compaction on one, or a request carrying data the model isn't cleared for (the payload
+    // backstop). Nothing was sent by that call; the conversation is raised to what the call carried, so
+    // the next turn routes or refuses with a notice instead of tripping the same check again.
+    // Only when the turn failed because of the refusal: a refusal Pi swallowed (a threshold compaction,
+    // a cache-warming call) leaves `refused` set, and a later, unrelated failure is reported as itself.
+    if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof PiSessionRewindRequiredError) && !(error instanceof ClassificationModelCheckError)) {
+      const stopped = callScope.refused;
+      try {
+        if (stopped.why === "payload") raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons, surface: classificationSurface, ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+      } catch (raiseError) {
+        console.warn(`[mindstone] the conversation's classification level could not be raised after a stopped call: ${raiseError instanceof Error ? raiseError.message : String(raiseError)}`);
+      }
+      const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: stopped.model, why: "uncleared", level: stopped.level, reasons: stopped.reasons.length ? stopped.reasons : [...classified.fullLedger.reasons], ruleId: stopped.why === "payload" ? "backstop.payload" : `runtime.${stopped.why}` };
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+    }
     if (classified && (error instanceof PiSessionRewindRequiredError || error instanceof ClassificationModelCheckError)) {
       // The model check names the model the turn would actually have reached and the level it found.
       const checked = error instanceof ClassificationModelCheckError ? error : undefined;
@@ -3422,6 +3558,9 @@ async function runConfiguredRouteUncounted(input: {
     });
     const noText = error instanceof PiSessionModelNoTextError;
     return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, ...(modelFailed ? { code: MODEL_CALL_FAILED_CODE } : {}), ...(noText ? { reason: MODEL_NO_TEXT_REASON } : {}), entry } };
+  } finally {
+    // The turn is over: a model call still made under its scope (a cache-warming timer) has no ticket.
+    if (callScope) callScope.closed = true;
   }
 }
 
@@ -4000,6 +4139,42 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
     sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/config/classification") {
+    // The classification block as stored, with what the gateway makes of it (#324): whether it is on,
+    // whether it validates (and why not), whether it fails open, and the doctor's lines.
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const raw = (gateConfig.config as { classification?: unknown } | undefined)?.classification;
+    const resolved = resolveClassificationPolicy(raw);
+    const etag = configEtag(readConfigText(configPath));
+    res.setHeader("ETag", etag);
+    sendJson(res, 200, {
+      ok: true,
+      etag,
+      classification: raw === undefined ? null : maskConfig(raw, "classification"),
+      enabled: resolved.ok ? resolved.policy.enabled : (typeof raw === "object" && raw !== null && (raw as { enabled?: unknown }).enabled === true),
+      valid: resolved.ok,
+      // Problems quote config values: masked like any other text that could hold a credential.
+      errors: resolved.errors.map((issue) => classificationIssueText(issue)),
+      warnings: resolved.warnings.map((issue) => classificationIssueText(issue)),
+      ...(resolved.ok ? { failsOpen: classificationFailsOpen(resolved.policy), levels: resolved.policy.order.levels.map((level) => ({ id: level.id, name: level.name })) } : {}),
+      doctor: classificationDoctorChecks({
+        raw,
+        agentModels: Object.fromEntries(Object.keys(gateConfig.config?.agents ?? {}).map((id) => [id, resolveAgentModelId({ config: gateConfig.config, agentId: id })])),
+      }).map((check) => {
+        if (!check.detail) return check;
+        // The invalid-config line is rebuilt from the problems themselves, each without its value; the fix text kept.
+        if (check.id === "classification.config" && !resolved.ok) {
+          const fix = check.detail.lastIndexOf(". Fix: ");
+          return { ...check, detail: `${resolved.errors.map((issue) => classificationIssueText(issue)).join("; ")}${fix >= 0 ? check.detail.slice(fix) : ""}` };
+        }
+        return { ...check, detail: maskInlineSecrets(check.detail) };
+      }),
+    });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/permissions") {
@@ -5872,7 +6047,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: requested ? `${providerId} has no model named ${requested}` : `${providerId} has no models` }, { reason: "no_model", provider: providerId });
       return;
     }
-    const result = await new PiMindStoneProvider({ agentDir }).testModel(providerId, modelId, PROVIDER_TEST_MS);
+    // The provider Test sends fixed text, no user data: exempt from data classification (§3.4).
+    const result = await withClassificationExempt("provider_test", classificationPolicyFor(loaded.config), () => new PiMindStoneProvider({ agentDir }).testModel(providerId, modelId, PROVIDER_TEST_MS));
     appendAdminAudit(paths.dataDir, { userId, action: "provider_tested", provider: providerId, model: modelId, ok: result.ok });
     if (result.ok) {
       sendJson(res, 200, { ok: true, providerId, model: result.model, latencyMs: result.latencyMs, reply: maskInlineSecrets(result.reply) });
@@ -6367,6 +6543,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }, { section, reason: "host_only", paths: hostOnly });
         return;
       }
+      // Data classification (#324): every change needs the advanced-settings permission, checked
+      // first so the validator below answers only those who may write. The block is then checked as
+      // the gateway will read it: one that doesn't validate is refused while it would be on, so an
+      // invalid `enabled: true` (which refuses every chat turn) is never stored. An invalid block that
+      // is off is stored with its problems as warnings, so a broken block can always be turned off.
+      let classificationWarnings: string[] = [];
+      if (section === "classification") {
+        if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+          refuse(403, {
+            error: "these settings need the advanced-settings permission",
+            errors: changed.map((path) => ({ path, error: "needs the advanced-settings permission" })),
+          }, { section, reason: "advanced", advanced: changed });
+          return;
+        }
+        const resolved = resolveClassificationPolicy(merged);
+        const turnsOn = typeof merged === "object" && merged !== null && (merged as { enabled?: unknown }).enabled === true;
+        if (!resolved.ok && turnsOn) {
+          refuse(422, { error: "the classification settings don't validate, so they can't be turned on", errors: resolved.errors.map((issue) => ({ error: classificationIssueText(issue) })) }, { section, reason: "classification_invalid" });
+          return;
+        }
+        classificationWarnings = [...(resolved.ok ? [] : resolved.errors.map((issue) => `not valid (classification is off, so nothing is refused): ${issue}`)), ...resolved.warnings].map((issue) => classificationIssueText(issue));
+      }
       let issues: string[];
       try {
         issues = validateMindStoneConfig(next);
@@ -6392,7 +6590,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText) });
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length ? { warnings: classificationWarnings } : {}) });
     });
     return;
   }
@@ -8571,12 +8769,39 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       let titled: Awaited<ReturnType<typeof conversationTitle>>;
+      // Data classification (#324 PR 3, M6): the title model must be cleared for what the conversation holds.
+      const titleClassification = await classifyBrief({
+        loaded: classificationPolicyFor(loadedConfig.config),
+        config: loadedConfig.config,
+        sessionKey,
+        conversationNamed: Boolean(forwarded.conversationId),
+        userKey: senderId,
+        sourceText: titleSource,
+        messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
+        model: resolveAgentModelId({ config: loadedConfig.config, agentId, requested: undefined }),
+        purpose: "title",
+        audience,
+      });
+      if (titleClassification) recordBriefRefusal(titleClassification, sessionKey, "title", audience, senderId);
       try {
-        titled = await conversationTitle(loadedConfig.config, agentId, titleSource);
+        if (titleClassification?.outcome.outcome === "refuse") {
+          // No model is cleared: a title made without one (first words, detector spans masked).
+          titled = { title: titleWithoutModel(classificationPolicyFor(loadedConfig.config).policy, titleSource) };
+        } else {
+          const routedTitleModel = titleClassification?.outcome.outcome === "route" ? titleClassification.outcome.model : undefined;
+          titled = titleClassification
+            ? await withClassificationScope(titleClassification.scope, () => conversationTitle(loadedConfig.config, agentId, titleSource, routedTitleModel))
+            : await conversationTitle(loadedConfig.config, agentId, titleSource);
+        }
       } catch (error) {
-        console.warn(`[mindstone] no conversation title: ${error instanceof Error ? error.message : String(error)}`);
-        sendJson(res, 502, openAiError("no title could be written", "title_error", "title_error"));
-        return;
+        // The routed model was refused at call time (Pi couldn't resolve it, the level rose): a title without one.
+        if (titleClassification && isClassificationRefusal(error)) {
+          titled = { title: titleWithoutModel(classificationPolicyFor(loadedConfig.config).policy, titleSource) };
+        } else {
+          console.warn(`[mindstone] no conversation title: ${error instanceof Error ? error.message : String(error)}`);
+          sendJson(res, 502, openAiError("no title could be written", "title_error", "title_error"));
+          return;
+        }
       }
       if (!titled.title) {
         console.warn("[mindstone] no conversation title: the model's answer had no title in it");
@@ -8615,10 +8840,35 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // A client that goes away (the user stopped) ends the model call, so it doesn't hold the model.
       const gone = new AbortController();
       res.on("close", () => { if (!res.writableEnded) gone.abort(); });
+      // Data classification (#324 PR 3, M7): the summary model must be cleared for what the conversation holds.
+      const summaryClassification = await classifyBrief({
+        loaded: classificationPolicyFor(loadedConfig.config),
+        config: loadedConfig.config,
+        sessionKey,
+        conversationNamed: Boolean(forwarded.conversationId),
+        userKey: senderId,
+        sourceText: summarySource,
+        messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
+        model: resolveAgentModelId({ config: loadedConfig.config, agentId, requested: undefined }),
+        purpose: "summary",
+        audience,
+      });
+      if (summaryClassification) recordBriefRefusal(summaryClassification, sessionKey, "summary", audience, senderId);
+      if (summaryClassification?.outcome.outcome === "refuse") {
+        sendJson(res, 409, openAiError(classificationNoticeText(classificationPolicyFor(loadedConfig.config).policy, summaryClassification.outcome, "console") ?? "Not summarised.", "classification_refused", "classification_refused"));
+        return;
+      }
       try {
-        summary = await conversationSummary(loadedConfig.config, agentId, summarySource, Math.min(askedTokens ?? SUMMARY_DEFAULT_MAX_TOKENS, SUMMARY_MAX_TOKENS_CAP), gone.signal);
+        const routedSummaryModel = summaryClassification?.outcome.outcome === "route" ? summaryClassification.outcome.model : undefined;
+        const run = () => conversationSummary(loadedConfig.config, agentId, summarySource, Math.min(askedTokens ?? SUMMARY_DEFAULT_MAX_TOKENS, SUMMARY_MAX_TOKENS_CAP), gone.signal, routedSummaryModel);
+        summary = summaryClassification ? await withClassificationScope(summaryClassification.scope, run) : await run();
       } catch (error) {
         if (gone.signal.aborted) return;
+        // The routed model was refused at call time: refused with the notice, as at preflight.
+        if (summaryClassification && isClassificationRefusal(error)) {
+          sendJson(res, 409, openAiError(`Not summarised. This conversation holds data that ${summaryClassification.outcome.outcome === "route" ? summaryClassification.outcome.model : "the model"} isn't cleared for at the moment it was asked.`, "classification_refused", "classification_refused"));
+          return;
+        }
         console.warn(`[mindstone] no conversation summary: ${error instanceof Error ? error.message : String(error)}`);
         sendJson(res, 502, openAiError("no summary could be written", "summary_error", "summary_error"));
         return;
@@ -9713,6 +9963,27 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   {
     const paths = runtimePathsFromEnv();
     guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+  }
+  // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
+  // checked against the config as it is then; with classification on it has no ticket and is refused.
+  // Cached by the file's size and change time, so a call doesn't read the config each time; a config that
+  // can't be read keeps the last one that could (a moment mid-edit never turns the check off).
+  {
+    let cached: { stamp: string; loaded: ReturnType<typeof classificationPolicyFor> } | undefined;
+    setClassificationConfigSource(() => {
+      try {
+        const path = resolveConfigPath(process.env, runtimePathsFromEnv());
+        const stat = statSync(path);
+        const stamp = `${stat.size}:${stat.mtimeMs}`;
+        if (cached?.stamp === stamp) return cached.loaded;
+        const loaded = loadMindStoneConfig(path);
+        if (loaded.error) return cached?.loaded ?? classificationPolicyFor(undefined);
+        cached = { stamp, loaded: classificationPolicyFor(loaded.config) };
+        return cached.loaded;
+      } catch {
+        return cached?.loaded ?? classificationPolicyFor(undefined);
+      }
+    });
   }
   // The usage ledger (#323): every model call from here on is counted.
   startUsageLedger(() => loadGatewayConfig().config);
