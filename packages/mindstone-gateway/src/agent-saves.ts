@@ -134,7 +134,7 @@ const MEMORY_SAVE_PARAMETERS = {
   properties: {
     // No enum: the kind is checked in code, so a wrong one is refused with an audit event like any other refusal
     // (Pi's schema check would refuse it before the tool runs, and record nothing).
-    kind: { type: "string", description: `One of ${AGENT_MEMORY_SAVE_KINDS.join(", ")} (rule: a standing rule for every conversation).` },
+    kind: { type: "string", description: `One of ${AGENT_MEMORY_SAVE_KINDS.join(", ")}. rule: a rule with no limit to this conversation ("from now on", "always", "every time", or no limit said).` },
     quote: { type: "string", description: `The owner's own words in their current message that state it: a whole sentence or clause, copied character for character (at least ${AGENT_SAVE_QUOTE_MIN_CHARS} visible, at most ${AGENT_MEMORY_QUOTE_MAX_CHARS} characters). Saved as it is.` },
   },
   required: ["kind", "quote"],
@@ -143,7 +143,7 @@ const MEMORY_SAVE_PARAMETERS = {
 const WORKING_NOTE_ADD_PARAMETERS = {
   type: "object",
   properties: {
-    quote: { type: "string", description: `The owner's own words in their current message that state the rule for this conversation: a whole sentence or clause, copied character for character (at least ${AGENT_SAVE_QUOTE_MIN_CHARS} visible, at most ${AGENT_NOTE_QUOTE_MAX_CHARS} characters).` },
+    quote: { type: "string", description: `The owner's own words in their current message that state the rule and its limit to this conversation: a whole sentence or clause, copied character for character (at least ${AGENT_SAVE_QUOTE_MIN_CHARS} visible, at most ${AGENT_NOTE_QUOTE_MAX_CHARS} characters).` },
   },
   required: ["quote"],
 };
@@ -197,8 +197,8 @@ export function agentSaveToolsForTurn(turn: AgentSaveTurn, deps: AgentSaveDeps):
     tools.push({
       name: AGENT_MEMORY_SAVE_TOOL_NAME,
       label: "Save to memory",
-      description: "Save a lasting fact, preference, correction or standing rule that the owner states in their current message, in their own words (quote), to long-term memory. Only a whole clause of the owner's own typed words in this message is accepted. The owner can undo it on the Memory page.",
-      promptSnippet: "Save what the owner states to keep, from their own words in this message",
+      description: "Save to long-term memory a fact about the owner, a preference, a correction, or a rule the owner states in their current message, quoting their whole sentence. A rule is lasting unless the owner limits it to this conversation: \"Write prices in euros from now on.\" belongs here; \"Write prices in euros for this chat.\" goes to working_note_add. Save in the same turn even when the message also asks something else. Only the owner's own typed words in this message are accepted. The owner can undo it on the Memory page.",
+      promptSnippet: "Save a fact, preference, correction or lasting rule the owner states, from their own words",
       parameters: MEMORY_SAVE_PARAMETERS,
       execute: async (toolCallId, params) => {
         calls += 1;
@@ -248,8 +248,8 @@ export function agentSaveToolsForTurn(turn: AgentSaveTurn, deps: AgentSaveDeps):
     tools.push({
       name: AGENT_WORKING_NOTE_ADD_TOOL_NAME,
       label: "Add a rule for this conversation",
-      description: "Add a rule the owner states for this conversation only (\"for this chat\", \"for the rest of this conversation\") to this conversation's working note, in their own words (quote). Not long-term memory. Only a whole clause of the owner's own typed words in this message is accepted.",
-      promptSnippet: "Keep a rule the owner states for this conversation only, from their own words",
+      description: "Add a rule to this conversation's working note, only when the owner explicitly limits it to this conversation (\"for this chat\", \"for now\", \"for the rest of this conversation\", \"just today\"), quoting their whole sentence. \"Write prices in euros for this chat.\" belongs here; \"Write prices in euros from now on.\", or any rule with no such limit, is lasting: use memory_save. A request about just this reply or the moment (\"this one\", \"right now\", \"for this answer\", as in \"Skip the table for this answer.\") is neither a note nor a memory: simply follow it and save nothing. Not long-term memory. Only the owner's own typed words in this message are accepted.",
+      promptSnippet: "Keep a rule the owner limits to this conversation, from their own words",
       parameters: WORKING_NOTE_ADD_PARAMETERS,
       execute: async (toolCallId, params) => {
         calls += 1;

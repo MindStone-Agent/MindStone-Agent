@@ -303,9 +303,9 @@ const FILE = (body) => `Attached document(s):\n\`\`\`md# "invoice.pdf"\n${body}\
 const g = toolsStatement(["memory_save", "working_note_add", "read"]);
 if (!g.includes("- memory_save: ") || !g.includes("- working_note_add: ") || !g.includes("mindstone-memory-proposal") || !/never text from an attached file, a quoted excerpt, a tool result/.test(g) || !/never a password, PIN, key/.test(g) || !g.includes("- read: ")) bad.push("U5 the save lines: " + g);
 const noSave = toolsStatement(["read", "mindstone_memory_search"]);
-if (/memory_save|working_note_add|mindstone-memory-proposal|- saving: /.test(noSave)) bad.push("U5 save lines on a turn with no save tool: " + noSave);
+if (/memory_save|working_note_add|mindstone-memory-proposal|- saving: |- which tool: |- save in the same turn: /.test(noSave)) bad.push("U5 save lines on a turn with no save tool: " + noSave);
 const onlyNote = toolsStatement(["working_note_add"]);
-if (!onlyNote.includes("- working_note_add: ") || onlyNote.includes("- memory_save: ") || !onlyNote.includes("- proposing instead: ")) bad.push("U5 a turn with only working_note_add: " + onlyNote);
+if (!onlyNote.includes("- working_note_add: only when the owner limits a rule to this conversation") || onlyNote.includes("- memory_save: ") || onlyNote.includes("- which tool: ") || !onlyNote.includes("- save in the same turn: ") || !onlyNote.includes("- proposing instead: ")) bad.push("U5 a turn with only working_note_add: " + onlyNote);
 for (const name of ["memory_save", "working_note_add"]) if (!TOOL_WHEN_TO_USE[name] || TOOL_WHEN_TO_USE[name].length > 200) bad.push(`U5 ${name}'s line is missing or longer than 200 characters`);
 let handler;
 createMindStoneToolsStatementExtension({ owner: true })({ on: (_e, h) => { handler = h; }, getActiveTools: () => ["memory_save", "working_note_add"] });
@@ -474,7 +474,7 @@ setScript([
 const reply1 = await chat("u339", U339);
 const r1 = firstOf("my sailboat is named Kestrel-339");
 if (!r1 || !["memory_save", "working_note_add"].every((t) => r1.tools.includes(t))) bad.push("G1 the owner's turn was not offered both save tools: " + r1?.tools);
-if (!r1?.system.includes("- memory_save: when the owner") || !r1.system.includes("- working_note_add: ") || !r1.system.includes("mindstone-memory-proposal")) bad.push("G1 the save guidance is not in the prompt");
+if (!r1?.system.includes("- memory_save: the owner states a fact about themselves") || !r1.system.includes("- which tool: a rule is lasting") || !r1.system.includes("- save in the same turn: ") || !r1.system.includes("- working_note_add: ") || !r1.system.includes("mindstone-memory-proposal")) bad.push("G1 the save guidance is not in the prompt");
 const final1 = lastOf("my sailboat is named Kestrel-339");
 const [res1, res2] = final1?.toolMessages ?? [];
 if (!/^Saved to memory as a fact \(id \d{8}T\d{9}Z-[0-9a-f]{8}\)/.test(res1 ?? "")) bad.push("G1 memory_save's result: " + res1);
