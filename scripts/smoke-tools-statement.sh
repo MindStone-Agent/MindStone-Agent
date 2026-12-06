@@ -248,7 +248,7 @@ c.setdefault("agents", {})["helper"] = {"id": "helper", "defaultModel": "stub/m1
 p.write_text(json.dumps(c, indent=2) + "\n")'
 [[ "$(turn admin smoke-admin conv-tools-delegate 'DELEGATE-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with a second agent was not answered"; }
 sent DELEGATE-TURN-MARK "${OWNER_CHECKS}"'
-if (JSON.stringify([...r.tools].sort()) !== JSON.stringify(["delegate", "mindstone_memory_read", "mindstone_memory_search"])) bad.push("with a second agent and no built-in tools, the owner should be offered delegate and the memory tools (#120) only: " + r.tools.join(","));
+if (JSON.stringify([...r.tools].sort()) !== JSON.stringify(["delegate", "mindstone_memory_read", "mindstone_memory_search", "web_fetch"])) bad.push("with a second agent and no built-in tools, the owner should be offered delegate, the memory tools (#120) and web_fetch (#342, on for owner turns by default) only: " + r.tools.join(","));
 if (!r.system.includes("- delegate: ") || !r.system.includes("re-check it before stating it as fact") || r.system.includes("- read: ")) bad.push("the delegate turn is not told when to use delegate, or is told about read it does not have (#342)");
 ' || fail "what an owner's turn with a second agent tells the model"
 

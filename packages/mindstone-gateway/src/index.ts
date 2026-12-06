@@ -33,7 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
-import { webToolsForTurn } from "./web-tools.js";
+import { probeWebSearch, webToolsForTurn } from "./web-tools.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
@@ -4035,7 +4035,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const timedOut = `timed out after ${DOCTOR_PROBE_MS / 1000} s`;
     // The stack addresses are checked here, without waiting on the doctor's child process.
     const stackAddressChecks = Promise.all(stackAddressDoctorHosts().map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)] as const));
-    const [providerDiscovery, embeddingProbe, learningProbe] = await Promise.all([
+    const [providerDiscovery, embeddingProbe, learningProbe, webSearchProbe] = await Promise.all([
       withTimeout(
         (async () => {
           try {
@@ -4056,9 +4056,17 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // Its probe can take up to 120 s cold, more than this answer can wait: on a timeout the report gives the
       // gateway's own validation state (validated, or a refusal it holds), else "not checked yet".
       withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, decisionGateDoctorState(gateConfig.config)),
+      // The web search provider (#342), capped like the others.
+      withTimeout(probeWebSearch(gateConfig.config, (name) => {
+        const configPath = resolveConfigPath(process.env, paths);
+        const loaded = loadMindStoneConfig(configPath);
+        if (loaded.error) return { error: "the config can't be read" };
+        const read = readProviderSecret(name, loaded.config, configPath, paths);
+        return "error" in read ? { error: String(read.error) } : { value: read.value };
+      }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults });
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}) });
     sendJson(res, 200, {
       ok: true,
       report: {

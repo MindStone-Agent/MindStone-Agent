@@ -2,7 +2,7 @@
  * The web tools (#342 item 2): `web_search` and `web_fetch`, gateway built-ins offered per turn.
  *
  * Who: the audiences in `tools.web.audiences` (the owner only by default), on the `pi-session` route,
- * unless `tools.web.enabled` is false (`routing.pi.noExtensions` doesn't affect them: they aren't extensions). `web_search` only when a search provider is set.
+ * unless `tools.web.enabled` is false or `routing.pi.noExtensions` (the admin's "no tools" switch) is set. `web_search` only when a search provider is set.
  *
  * Where a fetch may go: the egress proxy's own rules (sandbox/egress/proxy.mjs, imported here, never
  * reached as a proxy): a public DNS name only (no address, no single or local name), the scheme's own
@@ -73,7 +73,17 @@ export type WebFetchResult = { url: string; status: number; contentType: string;
  * GET a URL as web_fetch does: every hop judged by the proxy's rules, connected to the address that
  * was checked, at most WEB_FETCH_MAX_BYTES read. `resolve` is for tests (the proxy's resolver otherwise).
  */
-export async function guardedFetch(rawUrl: string, options: { fetchAllow: string[] | null; signal?: AbortSignal; resolve?: (name: string) => Promise<string[]>; maxBytes?: number }): Promise<WebFetchResult> {
+export async function guardedFetch(rawUrl: string, options: {
+  fetchAllow: string[] | null;
+  signal?: AbortSignal;
+  resolve?: (name: string) => Promise<string[]>;
+  maxBytes?: number;
+  /**
+   * Tests only, never reachable from config: where to connect instead of the checked address (a
+   * local stub server), so the smoke can follow a real request after the guard judged the real one.
+   */
+  connectTo?: (checkedAddress: string, host: string) => string | { address: string; port: number };
+}): Promise<WebFetchResult> {
   const guard = await egressGuard();
   const allow = options.fetchAllow ? guard.parseAllowList(options.fetchAllow) : null;
   const resolve = options.resolve ?? guard.resolveAddresses;
@@ -100,7 +110,8 @@ export async function guardedFetch(rawUrl: string, options: { fetchAllow: string
     }
     const picked = guard.judgeAddresses(target.host, addresses);
     if ("refused" in picked) throw new WebFetchRefused(hop ? `a redirect was refused: ${picked.refused}` : picked.refused);
-    const response = await requestPinned(url, picked.address, options.signal, options.maxBytes ?? WEB_FETCH_MAX_BYTES);
+    const to = options.connectTo ? options.connectTo(picked.address, target.host) : picked.address;
+    const response = await requestPinned(url, typeof to === "string" ? to : to.address, options.signal, options.maxBytes ?? WEB_FETCH_MAX_BYTES, typeof to === "string" ? undefined : to.port);
     if (response.status >= 300 && response.status < 400 && response.location) {
       current = new URL(response.location, url).href;
       continue;
@@ -111,7 +122,7 @@ export async function guardedFetch(rawUrl: string, options: { fetchAllow: string
 }
 
 /** One GET to the address that was checked; the name is still sent as the Host and TLS server name. */
-function requestPinned(url: URL, address: string, signal: AbortSignal | undefined, maxBytes: number): Promise<{ status: number; contentType: string; location?: string; body: Buffer; truncated: boolean }> {
+function requestPinned(url: URL, address: string, signal: AbortSignal | undefined, maxBytes: number, testPort?: number): Promise<{ status: number; contentType: string; location?: string; body: Buffer; truncated: boolean }> {
   const family = address.includes(":") ? 6 : 4;
   // Node may ask for one address or all of them; either way only the checked one is given.
   const lookup = ((_host: string, opts: { all?: boolean }, callback: (...args: unknown[]) => void) => {
@@ -121,10 +132,11 @@ function requestPinned(url: URL, address: string, signal: AbortSignal | undefine
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
   return new Promise((resolvePromise, reject) => {
     const req = send(url, {
+      ...(testPort !== undefined ? { port: testPort } : {}),
       method: "GET",
       lookup,
       servername: url.hostname,
-      headers: { "user-agent": USER_AGENT, accept: "text/html,text/plain,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1", "accept-encoding": "identity" },
+      headers: { host: url.host, "user-agent": USER_AGENT, accept: "text/html,text/plain,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1", "accept-encoding": "identity" },
       timeout: WEB_TIMEOUT_MS,
       signal,
     }, (res: IncomingMessage) => {
@@ -208,7 +220,7 @@ type ToolResult = { content: Array<{ type: "text"; text: string }>; details?: Re
 const result = (text: string, details?: Record<string, unknown>): ToolResult => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
 
 /** The search providers: SearXNG (an instance the admin runs) and Brave (an API key). */
-export async function runWebSearch(input: { provider: "searxng" | "brave"; url?: string; key?: string; query: string; count: number; signal?: AbortSignal }): Promise<Array<{ title: string; url: string; snippet: string }>> {
+export async function runWebSearch(input: { provider: "searxng" | "brave"; url?: string; key?: string; query: string; count: number; signal?: AbortSignal; /** Tests only: Brave's address. */ braveBase?: string }): Promise<Array<{ title: string; url: string; snippet: string }>> {
   const signal = input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(WEB_TIMEOUT_MS)]) : AbortSignal.timeout(WEB_TIMEOUT_MS);
   let rows: Array<{ title?: unknown; url?: unknown; snippet?: unknown }>;
   if (input.provider === "searxng") {
@@ -221,7 +233,7 @@ export async function runWebSearch(input: { provider: "searxng" | "brave"; url?:
     const body = (await response.json()) as { results?: Array<{ title?: unknown; url?: unknown; content?: unknown }> };
     rows = (body.results ?? []).map((row) => ({ title: row.title, url: row.url, snippet: row.content }));
   } else {
-    const url = new URL("https://api.search.brave.com/res/v1/web/search");
+    const url = new URL("res/v1/web/search", input.braveBase ?? "https://api.search.brave.com/");
     url.searchParams.set("q", input.query);
     url.searchParams.set("count", String(input.count));
     const response = await fetch(url, { signal, redirect: "error", headers: { accept: "application/json", "x-subscription-token": input.key ?? "" } });
@@ -249,6 +261,8 @@ export type WebToolsInput = {
   readSecret: (name: string) => { value: string } | { error: string };
   /** For tests: the DNS resolver web_fetch uses. */
   resolve?: (name: string) => Promise<string[]>;
+  /** For tests only (never set by the gateway): see guardedFetch's connectTo. */
+  connectTo?: (checkedAddress: string, host: string) => string | { address: string; port: number };
 };
 
 /**
@@ -272,8 +286,8 @@ function ceilingOf(policy: ClassificationPolicy, configured: string | undefined)
 /** The tools this turn is offered: none when off, not this audience, not pi-session, or above the ceiling. */
 export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; label: string; description: string; parameters: unknown; execute(id: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> }> {
   const settings = webToolsSettings(input.config);
-  // Gateway built-ins, not Pi extensions: `routing.pi.noExtensions` doesn't take them away.
-  if (!settings.enabled || input.config?.routing?.mode !== "pi-session") return [];
+  // `routing.pi.noExtensions` is the admin's "no tools" switch: it takes these away as it does the memory tools.
+  if (!settings.enabled || input.config?.routing?.mode !== "pi-session" || input.config?.routing?.pi?.noExtensions) return [];
   if (!settings.audiences.includes(input.audience) || input.scope !== undefined) return [];
   const policy = input.classified?.loaded.policy;
   const ceiling = policy ? ceilingOf(policy, settings.maxLevel) : undefined;
@@ -359,7 +373,7 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
       if (!url) return result("Not fetched: the URL is empty.", { error: "empty_url" });
       let page: WebFetchResult;
       try {
-        page = await guardedFetch(url, { fetchAllow: settings.fetchAllow, ...(signal ? { signal } : {}), ...(input.resolve ? { resolve: input.resolve } : {}) });
+        page = await guardedFetch(url, { fetchAllow: settings.fetchAllow, ...(signal ? { signal } : {}), ...(input.resolve ? { resolve: input.resolve } : {}), ...(input.connectTo ? { connectTo: input.connectTo } : {}) });
       } catch (error) {
         if (error instanceof WebFetchRefused) return result(`Not fetched: ${error.message}.`, { error: "refused" });
         return result(`Not fetched: ${error instanceof Error ? error.message : String(error)}.`, { error: "failed" });
@@ -383,4 +397,25 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
     },
   });
   return tools;
+}
+
+/**
+ * The doctor's question to the search provider (#342): one sample search, its key read as a turn would.
+ * Undefined when no provider is set or the web tools are off.
+ */
+export async function probeWebSearch(config: MindStoneConfig | undefined, readSecret: WebToolsInput["readSecret"]): Promise<{ ok: boolean; error?: string; results?: number } | undefined> {
+  const settings = webToolsSettings(config);
+  if (!settings.enabled || !settings.search) return undefined;
+  let key: string | undefined;
+  if (settings.search.provider === "brave") {
+    const secret = settings.search.secret ? readSecret(settings.search.secret) : { error: "no key is set (tools.web.search.secret)" };
+    if ("error" in secret) return { ok: false, error: `the key can't be read: ${secret.error}` };
+    key = secret.value.trim();
+  }
+  try {
+    const rows = await runWebSearch({ provider: settings.search.provider, ...(settings.search.url ? { url: settings.search.url } : {}), ...(key ? { key } : {}), query: "MindStone", count: 1 });
+    return { ok: true, results: rows.length };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }

@@ -7,6 +7,7 @@ import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { DECISION_MODEL_LARGER, DECISION_MODEL_SUGGESTED, suggestedDecisionTag } from "../decision/model.js";
 import { usageConfigIssues } from "../usage/prices.js";
 import { webToolsConfigIssues } from "../tools/web-config.js";
+import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
   GatewayAuthConfig,
@@ -255,6 +256,14 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
 
   // The web tools (#342 item 2).
   issues.push(...webToolsConfigIssues(config.tools));
+  {
+    // A ceiling the policy has: an unknown level would silently mean the lowest.
+    const ceiling = (config.tools as { web?: { maxLevel?: unknown } } | undefined)?.web?.maxLevel;
+    if (typeof ceiling === "string" && config.classification !== undefined) {
+      const loaded = classificationPolicyFor(config);
+      if (!loaded.invalid && !loaded.policy.order.rank.has(ceiling)) issues.push(`tools.web.maxLevel must be one of the classification levels (${loaded.policy.order.levels.map((level) => level.id).join(", ")})`);
+    }
+  }
 
   const context = resolveContextManagementPolicy(config.contextManagement);
   if (context.mode === "sliding_window" && context.floorPercent >= context.ceilingPercent) {

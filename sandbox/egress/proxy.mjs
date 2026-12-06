@@ -149,10 +149,11 @@ export function judgeTarget(rawHost, port, kind, list) {
 export function judgeGatewayTarget(rawHost, port, scheme, fetchAllow) {
   const wantPort = scheme === "https" ? TUNNEL_PORT : scheme === "http" ? HTTP_PORT : undefined;
   if (wantPort === undefined) return { refused: `${String(scheme).slice(0, 20)} is not allowed (http and https only)` };
-  if (port !== wantPort) return { refused: `port ${port} is not allowed (${scheme} goes to port ${wantPort})` };
+  // The name first: for http://mongodb:27017/ the reason worth giving is the name, not the port.
   const host = normalHost(rawHost);
   if (!host) return { refused: `${shownTarget(rawHost)} is not a public domain name (addresses, single names and local names are never fetched)` };
   if (!proposable(host)) return { refused: `${host} names a local or internal network, which is never fetched` };
+  if (port !== wantPort) return { refused: `port ${port} is not allowed (${scheme} goes to port ${wantPort})` };
   if (fetchAllow && !hostAllowed(host, fetchAllow)) return { refused: `${host} is not on the admin's list of sites the agent may fetch (tools.web.fetchAllow)` };
   return { host, port };
 }

@@ -1,3 +1,4 @@
+import { webToolsSettings } from "../tools/web-config.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -75,6 +76,11 @@ export type MindStoneDoctorOptions = {
    * doctor runs the check in one (the CLI, the TUI).
    */
   stackAddressResults?: Record<string, StackAddressDoctorResult>;
+  /**
+   * The web search provider, asked once by the caller (#342): whether it answered a sample search.
+   * The gateway's doctor passes it; the CLI can't read the gateway's stored secrets, so it doesn't.
+   */
+  webSearchProbe?: { ok: boolean; error?: string; results?: number };
 };
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
@@ -429,6 +435,22 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const fileMemoryDocs = discoverFileMemoryDocuments({ config, paths });
   check(checks, fileMemoryDocs.length > 0 ? "pass" : "warn", "memory.files", "File-backed memory documents are discoverable", `${fileMemoryDocs.length} documents`);
   const deterministicMemorySources = (memory?.localDocuments?.length ?? 0) + fileMemoryDocs.length;
+  // The web tools (#342 item 2).
+  {
+    const web = webToolsSettings(config);
+    if (!web.enabled) {
+      check(checks, "info", "tools.web", "Web tools are off", "tools.web.enabled is false: no turn gets web_search or web_fetch");
+    } else {
+      const reach = web.fetchAllow ? `${web.fetchAllow.length} listed site${web.fetchAllow.length === 1 ? "" : "s"} (tools.web.fetchAllow)` : "any public site";
+      const search = web.search ? `web_search through ${web.search.provider}` : "no search provider, so web_fetch only";
+      check(checks, "pass", "tools.web", `Web tools are on for ${web.audiences.join(", ")} turns`, `web_fetch reaches ${reach}; ${search}`);
+      if (web.search) {
+        if (options.webSearchProbe?.error) check(checks, "warn", "tools.web.search.live", "The web search provider answers", `${web.search.provider}: ${options.webSearchProbe.error}`);
+        else if (options.webSearchProbe?.ok) check(checks, "pass", "tools.web.search.live", "The web search provider answers", `${web.search.provider} answered a sample search (${options.webSearchProbe.results ?? 0} results)`);
+        else check(checks, "info", "tools.web.search.live", "The web search provider wasn't asked here", "The Console's doctor (GET /admin/doctor) asks it, with the stored key");
+      }
+    }
+  }
   if (isAutoRecallEnabled(config) && !memory?.embeddingProvider && deterministicMemorySources === 0) {
     check(checks, "warn", "memory.embedding", "Auto-recall has an embedding provider", "memory.autoRecall is on (the default) but memory.embeddingProvider is unset");
   } else if (memory?.embeddingProvider) {

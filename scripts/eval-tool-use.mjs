@@ -139,6 +139,7 @@ export function turnConfig(tools) {
   // web_search and web_fetch (#342 item 2): web_fetch is offered whenever the web tools are on; web_search
   // only with a search provider, so web_search alone can't be offered.
   if (set.has("web_search") && !set.has("web_fetch")) return { error: "the gateway offers web_search only with web_fetch: list both" };
+  if (set.has("web_fetch") && !memory) return { error: "the gateway offers the web tools only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
   return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search") };
 }
 
