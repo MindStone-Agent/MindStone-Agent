@@ -70,11 +70,32 @@ export const learningNeeds = (id) => ({ keep: ["owner_message", "assistant_reply
 
 /** The working-note Definition's needs (workingNoteDefinition): a message's questions read it; a close reads its item and every message. */
 export function workingNoteNeeds(id, state) {
-  const m = /^(m\d+)_(class|importance|own)$/.exec(id);
+  const m = /^(m\d+)_(rule|decision|task|fact|importance|own)$/.exec(id);
   if (m) return [m[1]];
   const i = /^(i\d+)_close$/.exec(id);
   if (i) return [i[1], ...Object.keys(state).filter((key) => /^m\d+$/.test(key))];
   return learningNeeds(id);
+}
+
+/**
+ * Fixture mode: replays recorded answers. `fixtures` is a list of { id, stateKeys?, text?, answer }: the first
+ * whose `id` equals the question id (or matches it, as a RegExp), whose `stateKeys` (when given) equal the
+ * request's state keys in any order, and whose `text` (when given) is in some state value, gives the answer.
+ * A question no fixture matches is a 500 for the whole request, so a smoke can't pass on a default answer.
+ * Strict validation still runs first.
+ */
+export function fixtureRoutes(fixtures, extra = {}) {
+  const find = ({ id, state }) => fixtures.find((f) => (f.id instanceof RegExp ? f.id.test(id) : f.id === id)
+    && (!f.stateKeys || [...f.stateKeys].sort().join() === Object.keys(state).sort().join())
+    && (!f.text || Object.values(state).some((v) => String(v).includes(f.text))));
+  return {
+    ...extra,
+    respond: ({ state, questions }) => {
+      const missing = Object.keys(questions).filter((id) => !(id === "up" && state.probe === true) && !find({ id, state }));
+      return missing.length ? { status: 500, text: JSON.stringify({ error: `no fixture for ${missing.join(", ")}` }) } : extra.respond?.({ state, questions });
+    },
+    answer: ({ id, state }) => find({ id, state }).answer,
+  };
 }
 
 export function defaultAnswer({ question }) {

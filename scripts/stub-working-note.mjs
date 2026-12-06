@@ -3,7 +3,7 @@
 // (/v1/systemone, /api/show, /api/tags; scripts/stub-systemone.mjs). No model is ever run.
 // Prints {"port": N} on stdout once listening; keeps running until killed.
 //
-//   working-note decision (questions m<i>_class, m<i>_importance, m<i>_own, i<j>_close): the answers follow
+//   working-note decision (questions m<i>_rule/_decision/_task/_fact, m<i>_importance, m<i>_own, i<j>_close): the answers follow
 //   the markers in the state's owner messages (m0, m1, ...) and the items' classes (i0, i1, ...: "[class] text"):
 //     WN-RULE      class rule (importance level 2)
 //     WN-TASK      class task (level 1)
@@ -12,12 +12,13 @@
 //     WN-NONE      class fact (the writer answers NONE for it)
 //     WN-DONE      the first task item closes, "done"
 //     WN-REPLACE   the first rule item closes, "replaced", and the message is a rule
-//     WN-UNSURE    class split fact 0.5 / none 0.5 (uncertain: under its band)
+//     WN-UNSURE    fact at 0.5 (uncertain: under its band)
+//     WN-MIXED     a fact AND a rule (learning keeps a fact from it too)
 //     WN-INVALID   a 200 that isn't JSON (a backend error)
 //     WN-ERROR     HTTP 500
 //     "From now on" or WN-QUOTED   class rule, but own is no (quoted or pasted text)
 //     anything else adds nothing (class none); every item keeps unless a marker closes it
-//   learning decision (questions keep, ...): keep no.
+//   learning decision (questions keep, ...): keep no, except WN-MIXED: keep a fact from the owner's message.
 //   writer request (system starts "You write one line for an assistant's working note"): a line naming the
 //   first marker in its owner messages, with a fake key, a fence and a link, so the smoke sees it cleaned:
 //   "WN-LINE <marker> <class> ..."; NONE for WN-NONE.
@@ -60,16 +61,20 @@ const markerOf = (text) => /WN-[A-Z]+/.exec(String(text ?? ""))?.[0];
 const quoted = (text) => /From now on|WN-QUOTED/.test(String(text ?? ""));
 
 function noteAnswer({ state, id, question }) {
-  if (["keep", "kind", "importance", "from_owner"].includes(id)) return id === "keep" || id === "from_owner" ? { noul: 0.05 } : question.type === "choice" ? choiceAnswer(question, "fact") : scoreAnswer(question, 0);
-  const slot = /^([mi])(\d+)_(class|importance|own|close)$/.exec(id);
+  if (["keep", "kind", "importance", "from_owner"].includes(id)) {
+    const mixed = /WN-MIXED/.test(String(state.owner_message ?? ""));
+    return id === "keep" || id === "from_owner" ? { noul: mixed ? 0.95 : 0.05 } : question.type === "choice" ? choiceAnswer(question, "fact") : scoreAnswer(question, mixed ? 2 : 0);
+  }
+  const slot = /^([mi])(\d+)_(rule|decision|task|fact|importance|own|close)$/.exec(id);
   if (!slot) return { noul: 0.5 };
   const [, kind, index, what] = slot;
   if (kind === "m") {
     const text = state[`m${index}`];
     const marker = markerOf(text);
-    const cls = quoted(text) ? "rule" : { "WN-RULE": "rule", "WN-REPLACE": "rule", "WN-TASK": "task", "WN-DECISION": "decision", "WN-FACT": "fact", "WN-NONE": "fact" }[marker] ?? "none";
-    if (what === "class") return marker === "WN-UNSURE" ? { probabilities: { none: 0.5, rule: 0, decision: 0, task: 0, fact: 0.5 } } : choiceAnswer(question, cls, 0.95);
-    if (what === "importance") return scoreAnswer(question, cls === "rule" ? 2 : cls === "fact" ? 0 : 1, 0.9);
+    // Every class the markers give: one message can hold several (WN-MIXED: a fact and a rule).
+    const classes = new Set(quoted(text) ? ["rule"] : ({ "WN-RULE": ["rule"], "WN-REPLACE": ["rule"], "WN-TASK": ["task"], "WN-DECISION": ["decision"], "WN-FACT": ["fact"], "WN-NONE": ["fact"], "WN-MIXED": ["rule", "fact"] })[marker] ?? []);
+    if (["rule", "decision", "task", "fact"].includes(what)) return marker === "WN-UNSURE" && what === "fact" ? { noul: 0.5 } : { noul: classes.has(what) ? 0.95 : 0.04 };
+    if (what === "importance") return scoreAnswer(question, classes.has("rule") ? 2 : classes.has("fact") ? 0 : 1, 0.9);
     return { noul: quoted(text) ? 0.05 : 0.95 };
   }
   // i<j>_close: the state holds every item and every message.

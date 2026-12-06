@@ -59,23 +59,23 @@ if (which === "working-note") {
 }
 
 if (which === "working-note" && args.includes("--per-message")) {
-  // Comparison: each message asked alone (its own one-message Definition), to see whether the shared
-  // request's other messages change the answers.
+  // Comparison: each message asked alone (its own one-message Definition). Version 2 already asks each message in
+  // its own request (group m<i>); this also leaves the items' close questions out.
   const texts = JSON.parse(readFileSync(arg("messages"), "utf8"));
   for (const [i, text] of texts.entries()) {
     const one = workingNoteDecisionInput({ messages: [{ id: `msg-${i}`, text }], items: [], model });
     const r = await runDecision({ definition: one.definition, state: one.state, model, baseUrl: base, timeoutMs: 120_000 });
     const show = (id) => { const a = r.answers[id]; return a ? `${JSON.stringify(a.value)} p=${a.probability.toFixed(3)}${a.certain ? "" : " UNCERTAIN"}` : "-"; };
-    console.log(`alone msg-${i}: class ${show("m0_class")}; importance ${show("m0_importance")}; own ${show("m0_own")}`);
+    console.log(`alone msg-${i}: rule ${show("m0_rule")}; decision ${show("m0_decision")}; task ${show("m0_task")}; fact ${show("m0_fact")}; importance ${show("m0_importance")}; own ${show("m0_own")}`);
   }
   process.exit(0);
 }
 const run = await runDecision({ definition, state, model, baseUrl: base, timeoutMs: 120_000, fetchImpl });
-console.log(`definition ${run.definition.name} v${run.definition.version} ${run.definition.hash}; ${run.requests} request(s), ${run.durationMs} ms; allCertain=${run.allCertain}`);
+console.log(`definition ${run.definition.name} v${run.definition.version} ${run.definition.hash}; ${run.requests} request(s), ${run.durationMs} ms; allCertain=${run.allCertain}${which === "working-note" ? " (not a gate: rules are gated per item)" : ""}`);
 for (const [i, ex] of exchanges.entries()) console.log(`\nrequest ${i + 1}: HTTP ${ex.status}; questions ${ex.questions.join(", ")}; state ${ex.state.join(", ")}\n  raw: ${ex.response}`);
 console.log("\nanswers (value, probability, band, certain):");
 for (const question of definition.questions) {
   const a = run.answers[question.id];
-  console.log(`  ${question.id.padEnd(18)} ${a ? `${JSON.stringify(a.value).padEnd(14)} p=${a.probability.toFixed(3)} band=${question.abstainBelow} ${a.certain ? "certain" : "UNCERTAIN"}` : "(no answer)"}`);
+  console.log(`  ${question.id.padEnd(18)} ${(question.isolated ? "alone" : question.group ? `group ${question.group}` : "shared").padEnd(10)} ${a ? `${JSON.stringify(a.value).padEnd(14)} p=${a.probability.toFixed(3)} band=${question.abstainBelow} ${a.certain ? "certain" : "UNCERTAIN"}` : "(no answer)"}`);
 }
 console.log("\nderived:", JSON.stringify(derive(run), null, 2));

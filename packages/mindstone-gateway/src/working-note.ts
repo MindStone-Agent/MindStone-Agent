@@ -14,7 +14,7 @@
  *   no call.
  * - The decision: typed questions (core's workingNoteDefinition) answered by the decision model over
  *   /v1/systemone, through the gateway's DecisionModelGate, turned into ops in code (workingNoteOpsFromRun):
- *   an uncertain answer is no change, and a rule needs a fully certain answer set. The writer
+ *   an uncertain answer is no change, and a rule needs its own answers certain (its rule and own-words answers). The writer
  *   (`routing.backgroundWriterModel`, else the turn's chat model; never the decision model, which can't
  *   write) writes one line per added item from the cited owner message only.
  * - Timeouts, backoff: PR 1's (60 s warm, 120 s cold, a pause from 30 s doubling to 30 min after a
@@ -340,8 +340,8 @@ export class WorkingNoteMaintainer {
     try {
       // Read again: a turn may have recorded another pending message while the models answered, or an edit may
       // have taken back a message this update read. A source taken back since (in `retracted`, or no longer
-      // waiting) is dropped, an addition left with no source is dropped, and either is a repair: no rule from
-      // this answer.
+      // waiting) is dropped, an addition left with no source is dropped, and either is a repair. Rules fail closed
+      // per item: a rule whose sources were touched is refused; the other rules stand.
       const fresh = readWorkingNote(job.sessionKey, paths);
       const gone = new Set([...(fresh.retracted ?? []), ...readIds.filter((id) => !fresh.pending.includes(id))]);
       let goneSources = 0;
@@ -354,17 +354,19 @@ export class WorkingNoteMaintainer {
           goneAdds += 1;
           continue;
         }
+        if (addition.class === "rule" && sources.length < addition.source_entry_ids.length) {
+          rulesRefusedLate += 1;
+          continue;
+        }
         kept.push({ ...addition, source_entry_ids: sources });
       }
       if (goneSources) {
         const repairs = [...((decisionCall.repairs as string[] | undefined) ?? []), `dropped ${goneSources} source id(s) taken back while the models answered${goneAdds ? `, and ${goneAdds} add(s) left with none` : ""}`];
-        rulesRefusedLate = kept.filter((addition) => addition.class === "rule").length;
-        if (rulesRefusedLate) repairs.push(`refused ${rulesRefusedLate} rule(s): a rule is added only from an answer that needed no repair`);
+        if (rulesRefusedLate) repairs.push(`refused ${rulesRefusedLate} rule(s) whose sources were taken back`);
         decisionCall.repairs = repairs;
         console.warn(`[mindstone] the working note's update dropped ${goneSources} source id(s) taken back while the models answered`);
       }
-      const applyAdditions = goneSources ? kept.filter((addition) => addition.class !== "rule") : kept;
-      const applied = applyWorkingNoteUpdate(fresh, { additions: applyAdditions, close: parsed.ops.close, readEntryIds: readIds, now: new Date(this.#now()) });
+      const applied = applyWorkingNoteUpdate(fresh, { additions: kept, close: parsed.ops.close, readEntryIds: readIds, now: new Date(this.#now()) });
       writeWorkingNote(applied.state, paths);
       report = applied.report;
       itemIds = applied.state.items.map((item) => item.id);

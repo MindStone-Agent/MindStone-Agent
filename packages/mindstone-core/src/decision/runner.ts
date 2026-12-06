@@ -4,7 +4,8 @@
  * Wire-compatible with the Arbiter engine's /v1/systemone protocol as of arbiter commit 2df5e65; independent implementation.
  * MindStone-Agent ships its own Definition runner.
  *
- * - Composition: one shared request for the questions not marked `isolated`, then one request per isolated
+ * - Composition: one shared request for the questions with no group that are not `isolated`, then one request
+ *   per group (its questions together, in first-appearance order), then one request per isolated
  *   question, each in the Definition's order. Each request carries only the state keys its questions need.
  * - Reading answers: a yes/no is true at p >= 0.5, with probability max(p, 1 - p); a choice is its most
  *   probable option, a tie going to the option listed first; a score is its most probable level (a tie to the
@@ -68,11 +69,21 @@ function wireQuestion(question: DecisionQuestion): SystemOneWireQuestion {
   }
 }
 
-/** The requests a Definition becomes: the shared one first (if any question is shared), then each isolated question. */
+/**
+ * The requests a Definition becomes: the shared one first (the ungrouped, non-isolated questions, if any), then
+ * one per group in first-appearance order, then each isolated question. Each carries only the state its questions need.
+ */
 export function decisionRequestGroups(definition: DecisionDefinition): DecisionQuestion[][] {
-  const shared = definition.questions.filter((q) => !q.isolated);
+  const shared = definition.questions.filter((q) => !q.isolated && q.group === undefined);
+  const groups = new Map<string, DecisionQuestion[]>();
+  for (const q of definition.questions) {
+    if (q.isolated || q.group === undefined) continue;
+    const list = groups.get(q.group) ?? [];
+    list.push(q);
+    groups.set(q.group, list);
+  }
   const isolated = definition.questions.filter((q) => q.isolated).map((q) => [q]);
-  return shared.length ? [shared, ...isolated] : isolated;
+  return [...(shared.length ? [shared] : []), ...groups.values(), ...isolated];
 }
 
 /** The request body for one group: its questions in order, and only the state keys they need. */
@@ -142,7 +153,7 @@ export function readDecisionAnswer(question: DecisionQuestion, raw: unknown): De
   return { type: "score", value: best, probability: bestP, certain, ...mean, ...confidence };
 }
 
-/** Runs a Definition: the shared request and each isolated one, in order, under one deadline. Throws DecisionError. */
+/** Runs a Definition: the shared request, each group and each isolated question, in order, under one deadline. Throws DecisionError. */
 export async function runDecision(options: DecisionRunOptions): Promise<DecisionRun> {
   const now = options.now ?? Date.now;
   const started = now();

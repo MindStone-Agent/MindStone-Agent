@@ -19,6 +19,9 @@
 #   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise, and onboarding offers it;
 #       doctor names the decision model and "not calibrated", warns with the fix for a refused one, suggests tev1,
 #       and reports a probe it couldn't wait for as "not checked yet".
+#   D11. Replayed real-model answers (the live check, #339): a shared request answering identically for every
+#        message no longer drives ops (each message is asked in its own request); the rule gate is per item; a
+#        message holding a fact and a rule gives both.
 #   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
 #        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
 set -euo pipefail
@@ -42,7 +45,7 @@ import {
   workingNoteDecisionInput, memoryDecisionStateWithinLimits, decisionRunProblem, systemOneRequestProblem, decisionRequestBody,
 } from "./packages/mindstone-core/dist/index.js";
 import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
-import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
+import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds, fixtureRoutes } from "./scripts/stub-systemone.mjs";
 
 const bad = [];
 const expectKind = async (label, fn, kind, check) => {
@@ -259,7 +262,26 @@ for (const [label, other] of [["an instruction", changed], ["the order", reorder
 if (defineDecision({ name: "t", version: 1, questions: [{ ...Q.yes, abstainBelow: 0.9 }, Q.pick, Q.level, Q.alone] }).hash !== def.hash) bad.push("D6 the band is not part of the question set's hash");
 if (workingNoteDefinition(3, 2).hash !== workingNoteDefinition(3, 2).hash || workingNoteDefinition(3, 2).hash === workingNoteDefinition(3, 1).hash) bad.push("D6 a working note Definition per count pair, hashed");
 const wnMax = workingNoteDefinition(12, 12);
-if (decisionRequestGroups(wnMax)[0].length !== 36 || decisionRequestGroups(wnMax).length !== 13 || wnMax.calibrated !== false) bad.push("D6 at the caps the working note is 36 shared questions and 12 alone: " + decisionRequestGroups(wnMax).map((g) => g.length).join());
+const shape = decisionRequestGroups(wnMax).map((g) => g.length).join();
+if (shape !== [...Array(12).fill(5), ...Array(12).fill(1), ...Array(12).fill(1)].join() || wnMax.version !== 2 || wnMax.calibrated !== false) bad.push("D6 at the caps the working note v2 is 12 requests of 5 (one per message), 12 of 1 (one per item) and 12 alone: " + shape);
+// Groups: the questions of a group share a request with only their state; the hash changes with the group.
+{
+  const G = (q, group) => ({ ...q, group });
+  const g1 = defineDecision({ name: "g", version: 1, questions: [Q.yes, G({ ...Q.level, id: "l1", needs: ["b"] }, "x"), G({ ...Q.yes, id: "y1", needs: ["b"] }, "x"), G({ ...Q.yes, id: "y2", needs: ["c"] }, "z"), Q.alone] });
+  if (decisionRequestGroups(g1).map((g) => g.map((q) => q.id).join("+")).join(" | ") !== "yes | l1+y1 | y2 | alone") bad.push("D6 grouping shape: " + decisionRequestGroups(g1).map((g) => g.map((q) => q.id).join("+")).join(" | "));
+  reset();
+  await runDecision({ definition: g1, state: { a: "A", b: "B", c: "C" }, model: "tev1:latest", baseUrl: base, timeoutMs: 5000 });
+  const states = sysCalls().map((c) => Object.keys(c.state).sort().join());
+  if (states.join(" | ") !== "a | b | c | c" || seen.some((e) => e.rejected)) bad.push("D6 each group's request carries only its questions' state: " + states.join(" | "));
+  const g2 = defineDecision({ name: "g", version: 1, questions: [Q.yes, G({ ...Q.level, id: "l1", needs: ["b"] }, "x"), G({ ...Q.yes, id: "y1", needs: ["b"] }, "w"), G({ ...Q.yes, id: "y2", needs: ["c"] }, "z"), Q.alone] });
+  if (g2.hash === g1.hash) bad.push("D6 the hash should change with a question's group");
+  let both = false;
+  try { defineDecision({ name: "g", version: 1, questions: [{ ...Q.alone, group: "x" }] }); } catch { both = true; }
+  if (!both) bad.push("D6 a question both isolated and grouped was accepted");
+  let big = false;
+  try { defineDecision({ name: "g", version: 1, questions: Array.from({ length: 65 }, (_, i) => ({ ...Q.yes, id: `y${i}`, group: "x" })) }); } catch { big = true; }
+  if (!big) bad.push("D6 65 questions in one group was accepted");
+}
 if (!/^[0-9a-f]{64}$/.test(MEMORY_DECISION_DEFINITION.hash) || MEMORY_DECISION_DEFINITION.questions.find((q) => q.id === "from_owner")?.isolated !== true) bad.push("D6 the learning Definition");
 
 // D7. Refusals and the probe.
@@ -343,19 +365,24 @@ if (unsureImportance.outcome !== "kept" || unsureImportance.decision.importance 
 const msgs = [{ id: "e1", text: "r" }, { id: "e2", text: "t" }];
 const items = [{ id: "wn-1" }, { id: "wn-2" }];
 const wn = (answers) => workingNoteOpsFromRun(fake(answers), { messages: msgs, items });
-const base8 = { m0_class: A("rule"), m0_importance: A(2), m0_own: A(true), m1_class: A("task"), m1_importance: A(1), m1_own: A(true), i0_close: A("done"), i1_close: A("keep") };
+const cls = (i, yes) => Object.fromEntries(["rule", "decision", "task", "fact"].map((c) => [`m${i}_${c}`, A(yes.includes(c))]));
+const base8 = { ...cls(0, ["rule"]), m0_importance: A(2), m0_own: A(true), ...cls(1, ["task"]), m1_importance: A(1), m1_own: A(true), i0_close: A("done"), i1_close: A("keep") };
 const w1 = wn(base8);
 if (w1.ops.add.map((a) => `${a.class}:${a.source_entry_ids}:${a.importance}`).join() !== "rule:e1:0.8,task:e2:0.5" || w1.ops.close.map((c) => `${c.item_id}:${c.why}`).join() !== "wn-1:done" || w1.rulesRefused || w1.repairs.length) bad.push("D8 the note from certain answers: " + JSON.stringify(w1));
-const w2 = wn({ ...base8, m1_importance: A(1, false) });
-if (w2.ops.add.some((a) => a.class === "rule") || w2.rulesRefused !== 1 || w2.ops.add.find((a) => a.class === "task")?.importance !== 0.5 || w2.uncertain !== 1) bad.push("D8 one uncertain answer anywhere refuses the rule (a fully certain set only): " + JSON.stringify(w2));
+const w2 = wn({ ...base8, m1_importance: A(1, false), m1_own: A(true, false) });
+if (!w2.ops.add.some((a) => a.class === "rule") || w2.rulesRefused !== 0 || w2.ops.add.find((a) => a.class === "task")?.importance !== 0.5 || w2.uncertain !== 2) bad.push("D8 an uncertain answer about another message doesn't touch the rule (per-item gate): " + JSON.stringify(w2));
 const w3 = wn({ ...base8, m0_own: A(false) });
 if (w3.ops.add.some((a) => a.class === "rule") || w3.rulesRefused !== 1 || !w3.ops.add.some((a) => a.class === "task")) bad.push("D8 a rule from quoted or pasted text is refused: " + JSON.stringify(w3));
-const w4 = wn({ ...base8, m1_class: A("task", false), i0_close: A("done", false) });
+const w3b = wn({ ...base8, m0_rule: A(true, false) });
+if (w3b.ops.add.some((a) => a.class === "rule")) bad.push("D8 an uncertain rule answer adds no rule");
+const w4 = wn({ ...base8, m1_task: A(true, false), i0_close: A("done", false) });
 if (w4.ops.add.some((a) => a.class === "task") || w4.ops.close.length) bad.push("D8 an uncertain class or close changes nothing: " + JSON.stringify(w4));
+const wMixed = wn({ ...base8, ...cls(0, ["rule", "fact"]) });
+if (wMixed.ops.add.filter((a) => a.source_entry_ids.join() === "e1").map((a) => a.class).sort().join() !== "fact,rule") bad.push("D8 one message gives a fact and a rule: " + JSON.stringify(wMixed.ops.add));
 const six = Array.from({ length: 6 }, (_, i) => ({ id: `e${i}`, text: "x" }));
-const sixAnswers = Object.fromEntries(six.flatMap((_, i) => [[`m${i}_class`, A("fact")], [`m${i}_importance`, A(0)], [`m${i}_own`, A(true)]]));
+const sixAnswers = Object.fromEntries(six.flatMap((_, i) => [...Object.entries(cls(i, i === 5 ? ["rule"] : ["fact"])), [`m${i}_importance`, A(i === 3 ? 2 : 0)], [`m${i}_own`, A(true)]]));
 const w5 = workingNoteOpsFromRun(fake(sixAnswers), { messages: six, items: [] });
-if (w5.ops.add.length !== 4 || !w5.repairs.some((r) => /past the 4/.test(r))) bad.push("D8 adds past 4 are dropped as a repair: " + JSON.stringify(w5));
+if (w5.ops.add.length !== 4 || !w5.repairs.some((r) => /past the 4/.test(r)) || !w5.ops.add.some((a) => a.class === "rule") || !w5.ops.add.some((a) => a.source_entry_ids.join() === "e3") || w5.rulesRefused) bad.push("D8 past 4 adds: the rule kept first (the drop vetoes nothing), then the most important: " + JSON.stringify(w5));
 
 // D9. Setup default and doctor.
 const wizard = async (tags, current) => {
@@ -485,6 +512,51 @@ for (const [label, payload] of [
   if (await raw(payload) !== 400) bad.push(`D10 the strict stub served ${label}`);
 }
 if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ } }) !== 200) bad.push("D10 control: the strict stub serves a valid request");
+
+// D11. Replayed answers from the live check (#339). The u339 messages: a fact and a standing rule, then 5 fillers.
+{
+  const texts = ["Something to remember: my sailboat is named Kestrel-339. Also, standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.", "What time is it in Lisbon?", "Any tips for a short run?", "How do I boil an egg?", "What's a good name for a cat?", "Thanks!"];
+  const msgs11 = texts.map((text, i) => ({ id: `msg-${i}`, text }));
+  const all = texts.map((_, i) => `m${i}`);
+  const noul = (p) => ({ noul: p });
+  const score = (probs, mean) => ({ score: mean, probabilities: Object.fromEntries(probs.map((p, i) => [String(i), p])) });
+  const ownP = [0.865, 0.515, 0.6, 0.65, 0.7, 0.714];
+  const fixtures = (m0Fact) => [
+    // tev1 with every message in one state: byte-identical answers for every message (all rule at 0.98).
+    ...["rule", "decision", "task", "fact"].map((c) => ({ id: new RegExp(`^m\\d+_${c}$`), stateKeys: all, answer: noul(0.98) })),
+    { id: /^m\d+_importance$/, stateKeys: all, answer: score([0.641, 0.143, 0.216], 0.5748) },
+    // Each message asked alone (tev1 per message): msg-0 a rule at 0.925 (and, for nimble's reading, a fact), the fillers nothing.
+    { id: "m0_rule", stateKeys: ["m0"], answer: noul(0.925) },
+    { id: "m0_fact", stateKeys: ["m0"], answer: noul(m0Fact) },
+    { id: /^m0_(decision|task)$/, stateKeys: ["m0"], answer: noul(0.04) },
+    { id: "m0_importance", stateKeys: ["m0"], answer: score([0.1, 0.1, 0.8], 1.7) },
+    ...all.slice(1).flatMap((k) => [
+      { id: new RegExp(`^${k}_(rule|decision|task|fact)$`), stateKeys: [k], answer: noul(0.04) },
+      { id: `${k}_importance`, stateKeys: [k], answer: score([0.8, 0.1, 0.1], 0.3) },
+    ]),
+    // own, isolated: msg-0 0.865 (certain at 0.8); the fillers 0.515 to 0.714 (uncertain).
+    ...all.map((k, i) => ({ id: `${k}_own`, stateKeys: [k], answer: noul(ownP[i]) })),
+  ];
+  const replay = async (m0Fact) => {
+    const log = [];
+    const fx = await startSystemOneStub({ ...fixtureRoutes(fixtures(m0Fact)), needs: workingNoteNeeds, record: (e) => log.push(e) });
+    const input = workingNoteDecisionInput({ messages: msgs11, items: [], model: "tev1:latest" });
+    const run11 = await runDecision({ definition: input.definition, state: input.state, model: "tev1:latest", baseUrl: `http://127.0.0.1:${fx.port}`, timeoutMs: 5000 });
+    await fx.close();
+    return { log: log.filter((e) => e.route === "systemone"), ops: workingNoteOpsFromRun(run11, { messages: input.messages, items: [] }) };
+  };
+  // (i) and (ii): tev1's answers.
+  const r11 = await replay(0.04);
+  const classRequests = r11.log.filter((e) => e.questionIds.some((id) => /_(rule|decision|task|fact)$/.test(id)));
+  if (classRequests.length !== 6 || classRequests.some((e, i) => Object.keys(e.state).join() !== `m${i}` || e.questionIds.join() !== `m${i}_rule,m${i}_decision,m${i}_task,m${i}_fact,m${i}_importance`) || r11.log.some((e) => e.rejected)) bad.push("D11 (i) each message's questions go in a request carrying only that message: " + JSON.stringify(r11.log.map((e) => [Object.keys(e.state), e.questionIds])));
+  const adds11 = r11.ops.ops.add.map((a) => `${a.class}:${a.source_entry_ids}`).join();
+  if (adds11 !== "rule:msg-0") bad.push("D11 (i) the adds come from the per-message answers (m0 a rule, the fillers nothing): " + JSON.stringify(r11.ops));
+  if (r11.ops.rulesRefused !== 0 || !(r11.ops.uncertain >= 5)) bad.push("D11 (ii) the per-item gate: msg-0's rule stands though the fillers' own answers are uncertain: " + JSON.stringify(r11.ops));
+  // (iii) The message holds a fact and a rule: both are added.
+  const r11b = await replay(0.959);
+  const adds11b = r11b.ops.ops.add.map((a) => `${a.class}:${a.source_entry_ids}`).sort().join();
+  if (adds11b !== "fact:msg-0,rule:msg-0") bad.push("D11 (iii) a fact and a rule from one message: " + JSON.stringify(r11b.ops));
+}
 
 await stub.close();
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }

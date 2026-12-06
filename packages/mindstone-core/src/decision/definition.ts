@@ -11,8 +11,8 @@
  * uncertain answer changes nothing. No band here is calibrated: every Definition is `calibrated: false`
  * until a calibration exists, and callers report it as "not calibrated".
  *
- * A model's answers depend on what else is asked in the same request, so a Definition's question set and
- * order are fixed and hashed (`hash`). A future calibration is locked to that hash.
+ * A model's answers depend on what else is asked in the same request, so a Definition's question set, order,
+ * isolation and groups are fixed and hashed (`hash`). A future calibration is locked to that hash.
  */
 import { createHash } from "node:crypto";
 
@@ -35,6 +35,12 @@ type QuestionBase = {
   needs: readonly string[];
   /** Asked in a request of its own, so no other question in the Definition shapes its answer. */
   isolated?: boolean;
+  /**
+   * Asked in one request with the other questions of the same group (and only their state keys), apart from the
+   * shared request. A model's answers depend on what else is in a request, so questions about one thing (one
+   * message) are grouped to keep other things (other messages) out of their state. Not with `isolated`.
+   */
+  group?: string;
   /** Provisional, uncalibrated band: an answer below it is uncertain. Above 0.5, at most 1. */
   abstainBelow: number;
 };
@@ -49,7 +55,7 @@ export type DecisionDefinition = {
   readonly name: string;
   readonly version: number;
   readonly questions: readonly DecisionQuestion[];
-  /** sha256 of the question set in order (ids, types, instructions, criteria, needs, isolation). */
+  /** sha256 of the question set in order (ids, types, instructions, criteria, needs, isolation, group). */
   readonly hash: string;
   /** No calibration exists yet: the bands are provisional. */
   readonly calibrated: false;
@@ -68,6 +74,8 @@ const blank = (value: unknown): boolean => typeof value !== "string" || value.tr
 export function decisionQuestionProblem(question: DecisionQuestion): string | undefined {
   if (!QUESTION_ID.test(question.id ?? "")) return "a question id is not 1 to 64 letters, digits, _ . or -";
   if (blank(question.instructions)) return `question ${question.id} has no instructions`;
+  if (question.group !== undefined && !QUESTION_ID.test(question.group)) return `question ${question.id}: a group is 1 to 64 letters, digits, _ . or -`;
+  if (question.group !== undefined && question.isolated) return `question ${question.id}: a question is isolated or in a group, not both`;
   if (!Array.isArray(question.needs) || question.needs.length === 0 || !question.needs.every((key) => typeof key === "string" && STATE_KEY.test(key))) return `question ${question.id} names no valid state keys`;
   const band = question.abstainBelow;
   if (typeof band !== "number" || !Number.isFinite(band) || band <= 0.5 || band > 1) return `question ${question.id}: abstainBelow must be above 0.5 and at most 1`;
@@ -107,6 +115,7 @@ function canonical(questions: readonly DecisionQuestion[]): unknown[] {
     q.type === "noul" ? [q.criteria.true, q.criteria.false] : q.type === "choice" ? q.criteria.map((o) => [o.option, o.description]) : [...q.criteria],
     [...q.needs],
     q.isolated === true,
+    q.group ?? null,
   ]);
 }
 
@@ -116,7 +125,7 @@ export function decisionQuestionSetHash(questions: readonly DecisionQuestion[]):
 
 /**
  * Makes a Definition: every question checked (types, option and level counts, no blank description, a band
- * above 0.5 and at most 1), ids unique, at most DECISION_MAX_QUESTIONS in its shared request. Throws
+ * above 0.5 and at most 1), ids unique, at most DECISION_MAX_QUESTIONS in any one request (the shared one or a group). Throws
  * DecisionDefinitionError otherwise.
  */
 export function defineDecision(input: { name: string; version: number; questions: readonly DecisionQuestion[] }): DecisionDefinition {
@@ -130,8 +139,9 @@ export function defineDecision(input: { name: string; version: number; questions
     if (ids.has(question.id)) throw new DecisionDefinitionError(`question id ${question.id} is used twice`);
     ids.add(question.id);
   }
-  const shared = input.questions.filter((q) => !q.isolated).length;
-  if (shared > DECISION_MAX_QUESTIONS) throw new DecisionDefinitionError(`at most ${DECISION_MAX_QUESTIONS} questions share one request`);
+  const perRequest = new Map<string, number>();
+  for (const q of input.questions) if (!q.isolated) perRequest.set(q.group ?? "", (perRequest.get(q.group ?? "") ?? 0) + 1);
+  if ([...perRequest.values()].some((n) => n > DECISION_MAX_QUESTIONS)) throw new DecisionDefinitionError(`at most ${DECISION_MAX_QUESTIONS} questions share one request`);
   const questions = input.questions.map((q) => Object.freeze({ ...q, needs: Object.freeze([...q.needs]) })) as DecisionQuestion[];
   return Object.freeze({ name: input.name, version: input.version, questions: Object.freeze(questions), hash: decisionQuestionSetHash(questions), calibrated: false as const });
 }
