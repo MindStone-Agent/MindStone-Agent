@@ -208,19 +208,36 @@ if (resourceOptions.additionalThemePaths?.[0] !== '/tmp/themes') throw new Error
 if (!resourceOptions.noExtensions || !resourceOptions.noSkills || !resourceOptions.noPromptTemplates || !resourceOptions.noThemes || !resourceOptions.noContextFiles) throw new Error('resource loader disable flags missing');
 if (!Array.isArray(resourceOptions.extensionFactories) || resourceOptions.extensionFactories.length !== 1) throw new Error('resource loader extension factories missing');
 
+// Every MindStone factory list starts with the earlier-images extension (#295, #228: earlier user
+// messages' images become a note before each model call), whatever the context policy; the policy and the
+// compaction safeguard add theirs after it.
+const baseFactories = buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' } });
+if (baseFactories.length !== 1) throw new Error('auto-compact policy should create only the earlier-images extension, no context-pruning one');
 const contextPruningFactories = buildMindStonePiExtensionFactories({
   contextManagement: { mode: 'sliding_window', ceilingPercent: 2, floorPercent: 1, minRecentMessages: 1 },
 });
-if (contextPruningFactories.length !== 1) throw new Error('sliding-window context policy did not create Pi extension factory');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' } }).length !== 0) throw new Error('auto-compact policy should not create context-pruning extension by default');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 1) throw new Error('compaction safeguard fallback did not create Pi extension factory');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('context pruning plus compaction safeguard should create two Pi extension factories');
+if (contextPruningFactories.length !== 2) throw new Error('sliding-window context policy did not create Pi extension factory');
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('compaction safeguard fallback did not create Pi extension factory');
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 3) throw new Error('context pruning plus compaction safeguard should create two Pi extension factories besides the earlier-images one');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true }, noExtensions: true }).length !== 0) throw new Error('noExtensions should suppress MindStone inline factories');
-const contextHandlers = [];
-contextPruningFactories[0]({ on(event, handler) { if (event === 'context') contextHandlers.push(handler); } });
-if (contextHandlers.length !== 1) throw new Error('context pruning factory did not register context handler');
+// Run a factory list's context handlers in order, as Pi does: each sees the messages the one before it returned.
+const contextChain = (factories) => {
+  const handlers = [];
+  for (const factory of factories) factory({ on(event, handler) { if (event === 'context') handlers.push(handler); } });
+  return { handlers, run: async (event, ctx) => {
+    let messages = event.messages;
+    let changed = false;
+    for (const handler of handlers) {
+      const result = await handler({ ...event, messages }, ctx);
+      if (result?.messages) { messages = result.messages; changed = true; }
+    }
+    return changed ? { messages } : undefined;
+  } };
+};
+const contextHandlers = contextChain(contextPruningFactories).handlers;
+if (contextHandlers.length !== 2) throw new Error('context pruning factory did not register context handler');
 const bulky = 'x'.repeat(900);
-const prunedContext = await contextHandlers[0]({
+const bulkyEvent = {
   type: 'context',
   messages: [
     { role: 'system', content: 'preserve system context' },
@@ -228,7 +245,10 @@ const prunedContext = await contextHandlers[0]({
     { role: 'assistant', content: bulky },
     { role: 'user', content: 'preserve latest user' },
   ],
-}, { model: { contextWindow: 1000 } });
+};
+// Control: without the sliding-window policy the same messages are left whole.
+if ((await contextChain(baseFactories).run(bulkyEvent, { model: { contextWindow: 1000 } }))?.messages?.length < 4) throw new Error('the earlier-images extension alone pruned context');
+const prunedContext = await contextChain(contextPruningFactories).run(bulkyEvent, { model: { contextWindow: 1000 } });
 if (!prunedContext || prunedContext.messages.length >= 4) throw new Error('context pruning extension did not prune live context');
 if (prunedContext.messages[0].role !== 'system') throw new Error('context pruning extension pruned system context');
 if (prunedContext.messages.at(-1)?.content !== 'preserve latest user') throw new Error('context pruning extension pruned latest user message');

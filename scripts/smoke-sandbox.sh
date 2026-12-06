@@ -13,7 +13,8 @@ set -euo pipefail
 #   change files in the sandbox and nothing on the gateway; a stopped turn kills its `sleep 600`.
 # Fail closed: an unreachable sandbox, a wrong token and a missing token each run nothing anywhere.
 # Also: the compose definition and the running container carry the hardening; no service mounts the
-# Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode; the
+# Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode (and a
+# regular user's live turn no tools at all, the memory tools being the owner's); the
 # guard refuses a session whose built-in names aren't exactly the sandbox's tools.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -208,11 +209,12 @@ start_gateway() {
 start_gateway "${TOKEN_FILE}"
 
 # turn CONVERSATION TEXT [max seconds]: an owner's chat-completions turn; prints the HTTP status.
+# ROLE=user (and USER_ID) makes it a regular Console user's turn instead.
 turn() {
   local body
   body="$(CONTENT="$2" node -e 'console.log(JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: process.env.CONTENT }] }))')"
   curl -s -m "${3:-60}" -o "${TEMP_RUNTIME}/reply.json" -w '%{http_code}' "http://127.0.0.1:${GATEWAY_PORT}/v1/chat/completions" \
-    -H 'content-type: application/json' -H 'x-mindstone-user-id: smoke-admin' -H 'x-mindstone-user-role: admin' \
+    -H 'content-type: application/json' -H "x-mindstone-user-id: ${USER_ID:-smoke-admin}" -H "x-mindstone-user-role: ${ROLE:-admin}" \
     -H "x-mindstone-conversation-id: $1" -d "${body}" || true
 }
 # The last tool result the model was sent.
@@ -236,11 +238,20 @@ sandbox_exec() { docker exec -u 0 "${SANDBOX_ID}" sh -c "$1"; }
 
 # --- The proof --------------------------------------------------------------------
 [[ "$(turn hostname 'TOOL:bash:{"command":"hostname"}')" == 200 ]] || fail "the hostname turn"
-[[ "$(last_tools)" == '["bash","edit","read","share_file","write"]' ]] || fail "the model should be offered exactly bash, edit, read, share_file, write: $(last_tools)"
+# The owner's turn: the sandbox's four tools and share_file, and the memory tools every owner turn on the
+# pi-session route has had since #120 (#320, 960dbf2), which runs in neither the sandbox nor a shell.
+[[ "$(last_tools)" == '["bash","edit","mindstone_memory_read","mindstone_memory_search","read","share_file","write"]' ]] || fail "the owner should be offered exactly bash, edit, mindstone_memory_read, mindstone_memory_search, read, share_file, write: $(last_tools)"
 R="$(tool_result)"
 expect_in "mindstone-sandbox" "${R}" "bash hostname"
 expect_out "$(hostname)" "${R}" "bash hostname (the gateway's host name)"
 echo "ok: bash hostname answers the sandbox's name"
+
+# A regular Console user's turn in sandbox mode: no sandbox tools, no share_file, and no memory tools
+# (those are the owner's only, #120).
+[[ "$(ROLE=user USER_ID=smoke-user turn user-turn 'USER-TURN-MARK hello')" == 200 ]] || fail "a regular user's turn: $(cat "${TEMP_RUNTIME}/reply.json")"
+grep -q USER-TURN-MARK <<<"$(tail -n 1 "${STUB_LOG}")" || fail "control: the last request the model got is not the user's turn"
+[[ "$(last_tools)" == '[]' ]] || fail "a regular user's turn in sandbox mode should be offered no tools: $(last_tools)"
+echo "ok: the owner's turn has the sandbox's tools, share_file and the memory tools; a regular user's has none"
 
 [[ "$(turn authfile "TOOL:bash:{\"command\":\"cat ${AUTH_FILE}; echo EXIT=\$?\"}")" == 200 ]] || fail "the auth-file turn"
 R="$(tool_result)"
