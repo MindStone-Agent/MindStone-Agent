@@ -81,7 +81,12 @@ credential-unresolved connectors error in status/doctor while `/health` stays
 Implemented and smoke-tested non-live (`npm run smoke:teams`): the Activity-protocol connector from
 `TEAMS_CONNECTOR_DESIGN.md` (stages I1 + I2). It is the first connector that needs a **public
 HTTPS endpoint**: the Azure Bot Service POSTs activities to the Gateway's `/api/messages`, which a
-reverse proxy must expose (expose that one path only; the rest of the Gateway stays private).
+reverse proxy must expose. At the proxy:
+
+- expose that one path only (the rest of the Gateway stays private);
+- rate-limit it (it is reachable by anyone on the internet, and every request costs a token check);
+- never log the `Authorization` header (it carries a live Bot Connector token) or request bodies (they carry message text).
+
 Every request needs a valid Bot Connector JWT; the tenant must be the
 configured one and the serviceUrl on `allowedServiceUrls`; refusals are counted as
 `rejectedCount`. Replies go through the delivery queue to the serviceUrl remembered for the
@@ -99,5 +104,8 @@ conversation. Reply-only: no proactive first contact.
 }
 ```
 
-The Agents Playground leg (I3) and the live tenant leg (L1) are pending; see the design's §9 for
-the deviations from the design.
+`ownerChannels` names one Teams thread, not a whole channel: a channel conversation id carries
+`;messageid=<root post>`. A refused sender is dropped and counted (`deniedCount`) with no reply and
+no audit entry, as for every connector. The Agents Playground leg (I3) is dropped (the design's §7
+says why); the live tenant leg (L1) is pending. The design's §9 lists the deviations and the L1
+checklist.

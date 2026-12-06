@@ -148,6 +148,7 @@ export {
 } from "./connectors/calendar.js";
 export {
   TEAMS_CONNECTOR,
+  BotFrameworkKeys,
   TEAMS_MESSAGES_PATH,
   isAllowedTeamsServiceUrl,
   teamsActivityToInbound,

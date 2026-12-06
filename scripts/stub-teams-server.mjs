@@ -15,7 +15,7 @@
 //                      -> signs + POSTs the activity, answers {status}
 //   POST /_test/fail   {count}  -> fail the next N reply POSTs with HTTP 503
 //   GET  /_test/sent           -> reply activities accepted (with their path + auth check)
-//   GET  /_test/stats          -> token requests served / refused
+//   GET  /_test/stats          -> token requests served / refused, signing-key fetches
 
 import { createServer } from "node:http";
 import { createSign, generateKeyPairSync } from "node:crypto";
@@ -34,6 +34,7 @@ const publicJwk = signing.publicKey.export({ format: "jwk" });
 let issuedToken = "";
 let tokenRequests = 0;
 let tokenRefusals = 0;
+let jwksFetches = 0;
 let failNextReplies = 0;
 const sent = [];
 
@@ -76,6 +77,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { issuer: "https://api.botframework.com", jwks_uri: `${BASE}/v1/.well-known/keys`, id_token_signing_alg_values_supported: ["RS256"] });
     }
     if (req.method === "GET" && url.pathname === "/v1/.well-known/keys") {
+      jwksFetches += 1;
       return json(res, 200, { keys: [{ ...publicJwk, kid: KID, use: "sig", endorsements: ["msteams"] }] });
     }
     if (req.method === "POST" && url.pathname === "/tenant/oauth2/v2.0/token") {
@@ -119,7 +121,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (req.method === "GET" && url.pathname === "/_test/sent") return json(res, 200, { sent });
-    if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals });
+    if (req.method === "GET" && url.pathname === "/_test/stats") return json(res, 200, { tokenRequests, tokenRefusals, jwksFetches });
     return json(res, 404, { error: "not found" });
   } catch (error) {
     return json(res, 500, { error: String(error) });

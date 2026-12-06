@@ -1,7 +1,7 @@
 # Microsoft Teams connector — design and MVP path (#20)
 
-Status: **I1 + I2 IMPLEMENTED, smoke-tested non-live (#32); I3 (Agents Playground) and L1
-(live tenant) PENDING.** The connector is `packages/mindstone-gateway/src/connectors/teams.ts`,
+Status: **I1 + I2 IMPLEMENTED, smoke-tested non-live (#32); I3 (Agents Playground) DROPPED
+(see §7); L1 (live tenant) PENDING.** The connector is `packages/mindstone-gateway/src/connectors/teams.ts`,
 the stub Bot Connector is `scripts/stub-teams-server.mjs`, and the smoke is `npm run smoke:teams`.
 The catalog lists `teams` as `available`. Claim level per the taxonomy: **smoke-tested**; no live
 Teams claim until the L1 leg runs. Where the implementation departs from this design, §9 says how
@@ -217,13 +217,19 @@ MVP path is staged so each stage's claim is honest:
 | D0 (this doc) | Design + catalog entry | decisions ↔ ticket | pending |
 | I1 | `connectors/teams.ts` on the #16 framework: `/api/messages` route, JWT validation, activity⇄inbound mapping, serviceUrl outbound, conversation-reference cache | build + unit (mapping fns exported, per pattern) | implemented |
 | I2 | `scripts/stub-teams-server.mjs`: a mini Bot-Connector — issues real JWTs from a test JWKS, POSTs activities to the connector endpoint, receives serviceUrl replies. Exact live path with the authority/JWKS/serviceUrl URLs swapped | reply loop, fail-closed denial (sender + tenant + bad-JWT), trigger gating, retry→delivery, source metadata, bad-token visibility, token-leak check | smoke-tested |
-| I3 | **Microsoft 365 Agents Playground** leg (`agentsplayground -e http://localhost:<port>/api/messages`) — Microsoft's own protocol client against our endpoint, still **no tenant, no tunnel, no registration** | protocol conformance against Microsoft-authored client | smoke-tested (stronger) |
+| ~~I3~~ **dropped** | **Microsoft 365 Agents Playground** leg (`agentsplayground -e http://localhost:<port>/api/messages`) — Microsoft's own protocol client against our endpoint, still **no tenant, no tunnel, no registration** | protocol conformance against Microsoft-authored client | smoke-tested (stronger) |
 | L1 | Live leg in `LIVE_UAT_RUNBOOK.md`: real Entra app + Azure Bot + tenant upload + public endpoint (the maintainer runs it) | the whole §2 story end-to-end | live-validated |
 
-The stub-first pattern (I2) is the proven Telegram/Slack/Discord recipe; the Playground
-(I3) is a Teams-specific bonus none of the other platforms offered — Microsoft ships a
-local client that speaks the exact wire protocol, which meaningfully raises confidence
-before anyone touches Azure.
+The stub-first pattern (I2) is the proven Telegram/Slack/Discord recipe.
+
+**I3 is dropped (#32 design call).** The Playground's no-registration mode sends activities with
+no token, and its authenticated mode sends Emulator-style tokens: an Entra or MSA issuer, signed
+by keys that carry no Bot Framework endorsements. The connector accepts neither, by design (§5.1,
+§9). Accepting them would add Microsoft's Emulator verification path, a second issuer set and a
+second key source, to the first public endpoint the Gateway exposes, which is the opposite of
+what §5 asks for. The protocol conformance I3 was meant to add comes from I2's stub (real RS256
+tokens, the exact claim and endpoint shapes) and, for real, from L1. A later Emulator path, if one
+is ever wanted, would be a separate ticket: opt-in, off by default, and loopback-only.
 
 **Sequencing call (the "if feasible, implement" answer):** implementation is feasible on
 the framework at roughly Slack-shaped effort (I1+I2 ≈ one session; the new work is JWT
@@ -253,6 +259,9 @@ What shipped, against the stages in §7:
   status, §6 (b)). The route is registered last in `startInbound`, after the app id, client
   secret, tenant id and allowlist resolve, the signing keys are fetched and a Bot Connector token
   is acquired, so a misconfigured connector serves nothing and shows `state: error`.
+- **The route is absent until validation completes,** rather than present and rejecting: before
+  startup finishes (and after a failed start or a stop) `/api/messages` is not served at all, so a
+  request falls through to Gateway auth (401 with Gateway auth on, 404 without).
 - **Inbound checks, in order:** bearer token present; body is an activity with `serviceUrl` and
   `channelId`; JWT verified (RS256 only; key from the Bot Framework OpenID metadata, the
   `jwks_uri` on the metadata host, refetched daily and on an unknown key id at most every 5
@@ -261,12 +270,21 @@ What shipped, against the stages in §7:
   Connector spells it, equal to the activity's `serviceUrl`); `channelId` is `msteams`; tenant (`channelData.tenant.id`, else
   `conversation.tenantId`, refused when they disagree) equals the configured tenant; serviceUrl on
   the allowlist. A request with no bearer token is refused before its body is read; bodies over
-  256 KB get 413. Failures answer 401 (token), 400 (not an activity) or 403 (tenant, channel,
-  serviceUrl) and are counted as `rejectedCount`, the latest reason as `lastRejectReason` (never
+  256 KB get 413. Failures answer 401 (token), 403 (a signing key not endorsed for the channel,
+  as Microsoft prescribes; the tenant, channel or serviceUrl) or 400 (not an activity) and are counted as `rejectedCount`, the latest reason as `lastRejectReason` (never
   `lastError`, so internet noise can't hide a real error); the status file is written at most once
   a second for them.
   Then the message is acknowledged with 200 at once and the turn runs behind it; the framework's
   allowlist decides on the sender. A redelivered activity id is acknowledged and not answered twice.
+- **Refused senders get no polite denial and no audit entry.** §5.3 asks for both; the framework
+  does neither for any connector today: a sender off the allowlist is dropped and counted as
+  `deniedCount`, silently (the sender sees no reply). Adding a denial message and an audit entry is
+  framework-wide work, not Teams'.
+- **`ownerChannels` matches one thread only.** Teams puts `;messageid=<root post>` in a channel
+  conversation id, and that id is the connector's `chatId`, so an `ownerChannels` entry names one
+  thread (one root post and its replies), not the whole channel. Owner trust in direct messages
+  (`ownerSenders`) is unaffected: a 1:1 chat's id is stable, and the smoke checks that the owner's
+  direct message is an owner turn while their channel post is not.
 - **Outbound:** client-credentials token from the tenant's Entra token endpoint (cached until 5
   minutes before expiry, dropped on a 401/403 from the connector service), then
   `POST {serviceUrl}/v3/conversations/{id}/activities` with `replyToId`, through the delivery
@@ -306,21 +324,35 @@ What shipped, against the stages in §7:
    (`chatId`, text, reply id), so the reference (serviceUrl, tenant, bot id) lives in the cache
    above, keyed by conversation id, and `sendOutbound` looks it up and re-checks the tenant and the
    allowlist at send time. Still no token in either.
-7. **https only for the URLs that carry secrets.** `tokenUrl`, `openIdMetadataUrl` and
+7. **https only for the URLs that carry secrets, and the key source pinned.** `tokenUrl` and
    `allowedServiceUrls` must be https; plain http is accepted only to a loopback address (the
-   local stub).
+   local stub). `openIdMetadataUrl`, which decides which keys are trusted, is not a way to switch
+   validation off: it may only be `https://login.botframework.com/…` or a loopback address, and
+   anything else is refused at startup.
 8. **Managed identity and scope stamping (tenant design W1) not in this change.** The
    `identity: "managed"` outbound path and the `tenantId`/`agentId` scope on connector turns
    (`MICROSOFT_TENANT_INTEGRATION_DESIGN.md` D2, D4) remain to do; this change is the #20 secret-ref
    path.
 
-**Not done here:** I3 (the Agents Playground run needs the Playground installed, and its
-no-registration mode sends unauthenticated activities, which this fail-closed connector refuses by
-design; a Playground run with an app registration is the honest version of the leg), L1, Adaptive
+**Not done here:** I3 (dropped, see §7: neither Playground mode sends a token this connector
+accepts, and an app registration doesn't change that, since its tokens are Emulator-style), L1, Adaptive
 Cards, `invoke` activities, attachments, and message splitting beyond Teams' message size limit.
 The §6 (a) operator guidance (expected public URL, a curl check) is in the connector's `probe()`,
 which no status or doctor surface calls yet for any connector; `rejectedCount` (§6 (b)) is in
 `mindstone status --json`.
+
+### L1 checklist additions
+
+When the live leg runs (`LIVE_UAT_RUNBOOK.md`), also:
+
+- Watch the `iss` of the first real tokens (decode one from a request capture, never from a log)
+  and confirm it is `https://api.botframework.com`; anything else means §9 deviation 3 needs a
+  second look before any change.
+- Watch `rejectedCount` and `lastRejectReason` in `mindstone status --json` while sending the first
+  messages: a rising count during legitimate traffic is a misconfiguration (app id, tenant,
+  serviceUrl allowlist), not an attack.
+- Confirm the default serviceUrl allowlist (`https://smba.trafficmanager.net/`) against the
+  activities' real `serviceUrl`.
 
 ## References
 

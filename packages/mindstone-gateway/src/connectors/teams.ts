@@ -154,7 +154,19 @@ function isSecureOrLoopbackUrl(value: string): boolean {
   const url = parseHttpUrl(value);
   if (!url) return false;
   if (url.protocol === "https:") return true;
+  return isLoopbackHost(url);
+}
+
+function isLoopbackHost(url: URL): boolean {
   return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+}
+
+/** Bot Framework OpenID metadata: Microsoft's host over https, or a loopback stub. */
+function isAllowedOpenIdMetadataUrl(value: string): boolean {
+  const url = parseHttpUrl(value);
+  if (!url) return false;
+  if (isLoopbackHost(url)) return true;
+  return url.protocol === "https:" && url.host === "login.botframework.com";
 }
 
 function parseHttpUrl(value: string): URL | undefined {
@@ -191,7 +203,8 @@ export function isAllowedTeamsServiceUrl(serviceUrl: string, allowlist: readonly
 
 export type TeamsJwk = { kty?: string; kid?: string; n?: string; e?: string; endorsements?: unknown };
 
-export type BotFrameworkJwtResult = { ok: true; claims: Record<string, unknown> } | { ok: false; reason: string };
+/** `status` is the HTTP answer Microsoft prescribes when it isn't 401 (an unendorsed key is 403). */
+export type BotFrameworkJwtResult = { ok: true; claims: Record<string, unknown> } | { ok: false; reason: string; status?: 403 };
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
@@ -230,8 +243,8 @@ export async function verifyBotFrameworkJwt(
 
   const jwk = await options.getKey(header.kid);
   if (!jwk || jwk.kty !== "RSA" || typeof jwk.n !== "string" || typeof jwk.e !== "string") return { ok: false, reason: "token signing key unknown" };
-  // Bot Framework keys name the channels they may sign for.
-  if (!Array.isArray(jwk.endorsements) || !jwk.endorsements.includes(options.channelId)) return { ok: false, reason: "signing key not endorsed for this channel" };
+  // Bot Framework keys name the channels they may sign for; Microsoft prescribes 403 when the endorsement is missing.
+  if (!Array.isArray(jwk.endorsements) || !jwk.endorsements.includes(options.channelId)) return { ok: false, reason: "signing key not endorsed for this channel", status: 403 };
 
   let valid = false;
   try {
@@ -258,8 +271,8 @@ export async function verifyBotFrameworkJwt(
   return { ok: true, claims };
 }
 
-/** The Bot Framework signing keys from the OpenID metadata, cached; refetched daily and (rate-limited) on an unknown key id. */
-class BotFrameworkKeys {
+/** The Bot Framework signing keys from the OpenID metadata, cached; refetched daily and (rate-limited) on an unknown key id. Exported for the smoke. */
+export class BotFrameworkKeys {
   #keys = new Map<string, TeamsJwk>();
   #fetchedAt = 0;
   #lastAttempt = 0;
@@ -362,7 +375,11 @@ function teamsSettings(ctx: ConnectorContext): TeamsSettings {
   const tokenUrl = stringSetting(ctx, "tokenUrl") ?? `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
   const openIdMetadataUrl = stringSetting(ctx, "openIdMetadataUrl") ?? DEFAULT_OPENID_METADATA_URL;
   if (!isSecureOrLoopbackUrl(tokenUrl)) throw new Error("Teams tokenUrl must be https (http only to loopback)");
-  if (!isSecureOrLoopbackUrl(openIdMetadataUrl)) throw new Error("Teams openIdMetadataUrl must be https (http only to loopback)");
+  // The metadata decides which keys are trusted, so the override is not a way to switch validation
+  // off: it may point only at Microsoft's Bot Framework login host or at a loopback stub.
+  if (!isAllowedOpenIdMetadataUrl(openIdMetadataUrl)) {
+    throw new Error("Teams openIdMetadataUrl may only be https://login.botframework.com/… or a loopback address (a local stub)");
+  }
   return { appId, appPassword: ctx.credential, tenantId, tokenUrl, openIdMetadataUrl, allowedServiceUrls };
 }
 
@@ -604,7 +621,7 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
         getKey: (kid) => keys.get(kid),
       });
       if (stopped) return { status: 503, body: { error: "not running" } };
-      if (!verified.ok) return refuse(401, verified.reason);
+      if (!verified.ok) return refuse(verified.status ?? 401, verified.reason);
 
       if (activity.channelId !== TEAMS_CHANNEL_ID) return refuse(403, "activity channel is not msteams");
       if (teamsActivityTenant(activity) !== settings.tenantId) return refuse(403, "activity tenant is not the configured tenant");

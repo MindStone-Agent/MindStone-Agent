@@ -120,7 +120,7 @@ Bounds and what remains untested for these three: `docs/operations/LOCAL_MODELS.
 - human-at-keyboard TUI `/quit` spot-check (pty-verified already);
 - live validation of the production channel connectors against real Telegram / Slack / Discord / Synapse / email / calendar / Microsoft Teams services (the framework and connectors are smoke-tested non-live only);
 - pack registry Phase 2 — the signed static registry index and a `mindstone packs install <id>` auto-resolver (Phase 1 install is manual from a local `.mspack` + `.sig`);
-- Microsoft Teams: the Microsoft 365 Agents Playground leg and the live tenant leg (a real Entra app, Azure Bot and public HTTPS endpoint) of `docs/operations/TEAMS_CONNECTOR_DESIGN.md` §7 (#32); the connector is smoke-tested non-live only.
+- Microsoft Teams: the live tenant leg (a real Entra app, Azure Bot and public HTTPS endpoint) of `docs/operations/TEAMS_CONNECTOR_DESIGN.md` §7 (#32); the connector is smoke-tested non-live only.
 
 ## Media and demos
 

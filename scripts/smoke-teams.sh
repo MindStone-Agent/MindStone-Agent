@@ -77,7 +77,8 @@ STATUS_FILE="${RUNTIME_DATA}/connectors/teams/status.json"
 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS'
 import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync } from "node:crypto";
-import { TEAMS_CONNECTOR, isAllowedTeamsServiceUrl, teamsActivityToInbound, verifyBotFrameworkJwt } from "./packages/mindstone-gateway/src/index.ts";
+import { createServer } from "node:http";
+import { BotFrameworkKeys, TEAMS_CONNECTOR, isAllowedTeamsServiceUrl, teamsActivityToInbound, verifyBotFrameworkJwt } from "./packages/mindstone-gateway/src/index.ts";
 
 const BOT = "28:bot-app";
 const base = {
@@ -131,12 +132,57 @@ const unitSection = { appIdEnv: "UNIT_TEAMS_APP_ID", tenantIdEnv: "UNIT_TEAMS_TE
 const send = (extra: Record<string, unknown>) =>
   TEAMS_CONNECTOR.sendOutbound({ config: {}, channelConfig: { ...unitSection, ...extra }, credential: "unit-secret" } as never, { text: "x", chatId: "a:none" });
 await assert.rejects(send({ tokenUrl: "http://login.example/token" }), /tokenUrl must be https/);
-await assert.rejects(send({ openIdMetadataUrl: "http://login.example/meta" }), /openIdMetadataUrl must be https/);
+await assert.rejects(send({ openIdMetadataUrl: "http://login.example/meta" }), /openIdMetadataUrl may only be/);
 await assert.rejects(send({ allowedServiceUrls: ["http://smba.example/"] }), /not an https URL/);
 await assert.rejects(send({ allowedServiceUrls: [] }), /non-empty list/);
 process.env.UNIT_TEAMS_DOMAIN_TENANT = "example.onmicrosoft.com";
 await assert.rejects(send({ tenantIdEnv: "UNIT_TEAMS_DOMAIN_TENANT" }), /tenant id must be the directory \(tenant\) GUID/);
 await assert.rejects(TEAMS_CONNECTOR.sendOutbound({ config: {}, channelConfig: { ...unitSection, tenantIdEnv: "UNSET_TEAMS_TENANT" }, credential: "s" } as never, { text: "x", chatId: "a" }), /tenant id unresolved/);
+
+// The openIdMetadataUrl override can't switch validation off: Microsoft's host or loopback only, refused at startup.
+const startWith = (extra: Record<string, unknown>) =>
+  TEAMS_CONNECTOR.startInbound({ config: {}, channelConfig: { ...unitSection, ...extra }, credential: "unit-secret", registerHttpRoute: () => () => undefined } as never, async () => undefined);
+await assert.rejects(startWith({ openIdMetadataUrl: "https://keys.attacker.example/.well-known/openidconfiguration" }), /openIdMetadataUrl may only be/);
+await assert.rejects(startWith({ openIdMetadataUrl: "https://login.botframework.com.attacker.example/v1/.well-known/openidconfiguration" }), /openIdMetadataUrl may only be/);
+await assert.rejects(startWith({ openIdMetadataUrl: "http://login.botframework.com/v1/.well-known/openidconfiguration" }), /openIdMetadataUrl may only be/);
+
+// Two local servers: metadata on one origin, keys on another.
+const testJwk = { ...generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ format: "jwk" }), kid: "k1", endorsements: ["msteams"] };
+let keyFetches = 0;
+const keysServer = createServer((_req, res) => {
+  keyFetches += 1;
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ keys: [testJwk] }));
+});
+await new Promise<void>((resolve) => keysServer.listen(0, "127.0.0.1", resolve));
+const keysPort = (keysServer.address() as { port: number }).port;
+let jwksUriForMetadata = "";
+let metaPort = 0;
+// Serves metadata at /same (jwks_uri on this origin) and /cross (jwks_uri elsewhere), and its own keys at /keys.
+const metaServer = createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  if (req.url === "/keys") {
+    keyFetches += 1;
+    res.end(JSON.stringify({ keys: [testJwk] }));
+    return;
+  }
+  res.end(JSON.stringify({ jwks_uri: req.url === "/same" ? `http://127.0.0.1:${metaPort}/keys` : jwksUriForMetadata }));
+});
+await new Promise<void>((resolve) => metaServer.listen(0, "127.0.0.1", resolve));
+metaPort = (metaServer.address() as { port: number }).port;
+// jwks_uri on another origin (other port) is refused, and no key is fetched from it.
+jwksUriForMetadata = `http://127.0.0.1:${keysPort}/keys`;
+await assert.rejects(new BotFrameworkKeys(`http://127.0.0.1:${metaPort}/cross`).refresh(), /jwks_uri/);
+assert.equal(keyFetches, 0, "keys on another origin are never fetched");
+// Same origin works; then repeated unknown kids do not refetch inside the rate-limit window.
+const keySet = new BotFrameworkKeys(`http://127.0.0.1:${metaPort}/same`);
+await keySet.refresh();
+assert.equal(keyFetches, 1);
+assert.ok(await keySet.get("k1"), "known key found");
+for (let i = 0; i < 10; i += 1) assert.equal(await keySet.get(`unknown-${i}`), undefined);
+assert.equal(keyFetches, 1, `unknown key ids must not refetch the keys inside the window (fetched ${keyFetches} times)`);
+keysServer.close();
+metaServer.close();
 
 // serviceUrl allowlist
 const allow = ["https://smba.trafficmanager.net/"];
@@ -188,6 +234,8 @@ const refusals: Array<[string, string, string]> = [
   ["a.b", "malformed", "two parts"],
   ["", "missing", "empty"],
 ];
+const unendorsedResult = await verifyBotFrameworkJwt(sign({}, { kid: "k2" }), opts);
+assert.ok(!unendorsedResult.ok && unendorsedResult.status === 403, "an unendorsed key is 403, as Microsoft prescribes");
 for (const [token, fragment, label] of refusals) {
   const result = await verifyBotFrameworkJwt(token, opts);
   assert.equal(result.ok, false, `${label} must be refused`);
@@ -239,6 +287,8 @@ config.channels = {
     openIdMetadataUrl: `${stub}/v1/.well-known/openidconfiguration`,
     allowedServiceUrls: [`${stub}/teams/`],
     allowedSenders: ["0f0f0f0f-1111-2222-3333-444444444444"],
+    // The same person is the owner: their direct message is an owner turn, their channel post is not.
+    ownerSenders: ["0f0f0f0f-1111-2222-3333-444444444444"],
     queueDrainMs: 250,
   },
 };
@@ -369,7 +419,7 @@ refuse 401 "serviceUrl claim mismatch" "${GOOD}" '{"serviceUrl":"http://127.0.0.
 refuse 401 "alg none" "${GOOD}" '{"none":true}'
 refuse 401 "alg HS256" "${GOOD}" '{"alg":"HS256"}'
 refuse 401 "unknown key id" "${GOOD}" '{"kid":"not-a-key"}'
-refuse 401 "channel the key is not endorsed for" "$(activity "${DM_CONV}" personal "x" "${ALLOWED_AAD}" '{"channelId":"slack"}')"
+refuse 403 "channel the key is not endorsed for" "$(activity "${DM_CONV}" personal "x" "${ALLOWED_AAD}" '{"channelId":"slack"}')"
 WRONG_TENANT_EXTRA="$(printf '{"channelData":{"tenant":{"id":"%s"}},"conversation":{"tenantId":"%s"}}' "${OTHER_TENANT}" "${OTHER_TENANT}")"
 CONFLICT_TENANT_EXTRA="$(printf '{"conversation":{"tenantId":"%s"}}' "${OTHER_TENANT}")"
 EVIL_URL_EXTRA="$(printf '{"serviceUrl":"%s/evil/"}' "${STUB_URL}")"
@@ -385,8 +435,12 @@ BIG_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${GATEWAY_URL}/api
 test "${BIG_STATUS}" = "413" || { echo "oversized body: expected 413, got ${BIG_STATUS}" >&2; exit 1; }
 rm -f "${LOG_DIR}/big.json"
 refuse 403 "serviceUrl not allowlisted" "$(activity "${DM_CONV}" personal "x" "${ALLOWED_AAD}" "${EVIL_URL_EXTRA}")"
+# The gateway fetched the signing keys once at start; ten unknown key ids later it still has (rate limit).
+for i in $(seq 1 10); do refuse 401 "unknown key id ${i}" "${GOOD}" "{\"kid\":\"forged-${i}\"}"; done
+JWKS_FETCHES="$(curl -s "${STUB_URL}/_test/stats" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).jwksFetches))')"
+test "${JWKS_FETCHES}" = "1" || { echo "unknown key ids refetched the signing keys: ${JWKS_FETCHES} fetches" >&2; exit 1; }
 wait_for_status "\"rejectedCount\": ${REJECTED},"
-wait_for_status '"lastRejectReason": "activity serviceUrl is not allowlisted"'
+wait_for_status '"lastRejectReason": "token signing key unknown"'
 # Refused traffic never lands in lastError, so it can't hide a real error.
 if node -e 'const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.exit(s.lastError && /token|tenant|serviceUrl|bearer|activity|channel/.test(s.lastError) ? 0 : 1)' "${STATUS_FILE}"; then
   echo "refusals must not overwrite lastError: $(cat "${STATUS_FILE}")" >&2
@@ -428,6 +482,22 @@ if grep -rq '<at>MindStone</at>' "${RUNTIME_DATA}/transcripts/"; then
   exit 1
 fi
 grep -rq 'ambient chatter' "${RUNTIME_DATA}/transcripts/"
+# Owner trust: ownerSenders makes the owner's DM an owner turn; the same person's channel post is not one.
+RUNTIME_DATA="${RUNTIME_DATA}" node <<'NODE'
+const { readdirSync, readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const dir = join(process.env.RUNTIME_DATA, "transcripts");
+const entries = readdirSync(dir).filter((n) => n.endsWith(".jsonl")).flatMap((n) =>
+  readFileSync(join(dir, n), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+const user = (text) => {
+  const found = entries.filter((e) => e.role === "user" && e.text === text);
+  if (found.length !== 1) throw new Error(`expected one user entry "${text}", got ${found.length}`);
+  return found[0];
+};
+if (user("hello agent").metadata.ownerTurn !== true) throw new Error("the owner's Teams DM must be an owner turn");
+if (user("summarize the incident").metadata.ownerTurn !== false) throw new Error("the owner's Teams channel post must not be an owner turn");
+console.log("owner turn: DM yes, channel post no");
+NODE
 # The conversation-reference cache is private and holds no token.
 test "$(node -e 'console.log((require("node:fs").statSync(process.argv[1]).mode & 0o777).toString(8))' "${RUNTIME_DATA}/connectors/teams/conversations.json")" = "600"
 grep -q "\"${DM_CONV}\"" "${RUNTIME_DATA}/connectors/teams/conversations.json"
@@ -465,7 +535,24 @@ assert.equal(dead.length, 2, "both dead-letter after maxAttempts");
 assert.ok(dead.some((entry) => entry.message.text === "doomed" && entry.lastError === "Teams send failed: HTTP 503"), JSON.stringify(dead.map((d) => d.lastError)));
 assert.ok(dead.some((entry) => entry.message.text === "nobody wrote first" && /no conversation reference/.test(entry.lastError ?? "")), "no proactive sends");
 assert.equal(queue.status().pending, 0);
-console.log("teams restart delivery + dead-letter assertions passed");
+
+// Send-time re-checks: a cached reference is checked again against the CURRENT config.
+// (a) allowedServiceUrls narrowed after caching -> the reply never goes to the old serviceUrl.
+const narrowed = { ...ctx, channelConfig: { ...config.channels.teams, allowedServiceUrls: ["http://127.0.0.1:1/elsewhere/"] } };
+const sentBeforeRechecks = await sentCount();
+const recheck = new ConnectorDeliveryQueue("teams-recheck");
+recheck.enqueue({ text: "allowlist narrowed", chatId: process.env.DM_CONV }, { maxAttempts: 1 });
+await recheck.drain(((entry: { message: never }) => TEAMS_CONNECTOR.sendOutbound(narrowed as never, entry.message)) as never);
+// (b) tenant retargeted after caching -> the reference belongs to another tenant.
+process.env.TEAMS_SMOKE_OTHER_TENANT_ID = "bbbbbbbb-0000-0000-0000-000000000000";
+const retargeted = { ...ctx, channelConfig: { ...config.channels.teams, tenantIdEnv: "TEAMS_SMOKE_OTHER_TENANT_ID" } };
+recheck.enqueue({ text: "tenant retargeted", chatId: process.env.DM_CONV }, { maxAttempts: 1 });
+await recheck.drain(((entry: { message: never }) => TEAMS_CONNECTOR.sendOutbound(retargeted as never, entry.message)) as never);
+const rechecked = recheck.deadLetters();
+assert.ok(rechecked.some((e) => e.message.text === "allowlist narrowed" && /serviceUrl is not allowlisted/.test(e.lastError ?? "")), `narrowed allowlist must dead-letter: ${JSON.stringify(rechecked.map((e) => e.lastError))}`);
+assert.ok(rechecked.some((e) => e.message.text === "tenant retargeted" && /another tenant/.test(e.lastError ?? "")), `retargeted tenant must dead-letter: ${JSON.stringify(rechecked.map((e) => e.lastError))}`);
+assert.equal(await sentCount(), sentBeforeRechecks, "nothing was sent by the re-checked replies");
+console.log("teams restart delivery + dead-letter + send-time re-check assertions passed");
 TS
 
 # --- 4. Bad client secret / missing tenant fail visibly; Gateway stays healthy ---
