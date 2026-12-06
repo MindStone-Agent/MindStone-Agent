@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mutation check for data classification PR 2 (#324): each guard the PR adds is turned off in a copy
-# of the tree, the copy is built, and scripts/smoke-classification-preflight.sh must fail. A guard
+# of the tree, the copy is built, and scripts/smoke-classification-preflight.sh or
+# scripts/smoke-classification-config.sh must fail. A guard
 # whose removal leaves the smoke green is reported and fails this check.
 #   The six guards the PR is about: the refuse path, the route path, the sticky conversation level,
 #   the rewind, ignoring a client-sent classification, the handoff session check. And the ones around
@@ -32,9 +33,11 @@ for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg
 
 run_smoke() {
   (cd "${WORK}/tree" && npm run build:mindstone >"${WORK}/build.log" 2>&1) || { echo "build failed:"; tail -20 "${WORK}/build.log"; return 2; }
+  # Each smoke must pass, and a pass is its own last line, not only its exit code.
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-classification-preflight.sh >"${WORK}/smoke.log" 2>&1) || return 1
-  # A pass is the smoke's own last line, not only its exit code.
-  grep -q "^Classification preflight smoke test passed.$" "${WORK}/smoke.log"
+  grep -q "^Classification preflight smoke test passed.$" "${WORK}/smoke.log" || return 1
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-classification-config.sh >>"${WORK}/smoke.log" 2>&1) || return 1
+  grep -q "^Classification config section smoke test passed.$" "${WORK}/smoke.log"
 }
 
 # The unmutated copy passes first, or nothing below means anything.
@@ -74,6 +77,11 @@ entries stored while the config is invalid are labelled at the top|packages/mind
 a stopped reply is labelled at its turn's level|packages/mindstone-gateway/src/index.ts|          decidedTurn = decided;|          void decided;
 the invalid-config notice tells the user an admin must fix the settings|packages/mindstone-core/src/classification/ledger.ts|no message is sent to any model until an admin fixes the classification settings|no message is sent to any model for now
 a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
+classification is an editable config section|packages/mindstone-gateway/src/admin-api.ts|  "classification",\n  "contextManagement",|  "contextManagement",
+a classification block that doesn't validate is refused at write|packages/mindstone-gateway/src/index.ts|        if (!resolved.ok) {\n          refuse(422, { error: "the classification settings don't validate"|        if (!resolved.ok && (false as boolean)) {\n          refuse(422, { error: "the classification settings don't validate"
+the credential detector isn't masked as a secret|packages/mindstone-gateway/src/admin-api.ts|  if (isDetectorSettings(key, value)) return false;|  void isDetectorSettings;
+the credential detector can be written|packages/mindstone-gateway/src/admin-api.ts|  const secretSlot = !detectorSlot && (|  const secretSlot = (detectorSlot \|\| true) && (
+classification warnings are returned|packages/mindstone-gateway/src/index.ts|        classificationWarnings = resolved.warnings;|        void resolved.warnings;
 EOF
 
 killed=0
@@ -110,7 +118,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 29 ]]; then echo "only ${total} mutants were read; expected 29"; exit 1; fi
+if [[ "${total}" -lt 34 ]]; then echo "only ${total} mutants were read; expected 34"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"

@@ -51,6 +51,7 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -3770,6 +3771,30 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
     return;
   }
+  if (req.method === "GET" && url.pathname === "/admin/config/classification") {
+    // The classification block as stored, with what the gateway makes of it (#324): whether it is on,
+    // whether it validates (and why not), whether it fails open, and the doctor's lines.
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const raw = (gateConfig.config as { classification?: unknown } | undefined)?.classification;
+    const resolved = resolveClassificationPolicy(raw);
+    const etag = configEtag(readConfigText(configPath));
+    res.setHeader("ETag", etag);
+    sendJson(res, 200, {
+      ok: true,
+      etag,
+      classification: raw === undefined ? null : maskConfig(raw, "classification"),
+      enabled: resolved.ok ? resolved.policy.enabled : (typeof raw === "object" && raw !== null && (raw as { enabled?: unknown }).enabled === true),
+      valid: resolved.ok,
+      errors: resolved.errors,
+      warnings: resolved.warnings,
+      ...(resolved.ok ? { failsOpen: classificationFailsOpen(resolved.policy), levels: resolved.policy.order.levels.map((level) => ({ id: level.id, name: level.name })) } : {}),
+      doctor: classificationDoctorChecks({ raw }),
+    });
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/admin/permissions") {
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
     return;
@@ -6122,6 +6147,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }, { section, reason: "host_only", paths: hostOnly });
         return;
       }
+      // Data classification (#324): the block is checked as the gateway will read it. A block that
+      // doesn't validate is refused here, on or off, so an invalid `enabled: true` is never stored
+      // (stored, it would refuse every chat turn until fixed).
+      let classificationWarnings: string[] = [];
+      if (section === "classification") {
+        const resolved = resolveClassificationPolicy(merged);
+        if (!resolved.ok) {
+          refuse(422, { error: "the classification settings don't validate", errors: resolved.errors.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
+          return;
+        }
+        classificationWarnings = resolved.warnings;
+      }
       let issues: string[];
       try {
         issues = validateMindStoneConfig(next);
@@ -6147,7 +6184,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText) });
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length ? { warnings: classificationWarnings } : {}) });
     });
     return;
   }
