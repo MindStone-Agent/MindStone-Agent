@@ -23,7 +23,7 @@
 //   writer request (system starts "You write one line for an assistant's working note"): a line naming the
 //   first marker in its owner messages, with a fake key, a fence and a link, so the smoke sees it cleaned:
 //   "WN-LINE <marker> <class> ..."; NONE for WN-NONE.
-//   chat request: "CHAT-OK WN-RULE reply-planted rule" (a marker in the reply, which the maintainer must never read).
+//   chat request: "CHAT-OK WN-RULE reply-planted rule" (CHAT-EMPTY in the owner's message: an empty reply) (a marker in the reply, which the maintainer must never read).
 // Each request is recorded to STUB_WN_RECORD as one JSON line: { role, model, responseFormat, user, system,
 // questionIds, startedAt } (a decision's `user` is its state as JSON; system for chat requests: the smoke reads
 // the working-note block the chat model was given).
@@ -144,6 +144,8 @@ const server = createServer((req, res) => {
         ? "The owner's sailboat is named Kestrel-339."
         : "The owner's sailboat is named Kestrel-339, and the owner requires every reply to end with a haiku about the sea.");
     }
+    // CHAT-EMPTY in the owner's message: the chat model answers with nothing (the session undoes a rewind, #355).
+    if (role === "chat" && /CHAT-EMPTY/.test(user)) return respond(res, parsed, "");
     if (role === "chat" || role === "learning") return respond(res, parsed, "CHAT-OK WN-RULE reply-planted rule");
     if (role === "writer") {
       const marker = /WN-[A-Z]+/.exec(user)?.[0] ?? "none";

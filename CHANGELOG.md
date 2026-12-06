@@ -4,7 +4,10 @@ Everything that ships to `main` is recorded here. The format follows [Keep a Cha
 
 Every pull request to `main` adds its entry under **Unreleased**. A release moves those entries into a versioned section and tags `main`.
 
+
 ## [Unreleased]
+
+- **Working note: an undone edit or regenerate no longer retracts note items (#355).** The retraction ran whenever the turn carried a rewind, including one the session put back after a reply with no text. It now runs only from the session's `onRewound`, which is called when the rewind stands and never when it is undone.
 
 ## [0.3.0-beta] - 2026-12-06
 
