@@ -12,7 +12,8 @@
 #   K4. Framing: between two lines with the same random marker, a new marker each call, as reference information
 #       only; recall's pointer to the command-line search is taken out (control: recall's text has it).
 #   K5. Masking: a secret (a GitHub token) is masked always; a payment card is masked with classification on and not
-#       with it off (controls: both are in the KB's recall text).
+#       with it off (controls: both are in the KB's recall text); with both where a hit's cut falls, no piece of
+#       either is shown (masked before the cut; control: the cut does fall inside that line).
 #   K6. The when-to-use line: present for kb_search only, at most 200 characters.
 #   K7. Config: tools.kbSearch is validated; the admin PATCH lets tools.kbSearch.enabled go off and on freely and
 #       nothing else under tools.kbSearch.
@@ -23,6 +24,8 @@
 #   G2. A Console user's (non-owner) turn is not offered kb_search.
 #   G3. tools.kbSearch.enabled false takes it away from the owner's turn (which keeps its memory tools).
 #   G4. With no knowledge base, the owner's turn is not offered kb_search.
+#   G5. With a persona active, the owner's turn searches the persona's list (the handbook, outside it, isn't searched)
+#       and the persona's own private KB: the gateway hands the tool the turn's components.
 # Binds gateway port base+88; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -196,6 +199,34 @@ const classified = { loaded, ledger: { level: loaded.policy.order.bottom, labels
 r = await search({ query: "Vaultcard deploy token" }, classConfig, { classified });
 if (!r.text.includes("Vaultcard") || r.text.includes(CARD) || r.text.includes(TOKEN) || !r.text.includes("[payment card]")) bad.push("K5 with classification on, the card should be masked: " + r.text);
 
+// K5, across the cut: the token and the card sit where a hit's 2,000-character cut falls (the padding moves them
+// two characters a step), and no piece of either is shown: they are masked before the cut.
+{
+  const edgeRoot = path.join(process.env.KB_ROOT, "..", "kbs-edge");
+  let cutSeen = 0, cutThroughSecret = 0;
+  for (let extra = 0; extra < 60; extra += 2) {
+    const G = path.join(edgeRoot, "g" + extra);
+    const dir = path.join(G, "cut", "sources");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(G, "cut", "kb.json"), "{}");
+    let md = "# Frobdoc\n\nfrobnitz intro.\n\n";
+    for (let i = 0; i < 18; i++) md += `## Part ${i}\n\nfrobnitz filler words go here number ${i} ${"y".repeat(40 + (i === 0 ? extra : 0))}.\n\n`;
+    md += `## Secret\n\nfrobnitz card ${CARD} and the token ${TOKEN} end.\n`;
+    fs.writeFileSync(path.join(dir, "f.md"), md);
+    const ingested = await core.ingestMindStoneKnowledgebase(G, "cut", {});
+    if (!ingested.ok) { bad.push("K5 control: the edge KB didn't ingest: " + ingested.error); break; }
+    const config = { routing: { mode: "pi-session" }, knowledgebases: { dir: G }, classification: { enabled: true } };
+    const [tool] = kbSearchToolsForTurn({ config, audience: "owner", components: {}, classified, embedder: () => undefined });
+    const text = (await tool.execute("c", { query: "frobnitz" })).content[0].text;
+    if (text.includes("(cut: this result had")) cutSeen += 1;
+    // The cut falls inside the secret line: the line's start is shown and its end ("end.") is not.
+    if (text.includes("frobnitz card") && !text.includes(" end.")) cutThroughSecret += 1;
+    const pieces = [...text.matchAll(/ghp_[A-Za-z0-9]+|4111(?:[ ]?\d){2,}/g)].map((m) => m[0]);
+    if (pieces.length) bad.push(`K5 a piece of a secret or card was shown across the cut (padding ${extra}): ${pieces.join(", ")}`);
+  }
+  if (cutSeen === 0 || cutThroughSecret === 0) bad.push(`K5 control: the cut never fell inside the secret line (cut ${cutSeen}, through it ${cutThroughSecret}): the check proves nothing`);
+}
+
 // K6. The when-to-use line.
 const line = TOOL_WHEN_TO_USE.kb_search ?? "";
 if (!line || line.length > 200) bad.push("K6 the when-to-use line is missing or over 200 characters: " + line.length);
@@ -321,5 +352,31 @@ T4='M-CALL kb_search {"query": "Kestrelhall weekend hours"} with no KB'
 recorded "${T4}" '
 if (rows[0].tools.includes("kb_search")) bad.push("G4 a turn with no knowledge base was offered kb_search");
 if (!rows[0].tools.includes("mindstone_memory_search")) bad.push("G4 control: the owner turn lost its memory tools too: " + rows[0].tools.join(","));' || fail "G4"
+
+# G5. An active persona's turn, through the gateway: its global list holds only "many", so the handbook isn't
+# searched (control: G1 found it with no persona), and its own private KB is (the gateway passes the turn's components).
+node --input-type=module -e '
+import fs from "node:fs";
+import path from "node:path";
+import * as core from "./packages/mindstone-core/dist/index.js";
+const paths = core.runtimePathsFromEnv();
+const config = core.loadMindStoneConfig(core.resolveConfigPath(process.env, paths)).config;
+const dir = path.join(core.personasDirFromConfig(config, paths), "kbpersona");
+fs.mkdirSync(path.join(dir, "knowledgebases", "kbp-notes", "sources"), { recursive: true });
+fs.writeFileSync(path.join(dir, "PERSONA.md"), "# kbpersona\n\nA persona for the kb_search smoke.\n");
+fs.writeFileSync(path.join(dir, "knowledgebases.json"), JSON.stringify(["many"]));
+fs.writeFileSync(path.join(dir, "knowledgebases", "kbp-notes", "kb.json"), JSON.stringify({ name: "kbp-notes", version: "0.1.0" }));
+fs.writeFileSync(path.join(dir, "knowledgebases", "kbp-notes", "sources", "notes.md"), "# Notes\n\nThe Wombatfield code is KBPERSONA-PRIVATE-MARK.\n");
+const ingested = await core.ingestMindStoneKnowledgebase(path.join(dir, "knowledgebases"), "kbp-notes", {});
+if (!ingested.ok) { console.error(ingested.error); process.exit(1); }' || fail "G5 the persona fixture"
+set_config "{\"tools\": {}, \"knowledgebases\": {\"dir\": \"${KB_ROOT}\"}, \"personas\": {\"active\": \"kbpersona\"}}"
+T5='M-MULTI [{"name": "kb_search", "arguments": {"query": "Kestrelhall weekend hours"}}, {"name": "kb_search", "arguments": {"query": "Wombatfield code"}}]'
+[[ "$(turn admin conv-kb-persona "${T5}")" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "G5 the persona turn was not answered"; }
+recorded "${T5}" '
+if (!rows[0].tools.includes("kb_search")) bad.push("G5 the persona turn was not offered kb_search: " + rows[0].tools.join(","));
+const results = rows.flatMap((r) => r.toolMessages).filter((t) => t.includes("Result of kb_search"));
+if (results.length !== 2) bad.push("G5 expected two kb_search results, got " + results.length);
+if (results.some((t) => t.includes("HANDBOOK-HOURS-MARK"))) bad.push("G5 the persona list did not narrow the search: the handbook was searched");
+if (!results.some((t) => t.includes("KBPERSONA-PRIVATE-MARK"))) bad.push("G5 the persona private KB was not searched");' || fail "G5"
 
 echo "PASS: kb_search is offered to owner and tenant pi-session turns with a knowledge base and to no one else, searches only the turn's knowledge bases, caps, frames and masks its results, has its switch, config checks, doctor line and when-to-use line, and reaches the model through the gateway"

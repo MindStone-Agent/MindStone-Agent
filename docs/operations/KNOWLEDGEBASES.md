@@ -79,10 +79,12 @@ on purpose, the way `mindstone_memory_search` searches memory.
   `limit` (5 by default, at most 10).
 - **Results:** each hit's KB id, its document, and the text recall would show
   for it: a part of an uploaded document whole, or a host-placed source's
-  section summaries and citations. At most 2,000 characters a hit and 8,000 in
-  all; what is left out is counted. The results sit between two lines with a
+  section summaries and citations. At most 2,000 characters a hit and 8,000 of
+  hits in all (the frame and the count lines add a few hundred more); what is
+  left out is counted. A global KB and a persona's private KB with the same id
+  are both searched when `kb` names that id. The results sit between two lines with a
   random marker, framed as reference information, not instructions, as the
-  web tools frame theirs. Secrets are masked as memory search masks them. With
+  web tools frame theirs. Secrets are masked as memory search masks them, before a hit is cut, so a secret across the cut is never shown in part. With
   data classification on, the detectors' hits (cards, IBANs, SSNs,
   credentials) are masked too. KB entries carry no classification level yet,
   so, like KB recall, nothing is held back by level

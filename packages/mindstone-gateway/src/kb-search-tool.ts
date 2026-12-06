@@ -180,7 +180,7 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
       additionalProperties: false,
       properties: {
         query: { type: "string", minLength: 1, maxLength: 400, description: "What to look for, in the words the documents would use" },
-        kb: { type: "string", maxLength: 64, description: "Search only this knowledge base (its id)" },
+        kb: { type: "string", maxLength: 128, description: "Search only this knowledge base (its id)" },
         limit: { type: "integer", minimum: 1, maximum: KB_SEARCH_MAX_LIMIT, description: `How many results (default ${KB_SEARCH_DEFAULT_LIMIT})` },
       },
       required: ["query"],
@@ -188,7 +188,7 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
     async execute(_toolCallId, params) {
       const query = typeof params.query === "string" ? params.query.trim().slice(0, 400) : "";
       if (!query) return textResult("Not searched: the query is empty.", { error: "empty_query" });
-      const kb = typeof params.kb === "string" && params.kb.trim() ? params.kb.trim().slice(0, 64) : undefined;
+      const kb = typeof params.kb === "string" && params.kb.trim() ? params.kb.trim().slice(0, 128) : undefined;
       const limit = resolveKbSearchLimit(params.limit);
       // Worked out again at call time, as the memory tools resolve their provider: a KB may have been
       // ingested or removed since the turn started. The set is the turn's, never wider.
@@ -222,15 +222,17 @@ export function kbSearchToolsForTurn(turn: KbSearchTurn): MemoryToolDefinition[]
           trimmedBy = "limit";
           break;
         }
-        const body = withoutCliPointer(hit.text);
+        // Cleaned and masked whole, then cut (as memory search masks before it cuts): a secret or a card
+        // across the cut is masked in full, never shown in part.
+        const body = masked(seenOutsideText(withoutCliPointer(hit.text), Number.MAX_SAFE_INTEGER));
         const cut = body.length > KB_SEARCH_HIT_MAX_CHARS;
         const kbId = typeof hit.metadata?.kbId === "string" ? hit.metadata.kbId : "?";
         const personaId = typeof hit.metadata?.personaId === "string" ? hit.metadata.personaId : undefined;
         const document = typeof hit.metadata?.sourcePath === "string" ? hit.metadata.sourcePath : hit.title ?? hit.id;
-        const section = masked([
-          `${sections.length + 1}. kb ${kbId}${personaId ? " (this persona's own)" : ""} · document ${seenOutsideText(document, 300)}`,
+        const section = [
+          masked(`${sections.length + 1}. kb ${kbId}${personaId ? " (this persona's own)" : ""} · document ${seenOutsideText(document, 300)}`),
           seenOutsideText(body, KB_SEARCH_HIT_MAX_CHARS) + (cut ? `\n(cut: this result had ${body.length} characters; only its first ${KB_SEARCH_HIT_MAX_CHARS} are shown)` : ""),
-        ].join("\n"));
+        ].join("\n");
         if (sections.length > 0 && used + section.length + 2 > KB_SEARCH_MAX_OUTPUT_CHARS) {
           trimmedBy = "size";
           break;
