@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **`kb_search`: the agent searches the knowledge bases on purpose** (#342 item 7). A gateway tool on `pi-session` turns that searches exactly the knowledge bases the turn's automatic recall would use (the persona's global list, a workflow step's narrowing, the persona's own private KBs; never another persona's), with recall's own ranking. Arguments `query`, `kb` (one KB) and `limit` (5 by default, at most 10). Each hit gives its KB id, document and text, at most 2,000 characters a hit and 8,000 in all, framed between random marker lines as reference information only; secrets masked, and detector hits too with data classification on (KB entries carry no level yet, so, like recall, nothing is held back by level). Offered to the owner's and a tenant's turns that have an indexed knowledge base, not with `routing.pi.noExtensions`; the description names the turn's KBs. `tools.kbSearch.enabled: false` turns it off (free either way in the Console); doctor shows it. A when-to-use line in the tools statement, 13 `kb-*` cases in the tool-use eval (whose harness now ingests a small knowledge base to offer it), and `npm run smoke:kb-search`. See docs/operations/KNOWLEDGEBASES.md, "The agent's kb_search tool".
+
 ## [0.3.0-beta] - 2026-12-06
 
 Tested with **MindStone Console 0.2.0-beta**.

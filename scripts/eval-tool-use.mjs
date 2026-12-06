@@ -21,7 +21,8 @@
 // model once.
 //
 // The tools a case lists are switched on through the gateway's own config (memory tools, delegate via
-// a second agent, Pi built-ins, the sandbox's tools and share_file); the tools the gateway really
+// a second agent, Pi built-ins, the sandbox's tools and share_file, kb_search with a small knowledge base the
+// harness ingests, EVAL_KB); the tools the gateway really
 // offered are checked against the list, and a case where they differ, or whose turn asked the model
 // more than once or hit an error, is an ERROR: in no tool's precision or recall, and counted as not
 // passed toward the pass bar. MCP tools aren't offered yet.
@@ -70,6 +71,7 @@ export const DEFAULT_CANNED_RESULTS = Object.freeze({
   web_fetch: "The page is empty.",
   memory_save: "Saved to memory (id 20260101T000000000Z-00000000). Say in your reply what you saved; the owner can undo it on the Memory page.",
   working_note_add: "Added to this conversation's working note as a rule (item wn-00000000). It applies for the rest of this conversation.",
+  kb_search: "No results.",
 });
 
 function usage(message) {
@@ -128,7 +130,9 @@ function parseArgs(argv) {
  * come as a pair and only with extensions on, as delegate does; delegate needs a second agent; share_file
  * comes with the sandbox, whose tools are then the turn's read/bash/edit/write; memory_save and working_note_add
  * (#342 PR B) come together with the memory tools on the owner's Console turn (the harness sends the admin role and
- * a user id), and are switched off with memory.agentSaves.enabled false when the case doesn't list them.
+ * a user id), and are switched off with memory.agentSaves.enabled false when the case doesn't list them. kb_search
+ * (#342 item 7) comes with the memory tools when the turn has a knowledge base: the harness points
+ * knowledgebases.dir at its small eval KB (EVAL_KB) only for the cases that list it.
  */
 export function turnConfig(tools) {
   const set = new Set(tools);
@@ -149,7 +153,9 @@ export function turnConfig(tools) {
   // only with a search provider, so web_search alone can't be offered.
   if (set.has("web_search") && !set.has("web_fetch")) return { error: "the gateway offers web_search only with web_fetch: list both" };
   if (set.has("web_fetch") && !memory) return { error: "the gateway offers the web tools only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
-  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves };
+  // kb_search (#342 item 7): offered when the turn has a knowledge base, and taken away by routing.pi.noExtensions as the memory tools are.
+  if (set.has("kb_search") && !memory) return { error: "the gateway offers kb_search only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
+  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves, kbSearch: set.has("kb_search") };
 }
 
 function freePort() {
@@ -426,13 +432,44 @@ function writeConfig(runtime, model, tools) {
   config.sandbox = { enabled: turn.sandbox };
   // The web tools are on by default for the owner: switched on only for the cases that list them. The
   // recorder answers every call, so the search provider is never asked (an address nothing listens on).
-  config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) } };
+  config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) }, kbSearch: { enabled: turn.kbSearch } };
+  // kb_search is offered only when the turn has a knowledge base: the eval KB for the cases that list it, an empty
+  // folder for the rest (so their prompts are what they were before kb_search).
+  config.knowledgebases = { dir: join(runtime, turn.kbSearch ? "eval-kbs" : "eval-kbs-none") };
   config.agents = { default: config.agents.default };
   if (turn.delegate) config.agents.helper = { id: "helper", defaultModel: `${PROVIDER}/${model}`, description: "A general helper that works on a task alone and reports back." };
   // Whole or not at all: the gateway reads the config on every request.
   const temp = `${configPath}.${process.pid}.tmp`;
   writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`);
   renameSync(temp, configPath);
+}
+
+/**
+ * The eval's knowledge base (#342 item 7): a small office handbook of a made-up company, ingested as `mindstone kb
+ * ingest` would, so the gateway offers kb_search to the cases that list it. Its id, name and description are what the
+ * tool's description names; the recorder answers every call, so its text never reaches the model.
+ */
+export const EVAL_KB = Object.freeze({
+  id: "handbook",
+  catalog: { name: "Harborline office handbook", description: "Harborline staff policies: office hours, parking, building badges, expenses and work travel" },
+  sources: {
+    "hours.md": "# Office hours\n\nThe Harborline office is open 8 to 6 on weekdays and 9 to 1 on Saturdays.\n",
+    "parking.md": "# Parking\n\nStaff park on level 2 of the Pier Street garage with a validated ticket.\n",
+    "badges.md": "# Building badges\n\nReport a lost badge to the front desk; a replacement costs 15 dollars.\n",
+    "expenses.md": "# Expenses\n\nThe daily meal limit on work travel is 60 dollars. Receipts are due within 30 days.\n",
+    "travel.md": "# Work travel\n\nBook flights through the Bluewater Travel portal; economy class for trips under 6 hours.\n",
+  },
+});
+
+async function writeEvalKnowledgebase(runtime) {
+  const dir = join(runtime, "eval-kbs");
+  mkdirSync(join(dir, EVAL_KB.id, "sources"), { recursive: true });
+  mkdirSync(join(runtime, "eval-kbs-none"), { recursive: true });
+  writeFileSync(join(dir, EVAL_KB.id, "kb.json"), JSON.stringify(EVAL_KB.catalog));
+  for (const [name, text] of Object.entries(EVAL_KB.sources)) writeFileSync(join(dir, EVAL_KB.id, "sources", name), text);
+  const { ingestMindStoneKnowledgebase } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
+  const ingested = await ingestMindStoneKnowledgebase(dir, EVAL_KB.id, {});
+  if (!ingested.ok) throw Object.assign(new Error(`could not ingest the eval knowledge base: ${ingested.error}`), { exitCode: 2 });
 }
 
 /** Pi's settings for the eval's sessions: no retries (a retried turn's calls would mix with the first try's), and the turn's deadline as the idle timeout. */
@@ -523,6 +560,7 @@ async function main() {
     const tokenFile = join(runtime, "sandbox-token");
     writeFileSync(tokenFile, randomBytes(24).toString("hex"), { mode: 0o600 });
     tripwire = await startSandboxTripwire(sandbox);
+    await writeEvalKnowledgebase(runtime);
 
     // TOOL_USE_EVAL_KEEPALIVE_MS: for the smoke, which checks the keepalive with a short one.
     const keepaliveMs = Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) > 0 ? Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) : 10_000;

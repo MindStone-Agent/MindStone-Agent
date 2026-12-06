@@ -20,6 +20,7 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "web_fetch",
   "memory_save",
   "working_note_add",
+  "kb_search",
 ]);
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;

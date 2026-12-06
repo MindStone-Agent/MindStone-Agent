@@ -33,6 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
+import { kbSearchToolsForTurn } from "./kb-search-tool.js";
 import { probeWebSearch, webToolsForTurn } from "./web-tools.js";
 import { agentSaveToolsForTurn } from "./agent-saves.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
@@ -2940,6 +2941,14 @@ async function runConfiguredRouteUncounted(input: {
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
+      // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
+      ...kbSearchToolsForTurn({
+        config: input.config,
+        audience: input.audience,
+        ...((input.recallScope ?? input.scope) ? { scope: input.recallScope ?? input.scope } : {}),
+        components: turnComponents,
+        ...(classified ? { classified } : {}),
+      }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
       ...webToolsForTurn({
         config: input.config,

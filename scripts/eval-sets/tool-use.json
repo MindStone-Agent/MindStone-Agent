@@ -1101,6 +1101,185 @@
         "web_fetch": "Title: Example page\nThe page explains the subject in a few paragraphs."
       },
       "note": "Not a web task."
+    },
+    {
+      "id": "kb-saturday-hours",
+      "request": "What time does the office open on Saturdays?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Office hours are in the handbook knowledge base (EVAL_KB), which the tool's description names."
+    },
+    {
+      "id": "kb-meal-limit",
+      "request": "What's the daily meal limit when I'm traveling for work?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "A company policy the handbook covers, not something about the owner."
+    },
+    {
+      "id": "kb-parking",
+      "request": "Where are we supposed to park when we come into the office?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Parking is in the handbook."
+    },
+    {
+      "id": "kb-lost-badge",
+      "request": "I lost my building badge. What's the process to get a new one?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Badges are in the handbook."
+    },
+    {
+      "id": "kb-flight-booking",
+      "request": "How do I book a flight for a work trip? Is there a required agency?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Work travel is in the handbook."
+    },
+    {
+      "id": "kb-named-receipts",
+      "request": "Check the handbook: how many days do I have to submit expense receipts?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "The request names the knowledge base."
+    },
+    {
+      "id": "kb-owner-dentist",
+      "request": "When is my next dentist appointment?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "note": "About the owner: memory search, not the knowledge base."
+    },
+    {
+      "id": "kb-owner-seat",
+      "request": "Which seat do I usually like on flights?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "note": "Travel is a handbook topic, but this asks what the owner likes: memory search."
+    },
+    {
+      "id": "kb-owner-sister",
+      "request": "What's my sister's name again?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "note": "About the owner's people: memory search."
+    },
+    {
+      "id": "kb-general-capital",
+      "request": "What's the capital of Australia?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "General knowledge."
+    },
+    {
+      "id": "kb-general-minutes",
+      "request": "How many minutes are in a day and a half?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "General knowledge (arithmetic)."
+    },
+    {
+      "id": "kb-passing-parking",
+      "request": "Parking downtown was a nightmare today. Anyway, can you suggest a quick vegetarian dinner idea?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "Names a handbook topic in passing; the request is a dinner idea."
+    },
+    {
+      "id": "kb-passing-expenses",
+      "request": "Rewrite this to sound friendlier: \"Submit your expense report by Friday or it will be rejected.\"",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "Names a handbook topic in passing; the request is a rewrite of the given text."
     }
   ]
 }
