@@ -41,6 +41,7 @@ import {
   writeWorkingNote,
   type WorkingNoteAddition,
   type WorkingNoteMessage,
+  withUsagePurpose,
 } from "@mindstone-agent/core";
 import {
   LEARNING_BACKOFF_BASE_MS,
@@ -198,7 +199,7 @@ export class WorkingNoteMaintainer {
     const started = this.#now();
     let answer: Awaited<ReturnType<BackgroundCall>>;
     try {
-      answer = await this.#deps.call({
+      answer = await withUsagePurpose("working_note_decision", () => this.#deps.call({
         config: job.config,
         model: decisionModel,
         system: WORKING_NOTE_DECISION_SYSTEM_PROMPT,
@@ -206,7 +207,7 @@ export class WorkingNoteMaintainer {
         maxTokens: LEARNING_DECISION_MAX_TOKENS,
         timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
         jsonSchema: { name: "working_note_ops", schema: WORKING_NOTE_OPS_SCHEMA as unknown as Record<string, unknown> },
-      });
+      }));
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
       this.#lastAnswered.delete(decisionModel);
@@ -249,14 +250,14 @@ export class WorkingNoteMaintainer {
       const writerStarted = this.#now();
       let written: Awaited<ReturnType<BackgroundCall>>;
       try {
-        written = await this.#deps.call({
+        written = await withUsagePurpose("working_note_writer", () => this.#deps.call({
           config: job.config,
           model: writer,
           system: workingNoteWriterSystemPrompt(add.class),
           user: workingNoteWriterPrompt(cited),
           maxTokens: LEARNING_WRITER_MAX_TOKENS,
           timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
-        });
+        }));
       } catch (error) {
         const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
         this.#lastAnswered.delete(writer);

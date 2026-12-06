@@ -693,6 +693,11 @@ const repairedLog = gatewayLog().split("\n").filter((l) => /working note's decis
 if (!repairedLog.length || repairedLog.some((l) => /invented|French|budget/.test(l))) bad.push("G4 the repair log line: " + JSON.stringify(repairedLog));
 if (readWorkingNote(sessionOf(C), paths).items.some((i) => i.class === "rule")) bad.push("G4 a rule was added from a repaired answer");
 
+// G5b. The usage ledger (#334) names the working note's calls by purpose.
+{
+  const usage = await fetch(`${process.env.BASE}/admin/usage/summary?groupBy=purpose`, { headers: admin }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  if (usage.status !== 200 || !usage.text.includes("working_note_decision") || !usage.text.includes("working_note_writer")) bad.push("G5b the usage ledger's purposes: " + usage.status + " " + usage.text.slice(0, 300));
+}
 // G5. The admin route.
 const sessionA = sessionOf(A);
 const getNote = (key, headers = admin) => fetch(`${process.env.BASE}/admin/memory/working-note?sessionKey=${encodeURIComponent(key)}`, { headers }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
