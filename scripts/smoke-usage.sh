@@ -22,7 +22,11 @@
 #   G9. CSV export: one line per call, the header, a grouped export; audited.
 #   G10. No message text in the ledger: the prompts, replies, tool arguments and a client's words in the
 #        `user` field are nowhere in the database files.
-#   G11. The price table and retention through PATCH /admin/config/usage, with the permission rules.
+#   G11. The price table (through its route) and retention (through PATCH /admin/config/usage), with the permission rules.
+#   G12. The price table route (GET/PUT /admin/usage/prices): admins only, unmasked, a strong If-Match
+#        (428, 412 with two editors, nothing lost), a credential in a source refused, audited with counts;
+#        the masked config carries no prices, a whole-section round trip leaves them as they are, and PATCH
+#        config/usage with prices is refused (400) in favour of the route.
 # Binds gateway port base+81; the stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,6 +57,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   usageLedgerId, usageConfigIssues, usagePriceTable, recordModelUsage, setModelUsageSink, withUsageAttribution, withUsagePurpose,
+  priceSourceHasCredential, priceTableSourceIssues, priceTableForDisplay, PRICE_SOURCE_HIDDEN,
   UsageLedger, usageCallsCsv, usageCsvField, validateMindStoneConfig,
 } from "./packages/mindstone-core/dist/index.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
@@ -90,6 +95,33 @@ for (const [label, usage] of [
   if (validateMindStoneConfig({ usage }).length === 0) bad.push(`U2 validateMindStoneConfig accepted ${label}`);
 }
 if (usagePriceTable({ prices: [{ ...good.prices[0], input: -1 }, good.prices[1]] }).size !== 1) bad.push("U2 an invalid entry priced something");
+// A price source is a citation: a credential in a source a save adds or changes is refused, never masked.
+for (const source of ["https://user:pass@example.com/pricing", "https://example.com/pricing?api_key=abc123", "https://bucket.example.com/p.pdf?X-Amz-Signature=deadbeef", "https://example.com/p?ACCESS_TOKEN=x", "https://example.com/p?api%5Fkey=x", "contract AKIAIOSFODNN7EXAMPLE",
+  ...["api_token", "apiToken", "apitoken", "private_token", "x-api-key", "subscription-key", "secret_key", "client_key", "app_key", "application_key", "access_key_id", "AWSAccessKeyId", "jwt", "sig", "key", "client_secret", "Ocp-Apim-Subscription-Key",
+    // One run of letters (review 3): judged as the words would be.
+    "accesskey", "ACCESSKEY", "sessiontoken", "refreshtoken", "idtoken", "authtoken", "clientsecret", "apisecret", "secretkey", "privatekey", "authkey", "appkey", "subscriptionkey", "signingkey", "masterkey", "jsessionid", "PHPSESSID", "consumer_key", "oauth_consumer_key", "shared_key", "license_key", "user_key", "oauth_consumerkey", "secretvalue", "passwordhash", "pass_word", "Pass-Word",
+    // A credential followed by an id, value or number in the same run (review 4).
+    "accesskeyid", "apikeyid", "apikeyvalue", "tokenvalue", "tokenid", "accesstokenvalue", "sessiontokenid", "signaturevalue", "jwtstring", "privatekeypem", "token2", "apikey1", "pwd2", "clienttoken2", "api_key2", "accesstoken_id", "clientsecret_v2", "passphrase", "pass_phrase", "passPhrase", "walletpassphrase", "ASP.NET_SessionId",
+    // Whatever follows the credential in the run (review 5), and the start rule on its own.
+    "apikeyv2", "clientsecretv2", "accesstokenb64", "pwdhash", "tokenhash", "tokenhex", "signaturev2", "tokenstring", "passphrasehash", "secretsmanager",
+    // An s after the credential that does not end its word (review 6), and the start rule on each word.
+    "tokensig", "jwtsig", "apikeysig", "pwdsalt", "tokensha256", "webhooksecretsha256", "sessionidsalt", "tokensize", "passwords", "passwds", "passphrases", "my_passwords", "jwtlegacy", "secret_keynote_x",
+    // Split or plural, whatever follows (review 7): a credential is refused however the name is split.
+    "passWords", "pass_words", "passPhrases", "pass_phrases", "pass_wds", "PassWordsHash", "passWdsSalt", "session_id_legacy", "SessionIdLegacy", "session_id_len", "sessionid_le", "access_tokens", "api_keys", "clientsecrets", "my_passWords", "client_tokens2", "AccessTokens", "accesstokens", "jwtidle", "max_tokens_token", "tokens_ecret", "maxtokens_secret", "tokenizer_key_api_key"].map((name) => `https://example.com/p?${name}=v`)]) {
+  if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
+}
+// Ordinary citations whose parameter names merely contain a credential word are accepted.
+for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet", "https://example.com/p?monkey=1&keynote=a&client_id=c&region=eu", "https://example.com/p?maxtokens=8k&publickey=x&public_key=y&oauth=1&utm_source=z&format=json&hl=en&order=price&turkey=1&tokenizer=cl100k&tokens2=x&keyid=k&sortkeyid=1&resourcekey=r&mkt_tok=m&gclid=g&srsltid=s&armSkuName=a&meterId=m&kid=k&tokenise=t&tokens_per_minute=1&tokens_training=1&max_tokens_trimmed=1&user_keyword=x&api_keywords=y&session_idle=5&tokenization=bpe&maxtokens8k=1&tokens1M=1&maxTokensPerMinute=1&outputtokens1m=1&tokens_price=1&api_keynotes=1&user_keywords=1"]) {
+  if (priceSourceHasCredential(source)) bad.push("U2 an ordinary citation was refused: " + source);
+}
+const leaked = { ...good.prices[0], source: "https://user:pass@example.com/pricing" };
+const credentialIssue = priceTableSourceIssues([leaked], []).join(" ");
+if (!credentialIssue.includes("a price source is a citation; remove the credential")) bad.push("U2 the credential refusal says why: " + credentialIssue);
+// A stored entry sent back unchanged is not judged; whole-config validation doesn't judge sources at all.
+if (priceTableSourceIssues([leaked], [leaked]).length) bad.push("U2 an unchanged stored entry blocked a save");
+if (usageConfigIssues({ prices: [leaked] }).length || validateMindStoneConfig({ usage: { prices: [leaked] } }).length) bad.push("U2 a stored credential source blocks whole-config validation");
+// Shown hidden by the route, so a save of the table as shown replaces it.
+if (priceTableForDisplay([leaked])[0].source !== PRICE_SOURCE_HIDDEN) bad.push("U2 a stored credential source is shown");
 
 // U3.
 const cfg = (usage) => ({ usage });
@@ -382,18 +414,91 @@ if (/text|content|prompt|message|reply|args|argument|error/i.test(columns)) bad.
 // G11. The price table and retention through the admin API.
 const patch = (body, headers = ADMIN) => fetch(`${process.env.BASE}/admin/config/usage`, { method: "PATCH", headers, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
 const withRef = [{ model: "stub/m1", input: 2, output: 8, cached: 0.5, source: "smoke price sheet", asOf: "2026-12-01" }, { model: "openai-compatible/stub-embed", input: 0.02, output: 0, source: "local model, reference", asOf: "2026-12-02", referencePrice: true }];
-let p = await patch({ prices: withRef });
-if (p.status !== 200 || !p.body.changed?.includes("usage.prices")) bad.push("G11 setting prices (no permission needed): " + JSON.stringify(p));
+const putPrices = async (prices, headers = ADMIN) => {
+  const etag = (await get("/admin/usage/prices")).body.etag;
+  return fetch(`${process.env.BASE}/admin/usage/prices`, { method: "PUT", headers: { ...headers, "if-match": etag }, body: JSON.stringify({ prices }) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
+};
+let p = await putPrices(withRef);
+if (p.status !== 200 || p.body.added + p.body.changed < 1) bad.push("G11 setting prices (no permission needed): " + JSON.stringify(p));
 const sum2 = await get("/admin/usage/summary");
 if (!(sum2.body.totals.referenceCost > 0) || !(sum2.body.totals.cost >= t.cost)) bad.push("G11 a reference price is not shown apart: " + JSON.stringify(sum2.body.totals));
 const refGroup = (await get("/admin/usage/summary?groupBy=model")).body.groups.find((g) => g.key === "openai-compatible/stub-embed");
 if (!refGroup || refGroup.cost !== null || !(refGroup.referenceCost > 0) || refGroup.pricing !== "priced") bad.push("G11 the reference-priced model: " + JSON.stringify(refGroup));
-p = await patch({ prices: [{ model: "stub/m1", input: -2, output: 8, source: "x", asOf: "2026-12-01" }] });
+p = await putPrices([{ model: "stub/m1", input: -2, output: 8, source: "x", asOf: "2026-12-01" }]);
 if (p.status !== 422) bad.push("G11 a bad price was not refused: " + JSON.stringify(p));
 p = await patch({ retentionDays: 30 });
 if (p.status !== 403) bad.push("G11 setting retention without the permission: " + JSON.stringify(p));
-p = await patch({ prices: withRef }, USER);
-if (p.status !== 403) bad.push("G11 a non-admin patched the price table: " + p.status);
+p = await putPrices(withRef, USER);
+if (p.status !== 403) bad.push("G11 a non-admin saved the price table: " + p.status);
+
+// G12. The price table route: read and saved whole, unmasked, admins only, with a strong etag.
+const PRICES = "/admin/usage/prices";
+const put = (body, etag, headers = ADMIN) => fetch(`${process.env.BASE}${PRICES}`, { method: "PUT", headers: { ...headers, ...(etag === undefined ? {} : { "if-match": etag }) }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
+if ((await get(PRICES, USER)).status !== 403) bad.push("G12 a non-admin read the price table");
+let read = await get(PRICES);
+if (read.status !== 200 || !Array.isArray(read.body.prices) || !/^"[0-9a-f]{32}"$/.test(read.body.etag)) bad.push("G12 the price table read: " + JSON.stringify(read.body).slice(0, 300));
+const citation = "https://platform.openai.com/docs/models/gpt-4o-2024-08-06";
+const table = [{ model: "stub/m1", input: 2, output: 8, source: citation, asOf: "2026-12-03" }, { model: "openai-compatible/stub-embed", input: 0.02, output: 0, source: "contract ref 2026-A", asOf: "2026-12-03", referencePrice: true }];
+if ((await put({ prices: table }, read.body.etag, USER)).status !== 403) bad.push("G12 a non-admin saved the price table");
+if ((await put({ prices: table })).status !== 428) bad.push("G12 a save with no If-Match was not 428");
+if ((await put({ prices: table }, "*")).status !== 428) bad.push("G12 a save with If-Match * was not 428");
+if ((await put({ prices: table }, `W/${read.body.etag}`)).status !== 428) bad.push("G12 a save with a weak etag was not 428");
+const saved = await put({ prices: table }, read.body.etag);
+if (saved.status !== 200 || saved.body.added === undefined) bad.push("G12 a save: " + JSON.stringify(saved));
+read = await get(PRICES);
+if (read.body.prices?.[0]?.source !== citation) bad.push("G12 the source is not shown as written: " + JSON.stringify(read.body.prices?.[0]));
+// The masked config no longer carries the table, so a whole-section round trip can't write masked text back.
+const masked = await get("/admin/config");
+if (masked.body.config?.usage && "prices" in masked.body.config.usage) bad.push("G12 the masked config still carries usage.prices");
+const roundTrip = await fetch(`${process.env.BASE}/admin/config/usage?`, { method: "PATCH", headers: ADMIN, body: JSON.stringify(masked.body.config?.usage ?? {}) });
+if (roundTrip.status !== 200) bad.push("G12 the usage section round trip: " + roundTrip.status);
+const afterTrip = await get(PRICES);
+if (JSON.stringify(afterTrip.body.prices) !== JSON.stringify(table)) bad.push("G12 the round trip changed the price table: " + JSON.stringify(afterTrip.body.prices));
+// Two editors: both read, the first saves, the second is 412, and nothing the first saved is lost.
+const first = await get(PRICES);
+const second = await get(PRICES);
+const editA = await put({ prices: [...table, { model: "stub/m2", input: 1, output: 1, source: "editor A", asOf: "2026-12-04" }] }, first.body.etag);
+const editB = await put({ prices: [table[0]] }, second.body.etag);
+if (editA.status !== 200 || editB.status !== 412) bad.push(`G12 two editors: A ${editA.status}, B ${editB.status}`);
+const afterTwo = await get(PRICES);
+if (afterTwo.body.prices?.length !== 3 || !afterTwo.body.prices.some((p) => p.source === "editor A")) bad.push("G12 the second editor lost the first one's save: " + JSON.stringify(afterTwo.body.prices));
+// A credential in a source is refused at the route too, with the reason, and nothing is saved.
+for (const source of ["https://user:pass@example.com/pricing", "https://example.com/pricing?access_token=abc", "contract AKIAIOSFODNN7EXAMPLE"]) {
+  const r = await put({ prices: [{ ...table[0], source }] }, afterTwo.body.etag);
+  if (r.status !== 422 || !JSON.stringify(r.body).includes("a price source is a citation; remove the credential")) bad.push(`G12 a credential source was not refused (${source}): ${JSON.stringify(r)}`);
+}
+if ((await get(PRICES)).body.etag !== afterTwo.body.etag) bad.push("G12 a refused save changed the table");
+// Audited with counts: editor A added one model.
+const auditLines = fs.readFileSync(`${root}/mindstone/admin/audit.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.action === "usage_prices_saved");
+const lastSave = auditLines[auditLines.length - 1];
+if (!lastSave || lastSave.added !== 1 || lastSave.changed !== 0 || lastSave.removed !== 0 || lastSave.userId !== "smoke-admin") bad.push("G12 the save's audit entry: " + JSON.stringify(lastSave));
+// A source stored before the check (here written into the config directly) that holds a credential:
+// shown hidden, never sent; other settings still save; a save of the table as shown replaces it.
+const configFile = `${root}/mindstone/config.json`;
+const onDisk = JSON.parse(fs.readFileSync(configFile, "utf8"));
+onDisk.usage = { ...(onDisk.usage ?? {}), prices: [{ model: "stub/m1", input: 1, output: 1, source: "https://bob:hunter2pass@prices.example.com/sheet", asOf: "2026-12-01" }] };
+fs.writeFileSync(configFile, JSON.stringify(onDisk, null, 2));
+const seeded = await get(PRICES);
+if (JSON.stringify(seeded.body).includes("hunter2pass") || seeded.body.prices?.[0]?.source !== "[hidden: this source held a credential; replace it with a citation]") bad.push("G12 a stored credential was shown: " + JSON.stringify(seeded.body).slice(0, 200));
+// A real change, so whole-config validation runs: it must pass (the change is then refused for the
+// advanced permission, 403, which comes after validation), never 422 over the stored source.
+// The models route (any role) hides it too: hidden for an admin, no source at all for a user.
+const modelsAdmin = await get("/admin/usage/models");
+const modelsUser = await get("/admin/usage/models", USER);
+const m1Admin = modelsAdmin.body.models?.find((m) => m.model === "stub/m1");
+if (JSON.stringify(modelsAdmin.body).includes("hunter2pass") || m1Admin?.price?.source !== "[hidden: this source held a credential; replace it with a citation]") bad.push("G12 the models route showed a stored credential to an admin: " + JSON.stringify(m1Admin));
+if (JSON.stringify(modelsUser.body).includes("hunter2pass") || JSON.stringify(modelsUser.body).includes('"source"')) bad.push("G12 the models route showed a price source to a non-admin: " + JSON.stringify(modelsUser.body).slice(0, 300));
+const otherSave = await patch({ retentionDays: 36500 });
+if (otherSave.status !== 403) bad.push("G12 a stored credential source blocked a config save (expected the permission's 403, not validation): " + JSON.stringify(otherSave));
+const resaved = await put({ prices: seeded.body.prices }, seeded.body.etag);
+if (resaved.status !== 200 || fs.readFileSync(configFile, "utf8").includes("hunter2pass")) bad.push("G12 saving the table as shown did not replace the stored credential: " + JSON.stringify(resaved));
+const afterSeed = await get(PRICES);
+
+// PATCH config/usage with prices is refused, pointing to the route (it would meet the masked copy);
+// the rest of the usage section (retention) still patches as before, which G11 checks.
+const legacy = await patch({ prices: table });
+if (legacy.status !== 400 || !String(legacy.body.error).includes("PUT /admin/usage/prices")) bad.push("G12 PATCH config/usage with prices: " + JSON.stringify(legacy));
+if ((await get(PRICES)).body.etag !== afterSeed.body.etag) bad.push("G12 the refused PATCH changed the table");
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log(`gateway ok (${totalCalls} calls in the ledger)`);

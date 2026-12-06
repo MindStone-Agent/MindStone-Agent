@@ -1,5 +1,7 @@
 import {
   appendTranscriptEntry,
+  classificationPolicyFor,
+  labelEntry,
   createLocalMemoryRecallProvider,
   createMemoryTools,
   createMemoryEmbeddingProvider,
@@ -424,8 +426,12 @@ function detailKeys(value: unknown): string[] | undefined {
 }
 
 function appendPiAdapterLifecycleMarker(input: { text: string; metadata: Record<string, unknown> }): void {
-  const { agentId, sessionKey } = defaultAgentAndSession();
+  const { agentId, sessionKey, config } = defaultAgentAndSession();
+  // A writer outside the gateway labels at `hostLevel` when classification is on (#324 PR 2, §2.3).
+  const policy = classificationPolicyFor(config).policy;
+  const label = labelEntry(policy, { text: input.text, floor: policy.hostLevel });
   appendTranscriptEntry({
+    ...(label ? { classification: label } : {}),
     sessionKey,
     agentId,
     role: "event",

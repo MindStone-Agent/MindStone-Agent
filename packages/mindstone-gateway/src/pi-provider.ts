@@ -6,6 +6,7 @@ import { PiSessionModelNoTextError } from "./pi-session-executor.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
 import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { recordPiModelCall } from "./usage-ledger.js";
 
 type PiModel = {
@@ -559,6 +560,10 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {
     const { runtime, registry } = await this.#load();
     const piModel = await this.#resolvePiModel(request.model.id);
+    // Data classification's last check (#324 PR 2): the model actually resolved (an unknown id falls
+    // back to the default), before anything is sent.
+    const classificationCheck = request.metadata?.[CLASSIFICATION_MODEL_CHECK_METADATA_KEY];
+    if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${piModel.provider}/${piModel.id}`, rewound: false });
     // Checked first for a clear error; the runtime resolves the same auth for the call.
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
