@@ -85,6 +85,13 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
     }
   }
   is("W2 no lookups for refused spellings", lookups, 0);
+  // A user name and password is refused by its own rule, even with a public answer and a server to reach.
+  try {
+    await web.guardedFetch(`http://user:pass@creds.example.com/`, { fetchAllow: null, resolve: async () => ["93.184.216.34"], connectTo: () => ({ address: "127.0.0.1", port: trap.port }) });
+    bad.push("W2 a URL with a user name and password was fetched");
+  } catch (error) {
+    if (!/user name or password/.test(error.message)) bad.push("W2 user:password: " + error.message);
+  }
   is("W2 no connection was made", trap.hits.length, 0);
   await close(trap);
 }
@@ -251,6 +258,12 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   // Masking: what the detectors find in a result is masked.
   const hits = core.detectClassified("key AKIAIOSFODNN7EXAMPLE here", core.policyDetectorOptions(policy));
   if (!hits.length || core.maskDetectorHits("key AKIAIOSFODNN7EXAMPLE here", hits).includes("AKIAIOSFODNN7EXAMPLE")) bad.push("W10 control: the detector didn't find or mask an AWS key id");
+  // ...and the tool's own result is masked: a page holding an AWS key id, fetched through the tool.
+  const keyPage = await stub((req, res) => { res.setHeader("content-type", "text/plain"); res.end("the key is AKIAIOSFODNN7EXAMPLE, keep it"); });
+  const [masker] = web.webToolsForTurn({ config, audience: "owner", classified: classified(policy.order.bottom), sessionKey: "agent:default:mask", surface: "smoke", readSecret: () => ({ error: "none" }), resolve: async () => ["93.184.216.34"], connectTo: () => ({ address: "127.0.0.1", port: keyPage.port }) });
+  const maskedPage = (await masker.execute("m1", { url: "http://keys.example.com/" })).content[0].text;
+  if (maskedPage.includes("AKIAIOSFODNN7EXAMPLE") || !maskedPage.includes("the key is")) bad.push("W10 the tool's result was not masked: " + maskedPage.slice(-200));
+  await close(keyPage);
 }
 
 // W11. Settings.
