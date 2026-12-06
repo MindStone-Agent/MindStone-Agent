@@ -145,6 +145,14 @@ export {
   mutationFromOutbound,
   validateCalendarMutation,
 } from "./connectors/calendar.js";
+export {
+  TEAMS_CONNECTOR,
+  TEAMS_MESSAGES_PATH,
+  isAllowedTeamsServiceUrl,
+  teamsActivityToInbound,
+  verifyBotFrameworkJwt,
+  type TeamsActivity,
+} from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -152,6 +160,7 @@ import "./connectors/discord.js";
 import "./connectors/synapse.js";
 import "./connectors/email.js";
 import "./connectors/calendar.js";
+import "./connectors/teams.js";
 import {
   loadMindStonePersona,
   loadRoutePersonaContextById,
@@ -250,6 +259,7 @@ import {
   CONNECTOR_NO_ANSWER_REPLY,
   writeConnectorRuntimeStatus as writeConnectorRuntimeStatusUnredacted,
   type ConnectorContext,
+  type ConnectorHttpRoute,
   type ConnectorInboundHandle,
   type ConnectorOutboundMessage,
   type ConnectorInboundMessage,
@@ -7175,6 +7185,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // A running connector's own inbound route (Teams /api/messages, #32): the
+  // connector verifies every request itself, so it sits before Gateway auth.
+  if (await handleConnectorHttpRoute(req, res, url)) {
+    return;
+  }
+
   if (!enforceGatewayAuth(req, res)) {
     return;
   }
@@ -8088,6 +8104,63 @@ type RunningConnector = {
 };
 
 const runningConnectors = new Map<string, RunningConnector>();
+/** Connectors inside startInbound: their refusals are counted before they are in runningConnectors. */
+const startingConnectors = new Set<RunningConnector>();
+
+/**
+ * HTTP routes a running connector added to this server (Teams' /api/messages,
+ * #32), by path. They are served before the Gateway's own auth: the connector
+ * authenticates each request itself. A route exists only while its connector runs.
+ */
+const connectorHttpRoutes = new Map<string, { connectorId: string; route: ConnectorHttpRoute }>();
+/** Requests each connector refused before they became messages (recordRejected), kept in its runtime status. */
+const connectorRejectedCounts = new Map<string, number>();
+/** The latest refusal's reason label per connector, kept in its runtime status apart from lastError. */
+const connectorRejectReasons = new Map<string, string>();
+
+function sendConnectorRouteResponse(res: ServerResponse, response: { status: number; body?: unknown }, headers: Record<string, string> = {}): void {
+  if (response.body === undefined) {
+    res.writeHead(response.status, { "content-length": 0, ...headers });
+    res.end();
+  } else {
+    sendJson(res, response.status, response.body, headers);
+  }
+}
+
+/** Serve a connector's route, if one owns this path. True when the request was handled. */
+async function handleConnectorHttpRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  const owned = connectorHttpRoutes.get(url.pathname);
+  if (!owned) return false;
+  const { connectorId, route } = owned;
+  if (req.method !== route.method) {
+    sendJson(res, 405, { ok: false, error: "method not allowed" }, { allow: route.method });
+    return true;
+  }
+  const early = route.precheck?.(req.headers);
+  if (early) {
+    sendConnectorRouteResponse(res, early, { connection: "close" });
+    return true;
+  }
+  let body: Buffer | "too_large";
+  try {
+    body = await readBodyCapped(req, route.maxBodyBytes);
+  } catch {
+    if (!res.headersSent) sendJson(res, 400, { ok: false, error: "request body could not be read" });
+    return true;
+  }
+  if (body === "too_large") {
+    sendJson(res, 413, { ok: false, error: "request body too large" }, { connection: "close" });
+    return true;
+  }
+  try {
+    sendConnectorRouteResponse(res, await route.handle({ method: req.method ?? "POST", headers: req.headers, body }));
+  } catch (error) {
+    // Never echo the connector's internal error to an unauthenticated caller.
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: route ${route.path} failed: ${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))}\n`);
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: "internal error" });
+  }
+  return true;
+}
 
 /**
  * Report a connector queue problem in the gateway's log (stderr) and in the
@@ -8132,6 +8205,11 @@ function redactConnectorText(connectorId: string, text: string): string {
 
 /** writeConnectorRuntimeStatus, with lastError redacted (#95). */
 function writeConnectorRuntimeStatus(status: Parameters<typeof writeConnectorRuntimeStatusUnredacted>[0]): ReturnType<typeof writeConnectorRuntimeStatusUnredacted> {
+  // Every write carries the refused-request count, so a later write never drops it (#32).
+  const rejected = connectorRejectedCounts.get(status.connectorId);
+  if (rejected !== undefined && status.rejectedCount === undefined) status = { ...status, rejectedCount: rejected };
+  const rejectReason = connectorRejectReasons.get(status.connectorId);
+  if (rejectReason !== undefined && status.lastRejectReason === undefined) status = { ...status, lastRejectReason: rejectReason };
   return writeConnectorRuntimeStatusUnredacted(status.lastError ? { ...status, lastError: redactConnectorText(status.connectorId, status.lastError) } : status);
 }
 
@@ -8542,8 +8620,68 @@ export async function startConfiguredConnectors(): Promise<void> {
       }
       const secrets = new Set<string>(credential ? [credential] : []);
       connectorCredentials.set(connectorId, secrets);
-      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential, registerSecret: (value) => { if (value) secrets.add(value); } };
       const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
+      connectorRejectedCounts.set(connectorId, 0);
+      connectorRejectReasons.delete(connectorId);
+      let lastRejectWriteAt = 0;
+      let rejectWriteTimer: ReturnType<typeof setTimeout> | undefined;
+      const ctx: ConnectorContext = {
+        config: loadedConfig.config,
+        channelConfig,
+        credential,
+        registerSecret: (value) => {
+          if (value) secrets.add(value);
+        },
+        registerHttpRoute: (route) => {
+          // Connector routes live under /api/ only, so none can shadow a Gateway route and take it outside Gateway auth.
+          if (!/^\/api\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(route.path)) {
+            throw new Error(`connector route ${route.path} is not allowed (connector routes live under /api/)`);
+          }
+          const existing = connectorHttpRoutes.get(route.path);
+          if (existing) throw new Error(`HTTP route ${route.path} is already served by connector ${existing.connectorId}`);
+          const entry = { connectorId, route };
+          connectorHttpRoutes.set(route.path, entry);
+          return () => {
+            if (connectorHttpRoutes.get(route.path) === entry) connectorHttpRoutes.delete(route.path);
+          };
+        },
+        recordRejected: (reason) => {
+          connectorRejectedCounts.set(connectorId, (connectorRejectedCounts.get(connectorId) ?? 0) + 1);
+          connectorRejectReasons.set(connectorId, reason.slice(0, 120));
+          // Anyone on the internet can send refused requests: the status file is
+          // written at most once a second, with the latest count and reason.
+          if (rejectWriteTimer) return;
+          const write = () => {
+            // Only while this connector is the running one: a refusal finishing after a stop keeps the stopped status.
+            if (runningConnectors.get(connectorId) !== running && !startingConnectors.has(running)) return;
+            // Keeps the last real error: refused traffic is counted, never put in lastError.
+            const previous = readConnectorRuntimeStatus(connectorId);
+            writeConnectorRuntimeStatus({
+              ...previous,
+              connectorId,
+              state: "running",
+              inboundCount: running.inboundCount,
+              deniedCount: running.deniedCount,
+              rejectedCount: connectorRejectedCounts.get(connectorId) ?? 0,
+              lastRejectReason: connectorRejectReasons.get(connectorId),
+              updatedAt: new Date().toISOString(),
+            });
+          };
+          const since = Date.now() - lastRejectWriteAt;
+          if (since >= 1000) {
+            lastRejectWriteAt = Date.now();
+            write();
+            return;
+          }
+          rejectWriteTimer = setTimeout(() => {
+            rejectWriteTimer = undefined;
+            lastRejectWriteAt = Date.now();
+            write();
+          }, 1000 - since);
+          rejectWriteTimer.unref?.();
+        },
+      };
+      startingConnectors.add(running);
       running.handle = await connector.startInbound(ctx, (message) =>
         handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
           writeConnectorRuntimeStatus({
@@ -8555,7 +8693,7 @@ export async function startConfiguredConnectors(): Promise<void> {
             updatedAt: new Date().toISOString(),
           });
         }),
-      );
+      ).finally(() => startingConnectors.delete(running));
       runningConnectors.set(connectorId, running);
       const drainMs = typeof channelConfig.queueDrainMs === "number" && channelConfig.queueDrainMs > 0 ? channelConfig.queueDrainMs : 5000;
       running.drainTimer = setInterval(() => {
@@ -8583,6 +8721,8 @@ export async function startConfiguredConnectors(): Promise<void> {
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
+      // A connector that failed to start serves nothing.
+      for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
       const text = error instanceof Error ? error.message : String(error);
       // Said in the log too: a connector that does not start was only visible in its status file.
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: failed to start: ${redactConnectorText(connectorId, text)}\n`);
@@ -8612,6 +8752,10 @@ export async function stopConfiguredConnectors(): Promise<void> {
     try {
       if (running.drainTimer) clearInterval(running.drainTimer);
       await running.handle.stop();
+      // A route the connector didn't take down itself goes with it, and a pending
+      // refusal write (which checks runningConnectors) can't overwrite the stopped status.
+      for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
+      runningConnectors.delete(connectorId);
       const previous = readConnectorRuntimeStatus(connectorId);
       writeConnectorRuntimeStatus({
         ...previous,
