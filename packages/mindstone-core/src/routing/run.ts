@@ -18,6 +18,7 @@ import type { MindStoneIdentity } from "../identity/index.js";
 import type { MindStoneChatMessage, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider } from "../provider/index.js";
 import type { MindStoneRoutePersonaContext, MindStoneRoutePersonaContextSummary } from "../persona/types.js";
 import type { TranscriptEntry } from "../transcript/index.js";
+import type { MemoryRecallCheck } from "../memory/recall-check.js";
 import { stripGatewayNotes } from "../channels/gateway-notes.js";
 
 export type MindStoneHandoffReplay = {
@@ -79,6 +80,8 @@ export type MindStoneRouteInput = {
     scope?: Record<string, string>;
     /** Not the owner's turn: the owner's chat transcripts are left out (#106 review). */
     excludeOwnerTranscripts?: boolean;
+    /** The recall check (#317 PR C), when on for this turn: drops the memories the decision model is sure are not relevant. */
+    check?: MemoryRecallCheck;
   };
   /**
    * Always-in-force rules. Sourced from memory FILES rather than the vector
@@ -322,6 +325,7 @@ export async function planMindStoneRoute(input: MindStoneRouteInput): Promise<Mi
         config: input.memoryRecall.config,
         scope: input.memoryRecall.scope,
         excludeOwnerTranscripts: input.memoryRecall.excludeOwnerTranscripts,
+        ...(input.memoryRecall.check ? { check: input.memoryRecall.check } : {}),
       })
     : undefined;
   return buildMindStoneRoutePlan({ ...input, memoryRecall });

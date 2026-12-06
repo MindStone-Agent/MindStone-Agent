@@ -193,3 +193,13 @@ asks for it after you choose a model). Nothing turns either on by itself. `minds
 decision model, says whether it answers on `/v1/systemone`, and reports it as "not calibrated" (no
 calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. How the decisions are asked
 is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".
+
+**The recall check** (`memory.recallCheck.enabled`, opt-in and off) also uses the decision model: it asks of each
+auto-recalled memory whether it could help the reply, and leaves out the ones the model is sure it couldn't. Measured
+on the labelled probe set (47 cases, 88 relevant memories) at 2c52655: no model and wording reached zero relevant
+memories wrongly dropped. tev1 can't be both safe and useful at filtering (the wording that drops near misses also
+drops relevant memories). nimble with the default `useful` framing is the best measured, 1 of 88 wrongly dropped (about
+1.1%) with the near-miss bars met. If you turn the check on, use nimble (`routing.backgroundDecisionModel` set to
+`ollama/nimble:latest`). Before trusting another model or tag, run `node scripts/probe-decision.mjs --base <ollama>
+--model <tag> --definition recall-relevance --set scripts/probe-sets/recall-relevance.json --framing all`: that run is
+the acceptance check. The table and the reasoning: `docs/refactor/MEMORY_STRATEGY.md`, "Recall check".

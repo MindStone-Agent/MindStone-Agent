@@ -94,6 +94,7 @@
     "smoke:connector-queue": "./scripts/smoke-connector-queue.sh",
     "smoke:doctor": "./scripts/smoke-doctor.sh",
     "smoke:decision": "./scripts/smoke-decision.sh",
+    "smoke:recall-relevance": "./scripts/smoke-recall-relevance.sh",
     "smoke:reset": "./scripts/smoke-reset.sh",
     "smoke:auto-recall": "./scripts/smoke-auto-recall.sh",
     "smoke:file-memory": "./scripts/smoke-file-memory.sh",

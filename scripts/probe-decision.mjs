@@ -8,15 +8,27 @@
 //        --definition working-note --messages messages.json [--items items.json] [--per-message]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition learning --owner "..." --reply "..."
 //   node scripts/probe-decision.mjs --base ... --model ... --set scripts/probe-sets/learning.json [--reply-for <id>=<text>]
+//   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json [--framing direct|useful|two_question|all]
+//   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."] [--framing direct|useful|two_question]
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
 // kinds over and under, then the pass bar. --reply-for replaces one case's reply.
 //
+// --definition recall-relevance --set runs the recall check's labelled set (#317 PR C): each candidate asked in its own
+// request with only the owner's message and that memory (as the gateway asks it), its answer, p and certainty, whether
+// it is kept (anything but a certain no), then KEEP precision and recall against gold, the relevant memories wrongly
+// dropped (the key safety number: 0 on tev1) and the distractors dropped, by kind, and the pass bar.
+//
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { readFileSync } from "node:fs";
 import {
   MEMORY_DECISION_DEFINITION,
+  RECALL_CHECK_DEFAULT_FRAMING,
+  RECALL_CHECK_FRAMINGS,
+  RECALL_RELEVANCE_DEFINITIONS,
+  readRecallRelevance,
+  recallRelevanceState,
   memoryDecisionFromRun,
   memoryDecisionStateWithinLimits,
   runDecision,
@@ -33,6 +45,73 @@ const base = arg("base", "http://127.0.0.1:11434");
 const model = arg("model");
 const which = arg("definition", "working-note");
 if (!model) throw new Error("--model is required");
+
+// The recall check's framings (memory.recallCheck.framing): one, or "all" for a side-by-side on the same set.
+const recallFramings = () => {
+  const f = arg("framing", RECALL_CHECK_DEFAULT_FRAMING);
+  if (f === "all") return [...RECALL_CHECK_FRAMINGS];
+  if (!RECALL_CHECK_FRAMINGS.includes(f)) throw new Error(`--framing is ${RECALL_CHECK_FRAMINGS.join(", ")} or all`);
+  return [f];
+};
+const showAnswers = (def, r) => def.questions.map((q) => { const a = r.answers[q.id]; return `${q.id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(p=${a.probability.toFixed(3)})`; }).join(" ");
+
+if (arg("set") && which === "recall-relevance") {
+  const { scoreRecallCase, recallTotals, recallPassBar } = await import("./probe-score.mjs");
+  // The owner's typed words, exactly as the gateway takes them (quotes, the attached-file block and notes out).
+  const { recallCheckOwnerText } = await import("../packages/mindstone-gateway/dist/recall-check.js");
+  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const pct = (x) => `${(x * 100).toFixed(1)}%`;
+  const runs = [];
+  for (const framing of recallFramings()) {
+    const def = RECALL_RELEVANCE_DEFINITIONS[framing];
+    console.log(`\n=== framing ${framing} (${def.name} v${def.version} ${def.hash.slice(0, 12)})`);
+    const results = [];
+    for (const c of set.cases) {
+      const answers = [];
+      const lines = [];
+      const owner = recallCheckOwnerText(c.owner);
+      if ("skip" in owner) {
+        // The gateway asks nothing for such a turn and keeps every memory.
+        for (const candidate of c.candidates) answers.push("skipped");
+        lines.push(`  skipped (${owner.skip}): every memory kept, nothing asked`);
+      } else {
+        for (const candidate of c.candidates) {
+          try {
+            const r = await runDecision({ definition: def, state: recallRelevanceState(owner.text, candidate.text, candidate.title), model, baseUrl: base, timeoutMs: 120_000 });
+            const reading = readRecallRelevance(r, def);
+            answers.push(reading);
+            lines.push(`  ${reading === "not_relevant" ? "DROP" : "keep"} gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${showAnswers(def, r)} ${reading}${candidate.relevant && reading === "not_relevant" ? "  <-- WRONGLY DROPPED" : ""}`);
+          } catch (error) {
+            answers.push("error");
+            lines.push(`  ERROR gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${error.message}`);
+          }
+        }
+      }
+      const score = scoreRecallCase(c, answers);
+      results.push(score);
+      console.log(`${score.pass ? "PASS" : "FAIL"} ${c.id}: ${score.wronglyDropped.length} relevant wrongly dropped, ${score.errors.length} errors\n${lines.join("\n")}`);
+    }
+    const t = recallTotals(results);
+    const bar = recallPassBar(t);
+    console.log(`\nsummary (${model}, framing ${framing}, ${def.name} v${def.version} ${def.hash.slice(0, 12)}, not calibrated): ${results.filter((r) => r.pass).length}/${results.length} cases pass; ${t.candidates} candidates`);
+    console.log(`  KEEP precision ${pct(t.keepPrecision)}, KEEP recall ${pct(t.keepRecall)}; relevant wrongly dropped ${t.wronglyDropped} of ${t.relevant}; distractors dropped ${t.distractorsDropped} of ${t.distractors}; uncertain ${t.uncertain}; skipped ${t.skipped}; errors ${t.errors}; arguable (not scored) ${t.arguable}`);
+    for (const [kind, k] of Object.entries(t.byKind)) console.log(`  ${kind.padEnd(18)} ${k.n} candidates, dropped ${k.dropped}, uncertain ${k.uncertain}`);
+    for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+    runs.push({ framing, t, bar, ok: bar.every((b) => b.ok) });
+  }
+  if (runs.length > 1) {
+    // Side by side: the safety number and each kind's drops, one column per framing.
+    const kinds = [...new Set(runs.flatMap((r) => Object.keys(r.t.byKind)))];
+    const col = (x) => String(x).padEnd(16);
+    console.log(`\nside by side (${model}):`);
+    console.log(`  ${"".padEnd(26)}${runs.map((r) => col(r.framing)).join("")}`);
+    console.log(`  ${"wrongly dropped".padEnd(26)}${runs.map((r) => col(`${r.t.wronglyDropped}/${r.t.relevant}`)).join("")}`);
+    for (const kind of kinds) console.log(`  ${`${kind} dropped`.padEnd(26)}${runs.map((r) => { const k = r.t.byKind[kind] ?? { n: 0, dropped: 0 }; return col(`${k.dropped}/${k.n}`); }).join("")}`);
+    console.log(`  ${"errors".padEnd(26)}${runs.map((r) => col(r.t.errors)).join("")}`);
+    console.log(`  ${"pass bar".padEnd(26)}${runs.map((r) => col(r.ok ? "PASS" : "FAIL")).join("")}`);
+  }
+  process.exit(runs.every((r) => r.ok) ? 0 : 1);
+}
 
 if (arg("set")) {
   const { scoreCase, passBar } = await import("./probe-score.mjs");
@@ -90,8 +169,17 @@ if (which === "working-note") {
   if (!state) throw new Error("the turn does not fit the protocol's limits");
   definition = MEMORY_DECISION_DEFINITION;
   derive = (run) => memoryDecisionFromRun(run, { ownerMessageId: "msg-0" });
+} else if (which === "recall-relevance") {
+  const { recallCheckOwnerText } = await import("../packages/mindstone-gateway/dist/recall-check.js");
+  const owner = recallCheckOwnerText(arg("owner", ""));
+  if ("skip" in owner) throw new Error(`the gateway would skip this message (${owner.skip}): nothing is asked`);
+  state = recallRelevanceState(owner.text, arg("memory", ""), arg("title"));
+  const framing = recallFramings();
+  if (framing.length !== 1) throw new Error("--framing all is for --set; name one framing for a single memory");
+  definition = RECALL_RELEVANCE_DEFINITIONS[framing[0]];
+  derive = (run) => ({ framing: framing[0], reading: readRecallRelevance(run, definition), kept: readRecallRelevance(run, definition) !== "not_relevant" });
 } else {
-  throw new Error("--definition is working-note or learning");
+  throw new Error("--definition is working-note, learning or recall-relevance");
 }
 
 if (which === "working-note" && args.includes("--per-message")) {

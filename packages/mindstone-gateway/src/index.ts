@@ -38,6 +38,7 @@ import { agentSaveToolsForTurn } from "./agent-saves.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
+import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
@@ -3019,6 +3020,8 @@ async function runConfiguredRouteUncounted(input: {
           scope: input.recallScope ?? input.scope,
           // A tenant run never gets the owner's chats, whatever its scope holds (#106 review).
           excludeOwnerTranscripts: input.audience !== "owner",
+          // The recall check (#317 PR C): off unless opted into; the owner's own turn only, never a delegated child's.
+          check: recallCheckForTurn({ config: input.config, audience: input.audience, delegateChild }, { gate: decisionGate }),
         },
         invariants: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
@@ -3218,6 +3221,20 @@ async function runConfiguredRouteUncounted(input: {
             source: typeof hit.metadata?.sessionKey === "string" ? hit.metadata.sessionKey : hit.kind,
           })),
         },
+      });
+    }
+
+    if (route.memoryRecall?.check) {
+      // The recall check's record (#317 PR C): counts, the Definition's hash and "not calibrated"; never a memory's text.
+      const check = route.memoryRecall.check;
+      appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: recallCheckEventText(check),
+        runId: run.id,
+        source,
+        metadata: { event: "memory_recall_check", purpose: "recall_relevance", ...check },
       });
     }
 

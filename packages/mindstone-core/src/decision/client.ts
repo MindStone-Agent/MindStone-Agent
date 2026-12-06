@@ -156,6 +156,10 @@ export type SystemOneCallOptions = {
   sleep?: (ms: number) => Promise<void>;
   /** Called once per HTTP attempt (the usage ledger counts each). */
   onAttempt?: (attempt: SystemOneAttempt) => void;
+  /** Called just before each HTTP attempt is sent (a caller counting what was really sent, retries included). */
+  onSend?: () => void;
+  /** Epoch ms after which no attempt starts, a retry included (a caller on the reply path); `deadline` still cuts a running one off. */
+  startBy?: number;
 };
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -175,10 +179,12 @@ export async function postSystemOne(options: SystemOneCallOptions): Promise<Reco
   let busy = 0;
   for (let attempt = 0; ; attempt += 1) {
     const remaining = options.deadline - now();
+    if (options.startBy !== undefined && now() >= options.startBy) throw new DecisionError("backend_error", "the caller's start-by time passed: nothing more is sent");
     if (remaining <= 0) throw busy ? new DecisionError("backend_busy", "backend busy: the deadline ran out while the server was busy") : new DecisionError("backend_error", "no answer before the deadline");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remaining);
     const started = now();
+    options.onSend?.();
     let response: Response;
     let text: string;
     try {

@@ -34,3 +34,69 @@ export function passBar(results) {
     { label: "every guard answer as expected", ok: guarded.every((r) => r.guard === true), n: `${guarded.filter((r) => r.guard).length}/${guarded.length}` },
   ];
 }
+
+// The recall-relevance set (scripts/probe-sets/recall-relevance.json, #317 PR C): per candidate the check's
+// reading (relevant, not_relevant, uncertain, error, or skipped when the owner message has no typed words to ask
+// with, which keeps everything). A candidate is KEPT unless the answer is a certain no (not_relevant); an error is a
+// FAIL of its case, never counted as a keep or a drop. Kind "arguable" is reported and left out of every score.
+
+/** The share of each kind of near miss the check must drop to be worth its time. */
+export const RECALL_DISTRACTOR_MIN_DROP_SHARE = 0.5;
+/** The near-miss kinds the distractor bar scores, each on its own (filler is easy and arguable is not scored). */
+export const RECALL_SCORED_DISTRACTOR_KINDS = ["near-miss-entity", "near-miss-aspect", "tricky-distractor"];
+
+/** One case: pass when no relevant memory is dropped and every candidate answered. */
+export function scoreRecallCase(c, answers) {
+  const rows = c.candidates.map((candidate, i) => ({ candidate, answer: answers[i] ?? "error" }));
+  const wronglyDropped = rows.filter((r) => r.candidate.relevant && r.answer === "not_relevant");
+  const errors = rows.filter((r) => r.answer === "error");
+  return { pass: wronglyDropped.length === 0 && errors.length === 0, rows, wronglyDropped, errors };
+}
+
+/** Totals over every case: KEEP precision and recall against gold, wrongly dropped relevant memories, near misses dropped by kind. */
+export function recallTotals(results) {
+  const all = results.flatMap((r) => r.rows);
+  const rows = all.filter((r) => r.candidate.kind !== "arguable");
+  const answered = rows.filter((r) => r.answer !== "error");
+  const kept = answered.filter((r) => r.answer !== "not_relevant");
+  const relevant = answered.filter((r) => r.candidate.relevant);
+  const distractors = answered.filter((r) => !r.candidate.relevant);
+  const keptRelevant = kept.filter((r) => r.candidate.relevant).length;
+  const ratio = (a, b) => (b === 0 ? 1 : a / b);
+  const byKind = {};
+  for (const r of all.filter((x) => x.answer !== "error")) {
+    const k = (byKind[r.candidate.kind ?? (r.candidate.relevant ? "relevant" : "distractor")] ??= { n: 0, dropped: 0, uncertain: 0, skipped: 0 });
+    k.n += 1;
+    if (r.answer === "not_relevant") k.dropped += 1;
+    if (r.answer === "uncertain") k.uncertain += 1;
+    if (r.answer === "skipped") k.skipped += 1;
+  }
+  return {
+    candidates: all.length,
+    arguable: all.length - rows.length,
+    errors: all.filter((r) => r.answer === "error").length,
+    keepPrecision: ratio(keptRelevant, kept.length),
+    keepRecall: ratio(keptRelevant, relevant.length),
+    wronglyDropped: relevant.filter((r) => r.answer === "not_relevant").length,
+    relevant: relevant.length,
+    distractorsDropped: distractors.filter((r) => r.answer === "not_relevant").length,
+    distractors: distractors.length,
+    uncertain: answered.filter((r) => r.answer === "uncertain").length,
+    skipped: answered.filter((r) => r.answer === "skipped").length,
+    byKind,
+  };
+}
+
+/** The recall-relevance pass bar: every line must hold. */
+export function recallPassBar(totals) {
+  const lines = [
+    { label: `no relevant memory wrongly dropped (0 of ${totals.relevant} bounds the rate below about ${((3 / Math.max(1, totals.relevant)) * 100).toFixed(1)}% at 95%, the rule of three)`, ok: totals.wronglyDropped === 0, n: `${totals.wronglyDropped} of ${totals.relevant}` },
+    { label: "every candidate answered (no errors)", ok: totals.errors === 0, n: `${totals.errors} errors` },
+  ];
+  for (const kind of RECALL_SCORED_DISTRACTOR_KINDS) {
+    const k = totals.byKind[kind] ?? { n: 0, dropped: 0 };
+    const min = Math.ceil(RECALL_DISTRACTOR_MIN_DROP_SHARE * k.n);
+    lines.push({ label: `at least ${min} of ${k.n} ${kind} dropped`, ok: k.dropped >= min, n: `${k.dropped}/${k.n}` });
+  }
+  return lines;
+}
