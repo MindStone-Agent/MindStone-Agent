@@ -15,6 +15,8 @@
  *   corrects past rows too; the price's `asOf` is shown with it.
  */
 
+import { redactSecrets } from "../memory/redact.js";
+
 export type UsagePrice = {
   model: string;
   /** USD per million input tokens (not read from a cache). */
@@ -47,6 +49,20 @@ const AS_OF = /^\d{4}-\d{2}-\d{2}$/;
 
 const isPrice = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= PRICE_CAP;
 const isOneLine = (value: unknown, max: number): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\r\n\u0000-\u001f\u007f]/.test(value);
+
+/**
+ * A price's `source` is a citation (a price page, a contract name), shown unmasked to admins and in the
+ * price table route, so it must never hold a credential. Refused, never masked: a URL with userinfo
+ * (`user:pass@`), a query parameter named like a credential (token, key, secret, password, signature,
+ * auth, credential: `api_key=`, `X-Amz-Signature=`), or anything the secret redactor would change.
+ */
+const URL_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i;
+const CREDENTIAL_PARAM = /[?&;#][a-z0-9_.-]*(?:token|key|secret|passw(?:or)?d|pwd|signature|sig|auth|credential)[a-z0-9_.-]*=/i;
+export const PRICE_SOURCE_CREDENTIAL = "a price source is a citation; remove the credential";
+
+export function priceSourceHasCredential(source: string): boolean {
+  return URL_USERINFO.test(source) || CREDENTIAL_PARAM.test(source) || redactSecrets(source) !== source;
+}
 
 function validDate(value: string): boolean {
   if (!AS_OF.test(value)) return false;
@@ -92,6 +108,7 @@ export function usageConfigIssues(usage: unknown): string[] {
       if (price[key] !== undefined && !isPrice(price[key])) issues.push(`${at}.${key} must be a price in USD per million tokens, or left out`);
     }
     if (!isOneLine(price.source, 200)) issues.push(`${at}.source must say where the price came from (one line, at most 200 characters)`);
+    else if (priceSourceHasCredential(price.source)) issues.push(`${at}.source: ${PRICE_SOURCE_CREDENTIAL}`);
     if (typeof price.asOf !== "string" || !validDate(price.asOf)) issues.push(`${at}.asOf must be the date the price was read, as YYYY-MM-DD`);
     if (price.referencePrice !== undefined && typeof price.referencePrice !== "boolean") issues.push(`${at}.referencePrice must be true or false`);
   });
