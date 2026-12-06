@@ -42,6 +42,7 @@ import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewi
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { checkForUpdates, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
+import { cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -3594,7 +3595,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (req.method === "GET" && url.pathname === "/admin/updates") {
     // Release checks (#322): this install's version and the newest release the last check saw.
-    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir) });
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/status") {
@@ -4138,7 +4139,45 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const state = await checkForUpdates({ config: gateConfig.config, dataDir: paths.dataDir });
     appendAdminAudit(paths.dataDir, { userId, action: "updates_checked", latest: state.latest?.version ?? null, error: state.error });
-    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir) });
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/admin/updates/apply") {
+    // An admin's update (#322 part C): recorded for the host updater, which installs it.
+    const body = await readAdminBody(req, res);
+    if (body === undefined) return;
+    await withAdminWriteLock(() => {
+      const view = updatesView(gateConfig.config, paths.dataDir) as { latest?: { version?: string } | null; updateAvailable?: boolean };
+      const decision = decideApply({
+        version: (body as { version?: unknown } | null)?.version,
+        latestVersion: view.latest?.version ?? null,
+        updateAvailable: view.updateAvailable === true,
+        advancedSettings: readAdminPermissions(paths.dataDir).advancedSettings,
+        updater: readUpdaterView(paths.dataDir),
+      });
+      if (!decision.ok) {
+        refuse(decision.status, { error: decision.error }, { reason: decision.reason, target: "update" });
+        return;
+      }
+      const version = (body as { version: string }).version;
+      writeUpdateRequest(paths.dataDir, { version, requestedBy: userId, at: new Date().toISOString() });
+      appendAdminAudit(paths.dataDir, { userId, action: "update_requested", version });
+      sendJson(res, 202, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    });
+    return;
+  }
+
+  if (req.method === "DELETE" && url.pathname === "/admin/updates/request") {
+    // Withdraw a request the updater hasn't picked up yet.
+    await withAdminWriteLock(() => {
+      if (!cancelUpdateRequest(paths.dataDir)) {
+        refuse(404, { error: "no update request is waiting" }, { reason: "no_request", target: "update" });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "update_request_withdrawn" });
+      sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    });
     return;
   }
 

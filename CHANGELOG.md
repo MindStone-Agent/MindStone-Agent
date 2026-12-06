@@ -7,6 +7,17 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Added
+- **An admin can update the stack from the Console, through a host updater** (#322 part C).
+  - **The host updater:** `install-stack.sh --with-updater` installs `<dir>/updater/mindstone-updater.sh`, run every minute by launchd (macOS) or a systemd user timer (Linux). Each run it checks for an admin's request (`POST /admin/updates/apply`, which needs the advanced-settings permission, a running updater and the newer release the last check found, and is audited).
+  - **What it does with one:**
+    - takes only exactly `{version, requestedBy, at}`;
+    - resolves the release, and the Console release its notes name, to commits (only MindStone-Agent's own two repositories, never from the request);
+    - backs up the config, secrets and the gateway's data volumes to `<dir>/backups/`;
+    - runs that release's installer with both commits and health-checks the gateway and the Console;
+    - runs the previous version's installer with the previous refs if the new one doesn't come up.
+  - **Safeguards:** only a strictly newer version than the installed one (read from the host's own `.env` pin and that commit's `package.json`, never from the request; no downgrades), one update at a time, a 30-minute cooldown, the request removed as it is read, an interrupted update marked failed by the next run, and source-built installs left to `install-stack.sh`.
+  - **Status:** written to `<dir>/data/update-status/`, mounted read-only into the gateway and shown in `GET /admin/updates` (`updater`). `DELETE /admin/updates/request` withdraws a waiting request. `--without-updater` and `--uninstall` remove the updater.
+  - Covered in `scripts/smoke-updater.sh` and `scripts/smoke-update-check.sh`. Guide: "Updating from the Console" in `docs/operations/UPDATES.md`.
 - **Data classification, PR 2: the turn ledger, preflight and notices** (#324; off by default). With `classification.enabled: true`, every turn's required content is labelled and checked against the model it would run on before anything is asked. With no `classification` block, or one that is off, nothing changes: no label, field, file or event is written (the smoke compares no block with off blocks byte for byte over `/chat/send`, `/chat/inject`, `/v1/chat/completions` and `/v1/responses`; the same turns were also compared against a build of `main`).
   - **Labels:** user, system and injected entries get a gateway-only `classification` field (level, source, detector categories), never taken from the client: a client-sent `metadata.classification` is dropped. A user's pick (`mindstone.classification` on `/v1/chat/completions` and `/v1/responses`, `classification` on `/chat/send`) is a floor, never the label; a value that isn't a level is refused with `400 invalid_classification`. `/chat/inject` entries are at `classification.injectLevel`, and CLI chat and the Pi adapter label at `hostLevel`. A reply is labelled at the turn's level, with the model it ran on and the one asked for.
   - **Preflight:** one ledger (core's `classifyTurn`, called by the gateway's route and by CLI chat) holds the message, the history (every transcript entry on the `pi` route; the conversation's stored level on `pi-session`), the handoff being replayed (its recorded level and detectors) and a connector's quoted history. Then: allow; **route** to the level's first `routeTo` model that is cleared, listed in Pi's registry (Pi would answer an unknown id on its default model) and whose context window fits the conversation, for this turn only (the agent's setting is unchanged); or **refuse**, with no model asked and nothing in the Pi session. `redact` refuses for required content, and **`approval` refuses until approval exceptions land (PR 10)**, and its notice says so. An `enabled: true` block that doesn't validate refuses every turn until it is fixed, and what is stored meanwhile is labelled at the top level.
@@ -34,6 +45,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - `detectClassified()`: the `redactSecrets` credential patterns, plus card numbers (issuer prefix, Luhn, and a card layout when the digits are split), US social security numbers (minus ranges never issued) and IBANs (country length and mod-97). All run in linear time and are timed in `scripts/smoke-redact.sh`.
 
   With the block present, `mindstone doctor` validates it: invalid settings fail when classification is on and only warn when it is off. When it is on, the doctor also warns that enforcement isn't wired yet, warns `classification.fail_open` while no clearance rule is below the top level (listing the safety caps that will apply whatever the model table says, as their PRs land), and lists each agent's model with its clearance. New smoke: `scripts/smoke-classification.sh` (`npm run smoke:classification`). Design: `docs/operations/DATA_CLASSIFICATION_DESIGN.md`.
+
+### Fixed
+- **The host updater says `running` as soon as it takes a request** (#322), before it resolves the release, so the gateway refuses a second request for the whole run. Until now there were a few seconds in which a second request was accepted and later overwrote the first run's result.
 
 ## [0.2.0-beta] - 2026-12-06
 
