@@ -54,6 +54,7 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -2527,6 +2528,15 @@ function refuseClassifiedTurn(params: {
   };
 }
 
+/**
+ * A data-classification problem as the admin API shows it (#324): core quotes the offending value
+ * ("…, got <value>"), which may be one the config masks (a misplaced secret), so that part is left out,
+ * and anything else that reads like a credential is masked.
+ */
+function classificationIssueText(issue: string): string {
+  return maskInlineSecrets(issue.replace(/([,;] got )[\s\S]*?(?=\. Fix: |$)/, "$1a value that isn't shown"));
+}
+
 /** True for a route result that data classification refused (the entry is the gateway's notice, not a reply). */
 function classificationRefused(body: unknown): boolean {
   const field = (body as { classification?: { outcome?: unknown } } | undefined)?.classification;
@@ -3905,6 +3915,42 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
     sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/config/classification") {
+    // The classification block as stored, with what the gateway makes of it (#324): whether it is on,
+    // whether it validates (and why not), whether it fails open, and the doctor's lines.
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const raw = (gateConfig.config as { classification?: unknown } | undefined)?.classification;
+    const resolved = resolveClassificationPolicy(raw);
+    const etag = configEtag(readConfigText(configPath));
+    res.setHeader("ETag", etag);
+    sendJson(res, 200, {
+      ok: true,
+      etag,
+      classification: raw === undefined ? null : maskConfig(raw, "classification"),
+      enabled: resolved.ok ? resolved.policy.enabled : (typeof raw === "object" && raw !== null && (raw as { enabled?: unknown }).enabled === true),
+      valid: resolved.ok,
+      // Problems quote config values: masked like any other text that could hold a credential.
+      errors: resolved.errors.map((issue) => classificationIssueText(issue)),
+      warnings: resolved.warnings.map((issue) => classificationIssueText(issue)),
+      ...(resolved.ok ? { failsOpen: classificationFailsOpen(resolved.policy), levels: resolved.policy.order.levels.map((level) => ({ id: level.id, name: level.name })) } : {}),
+      doctor: classificationDoctorChecks({
+        raw,
+        agentModels: Object.fromEntries(Object.keys(gateConfig.config?.agents ?? {}).map((id) => [id, resolveAgentModelId({ config: gateConfig.config, agentId: id })])),
+      }).map((check) => {
+        if (!check.detail) return check;
+        // The invalid-config line is rebuilt from the problems themselves, each without its value; the fix text kept.
+        if (check.id === "classification.config" && !resolved.ok) {
+          const fix = check.detail.lastIndexOf(". Fix: ");
+          return { ...check, detail: `${resolved.errors.map((issue) => classificationIssueText(issue)).join("; ")}${fix >= 0 ? check.detail.slice(fix) : ""}` };
+        }
+        return { ...check, detail: maskInlineSecrets(check.detail) };
+      }),
+    });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/permissions") {
@@ -6272,6 +6318,28 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }, { section, reason: "host_only", paths: hostOnly });
         return;
       }
+      // Data classification (#324): every change needs the advanced-settings permission, checked
+      // first so the validator below answers only those who may write. The block is then checked as
+      // the gateway will read it: one that doesn't validate is refused while it would be on, so an
+      // invalid `enabled: true` (which refuses every chat turn) is never stored. An invalid block that
+      // is off is stored with its problems as warnings, so a broken block can always be turned off.
+      let classificationWarnings: string[] = [];
+      if (section === "classification") {
+        if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+          refuse(403, {
+            error: "these settings need the advanced-settings permission",
+            errors: changed.map((path) => ({ path, error: "needs the advanced-settings permission" })),
+          }, { section, reason: "advanced", advanced: changed });
+          return;
+        }
+        const resolved = resolveClassificationPolicy(merged);
+        const turnsOn = typeof merged === "object" && merged !== null && (merged as { enabled?: unknown }).enabled === true;
+        if (!resolved.ok && turnsOn) {
+          refuse(422, { error: "the classification settings don't validate, so they can't be turned on", errors: resolved.errors.map((issue) => ({ error: classificationIssueText(issue) })) }, { section, reason: "classification_invalid" });
+          return;
+        }
+        classificationWarnings = [...(resolved.ok ? [] : resolved.errors.map((issue) => `not valid (classification is off, so nothing is refused): ${issue}`)), ...resolved.warnings].map((issue) => classificationIssueText(issue));
+      }
       let issues: string[];
       try {
         issues = validateMindStoneConfig(next);
@@ -6297,7 +6365,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText) });
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length ? { warnings: classificationWarnings } : {}) });
     });
     return;
   }

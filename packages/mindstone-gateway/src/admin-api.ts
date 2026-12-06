@@ -146,9 +146,21 @@ export function isSecretKey(key: string): boolean {
   return SECRET_WORDS.some((word) => lower.includes(word)) || SECRET_SUFFIX_WORDS.some((word) => lower.endsWith(word));
 }
 
+/**
+ * A data-classification detector's settings (#324: `classification.detectors.credential`): a detector
+ * category named "credential", holding only whether it is on, its level and what it does to tool
+ * output. Not a secret, though its key reads like one.
+ */
+function isDetectorSettings(key: string, value: unknown): boolean {
+  if (normalizeKey(key) !== "credential" || !value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value as Record<string, unknown>).every(([k, v]) =>
+    (k === "enabled" && typeof v === "boolean") || ((k === "level" || k === "toolOutput") && typeof v === "string" && v.length <= 64));
+}
+
 /** Whether the value under `key` is replaced by `{ set }` as a whole. */
 function masksWhole(key: string, value: unknown): boolean {
   if (!key || !isSecretKey(key)) return false;
+  if (isDetectorSettings(key, value)) return false;
   if (typeof value === "boolean") return false;
   if (typeof value === "number") return NUMERIC_SECRET_WORDS.some((word) => normalizeKey(key).includes(word));
   return !(OPEN_WHEN_OBJECT.has(normalizeKey(key)) && value !== null && typeof value === "object" && !Array.isArray(value));
@@ -395,6 +407,9 @@ export function adminStatus(config: MindStoneConfig | undefined): Record<string,
 export const EDITABLE_SECTIONS = [
   "agents",
   "channels",
+  // Data classification (#324): every change needs the advanced-settings permission (no SAFE_SETTINGS
+  // rule names it), and the gateway validates the block before writing it.
+  "classification",
   "contextManagement",
   "gateway",
   "knowledgebases",
@@ -683,7 +698,9 @@ export function mergeConfigPatch(
   // reserveTokens), not a secret: an absent value no longer makes its slot one (#297). A number
   // under a numeric-secret word (a PIN) and a value replacing a stored secret are guarded as before.
   const firstNumber = target === undefined && typeof patch === "number" && Number.isFinite(patch);
-  const secretSlot = masksWhole(key, patch) || (!firstNumber && masksWhole(key, target)) || (parentIsSecretMap && key);
+  // A detector's settings written where none (or other detector settings) are stored: not a secret slot (#324).
+  const detectorSlot = isDetectorSettings(key, patch) && (target === undefined || isDetectorSettings(key, target));
+  const secretSlot = !detectorSlot && (masksWhole(key, patch) || (!firstNumber && masksWhole(key, target)) || (parentIsSecretMap && key));
   if (secretSlot && isMaskedSecret(patch)) return target;
   if (secretSlot) {
     throw new AdminPatchError(`${key}: store secrets with POST /admin/secrets/<name> and reference them with tokenFile`);

@@ -159,6 +159,15 @@ behaviour. That keeps every PR in §9 shippable on its own.
 - **Who may edit:** every `classification.*` change needs the advanced-settings permission. That is
   the same gate as `sandbox.*` and `routing.pi.*` (`AdminPermissions.advancedSettings`, admin-api.ts),
   and each change is audited through `appendAdminAudit` (index.ts).
+  **Built (pulled forward from C1's gateway half):** `classification` is an editable section of
+  `PATCH /admin/config/<section>`, with `GET /admin/config/classification` for the block, whether it
+  is on and valid, its errors and warnings, fail-open, the levels and the doctor's lines. Every change needs
+  the advanced-settings permission, checked before the block is validated. A block that doesn't validate can't be turned on
+  (`422`, not written), so an invalid `enabled: true` is never stored from the API; an invalid block
+  that is off is stored with its problems as warnings, so a broken block can always be turned off. The detector named `credential` is shown and edited like any
+  setting (the admin API's secret masking would otherwise hide it). Not yet: refusing the removal or
+  reordering of a level that labelled content exists at (it needs the label counts the Console shows,
+  C1), and the Console screen itself (C1).
 
 ### 1.2 The label
 
@@ -1112,7 +1121,7 @@ the Console repo.
 | **9. Decision model** | `CLASSIFICATION_DECISION_SCHEMA`, `parseClassificationDecision`, the `/admin/classification/propose` route, reliability counts, `ClassificationAuditQueue` | Strict validation (invalid → nothing proposed), decision model uncleared for the floor → nothing sent, backoff, reliability count from confirm events, audit raises the conversation level |
 | **9b. #317 background calls** | M11, M12 and M13 checks, the working note's level as required content, and journal frontmatter, once #317 PRs 2 to 4 are on main | Working note above clearance routes the turn; decision, writer, review and journal calls skip above clearance; the journal is labelled and capped by `memory.maxLevel` |
 | **10. Approval exceptions** | `classification_exception` approval kind, grant in the sidecar, expiry | Card holds no content; approve needs advanced settings; grant scoped to one conversation, model and level; expiry |
-| **C1–C3 (Console)** | C1 Settings → Classification (levels, model table as Clint's level → models view, outcomes, zones; the fail-open banner and the warning list of agents that would be refused); C2 upload picker with proposal and reliability, composer picker; C3 Data protection page | Console unit and e2e: picker never offers below the floor; route notice shown before the stream; the page has no conversation links; export downloads |
+| **C1–C3 (Console)** | C1 Settings → Classification (its gateway half, the editable config section, is built: §1.1) (levels, model table as Clint's level → models view, outcomes, zones; the fail-open banner and the warning list of agents that would be refused); C2 upload picker with proposal and reliability, composer picker; C3 Data protection page | Console unit and e2e: picker never offers below the floor; route notice shown before the stream; the page has no conversation links; export downloads |
 | **P1–P2 (later)** | Purview label read and map; event reporting (§8) | After verification against Microsoft Learn |
 
 **Order:**
