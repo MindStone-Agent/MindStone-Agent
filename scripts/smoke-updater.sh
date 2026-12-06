@@ -50,8 +50,6 @@ echo "secret=gateway" > "${DIR}/gateway.env"
 echo "secret=console" > "${DIR}/console.env"
 echo "services: {}" > "${DIR}/compose.yml"
 cat > "${DIR}/updater/updater.conf" <<CONF
-REPO=acme/agent
-CONSOLE_REPO=acme/console
 COOLDOWN_MINUTES=30
 HEALTH_TIMEOUT_SECONDS=4
 API_BASE=http://127.0.0.1:${API_PORT}
@@ -67,9 +65,10 @@ args=" $* "
 case "${args}" in
   *" cp gateway:"*)
     dest="${@: -1}"
-    [[ -f "${FAKE_CONTAINER}/update-request.json" ]] || exit 1
-    cp "${FAKE_CONTAINER}/update-request.json" "${dest}" ;;
-  *" exec -T gateway rm -f "*) rm -f "${FAKE_CONTAINER}/update-request.json" ;;
+    # As docker cp does: a symlink is copied as a symlink.
+    [[ -e "${FAKE_CONTAINER}/update-request.json" || -L "${FAKE_CONTAINER}/update-request.json" ]] || exit 1
+    cp -RP "${FAKE_CONTAINER}/update-request.json" "${dest}" ;;
+  *" exec -T gateway rm -f "*) rm -rf "${FAKE_CONTAINER}/update-request.json" ;;
   *" images -q gateway"*) exit 0 ;;
   *" volume inspect "*) exit 1 ;;
   *) exit 0 ;;
@@ -92,21 +91,21 @@ installer() { # installer REPO REF EXIT  (records its arguments in ${T}/installs
   mkdir -p "${T}/raw/raw/$1/$2"
   cat > "${T}/raw/raw/$1/$2/install-stack.sh" <<SH
 #!/bin/bash
-echo "$2 \$*" >> "${T}/installs.log"
+echo "$2 \$* updater=\${MINDSTONE_UPDATER_RUNNING:-}" >> "${T}/installs.log"
 exit $3
 SH
 }
 SHA_NEW=3333333333333333333333333333333333333333
 SHA_CON=4444444444444444444444444444444444444444
-release acme/agent v0.3.0-beta false "Beta. Tested with MindStone Console 0.2.0-beta." "${SHA_NEW}"
-release acme/console v0.2.0-beta false "console" "${SHA_CON}"
-release acme/agent v0.4.0-beta true "a draft. MindStone Console 0.2.0-beta" 5555555555555555555555555555555555555555
-release acme/agent v0.5.0-beta false "no console named" 6666666666666666666666666666666666666666
-installer acme/agent "${SHA_NEW}" 0
+release MindStone-Agent/MindStone-Agent v0.3.0-beta false "Beta. Tested with MindStone Console 0.2.0-beta." "${SHA_NEW}"
+release MindStone-Agent/mindstone-console v0.2.0-beta false "console" "${SHA_CON}"
+release MindStone-Agent/MindStone-Agent v0.4.0-beta true "a draft. MindStone Console 0.2.0-beta" 5555555555555555555555555555555555555555
+release MindStone-Agent/MindStone-Agent v0.5.0-beta false "no console named" 6666666666666666666666666666666666666666
+installer MindStone-Agent/MindStone-Agent "${SHA_NEW}" 0
 # The draft and the release with no Console have installers too, so only their own checks stop them.
-installer acme/agent 5555555555555555555555555555555555555555 0
-installer acme/agent 6666666666666666666666666666666666666666 0
-installer acme/agent 1111111111111111111111111111111111111111 0
+installer MindStone-Agent/MindStone-Agent 5555555555555555555555555555555555555555 0
+installer MindStone-Agent/MindStone-Agent 6666666666666666666666666666666666666666 0
+installer MindStone-Agent/MindStone-Agent 1111111111111111111111111111111111111111 0
 API_PORT="${API_PORT}" ROOT="${T}" node <<'NODE' >>"${T}/stub.log" 2>&1 &
 const { createServer } = require("node:http");
 const { readFileSync, existsSync } = require("node:fs");
@@ -144,7 +143,7 @@ fresh() { rm -f "${DIR}/updater/last-attempt" "${S}/status.json" "${T}/installs.
 # --- 1. No request: only the heartbeat.
 run
 want_like "${S}/updater.json" lastSeen "20*Z" "heartbeat"
-want "${S}/updater.json" repo acme/agent "the heartbeat names the updater's own repo"
+want "${S}/updater.json" repo MindStone-Agent/MindStone-Agent "the heartbeat names the updater's own repo"
 [[ ! -f "${S}/status.json" ]] || { echo "no request should write no status" >&2; exit 1; }
 [[ "$(stat -f '%Lp' "${S}" 2>/dev/null || stat -c '%a' "${S}")" == 755 ]] || { echo "the status folder should be 755" >&2; exit 1; }
 
@@ -179,12 +178,12 @@ want "${S}/status.json" toConsoleRef "${SHA_CON}" "the Console release's commit"
 want "${S}/status.json" fromRef 1111111111111111111111111111111111111111 "the previous ref"
 want "${S}/status.json" fromConsoleRef 2222222222222222222222222222222222222222 "the previous Console commit"
 want "${S}/status.json" requestedBy admin1 "who asked"
-[[ "$(cat "${T}/installs.log")" == "${SHA_NEW} --dir ${DIR} --ref ${SHA_NEW} --console-ref ${SHA_CON}" ]] || { echo "the release's own installer should run with both SHAs: $(cat "${T}/installs.log")" >&2; exit 1; }
+[[ "$(cat "${T}/installs.log")" == "${SHA_NEW} --dir ${DIR} --ref ${SHA_NEW} --console-ref ${SHA_CON} updater=1" ]] || { echo "the release's own installer should run with both SHAs: $(cat "${T}/installs.log")" >&2; exit 1; }
 BK="$(field "${S}/status.json" backup)"
 [[ -f "${BK}/files/gateway.env" && -f "${BK}/files/console.env" && -f "${BK}/files/.env" && -f "${BK}/files/updater_updater.conf" ]] || { echo "config and secrets should be backed up: $(ls -a "${BK}/files")" >&2; exit 1; }
 [[ "$(stat -f '%Lp' "${BK}" 2>/dev/null || stat -c '%a' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
 grep -q '"outcome": "succeeded"' "${S}/history.jsonl" || { echo "the history should record the update" >&2; exit 1; }
-grep -q "^request /repos/acme/agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }
+grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }
 
 # --- 5. Within the cooldown: refused.
 rm -f "${S}/status.json" "${T}/installs.log"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T01:05:00Z"}'
@@ -193,7 +192,7 @@ want "${S}/status.json" state refused "within the cooldown"
 [[ ! -f "${T}/installs.log" ]] || { echo "a refused request should install nothing" >&2; exit 1; }
 
 # --- 6. A draft, and notes with no Console: failed before anything changes.
-for case in "0.4.0-beta|*is not a published release of acme/agent*" "0.5.0-beta|*name no MindStone Console version*" "0.9.9|*is not a published release of acme/agent*"; do
+for case in "0.4.0-beta|*is not a published release of MindStone-Agent/MindStone-Agent*" "0.5.0-beta|*name no MindStone Console version*" "0.9.9|*is not a published release of MindStone-Agent/MindStone-Agent*"; do
   v="${case%%|*}"; why="${case#*|}"
   fresh; request "{\"version\":\"${v}\",\"requestedBy\":\"admin1\",\"at\":\"x\"}"
   run
@@ -205,24 +204,50 @@ done
 # --- 7. A failed health check: rolled back to the previous refs.
 fresh; touch "${T}/unhealthy"
 # The previous installer brings the stack back: it clears the outage.
-cat > "${T}/raw/raw/acme/agent/1111111111111111111111111111111111111111/install-stack.sh" <<SH
+cat > "${T}/raw/raw/MindStone-Agent/MindStone-Agent/1111111111111111111111111111111111111111/install-stack.sh" <<SH
 #!/bin/bash
-echo "1111111111111111111111111111111111111111 \$*" >> "${T}/installs.log"
+echo "1111111111111111111111111111111111111111 \$* updater=\${MINDSTONE_UPDATER_RUNNING:-}" >> "${T}/installs.log"
 rm -f "${T}/unhealthy"
 SH
 request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T02:00:00Z"}'
 run
 want "${S}/status.json" state rolled_back "a failed health check"
-sed -n 2p "${T}/installs.log" | grep -qx "1111111111111111111111111111111111111111 --dir ${DIR} --ref 1111111111111111111111111111111111111111 --console-ref 2222222222222222222222222222222222222222" \
+sed -n 2p "${T}/installs.log" | grep -qx "1111111111111111111111111111111111111111 --dir ${DIR} --ref 1111111111111111111111111111111111111111 --console-ref 2222222222222222222222222222222222222222 updater=1" \
   || { echo "the previous installer should run with the previous refs: $(cat "${T}/installs.log")" >&2; exit 1; }
 grep -q '"outcome": "rolled_back"' "${S}/history.jsonl" || { echo "the history should record the rollback" >&2; exit 1; }
 
 # --- 8. Both ways down: rollback_failed, with the backup's path.
 fresh; touch "${T}/unhealthy"
-installer acme/agent 1111111111111111111111111111111111111111 1
+installer MindStone-Agent/MindStone-Agent 1111111111111111111111111111111111111111 1
 request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T03:00:00Z"}'
 run
 want "${S}/status.json" state rollback_failed "the rollback failing too"
 want_like "${S}/status.json" error "*backup is in ${DIR}/backups/*" "the error names the backup"
+
+# --- 9. A run that died leaves "running": the next run marks it failed.
+fresh
+printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x"}' > "${S}/status.json"
+run
+want "${S}/status.json" state failed "an interrupted update"
+want_like "${S}/status.json" error "*interrupted*" "the reason says interrupted"
+want "${S}/status.json" backup /x "the backup's folder is kept"
+
+# --- 10. A symlink planted as the request is not read.
+fresh
+echo '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}' > "${T}/elsewhere.json"
+ln -s "${T}/elsewhere.json" "${FAKE_CONTAINER}/update-request.json"
+run
+want "${S}/status.json" state rejected "a symlinked request"
+[[ ! -f "${T}/installs.log" ]] || { echo "a symlinked request should install nothing" >&2; exit 1; }
+[[ ! -e "${FAKE_CONTAINER}/update-request.json" && ! -L "${FAKE_CONTAINER}/update-request.json" ]] || { echo "the symlink should be taken out of the gateway" >&2; exit 1; }
+
+# --- 11. An install built from local checkouts is left to install-stack.sh.
+fresh
+echo "MINDSTONE_BUILD_CONTEXT=/somewhere/MindStone-Agent" >> "${DIR}/.env"
+request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state failed "a source install"
+want_like "${S}/status.json" error "*builds from local checkouts*" "the reason"
+[[ ! -f "${T}/installs.log" ]] || { echo "a source install should install nothing" >&2; exit 1; }
 
 echo "Host updater smoke test passed."

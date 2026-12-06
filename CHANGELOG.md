@@ -11,11 +11,11 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **The host updater:** `install-stack.sh --with-updater` installs `<dir>/updater/mindstone-updater.sh`, run every minute by launchd (macOS) or a systemd user timer (Linux). Each run it checks for an admin's request (`POST /admin/updates/apply`, which needs the advanced-settings permission, a running updater and the newer release the last check found, and is audited).
   - **What it does with one:**
     - takes only exactly `{version, requestedBy, at}`;
-    - resolves the release, and the Console release its notes name, to commits from the repositories in its own settings;
+    - resolves the release, and the Console release its notes name, to commits (only MindStone-Agent's own two repositories, never from the request);
     - backs up the config, secrets and the gateway's data volumes to `<dir>/backups/`;
     - runs that release's installer with both commits and health-checks the gateway and the Console;
     - runs the previous version's installer with the previous refs if the new one doesn't come up.
-  - **Safeguards:** one update at a time, a 30-minute cooldown, and the request is removed as it is read.
+  - **Safeguards:** one update at a time, a 30-minute cooldown, the request removed as it is read, an interrupted update marked failed by the next run, and source-built installs left to `install-stack.sh`.
   - **Status:** written to `<dir>/data/update-status/`, mounted read-only into the gateway and shown in `GET /admin/updates` (`updater`). `DELETE /admin/updates/request` withdraws a waiting request. `--without-updater` and `--uninstall` remove the updater.
   - Covered in `scripts/smoke-updater.sh` and `scripts/smoke-update-check.sh`. Guide: "Updating from the Console" in `docs/operations/UPDATES.md`.
 - **The gateway checks for a newer release** (#322).

@@ -420,10 +420,15 @@ install_updater_agent() {
   name="$(updater_name)"
   docker_dir="$(dirname "$(command -v docker)")"
   path_dirs="${docker_dir}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  # The paths go into a launchd plist or a systemd unit, which expands % and $ and splits on spaces
+  # in places: refuse the characters those would change.
+  local p
+  for p in "${INSTALL_DIR}" "${docker_dir}"; do
+    [[ "${p}" != *[%\$\"\\\`]* && "${p}" != *$'\n'* ]] || fail "--with-updater can't use a path with % \$ \" \\ or a backquote in it: ${p}"
+  done
   [[ -f "${INSTALL_DIR}/updater/updater.conf" ]] || cat > "${INSTALL_DIR}/updater/updater.conf" <<'CONF'
-# The host updater's settings (#322). The repositories are read only from here, never from a request.
-REPO=MindStone-Agent/MindStone-Agent
-CONSOLE_REPO=MindStone-Agent/mindstone-console
+# The host updater's settings (#322). It installs releases of MindStone-Agent/MindStone-Agent and
+# MindStone-Agent/mindstone-console only (the repositories install-stack.sh builds from).
 # Minutes after an update attempt before another is taken.
 COOLDOWN_MINUTES=30
 # Seconds to wait for the gateway and the Console to come up after an update.
@@ -471,7 +476,7 @@ Description=MindStone host updater (${INSTALL_DIR})
 
 [Service]
 Type=oneshot
-Environment=PATH=${path_dirs}
+Environment="PATH=${path_dirs}"
 ExecStart=/bin/bash "${script}" --dir "${INSTALL_DIR}"
 StandardOutput=append:${INSTALL_DIR}/updater/updater.log
 StandardError=append:${INSTALL_DIR}/updater/updater.log
@@ -913,9 +918,13 @@ MSG
   wait_for gateway "http://127.0.0.1:${MINDSTONE_GATEWAY_PORT}/health" 180
   wait_for console "http://127.0.0.1:${CONSOLE_PORT}/" 300
 
-  # The host updater (#322): installed or removed after the stack is up.
+  # The host updater (#322): installed or removed after the stack is up. When the updater itself
+  # runs this installer (MINDSTONE_UPDATER_RUNNING), its job is left as it is: re-loading it would
+  # stop the running update.
   env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"${updater_mode}"
-  if [[ "${updater_mode}" == "on" ]]; then
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" ]]; then
+    log "Run by the host updater: its job is left as it is."
+  elif [[ "${updater_mode}" == "on" ]]; then
     install_updater_agent
   else
     remove_updater_agent

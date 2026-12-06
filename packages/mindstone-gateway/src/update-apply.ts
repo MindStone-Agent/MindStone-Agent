@@ -17,8 +17,8 @@ import { parseVersion } from "./update-check.js";
 /** An updater that checked in more recently than this is installed and running. */
 export const UPDATER_FRESH_MS = 10 * 60 * 1000;
 /** States in which a new request is refused: one update at a time. */
-const BUSY_STATES = new Set(["queued", "running", "rolling_back"]);
-const STATE_NAMES = new Set(["queued", "running", "succeeded", "failed", "rolled_back", "rollback_failed", "rejected", "refused", "rolling_back"]);
+const BUSY_STATES = new Set(["running", "rolling_back"]);
+const STATE_NAMES = new Set(["running", "succeeded", "failed", "rolled_back", "rollback_failed", "rejected", "refused", "rolling_back"]);
 
 export type UpdaterView = {
   /** An updater has checked in within UPDATER_FRESH_MS. */

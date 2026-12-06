@@ -55,18 +55,19 @@ conf() { # conf KEY DEFAULT
 envval() { # envval KEY (from the install's .env)
   sed -n "s/^$1=//p" "${DIR}/.env" 2>/dev/null | tail -n 1
 }
-REPO="$(conf REPO MindStone-Agent/MindStone-Agent)"
-CONSOLE_REPO="$(conf CONSOLE_REPO MindStone-Agent/mindstone-console)"
+# The repositories are fixed: install-stack.sh builds from these two (a fork is installed from its
+# own checkout with --source, which this updater doesn't update). Never taken from a request.
+REPO=MindStone-Agent/MindStone-Agent
+CONSOLE_REPO=MindStone-Agent/mindstone-console
 COOLDOWN_MINUTES="$(conf COOLDOWN_MINUTES 30)"
 HEALTH_TIMEOUT_SECONDS="$(conf HEALTH_TIMEOUT_SECONDS 600)"
 API_BASE="$(conf API_BASE https://api.github.com)"
 RAW_BASE="$(conf RAW_BASE https://raw.githubusercontent.com)"
 # A test setting: makes every health check fail, to prove the rollback.
 FORCE_HEALTH_FAIL="$(conf FORCE_HEALTH_FAIL 0)"
-for repo in "${REPO}" "${CONSOLE_REPO}"; do
-  [[ "${repo}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "${repo}" != *..* ]] || die "not a repository: ${repo}"
-done
 [[ "${COOLDOWN_MINUTES}" =~ ^[0-9]{1,5}$ && "${HEALTH_TIMEOUT_SECONDS}" =~ ^[0-9]{1,5}$ ]] || die "COOLDOWN_MINUTES and HEALTH_TIMEOUT_SECONDS must be whole numbers"
+# At most an hour: a run stays well inside the six hours after which its lock counts as stale.
+(( HEALTH_TIMEOUT_SECONDS <= 3600 )) || HEALTH_TIMEOUT_SECONDS=3600
 [[ "${API_BASE}" =~ ^https?://[^[:space:]]+$ && "${RAW_BASE}" =~ ^https?://[^[:space:]]+$ ]] || die "API_BASE and RAW_BASE must be http(s) URLs"
 
 PROJECT="$(envval COMPOSE_PROJECT_NAME)"
@@ -140,19 +141,50 @@ if ! mkdir "${LOCK}" 2>/dev/null; then
 fi
 trap 'rm -rf "${LOCK}"' EXIT
 
+# A status still busy while this run holds the lock is from a run that died (a reboot, a kill):
+# it is marked failed, so the Console can ask again.
+if [[ -f "${STATUS_FILE}" ]]; then
+  case "$(json_get "${STATUS_FILE}" 'd.get("state")')" in
+    running|rolling_back)
+      python3 - "${STATUS_FILE}" "$(now)" <<'PY'
+import json, os, sys, tempfile
+path, at = sys.argv[1], sys.argv[2]
+d = json.load(open(path))
+d.update(state="failed", finishedAt=at, error="the update was interrupted (the updater stopped before it finished); the backup, if any, is in the folder named here")
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
+with os.fdopen(fd, "w") as f:
+    json.dump(d, f); f.write("\n")
+os.chmod(tmp, 0o644); os.replace(tmp, path)
+PY
+      record "outcome=interrupted" "version=$(json_get "${STATUS_FILE}" 'd.get("version")')"
+      log "marked an interrupted update as failed"
+      ;;
+  esac
+fi
+
 REQ="${UPD}/request.json"
-rm -f "${REQ}"
+rm -rf "${REQ}"
 dc cp "gateway:${REQUEST_IN_CONTAINER}" "${REQ}" >/dev/null 2>&1 || exit 0
-[[ -s "${REQ}" ]] || exit 0
+# Only a plain file is a request: a symlink or a folder copied out of the container is not read.
+REQ_OK=1
+[[ -f "${REQ}" && ! -L "${REQ}" ]] || REQ_OK=0
 # Taken: removed from the gateway at once, so a crash below can't run it again.
 dc exec -T gateway rm -f "${REQUEST_IN_CONTAINER}" >/dev/null 2>&1 || log "could not remove the request from the gateway"
 log "picked up an update request"
+if [[ "${REQ_OK}" != "1" ]]; then
+  rm -rf "${REQ}"
+  status "state=rejected" "finishedAt=$(now)" "error=the update request was not a plain file"
+  record "outcome=rejected" "error=not a plain file"
+  log "rejected a request that was not a plain file"
+  exit 0
+fi
 
 # --- 3. The request: exactly {version, requestedBy, at}.
 parsed="$(python3 - "${REQ}" <<'PY'
 import json, re, sys
 try:
-    raw = open(sys.argv[1]).read()
+    with open(sys.argv[1]) as f:
+        raw = f.read(4097)
     if len(raw) > 4096:
         raise ValueError
     d = json.loads(raw)
@@ -169,11 +201,20 @@ PY
 )" || parsed=""
 VERSION=""; REQUESTED_BY=""
 if [[ "${parsed}" == *" "* ]]; then VERSION="${parsed%% *}"; REQUESTED_BY="${parsed#* }"; fi
-rm -f "${REQ}"
+rm -rf "${REQ}"
 if [[ -z "${VERSION:-}" || -z "${REQUESTED_BY:-}" ]]; then
   status "state=rejected" "finishedAt=$(now)" "error=the update request was not in the expected form"
   record "outcome=rejected" "error=malformed request"
   log "rejected a malformed request"
+  exit 0
+fi
+
+# An install built from local checkouts (--source, --console-source) is updated from those, not by
+# this updater: installing a release there would build the checkout and report the release.
+if [[ -n "$(envval MINDSTONE_BUILD_CONTEXT)" || -n "$(envval CONSOLE_BUILD_CONTEXT)" ]]; then
+  status "state=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "error=this install builds from local checkouts (--source or --console-source); update it with install-stack.sh"
+  record "outcome=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=source install"
+  log "refused ${VERSION}: the install builds from local checkouts"
   exit 0
 fi
 
@@ -279,7 +320,9 @@ healthy() {
 }
 install_refs() { # install_refs INSTALLER REF CONSOLE_REF
   echo "== $(now) install-stack.sh --ref $2 --console-ref $3" >&3
-  bash "$1" --dir "${DIR}" --ref "$2" --console-ref "$3" >&3 2>&3
+  # MINDSTONE_UPDATER_RUNNING: the installer leaves the updater's own launchd/systemd job alone
+  # (re-loading it would stop this run, which is that job).
+  MINDSTONE_UPDATER_RUNNING=1 bash "$1" --dir "${DIR}" --ref "$2" --console-ref "$3" >&3 2>&3
 }
 
 if install_refs "${BK}/install-stack.sh" "${TARGET_SHA}" "${TARGET_CONSOLE_SHA}" && healthy; then

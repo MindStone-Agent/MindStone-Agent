@@ -83,7 +83,7 @@ It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without
    A waiting request can be withdrawn (`DELETE /admin/updates/request`).
 2. **The updater picks it up.** It reads the request with the host's docker and removes it at once, so it never runs twice. It takes only exactly `{version, requestedBy, at}` with a release version, and rejects anything else.
 3. **It refuses during the cooldown.** No new attempt runs within `COOLDOWN_MINUTES` (30) of the last one. Only one update runs at a time.
-4. **It resolves the release by commit.** It uses the repositories in its own settings, `<dir>/updater/updater.conf` (never the request's), and checks two releases:
+4. **It resolves the release by commit.** It uses only `MindStone-Agent/MindStone-Agent` and `MindStone-Agent/mindstone-console`, the repositories `install-stack.sh` builds from, never anything from the request. It checks two releases:
    - `v<version>` must be a published release, not a draft, and is resolved to its commit;
    - the MindStone Console release its notes name is checked and resolved the same way.
 
@@ -92,7 +92,14 @@ It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without
 6. **It installs and checks health.** It runs that release's own `install-stack.sh` with both commits, then waits up to `HEALTH_TIMEOUT_SECONDS` (600) for the gateway's `/health` and the Console's login page.
 7. **It rolls back on failure.** If the install fails or the health check doesn't pass, it runs the previous version's installer with the previous refs (from `.env`) and checks again.
 
-It writes its status to `<dir>/data/update-status/status.json`. The states are `running`, `succeeded`, `rolling_back`, `rolled_back`, `rollback_failed`, `failed`, `refused` and `rejected`; each status carries the backup's path and the log. It also appends every outcome to `history.jsonl` there.
+   The rollback reinstalls the previous version's code. It doesn't restore the backed-up files or volumes. If the new version changed the gateway's data in a way the old one can't read, the rollback can end `rollback_failed`; restore the backup by hand then (the status names its folder).
+
+It writes its status to `<dir>/data/update-status/status.json`. The states are `running`, `succeeded`, `rolling_back`, `rolled_back`, `rollback_failed`, `failed`, `refused` and `rejected`.
+- **Backup and log:** a status from an update that started (`running` onwards) names the backup folder and the log. `failed`, `refused` and `rejected` before that carry only the reason.
+- **Interruptions:** a run that died (a reboot, a kill) leaves `running`. The next run marks it `failed`, so the Console can ask again.
+- **History:** every outcome is appended to `history.jsonl` in the same folder.
+
+An install built from local checkouts (`--source`, `--console-source`) isn't updated by the updater (`failed`, with the reason). Update it with `install-stack.sh`.
 
 That folder is mounted read-only into the gateway, so the gateway can show the status and can't write it. `GET /admin/updates` includes it as `updater`: `installed`, `lastSeen`, `status` (known fields only) and `pending`.
 
@@ -102,10 +109,8 @@ The updater's settings (`<dir>/updater/updater.conf`, `KEY=VALUE`):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `REPO` | `MindStone-Agent/MindStone-Agent` | The releases installed. |
-| `CONSOLE_REPO` | `MindStone-Agent/mindstone-console` | The Console releases. |
 | `COOLDOWN_MINUTES` | `30` | Minutes after an attempt before another is taken. |
-| `HEALTH_TIMEOUT_SECONDS` | `600` | How long the new version has to come up. |
+| `HEALTH_TIMEOUT_SECONDS` | `600` | How long the new version has to come up (at most 3600). |
 
 ## Not yet
 
