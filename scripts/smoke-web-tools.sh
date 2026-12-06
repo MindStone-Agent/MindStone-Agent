@@ -165,7 +165,7 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   is("W4b upper-case markup", sample, { title: "A & B", text: "One\nTwo\n\nThree <3> AB\n\nunclosed bold" });
   is("W4b an unclosed comment ends the text", web.htmlToText("<p>kept</p><!-- never closed <p>dropped").text, "kept");
   is("W4b an unclosed script loses only its tag", web.htmlToText("<p>kept</p><script>after").text, "kept\nafter");
-  is("W4b an unclosed title in an svg doesn't hide the body", web.htmlToText("<title>R</title><svg><title>icon</svg><p>Body</p>"), { title: "R", text: "icon\nBody" });
+  is("W4b an unclosed title in an svg doesn't hide the body", web.htmlToText("<svg><title>icon</svg><p>Body</p><title>T</title>"), { title: "T", text: "icon\nBody" });
   is("W4b an unclosed style in an svg doesn't skip to a later </style>", web.htmlToText("<svg><style>.a{}</svg><p>Body</p><style>x</style><p>After</p>").text, ".a{}\nBody\n\nAfter");
   is("W4b <title_bar> isn't a title that runs to a later </title>", web.htmlToText("<title_bar>Hi</title_bar><p>body text</p><title>T</title>"), { title: "T", text: "Hi\nbody text" });
   is("W4b <title_bar> and <script:x> are other elements", web.htmlToText("<title>R</title><title_bar>Hi</title_bar><script:x>There</script:x><p>body text</p>"), { title: "R", text: "Hi There\nbody text" });
