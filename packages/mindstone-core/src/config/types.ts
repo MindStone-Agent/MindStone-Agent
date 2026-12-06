@@ -1,3 +1,4 @@
+import type { MindStoneUsageConfig } from "../usage/prices.js";
 import type { ContextManagementPolicy } from "../context/index.js";
 import type { MemoryDocument, MemoryRecallConfig } from "../memory/index.js";
 import type { MindStonePacksConfigSection } from "../packs/types.js";
@@ -408,6 +409,8 @@ export type MindStoneConfig = {
   contextManagement?: ContextManagementPolicy;
   routing?: MindStoneRoutingConfig;
   observability?: MindStoneObservabilityConfig;
+  /** The usage ledger's price table and retention (#323). */
+  usage?: MindStoneUsageConfig;
   /** Release checks (#322). */
   updates?: {
     /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (air-gapped installs). */

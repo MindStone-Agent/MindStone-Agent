@@ -4,6 +4,7 @@ import { formatMindStoneChannelCatalog } from "../channels/index.js";
 import { resolveContextManagementPolicy, type ContextManagementMode } from "../context/index.js";
 import { isInitializerPlaceholderIdentity, synthesizeMindStoneIdentityActivation } from "../identity/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { usageConfigIssues } from "../usage/prices.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
   GatewayAuthConfig,
@@ -237,6 +238,9 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
       issues.push(`routing.${key} must be a model named as provider/model (one line, at most 200 characters)`);
     }
   }
+
+  // The usage price table and retention (#323).
+  issues.push(...usageConfigIssues(config.usage));
 
   const context = resolveContextManagementPolicy(config.contextManagement);
   if (context.mode === "sliding_window" && context.floorPercent >= context.ceilingPercent) {

@@ -6,6 +6,7 @@ import { PiSessionModelNoTextError } from "./pi-session-executor.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
 import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
+import { recordPiModelCall } from "./usage-ledger.js";
 
 type PiModel = {
   id: string;
@@ -403,6 +404,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         maxTokens: TEST_MAX_TOKENS,
       });
       const latencyMs = Date.now() - started;
+      recordPiModelCall(piModel, assistant, "provider_test", { sent: ["Reply with the single word: ready"], startedAt: started });
       const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
       if (record.stopReason === "error" || record.stopReason === "aborted") {
         const error = controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
@@ -446,12 +448,15 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const stop = () => controller.abort();
     if (input.signal?.aborted) controller.abort();
     input.signal?.addEventListener("abort", stop, { once: true });
+    const started = Date.now();
     try {
       const assistant = await runtime.completeSimple(piModel, {
         systemPrompt: input.system,
         messages: [{ role: "user", content: input.user, timestamp: Date.now() }],
         tools: [],
       }, { signal: controller.signal, maxTokens: input.maxTokens });
+      // The caller names the purpose (a title, a summary) with withUsagePurpose.
+      recordPiModelCall(piModel, assistant, "summary", { sent: [input.system, input.user], startedAt: started });
       const record = (assistant ?? {}) as { stopReason?: unknown };
       if (record.stopReason === "error" || record.stopReason === "aborted") {
         throw new Error(controller.signal.aborted ? `no answer within ${Math.round(input.timeoutMs / 1000)} s` : "the model returned an error");
@@ -500,6 +505,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const call = async (structured: boolean) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
+      const started = Date.now();
       try {
         const assistant = await runtime.completeSimple(piModel, {
           systemPrompt: input.system,
@@ -516,6 +522,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
               }
             : {}),
         });
+        // The caller names the purpose (the decision, the writer) with withUsagePurpose.
+        recordPiModelCall(piModel, assistant, "memory_decision", { sent: [input.system, input.user], startedAt: started });
         const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
         if (record.stopReason === "error" || record.stopReason === "aborted") {
           const why = controller.signal.aborted ? late : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
@@ -601,6 +609,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       }
     }
     const context = { ...(systemParts.length > 0 ? { systemPrompt: systemParts.join("\n\n") } : {}), messages, tools: [] };
+    const started = Date.now();
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
@@ -613,6 +622,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     // A provider's error can quote the request, so its own key, header values
     // and secret settings are taken out, as in testModel. A request stopped in
     // flight ("aborted") is not a provider failure and is returned as before.
+    recordPiModelCall(piModel, assistant, "chat_reply", { sent: [...systemParts, ...request.messages.map((message) => message.text ?? "")], startedAt: started });
     const failure = assistant as { stopReason?: string; errorMessage?: string };
     if (failure?.stopReason === "error") {
       throw new Error(`Pi provider request failed: ${providerSecretRedactor(auth)(failure.errorMessage ?? "unknown error")}`);
