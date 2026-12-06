@@ -1,0 +1,6 @@
+{
+  "name": "Personal Assistant",
+  "version": "1",
+  "description": "Email triage and replies, calendar events, meeting notes from a transcript you give it, and a deliverables list it keeps. Email and calendar need the Gmail and Google Calendar connectors; every send or change waits for your approval.",
+  "createdBy": "builtin"
+}

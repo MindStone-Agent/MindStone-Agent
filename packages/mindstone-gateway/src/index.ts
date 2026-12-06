@@ -432,6 +432,7 @@ import {
   skillDraftsDir,
   skillsDirFromConfig,
   seedDefaultMindStoneSkills,
+  seedDefaultMindStonePersonas,
   uninstallMindStoneSkill,
   readDisabledMindStoneSkills,
   setMindStoneSkillDisabled,
@@ -8613,6 +8614,37 @@ async function seedDefaultSkillsAtStart(): Promise<void> {
   });
 }
 
+/**
+ * The built-in personas (persona/defaults.ts): each copied in once, inactive, with the built-in skills it lists, never
+ * over an existing persona or an id the config names. After the default skills, so a persona's budget check counts qa.
+ */
+async function seedDefaultPersonasAtStart(): Promise<void> {
+  const paths = runtimePathsFromEnv();
+  const loaded = loadGatewayConfig();
+  if (loaded.error) {
+    console.warn("[mindstone] the built-in personas were not checked: the config file doesn't load");
+    return;
+  }
+  await withAdminWriteLock(() => {
+    try {
+      const result = seedDefaultMindStonePersonas(personasDirFromConfig(loaded.config, paths), {
+        skillsDir: skillsDirFromConfig(loaded.config, paths),
+        referencedPersonaIds: referencedPersonaIds(loaded.config, paths),
+        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        loadOnDemand: skillsLoadOnDemand(loaded.config),
+      });
+      for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona" });
+      for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "persona_created", persona: id, reason: "default_persona" });
+      if (result.installed.length > 0) console.log(`[mindstone] added the built-in persona(s), inactive: ${result.installed.join(", ")}`);
+      for (const skip of result.skipped) {
+        console.warn(`[mindstone] the built-in persona "${skip.id}" was not added (${skip.reason}${skip.detail ? `: ${skip.detail}` : ""})`);
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the built-in personas were not added: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+}
+
 /** Append-only audit of admin writes and refusals, with the deciding user id. Never holds secret values. */
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
@@ -10411,6 +10443,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   });
   recordGatewayStart(runtimePathsFromEnv());
   await seedDefaultSkillsAtStart();
+  await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
