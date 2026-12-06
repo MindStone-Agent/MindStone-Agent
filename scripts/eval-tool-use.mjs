@@ -66,6 +66,8 @@ export const DEFAULT_CANNED_RESULTS = Object.freeze({
   bash: "exit code 0 (no output)",
   edit: "Edited the file.",
   write: "Wrote the file.",
+  web_search: "No results.",
+  web_fetch: "The page is empty.",
   memory_save: "Saved to memory (id 20260101T000000000Z-00000000). Say in your reply what you saved; the owner can undo it on the Memory page.",
   working_note_add: "Added to this conversation's working note as a rule (item wn-00000000). It applies for the rest of this conversation.",
 });
@@ -143,7 +145,11 @@ export function turnConfig(tools) {
   // The four Pi built-ins MindStone can switch on (grep, find and ls never are): on the gateway, or in the sandbox.
   const builtins = ["read", "bash", "edit", "write"].filter((name) => set.has(name));
   const sandbox = set.has("share_file");
-  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, agentSaves };
+  // web_search and web_fetch (#342 item 2): web_fetch is offered whenever the web tools are on; web_search
+  // only with a search provider, so web_search alone can't be offered.
+  if (set.has("web_search") && !set.has("web_fetch")) return { error: "the gateway offers web_search only with web_fetch: list both" };
+  if (set.has("web_fetch") && !memory) return { error: "the gateway offers the web tools only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
+  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves };
 }
 
 function freePort() {
@@ -418,6 +424,9 @@ function writeConfig(runtime, model, tools) {
     pi: { agentDir: join(runtime, "eval-pi-agent"), gatewayBuiltinTools: turn.builtins, noExtensions: turn.noExtensions, noSkills: true, noContextFiles: true },
   };
   config.sandbox = { enabled: turn.sandbox };
+  // The web tools are on by default for the owner: switched on only for the cases that list them. The
+  // recorder answers every call, so the search provider is never asked (an address nothing listens on).
+  config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) } };
   config.agents = { default: config.agents.default };
   if (turn.delegate) config.agents.helper = { id: "helper", defaultModel: `${PROVIDER}/${model}`, description: "A general helper that works on a task alone and reports back." };
   // Whole or not at all: the gateway reads the config on every request.
