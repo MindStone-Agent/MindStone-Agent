@@ -7,6 +7,7 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -856,7 +857,21 @@ export type PiSessionRewindRequest = {
   userEntryIds?: string[];
   onRewound?: (droppedUserTurns: number) => void;
   onTurnInSession?: () => void;
+  /**
+   * Data classification (#324 PR 2): the turn was cleared for its model only on the conversation as
+   * it is once these messages are taken back. If the session doesn't move, nothing is sent
+   * (PiSessionRewindRequiredError) rather than asking on top of what the model isn't cleared for.
+   */
+  mustRewind?: boolean;
 };
+
+/** A rewind the turn's classification decision depended on did not happen: the turn was not sent (#324 PR 2). */
+export class PiSessionRewindRequiredError extends Error {
+  constructor() {
+    super("the conversation could not be taken back to before the edited message, so the turn was not sent");
+    this.name = "PiSessionRewindRequiredError";
+  }
+}
 
 /** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
 export function piSessionUserTextHash(text: string): string {
@@ -1508,6 +1523,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // Turns the client took back (a regenerated reply, an edited message) are left behind first,
       // on the session as it is on disk, before the resume cap shortens what is loaded.
       const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
+      // Nothing has been read or sent yet: a rewind the classification decision needed, and didn't get, ends the turn here.
+      if ((request.metadata?.[PI_SESSION_REWIND_METADATA_KEY] as { mustRewind?: unknown } | undefined)?.mustRewind === true && !rewind.rewound) throw new PiSessionRewindRequiredError();
+      // Data classification's last check (#324 PR 2): the model Pi resolved (an unknown id falls back to
+      // the default) against the conversation's level now, which a concurrent turn may have raised. A
+      // refusal sends nothing; a rewind's move is in this session manager's memory only, and it is dropped.
+      const classificationCheck = request.metadata?.[CLASSIFICATION_MODEL_CHECK_METADATA_KEY];
+      if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${model.provider}/${model.id}`, rewound: rewind.rewound });
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });

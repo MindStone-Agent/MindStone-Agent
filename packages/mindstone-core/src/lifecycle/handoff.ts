@@ -52,3 +52,8 @@ export function readCurrentHandoff(paths: MindStoneRuntimePaths = runtimePathsFr
     tokenEstimate: status.tokenEstimate,
   };
 }
+
+/** The session a handoff was written from (its "- Session: …" line), if any. */
+export function handoffSessionKey(text: string): string | undefined {
+  return /^- Session: (.+)$/m.exec(text)?.[1]?.trim();
+}

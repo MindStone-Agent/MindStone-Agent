@@ -154,4 +154,56 @@ assert.doesNotMatch(JSON.stringify(elsewhere), /in a container/);
 console.log("doctor isolation checks passed");
 TS
 
+# The decision model (#317 phase 2), against the stub Ollama decision routes (scripts/stub-systemone.mjs; no
+# model is run): the tev1 suggestion with none set, a decision model that answers on /v1/systemone and is "not
+# calibrated", a chat model refused with the fix, and a non-Ollama provider refused by config.
+node scripts/stub-systemone.mjs >"$TMP_DIR/systemone.json" &
+systemone_pid=$!
+trap 'kill "$systemone_pid" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
+for _ in $(seq 1 50); do [[ -s "$TMP_DIR/systemone.json" ]] && break; sleep 0.1; done
+export SYSTEMONE_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "$TMP_DIR/systemone.json")"
+set_decision() {
+  DECISION="$1" node --input-type=module <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const runtime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+upsertIsolatedProvider(`${runtime}/pi-agent`, "ollama", { name: "Ollama (local)", baseUrl: `http://127.0.0.1:${process.env.SYSTEMONE_PORT}/v1`, api: "openai-completions", apiKey: "ollama" });
+upsertIsolatedProvider(`${runtime}/pi-agent`, "lmstudio", { name: "LM Studio (local)", baseUrl: `http://127.0.0.1:${process.env.SYSTEMONE_PORT}/v1`, api: "openai-completions", apiKey: "lm-studio" });
+const path = `${runtime}/mindstone/config.json`;
+const config = JSON.parse(readFileSync(path, "utf8"));
+if (process.env.DECISION) config.routing.backgroundDecisionModel = process.env.DECISION; else delete config.routing.backgroundDecisionModel;
+config.memory = { ...(config.memory ?? {}), implicitLearning: { enabled: process.env.IMPLICIT !== "off" } };
+writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+NODE
+}
+learning_line() { (./scripts/mindstone doctor || true) | tr '\n' ' ' | grep -oE "memory\.learning.{0,250}.{0,250}.{0,250}"; }
+set_decision ""
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "Learning from conversations is off" <<<"$line"
+grep -q "ollama/tev1:latest (a decision model, not calibrated) is on your Ollama" <<<"$line"
+# Implicit learning off (the default): doctor says so, whatever the decision model.
+IMPLICIT=off set_decision "ollama/tev1:latest"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "Learning from conversations is off" <<<"$line"
+grep -q "implicit learning off (opt-in; unmeasured)" <<<"$line"
+grep -q "learning needs both memory.implicitLearning.enabled true" <<<"$line"
+# A configured decision model that would be refused is still shown, as information, with implicit learning off.
+IMPLICIT=off set_decision "lmstudio/qwen3:4b"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "Learning from conversations is off" <<<"$line"
+grep -q "the configured decision model lmstudio/qwen3:4b would be refused" <<<"$line"
+set_decision "ollama/tev1:latest"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -Eq "decision model ollama/tev1:latest answers on /v1/systemone \([0-9]+ ms\), not calibrated" <<<"$line"
+set_decision "ollama/llama3.2:3b"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "decision model ollama/llama3.2:3b is refused (not calibrated): llama3.2:3b is a chat model" <<<"$line"
+grep -q "Fix: " <<<"$line"
+set_decision "lmstudio/qwen3:4b"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "the decision model is refused" <<<"$line"
+grep -q "isn't an Ollama provider" <<<"$line"
+grep -q "Fix: set routing.backgroundDecisionModel to a decision model on a local Ollama provider, for example ollama/tev1:latest" <<<"$line"
+set_decision ""
+
 echo "doctor smoke passed"

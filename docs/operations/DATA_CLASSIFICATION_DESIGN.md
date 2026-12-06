@@ -1,11 +1,16 @@
 # Data classification, model-per-classification, data zones and leak monitoring: implementation design (#324)
 
-Status: **DESIGN; PR 1 BUILT, NOT ENFORCED.** PR 1 (§9: the policy core in
-`packages/mindstone-core/src/classification/`, with its doctor checks and
-`scripts/smoke-classification.sh`) is built. Nothing calls it yet, so no turn, read or tool is
-checked, and with the `classification` block absent nothing changes. PRs 2 onwards are not built.
-Every statement about how the gateway behaves today names the file and function it comes from;
-everything else is proposed. Not for the Monday evaluation: this is roadmap work.
+Status: **DESIGN; PRs 1 AND 2 BUILT; ENFORCED AT THE TURN PREFLIGHT ONLY.** PR 1 (§9: the policy
+core in `packages/mindstone-core/src/classification/`, with its doctor checks and
+`scripts/smoke-classification.sh`) and PR 2 (the turn ledger, preflight, notices, the conversation
+level and the stub event writer: `ledger.ts`, `sidecar.ts`, `events.ts`, `turn.ts`, the gateway's
+`classification-gate.ts`, and `scripts/smoke-classification-preflight.sh`) are built. With
+classification on, each turn's required content is labelled and routed or refused before its first
+model call; mid-turn tool rounds, background calls, recall, embedders, reads and egress are not
+checked yet (PRs 3 to 7). An `approval` outcome refuses until PR 10, and its notice says so. With the
+`classification` block absent, or off, nothing changes. PRs 3 onwards are not built. Every statement
+about how the gateway behaves today names the file and function it comes from; everything else is
+proposed. Not for the Monday evaluation: this is roadmap work.
 
 PR 1 settles three points this design left open:
 - **Monotone table.** The clearance list is monotone by construction (the level → models view
@@ -20,6 +25,66 @@ PR 1 settles three points this design left open:
   the top level when there are no rules (fail-open holds), the catch-all's level when one covers
   every `provider/model` id (`*` or `*/*`), and the lowest level when rules exist but none covers
   every id, since it can't be checked against the rules that would restrict it (§4.1).
+
+PR 2 settles these:
+- **`pi-session` history is the conversation level, not the old transcript entries.** Pi sends its
+  own session file, which holds only messages that were sent; a refused message never entered it. So
+  on `pi-session` the ledger takes the sidecar's level for the history, plus the turn's newest user
+  entry, the newest entry with text and the system entries. On the `pi` route (and the mock provider)
+  every stored entry counts, as §3.2 says, so a refused message keeps that conversation at its level.
+- **An entry with no label** (stored before classification was on, or by a writer that doesn't label)
+  is `legacyLevel` raised by detectors over its text in the ledger, so a missed label can't carry a
+  credential past preflight.
+- **The rewind.** A raise records the raising user message's hash and run. An edit or regenerate is
+  decided on the conversation as it will be once the rewind settles, but only when the conversation
+  as it is would not allow the same model; the session must then move (`mustRewind`), or the turn is
+  refused unsent. Settling drops the taken-back messages' raises (never the run's own); an undone
+  rewind changes nothing, since nothing was lowered.
+- **Every sent turn records its level**, on every route: read back only on `pi-session`, and on any
+  route it is what a connector conversation's reset finds. A level that can't be written fails the
+  turn. A damaged sidecar counts as the top level.
+- **Reset** (`POST /admin/classification/sessions/<id>/reset`, advanced settings, audited) works on a
+  connector conversation only: its later turns run in `<key>:reset-<n>`, a fresh transcript and Pi
+  session. Any other conversation gets `409`: the user starts a new one. Rotation applies only while
+  classification is on.
+- **An `enabled: true` block that doesn't validate refuses every turn** until it is fixed (the doctor
+  fails it too), and entries stored meanwhile are labelled at the top level. Off and invalid changes nothing.
+- **CLI chat's handoff session check applies only with classification on**, so an install without
+  the block is unchanged; the gateway has always checked.
+- **One turn at a time per conversation** decides and records its level (an in-process lock in the
+  gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise. The lock
+  doesn't span processes (CLI chat and the gateway on one session key); the last check below covers
+  that on `pi-session`.
+- **The last check before a turn is sent.** The Pi providers call a check with the model they
+  actually resolved (Pi answers an id it doesn't know on its default model), inside the Pi session's
+  file lock on `pi-session`, after any rewind: the turn's level and the conversation's level as it is
+  then (a concurrent turn may have raised it since preflight) must be within that model's clearance,
+  or nothing is sent (a moved rewind is put back) and the turn is refused with a notice. PR 3's
+  runtime wrapper extends this to every call; this check covers the turn's first call only.
+- **A route target must be in Pi's registry** on the Pi routes: Pi answers an id it doesn't know on
+  its default model, usually the one the turn was routed away from. CLI chat doesn't check the
+  context-window fit yet, and a routed turn keeps the agent's window setting.
+- **Unlabelled entries on `pi-session`** (stored before classification was on) are scanned by the
+  detectors every turn, since the conversation level holds no raise for them.
+- **On the `pi` route a refused or edited-away message stays in the transcript**, so it holds that
+  conversation at its level for good (the Console's "edit the message" helps only on `pi-session`).
+- **An auto-compact handoff is recorded at the level of every entry its tail can copy**, refused and
+  taken-back messages included, never below the turn's level.
+- **Open items with an owner PR** (so they aren't lost):
+  - **A refused or edited-away message pins the conversation's level on the `pi` route** (the
+    transcript-built window still holds it). Owner: **PR 5**, which can leave refused entries out of
+    the window and give the `pi` route its own rewind of labels.
+  - **No context-window check when CLI chat routes** (and no Pi-registry check of the target; the
+    providers' last check still refuses a fallback to an uncleared model). Owner: **PR 3**, with the
+    ticketed entry points that CLI chat shares.
+  - **CLI chat's handoff session check applies only with classification on.** Owner: a small follow-up
+    PR right after this one makes it always on, with its own byte-for-byte note and test.
+- **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
+  memory learning and the working note (M8) still call models without a check, and on the `pi` route
+  the route note stays in the stored reply the model reads back next turn. A delegated child's task
+  is labelled by detectors only; the parent's level as its floor is PR 7's.
+- **Known gap until PR 5:** a refused or routed message is still indexed for recall after the turn,
+  as every message is today, so recall could later bring it into a turn on a less-cleared model.
 
 Companion and prior docs:
 
