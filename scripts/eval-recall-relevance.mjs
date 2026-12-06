@@ -6,16 +6,24 @@
 //   1. plant: write the set's candidates as memory files, named by their gold label, into a folder of the memory
 //      directory (remove the folder afterwards). The gateway indexes them on its next turn or backfill.
 //        node scripts/eval-recall-relevance.mjs plant --set scripts/probe-sets/recall-relevance.json --dir <memoryDir>/rr-eval
-//   2. run: send each case's owner message as the owner (the gateway's service token), once with the check off and
-//      once with it on (switch memory.recallCheck.enabled between the two, with the advanced-settings permission).
+//   2. run: send each case's owner message as the owner, once with the check off and once with it on (switch
+//      memory.recallCheck.enabled between the two, with the advanced-settings permission). The off and on runs use
+//      separate conversations (rr-eval-off-<case>, rr-eval-on-<case>).
 //        RR_TOKEN=... node scripts/eval-recall-relevance.mjs run --base http://127.0.0.1:18789 --token-env RR_TOKEN --label off --set ...
 //        RR_TOKEN=... node scripts/eval-recall-relevance.mjs run --base ... --token-env RR_TOKEN --label on --set ...
-//   3. report: read the runs' transcript events on the stack's host (MINDSTONE_AGENT_RUNTIME_DIR set as the gateway's)
+//   3. report: read the runs' transcript events on the stack's host (the gateway's environment, or --transcripts)
 //        node scripts/eval-recall-relevance.mjs report --set ... --label off
 //        node scripts/eval-recall-relevance.mjs report --set ... --label on
 //      per label: recalled memories injected and dropped, split into planted relevant, planted distractors and the
 //      store's own notes; planted relevant memories wrongly dropped (the key number: 0), and what the check recorded.
-// Writes nothing but the planted files (plant) and the chat turns (run).
+//
+// What it writes: the planted files (plant), and the run's chat turns, which are stored and indexed like any other:
+// their transcripts become recall candidates for later turns (the off run's replies can be recalled in the on run),
+// counted under "store notes". The turns are sent with the service token alone, with no Console role or user
+// headers, so the agent's save tools (memory_save, working_note_add) are not offered on them. Implicit learning and
+// the working note's background updates still follow the stack's config: keep memory.implicitLearning.enabled off
+// (the default) for the measure; report counts any memory_decision, working_note_update or agent save events in
+// the run's conversations and warns when there are some.
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -50,7 +58,8 @@ if (command === "plant") {
   for (const c of set.cases) {
     const res = await fetch(`${base}/v1/chat/completions`, {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "rr-eval", "x-mindstone-conversation-id": conversation(c.id) },
+      // The service token alone: no Console role or user headers, so no save tools on these turns.
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-mindstone-conversation-id": conversation(c.id) },
       body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: c.owner }] }),
     });
     await res.text();
@@ -65,6 +74,7 @@ if (command === "plant") {
     return m ? { caseId: m[1], relevant: m[3] === "rel" } : undefined;
   };
   const events = [];
+  const sideEffects = [];
   for (const name of readdirSync(transcriptDir)) {
     if (!name.endsWith(".jsonl")) continue;
     for (const line of readFileSync(path.join(transcriptDir, name), "utf8").split("\n")) {
@@ -72,35 +82,54 @@ if (command === "plant") {
       let e;
       try { e = JSON.parse(line); } catch { continue; }
       const caseId = set.cases.map((c) => c.id).find((id) => typeof e.sessionKey === "string" && e.sessionKey.endsWith(`:${conversation(id)}`));
-      if (caseId && (e.metadata?.event === "memory_recall_injected" || e.metadata?.event === "memory_recall_check")) events.push({ caseId, e });
+      if (!caseId) continue;
+      const event = e.metadata?.event;
+      if (event === "memory_recall_injected" || event === "memory_recall_check") events.push({ caseId, e });
+      if (["memory_decision", "working_note_update", "agent_memory_save", "agent_working_note_add"].includes(event)) sideEffects.push(`${caseId}: ${event}`);
     }
   }
-  const totals = { injected: { rel: 0, not: 0, store: 0 }, dropped: { rel: 0, not: 0, store: 0 }, wronglyDropped: [], checks: { checked: 0, notReady: 0, refused: 0, timedOut: 0, errors: 0 } };
+  const totals = { injected: { rel: 0, not: 0, store: 0 }, dropped: { rel: 0, not: 0, store: 0 }, wronglyDropped: [], checks: { events: 0, withChecked: 0, checked: 0, allNoKept: 0, skipped: 0, notReady: 0, refused: 0, timedOut: 0, errors: 0 } };
   const bucket = (id) => { const g = gold(id); return !g ? "store" : g.relevant ? "rel" : "not"; };
   for (const { caseId, e } of events) {
     const m = e.metadata;
     if (m.event === "memory_recall_check") {
+      // Drops are counted from the check's own record: a turn whose every memory was dropped has no injected event.
+      totals.checks.events += 1;
       if (m.outcome === "checked") totals.checks.checked += 1;
+      if (m.outcome === "all_no_kept") totals.checks.allNoKept += 1;
+      if (m.outcome === "skipped") totals.checks.skipped += 1;
       if (m.outcome === "not_ready") totals.checks.notReady += 1;
       if (m.outcome === "refused") totals.checks.refused += 1;
+      if ((m.checked ?? 0) > 0) totals.checks.withChecked += 1;
       totals.checks.timedOut += m.timedOut ?? 0;
       totals.checks.errors += m.errors ?? 0;
+      for (const d of m.droppedIds ?? []) {
+        const b = bucket(d.id);
+        totals.dropped[b] += 1;
+        if (b === "rel") totals.wronglyDropped.push(`${caseId}: ${d.id}`);
+      }
       continue;
     }
     for (const hit of m.hits ?? []) totals.injected[bucket(hit.id)] += 1;
-    for (const r of m.diagnostics?.rejected ?? []) {
-      if (r.reason !== "not_relevant") continue;
-      const b = bucket(r.id);
-      totals.dropped[b] += 1;
-      if (b === "rel") totals.wronglyDropped.push(`${caseId}: ${r.id}`);
-    }
   }
-  console.log(`label ${label}: ${new Set(events.map((x) => x.caseId)).size} of ${set.cases.length} cases have recall events`);
+  const cases = set.cases.length;
+  const failures = [];
+  if (label === "on") {
+    if (totals.checks.events === 0) failures.push("no memory_recall_check event: the check did not run (is memory.recallCheck.enabled true, and a decision model set?)");
+    else if (totals.checks.withChecked === 0) failures.push("no turn has checked > 0: nothing was asked (not ready, refused or skipped every time)");
+    if (totals.checks.events !== cases) failures.push(`${totals.checks.events} check events for ${cases} cases (every case's turn must record one)`);
+  } else if (totals.checks.events > 0) {
+    failures.push(`${totals.checks.events} check events in the off run: the check was on`);
+  }
+  if (totals.wronglyDropped.length) failures.push(`planted relevant memories wrongly dropped: ${totals.wronglyDropped.length}\n    ${totals.wronglyDropped.join("\n    ")}`);
+  console.log(`label ${label}: ${new Set(events.map((x) => x.caseId)).size} of ${cases} cases have recall events`);
   console.log(`  injected: planted relevant ${totals.injected.rel}, planted distractors ${totals.injected.not}, store notes ${totals.injected.store}`);
   console.log(`  dropped by the check: planted relevant ${totals.dropped.rel}, planted distractors ${totals.dropped.not}, store notes ${totals.dropped.store}`);
-  console.log(`  check events: checked ${totals.checks.checked}, not ready ${totals.checks.notReady}, refused ${totals.checks.refused}; candidates timed out ${totals.checks.timedOut}, errors ${totals.checks.errors}`);
-  console.log(`  ${totals.wronglyDropped.length ? "FAIL" : "PASS"} planted relevant memories wrongly dropped: ${totals.wronglyDropped.length}${totals.wronglyDropped.length ? `\n    ${totals.wronglyDropped.join("\n    ")}` : ""}`);
-  process.exit(totals.wronglyDropped.length ? 1 : 0);
+  console.log(`  check events ${totals.checks.events}: checked ${totals.checks.checked}, all no kept ${totals.checks.allNoKept}, skipped ${totals.checks.skipped}, not ready ${totals.checks.notReady}, refused ${totals.checks.refused}; candidates timed out ${totals.checks.timedOut}, errors ${totals.checks.errors}`);
+  if (sideEffects.length) console.log(`  WARNING: the run's turns had background effects (learning, the note or saves): ${sideEffects.length}; keep implicit learning off for the measure`);
+  for (const f of failures) console.log(`  FAIL ${f}`);
+  if (!failures.length) console.log("  PASS");
+  process.exit(failures.length ? 1 : 0);
 } else {
   console.error("usage: eval-recall-relevance.mjs plant|run|report (see the comment at the top)");
   process.exit(2);

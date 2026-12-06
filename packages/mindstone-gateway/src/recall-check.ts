@@ -18,12 +18,28 @@ import {
   checkRecallRelevance,
   emptyRecallCheckSummary,
   recallCheckSettings,
+  quotableOwnerText,
   redactSecrets,
   withUsagePurpose,
   type MemoryRecallCheck,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
 import type { DecisionModelGate } from "./decision-model.js";
+import { AGENT_SAVE_STAND_INS } from "./agent-saves.js";
+
+/**
+ * The owner's own typed words in the message, as the decision model reads them: quoted excerpts (`>` lines), the
+ * Console's attached-file block and the gateway's image and file notes taken out (#349's quotableOwnerText, with
+ * the agent saves' stand-ins), so a file's or a quote's text can't steer the answers and a long attachment can't
+ * push the typed question past the cut. Undefined, with the reason, when there is nothing to ask with: a file block
+ * that can't be told apart from the typed text, or no typed words at all.
+ */
+export function recallCheckOwnerText(message: string): { text: string } | { skip: "file_context_unparsed" | "no_typed_text" } {
+  const quotable = quotableOwnerText(message, { standIns: AGENT_SAVE_STAND_INS });
+  if (!quotable.ok) return { skip: "file_context_unparsed" };
+  const text = quotable.text.replace(/\n{3,}/g, "\n\n").trim();
+  return text ? { text } : { skip: "no_typed_text" };
+}
 
 export type RecallCheckGate = Pick<DecisionModelGate, "refusal" | "validated" | "warm" | "decide">;
 
@@ -47,22 +63,33 @@ export function recallCheckForTurn(
       deps.gate.warm(target);
       return { drop: new Set(), summary: emptyRecallCheckSummary("not_ready", candidates.length, { model: target.name, reason: "the decision model is not validated yet (its probe runs in the background); recall is unfiltered this turn" }) };
     }
+    const owner = recallCheckOwnerText(query);
+    if ("skip" in owner) {
+      const why = owner.skip === "file_context_unparsed"
+        ? "file_context_unparsed: the attached-file block can't be told apart from the typed words; recall is unfiltered this turn"
+        : "no_typed_text: the message has no typed words of the owner's own (only quotes, attachments or notes); recall is unfiltered this turn";
+      return { drop: new Set(), summary: emptyRecallCheckSummary("skipped", candidates.length, { model: target.name, reason: why }) };
+    }
     const result = await checkRecallRelevance({
-      ownerMessage: query,
+      ownerMessage: owner.text,
       candidates,
       model: target.model,
       ...(deps.budgetMs !== undefined ? { budgetMs: deps.budgetMs } : {}),
       ...(deps.now ? { now: deps.now } : {}),
-      decide: ({ state, timeoutMs }) => withUsagePurpose("recall_relevance", () => deps.gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state, timeoutMs })),
+      decide: ({ state, deadline }) => withUsagePurpose("recall_relevance", () => deps.gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state, deadline })),
     });
     return { drop: result.drop, summary: { ...result.summary, model: target.name } };
   };
 }
 
 /** The per-turn event's one line: counts only. */
-export function recallCheckEventText(summary: { outcome: string; candidates: number; dropped: number; keptUncertain: number; timedOut: number; errors: number }): string {
-  const base = summary.outcome === "checked"
-    ? `Recall check: ${summary.dropped} of ${summary.candidates} recalled memories left out as not relevant${summary.keptUncertain ? `, ${summary.keptUncertain} kept as uncertain` : ""}${summary.timedOut ? `, ${summary.timedOut} kept unanswered at the time budget` : ""}${summary.errors ? `, ${summary.errors} kept after an error` : ""}.`
+export function recallCheckEventText(summary: { outcome: string; candidates: number; dropped: number; keptUncertain: number; timedOut: number; errors: number; keptByFloor?: number; keptProtected?: number }): string {
+  const base = summary.outcome === "all_no_kept"
+    ? `Recall check: the decision model said no to every one of the ${summary.keptByFloor ?? 0} memories it answered, so none was left out (the floor).`
+    : summary.outcome === "skipped"
+    ? `Recall check: skipped (no typed words of the owner's own to ask with), so all ${summary.candidates} recalled memories were kept.`
+    : summary.outcome === "checked"
+    ? `Recall check: ${summary.dropped} of ${summary.candidates} recalled memories left out as not relevant${summary.keptUncertain ? `, ${summary.keptUncertain} kept as uncertain` : ""}${summary.timedOut ? `, ${summary.timedOut} kept unanswered at the time budget` : ""}${summary.errors ? `, ${summary.errors} kept after an error` : ""}${summary.keptProtected ? `, ${summary.keptProtected} critical or invariant kept unasked` : ""}.`
     : summary.outcome === "not_ready"
       ? `Recall check: the decision model is not validated yet, so all ${summary.candidates} recalled memories were kept.`
       : summary.outcome === "refused"

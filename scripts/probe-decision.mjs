@@ -9,7 +9,7 @@
 //   node scripts/probe-decision.mjs --base ... --model ... --definition learning --owner "..." --reply "..."
 //   node scripts/probe-decision.mjs --base ... --model ... --set scripts/probe-sets/learning.json [--reply-for <id>=<text>]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --set scripts/probe-sets/recall-relevance.json
-//   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..."
+//   node scripts/probe-decision.mjs --base ... --model ... --definition recall-relevance --owner "..." --memory "..." [--title "..."]
 //
 // --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
 // (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
@@ -46,22 +46,31 @@ if (!model) throw new Error("--model is required");
 
 if (arg("set") && which === "recall-relevance") {
   const { scoreRecallCase, recallTotals, recallPassBar } = await import("./probe-score.mjs");
+  // The owner's typed words, exactly as the gateway takes them (quotes, the attached-file block and notes out).
+  const { recallCheckOwnerText } = await import("../packages/mindstone-gateway/dist/recall-check.js");
   const set = JSON.parse(readFileSync(arg("set"), "utf8"));
   const def = RECALL_RELEVANCE_DEFINITION;
   const results = [];
   for (const c of set.cases) {
     const answers = [];
     const lines = [];
-    for (const candidate of c.candidates) {
-      try {
-        const r = await runDecision({ definition: def, state: recallRelevanceState(c.owner, candidate.text), model, baseUrl: base, timeoutMs: 120_000 });
-        const a = r.answers.relevant;
-        const reading = readRecallRelevance(r);
-        answers.push(reading);
-        lines.push(`  ${reading === "not_relevant" ? "DROP" : "keep"} gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${JSON.stringify(a.value)}${a.certain ? "" : "?"} p=${a.probability.toFixed(3)} ${reading}${candidate.relevant && reading === "not_relevant" ? "  <-- WRONGLY DROPPED" : ""}`);
-      } catch (error) {
-        answers.push("error");
-        lines.push(`  ERROR gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${error.message}`);
+    const owner = recallCheckOwnerText(c.owner);
+    if ("skip" in owner) {
+      // The gateway asks nothing for such a turn and keeps every memory.
+      for (const candidate of c.candidates) answers.push("skipped");
+      lines.push(`  skipped (${owner.skip}): every memory kept, nothing asked`);
+    } else {
+      for (const candidate of c.candidates) {
+        try {
+          const r = await runDecision({ definition: def, state: recallRelevanceState(owner.text, candidate.text, candidate.title), model, baseUrl: base, timeoutMs: 120_000 });
+          const a = r.answers.relevant;
+          const reading = readRecallRelevance(r);
+          answers.push(reading);
+          lines.push(`  ${reading === "not_relevant" ? "DROP" : "keep"} gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${JSON.stringify(a.value)}${a.certain ? "" : "?"} p=${a.probability.toFixed(3)} ${reading}${candidate.relevant && reading === "not_relevant" ? "  <-- WRONGLY DROPPED" : ""}`);
+        } catch (error) {
+          answers.push("error");
+          lines.push(`  ERROR gold=${candidate.relevant ? "relevant" : "not"} [${candidate.kind ?? "-"}] ${error.message}`);
+        }
       }
     }
     const score = scoreRecallCase(c, answers);
@@ -71,7 +80,7 @@ if (arg("set") && which === "recall-relevance") {
   const t = recallTotals(results);
   const pct = (x) => `${(x * 100).toFixed(1)}%`;
   console.log(`\nsummary (${model}, ${def.name} v${def.version} ${def.hash.slice(0, 12)}, not calibrated): ${results.filter((r) => r.pass).length}/${results.length} cases pass; ${t.candidates} candidates`);
-  console.log(`  KEEP precision ${pct(t.keepPrecision)}, KEEP recall ${pct(t.keepRecall)}; relevant wrongly dropped ${t.wronglyDropped} of ${t.relevant}; distractors dropped ${t.distractorsDropped} of ${t.distractors}; uncertain ${t.uncertain}; errors ${t.errors}`);
+  console.log(`  KEEP precision ${pct(t.keepPrecision)}, KEEP recall ${pct(t.keepRecall)}; relevant wrongly dropped ${t.wronglyDropped} of ${t.relevant}; distractors dropped ${t.distractorsDropped} of ${t.distractors}; uncertain ${t.uncertain}; skipped ${t.skipped}; errors ${t.errors}; arguable (not scored) ${t.arguable}`);
   for (const [kind, k] of Object.entries(t.byKind)) console.log(`  ${kind.padEnd(18)} ${k.n} candidates, dropped ${k.dropped}, uncertain ${k.uncertain}`);
   const bar = recallPassBar(t);
   for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
@@ -135,7 +144,10 @@ if (which === "working-note") {
   definition = MEMORY_DECISION_DEFINITION;
   derive = (run) => memoryDecisionFromRun(run, { ownerMessageId: "msg-0" });
 } else if (which === "recall-relevance") {
-  state = recallRelevanceState(arg("owner", ""), arg("memory", ""));
+  const { recallCheckOwnerText } = await import("../packages/mindstone-gateway/dist/recall-check.js");
+  const owner = recallCheckOwnerText(arg("owner", ""));
+  if ("skip" in owner) throw new Error(`the gateway would skip this message (${owner.skip}): nothing is asked`);
+  state = recallRelevanceState(owner.text, arg("memory", ""), arg("title"));
   definition = RECALL_RELEVANCE_DEFINITION;
   derive = (run) => ({ reading: readRecallRelevance(run), kept: readRecallRelevance(run) !== "not_relevant" });
 } else {

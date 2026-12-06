@@ -40,7 +40,14 @@ export type DecideInput = {
   target: DecisionModelTarget;
   definition: DecisionDefinition;
   state: Record<string, unknown>;
-  timeoutMs: number;
+  /** How long the run may take, from when it starts (after validation). */
+  timeoutMs?: number;
+  /**
+   * An absolute deadline (ms since the epoch) in place of timeoutMs, for a caller on the reply path (the recall
+   * check): no request starts after it, a request still running is cut off at it, and a failure caused by it (the
+   * caller's own budget) does not make the model validate again.
+   */
+  deadline?: number;
 };
 
 export type DecideResult = DecisionRun & { model: string };
@@ -144,19 +151,26 @@ export class DecisionModelGate {
   /** Validates the model (once, until a failure), then runs the Definition. Usage is counted per request under the caller's purpose. */
   decide: DecisionCall = async (input) => {
     await this.#validate(input.target);
+    if (input.deadline !== undefined && this.#now() >= input.deadline) {
+      // The caller's deadline passed while the model was validated: nothing is sent, and nothing is held against the model.
+      throw new DecisionError("backend_error", "the caller's deadline passed before the request could start");
+    }
+    const timeoutMs = input.deadline !== undefined ? input.deadline - this.#now() : input.timeoutMs ?? DECISION_PROBE_TIMEOUT_MS;
     try {
       const run = await runDecision({
         definition: input.definition,
         state: input.state,
         model: input.target.model,
         baseUrl: input.target.baseUrl,
-        timeoutMs: input.timeoutMs,
+        timeoutMs,
         ...(this.#options.fetchImpl ? { fetchImpl: this.#options.fetchImpl } : {}),
         ...(this.#options.now ? { now: this.#options.now } : {}),
         onAttempt: (attempt) => this.#recordAttempt(input.target, attempt, "memory_decision"),
       });
       return { ...run, model: input.target.name };
     } catch (error) {
+      // A request the caller's own deadline cut off says nothing about the model: it stays validated.
+      if (input.deadline !== undefined && this.#now() >= input.deadline && !(error instanceof DecisionError && error.kind === "no_systemone")) throw error;
       this.invalidate(input.target);
       if (error instanceof DecisionError && error.kind === "no_systemone") {
         // The server has no /v1/systemone: held as refused, like the probe's verdict.

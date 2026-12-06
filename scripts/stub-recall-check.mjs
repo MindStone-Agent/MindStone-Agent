@@ -9,6 +9,8 @@
 //     RC-UNSURE  no at 0.65 (under the 0.8 band: uncertain, kept)
 //     RC-ERR     HTTP 500 for the request (an error: kept)
 //     RC-SLOW    no at 0.97, but only after STUB_RC_SLOW_MS (default 8000): past the budget (kept, timed out)
+//     RC-DELAY   yes at 0.95 after STUB_RC_DELAY_MS (default 400); each such request is recorded with `inflight`, how
+//                many RC-DELAY requests were open when it arrived (the smoke's concurrency check)
 //     anything else: yes at 0.95
 //   Every request is checked with the recall Definition's needs (owner_message and memory): a state key it doesn't
 //   need is a 400, which the smoke asserts never happened.
@@ -21,6 +23,8 @@ import { handleOllamaDecisionRoutes } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_RC_RECORD;
 const SLOW_MS = Number(process.env.STUB_RC_SLOW_MS ?? 8000);
+const DELAY_MS = Number(process.env.STUB_RC_DELAY_MS ?? 400);
+let inflight = 0;
 const record = (entry) => { if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ ...entry, at: Date.now() })}\n`); };
 const marker = (state) => /RC-[A-Z]+/.exec(String(state?.memory ?? ""))?.[0];
 
@@ -40,10 +44,16 @@ const decisionOptions = {
     return { noul: 0.95 };
   },
   respond: ({ state }) => (marker(state) === "RC-ERR" ? { status: 500, text: JSON.stringify({ error: "stub decision model is down" }) } : undefined),
-  delayMs: ({ state }) => (marker(state) === "RC-SLOW" ? SLOW_MS : 0),
+  delayMs: ({ state }) => (marker(state) === "RC-SLOW" ? SLOW_MS : marker(state) === "RC-DELAY" ? DELAY_MS : 0),
   record: (entry) => {
     const role = entry.route === "systemone" ? (entry.state?.probe === true ? "probe" : "check") : entry.route;
-    record({ role, model: entry.model, ...(entry.state ? { state: entry.state } : {}), ...(entry.questionIds ? { questionIds: entry.questionIds } : {}), ...(entry.rejected ? { rejected: entry.rejected } : {}) });
+    let open;
+    if (role === "check" && marker(entry.state) === "RC-DELAY" && !entry.rejected) {
+      inflight += 1;
+      open = inflight;
+      setTimeout(() => { inflight -= 1; }, DELAY_MS);
+    }
+    record({ role, ...(open !== undefined ? { inflight: open } : {}), model: entry.model, ...(entry.state ? { state: entry.state } : {}), ...(entry.questionIds ? { questionIds: entry.questionIds } : {}), ...(entry.rejected ? { rejected: entry.rejected } : {}) });
   },
 };
 

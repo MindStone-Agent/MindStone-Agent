@@ -13,7 +13,7 @@ import { rankMemoryHitsWithScri } from "./scri-ranking.js";
 import { logRecallUsage } from "./recall-usage.js";
 import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
 import { isLearnedMemoryId } from "./file-memory.js";
-import type { MemoryRecallCheck, RecallCheckSummary } from "./recall-check.js";
+import { recallCandidateLabel, recallCheckProtected, type MemoryRecallCheck, type RecallCheckSummary } from "./recall-check.js";
 
 export type MemoryRecallInput = {
   agentId: string;
@@ -361,11 +361,17 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
   let check: RecallCheckSummary | undefined;
   if (input.check && prompt.hits.length > 0) {
     try {
-      const checked = await input.check({ query, candidates: prompt.hits.map((hit) => ({ key: hit.chunkId, text: hit.text })) });
+      const checked = await input.check({
+        query,
+        candidates: prompt.hits.map((hit) => ({ key: hit.chunkId, text: hit.text, label: recallCandidateLabel(hit), protected: recallCheckProtected(hit.metadata) })),
+      });
       check = checked.summary;
-      if (checked.drop.size > 0) {
-        const kept = prompt.hits.filter((hit) => !checked.drop.has(hit.chunkId));
-        for (const hit of prompt.hits) if (checked.drop.has(hit.chunkId)) checkRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "not_relevant" });
+      // Never a critical or invariant memory, whatever the check returned.
+      const drop = new Set([...checked.drop].filter((key) => prompt.hits.some((hit) => hit.chunkId === key && !recallCheckProtected(hit.metadata))));
+      if (drop.size > 0) {
+        const kept = prompt.hits.filter((hit) => !drop.has(hit.chunkId));
+        for (const hit of prompt.hits) if (drop.has(hit.chunkId)) checkRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "not_relevant" });
+        check = { ...check, dropped: drop.size, droppedIds: checkRejected.map(({ id, chunkId }) => ({ id, chunkId })) };
         prompt = kept.length ? buildMemoryRecallPrompt(kept, maxPromptTokens) : { text: undefined, tokens: 0, hits: [] };
       }
     } catch (error) {
