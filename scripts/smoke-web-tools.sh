@@ -171,7 +171,12 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   is("W4b a < in text", web.htmlToText("<p>if x < 5 then <b>stop</b></p>").text, "if x < 5 then stop");
   is("W4b an svg's labels", web.htmlToText("<p>Chart</p><svg><text>Q1 revenue</text></svg>").text, "Chart\nQ1 revenue");
   is("W4b </scripts> doesn't close a script", web.htmlToText("<script>a</scripts>b</script><p>shown</p>").text, "shown");
-  is("W4b </header> doesn't close a template", web.htmlToText("<template><p>hidden</p></header><p>still hidden</p></template><p>shown</p>").text, "shown");
+  is("W4b </templates> doesn't close a template", web.htmlToText("<template><p>hidden</p></templates><p>still hidden</p></template><p>shown</p>").text, "shown");
+  is("W4b </script followed by a no-break space doesn't close a script", web.htmlToText("<script>a</script\u00a0>still script</script><p>shown</p>").text, "shown");
+  is("W4b <template/> still hides its content", web.htmlToText("<template/><p>hidden</p></template><p>shown</p>").text, "shown");
+  is("W4b the first title wins", web.htmlToText("<title>First</title><title>Second</title>").title, "First");
+  is("W4b an empty first title stays empty", web.htmlToText("<title></title><title>Second</title>").title, "");
+  is("W4b an svg's title isn't the page's", web.htmlToText("<svg><symbol><title>Close icon</title></symbol></svg><title>Real</title>").title, "Real");
   is("W4b an unclosed template drops only its tag", web.htmlToText("<template><p>after</p>").text, "after");
   is("W4b the title is the first real one, not one a script writes", web.htmlToText("<script>document.write('<title>Fake</title>')</script><title>Real</title><p>x</p>").title, "Real");
   is("W4b an entity too long isn't decoded", web.htmlToText("&" + "a".repeat(20) + ";").text, "&" + "a".repeat(20) + ";");
@@ -260,6 +265,33 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   try { await web.guardedFetch("http://slow-dns.example.com/", { fetchAllow: null, signal: dnsCap.signal, resolve: () => new Promise((_, reject) => setTimeout(() => reject(new Error("the test resolver gave up")), 4000)), totalMs: 400 }); bad.push("W5 a lookup that never answers was fetched"); }
   catch (error) { if (dnsCap.signal.aborted || !/took too long/.test(error.message)) bad.push(`W5 a lookup that never answers: ${dnsCap.signal.aborted ? "the 400 ms deadline didn't end it" : error.message}`); }
   clearTimeout(dnsTimer);
+  // Stopped before the lookup: the lookup's later failure must not end the process (an unhandled rejection).
+  {
+    const stopped = new AbortController();
+    stopped.abort(new Error("stopped"));
+    let crashed = null;
+    const onUnhandled = (reason) => { crashed = reason; };
+    process.on("unhandledRejection", onUnhandled);
+    try { await web.guardedFetch("http://gone.example.com/", { fetchAllow: null, signal: stopped.signal, resolve: () => new Promise((_, reject) => setTimeout(() => reject(new Error("ENOTFOUND gone.example.com")), 100)) }); } catch {}
+    await new Promise((done) => setTimeout(done, 300));
+    process.off("unhandledRejection", onUnhandled);
+    if (crashed) bad.push("W5 a lookup failing after the caller stopped was an unhandled rejection: " + crashed.message);
+    // ...and with the stop landing mid-lookup.
+    const mid = new AbortController();
+    setTimeout(() => mid.abort(new Error("stopped")), 50);
+    crashed = null;
+    process.on("unhandledRejection", onUnhandled);
+    try { await web.guardedFetch("http://gone.example.com/", { fetchAllow: null, signal: mid.signal, resolve: () => new Promise((_, reject) => setTimeout(() => reject(new Error("ENOTFOUND gone.example.com")), 150)) }); } catch {}
+    await new Promise((done) => setTimeout(done, 300));
+    process.off("unhandledRejection", onUnhandled);
+    if (crashed) bad.push("W5 a lookup failing after a mid-lookup stop was an unhandled rejection: " + crashed.message);
+  }
+  // A refusal stays a refusal even when the caller has stopped.
+  {
+    const stopped = new AbortController();
+    stopped.abort(new Error("stopped"));
+    try { await web.guardedFetch("http://mongodb:27017/", { fetchAllow: null, signal: stopped.signal }); } catch (error) { if (!(error instanceof web.WebFetchRefused)) bad.push("W5 a refusal after a stop: " + error.message); }
+  }
   // Stopped by the caller (the turn ended), it says so, not that the page took too long.
   const stopper = new AbortController();
   setTimeout(() => stopper.abort(new Error("stopped")), 100);

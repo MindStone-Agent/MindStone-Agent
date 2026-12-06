@@ -96,7 +96,7 @@ export async function guardedFetch(rawUrl: string, options: {
   try {
     return await fetchHops(rawUrl, options, guard, allow, signal);
   } catch (error) {
-    if (options.signal?.aborted && !deadline.aborted) throw new Error("the fetch was stopped");
+    if (options.signal?.aborted && !deadline.aborted && !(error instanceof WebFetchRefused)) throw new Error("the fetch was stopped");
     throw error;
   }
 }
@@ -121,6 +121,7 @@ async function fetchHops(rawUrl: string, options: Parameters<typeof guardedFetch
     let addresses: string[];
     try {
       // The lookup can't be cancelled (getaddrinfo), but the fetch doesn't wait past the deadline for it.
+      if (signal.aborted) throw signal.reason;
       addresses = await raceSignal(resolve(target.host), signal);
     } catch (error) {
       if (signal.aborted) throw new Error("the page took too long to read");
@@ -142,6 +143,8 @@ async function fetchHops(rawUrl: string, options: Parameters<typeof guardedFetch
 
 /** `work`, or a rejection as soon as `signal` aborts. */
 function raceSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  // The work goes on after an abort; its later rejection must have a handler, or Node ends the process.
+  work.catch(() => undefined);
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolvePromise, reject) => {
     const onAbort = () => reject(signal.reason);
@@ -250,7 +253,8 @@ function asciiLower(text: string): string {
 
 /** Whether the character at `at` ends a tag name (or the text does). */
 function endsName(lower: string, at: number): boolean {
-  return at >= lower.length || /[\s/>]/.test(lower[at]!);
+  // As HTML ends a tag name: tab, line feed, form feed, space, "/" or ">" (a carriage return is a line feed by then).
+  return at >= lower.length || /[\t\n\f\r />]/.test(lower[at]!);
 }
 
 /**
@@ -273,7 +277,9 @@ export function htmlToText(html: string): { title: string; text: string } {
     if (at < 0) noCloseAfter.set(name, from);
     return at;
   };
-  let title = "";
+  let title: string | undefined;
+  /** Inside an inline svg, where <title> names a shape, not the page. */
+  let svgDepth = 0;
   const parts: string[] = [];
   let i = 0;
   while (i < n) {
@@ -300,11 +306,13 @@ export function htmlToText(html: string): { title: string; text: string } {
     if (gt < 0) break;
     const name = /^\/?([a-z][a-z0-9]*)/.exec(lower.slice(lt + 1, Math.min(gt, lt + 40)))?.[1] ?? "";
     const closing = lower[lt + 1] === "/";
-    const selfClosed = lower[gt - 1] === "/";
+    // "/>" ends an element only where HTML lets it (foreign content, void elements); template ignores it.
+    const selfClosed = lower[gt - 1] === "/" && name !== "template";
+    if (name === "svg" && !selfClosed) svgDepth = Math.max(0, svgDepth + (closing ? -1 : 1));
     if (!closing && RAW_TEXT_ELEMENTS.has(name)) {
       const end = closeAt(name, gt + 1);
       if (end < 0) break;
-      if (name === "title" && !title) title = decodeEntities(html.slice(gt + 1, end)).replace(/\s+/g, " ").trim();
+      if (name === "title" && title === undefined && svgDepth === 0) title = decodeEntities(html.slice(gt + 1, end)).replace(/\s+/g, " ").trim();
       const after = html.indexOf(">", end);
       parts.push(" ");
       if (after < 0) break;
@@ -332,7 +340,7 @@ export function htmlToText(html: string): { title: string; text: string } {
     .filter((line, index, lines) => line !== "" || (index > 0 && lines[index - 1] !== ""))
     .join("\n")
     .trim();
-  return { title, text };
+  return { title: title ?? "", text };
 }
 
 function decodeEntities(text: string): string {
