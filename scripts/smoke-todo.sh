@@ -175,7 +175,7 @@ const paths = core.runtimePathsFromEnv();
 {
   const withTodo = toolsStatement(["todo", "mindstone_memory_search"]);
   if (!TOOL_WHEN_TO_USE.todo || !withTodo.includes(`- todo: ${TOOL_WHEN_TO_USE.todo}`)) bad.push("U5 the todo line is not in the statement: " + withTodo);
-  if (TOOL_WHEN_TO_USE.todo.length > 200) bad.push("U5 the todo line is over 200 characters");
+  if ((TOOL_WHEN_TO_USE.todo ?? "").length > 200) bad.push("U5 the todo line is over 200 characters");
   if (toolsStatement(["mindstone_memory_search"]).includes("- todo:")) bad.push("U5 the todo line is in a statement without todo");
 }
 
