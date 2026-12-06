@@ -34,10 +34,12 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
+import { WorkingNoteMaintainer } from "./working-note.js";
+import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { checkForUpdates, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
@@ -46,6 +48,8 @@ import { pipeline } from "node:stream";
 import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
+import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
+import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
@@ -201,6 +205,14 @@ import {
   restoreLearnedMemory,
   isLearnedMemoryFileId,
   LEARNED_LIST_MAX_LIMIT,
+  addWorkingNotePending,
+  isWorkingNoteSessionKey,
+  peekWorkingNote,
+  readWorkingNote,
+  renderWorkingNote,
+  retractWorkingNoteSources,
+  workingNoteSettings,
+  workingNoteUpdateDue,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
@@ -667,7 +679,8 @@ async function runDelegateChild(input: {
   input.signal.addEventListener("abort", abort, { once: true });
   let outcome: DelegateChildOutcome;
   try {
-    const routed = await runConfiguredRoute({
+    // The child's model calls are delegate_child rows linked to the asking turn's run (#323).
+    const routed = await withUsageAttribution({ parentRunId: parent.runId }, () => runConfiguredRoute({
       sessionKey: childSessionKey,
       agentId: input.agentId,
       audience: parent.audience,
@@ -685,7 +698,7 @@ async function runDelegateChild(input: {
         childRunId = id;
         if (input.signal.aborted) runManager.abort(id);
       },
-    });
+    }));
     const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown };
     const text = typeof body.entry?.text === "string" ? body.entry.text : "";
     if (!routed.routed) outcome = { ok: false, reason: "no model route is set up" };
@@ -1395,13 +1408,13 @@ async function conversationTitle(config: MindStoneConfig | undefined, agentId: s
   }
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
-  const answer = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+  const answer = await withUsagePurpose("title", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
     modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
     system: TITLE_INSTRUCTION,
     user: source,
     maxTokens: TITLE_MAX_TOKENS,
     timeoutMs: TITLE_TIMEOUT_MS,
-  });
+  }));
   return { title: cleanTitle(answer.text), usage: answer.usage };
 }
 
@@ -1466,14 +1479,14 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
   }
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
-  const answer = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+  const answer = await withUsagePurpose("summary", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
     modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
     system: SUMMARY_INSTRUCTION,
     user: source,
     maxTokens,
     timeoutMs: SUMMARY_TIMEOUT_MS,
     signal,
-  });
+  }));
   return { text: answer.text.trim(), usage: answer.usage };
 }
 
@@ -1596,7 +1609,41 @@ const memoryLearning = new MemoryLearningQueue({
     appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
   },
   indexWritten: (config) => indexMemoryNow(config),
+  // The config as it is now: learning turned off since the turn was queued makes no call.
+  liveConfig: () => loadGatewayConfig().config,
 });
+
+/**
+ * The working note (#317 phase 2, PR 2; working-note.ts): one maintainer for the gateway, a sibling of
+ * the learning queue with the same timeouts and backoff, called by exact name.
+ */
+const workingNoteMaintainer = new WorkingNoteMaintainer({
+  call: async (input) => {
+    const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+    return new PiMindStoneProvider({ agentDir }).completeExact(input);
+  },
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  readEntries: (sessionKey) => readTranscriptEntries(sessionKey),
+  // The config as it is now: a note or learning turned off since the turn queued its update makes no call.
+  liveConfig: () => loadGatewayConfig().config,
+});
+
+/**
+ * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
+ * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
+ */
+function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
+  if (!eligible || !workingNoteSettings(config).on) return undefined;
+  try {
+    const text = renderWorkingNote(readWorkingNote(sessionKey));
+    return text ? { promptText: text } : undefined;
+  } catch (error) {
+    console.warn(`[mindstone] the working note was left out of this turn: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
 
 /**
  * After a switch of embedding model, a turn's index update is followed by a
@@ -1616,10 +1663,14 @@ let memoryReembedFailedAt = 0;
 
 class MemoryReembedStopped extends Error {}
 
+/** The usage attribution of background work no turn owns (#323). */
+const SYSTEM_USAGE: UsageAttribution = { userId: "system", audience: "system" };
+
 function queueMemoryReembed(config: MindStoneConfig | undefined): void {
   if (memoryReembedRunning || (memoryReembedFailedAt && Date.now() - memoryReembedFailedAt < 60_000)) return;
   memoryReembedRunning = true;
-  void (async () => {
+  // Background work for no one turn: counted as the system's, never the turn that started it (#323).
+  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     const provider = createMemoryEmbeddingProvider(config);
     if (!provider) return;
     // The embedder as resolved, address and key included: a registered endpoint
@@ -1644,7 +1695,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
       console.warn(`[mindstone] the embedding model refused ${result.chunksRejected} memory chunks while embedding them again; after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart a chunk is skipped, and tried again a day later (see mindstone memory status) (#170)`);
     }
     memoryReembedFailedAt = 0;
-  })()
+  })(), { replace: true })
     .catch((error: unknown) => {
       // A run the config overtook isn't a failure: the next turn starts one for the new config.
       if (error instanceof MemoryReembedStopped) return;
@@ -1698,7 +1749,8 @@ function noteKbReembedReset(): void {
 function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
   if (kbReembedRunning) return;
   kbReembedRunning = true;
-  void (async () => {
+  // Background work for no one turn: counted as the system's, never the turn that started it (#323).
+  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (config?.knowledgebases?.recall?.enabled === false || !isAutoRecallEnabled(config)) return;
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
@@ -1750,7 +1802,7 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
     } else if (result.deferred === 0 && kbReembedResets === resetsAtStart) {
       kbReembedClean = { spec, at: Date.now() };
     }
-  })()
+  })(), { replace: true })
     .catch((error: unknown) => {
       console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
     })
@@ -1873,6 +1925,20 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     senderId,
   });
   return { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
+}
+
+/**
+ * The conversation a turn with no conversation id is counted under (#323): the owner's session key, or for
+ * anyone else a hash of it, since a non-admin's report never shows a session key.
+ */
+function usageConversationOfSession(sessionKey: string, audience: RouteAudience): string {
+  return audience === "owner" ? sessionKey : `session:${createHash("sha256").update(sessionKey).digest("hex").slice(0, 24)}`;
+}
+
+/** Who a Console-facing request's model calls count against (#323): the forwarded user, else the owner. */
+function consoleUsageAttribution(caller: { forwarded: ReturnType<typeof forwardedUser>; audience: RouteAudience; agentId: string }): UsageAttribution {
+  // Never the body's `user`: a caller could name any Console user, whose report would then show these calls.
+  return { userId: caller.forwarded.userId ?? "owner", audience: caller.audience, agentId: caller.agentId };
 }
 
 /**
@@ -2308,7 +2374,18 @@ async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUnc
   const turn = Symbol("turn");
   turnsInFlight.set(turn, Date.now());
   try {
-    return await runConfiguredRouteUncounted(input);
+    // The usage ledger (#323): every model call this turn makes, however deep (a tool round, a
+    // recall embedding, a delegated child), is counted against this turn. A delegated child keeps
+    // its parent's user and conversation, and runDelegateChild has set the parent run it links to.
+    // A top-level turn takes only the caller's user and conversation from where it was asked, so no
+    // other turn's run is ever inherited. The run id and persona are filled in once known.
+    const inherited = currentUsageAttribution();
+    const child = isDelegateChildRun(input.metadata);
+    const conversationId = typeof input.metadata?.conversationId === "string" ? input.metadata.conversationId : undefined;
+    const attribution: UsageAttribution = child
+      ? { userId: inherited.userId, audience: input.audience, conversationId: inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), parentRunId: inherited.parentRunId, agentId: input.agentId, sessionKey: input.sessionKey }
+      : { userId: inherited.userId, audience: input.audience, conversationId: conversationId ?? inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), agentId: input.agentId, sessionKey: input.sessionKey };
+    return await withUsageAttribution(attribution, () => runConfiguredRouteUncounted(input), { replace: true });
   } finally {
     turnsInFlight.delete(turn);
   }
@@ -2400,6 +2477,8 @@ async function runConfiguredRouteUncounted(input: {
     metadata: { provider: provider.id, model: model.id },
   });
   input.onRunStarted?.(run.id);
+  // The turn's run, and who asked when the caller didn't say (a connector's sender, from the turn's source).
+  updateUsageAttribution({ runId: run.id, ...(currentUsageAttribution().userId ? {} : { userId: usageUserFromSource(source) }) });
 
   const workflowOutcome = runMindStoneWorkflow({
     config: input.config,
@@ -2456,6 +2535,7 @@ async function runConfiguredRouteUncounted(input: {
           sourceChannel: source?.channel,
           sourceSubstrate: source?.substrate,
         });
+    if (!personaResult.error && personaResult.resolution?.personaId) updateUsageAttribution({ personaId: personaResult.resolution.personaId });
     // The answering persona's skills and knowledge bases (#125).
     // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
     // step from the task's words, so nothing is worked out again for it.
@@ -2487,6 +2567,8 @@ async function runConfiguredRouteUncounted(input: {
       : undefined;
     // The memory tools (#120): an owner's own unscoped turn only (memory-tools.ts). A delegated child
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
+    // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
+    const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
@@ -2550,6 +2632,8 @@ async function runConfiguredRouteUncounted(input: {
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
         skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // The conversation's working note (#201), after the stable prefix and before recall.
+        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : input.metadata,
@@ -2822,12 +2906,60 @@ async function runConfiguredRouteUncounted(input: {
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
-    if (memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild })) {
+    if (ownerLearningTurn) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
       const signals = learningTurnSignals(route.result.raw);
       // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
       // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
-      if (userEntry && learningSourceAllowed(userEntry.source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry)) {
+      const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
+      const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
+      // The working note (#201): the same gate decides which owner messages it may read. Fails open.
+      if (workingNoteSettings(input.config).on) {
+        try {
+          // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
+          // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
+          // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
+          // The edited message itself is read like any other (learning still skips it).
+          let movedToThisTurn = false;
+          if (signals.rewound && userEntry) {
+            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+            const droppedIds = change.retracted;
+            if (droppedIds.length || change.moved) {
+              const retracted = retractWorkingNoteSources(input.sessionKey, change);
+              // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
+              movedToThisTurn = retracted.movedSources > 0;
+              if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
+                appendTranscriptEntry({
+                  sessionKey: input.sessionKey,
+                  agentId: input.agentId,
+                  role: "event",
+                  text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
+                  runId: run.id,
+                  source,
+                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+                });
+              }
+            }
+          }
+          let noteState: ReturnType<typeof readWorkingNote>;
+          // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
+          if (ownerWordsOnly && userEntry && !movedToThisTurn) {
+            const added = addWorkingNotePending(input.sessionKey, userEntry.id);
+            noteState = added.state;
+            if (added.dropped) console.warn(`[mindstone] the working note's queue passed its ceiling: ${added.dropped} unread owner message(s) dropped (they stay recallable)`);
+          } else {
+            noteState = readWorkingNote(input.sessionKey);
+          }
+          const due = workingNoteUpdateDue({
+            pending: noteState.pending,
+            prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
+          });
+          if (due) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
+        } catch (error) {
+          console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (userEntry && trustedOwnerMessage) {
         memoryLearning.enqueue({
           config: input.config,
           sessionKey: input.sessionKey,
@@ -3233,8 +3365,32 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   const gateConfig = loadMindStoneConfig(configPath);
-  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
   const userId = forwardedUser(req).userId;
+  // The usage report (#323): every Console user sees their own usage and cost, an admin everyone's.
+  // The admin credential is still required (the Console server holds it and forwards who asks); any
+  // role passes the gate, and a non-admin is held to their own rows server side.
+  if (url.pathname === "/admin/usage" || url.pathname.startsWith("/admin/usage/")) {
+    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+    if (!usageGate.allowed) {
+      sendJson(res, usageGate.status, { ok: false, error: usageGate.error });
+      return;
+    }
+    if (!usageGate.admin && !userId) {
+      sendJson(res, 400, { ok: false, error: "a non-admin's usage needs x-mindstone-user-id" });
+      return;
+    }
+    handleUsageAdminRequest({
+      method: req.method,
+      url,
+      res,
+      config: gateConfig.config,
+      viewer: usageGate.admin ? { admin: true, ...(userId ? { userId } : {}) } : { admin: false, userId: userId! },
+      sendJson,
+      audit: (event) => appendAdminAudit(paths.dataDir, { userId: userId ?? null, ...event }),
+    });
+    return;
+  }
+  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
   if (!gate.allowed) {
     // Only callers past the admin credential are audited: a 404 means there is
     // no admin API, and auditing 401s would let any service-token holder grow
@@ -3292,6 +3448,35 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const page = listLearnedMemories({ config: gateConfig.config, paths, limit, before });
     sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
+    // The working note of one conversation (#317 phase 2, PR 2; #201), by its session key: the items
+    // with their citations, and how many owner messages wait for the next update.
+    const sessionKey = url.searchParams.get("sessionKey");
+    if (!isWorkingNoteSessionKey(sessionKey)) {
+      sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
+      return;
+    }
+    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside).
+    let peek: ReturnType<typeof peekWorkingNote>;
+    try {
+      peek = peekWorkingNote(sessionKey, paths);
+    } catch {
+      sendJson(res, 503, { ok: false, error: "the working note could not be read" });
+      return;
+    }
+    const state = peek.state;
+    sendJson(res, 200, {
+      ok: true,
+      sessionKey,
+      exists: peek.exists,
+      ...(peek.corrupt ? { corrupt: true } : {}),
+      enabled: workingNoteSettings(gateConfig.config).on,
+      items: state.items,
+      pending: state.pending.length,
+      ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
+    });
     return;
   }
   // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for
@@ -7557,6 +7742,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
       return;
     }
+    // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // A Console user's input is their own words only: assistant, system and
     // tool items would be stored as if the agent or runtime had said them
@@ -7689,6 +7876,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
       return;
     }
+    // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
 
     // A conversation title (#205): answered here, before anything is stored or run.
@@ -7868,7 +8057,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
+    const storedPath = conversationPaths ? readConversationPath(conversationPaths, sessionKey) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(storedPath, pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.
@@ -7880,6 +8070,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           },
           keptUserHashes: takenBack.kept,
           userHashes: takenBack.dropped,
+          ...(takenBack.droppedEntryIds ? { userEntryIds: takenBack.droppedEntryIds } : {}),
           onRewound: (droppedUserTurns) => {
             console.info(`[mindstone] [chat] conversation taken back ${droppedUserTurns} turn(s) before this one (a regenerated reply or an edited message)`);
             try {
@@ -7909,7 +8100,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (!conversationPaths || !pathHistory || !pathNewTurn) return;
       if (takenBack && !turnInSession) return;
       try {
-        writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
+        // The new turn's user messages carry the transcript ids just stored (#201), so a later rewind names them exactly.
+        const newTurnUserIds = messages.slice(newTurnStart).flatMap((message, offset) => {
+          const role = (records[newTurnStart + offset] ?? {}).role;
+          if (role === "system" || role === "developer") return [];
+          return role === "user" || role === undefined ? [turnEntries[offset]?.id] : [];
+        });
+        writeConversationPath(conversationPaths, sessionKey, [...pathWithEntryIds(storedPath, pathHistory, pathNewTurn, newTurnUserIds), { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {
         console.warn(`[mindstone] [chat] the conversation's path could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -8798,8 +8995,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     const paths = runtimePathsFromEnv();
     guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
   }
+  // The usage ledger (#323): every model call from here on is counted.
+  startUsageLedger(() => loadGatewayConfig().config);
   const server = createServer((req, res) => {
-    void handleRequest(req, res).catch((error: unknown) => {
+    // Who a request's model calls count against: the user and conversation a client forwards (the
+    // Console's). A turn adds its run, agent and persona; a connector's turn its sender.
+    const forwarded = forwardedUser(req);
+    void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
     });
   });

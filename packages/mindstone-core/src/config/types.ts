@@ -1,3 +1,4 @@
+import type { MindStoneUsageConfig } from "../usage/prices.js";
 import type { ContextManagementPolicy } from "../context/index.js";
 import type { MemoryDocument, MemoryRecallConfig } from "../memory/index.js";
 import type { MindStonePacksConfigSection } from "../packs/types.js";
@@ -74,6 +75,17 @@ export type MindStoneMemoryConfig = {
      * Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel`
      * is set: choosing that model is the opt-in, and this switch turns it off without losing it.
      */
+    enabled?: boolean;
+  };
+  /**
+   * The working note (#317 phase 2, PR 2; #201): a short note per conversation of its live state
+   * (standing rules, decisions, open tasks, facts), kept in the background by
+   * `routing.backgroundDecisionModel` from the owner's own messages and placed in each of the owner's
+   * pi-session turns for that conversation, after the stable prompt prefix and before recall. Stored
+   * under `<dataDir>/working-notes/`, never indexed; read by GET /admin/memory/working-note.
+   */
+  workingNote?: {
+    /** Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel` is set. */
     enabled?: boolean;
   };
   /** Transcript backfill into the memory index (#62). */
@@ -408,6 +420,8 @@ export type MindStoneConfig = {
   contextManagement?: ContextManagementPolicy;
   routing?: MindStoneRoutingConfig;
   observability?: MindStoneObservabilityConfig;
+  /** The usage ledger's price table and retention (#323). */
+  usage?: MindStoneUsageConfig;
   /** Release checks (#322). */
   updates?: {
     /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (air-gapped installs). */
