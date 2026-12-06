@@ -35,6 +35,7 @@ import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
+import { SessionReviewQueue } from "./session-review.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
@@ -200,6 +201,11 @@ import {
   retractWorkingNoteSources,
   workingNoteSettings,
   workingNoteUpdateDue,
+  SESSION_REVIEW_SWEEP_MS,
+  readSessionReviewMarker,
+  recordSessionReviewTurn,
+  retractSessionReviewTurns,
+  sessionReviewSettings,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
@@ -1616,6 +1622,41 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
 });
 
 /**
+ * The session-end review (#317 phase 2, PR 3; session-review.ts): one queue for the gateway, a sibling of
+ * the learning queue with the same timeouts and backoff, called by exact name. A sweep started with the
+ * gateway queues conversations idle 30 minutes with 4+ trusted owner messages since their last review.
+ */
+const sessionReview = new SessionReviewQueue({
+  call: async (input) => {
+    const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+    return new PiMindStoneProvider({ agentDir }).completeExact(input);
+  },
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  readEntries: (sessionKey) => readTranscriptEntries(sessionKey),
+  indexWritten: (config) => indexMemoryNow(config),
+  // The config as it is now: learning or the review turned off since makes no call.
+  liveConfig: () => loadGatewayConfig().config,
+  approvals: () => new ApprovalStore(),
+  skillExists: (config, id) => existsSync(join(skillsDirFromConfig(config, runtimePathsFromEnv()), id, "skill.json")) || builtinMindStoneSkills().some((builtin) => builtin.artifact.id === id),
+});
+
+/**
+ * How often the session review sweeps: SESSION_REVIEW_SWEEP_MS, or MINDSTONE_SESSION_REVIEW_SWEEP_MS for
+ * tests (at least 200 ms, at most the default). Not a setting.
+ */
+function sessionReviewSweepMs(): number {
+  const raw = Number(process.env.MINDSTONE_SESSION_REVIEW_SWEEP_MS);
+  return Number.isFinite(raw) && raw > 0 ? Math.min(SESSION_REVIEW_SWEEP_MS, Math.max(200, Math.floor(raw))) : SESSION_REVIEW_SWEEP_MS;
+}
+
+/** Whether the session review's sweep timer runs (the smoke checks it stops when the gateway closes). */
+export function sessionReviewSweepRunning(): boolean {
+  return sessionReview.sweeping;
+}
+
+/**
  * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
  * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
  */
@@ -2909,6 +2950,30 @@ async function runConfiguredRouteUncounted(input: {
           if (due) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
         } catch (error) {
           console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      // The session-end review (#317 phase 2, PR 3): the same gate decides which turns it may read. An edit
+      // or a regenerate takes its taken-back turns out of the conversation's marker; a trusted turn goes in.
+      // Fails open: nothing here touches the reply.
+      if (sessionReviewSettings(input.config).on) {
+        try {
+          if (signals.rewound && userEntry) {
+            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readSessionReviewMarker(input.sessionKey)?.retracted, ownerWordsOnly: false });
+            retractSessionReviewTurns(input.sessionKey, [...change.retracted, ...(change.moved?.from ?? [])]);
+          }
+          if (userEntry && trustedOwnerMessage) {
+            recordSessionReviewTurn(input.sessionKey, {
+              userId: userEntry.id,
+              replyId: assistantEntry.id,
+              recalled: route.memoryRecall?.hits.map((hit) => hit.id) ?? [],
+              agentId: input.agentId,
+              runId: run.id,
+              source,
+              chatModel: route.result.model?.id,
+            });
+          }
+        } catch (error) {
+          console.warn(`[mindstone] the session review marker was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
       if (userEntry && trustedOwnerMessage) {
@@ -8788,9 +8853,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // The session-end review's sweep (#317 phase 2, PR 3): unref'd, stopped when the server closes.
+  sessionReview.startSweep(sessionReviewSweepMs());
   server.on("close", () => {
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
+    sessionReview.stopSweep();
   });
   queueSharedDocumentsIndexAtStart();
   // Connector failures are isolated into per-connector runtime status; the
@@ -8799,6 +8867,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   return {
     url: `http://${host}:${port}`,
     close: async () => {
+      sessionReview.stopSweep();
       await stopConfiguredConnectors();
       await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     },

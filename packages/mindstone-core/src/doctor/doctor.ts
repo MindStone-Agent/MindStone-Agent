@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, sqliteMemoryIndexCoverage } from "../memory/index.js";
+import { SESSION_REVIEW_IDLE_MS, SESSION_REVIEW_MIN_OWNER_MESSAGES, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, sessionReviewSettings, sqliteMemoryIndexCoverage } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
@@ -464,6 +464,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     } else {
       check(checks, "warn", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is not reachable: ${probe.error ?? "no answer"}; turns are not learned from until it answers, ${writer}${where}`);
     }
+  }
+  // The session-end review (#317 phase 2, PR 3): on or off and why. Its model is the learning line's.
+  const review = sessionReviewSettings(config, paths);
+  if (!review.on) {
+    check(checks, "info", "memory.sessionReview", "Session-end review is off", review.reason ?? "off");
+  } else {
+    const where = (config?.routing?.mode ?? "placeholder") === "pi-session" ? "" : "; it reviews pi-session conversations only, and routing.mode is not pi-session";
+    check(checks, where ? "warn" : "pass", "memory.sessionReview", "Session-end review is on", `a conversation idle ${SESSION_REVIEW_IDLE_MS / 60_000} minutes with at least ${SESSION_REVIEW_MIN_OWNER_MESSAGES} owner messages since its last review is reviewed by ${review.decisionModel}; lessons go to What I learned, skill ideas to Approvals${where}`);
   }
 
   const routingMode = config?.routing?.mode ?? "placeholder";

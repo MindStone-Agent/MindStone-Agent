@@ -334,6 +334,11 @@ export type LearnedMemoryWrite = {
   agentId?: string;
   decisionModel: string;
   writerModel: string;
+  /**
+   * What wrote it, when not the per-turn decision: `session_review` for a lesson from the session-end
+   * review (#317 phase 2, PR 3). Written as the frontmatter's `source`; absent for a per-turn memory.
+   */
+  source?: "session_review";
   now?: Date;
 };
 
@@ -371,6 +376,7 @@ export function writeLearnedMemory(input: LearnedMemoryWrite): { id: string; fil
     `why: ${frontmatterValue(JSON.stringify(why), 2000)}`,
     `decision_model: ${frontmatterValue(input.decisionModel, 200)}`,
     `writer_model: ${frontmatterValue(input.writerModel, 200)}`,
+    ...(input.source === "session_review" ? ["source: session_review"] : []),
     "---",
     "",
     text,
@@ -463,6 +469,48 @@ export function listLearnedMemories(options: { config: MindStoneConfig | undefin
     if (item) items.push(item);
   }
   return { items, ...(next ? { next } : {}) };
+}
+
+/** The most learned files `learnedMemoriesOfConversation` reads, newest first. */
+export const LEARNED_CONVERSATION_SCAN_MAX = 2000;
+
+/**
+ * The learned memories still in memory that came from one conversation (frontmatter `session_key`), newest
+ * first, with their full text as written: for the session-end review's dedupe and the ids it shows the
+ * decision model (#317 phase 2, PR 3). Reads at most LEARNED_CONVERSATION_SCAN_MAX of the newest files.
+ */
+export function learnedMemoriesOfConversation(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; sessionKey: string }): Array<{ id: string; text: string }> {
+  const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
+  const ids: string[] = [];
+  for (const year of numericDirs(root, 4)) {
+    for (const month of numericDirs(join(root, year), 2)) {
+      let names: string[] = [];
+      try {
+        names = readdirSync(join(root, year, month));
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const id = name.endsWith(".md") ? name.slice(0, -3) : "";
+        const m = LEARNED_MEMORY_ID.exec(id);
+        if (m && m[1] === year && m[2] === month) ids.push(id);
+      }
+    }
+  }
+  ids.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  const out: Array<{ id: string; text: string }> = [];
+  for (const id of ids.slice(0, LEARNED_CONVERSATION_SCAN_MAX)) {
+    try {
+      const file = join(root, relativeFileFor(id));
+      if (!lstatSync(file).isFile()) continue;
+      const parsed = parseMarkdown(readFileSync(file, "utf-8"));
+      if (parsed.frontmatter.learned !== "true" || parsed.frontmatter.session_key !== frontmatterValue(options.sessionKey)) continue;
+      out.push({ id, text: parsed.body.trim() });
+    } catch {
+      // An unreadable file is skipped: the dedupe is best-effort, the write is not.
+    }
+  }
+  return out;
 }
 
 export type LearnedMemoryUndo =

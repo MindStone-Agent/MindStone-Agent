@@ -865,6 +865,9 @@ const BOOKKEEPING_EVENTS = new Set([
   "memory_decision",
   // The working note's update record (#201): ops, item ids and models, about the conversation, not said in it.
   "working_note_update",
+  // The session-end review's record (#317 phase 2, PR 3): outcome, counts, ids and models, about the
+  // conversation, not said in it; a lesson it wrote is recalled from its own file.
+  "session_review",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */

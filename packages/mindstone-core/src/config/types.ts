@@ -87,6 +87,18 @@ export type MindStoneMemoryConfig = {
     /** Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel` is set. */
     enabled?: boolean;
   };
+  /**
+   * The session-end review (#317 phase 2, PR 3): once a conversation has been idle for 30 minutes after
+   * its last trusted owner turn, with at least 4 trusted owner messages since its last review,
+   * `routing.backgroundDecisionModel` reviews it in structured output only: lessons (written as learned
+   * memories, listed in What I learned with undo), what helped and what didn't (recorded as ids and
+   * enums in the `session_review` transcript event), and skill ideas (put on the Approvals page as
+   * `skill_install` cards, never installed). Runs only while `memory.learning.enabled` isn't false.
+   */
+  sessionReview?: {
+    /** Off when false. Absent means on, but nothing runs until `routing.backgroundDecisionModel` is set. */
+    enabled?: boolean;
+  };
   /** Transcript backfill into the memory index (#62). */
   transcripts?: {
     /**

@@ -11,4 +11,5 @@ export * from "./search-tool.js";
 export * from "./record-date.js";
 export * from "./learning.js";
 export * from "./working-note.js";
+export * from "./session-review.js";
 export { redactSecrets, REDACTED_SECRET } from "./redact.js";

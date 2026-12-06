@@ -503,6 +503,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // The working note (#201), the same way: off is free, a change that leaves it on is free, back on
   // from false needs the permission (it sends the owner's messages to the background models).
   { pattern: "memory.workingNote.enabled", value: autoRecallOffOrUnchanged },
+  // The session-end review (#317 phase 2, PR 3), the same way: off is free, back on from false needs the
+  // permission (it sends a conversation's messages, replies included, to the background models).
+  { pattern: "memory.sessionReview.enabled", value: autoRecallOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },
