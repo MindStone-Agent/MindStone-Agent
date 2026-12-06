@@ -240,7 +240,9 @@ export function resolveWeightableMemories(ids: readonly string[], options: { con
 
 // --- The sidecar -------------------------------------------------------------------------------------------------
 
-type SidecarEntry = { fields?: ExperientialFields; caps?: Record<string, true> };
+/** A memory's latest auto-recall (#188 follow-up): when, its final SCRI rank, its raw similarity and its final score. */
+export type LastRecalled = { at: string; rank: number; similarity: number; score: number };
+type SidecarEntry = { fields?: ExperientialFields; caps?: Record<string, true>; lastRecalled?: LastRecalled };
 type SidecarState = { version: 1; memories: Record<string, SidecarEntry> };
 
 export class ExperientialStoreError extends Error {}
@@ -276,7 +278,9 @@ function writeSidecar(paths: MindStoneRuntimePaths, state: SidecarState, now: Da
   for (const [id, entry] of Object.entries(state.memories)) {
     pruneCaps(entry, now);
     if (entry.caps && Object.keys(entry.caps).length === 0) delete entry.caps;
-    if (!entry.fields && !entry.caps) delete state.memories[id];
+    // A last recall older than LAST_RECALLED_KEEP_DAYS is dropped, so a memory that is gone doesn't keep an entry forever.
+    if (entry.lastRecalled && !(Date.parse(entry.lastRecalled.at) >= now.getTime() - LAST_RECALLED_KEEP_DAYS * 86_400_000)) delete entry.lastRecalled;
+    if (!entry.fields && !entry.caps && !entry.lastRecalled) delete state.memories[id];
   }
   writeAtomic(experientialStatePath(paths), `${JSON.stringify(state)}\n`, 0o600);
 }
@@ -663,4 +667,47 @@ export function experientialStateProblem(paths: MindStoneRuntimePaths = runtimeP
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
+}
+
+/** A memory's last recall is kept this many days after it happened (an entry per memory recalled since). */
+export const LAST_RECALLED_KEEP_DAYS = 30;
+
+const finiteRounded = (value: unknown, places: number): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) ? Math.round(value * 10 ** places) / 10 ** places : undefined;
+
+/**
+ * Records, for each memory auto-recall just injected, its latest recall: the time, its final SCRI rank among the turn's
+ * candidates, its raw similarity and its final score (numbers only, never text). One sidecar write for the whole turn;
+ * each memory keeps only its latest recall, which replaces the one before. Knowledge-base hits are not recorded. Called
+ * only for auto-recall, never for the agent's manual search. Throws on a sidecar it can't read (the caller swallows it).
+ */
+export function recordLastRecalled(hits: ReadonlyArray<{ memoryId: string; kind?: string; rank?: unknown; similarity?: unknown; score?: unknown }>, options: { paths?: MindStoneRuntimePaths; now?: Date } = {}): number {
+  const usable = hits.flatMap((hit) => {
+    if (!hit.memoryId || hit.kind === "kb") return [];
+    const rank = finiteRounded(hit.rank, 0);
+    const similarity = finiteRounded(hit.similarity, 4);
+    const score = finiteRounded(hit.score, 4);
+    return rank !== undefined && rank >= 1 && similarity !== undefined && score !== undefined ? [{ memoryId: hit.memoryId, rank, similarity, score }] : [];
+  });
+  if (usable.length === 0) return 0;
+  const paths = options.paths ?? runtimePathsFromEnv();
+  const now = options.now ?? new Date();
+  const state = readSidecar(paths, true);
+  for (const hit of usable) {
+    const entry = (state.memories[hit.memoryId] ??= {});
+    entry.lastRecalled = { at: now.toISOString(), rank: hit.rank, similarity: hit.similarity, score: hit.score };
+  }
+  writeSidecar(paths, state, now);
+  return usable.length;
+}
+
+/** The memories' latest recalls, as recorded (read only; an unreadable sidecar reads as none). */
+export function readLastRecalled(memoryIds: readonly string[], options: { paths?: MindStoneRuntimePaths } = {}): Map<string, LastRecalled> {
+  const state = readSidecar(options.paths ?? runtimePathsFromEnv(), false);
+  const out = new Map<string, LastRecalled>();
+  for (const id of memoryIds) {
+    const last = state.memories[id]?.lastRecalled;
+    if (last) out.set(id, last);
+  }
+  return out;
 }

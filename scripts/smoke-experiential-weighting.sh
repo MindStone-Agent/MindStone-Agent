@@ -78,6 +78,7 @@ const {
   EXPERIENTIAL_WEIGHTING_DEFINITION, readWeightingAnswers, weighInjectedMemories, experientialWeightingOn, experientialWeightingSettings,
   experientialLogPath, experientialStatePath, rankMemoryHitsWithScri, recentWeightChanges,
   weightingConversationKey, adminMayManageMemory, learnedMemoryOwnerKey, experientialStateProblem,
+  recordLastRecalled, readLastRecalled,
 } = core;
 const { consoleConversationSessionKey } = await import("./packages/mindstone-gateway/dist/index.js");
 const { memoryFeedbackToolForTurn, countMemoryRead } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
@@ -247,6 +248,26 @@ if (!mayWeighMemory(r(ids[0]), consoleUserOwnerKey("admin-b"))) bad.push("U3 a s
   if (!paused || !experientialStateProblem(paths)) bad.push("U4 an unreadable sidecar should pause writes and be reported");
   fs.writeFileSync(experientialStatePath(paths), good);
   if (experientialStateProblem(paths)) bad.push("U4 a readable sidecar reported as a problem");
+}
+
+// U5b. The last recall: numbers only, the latest replaces the one before, KB hits skipped, old ones pruned.
+{
+  const t0 = new Date("2026-12-01T10:00:00.000Z");
+  const n = recordLastRecalled([
+    { memoryId: "memory:memory/lr-a.md", kind: "custom", rank: 2, similarity: 0.61234, score: 0.7 },
+    { memoryId: "kb:docs/x", kind: "kb", rank: 1, similarity: 0.9, score: 0.9 },
+    { memoryId: "memory:memory/lr-bad.md", kind: "custom", rank: "first", similarity: 0.5, score: 0.5 },
+  ], { paths, now: t0 });
+  const got = readLastRecalled(["memory:memory/lr-a.md", "kb:docs/x", "memory:memory/lr-bad.md"], { paths });
+  if (n !== 1 || got.size !== 1 || JSON.stringify(got.get("memory:memory/lr-a.md")) !== JSON.stringify({ at: t0.toISOString(), rank: 2, similarity: 0.6123, score: 0.7 })) bad.push("U5b the last recall: " + JSON.stringify([n, [...got]]));
+  recordLastRecalled([{ memoryId: "memory:memory/lr-a.md", kind: "custom", rank: 1, similarity: 0.8, score: 0.9 }], { paths, now: new Date("2026-12-02T10:00:00.000Z") });
+  if (readLastRecalled(["memory:memory/lr-a.md"], { paths }).get("memory:memory/lr-a.md")?.rank !== 1) bad.push("U5b the latest recall should replace the one before");
+  // 31 days later, on any write, an old last recall (with nothing else kept) is dropped whole.
+  recordLastRecalled([{ memoryId: "memory:memory/lr-b.md", kind: "custom", rank: 1, similarity: 0.5, score: 0.5 }], { paths, now: new Date("2027-01-03T10:00:00.000Z") });
+  const pruned = JSON.parse(fs.readFileSync(experientialStatePath(paths), "utf8")).memories;
+  if (pruned["memory:memory/lr-a.md"] || !pruned["memory:memory/lr-b.md"]) bad.push("U5b pruning old last recalls: " + JSON.stringify(Object.keys(pruned)));
+  delete pruned["memory:memory/lr-b.md"];
+  const st = JSON.parse(fs.readFileSync(experientialStatePath(paths), "utf8")); delete st.memories["memory:memory/lr-b.md"]; fs.writeFileSync(experientialStatePath(paths), JSON.stringify(st));
 }
 
 // U5. The sidecar (a transcript chunk).
@@ -515,6 +536,8 @@ const files = {
   "ew-use-deponly.md": "Glacier trail deponly EW-DEPONLY.\n",
   "ew-use-unsure.md": "Glacier trail unsure EW-UNSURE.\n",
   "ew-use-err.md": "Glacier trail err EW-ERR.\n",
+  // Found only by the manual search tool (auto-recall is off for that turn): never gets a last recall.
+  "ew-walrus.md": "Walrus colony notes.\n",
   // The reference battery end to end: hits 2400 (used now) against a memory the agent marks prevented.
   "ew-ferry-a-odometer.md": "---\nhits: 2400\nlast_applied: " + new Date().toISOString() + "\n---\n\nFerry ramp code odometer.\n",
   "ew-ferry-z-authority.md": "Ferry ramp code authority.\n",
@@ -635,6 +658,28 @@ await chat(`Stopped me.\nM-CALL memory_feedback {"memoryId":"${AUTH}","outcome":
 const f3 = await ferryOrder();
 if (fm("ew-ferry-z-authority.md").prevented !== "3" || !(f3.a < f3.o)) bad.push("G4b prevented=3 should beat hits=2400: " + JSON.stringify([f3, fm("ew-ferry-z-authority.md")]));
 
+// G4c. The last recall: recorded after an auto-recall turn, on the weights view.
+await waitFor(() => false, 300);
+const w4c = await weights(TARGET);
+const lr = w4c.body.weights?.lastRecalled;
+if (!lr || typeof lr.at !== "string" || !(lr.rank >= 1) || typeof lr.similarity !== "number" || typeof lr.score !== "number" || Object.keys(lr).sort().join() !== "at,rank,score,similarity") bad.push("G4c the last recall on the weights view: " + JSON.stringify(w4c.body.weights));
+// Not on the agent's manual search: auto-recall off for that turn, the search finds the walrus note, no last recall.
+setConfig((c) => { c.memory.autoRecall = false; });
+const g4m = await chat(`Look it up.\nM-CALL mindstone_memory_search {"query":"walrus colony"}`);
+setConfig((c) => { c.memory.autoRecall = true; });
+await waitFor(() => false, 300);
+if (!g4m.toolMessages.some((m) => /Walrus/.test(m))) bad.push("G4c the precondition: the manual search found the walrus note");
+if ((await weights("memory:memory/ew-walrus.md")).body.weights?.lastRecalled) bad.push("G4c a manual search should never record a last recall");
+// A failure to record never breaks the turn: an unreadable sidecar, an auto-recall turn, a 200 with its recall event.
+const statePathLr = path.join(paths.dataDir, "memory-weights", "state.json");
+const goodLr = fs.readFileSync(statePathLr, "utf8");
+fs.writeFileSync(statePathLr, "{ broken");
+let brokenTurn;
+try { brokenTurn = await chat("What is the marina slip number?"); } catch (error) { bad.push("G4c a turn with an unreadable sidecar failed: " + String(error).slice(0, 200)); }
+await waitFor(() => false, 300);
+fs.writeFileSync(statePathLr, goodLr);
+if (brokenTurn && !eventsOf(brokenTurn.conv, "memory_recall_injected").length) bad.push("G4c the turn with an unreadable sidecar should still recall");
+
 // G3. A read is a use; a read loop in one turn counts once.
 const hitsBefore = Number(fm("ew-a-plain.md").hits ?? 0);
 await chat(`Read it.\nM-CALLS [["mindstone_memory_read",{"id":"${PLAIN}"}],["mindstone_memory_read",{"id":"${PLAIN}"}],["mindstone_memory_read",{"id":"${PLAIN}"}]]`, { conv: "ew-g3" });
@@ -713,6 +758,13 @@ for (const user of ["admin-a", "admin-b"]) {
 }
 const listA3 = await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: adminAs("admin-a") }).then((r) => r.json());
 if (listA3.items?.find((i) => i.memoryId === LEARNED)?.owner !== "you") bad.push("G5b admin A's own memory should be marked you");
+// The last recall follows the owner rule: admin A recalls their memory; A's listing and weights view show it; B gets the unknown 404.
+await chat("What color is my mooring buoy?", { conv: "ew-g5recall" });
+await waitFor(() => false, 300);
+const listA4 = await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: adminAs("admin-a") }).then((r) => r.json());
+if (!(listA4.items?.find((i) => i.memoryId === LEARNED)?.weights?.lastRecalled?.rank >= 1)) bad.push("G5b admin A's learned item should carry its last recall: " + JSON.stringify(listA4.items?.find((i) => i.memoryId === LEARNED)?.weights));
+const wB4 = await weights(LEARNED, "admin-b");
+if (wB4.status !== 404 || JSON.stringify(wB4.body).includes("lastRecalled")) bad.push("G5b admin B should not see admin A's last recall: " + JSON.stringify(wB4));
 if (JSON.stringify(listA3).includes('"turnId"') || JSON.stringify(await weights(LEARNED)).includes('"turnId"')) bad.push("G5b the weights views should leave the turn id out");
 
 // G6. Thanks writes nothing; the use check is off by default.
