@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Tool-use eval (#342): does the agent call the right tools, and only those, for a request?
 //
-//   npm run eval:tool-use -- --base-url http://127.0.0.1:11434/v1 --model gemma4:26b
+//   npm run eval:tool-use -- --base-url http://127.0.0.1:11434/v1 --model qwen4:35b-a3b
 //
 // Each case of a labelled set (scripts/eval-sets/tool-use.json; the format is in that file's
 // "format" note and checked by validateEvalSet) runs as an owner's turn through a real gateway, on a
