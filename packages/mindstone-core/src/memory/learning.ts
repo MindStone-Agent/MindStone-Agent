@@ -316,6 +316,9 @@ export function learnedMemoryFiles(config: MindStoneConfig | undefined, id: stri
   return { file: join(root, relativeFileFor(id)), undone: join(root, ".undone", relativeFileFor(id)) };
 }
 
+/** The most characters a learned memory's frontmatter keeps of an id list (turn_ids, source_message_ids). */
+export const LEARNED_ID_LIST_MAX_CHARS = 8000;
+
 /** One frontmatter value on one line, bounded, with nothing that could end the block. */
 function frontmatterValue(value: string, max = 300): string {
   return value.replace(/[\r\n\u2028\u2029]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, max);
@@ -371,8 +374,9 @@ export function writeLearnedMemory(input: LearnedMemoryWrite): { id: string; fil
     `session_key: ${frontmatterValue(input.sessionKey)}`,
     ...(input.agentId ? [`agent: ${frontmatterValue(input.agentId, 64)}`] : []),
     ...(input.runId ? [`run_id: ${frontmatterValue(input.runId, 80)}`] : []),
-    `turn_ids: ${frontmatterValue(input.turnIds.join(", "))}`,
-    `source_message_ids: ${frontmatterValue(decision.source_message_ids.join(", "))}`,
+    // Id lists are kept whole (a long list cut at 300 characters lost ids the session review relies on).
+    `turn_ids: ${frontmatterValue(input.turnIds.join(", "), LEARNED_ID_LIST_MAX_CHARS)}`,
+    `source_message_ids: ${frontmatterValue(decision.source_message_ids.join(", "), LEARNED_ID_LIST_MAX_CHARS)}`,
     `why: ${frontmatterValue(JSON.stringify(why), 2000)}`,
     `decision_model: ${frontmatterValue(input.decisionModel, 200)}`,
     `writer_model: ${frontmatterValue(input.writerModel, 200)}`,
@@ -471,18 +475,11 @@ export function listLearnedMemories(options: { config: MindStoneConfig | undefin
   return { items, ...(next ? { next } : {}) };
 }
 
-/** The most learned files `learnedMemoriesOfConversation` reads, newest first. */
+/** The most learned files `learnedMemoriesOfConversation` reads, newest first (in memory and undone, each). */
 export const LEARNED_CONVERSATION_SCAN_MAX = 2000;
 
-/**
- * The learned memories still in memory that came from one conversation (frontmatter `session_key`), newest
- * first, with their full text as written and the owner messages each came from (`source_message_ids`): for
- * the session-end review's dedupe (a lesson whose sources are all already sources of one of these is not
- * written again) and the ids it shows the decision model (#317 phase 2, PR 3). Reads at most
- * LEARNED_CONVERSATION_SCAN_MAX of the newest files.
- */
-export function learnedMemoriesOfConversation(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; sessionKey: string }): Array<{ id: string; text: string; sourceMessageIds: string[] }> {
-  const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
+/** The ids of the learned files under one root (`learned/` or `learned/.undone/`), newest first. */
+function learnedIdsUnder(root: string): string[] {
   const ids: string[] = [];
   for (const year of numericDirs(root, 4)) {
     for (const month of numericDirs(join(root, year), 2)) {
@@ -499,18 +496,33 @@ export function learnedMemoriesOfConversation(options: { config: MindStoneConfig
       }
     }
   }
-  ids.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
-  const out: Array<{ id: string; text: string; sourceMessageIds: string[] }> = [];
-  for (const id of ids.slice(0, LEARNED_CONVERSATION_SCAN_MAX)) {
-    try {
-      const file = join(root, relativeFileFor(id));
-      if (!lstatSync(file).isFile()) continue;
-      const parsed = parseMarkdown(readFileSync(file, "utf-8"));
-      if (parsed.frontmatter.learned !== "true" || parsed.frontmatter.session_key !== frontmatterValue(options.sessionKey)) continue;
-      const sourceMessageIds = (parsed.frontmatter.source_message_ids ?? "").split(",").map((part) => part.trim()).filter(Boolean);
-      out.push({ id, text: parsed.body.trim(), sourceMessageIds });
-    } catch {
-      // An unreadable file is skipped: the dedupe is best-effort, the write is not.
+  return ids.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+}
+
+/**
+ * The learned memories that came from one conversation (frontmatter `session_key`), newest first, with their
+ * full text as written and the owner messages each came from (`source_message_ids`): for the session-end
+ * review's dedupe (a lesson whose sources are all already sources of one of these is not written again) and
+ * the ids it shows the decision model (#317 phase 2, PR 3). With `includeUndone`, memories the owner undid
+ * (under `learned/.undone/`) are included too, marked `undone: true`, so an undo sticks: their sources count
+ * as already learned. Reads at most LEARNED_CONVERSATION_SCAN_MAX of the newest files in each place.
+ */
+export function learnedMemoriesOfConversation(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; sessionKey: string; includeUndone?: boolean }): Array<{ id: string; text: string; sourceMessageIds: string[]; undone: boolean }> {
+  const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
+  const out: Array<{ id: string; text: string; sourceMessageIds: string[]; undone: boolean }> = [];
+  const places: Array<{ dir: string; undone: boolean }> = [{ dir: root, undone: false }, ...(options.includeUndone ? [{ dir: join(root, ".undone"), undone: true }] : [])];
+  for (const place of places) {
+    for (const id of learnedIdsUnder(place.dir).slice(0, LEARNED_CONVERSATION_SCAN_MAX)) {
+      try {
+        const file = join(place.dir, relativeFileFor(id));
+        if (!lstatSync(file).isFile()) continue;
+        const parsed = parseMarkdown(readFileSync(file, "utf-8"));
+        if (parsed.frontmatter.learned !== "true" || parsed.frontmatter.session_key !== frontmatterValue(options.sessionKey)) continue;
+        const sourceMessageIds = (parsed.frontmatter.source_message_ids ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+        out.push({ id, text: parsed.body.trim(), sourceMessageIds, undone: place.undone });
+      } catch {
+        // An unreadable file is skipped: the dedupe is best-effort, the write is not.
+      }
     }
   }
   return out;

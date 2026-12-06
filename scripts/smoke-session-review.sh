@@ -19,8 +19,11 @@
 #       skill idea lands on Approvals as a card with its source ids and excerpt, not installed; 8 turns with
 #       4,500-character replies reviewed whole; a lesson already learned (PR 1) from its source dropped; dedupe;
 #       an id clash; a restart mid-review resumes without making its lesson or card again; the cap; the live
-#       recheck (queued, then off: no call; off mid-review: no writer call); turns from before an off are not
-#       reviewed; a failure backs off (no sweep in the pause, turns kept, given up after 3); no prose in the
+#       recheck (queued, then off: no call and forgotten; off mid-review or while a writer runs: nothing written;
+#       no decision model mid-review: writers skipped); an explicit off forgets every marker (in progress too),
+#       an unreadable config, no decision model or memory files off keep them; an undo sticks; carried-over turns
+#       are reviewed next; a throw after begin counts toward the cap; a lost done entry makes no second card;
+#       a failure backs off (no sweep in the pause, turns kept, given up after 3); no prose in the
 #       event; the sweep timer starts and stops.
 #   Gateway (token auth, pi-session, a stub with chat and decider models, a 300 ms sweep for the test):
 #   G1. 4+ trusted owner messages, idle (the marker's last turn time moved back 31 minutes): one review; a
@@ -31,8 +34,8 @@
 #   G3. A Console user's conversation, connector turns, a tenant run and an owner's scoped run: never recorded.
 #   G4. Dedupe and repairs: the same lesson text twice is written once; an invented id is repaired; a
 #       drafted skill that fails the Approvals validator makes no card.
-#   G5. Learning off or the review off: no call; on again, turns recorded before it was turned off are
-#       not reviewed, and turns after are.
+#   G5. Turning learning off forgets every pending review; an unreadable config or a missing decision model
+#       keeps them; turns recorded after it is back on are reviewed.
 #   G6. Settings through the admin API: off is free, back on needs the permission. G7. doctor.
 #   G8. A failing decision model: a failed event with the pause, the turns kept, no sweep in the pause.
 #   G9. The sweep timer stops when the gateway closes (an in-process gateway).
@@ -74,6 +77,7 @@ import {
   sessionReviewDecisionPrompt, sessionReviewSkillSummary, SESSION_REVIEW_SCHEMA, SESSION_REVIEW_IDLE_MS, SESSION_REVIEW_MAX_MESSAGES, SESSION_REVIEW_MAX_CHARS,
   SESSION_REVIEW_MAX_ATTEMPTS, SESSION_REVIEW_LESSON_WRITER_SYSTEM_PROMPT, sessionReviewSkillWriterSystemPrompt, MAX_PENDING_COMPONENTS, ApprovalStore,
   listLearnedMemories, undoLearnedMemory, learnedMemoryFiles, learnedMemoriesOfConversation, writeLearnedMemory, runtimePathsFromEnv,
+  clearSessionReviewMarkers, sessionReviewExplicitlyOff, SESSION_REVIEW_STALE_MS, SESSION_REVIEW_RESUME_MS, sessionReviewCardExcerpt,
 } from "./packages/mindstone-core/dist/index.js";
 import { SessionReviewQueue, SESSION_REVIEW_ORIGIN } from "./packages/mindstone-gateway/dist/session-review.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
@@ -114,7 +118,10 @@ for (const [label, prompt] of [["lesson writer", SESSION_REVIEW_LESSON_WRITER_SY
 }
 // The card's summary: where it came from (the owner message ids) and a short masked one-line excerpt.
 const summary = sessionReviewSkillSummary({ id: "weekly", label: "Weekly" }, { ownerMessageIds: ["u7", "u8"], excerpt: `draft the report\nevery Friday, key ${KEY} ${"x".repeat(400)}` });
-if (!summary.includes("owner message u7, u8") || summary.includes(KEY) || summary.includes("\n") || !summary.includes("draft the report every Friday") || summary.length > 360) bad.push("U1 the card summary: " + summary);
+if (!summary.includes("owner message u7, u8") || summary.includes(KEY) || summary.includes("\n") || !summary.includes("Excerpt of the owner's message (may quote others): \"draft the report every Friday") || summary.length > 400) bad.push("U1 the card summary: " + summary);
+// The excerpt is cut by code point: an emoji at the cut is never split into half a surrogate pair.
+const emoji = sessionReviewCardExcerpt("a".repeat(196) + "\u{1F600}\u{1F600}\u{1F600}\u{1F600}\u{1F600}");
+if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emoji) || !emoji.endsWith("\u{1F600}...")) bad.push("U1 the excerpt split a surrogate pair: " + JSON.stringify(emoji.slice(-8)));
 
 // U2.
 {
@@ -126,7 +133,7 @@ if (!summary.includes("owner message u7, u8") || summary.includes(KEY) || summar
   }
   turns.push({ userId: "gone", replyId: "gone-a", at: "2026-12-01T00:00:00.000Z" });
   const s = buildSessionReviewSlice(turns, entries);
-  if (s.messages.length !== SESSION_REVIEW_MAX_MESSAGES || s.messages[0].id !== "u0" || s.messages.at(-1).id !== "a19" || s.leftForLater !== 10 || s.missing.length !== 1) bad.push("U2 the oldest 40 messages, the rest left for later: " + JSON.stringify({ n: s.messages.length, first: s.messages[0]?.id, last: s.messages.at(-1)?.id, later: s.leftForLater, missing: s.missing.length }));
+  if (s.messages.length !== SESSION_REVIEW_MAX_MESSAGES || s.messages[0].id !== "u0" || s.messages.at(-1).id !== "a19" || s.leftForLater !== 11 || s.later.at(-1)?.userId !== "gone" || s.missing.length !== 0) bad.push("U2 the oldest 40 messages, the rest (a missing one after them too) left for later: " + JSON.stringify({ n: s.messages.length, first: s.messages[0]?.id, last: s.messages.at(-1)?.id, later: s.leftForLater, missing: s.missing.length }));
   // 8 turns with 4,500-character replies: every turn is read, cut to fit, the owner's words whole.
   const longEntries = [];
   const longTurns = [];
@@ -143,6 +150,12 @@ if (!summary.includes("owner message u7, u8") || summary.includes(KEY) || summar
   if (bigChars > SESSION_REVIEW_MAX_CHARS || sb.turnsRead.length !== 10) bad.push("U2 the character bound with long owner messages: " + JSON.stringify({ bigChars, n: sb.turnsRead.length }));
   const masked = buildSessionReviewSlice([{ userId: "k", replyId: "ka", at: "x" }], [{ id: "k", role: "user", text: `my key ${KEY}` }, { id: "ka", role: "assistant", text: `noted ${KEY}` }]);
   if (JSON.stringify(masked).includes(KEY)) bad.push("U2 a key reached the slice unmasked");
+  // Contiguous: once full, every later turn waits, even one with no reply that would still fit.
+  const mixedTurns = [...turns.slice(0, 19), { userId: "big", replyId: "big-a", at: "x" }, { userId: "small", replyId: "none", at: "x" }];
+  const sc = buildSessionReviewSlice(mixedTurns, [...entries, { id: "big", role: "user", text: "b" }, { id: "big-a", role: "assistant", text: "c" }, { id: "small", role: "user", text: "s" }]);
+  if (sc.turnsRead.length !== 20 || sc.later.map((t) => t.userId).join() !== "small") bad.push("U2 a full slice reads contiguously, the rest later: " + JSON.stringify({ read: sc.turnsRead.length, later: sc.later.map((t) => t.userId) }));
+  const sc2 = buildSessionReviewSlice([...turns.slice(0, 19), { userId: "x1", replyId: "x1a", at: "x" }, { userId: "x2", replyId: "none", at: "x" }, { userId: "x3", replyId: "none", at: "x" }], [...entries, { id: "x1", role: "user", text: "1" }, { id: "x1a", role: "assistant", text: "1a" }, { id: "x2", role: "user", text: "2" }, { id: "x3", role: "user", text: "3" }]);
+  if (sc2.later.map((t) => t.userId).join() !== "x2,x3") bad.push("U2 nothing after the first turn that doesn't fit is read: " + JSON.stringify(sc2.later.map((t) => t.userId)));
   const prompt = sessionReviewDecisionPrompt({ messages: s.messages.slice(0, 2), learnedIds: ["L1"] });
   if (!prompt.includes("[owner message id=u0]") || !prompt.includes("[assistant reply id=a0]") || !prompt.includes("- L1")) bad.push("U2 the decision prompt: " + prompt);
 }
@@ -185,6 +198,38 @@ if (!summary.includes("owner message u7, u8") || summary.includes(KEY) || summar
   m = readSessionReviewMarker(key, paths);
   if (m?.turns.map((t) => t.userId).join() !== "late" || m.inProgress) bad.push("U3 giving up drops only the review's own turns: " + JSON.stringify(m));
   finishSessionReview(key, ["late"], paths);
+  // A retract that leaves no turns and nothing in progress deletes the marker.
+  recordSessionReviewTurn(key, { userId: "solo", replyId: "solo-a", agentId: "default", runId: "rs", now: t0 }, paths);
+  retractSessionReviewTurns(key, ["solo"], paths);
+  if (fs.existsSync(sessionReviewFile(key, paths))) bad.push("U3 a retract that empties the marker should delete it");
+  // Left over by a full slice (carryOver): due once idle without the minimum.
+  for (let i = 0; i < 2; i += 1) recordSessionReviewTurn(key, { userId: `co${i}`, replyId: `coa${i}`, agentId: "default", runId: "rco", now: t0 }, paths);
+  if (sessionReviewDue(readSessionReviewMarker(key, paths), t0.getTime() + SESSION_REVIEW_IDLE_MS)) bad.push("U3 control: 2 turns are not due");
+  finishSessionReview(key, [], paths, t0, ["co0", "co1"]);
+  if (!readSessionReviewMarker(key, paths).turns.every((t) => t.carryOver) || !sessionReviewDue(readSessionReviewMarker(key, paths), t0.getTime() + SESSION_REVIEW_IDLE_MS)) bad.push("U3 carried-over turns are due once idle without the minimum");
+  if (sessionReviewDue(readSessionReviewMarker(key, paths), t0.getTime() + SESSION_REVIEW_IDLE_MS - 1000)) bad.push("U3 carried-over turns still wait for idle");
+  finishSessionReview(key, ["co0", "co1"], paths);
+  // In progress with an unreadable or future start time: due (resumed rather than stuck).
+  for (const startedAt of ["not a date", new Date(t0.getTime() + 3600_000).toISOString()]) {
+    if (!sessionReviewDue({ turns: [], lastEligibleAt: t0.toISOString(), inProgress: { reviewId: "r", turnIds: [], startedAt, attempts: 0, done: [] } }, t0.getTime())) bad.push(`U3 an in-progress start time ${startedAt} should count as due`);
+  }
+  if (sessionReviewDue({ turns: [], lastEligibleAt: t0.toISOString(), inProgress: { reviewId: "r", turnIds: [], startedAt: new Date(t0.getTime() - SESSION_REVIEW_RESUME_MS + 1000).toISOString(), attempts: 0, done: [] } }, t0.getTime())) bad.push("U3 control: a review started just now is not due");
+  // A marker under the minimum with no new turn for 7 days is deleted by the sweep; a fresher one is kept.
+  const quiet = "agent:console:console:admin:quiet";
+  const recent = "agent:console:console:admin:recent";
+  recordSessionReviewTurn(quiet, { userId: "q1", replyId: "qa1", agentId: "default", runId: "rq", now: new Date(t0.getTime() - SESSION_REVIEW_STALE_MS - MIN) }, paths);
+  recordSessionReviewTurn(recent, { userId: "r1", replyId: "ra1", agentId: "default", runId: "rr", now: new Date(t0.getTime() - SESSION_REVIEW_STALE_MS + 3600_000) }, paths);
+  dueSessionReviews(paths, t0.getTime());
+  if (fs.existsSync(sessionReviewFile(quiet, paths)) || !fs.existsSync(sessionReviewFile(recent, paths))) bad.push("U3 a short marker quiet for 7 days is deleted, a fresher one kept: " + JSON.stringify({ quiet: fs.existsSync(sessionReviewFile(quiet, paths)), recent: fs.existsSync(sessionReviewFile(recent, paths)) }));
+  // A modification time in the future is read anyway.
+  for (let i = 0; i < 4; i += 1) recordSessionReviewTurn("agent:console:console:admin:future", { userId: `fu${i}`, replyId: `fua${i}`, agentId: "default", runId: "rfu", now: new Date(Date.now() - 2 * SESSION_REVIEW_IDLE_MS) }, paths);
+  const future = new Date(Date.now() + 3600_000);
+  fs.utimesSync(sessionReviewFile("agent:console:console:admin:future", paths), future, future);
+  if (!dueSessionReviews(paths, Date.now()).keys.includes("agent:console:console:admin:future")) bad.push("U3 a marker with a future modification time should be read");
+  fs.rmSync(sessionReviewFile("agent:console:console:admin:future", paths));
+  fs.rmSync(sessionReviewFile(recent, paths));
+  // An explicit off forgets every marker; only an explicit false counts.
+  if (!sessionReviewExplicitlyOff({ memory: { sessionReview: { enabled: false } } }) || !sessionReviewExplicitlyOff({ memory: { learning: { enabled: false } } }) || sessionReviewExplicitlyOff({}) || sessionReviewExplicitlyOff(undefined) || sessionReviewExplicitlyOff({ memory: { files: { enabled: false } } })) bad.push("U3 sessionReviewExplicitlyOff");
   // A copied marker under another name is never reviewed; a corrupt one is set aside.
   for (let i = 0; i < 4; i += 1) recordSessionReviewTurn(key, { userId: `c${i}`, replyId: `ca${i}`, agentId: "default", runId: "rc", now: t0 }, paths);
   fs.copyFileSync(sessionReviewFile(key, paths), sessionReviewFile("another-conversation", paths));
@@ -294,9 +339,10 @@ function conversation(root, key, texts, t0, replyText = (i) => `CHAT-OK reply-pl
   const live = { config: ON };
   const transcripts = {};
   const installed = new Set();
-  const makeQueue = () => new SessionReviewQueue({
+  const makeQueue = (over = {}) => new SessionReviewQueue({
     call: fakeModel(state), appendEvent: (e) => events.push(e), readEntries: (k) => transcripts[k] ?? [], indexWritten: () => indexed.push(1),
-    liveConfig: () => live.config, paths: () => paths, approvals: () => store, skillExists: (_c, id) => installed.has(id), now: () => clock.t,
+    liveConfig: () => live.config, liveConfigState: () => ({ config: live.config, readable: live.readable !== false }),
+    paths: () => paths, approvals: () => store, skillExists: (_c, id) => installed.has(id), now: () => clock.t, ...over,
   });
   let q = makeQueue();
   const reviewsOf = (key) => events.filter((e) => e.metadata.event === "session_review" && e.sessionKey === key).map((e) => e.metadata);
@@ -402,6 +448,7 @@ function conversation(root, key, texts, t0, replyText = (i) => `CHAT-OK reply-pl
   await runSweep();
   const mc = reviewsOf(KC)[0];
   if (mc?.skillCounts?.capped !== 1 || mc.skillIdeas.length !== 0 || state.calls.slice(callsBeforeCap).some((c) => c.system.startsWith("You draft one skill"))) bad.push("U5 the pending-card cap: " + JSON.stringify(mc?.skillCounts));
+  for (const action of store.pending()) if (/^pre-/.test(action.skill?.id ?? "")) store.decide(action.id, { status: "rejected" });
 
   // The live-config recheck: queued while on, turned off before it runs: no call. On again: it runs.
   for (const [label, config] of [["learning off", { ...ON, memory: { learning: { enabled: false } } }], ["review off", { ...ON, memory: { sessionReview: { enabled: false } } }]]) {
@@ -413,9 +460,9 @@ function conversation(root, key, texts, t0, replyText = (i) => `CHAT-OK reply-pl
     live.config = config;
     await q.idle();
     if (state.calls.length !== callsBefore) bad.push(`U5 ${label}: a call was made (the live config was not read)`);
+    // An explicit off forgets the pending review.
+    if (fs.existsSync(sessionReviewFile(KQ, paths))) bad.push(`U5 ${label}: the explicit off should forget the pending review`);
     live.config = ON;
-    q.enqueue(KQ); await q.idle();
-    if (state.calls.length === callsBefore) bad.push(`U5 ${label} control: on again, the review should run`);
   }
   // Turned off mid-review (after the decision): no writer call, counted as turned off.
   tNext = clock.t + 10 * MIN;
@@ -426,22 +473,85 @@ function conversation(root, key, texts, t0, replyText = (i) => `CHAT-OK reply-pl
   delete state.onDecision;
   live.config = ON;
   const mm = reviewsOf(KM)[0];
-  if (mm?.lessonCounts?.turnedOff !== 1 || mm.skillCounts?.turnedOff !== 1 || state.calls.length !== callsBeforeMid + 1) bad.push("U5 turned off mid-review: no writer call: " + JSON.stringify({ l: mm?.lessonCounts, s: mm?.skillCounts, calls: state.calls.length - callsBeforeMid }));
-
-  // Consent: turns recorded before the review was turned off are not reviewed after it is turned back on.
+  if (mm?.outcome !== "forgotten" || state.calls.length !== callsBeforeMid + 1 || fs.existsSync(sessionReviewFile(KM, paths)) || learnedMemoriesOfConversation({ config: ON, paths, sessionKey: KM }).length || store.list().some((a) => a.sessionKey === KM)) bad.push("U5 turned off mid-review: forgotten, no writer call, nothing written: " + JSON.stringify({ outcome: mm?.outcome, calls: state.calls.length - callsBeforeMid }));
+  // Off mid-way only by a missing decision model: not forgotten; the writers are skipped (turnedOff).
   tNext = clock.t + 10 * MIN;
-  const KO = newConv("consent", ["SR-CORRECT before off", "b", "c", "d"]);
+  const KM2 = newConv("midway-nomodel", ["SR-CORRECT one", "SR-SKILL draft the deck each week", "c", "d"]);
+  state.onDecision = () => { live.config = {}; };
+  const callsBeforeMid2 = state.calls.length;
+  q.enqueue(KM2); await q.idle();
+  delete state.onDecision;
+  live.config = ON;
+  const mm2 = reviewsOf(KM2)[0];
+  if (mm2?.lessonCounts?.turnedOff !== 1 || mm2.skillCounts?.turnedOff !== 1 || state.calls.length !== callsBeforeMid2 + 1) bad.push("U5 no decision model mid-review: no writer call, counted turnedOff: " + JSON.stringify({ l: mm2?.lessonCounts, s: mm2?.skillCounts }));
+  // A writer already running when the explicit off lands: its lesson is not written.
+  tNext = clock.t + 10 * MIN;
+  const KM3 = newConv("midway-writer", ["SR-CORRECT one", "b", "c", "d"]);
+  const qOff = makeQueue({ call: async (req) => { const answer = await fakeModel(state)(req); if (req.system.startsWith("You write one short lesson")) { live.config = { ...ON, memory: { learning: { enabled: false } } }; clearSessionReviewMarkers(paths); } return answer; } });
+  qOff.enqueue(KM3); await qOff.idle();
+  live.config = ON;
+  if (reviewsOf(KM3)[0]?.outcome !== "forgotten" || learnedMemoriesOfConversation({ config: ON, paths, sessionKey: KM3 }).length) bad.push("U5 off while a writer ran: the lesson must not be written: " + JSON.stringify(reviewsOf(KM3)[0]?.outcome));
+
+  // Turning it off forgets: an explicit off (seen by the sweep, config readable) deletes every marker, a review
+  // in progress included. An unreadable config, or no decision model, keeps them.
+  tNext = clock.t + 10 * MIN;
+  const KO = newConv("forget", ["SR-CORRECT one", "b"]);
+  const KP = newConv("forget-progress", ["a", "b", "c", "d"]);
+  beginSessionReview(KP, [`${KP}-u0`], paths, new Date(clock.t));
+  live.readable = false;
   live.config = { ...ON, memory: { learning: { enabled: false } } };
   q.sweep();
-  clock.t += MIN;
+  if (!fs.existsSync(sessionReviewFile(KO, paths)) || !fs.existsSync(sessionReviewFile(KP, paths))) bad.push("U5 an unreadable config must keep the markers");
+  live.readable = true;
+  live.config = {};
+  q.sweep();
+  if (!fs.existsSync(sessionReviewFile(KO, paths)) || !fs.existsSync(sessionReviewFile(KP, paths))) bad.push("U5 no decision model must keep the markers");
+  live.config = { ...ON, memory: { files: { enabled: false } } };
+  q.sweep();
+  if (!fs.existsSync(sessionReviewFile(KO, paths))) bad.push("U5 memory files off must keep the markers");
+  live.config = { ...ON, memory: { sessionReview: { enabled: false } } };
+  q.sweep();
+  if (fs.existsSync(sessionReviewFile(KO, paths)) || fs.existsSync(sessionReviewFile(KP, paths))) bad.push("U5 an explicit off must forget every pending review, one in progress included");
   live.config = ON;
-  const callsBeforeOff = state.calls.length;
+
+  // An undo sticks: a memory learned from u0 and undone counts as already learned.
+  tNext = clock.t + 10 * MIN;
+  const KU = newConv("undo", ["SR-CORRECT use ISO dates", "b", "c", "d"]);
+  const mU = writeLearnedMemory({ config: ON, paths, decision: { keep: "correction", importance: 0.7, source_message_ids: [`${KU}-u0`], used_memory_ids: [], helped: null }, text: "The owner wants ISO dates.", sessionKey: KU, turnIds: [`${KU}-u0`], decisionModel: "stub/d", writerModel: "stub/w" });
+  if (!undoLearnedMemory({ config: ON, paths, id: mU.id }).ok) bad.push("U5 control: the undo");
   await runSweep();
-  if (state.calls.length !== callsBeforeOff || reviewsOf(KO).length || fs.existsSync(sessionReviewFile(KO, paths))) bad.push("U5 turns recorded before the review was turned off must not be reviewed: " + JSON.stringify({ calls: state.calls.length - callsBeforeOff, events: reviewsOf(KO).length }));
-  tNext = clock.t + MIN;
-  const KO2 = newConv("consent-after", ["SR-CORRECT after on", "f", "g", "h"]);
+  const mu = reviewsOf(KU)[0];
+  if (mu?.lessonCounts?.already_learned !== 1 || mu.lessonCounts.written !== 0 || learnedMemoriesOfConversation({ config: ON, paths, sessionKey: KU }).length) bad.push("U5 a lesson whose source the owner undid must be skipped: " + JSON.stringify(mu?.lessonCounts));
+
+  // Carried over: 22 turns; the first review reads 20, the 2 left over are due once idle without the minimum.
+  tNext = clock.t + 10 * MIN;
+  const KCO = newConv("carry", Array.from({ length: 22 }, (_, i) => `turn ${i}`));
   await runSweep();
-  if (reviewsOf(KO2)[0]?.outcome !== "reviewed") bad.push("U5 control: turns recorded after it was turned back on are reviewed");
+  const carried = readSessionReviewMarker(KCO, paths);
+  if (reviewsOf(KCO)[0]?.slice?.read !== 20 || carried?.turns.length !== 2 || !carried.turns.every((t) => t.carryOver)) bad.push("U5 the first review reads 20 and carries 2 over: " + JSON.stringify({ read: reviewsOf(KCO)[0]?.slice, turns: carried?.turns }));
+  await runSweep();
+  if (reviewsOf(KCO)[1]?.slice?.read !== 2 || fs.existsSync(sessionReviewFile(KCO, paths))) bad.push("U5 the 2 carried-over turns are reviewed next: " + JSON.stringify(reviewsOf(KCO)[1]?.slice));
+
+  // A throw after the review began counts toward the cap: store.propose always throws; given up after 3.
+  tNext = clock.t + 10 * MIN;
+  const KT = newConv("throw", ["SR-SKILL draft the monthly invoices", "b", "c", "d"]);
+  const throwing = { pending: () => store.pending(), list: () => store.list(), propose: () => { throw new Error("approvals store is locked"); } };
+  const qT = makeQueue({ approvals: () => throwing });
+  for (let i = 0; i < 3; i += 1) { qT.sweep(); await qT.idle(); clock.t += MIN; }
+  const mt = reviewsOf(KT);
+  if (mt.length !== 3 || mt.some((e) => e.outcome !== "failed") || mt.at(-1).attempts !== 3 || mt.at(-1).gaveUp !== true || fs.existsSync(sessionReviewFile(KT, paths))) bad.push("U5 a persistent throw after begin gives up after 3 attempts: " + JSON.stringify(mt.map((e) => ({ outcome: e.outcome, attempts: e.attempts, gaveUp: e.gaveUp }))));
+
+  // The card is made, then recording it in the marker throws: the resumed review makes no second card.
+  tNext = clock.t + 10 * MIN;
+  const KN = newConv("notedone", ["SR-SKILL draft the quarterly plan", "b", "c", "d"]);
+  let noteFailed = false;
+  const qN = makeQueue({ noteDone: () => { noteFailed = true; throw new Error("disk full"); } });
+  qN.sweep(); await qN.idle();
+  const cardsN = () => store.list().filter((a) => a.sessionKey === KN);
+  if (!noteFailed || cardsN().length !== 1 || reviewsOf(KN)[0]?.outcome !== "failed" || !readSessionReviewMarker(KN, paths)?.inProgress) bad.push("U5 control: the card was made and the note failed: " + JSON.stringify({ noteFailed, cards: cardsN().length, outcome: reviewsOf(KN)[0]?.outcome }));
+  clock.t += MIN;
+  q.sweep(); await q.idle();
+  if (cardsN().length !== 1 || reviewsOf(KN).at(-1)?.outcome !== "reviewed" || reviewsOf(KN).at(-1)?.skillCounts?.resumedDone !== 1) bad.push("U5 the resumed review must not make a second card: " + JSON.stringify({ cards: cardsN().length, last: reviewsOf(KN).at(-1)?.skillCounts }));
 
   // Failures back off: turns kept, no sweep in the pause, given up after 3 tries of the same review.
   tNext = clock.t + 10 * MIN;
@@ -675,20 +785,27 @@ if (!/Session-end review is off/.test(doctor())) bad.push("G7 doctor should say 
 setConfig((c) => { delete c.memory.sessionReview; });
 if (!/Session-end review is on/.test(doctor())) bad.push("G7 doctor should say the review is on");
 
-// G5. Learning off, or the review off: no call. On again, turns recorded before it was turned off are not
-// reviewed (consent was withdrawn), and turns recorded after are.
+// G5. Turning learning or the review off forgets every pending review (its marker is deleted). An unreadable
+// config or a missing decision model changes nothing.
 const E = "sr-e";
-for (const text of ["SR-CORRECT use the 24-hour clock", "b", "c", "d"]) await chat(E, text);
+for (const text of ["SR-CORRECT use the 24-hour clock", "b"]) await chat(E, text);
+const markerE = () => fs.existsSync(sessionReviewFile(sessionOf(E), paths));
+if (!markerE()) bad.push("G5 control: the conversation has a marker");
+const goodConfig = fs.readFileSync(configPath, "utf8");
+fs.writeFileSync(configPath, goodConfig.slice(0, 40));
+await sleep(1500);
+fs.writeFileSync(configPath, goodConfig);
+if (!markerE()) bad.push("G5 an unreadable config must keep pending reviews");
+setConfig((c) => { delete c.routing.backgroundDecisionModel; });
+await sleep(1500);
+setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
+if (!markerE()) bad.push("G5 a missing decision model must keep pending reviews");
 const reviewsBefore5 = reviews().length;
 setConfig((c) => { c.memory.learning = { enabled: false }; });
-backdate(E);
 await sleep(1500);
-setConfig((c) => { delete c.memory.learning; c.memory.sessionReview = { enabled: false }; });
-await sleep(1500);
-if (reviews().length !== reviewsBefore5 || reviewEvents(E).length) bad.push("G5 a review ran with learning or the review off: " + (reviews().length - reviewsBefore5));
-setConfig((c) => { delete c.memory.sessionReview; });
-await sleep(1500);
-if (reviews().length !== reviewsBefore5 || reviewEvents(E).length || fs.existsSync(sessionReviewFile(sessionOf(E), paths))) bad.push("G5 turns recorded before the review was turned off must not be reviewed after it is turned on: " + JSON.stringify(reviewEvents(E).map((e) => e.metadata.outcome)));
+setConfig((c) => { delete c.memory.learning; });
+if (markerE()) bad.push("G5 turning learning off must forget pending reviews");
+if (reviews().length !== reviewsBefore5) bad.push("G5 a review ran with learning off");
 const E2 = "sr-e2";
 for (const text of ["SR-CORRECT after it was turned back on", "b", "c", "d"]) await chat(E2, text);
 backdate(E2);
@@ -722,9 +839,10 @@ if (evE?.outcome !== "reviewed" || evE.lessons?.length !== 1) bad.push("G5 contr
   const third = users()[2]?.id;
   const notePending = () => readWorkingNote(sessionOf(H), paths).pending;
   if (!notePending().includes(second) || !notePending().includes(third)) bad.push("G10 control: the working note should hold the second and third as waiting: " + JSON.stringify(notePending()));
-  setConfig((c) => { c.memory.sessionReview = { enabled: false }; c.memory.workingNote = { enabled: false }; });
+  // The review is off for want of a decision model (which keeps pending reviews), the note off by its switch.
+  setConfig((c) => { delete c.routing.backgroundDecisionModel; c.memory.workingNote = { enabled: false }; });
   await say(held.slice(0, 2), "second message, edited");
-  setConfig((c) => { delete c.memory.sessionReview; delete c.memory.workingNote; });
+  setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; delete c.memory.workingNote; });
   if (ids().includes(second) || ids().includes(third) || ids().length !== 1) bad.push("G10 an edit with the review off should still take its turns out: " + JSON.stringify({ ids: ids(), second, third }));
   if (notePending().includes(second) || notePending().includes(third)) bad.push("G10 an edit with the working note off should still retract its waiting messages: " + JSON.stringify(notePending()));
 }
@@ -778,4 +896,4 @@ process.exit(0);
 JS
 [[ -z "${units_failed}" ]] || fail "unit checks (see above)"
 
-echo "PASS: the session-end review: a conversation idle 30 minutes with 4+ trusted owner turns is reviewed once (structured output only, the replies seen by the decision and never by a writer, long text cut to fit and no turn dropped); a lesson from the owner's correction is written with source session_review, indexed at once, listed in What I learned and undoable; a lesson already learned from its sources, a reply-only lesson and an exact duplicate are not written; a skill idea is a skill_install card on Approvals with its source ids and excerpt, validated as an agent's proposal, never installed, its approval still gated, and an installed id makes no card; a restart mid-review resumes without remaking its lesson or card; helped and didn't-help name replies; no review when not idle, under 4 turns, for a Console user, a connector, a tenant or a scoped run, or for turns from before an off; edits and regenerates retract (the working note's too) whatever the settings; learning or the review off means no call, also mid-review; off is free, back on needs the permission; doctor reports it; a failure backs off and gives up after 3 tries of the same review; empty markers are deleted and the sweep skips too-new files and carries on past its cap; no prose in the event; the sweep timer stops on close"
+echo "PASS: the session-end review: a conversation idle 30 minutes with 4+ trusted owner turns is reviewed once (structured output only, the replies seen by the decision and never by a writer, long text cut to fit and no turn dropped); a lesson from the owner's correction is written with source session_review, indexed at once, listed in What I learned and undoable; a lesson already learned from its sources, a reply-only lesson and an exact duplicate are not written; a skill idea is a skill_install card on Approvals with its source ids and excerpt, validated as an agent's proposal, never installed, its approval still gated, and an installed id makes no card; a restart mid-review resumes without remaking its lesson or card; helped and didn't-help name replies; no review when not idle, under 4 turns, for a Console user, a connector, a tenant or a scoped run, ; turning learning or the review off forgets pending reviews while an unreadable config or a missing model keeps them; an undone memory's sources stay learned; carried-over turns are reviewed next and short markers age out after 7 days; a throw after begin counts toward the cap and a lost record never makes a second card; edits and regenerates retract (the working note's too) whatever the settings; learning or the review off means no call, also mid-review; off is free, back on needs the permission; doctor reports it; a failure backs off and gives up after 3 tries of the same review; empty markers are deleted and the sweep skips too-new files and carries on past its cap; no prose in the event; the sweep timer stops on close"

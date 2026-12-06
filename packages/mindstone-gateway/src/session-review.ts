@@ -42,8 +42,8 @@ import {
   beginSessionReview,
   buildSessionReviewSlice,
   noteSessionReviewDone,
-  noteSessionReviewSetting,
-  sessionReviewLastOffAt,
+  clearSessionReviewMarkers,
+  sessionReviewExplicitlyOff,
   summaryText,
   cleanLearnedMemoryText,
   dueSessionReviews,
@@ -94,6 +94,13 @@ export type SessionReviewDeps = {
   indexWritten: (config: MindStoneConfig | undefined) => void;
   /** The config as it is now (the gateway's loader). */
   liveConfig: () => MindStoneConfig | undefined;
+  /**
+   * The config as it is now, and whether it loaded without error (it exists and parses). Only a readable
+   * config that is explicitly off forgets pending reviews. Absent: liveConfig, taken as readable.
+   */
+  liveConfigState?: () => { config: MindStoneConfig | undefined; readable: boolean };
+  /** Records a lesson or card a review wrote (core's noteSessionReviewDone); a test can make it fail. */
+  noteDone?: typeof noteSessionReviewDone;
   paths?: () => MindStoneRuntimePaths | undefined;
   /** The approvals store skill ideas go to. */
   approvals?: () => ApprovalStore;
@@ -106,7 +113,7 @@ export type SessionReviewDeps = {
   maxSweepFiles?: number;
 };
 
-type Outcome = "reviewed" | "invalid" | "failed" | "writer_failed" | "nothing_to_read";
+type Outcome = "reviewed" | "invalid" | "failed" | "writer_failed" | "nothing_to_read" | "forgotten";
 
 type Usage = { model: string; purpose: string; durationMs: number; usage?: unknown; structured?: boolean; error?: string };
 
@@ -175,20 +182,34 @@ export class SessionReviewQueue {
   }
 
   /**
+   * The live config, and whether the review may run. A config that loaded without error and turns the
+   * review or learning off explicitly forgets every pending review (every marker is deleted). An unreadable
+   * config, a missing decision model or memory files being off change nothing: the markers stay.
+   */
+  #live(): { config: MindStoneConfig | undefined; on: boolean; decisionModel?: string; writerModel?: string } {
+    const state = this.#deps.liveConfigState ? this.#deps.liveConfigState() : { config: this.#deps.liveConfig(), readable: true };
+    const paths = this.#deps.paths?.();
+    if (!state.readable) return { config: state.config, on: false };
+    if (sessionReviewExplicitlyOff(state.config)) {
+      try {
+        const forgotten = clearSessionReviewMarkers(paths ?? undefined);
+        if (forgotten) console.warn(`[mindstone] the session review or learning is off: ${forgotten} pending session review(s) forgotten`);
+      } catch (error) {
+        console.warn(`[mindstone] the pending session reviews could not be forgotten: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return { config: state.config, on: false };
+    }
+    const settings = sessionReviewSettings(state.config, paths);
+    return { config: state.config, on: settings.on && Boolean(settings.decisionModel), decisionModel: settings.decisionModel, writerModel: settings.writerModel };
+  }
+
+  /**
    * Queues every conversation due now. Never throws for one bad marker; returns how many were queued.
-   * Notes whether the review is on (turns recorded before it was turned off are never reviewed), and keeps
-   * a cursor so a sweep capped at the file limit carries on where the last one stopped.
+   * Keeps a cursor so a sweep capped at the file limit carries on where the last one stopped.
    */
   sweep(): number {
-    const config = this.#deps.liveConfig();
     const paths = this.#deps.paths?.();
-    const on = sessionReviewSettings(config, paths).on;
-    try {
-      noteSessionReviewSetting(on, paths, new Date(this.#now()));
-    } catch (error) {
-      console.warn(`[mindstone] the session review's on/off record could not be written: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (!on) return 0;
+    if (!this.#live().on) return 0;
     if (this.#now() < this.#pausedUntil) return 0;
     const found = dueSessionReviews(paths ?? undefined, this.#now(), this.#idleMs(), { cursor: this.#cursor, ...(this.#deps.maxSweepFiles ? { maxFiles: this.#deps.maxSweepFiles } : {}) });
     this.#cursor = found.next;
@@ -209,10 +230,9 @@ export class SessionReviewQueue {
     this.#tail = this.#tail
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
-        const config = this.#deps.liveConfig();
-        const live = sessionReviewSettings(config, this.#deps.paths?.());
+        const live = this.#live();
         if (!live.on || !live.decisionModel) return;
-        await this.#review(sessionKey, config, live.decisionModel);
+        await this.#review(sessionKey, live.config, live.decisionModel);
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the session review failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -237,26 +257,23 @@ export class SessionReviewQueue {
     }
   }
 
-  /** The live settings before a background call: off since means no call. */
+  /** The live settings before a background call: off since means no call (and an explicit off forgets the review). */
   #stillOn(): { config: MindStoneConfig | undefined; on: boolean; writerModel?: string } {
-    const config = this.#deps.liveConfig();
-    const live = sessionReviewSettings(config, this.#deps.paths?.());
-    return { config, on: live.on && Boolean(live.decisionModel), writerModel: live.writerModel };
+    const live = this.#live();
+    return { config: live.config, on: live.on, writerModel: live.writerModel };
+  }
+
+  /** The review was forgotten mid-way (turned off): recorded, nothing more written, no marker touched. */
+  #stopForgotten(marker: SessionReviewMarker, reviewId: string, lessonCounts: Record<string, number>, skillCounts: Record<string, number>): void {
+    console.warn("[mindstone] the session review was forgotten while it ran (the review or learning was turned off); it stops here");
+    this.#record(marker, "forgotten", { reviewId, lessonCounts, skillCounts });
   }
 
   async #review(sessionKey: string, config: MindStoneConfig | undefined, decisionModel: string): Promise<void> {
     const paths = this.#deps.paths?.();
-    let marker = readSessionReviewMarker(sessionKey, paths);
+    const marker = readSessionReviewMarker(sessionKey, paths);
     // Due when it was queued, and still (a turn since makes it wait for idle again).
     if (!marker || !sessionReviewDue(marker, this.#now(), this.#idleMs())) return;
-    // Consent: turns recorded before the review (or learning) was last turned off are not reviewed.
-    const offAt = sessionReviewLastOffAt(paths);
-    const stale = offAt === undefined ? [] : marker.turns.filter((turn) => Date.parse(turn.at) < offAt && !marker!.inProgress?.turnIds.includes(turn.userId));
-    if (stale.length) {
-      finishSessionReview(sessionKey, stale.map((turn) => turn.userId), paths, new Date(this.#now()));
-      marker = readSessionReviewMarker(sessionKey, paths);
-      if (!marker || !sessionReviewDue(marker, this.#now(), this.#idleMs())) return;
-    }
     // A review in progress (it died with its gateway, or its decision failed) resumes with its own turns;
     // otherwise this review reads every unreviewed turn (the slice may leave the newest for later).
     const resumed = Boolean(marker.inProgress);
@@ -265,18 +282,51 @@ export class SessionReviewQueue {
     const owner = slice.messages.filter((message) => message.role === "owner");
     // The turns this review takes out of the marker when it finishes: those it read, and those with nothing to read.
     const readIds = [...slice.turnsRead, ...slice.missing].map((turn) => turn.userId);
-    const sliceCounts = { turns: marker.turns.length, read: slice.turnsRead.length, missing: slice.missing.length, leftForLater: slice.leftForLater, over_bound: slice.overBound, droppedUnreviewed: marker.droppedUnreviewed ?? 0, droppedAfterOff: stale.length, resumed };
+    const sliceCounts = { turns: marker.turns.length, read: slice.turnsRead.length, missing: slice.missing.length, leftForLater: slice.leftForLater, over_bound: slice.overBound, droppedUnreviewed: marker.droppedUnreviewed ?? 0, resumed };
     if (owner.length === 0) {
       // The messages are gone or empty: nothing to review; those turns leave the marker.
-      finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()));
+      finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()), slice.later.map((turn) => turn.userId));
       this.#record(marker, "nothing_to_read", { slice: sliceCounts });
       return;
     }
     const progress = beginSessionReview(sessionKey, slice.turnsRead.map((turn) => turn.userId), paths, new Date(this.#now()));
     if (!progress) return;
     const reviewId = progress.reviewId;
-    const learned = learnedMemoriesOfConversation({ config, paths, sessionKey });
-    const learnedIds = learned.slice(0, SESSION_REVIEW_MAX_LEARNED_IDS).map((item) => item.id);
+    // Anything that throws from here on fails this attempt, and counts toward the cap of 3.
+    try {
+      await this.#reviewBegun({ sessionKey, config, decisionModel, paths, marker, slice, owner, readIds, sliceCounts, progress });
+    } catch (error) {
+      const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
+      let attempt = { gaveUp: false, attempts: 0 };
+      try {
+        attempt = failSessionReviewAttempt(sessionKey, reviewId, paths, new Date(this.#now()));
+      } catch {
+        // The marker can't be written either: the review stays in progress as it was, and resumes.
+      }
+      console.warn(`[mindstone] the session review failed after it began (${message})${attempt.gaveUp ? `; this review's turns are dropped after ${attempt.attempts} failures` : ""}`);
+      this.#record(marker, "failed", { reviewId, error: message, attempts: attempt.attempts, gaveUp: attempt.gaveUp, slice: sliceCounts });
+    }
+  }
+
+  async #reviewBegun(ctx: {
+    sessionKey: string;
+    config: MindStoneConfig | undefined;
+    decisionModel: string;
+    paths: MindStoneRuntimePaths | undefined;
+    marker: SessionReviewMarker;
+    slice: ReturnType<typeof buildSessionReviewSlice>;
+    owner: ReturnType<typeof buildSessionReviewSlice>["messages"];
+    readIds: string[];
+    sliceCounts: Record<string, unknown>;
+    progress: NonNullable<ReturnType<typeof beginSessionReview>>;
+  }): Promise<void> {
+    const { sessionKey, config, decisionModel, paths, marker, slice, owner, readIds, sliceCounts, progress } = ctx;
+    const reviewId = progress.reviewId;
+    const noteDone = this.#deps.noteDone ?? noteSessionReviewDone;
+    const carryOverIds = slice.later.map((turn) => turn.userId);
+    // In memory and undone: an undone memory's sources count as already learned, so an undo sticks.
+    const learned = learnedMemoriesOfConversation({ config, paths, sessionKey, includeUndone: true });
+    const learnedIds = learned.filter((item) => !item.undone).slice(0, SESSION_REVIEW_MAX_LEARNED_IDS).map((item) => item.id);
     const memoryIds = [...new Set([...learnedIds, ...slice.messages.flatMap((message) => message.recalled ?? [])])];
     const sliceEntryIds = slice.messages.map((message) => message.id);
     const started = this.#now();
@@ -307,7 +357,7 @@ export class SessionReviewQueue {
       this.#failures = 0;
       console.warn(`[mindstone] the session review's decision was invalid (${parsed.error}); nothing was kept from it`);
       // Read, and nothing came of it: the turns leave the marker (they stay in the transcript, recallable).
-      finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()));
+      finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()), carryOverIds);
       this.#record(marker, "invalid", { reviewId, ...decisionCall, error: parsed.error, slice: sliceCounts, sliceEntryIds });
       return;
     }
@@ -343,7 +393,7 @@ export class SessionReviewQueue {
       if (finished) return;
       finished = true;
       if (lessonCounts.written) this.#deps.indexWritten(config);
-      finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()));
+      finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()), carryOverIds);
       this.#record(marker!, outcome, {
         reviewId,
         ...decisionCall,
@@ -360,6 +410,8 @@ export class SessionReviewQueue {
         ...extra,
       });
     };
+    // The marker gone (turning the review or learning off forgets it): the review stops and writes nothing more.
+    const forgotten = () => readSessionReviewMarker(sessionKey, paths)?.inProgress?.reviewId !== reviewId;
     // Sources taken back by an edit since the review started are dropped (the marker remembers them).
     const live = (ids: readonly string[]) => {
       const retracted = new Set(readSessionReviewMarker(sessionKey, paths)?.retracted ?? []);
@@ -393,6 +445,7 @@ export class SessionReviewQueue {
         continue;
       }
       const now = this.#stillOn();
+      if (forgotten()) return this.#stopForgotten(marker, reviewId, lessonCounts, skillCounts);
       if (!now.on) {
         lessonCounts.turnedOff += 1;
         continue;
@@ -414,7 +467,9 @@ export class SessionReviewQueue {
         lessonCounts.deduped += 1;
         continue;
       }
-      // Checked again after the writer answered: an edit may have taken a source back meanwhile.
+      // Checked again after the writer answered: the review may have been forgotten, or an edit may have taken a
+      // source back meanwhile.
+      if (forgotten()) return this.#stopForgotten(marker, reviewId, lessonCounts, skillCounts);
       const stillSources = live(sources);
       if (!stillSources.length) {
         lessonCounts.retracted += 1;
@@ -435,7 +490,7 @@ export class SessionReviewQueue {
           writerModel: written.model,
           source: "session_review",
         });
-        noteSessionReviewDone(sessionKey, reviewId, { kind: "lesson", id: saved.id, sourceIds: stillSources }, paths);
+        noteDone(sessionKey, reviewId, { kind: "lesson", id: saved.id, sourceIds: stillSources }, paths);
         existingTexts.add(text);
         for (const id of stillSources) learnedSources.add(id);
         lessons.push({ id: saved.id, importance: lesson.importance, source_message_ids: stillSources });
@@ -453,6 +508,7 @@ export class SessionReviewQueue {
         continue;
       }
       const now = this.#stillOn();
+      if (forgotten()) return this.#stopForgotten(marker, reviewId, lessonCounts, skillCounts);
       if (!now.on) {
         skillCounts.turnedOff += 1;
         continue;
@@ -489,9 +545,15 @@ export class SessionReviewQueue {
         skillCounts.clash += 1;
         continue;
       }
+      if (forgotten()) return this.#stopForgotten(marker, reviewId, lessonCounts, skillCounts);
       const stillSources = live(sources);
       if (!stillSources.length) {
         skillCounts.retracted += 1;
+        continue;
+      }
+      // A card this review already made (its `done` entry may have been lost to a failed write) is not made again.
+      if (store.pending().some((action) => action.sessionReview?.reviewId === reviewId && action.sessionReview.sourceMessageIds.some((id) => stillSources.includes(id)))) {
+        skillCounts.resumedDone += 1;
         continue;
       }
       const card = store.propose({
@@ -505,7 +567,7 @@ export class SessionReviewQueue {
         skill,
         sessionReview: { reviewId, sourceMessageIds: stillSources },
       });
-      noteSessionReviewDone(sessionKey, reviewId, { kind: "card", id: card.id, sourceIds: stillSources }, paths);
+      noteDone(sessionKey, reviewId, { kind: "card", id: card.id, sourceIds: stillSources }, paths);
       skillIdeas.push({ approvalId: card.id, kind: idea.kind, source_message_ids: stillSources });
       skillCounts.carded += 1;
       try {

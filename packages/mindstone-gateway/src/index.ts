@@ -204,7 +204,6 @@ import {
   workingNoteFile,
   SESSION_REVIEW_SWEEP_MS,
   readSessionReviewMarker,
-  noteSessionReviewSetting,
   sessionReviewFile,
   recordSessionReviewTurn,
   retractSessionReviewTurns,
@@ -1641,6 +1640,11 @@ const sessionReview = new SessionReviewQueue({
   indexWritten: (config) => indexMemoryNow(config),
   // The config as it is now: learning or the review turned off since makes no call.
   liveConfig: () => loadGatewayConfig().config,
+  // Only a config that loaded without error, explicitly off, forgets pending reviews.
+  liveConfigState: () => {
+    const loaded = loadGatewayConfig();
+    return { config: loaded.config, readable: loaded.exists && !loaded.error && loaded.config !== undefined };
+  },
   approvals: () => new ApprovalStore(),
   skillExists: (config, id) => existsSync(join(skillsDirFromConfig(config, runtimePathsFromEnv()), id, "skill.json")) || builtinMindStoneSkills().some((builtin) => builtin.artifact.id === id),
 });
@@ -2914,7 +2918,8 @@ async function runConfiguredRouteUncounted(input: {
       // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
       // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
       // The edited message itself is read like any other (learning still skips it). Retraction sends nothing,
-      // so it runs whatever the note's setting, on a conversation that has a note (#317 PR 3 review).
+      // so it runs whatever the note's setting, on a conversation that has a note (#317 PR 3 review). A
+      // conversation with no note file has nothing pending to retract.
       let movedToThisTurn = false;
       if (signals.rewound && userEntry && existsSync(workingNoteFile(input.sessionKey))) {
         try {
@@ -2962,16 +2967,14 @@ async function runConfiguredRouteUncounted(input: {
       }
       // The session-end review (#317 phase 2, PR 3): the same gate decides which turns it may read. An edit
       // or a regenerate takes its taken-back turns out of the conversation's marker, whatever the review's
-      // setting (it sends nothing); a trusted turn goes in while the review is on. Whether it is on is noted,
-      // so turns recorded before it was turned off are never reviewed. Fails open: nothing here touches the reply.
+      // setting (it sends nothing); a trusted turn goes in while the review is on. Fails open: nothing here
+      // touches the reply.
       try {
         if (signals.rewound && userEntry && existsSync(sessionReviewFile(input.sessionKey))) {
           const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readSessionReviewMarker(input.sessionKey)?.retracted, ownerWordsOnly: false });
           retractSessionReviewTurns(input.sessionKey, [...change.retracted, ...(change.moved?.from ?? [])]);
         }
-        const reviewOn = sessionReviewSettings(input.config).on;
-        noteSessionReviewSetting(reviewOn);
-        if (reviewOn) {
+        if (sessionReviewSettings(input.config).on) {
           if (userEntry && trustedOwnerMessage) {
             recordSessionReviewTurn(input.sessionKey, {
               userId: userEntry.id,

@@ -91,6 +91,8 @@ export type SessionReviewTurn = {
   /** Ids of the memories recall put in that turn's prompt (at most SESSION_REVIEW_MAX_LEARNED_IDS). */
   recalled?: string[];
   at: string;
+  /** Left over by a review whose slice was full: due once idle, without the 4-turn minimum. */
+  carryOver?: boolean;
 };
 
 /** What a review in progress has already written: a lesson (its memory id) or a skill idea's card (its approval id), and the owner messages it cites. */
@@ -187,7 +189,7 @@ function readMarkerFile(file: string, sessionKey?: string): MarkerRead {
       ...(raw.source && typeof raw.source === "object" ? { source: raw.source as TranscriptEntry["source"] } : {}),
       ...(typeof raw.chatModel === "string" ? { chatModel: raw.chatModel } : {}),
       lastEligibleAt: raw.lastEligibleAt,
-      turns: Array.isArray(raw.turns) ? raw.turns.filter(isTurn).map((turn) => ({ userId: turn.userId, replyId: turn.replyId, at: turn.at, ...(strings(turn.recalled).length ? { recalled: strings(turn.recalled).slice(0, SESSION_REVIEW_MAX_LEARNED_IDS) } : {}) })) : [],
+      turns: Array.isArray(raw.turns) ? raw.turns.filter(isTurn).map((turn) => ({ userId: turn.userId, replyId: turn.replyId, at: turn.at, ...(strings(turn.recalled).length ? { recalled: strings(turn.recalled).slice(0, SESSION_REVIEW_MAX_LEARNED_IDS) } : {}), ...(turn.carryOver === true ? { carryOver: true } : {}) })) : [],
       ...(typeof raw.lastReviewAt === "string" ? { lastReviewAt: raw.lastReviewAt } : {}),
       ...(inProgress ? { inProgress } : {}),
       ...(typeof raw.droppedUnreviewed === "number" && raw.droppedUnreviewed > 0 ? { droppedUnreviewed: Math.floor(raw.droppedUnreviewed) } : {}),
@@ -213,6 +215,14 @@ export function readSessionReviewMarker(sessionKey: string, paths?: MindStoneRun
   return undefined;
 }
 
+function deleteMarker(sessionKey: string, paths?: MindStoneRuntimePaths): void {
+  try {
+    unlinkSync(sessionReviewFile(sessionKey, paths));
+  } catch {
+    // Already gone.
+  }
+}
+
 /** Written whole then renamed into place, 0600 in a 0700 folder. */
 export function writeSessionReviewMarker(marker: SessionReviewMarker, paths?: MindStoneRuntimePaths): void {
   const file = sessionReviewFile(marker.sessionKey, paths);
@@ -222,46 +232,40 @@ export function writeSessionReviewMarker(marker: SessionReviewMarker, paths?: Mi
   renameSync(temp, file);
 }
 
-// --- Consent: turns recorded before the review was turned off are never reviewed after it is turned back on.
+// --- Turning it off forgets: an explicit off deletes every marker.
 
-function offFile(paths?: MindStoneRuntimePaths): string {
-  return join(sessionReviewDir(paths ?? runtimePathsFromEnv()), "off.json");
-}
-
-type OffState = { offSince?: string; lastOffAt?: string };
-
-function readOff(paths?: MindStoneRuntimePaths): OffState {
-  try {
-    const raw = JSON.parse(readFileSync(offFile(paths), "utf-8")) as Record<string, unknown>;
-    return { ...(typeof raw.offSince === "string" ? { offSince: raw.offSince } : {}), ...(typeof raw.lastOffAt === "string" ? { lastOffAt: raw.lastOffAt } : {}) };
-  } catch {
-    return {};
-  }
+/**
+ * Whether the config turns the review off on purpose: `memory.sessionReview.enabled` or
+ * `memory.learning.enabled` is explicitly false. A missing decision model or memory files being off is not
+ * this: the review merely can't run, and pending reviews are kept.
+ */
+export function sessionReviewExplicitlyOff(config: MindStoneConfig | undefined): boolean {
+  return config?.memory?.sessionReview?.enabled === false || config?.memory?.learning?.enabled === false;
 }
 
 /**
- * Records whether the review is on, as the gateway sees it (each sweep, each eligible turn). Off, the first
- * time: the time is kept. On again: that time becomes `lastOffAt`, and a review drops every turn recorded
- * before it (they were recorded under a consent that was withdrawn). Writes only on a change.
+ * Turning the review or learning off forgets every pending review: every marker, a review in progress
+ * included, is deleted. The caller does this only for a config that loaded without error and is explicitly
+ * off (sessionReviewExplicitlyOff); a config that can't be read changes nothing. Returns how many were deleted.
  */
-export function noteSessionReviewSetting(on: boolean, paths?: MindStoneRuntimePaths, now: Date = new Date()): void {
-  const state = readOff(paths);
-  let next: OffState | undefined;
-  if (!on && !state.offSince) next = { ...state, offSince: now.toISOString() };
-  else if (on && state.offSince) next = { lastOffAt: state.offSince };
-  if (!next) return;
-  const file = offFile(paths);
-  mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(next)}\n`, { encoding: "utf-8", mode: 0o600, flag: "wx" });
-  renameSync(temp, file);
-}
-
-/** When the review was last turned off (and since turned on), or undefined. */
-export function sessionReviewLastOffAt(paths?: MindStoneRuntimePaths): number | undefined {
-  const state = readOff(paths);
-  const at = Date.parse(state.lastOffAt ?? "");
-  return Number.isFinite(at) ? at : undefined;
+export function clearSessionReviewMarkers(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): number {
+  const dir = sessionReviewDir(paths);
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir).filter((name) => /^[0-9a-f]{64}\.json$/.test(name));
+  } catch {
+    return 0;
+  }
+  let deleted = 0;
+  for (const name of names) {
+    try {
+      unlinkSync(join(dir, name));
+      deleted += 1;
+    } catch {
+      // Already gone.
+    }
+  }
+  return deleted;
 }
 
 /**
@@ -318,24 +322,41 @@ export function retractSessionReviewTurns(sessionKey: string, ids: readonly stri
   const turns = before.turns.filter((turn) => !gone.has(turn.userId));
   const fresh = ids.filter((id) => !(before.retracted ?? []).includes(id));
   if (turns.length === before.turns.length && !fresh.length) return { removed: 0 };
+  if (turns.length === 0 && !before.inProgress) {
+    // Nothing left to review and nothing in progress: the marker goes.
+    deleteMarker(sessionKey, paths);
+    return { removed: before.turns.length };
+  }
   const retracted = [...(before.retracted ?? []), ...fresh].slice(-SESSION_REVIEW_RETRACTED_MAX);
   writeSessionReviewMarker({ ...before, turns, ...(retracted.length ? { retracted } : {}) }, paths);
   return { removed: before.turns.length - turns.length };
 }
 
+/** A marker below the minimum with no new turn for this long is deleted by the sweep. */
+export const SESSION_REVIEW_STALE_MS = 7 * 24 * 3600_000;
+
 /**
  * Due: a review in progress that started SESSION_REVIEW_RESUME_MS ago (it died with its gateway, or its
- * decision call failed and it waits to try again); else at least SESSION_REVIEW_MIN_OWNER_MESSAGES
- * unreviewed turns, idle SESSION_REVIEW_IDLE_MS since the last one.
+ * decision call failed and it waits to try again), or whose start time is unreadable or in the future (a
+ * clock change: better resumed than stuck); else, once idle SESSION_REVIEW_IDLE_MS since the last turn, at
+ * least SESSION_REVIEW_MIN_OWNER_MESSAGES unreviewed turns, or any turn a full slice left over (carryOver).
  */
 export function sessionReviewDue(marker: Pick<SessionReviewMarker, "turns" | "lastEligibleAt" | "inProgress">, nowMs: number, idleMs: number = SESSION_REVIEW_IDLE_MS): boolean {
   if (marker.inProgress) {
     const started = Date.parse(marker.inProgress.startedAt);
-    return Number.isFinite(started) && nowMs - started >= SESSION_REVIEW_RESUME_MS;
+    return !Number.isFinite(started) || started > nowMs || nowMs - started >= SESSION_REVIEW_RESUME_MS;
   }
-  if (marker.turns.length < SESSION_REVIEW_MIN_OWNER_MESSAGES) return false;
+  if (marker.turns.length === 0) return false;
+  if (marker.turns.length < SESSION_REVIEW_MIN_OWNER_MESSAGES && !marker.turns.some((turn) => turn.carryOver)) return false;
   const last = Date.parse(marker.lastEligibleAt);
   return Number.isFinite(last) && nowMs - last >= idleMs;
+}
+
+/** Below the minimum, nothing carried over, nothing in progress, and no new turn for SESSION_REVIEW_STALE_MS. */
+export function sessionReviewStale(marker: Pick<SessionReviewMarker, "turns" | "lastEligibleAt" | "inProgress">, nowMs: number): boolean {
+  if (marker.inProgress || marker.turns.some((turn) => turn.carryOver) || marker.turns.length >= SESSION_REVIEW_MIN_OWNER_MESSAGES) return false;
+  const last = Date.parse(marker.lastEligibleAt);
+  return Number.isFinite(last) && nowMs - last >= SESSION_REVIEW_STALE_MS;
 }
 
 /**
@@ -344,14 +365,15 @@ export function sessionReviewDue(marker: Pick<SessionReviewMarker, "turns" | "la
  * A marker written more recently than the shorter of the idle time and the resume time can't be due, so it
  * is skipped by its modification time without being read and isn't counted. The rest are read in file-name
  * order starting after `cursor`, wrapping around, at most `maxFiles` per sweep; `next` is the last name read
- * when the cap stopped the sweep, so every marker is read within a few sweeps however many there are.
+ * when the cap stopped the sweep, so every marker is read within a few sweeps however many there are. A
+ * marker read that is under the minimum and has had no new turn for SESSION_REVIEW_STALE_MS is deleted.
  */
 export function dueSessionReviews(
   paths: MindStoneRuntimePaths = runtimePathsFromEnv(),
   nowMs: number = Date.now(),
   idleMs: number = SESSION_REVIEW_IDLE_MS,
   options: { cursor?: string; maxFiles?: number } = {},
-): { keys: string[]; next?: string } {
+): { keys: string[]; deleted?: number; next?: string } {
   const dir = sessionReviewDir(paths);
   const maxFiles = options.maxFiles ?? SESSION_REVIEW_SWEEP_MAX_FILES;
   const youngest = nowMs - Math.min(idleMs, SESSION_REVIEW_RESUME_MS);
@@ -364,12 +386,15 @@ export function dueSessionReviews(
   const start = options.cursor ? names.findIndex((name) => name > options.cursor!) : 0;
   const ordered = start <= 0 ? names : [...names.slice(start), ...names.slice(0, start)];
   const due: Array<{ key: string; at: number }> = [];
+  let deleted = 0;
   let read = 0;
   let next: string | undefined;
   for (const name of ordered) {
     const file = join(dir, name);
     try {
-      if (statSync(file).mtimeMs > youngest) continue;
+      // Modified too recently to be due. A modification time in the future (a clock change) is read anyway.
+      const mtime = statSync(file).mtimeMs;
+      if (mtime > youngest && mtime <= nowMs) continue;
     } catch {
       continue;
     }
@@ -384,11 +409,16 @@ export function dueSessionReviews(
       // The file must be the one its key names (a copied or renamed file is not reviewed).
       if (sessionReviewFile(marker.marker.sessionKey, paths) !== file) continue;
       if (sessionReviewDue(marker.marker, nowMs, idleMs)) due.push({ key: marker.marker.sessionKey, at: Date.parse(marker.marker.lastEligibleAt) });
+      else if (sessionReviewStale(marker.marker, nowMs)) {
+        // Under the minimum and quiet for 7 days: it will never be due, so it goes.
+        unlinkSync(file);
+        deleted += 1;
+      }
     } catch {
       // Skipped this sweep.
     }
   }
-  return { keys: due.sort((a, b) => a.at - b.at).map((item) => item.key), ...(next ? { next } : {}) };
+  return { keys: due.sort((a, b) => a.at - b.at).map((item) => item.key), deleted, ...(next ? { next } : {}) };
 }
 
 /**
@@ -415,30 +445,30 @@ export function noteSessionReviewDone(sessionKey: string, reviewId: string, done
 
 /**
  * A review finished (whatever it found): the turns it read leave the marker (a turn recorded while it ran
- * stays), the review in progress is cleared, the last review time is set. A marker left with no turns is
- * deleted.
+ * stays), the review in progress is cleared, the last review time is set. Turns a full slice left over
+ * (`carryOverIds`) are marked carryOver, so they are due once idle without the minimum. A marker left with
+ * no turns is deleted.
  */
-export function finishSessionReview(sessionKey: string, readUserIds: readonly string[], paths?: MindStoneRuntimePaths, now: Date = new Date()): void {
+export function finishSessionReview(sessionKey: string, readUserIds: readonly string[], paths?: MindStoneRuntimePaths, now: Date = new Date(), carryOverIds: readonly string[] = []): void {
   const before = readSessionReviewMarker(sessionKey, paths);
   if (!before) return;
   const read = new Set(readUserIds);
+  const carry = new Set(carryOverIds);
   const { inProgress: _inProgress, droppedUnreviewed: _dropped, ...rest } = before;
-  const turns = before.turns.filter((turn) => !read.has(turn.userId));
+  const turns = before.turns.filter((turn) => !read.has(turn.userId)).map((turn) => (carry.has(turn.userId) ? { ...turn, carryOver: true } : turn));
   if (turns.length === 0) {
-    try {
-      unlinkSync(sessionReviewFile(sessionKey, paths));
-    } catch {
-      // Already gone.
-    }
+    deleteMarker(sessionKey, paths);
     return;
   }
   writeSessionReviewMarker({ ...rest, turns, lastReviewAt: now.toISOString() }, paths);
 }
 
 /**
- * A review's decision call failed: the review stays in progress for the next sweep after the pause (its
- * start time is moved back so it is due at once). After SESSION_REVIEW_MAX_ATTEMPTS failures of this review
- * its turns are dropped (no endless retry); turns recorded since are not this review's and stay.
+ * A review failed (its decision call, or anything else after it began): it stays in progress, and its start
+ * time is moved back so sessionReviewDue counts it due. The sweep still waits for the queue's pause to end,
+ * and skips the marker until its file is SESSION_REVIEW_RESUME_MS old (this write renews it), so the next
+ * try comes about 20 minutes later. After SESSION_REVIEW_MAX_ATTEMPTS failures of this review its turns are
+ * dropped (no endless retry); turns recorded since are not this review's and stay.
  */
 export function failSessionReviewAttempt(sessionKey: string, reviewId: string, paths?: MindStoneRuntimePaths, now: Date = new Date()): { gaveUp: boolean; attempts: number } {
   const before = readSessionReviewMarker(sessionKey, paths);
@@ -492,8 +522,9 @@ export type SessionReviewSlice = {
   turnsRead: SessionReviewTurn[];
   /** Turns whose owner message is gone or empty (read, and nothing to read). */
   missing: SessionReviewTurn[];
-  /** Turns past SESSION_REVIEW_MAX_MESSAGES: not read, left for the next review. */
+  /** Turns past SESSION_REVIEW_MAX_MESSAGES: not read, left for the next review (marked carryOver). */
   leftForLater: number;
+  later: SessionReviewTurn[];
   /** Messages whose text was cut to fit (SESSION_REVIEW_MESSAGE_MAX_CHARS or the budget). */
   overBound: number;
 };
@@ -510,8 +541,8 @@ export function buildSessionReviewSlice(turns: readonly SessionReviewTurn[], ent
   const picked: Array<{ turn: SessionReviewTurn; owner: string; reply?: { id: string; text: string } }> = [];
   const missing: SessionReviewTurn[] = [];
   let count = 0;
-  let leftForLater = 0;
-  for (const turn of turns) {
+  let later: SessionReviewTurn[] = [];
+  for (const [index, turn] of turns.entries()) {
     const user = byId.get(turn.userId);
     if (!user || user.role !== "user" || typeof user.text !== "string" || !user.text.trim()) {
       missing.push(turn);
@@ -521,8 +552,9 @@ export function buildSessionReviewSlice(turns: readonly SessionReviewTurn[], ent
     const reply = replyEntry && replyEntry.role === "assistant" && typeof replyEntry.text === "string" && replyEntry.text.trim() ? { id: replyEntry.id, text: replyEntry.text } : undefined;
     const size = reply ? 2 : 1;
     if (count + size > SESSION_REVIEW_MAX_MESSAGES) {
-      leftForLater += 1;
-      continue;
+      // Full: this turn and every later one wait for the next review, so what is read stays contiguous.
+      later = turns.slice(index);
+      break;
     }
     picked.push({ turn, owner: user.text, ...(reply ? { reply } : {}) });
     count += size;
@@ -546,7 +578,7 @@ export function buildSessionReviewSlice(turns: readonly SessionReviewTurn[], ent
       messages.push({ id: p.reply.id, role: "assistant", text: reply.text, ...(p.turn.recalled?.length ? { recalled: p.turn.recalled } : {}) });
     }
   });
-  return { messages, turnsRead: picked.map((p) => p.turn), missing, leftForLater, overBound };
+  return { messages, turnsRead: picked.map((p) => p.turn), missing, leftForLater: later.length, later, overBound };
 }
 
 export const SESSION_REVIEW_SCHEMA = {
@@ -895,11 +927,13 @@ export const SESSION_REVIEW_CARD_EXCERPT_MAX = 200;
  */
 export function sessionReviewSkillSummary(skill: { id: string; label: string }, source: { ownerMessageIds: readonly string[]; excerpt?: string }): string {
   const excerpt = source.excerpt ? sessionReviewCardExcerpt(source.excerpt) : "";
-  return `skill idea from the session review (owner message ${source.ownerMessageIds.join(", ")}): install skill ${skill.id}: ${skill.label}${excerpt ? `. The owner wrote: "${excerpt}"` : ""}`;
+  return `skill idea from the session review (owner message ${source.ownerMessageIds.join(", ")}): install skill ${skill.id}: ${skill.label}${excerpt ? `. Excerpt of the owner's message (may quote others): "${excerpt}"` : ""}`;
 }
 
 /** One line, masked, at most SESSION_REVIEW_CARD_EXCERPT_MAX characters. */
 export function sessionReviewCardExcerpt(text: string): string {
   const line = redactSecrets(text).replace(/[\r\n\u2028\u2029\t]+/g, " ").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
-  return line.length > SESSION_REVIEW_CARD_EXCERPT_MAX ? `${line.slice(0, SESSION_REVIEW_CARD_EXCERPT_MAX - 3).trimEnd()}...` : line;
+  // Cut by code point, so a surrogate pair (an emoji) is never split in half.
+  const points = Array.from(line);
+  return points.length > SESSION_REVIEW_CARD_EXCERPT_MAX ? `${points.slice(0, SESSION_REVIEW_CARD_EXCERPT_MAX - 3).join("").trimEnd()}...` : line;
 }
