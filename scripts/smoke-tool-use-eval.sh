@@ -34,7 +34,7 @@ npm run build:mindstone >/dev/null
 
 # The scorer and the set checks on their own.
 node --input-type=module <<'JS' || fail "the scorer"
-import { aggregate, scoreCase, validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
+import { aggregate, cannedResultFor, scoreCase, validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
 import { offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
 const bad = [];
 const MEM = ["mindstone_memory_search", "mindstone_memory_read"];
@@ -83,6 +83,29 @@ invalid("a bad prior turn", (set) => { set.cases[0].priorTurns = [{ role: "syste
 invalid("a prior turn with no reply", (set) => { set.cases[0].priorTurns = [{ role: "user", content: "x" }]; });
 invalid("prior turns out of order", (set) => { set.cases[0].priorTurns = [{ role: "assistant", content: "x" }, { role: "user", content: "y" }]; });
 invalid("a pass bar above 1", (set) => { set.passBar = 2; });
+invalid("a canned list with a bad regular expression", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [{ when: "(", result: "x" }] }; });
+invalid("a canned list entry with an unknown field", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [{ if: "a", result: "x" }] }; });
+invalid("a canned list entry with no result", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [{ when: "a" }] }; });
+invalid("an empty canned list", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [] }; });
+invalid("a canned result that is a number", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: 3 }; });
+invalid("maxRounds 13", (set) => { set.cases[0].maxRounds = 13; });
+invalid("maxRounds 0", (set) => { set.cases[0].maxRounds = 0; });
+{
+  const ok = structuredClone(base);
+  ok.cases[0].cannedResults = { mindstone_memory_search: [{ when: "a", after: "mindstone_memory_read", result: "x" }, { result: "y" }] };
+  ok.cases[0].maxRounds = 12;
+  if (validateEvalSet(ok).length) bad.push("a canned list and maxRounds 12 are refused: " + validateEvalSet(ok).join("; "));
+}
+// Choosing a canned result.
+const list = [{ when: "npm test", after: "edit", result: "PASS-AFTER" }, { when: "npm test", result: "FAIL-BEFORE" }, { when: "\\bls\\b", result: "LISTING" }];
+const pick = (args, before) => cannedResultFor(list, JSON.stringify(args), new Set(before));
+if (pick({ command: "npm test" }, []) !== "FAIL-BEFORE") bad.push("the first matching entry is not chosen");
+if (pick({ command: "npm test" }, ["edit"]) !== "PASS-AFTER") bad.push("an after entry isn't chosen once its tool was called");
+if (pick({ command: "NPM TEST" }, []) !== "FAIL-BEFORE") bad.push("when is not case-insensitive");
+if (pick({ command: "ls -la" }, []) !== "LISTING") bad.push("a later entry is not reached");
+if (pick({ command: "pwd" }, []) !== undefined) bad.push("no match should fall back to the neutral default");
+if (cannedResultFor([...list, { result: "DEFAULT" }], JSON.stringify({ command: "pwd" })) !== "DEFAULT") bad.push("an entry with neither condition is not the default");
+if (cannedResultFor("TEXT", "{}") !== "TEXT") bad.push("plain text is not answered as it is");
 // Tool sets the gateway can't give an owner's turn are refused before a turn runs.
 for (const [tools, why] of [[["mindstone_memory_search"], "one memory tool"], [["delegate", "read"], "delegate without memory"], [["grep", ...MEM], "grep, which MindStone never switches on"], [["mcp_x_y", ...MEM], "an MCP tool"]]) {
   if (!turnConfig(tools).error) bad.push("the harness accepts " + why);
@@ -132,20 +155,20 @@ for (const c of set.cases) {
   else if (got.status !== want) bad.push(c.id + ": " + got.status + ", expected " + want + (got.error ? " (" + got.error + ")" : ""));
 }
 const s = run.summary;
-if (s.total !== 15 || s.passed !== 8 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
+if (s.total !== 17 || s.passed !== 10 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
 const row = (name) => s.tools.find((r) => r.tool === name) ?? {};
 const counts = (name) => { const r = row(name); return [r.tp, r.fp, r.fn, r.allowedExtra].join(","); };
 // By hand: search is expected in exact-call, under-call, wrong-tool, allowed-extra and over-call-extra
 // (the alternative case matched its read-only alternative), called in four cases, one of which
 // (over-call-none) expected nothing. The case the model refused is in no count.
-const expected = { mindstone_memory_search: "3,1,2,0", mindstone_memory_read: "2,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
+const expected = { mindstone_memory_search: "5,1,2,0", mindstone_memory_read: "4,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
 for (const [name, want] of Object.entries(expected)) if (counts(name) !== want) bad.push(name + " tp,fp,fn,allowed: " + counts(name) + ", expected " + want);
-if (row("mindstone_memory_search").precision !== 0.75 || row("mindstone_memory_search").recall !== 0.6) bad.push("memory search precision/recall: " + JSON.stringify(row("mindstone_memory_search")));
-if (s.precision !== 7 / 11 || s.recall !== 7 / 9) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
+if (row("mindstone_memory_search").precision !== 5 / 6 || row("mindstone_memory_search").recall !== 5 / 7) bad.push("memory search precision/recall: " + JSON.stringify(row("mindstone_memory_search")));
+if (s.precision !== 11 / 15 || s.recall !== 11 / 13) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
 const text = fs.readFileSync(out, "utf8");
 if (!/^FAIL  over-call-none: called mindstone_memory_search\(.*over-call mindstone_memory_search/m.test(text)) bad.push("the over-call line does not show the call and the over-call");
 if (!/^FAIL  under-call: called no calls; expected mindstone_memory_search; missed mindstone_memory_search/m.test(text)) bad.push("the under-call line does not show what was missed");
-if (!/^overall: 8\/15 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
+if (!/^overall: 10\/17 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
 if (!/^ERROR model-refuses: .*HTTP 400/m.test(text)) bad.push("the refused case does not say the model answered 400");
 if (run.results.find((r) => r.id === "slow-model-keepalive")?.finalText !== "SLOW-ANSWER") bad.push("the slow model's text did not arrive after the keepalive started");
 if (run.results.find((r) => r.id === "silent-after-call")?.finalText !== "(eval: no text after the tool calls)") bad.push("a turn with no text after its calls did not get the placeholder");
@@ -160,6 +183,14 @@ const prior = rows.filter((r) => r.trigger.includes("never run either"));
 if (!prior.some((r) => r.sentinels.includes("PRIOR-TURN-MARK") && r.sentinels.includes("PRIOR-REPLY-MARK"))) bad.push("the earlier exchange of a case (its message and the reply it gives) did not reach the model");
 if (rows.some((r) => r.trigger.includes("PRIOR-TURN-MARK"))) bad.push("an earlier exchange was sent to the model as a turn of its own: its reply is the case's, not the model's");
 if (!prior.some((r) => r.toolMessages.includes("CANNED-DELEGATE-RESULT"))) bad.push("the case's canned result is not what the model got back");
+// Canned results by call (#342 item 4): the first search gets the alpha entry, the read (no match) the neutral
+// default, the search after the read the "after" entry. And a case's maxRounds stops its turn.
+const seqRows = rows.filter((r) => r.trigger.startsWith("M-SEQ") && r.trigger.includes("SEQ alpha"));
+const lastSeq = seqRows.at(-1)?.toolMessages ?? [];
+if (JSON.stringify(lastSeq) !== JSON.stringify(["CANNED-ALPHA-FIRST", "The document is empty.", "CANNED-AFTER-READ"])) bad.push("canned results by call: " + JSON.stringify(lastSeq));
+const capped = run.results.find((r) => r.id === "case-max-rounds");
+if (capped?.finalText !== "(eval: stopped after 1 tool rounds)" || capped?.calls?.length !== 2 || capped.calls[1].unanswered !== true) bad.push("a case's maxRounds: " + JSON.stringify({ finalText: capped?.finalText, calls: capped?.calls }));
+if (rows.filter((r) => r.trigger.includes("ROUNDS one")).length !== 2) bad.push("the model was asked " + rows.filter((r) => r.trigger.includes("ROUNDS one")).length + " times in the maxRounds case, not 2");
 // The turn went through the gateway: its prompt has the when-to-use lines of exactly the case's tools.
 const section = (id) => run.results.find((r) => r.id === id)?.toolsSection ?? "";
 if (!section("sandbox-share").includes("- share_file: ") || !section("sandbox-share").includes("- bash: ") || section("sandbox-share").includes("- delegate: ")) bad.push("the sandbox case's prompt: " + section("sandbox-share"));

@@ -51,7 +51,7 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { aggregate, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from "./tool-use-eval-score.mjs";
+import { aggregate, cannedResultFor, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from "./tool-use-eval-score.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROVIDER = "evalmodel";
@@ -338,6 +338,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
         stop = open(res, parsed);
         let content = "";
         let usage;
+        // A case's own maxRounds (a longer job: probe, then act, then check) takes the place of --max-rounds.
+        const caseRounds = turn.case.maxRounds ?? maxRounds;
         const usedIds = new Set();
         for (let round = 0; ; round += 1) {
           const answer = await upstream("/chat/completions", { ...rest, messages, model, stream: false }, abort.signal);
@@ -347,19 +349,21 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           for (const call of calls) {
             const text = argumentText(call);
             // A call with no name is the model's mistake, and is scored as a call of "(unnamed)".
-            turn.calls.push({ round, name: String(call.function?.name ?? "") || "(unnamed)", arguments: text, argumentsValid: parsesAsObject(text), ...(round >= maxRounds ? { unanswered: true } : {}) });
+            turn.calls.push({ round, name: String(call.function?.name ?? "") || "(unnamed)", arguments: text, argumentsValid: parsesAsObject(text), ...(round >= caseRounds ? { unanswered: true } : {}) });
           }
           if (calls.length === 0) {
             content = textOf(message.content);
             break;
           }
-          if (round >= maxRounds) {
+          if (round >= caseRounds) {
             // These last calls are recorded and scored, but not answered.
             turn.stoppedAtRounds = true;
             content = textOf(message.content);
             break;
           }
           const ids = calls.map((call) => callId(call, usedIds));
+          // The tools called in earlier rounds (not this one: calls in one round run side by side).
+          const calledBefore = new Set(turn.calls.filter((entry) => entry.round < round).map((entry) => entry.name));
           // The model's message goes back with its reasoning (some servers require it on the next request,
           // and a thinking model needs it to carry on), and the calls in the shape the API takes. Other
           // fields a server answers with (refusal, annotations, audio) aren't all accepted in a request.
@@ -367,13 +371,13 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           messages.push({ role: "assistant", content: textOf(message.content) || null, ...reasoning, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
           calls.forEach((call, n) => {
             const name = String(call.function?.name ?? "");
-            const canned = turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
+            const canned = cannedResultFor(turn.case.cannedResults?.[name], argumentText(call), calledBefore) ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
             messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
           });
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
         // answer and fail; the calls are what is scored, so it gets a line of text.
-        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${maxRounds} tool rounds)` : "(eval: no text after the tool calls)";
+        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${caseRounds} tool rounds)` : "(eval: no text after the tool calls)";
         turn.finalText = content;
         stop();
         reply(res, parsed, content, usage);
