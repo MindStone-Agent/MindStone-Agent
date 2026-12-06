@@ -95,11 +95,32 @@ export async function annotateTodoCalls(calls) {
 /** The tool rounds a finalTodo case may take at least (#342 item 3): a plan of up to 20 steps, updated as it goes. */
 export const FINAL_TODO_ROUNDS = 12;
 
+/**
+ * A delegate call's answer is the gateway's own framing of the agent's reply (delegate.ts frameDelegateResult,
+ * with its check-the-claims note, #342 item 8), loaded from the built gateway before the recorder starts. The
+ * canned text (the case's or the default) is the agent's reply inside it.
+ */
+let frameDelegateReply = (_agent, text) => text;
+export async function loadDelegateFraming(root = ROOT) {
+  const { frameDelegateResult } = await import(join(root, "packages/mindstone-gateway/dist/delegate.js"));
+  frameDelegateReply = (agent, text) => frameDelegateResult(agent, text);
+  return frameDelegateReply;
+}
+function delegateAgentOf(argumentsText) {
+  try {
+    const parsed = JSON.parse(argumentsText);
+    return typeof parsed?.agent === "string" && parsed.agent ? parsed.agent : "helper";
+  } catch {
+    return "helper";
+  }
+}
+
 /** What a tool answers when the case gives no canned result: neutral, so it invites no further call. */
 export const DEFAULT_CANNED_RESULTS = Object.freeze({
   mindstone_memory_search: "No matching records.",
   mindstone_memory_read: "The document is empty.",
-  delegate: "The agent finished the task. Its reply: done.",
+  // The agent's own reply: framed as the product frames it (frameDelegateResult) before the model sees it.
+  delegate: "Done.",
   share_file: "[file](/files/eval/file) (the download link expires in 7 days)",
   read: "(empty file)",
   bash: "exit code 0 (no output)",
@@ -430,7 +451,9 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
             const canned = todo && !todo.saved
               ? `Not saved: ${todo.reason}.`
               : cannedResultFor(turn.case.cannedResults?.[name], argumentText(call), calledBefore) ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
-            messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
+            // delegate is an offered tool here (not an unknown name): its reply is framed as the gateway frames it.
+            const content = name === "delegate" ? frameDelegateReply(delegateAgentOf(argumentText(call)), canned) : canned;
+            messages.push({ role: "tool", tool_call_id: ids[n], content });
           });
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
@@ -601,6 +624,7 @@ async function main() {
     recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey, maxRounds: args.maxRounds, timeoutMs: args.timeoutMs, keepaliveMs, state });
     const recorderUrl = `http://127.0.0.1:${recorder.address().port}/v1`;
     const { upsertIsolatedProvider } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
+    await loadDelegateFraming();
     // The key the gateway sends the recorder is a placeholder: the real one, if any, stays in this process.
     const registered = upsertIsolatedProvider(agentDir, PROVIDER, { baseUrl: recorderUrl, api: "openai-completions", apiKey: "eval-recorder", models: [{ id: args.model }] }, { replace: true });
     if (!registered.wrote) throw Object.assign(new Error(`could not register the model: ${registered.error}`), { exitCode: 2 });
