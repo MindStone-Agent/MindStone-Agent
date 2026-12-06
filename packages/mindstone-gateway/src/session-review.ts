@@ -36,11 +36,15 @@ import {
   MAX_PENDING_COMPONENTS,
   SESSION_REVIEW_IDLE_MS,
   SESSION_REVIEW_MAX_LEARNED_IDS,
-  SESSION_REVIEW_MIN_OWNER_MESSAGES,
   SESSION_REVIEW_SCHEMA,
   SESSION_REVIEW_SYSTEM_PROMPT,
   SESSION_REVIEW_LESSON_WRITER_SYSTEM_PROMPT,
+  beginSessionReview,
   buildSessionReviewSlice,
+  noteSessionReviewDone,
+  noteSessionReviewSetting,
+  sessionReviewLastOffAt,
+  summaryText,
   cleanLearnedMemoryText,
   dueSessionReviews,
   failSessionReviewAttempt,
@@ -98,6 +102,8 @@ export type SessionReviewDeps = {
   now?: () => number;
   /** How long a conversation must be idle; SESSION_REVIEW_IDLE_MS unless a test sets it. */
   idleMs?: number;
+  /** The most markers one sweep reads; SESSION_REVIEW_SWEEP_MAX_FILES unless a test sets it. */
+  maxSweepFiles?: number;
 };
 
 type Outcome = "reviewed" | "invalid" | "failed" | "writer_failed" | "nothing_to_read";
@@ -113,6 +119,8 @@ export class SessionReviewQueue {
   #pausedUntil = 0;
   readonly #lastAnswered = new Map<string, number>();
   #timer: ReturnType<typeof setInterval> | undefined;
+  /** Where the next sweep starts reading markers (the last one a capped sweep read). */
+  #cursor: string | undefined;
 
   constructor(deps: SessionReviewDeps) {
     this.#deps = deps;
@@ -166,19 +174,32 @@ export class SessionReviewQueue {
     this.#timer = undefined;
   }
 
-  /** Queues every conversation due now. Never throws for one bad marker; returns how many were queued. */
+  /**
+   * Queues every conversation due now. Never throws for one bad marker; returns how many were queued.
+   * Notes whether the review is on (turns recorded before it was turned off are never reviewed), and keeps
+   * a cursor so a sweep capped at the file limit carries on where the last one stopped.
+   */
   sweep(): number {
     const config = this.#deps.liveConfig();
-    if (!sessionReviewSettings(config, this.#deps.paths?.()).on) return 0;
+    const paths = this.#deps.paths?.();
+    const on = sessionReviewSettings(config, paths).on;
+    try {
+      noteSessionReviewSetting(on, paths, new Date(this.#now()));
+    } catch (error) {
+      console.warn(`[mindstone] the session review's on/off record could not be written: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!on) return 0;
     if (this.#now() < this.#pausedUntil) return 0;
+    const found = dueSessionReviews(paths ?? undefined, this.#now(), this.#idleMs(), { cursor: this.#cursor, ...(this.#deps.maxSweepFiles ? { maxFiles: this.#deps.maxSweepFiles } : {}) });
+    this.#cursor = found.next;
     let queued = 0;
-    for (const sessionKey of dueSessionReviews(this.#deps.paths?.() ?? undefined, this.#now(), this.#idleMs())) {
+    for (const sessionKey of found.keys) {
       if (this.enqueue(sessionKey)) queued += 1;
     }
     return queued;
   }
 
-  /** Never throws and never waits. False when not queued (off, paused, already waiting, the queue full). */
+  /** Never throws and never waits. False when not queued (paused, already waiting, the queue full). */
   enqueue(sessionKey: string): boolean {
     if (this.#now() < this.#pausedUntil) return false;
     if (this.#queued.has(sessionKey)) return false;
@@ -225,19 +246,35 @@ export class SessionReviewQueue {
 
   async #review(sessionKey: string, config: MindStoneConfig | undefined, decisionModel: string): Promise<void> {
     const paths = this.#deps.paths?.();
-    const marker = readSessionReviewMarker(sessionKey, paths);
+    let marker = readSessionReviewMarker(sessionKey, paths);
     // Due when it was queued, and still (a turn since makes it wait for idle again).
     if (!marker || !sessionReviewDue(marker, this.#now(), this.#idleMs())) return;
-    const readIds = marker.turns.map((turn) => turn.userId);
-    const slice = buildSessionReviewSlice(marker.turns, this.#deps.readEntries(sessionKey));
+    // Consent: turns recorded before the review (or learning) was last turned off are not reviewed.
+    const offAt = sessionReviewLastOffAt(paths);
+    const stale = offAt === undefined ? [] : marker.turns.filter((turn) => Date.parse(turn.at) < offAt && !marker!.inProgress?.turnIds.includes(turn.userId));
+    if (stale.length) {
+      finishSessionReview(sessionKey, stale.map((turn) => turn.userId), paths, new Date(this.#now()));
+      marker = readSessionReviewMarker(sessionKey, paths);
+      if (!marker || !sessionReviewDue(marker, this.#now(), this.#idleMs())) return;
+    }
+    // A review in progress (it died with its gateway, or its decision failed) resumes with its own turns;
+    // otherwise this review reads every unreviewed turn (the slice may leave the newest for later).
+    const resumed = Boolean(marker.inProgress);
+    const candidates = marker.inProgress ? marker.turns.filter((turn) => marker!.inProgress!.turnIds.includes(turn.userId)) : marker.turns;
+    const slice = buildSessionReviewSlice(candidates, this.#deps.readEntries(sessionKey));
     const owner = slice.messages.filter((message) => message.role === "owner");
-    const sliceCounts = { turns: marker.turns.length, read: slice.turnsRead.length, droppedForBound: slice.droppedForBound, missing: slice.missing, droppedUnreviewed: marker.droppedUnreviewed ?? 0 };
-    if (owner.length < SESSION_REVIEW_MIN_OWNER_MESSAGES) {
-      // The messages are gone or empty: nothing to review; the turns leave the marker.
+    // The turns this review takes out of the marker when it finishes: those it read, and those with nothing to read.
+    const readIds = [...slice.turnsRead, ...slice.missing].map((turn) => turn.userId);
+    const sliceCounts = { turns: marker.turns.length, read: slice.turnsRead.length, missing: slice.missing.length, leftForLater: slice.leftForLater, over_bound: slice.overBound, droppedUnreviewed: marker.droppedUnreviewed ?? 0, droppedAfterOff: stale.length, resumed };
+    if (owner.length === 0) {
+      // The messages are gone or empty: nothing to review; those turns leave the marker.
       finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()));
       this.#record(marker, "nothing_to_read", { slice: sliceCounts });
       return;
     }
+    const progress = beginSessionReview(sessionKey, slice.turnsRead.map((turn) => turn.userId), paths, new Date(this.#now()));
+    if (!progress) return;
+    const reviewId = progress.reviewId;
     const learned = learnedMemoriesOfConversation({ config, paths, sessionKey });
     const learnedIds = learned.slice(0, SESSION_REVIEW_MAX_LEARNED_IDS).map((item) => item.id);
     const memoryIds = [...new Set([...learnedIds, ...slice.messages.flatMap((message) => message.recalled ?? [])])];
@@ -258,20 +295,20 @@ export class SessionReviewQueue {
       const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
       this.#lastAnswered.delete(decisionModel);
       const pause = this.#failed();
-      const attempt = failSessionReviewAttempt(sessionKey, readIds, paths, new Date(this.#now()));
-      console.warn(`[mindstone] the session review's decision model ${decisionModel} failed (${message}); reviews pause for ${Math.round(pause / 1000)} s${attempt.gaveUp ? `, and this conversation's ${readIds.length} turn(s) are dropped after ${attempt.attempts} failures` : ""}`);
-      this.#record(marker, "failed", { model: decisionModel, purpose: "session_review", durationMs: this.#now() - started, error: message, pausedForMs: pause, attempts: attempt.attempts, gaveUp: attempt.gaveUp, slice: sliceCounts });
+      const attempt = failSessionReviewAttempt(sessionKey, reviewId, paths, new Date(this.#now()));
+      console.warn(`[mindstone] the session review's decision model ${decisionModel} failed (${message}); reviews pause for ${Math.round(pause / 1000)} s${attempt.gaveUp ? `, and this review's ${progress.turnIds.length} turn(s) are dropped after ${attempt.attempts} failures` : ""}`);
+      this.#record(marker, "failed", { reviewId, model: decisionModel, purpose: "session_review", durationMs: this.#now() - started, error: message, pausedForMs: pause, attempts: attempt.attempts, gaveUp: attempt.gaveUp, slice: sliceCounts });
       return;
     }
     this.#lastAnswered.set(decisionModel, this.#now());
     const decisionCall: Usage & { repairs?: string[] } = { model: answer.model, purpose: "session_review", durationMs: this.#now() - started, usage: answer.usage, structured: answer.structured };
-    const parsed = parseSessionReviewDecision(answer.text, { ownerMessageIds: owner.map((message) => message.id), messageIds: sliceEntryIds, memoryIds });
+    const parsed = parseSessionReviewDecision(answer.text, { ownerMessageIds: owner.map((message) => message.id), replyIds: slice.messages.filter((message) => message.role === "assistant").map((message) => message.id), memoryIds });
     if (!parsed.ok) {
       this.#failures = 0;
       console.warn(`[mindstone] the session review's decision was invalid (${parsed.error}); nothing was kept from it`);
       // Read, and nothing came of it: the turns leave the marker (they stay in the transcript, recallable).
       finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()));
-      this.#record(marker, "invalid", { ...decisionCall, error: parsed.error, slice: sliceCounts, sliceEntryIds });
+      this.#record(marker, "invalid", { reviewId, ...decisionCall, error: parsed.error, slice: sliceCounts, sliceEntryIds });
       return;
     }
     if (parsed.repairs.length) {
@@ -285,15 +322,30 @@ export class SessionReviewQueue {
     // The reply each cited owner message got: the lesson's turn ids, as PR 1 records a turn's two.
     const replyOf = new Map(slice.turnsRead.map((turn) => [turn.userId, turn.replyId]));
     const writers: Usage[] = [];
-    const lessonCounts = { proposed: decision.lessons.length, written: 0, writerEmpty: 0, deduped: 0, retracted: 0, writeFailed: 0, refused: parsed.refused.lessons, turnedOff: 0 };
-    const skillCounts = { proposed: decision.skill_ideas.length, carded: 0, writerEmpty: 0, invalid: 0, clash: 0, capped: 0, retracted: 0, refused: parsed.refused.skillIdeas, turnedOff: 0 };
+    const lessonCounts = { proposed: decision.lessons.length, written: 0, writerEmpty: 0, already_learned: 0, deduped: 0, resumedDone: 0, retracted: 0, writeFailed: 0, refused: parsed.refused.lessons, turnedOff: 0 };
+    const skillCounts = { proposed: decision.skill_ideas.length, carded: 0, writerEmpty: 0, invalid: 0, clash: 0, capped: 0, resumedDone: 0, retracted: 0, refused: parsed.refused.skillIdeas, turnedOff: 0 };
     const lessons: Array<{ id: string; importance: number; source_message_ids: string[] }> = [];
     const skillIdeas: Array<{ approvalId: string; kind: string; source_message_ids: string[] }> = [];
     const existingTexts = new Set(learned.map((item) => item.text));
+    // Owner messages that are already the source of a memory learned from this conversation (by PR 1, an
+    // earlier review, or this one): a lesson citing only those is not written again. Checked in code.
+    const learnedSources = new Set(learned.flatMap((item) => item.sourceMessageIds));
+    // What this review wrote before a restart: never written again.
+    const doneSources = (kind: "lesson" | "card") => new Set(progress.done.filter((d) => d.kind === kind).flatMap((d) => d.sourceIds));
+    const doneLessonSources = doneSources("lesson");
+    const doneCardSources = doneSources("card");
+    for (const d of progress.done) {
+      if (d.kind === "lesson") lessons.push({ id: d.id, importance: 0, source_message_ids: d.sourceIds });
+      else skillIdeas.push({ approvalId: d.id, kind: "resumed", source_message_ids: d.sourceIds });
+    }
+    let finished = false;
     const finish = (outcome: Outcome, extra: Record<string, unknown> = {}) => {
-      if (lessons.length) this.#deps.indexWritten(config);
+      if (finished) return;
+      finished = true;
+      if (lessonCounts.written) this.#deps.indexWritten(config);
       finishSessionReview(sessionKey, readIds, paths, new Date(this.#now()));
-      this.#record(marker, outcome, {
+      this.#record(marker!, outcome, {
+        reviewId,
         ...decisionCall,
         slice: sliceCounts,
         sliceEntryIds,
@@ -332,6 +384,14 @@ export class SessionReviewQueue {
     };
     // Lessons: one writer call each, from the cited owner messages only.
     for (const lesson of decision.lessons) {
+      if (lesson.source_message_ids.some((id) => doneLessonSources.has(id))) {
+        lessonCounts.resumedDone += 1;
+        continue;
+      }
+      if (lesson.source_message_ids.every((id) => learnedSources.has(id))) {
+        lessonCounts.already_learned += 1;
+        continue;
+      }
       const now = this.#stillOn();
       if (!now.on) {
         lessonCounts.turnedOff += 1;
@@ -375,7 +435,9 @@ export class SessionReviewQueue {
           writerModel: written.model,
           source: "session_review",
         });
+        noteSessionReviewDone(sessionKey, reviewId, { kind: "lesson", id: saved.id, sourceIds: stillSources }, paths);
         existingTexts.add(text);
+        for (const id of stillSources) learnedSources.add(id);
         lessons.push({ id: saved.id, importance: lesson.importance, source_message_ids: stillSources });
         lessonCounts.written += 1;
       } catch (error) {
@@ -386,12 +448,16 @@ export class SessionReviewQueue {
     // Skill ideas: drafted by the writer, validated as an agent's skill proposal is, put on Approvals.
     const store = this.#deps.approvals?.() ?? new ApprovalStore({ paths });
     for (const idea of decision.skill_ideas) {
+      if (idea.source_message_ids.some((id) => doneCardSources.has(id))) {
+        skillCounts.resumedDone += 1;
+        continue;
+      }
       const now = this.#stillOn();
       if (!now.on) {
         skillCounts.turnedOff += 1;
         continue;
       }
-      const mine = (action: { agentId?: string }) => (action.agentId ?? "default") === marker.agentId;
+      const mine = (action: { agentId?: string }) => (action.agentId ?? "default") === marker!.agentId;
       const pending = store.pending().filter((action) => action.kind === "skill_install");
       if (pending.filter((action) => action.connectorId === SESSION_REVIEW_ORIGIN && mine(action)).length >= MAX_PENDING_COMPONENTS) {
         skillCounts.capped += 1;
@@ -417,7 +483,8 @@ export class SessionReviewQueue {
         skillCounts.invalid += 1;
         continue;
       }
-      // Never a replacement: an installed or built-in skill, or one already waiting, keeps its id.
+      // Checked when the card is made: an installed or built-in skill, or one already waiting, keeps its id.
+      // A later approval follows the normal skill rules.
       if (this.#deps.skillExists?.(now.config, skill.id) || store.pending().some((action) => action.kind === "skill_install" && action.skill?.id === skill.id)) {
         skillCounts.clash += 1;
         continue;
@@ -433,9 +500,12 @@ export class SessionReviewQueue {
         sessionKey,
         agentId: marker.agentId,
         createdAt: new Date(this.#now()).toISOString(),
-        summary: sessionReviewSkillSummary(skill),
+        // Where it came from, shown on the card: the cited owner message ids and a short masked excerpt.
+        summary: summaryText(sessionReviewSkillSummary(skill, { ownerMessageIds: stillSources, excerpt: textById.get(stillSources[0]!) })),
         skill,
+        sessionReview: { reviewId, sourceMessageIds: stillSources },
       });
+      noteSessionReviewDone(sessionKey, reviewId, { kind: "card", id: card.id, sourceIds: stillSources }, paths);
       skillIdeas.push({ approvalId: card.id, kind: idea.kind, source_message_ids: stillSources });
       skillCounts.carded += 1;
       try {

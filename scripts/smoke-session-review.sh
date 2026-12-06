@@ -6,16 +6,22 @@
 #   Units (no gateway):
 #   U1. parseSessionReviewDecision: valid; refused answers (prose, an array, broken JSON, a list that isn't
 #       one); a lesson or skill idea citing only a reply is refused and counted; reply ids are dropped from a
-#       lesson's sources; an unknown memory id is null; a bad code drops the entry; caps; repairs name no id.
-#   U2. buildSessionReviewSlice: the newest 40 messages or 24,000 characters; missing messages counted.
+#       lesson's sources; helped and didn't-help must name a reply; an unknown memory id is null; caps; repairs
+#       name no id. Both writer prompts carry the pasted-text rule; the card summary's ids and excerpt.
+#   U2. buildSessionReviewSlice: the oldest 40 messages, the rest left for later; long text cut to fit 24,000
+#       characters (owner messages first), never a turn dropped; missing messages counted.
 #   U3. The marker (injected clock): due only with 4+ turns and 30 idle minutes; retract; finish keeps a turn
-#       recorded meanwhile; 3 failed attempts drop the turns; 0600; corrupt set aside; a copied file ignored.
+#       recorded meanwhile and deletes an empty marker; retries count per review; 0600; corrupt set aside; a
+#       copied file ignored. U3b. The sweep's cap: a due marker past it is found next sweep; too-new files skipped.
 #   U4. Settings: on only with a decision model, off with learning off or the review off; the admin category.
 #   U5. The queue (injected clock, a fake model): a lesson citing an owner correction is written (source
 #       session_review), listed and undoable; a reply-only lesson refused; the writers never see a reply; a
-#       skill idea lands on Approvals as a card, not installed; the cap; dedupe; the live-config recheck
-#       (learning off, the review off: no call); a failure backs off (no sweep in the pause, turns kept,
-#       given up after 3); no prose in the event; the sweep timer starts and stops.
+#       skill idea lands on Approvals as a card with its source ids and excerpt, not installed; 8 turns with
+#       4,500-character replies reviewed whole; a lesson already learned (PR 1) from its source dropped; dedupe;
+#       an id clash; a restart mid-review resumes without making its lesson or card again; the cap; the live
+#       recheck (queued, then off: no call; off mid-review: no writer call); turns from before an off are not
+#       reviewed; a failure backs off (no sweep in the pause, turns kept, given up after 3); no prose in the
+#       event; the sweep timer starts and stops.
 #   Gateway (token auth, pi-session, a stub with chat and decider models, a 300 ms sweep for the test):
 #   G1. 4+ trusted owner messages, idle (the marker's last turn time moved back 31 minutes): one review; a
 #       lesson from the owner's correction in What I learned, undoable; the skill idea a card on Approvals,
@@ -25,10 +31,13 @@
 #   G3. A Console user's conversation, connector turns, a tenant run and an owner's scoped run: never recorded.
 #   G4. Dedupe and repairs: the same lesson text twice is written once; an invented id is repaired; a
 #       drafted skill that fails the Approvals validator makes no card.
-#   G5. Learning off or the review off: no call; on again, the review runs (the live config is read).
+#   G5. Learning off or the review off: no call; on again, turns recorded before it was turned off are
+#       not reviewed, and turns after are.
 #   G6. Settings through the admin API: off is free, back on needs the permission. G7. doctor.
 #   G8. A failing decision model: a failed event with the pause, the turns kept, no sweep in the pause.
 #   G9. The sweep timer stops when the gateway closes (an in-process gateway).
+#   G10. An edit and a regenerate take their turns out of the marker, with the review off too.
+#   G11. A skill idea whose id is an installed skill's makes no card.
 # Binds gateway ports base+95 and base+96; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,9 +70,10 @@ import os from "node:os";
 import path from "node:path";
 import {
   parseSessionReviewDecision, buildSessionReviewSlice, recordSessionReviewTurn, readSessionReviewMarker, retractSessionReviewTurns,
-  finishSessionReview, failSessionReviewAttempt, sessionReviewDue, dueSessionReviews, sessionReviewFile, sessionReviewSettings,
-  sessionReviewDecisionPrompt, SESSION_REVIEW_SCHEMA, SESSION_REVIEW_IDLE_MS, SESSION_REVIEW_MAX_MESSAGES, SESSION_REVIEW_MAX_CHARS,
-  SESSION_REVIEW_MAX_ATTEMPTS, MAX_PENDING_COMPONENTS, ApprovalStore, listLearnedMemories, undoLearnedMemory, learnedMemoryFiles, runtimePathsFromEnv,
+  finishSessionReview, failSessionReviewAttempt, beginSessionReview, sessionReviewDue, dueSessionReviews, sessionReviewFile, sessionReviewSettings,
+  sessionReviewDecisionPrompt, sessionReviewSkillSummary, SESSION_REVIEW_SCHEMA, SESSION_REVIEW_IDLE_MS, SESSION_REVIEW_MAX_MESSAGES, SESSION_REVIEW_MAX_CHARS,
+  SESSION_REVIEW_MAX_ATTEMPTS, SESSION_REVIEW_LESSON_WRITER_SYSTEM_PROMPT, sessionReviewSkillWriterSystemPrompt, MAX_PENDING_COMPONENTS, ApprovalStore,
+  listLearnedMemories, undoLearnedMemory, learnedMemoryFiles, learnedMemoriesOfConversation, writeLearnedMemory, runtimePathsFromEnv,
 } from "./packages/mindstone-core/dist/index.js";
 import { SessionReviewQueue, SESSION_REVIEW_ORIGIN } from "./packages/mindstone-gateway/dist/session-review.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
@@ -72,9 +82,12 @@ const tmp = (label) => fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(
 const pathsAt = (root) => runtimePathsFromEnv({ ...process.env, MINDSTONE_AGENT_RUNTIME_DIR: root });
 const KEY = "sk-proj-UNITSRKEY00001111222233334444";
 const MIN = 60_000;
+// The fake clock runs a day ahead of the real one: the sweep skips marker files modified within the idle
+// time by their real modification time, and these files were all just written.
+const T0 = Date.now() + 24 * 3600_000;
 
 // U1.
-const allowed = { ownerMessageIds: ["u1", "u2", "u3"], messageIds: ["u1", "a1", "u2", "a2", "u3", "a3"], memoryIds: ["m1"] };
+const allowed = { ownerMessageIds: ["u1", "u2", "u3"], replyIds: ["a1", "a2", "a3"], memoryIds: ["m1"] };
 const valid = { lessons: [{ source_message_ids: ["u2"], importance: 0.8 }], helped: [{ message_id: "a1", memory_id: "m1", note_code: "used_memory" }], didnt_help: [{ message_id: "a2", memory_id: null, note_code: "owner_corrected" }], skill_ideas: [{ source_message_ids: ["u3"], kind: "procedure" }] };
 const ok = parseSessionReviewDecision(JSON.stringify(valid), allowed);
 if (!ok.ok || ok.decision.lessons.length !== 1 || ok.decision.helped[0]?.memory_id !== "m1" || ok.decision.didnt_help[0]?.note_code !== "owner_corrected" || ok.decision.skill_ideas[0]?.kind !== "procedure" || ok.repairs.length) bad.push("U1 a valid answer: " + JSON.stringify(ok));
@@ -88,12 +101,20 @@ if (!replyOnly.ok || replyOnly.decision.lessons.length !== 0 || replyOnly.refuse
 const mixed = parseSessionReviewDecision(JSON.stringify({ ...valid, lessons: [{ source_message_ids: ["a2", "u2", "zz-invented"], importance: 7 }] }), allowed);
 if (!mixed.ok || mixed.decision.lessons[0]?.source_message_ids.join() !== "u2" || mixed.decision.lessons[0]?.importance !== 1) bad.push("U1 a lesson's reply and invented ids should be dropped, importance clamped: " + JSON.stringify(mixed));
 if (mixed.ok && (mixed.repairs.join(" ").includes("zz-") || !mixed.repairs.some((r) => /replies, not owner messages/.test(r)) || !mixed.repairs.some((r) => /doesn't have/.test(r)))) bad.push("U1 the repairs must be named by count, without ids: " + JSON.stringify(mixed.repairs));
-const signals = parseSessionReviewDecision(JSON.stringify({ ...valid, helped: [{ message_id: "a1", memory_id: "m-invented", note_code: "answered" }, { message_id: "zz", memory_id: null, note_code: "answered" }, { message_id: "a1", memory_id: null, note_code: "magic" }] }), allowed);
-if (!signals.ok || signals.decision.helped.length !== 1 || signals.decision.helped[0].memory_id !== null || !signals.repairs.some((r) => /code outside/.test(r))) bad.push("U1 helped: an unknown memory id is null, an unknown message or a bad code drops the entry: " + JSON.stringify(signals));
+// Helped and didn't-help judge a reply: an owner message id, an unknown id or a bad code drops the entry; an unknown memory id is null.
+const signals = parseSessionReviewDecision(JSON.stringify({ ...valid, helped: [{ message_id: "a1", memory_id: "m-invented", note_code: "answered" }, { message_id: "zz", memory_id: null, note_code: "answered" }, { message_id: "a1", memory_id: null, note_code: "magic" }, { message_id: "u1", memory_id: null, note_code: "answered" }], didnt_help: [{ message_id: "u2", memory_id: "m1", note_code: "owner_corrected" }] }), allowed);
+if (!signals.ok || signals.decision.helped.length !== 1 || signals.decision.helped[0].memory_id !== null || signals.decision.didnt_help.length !== 0 || !signals.repairs.some((r) => /code outside/.test(r)) || !signals.repairs.some((r) => /naming no reply/.test(r))) bad.push("U1 helped and didn't-help must name a reply: " + JSON.stringify(signals));
 const many = parseSessionReviewDecision(JSON.stringify({ lessons: Array.from({ length: 7 }, () => ({ source_message_ids: ["u1"], importance: 0.4 })), skill_ideas: Array.from({ length: 5 }, () => ({ source_message_ids: ["u1"], kind: "other" })) }), allowed);
 if (!many.ok || many.decision.lessons.length !== 4 || many.decision.skill_ideas.length !== 2 || many.decision.helped.length !== 0) bad.push("U1 caps (4 lessons, 2 skill ideas) and missing lists: " + JSON.stringify(many.ok && { l: many.decision.lessons.length, s: many.decision.skill_ideas.length }));
 const schemaFields = JSON.stringify(SESSION_REVIEW_SCHEMA);
 if (/"text"|"note"\b|"reason"|"summary"|"description"/.test(schemaFields)) bad.push("U1 the schema has a prose field: " + schemaFields);
+// Both writers are told that quoted, pasted or forwarded text is not the owner's.
+for (const [label, prompt] of [["lesson writer", SESSION_REVIEW_LESSON_WRITER_SYSTEM_PROMPT], ["skill writer", sessionReviewSkillWriterSystemPrompt("procedure")]]) {
+  if (!/quotes, pastes or forwards from someone else/.test(prompt) || !/is not the owner's; write nothing from it/.test(prompt)) bad.push(`U1 the ${label} prompt lacks the pasted-text rule`);
+}
+// The card's summary: where it came from (the owner message ids) and a short masked one-line excerpt.
+const summary = sessionReviewSkillSummary({ id: "weekly", label: "Weekly" }, { ownerMessageIds: ["u7", "u8"], excerpt: `draft the report\nevery Friday, key ${KEY} ${"x".repeat(400)}` });
+if (!summary.includes("owner message u7, u8") || summary.includes(KEY) || summary.includes("\n") || !summary.includes("draft the report every Friday") || summary.length > 360) bad.push("U1 the card summary: " + summary);
 
 // U2.
 {
@@ -105,22 +126,32 @@ if (/"text"|"note"\b|"reason"|"summary"|"description"/.test(schemaFields)) bad.p
   }
   turns.push({ userId: "gone", replyId: "gone-a", at: "2026-12-01T00:00:00.000Z" });
   const s = buildSessionReviewSlice(turns, entries);
-  if (s.messages.length !== SESSION_REVIEW_MAX_MESSAGES || s.messages[0].id !== "u10" || s.messages.at(-1).id !== "a29" || s.droppedForBound !== 10 || s.missing !== 1) bad.push("U2 the newest 40 messages, oldest first: " + JSON.stringify({ n: s.messages.length, first: s.messages[0]?.id, last: s.messages.at(-1)?.id, dropped: s.droppedForBound, missing: s.missing }));
+  if (s.messages.length !== SESSION_REVIEW_MAX_MESSAGES || s.messages[0].id !== "u0" || s.messages.at(-1).id !== "a19" || s.leftForLater !== 10 || s.missing.length !== 1) bad.push("U2 the oldest 40 messages, the rest left for later: " + JSON.stringify({ n: s.messages.length, first: s.messages[0]?.id, last: s.messages.at(-1)?.id, later: s.leftForLater, missing: s.missing.length }));
+  // 8 turns with 4,500-character replies: every turn is read, cut to fit, the owner's words whole.
+  const longEntries = [];
+  const longTurns = [];
+  for (let i = 0; i < 8; i += 1) {
+    longEntries.push({ id: `lu${i}`, role: "user", text: `SR owner message number ${i}, please keep this whole` }, { id: `la${i}`, role: "assistant", text: "r".repeat(4500) });
+    longTurns.push({ userId: `lu${i}`, replyId: `la${i}`, at: "x" });
+  }
+  const sl = buildSessionReviewSlice(longTurns, longEntries);
+  const chars = sl.messages.reduce((n, m) => n + m.text.length, 0);
+  if (sl.turnsRead.length !== 8 || sl.leftForLater !== 0 || chars > SESSION_REVIEW_MAX_CHARS || sl.overBound < 8 || sl.messages.filter((m) => m.role === "owner").some((m) => !m.text.endsWith("keep this whole"))) bad.push("U2 long replies are cut to fit, no turn dropped, owner messages whole: " + JSON.stringify({ read: sl.turnsRead.length, chars, over: sl.overBound }));
   const big = Array.from({ length: 10 }, (_, i) => ({ id: `b${i}`, role: "user", text: "x".repeat(5000) }));
   const sb = buildSessionReviewSlice(big.map((e) => ({ userId: e.id, replyId: "none", at: "x" })), big);
-  const chars = sb.messages.reduce((n, m) => n + m.text.length, 0);
-  if (chars > SESSION_REVIEW_MAX_CHARS || sb.messages.length < 4 || sb.messages.at(-1).id !== "b9") bad.push("U2 the character bound: " + JSON.stringify({ chars, n: sb.messages.length }));
+  const bigChars = sb.messages.reduce((n, m) => n + m.text.length, 0);
+  if (bigChars > SESSION_REVIEW_MAX_CHARS || sb.turnsRead.length !== 10) bad.push("U2 the character bound with long owner messages: " + JSON.stringify({ bigChars, n: sb.turnsRead.length }));
   const masked = buildSessionReviewSlice([{ userId: "k", replyId: "ka", at: "x" }], [{ id: "k", role: "user", text: `my key ${KEY}` }, { id: "ka", role: "assistant", text: `noted ${KEY}` }]);
   if (JSON.stringify(masked).includes(KEY)) bad.push("U2 a key reached the slice unmasked");
   const prompt = sessionReviewDecisionPrompt({ messages: s.messages.slice(0, 2), learnedIds: ["L1"] });
-  if (!prompt.includes("[owner message id=u10]") || !prompt.includes("[assistant reply id=a10]") || !prompt.includes("- L1")) bad.push("U2 the decision prompt: " + prompt);
+  if (!prompt.includes("[owner message id=u0]") || !prompt.includes("[assistant reply id=a0]") || !prompt.includes("- L1")) bad.push("U2 the decision prompt: " + prompt);
 }
 
 // U3.
 {
   const root = tmp("u3");
   const paths = pathsAt(root);
-  const t0 = new Date("2026-12-01T10:00:00.000Z");
+  const t0 = new Date(T0);
   const key = "agent:console:console:admin:u3";
   for (let i = 0; i < 3; i += 1) recordSessionReviewTurn(key, { userId: `u${i}`, replyId: `a${i}`, agentId: "default", runId: `r${i}`, now: new Date(t0.getTime() + i * MIN) }, paths);
   let m = readSessionReviewMarker(key, paths);
@@ -129,7 +160,8 @@ if (/"text"|"note"\b|"reason"|"summary"|"description"/.test(schemaFields)) bad.p
   m = readSessionReviewMarker(key, paths);
   if (sessionReviewDue(m, t0.getTime() + 3 * MIN + SESSION_REVIEW_IDLE_MS - 1000)) bad.push("U3 four turns not yet idle 30 minutes must not be due");
   if (!sessionReviewDue(m, t0.getTime() + 3 * MIN + SESSION_REVIEW_IDLE_MS)) bad.push("U3 four turns idle 30 minutes must be due");
-  if (dueSessionReviews(paths, t0.getTime() + 3 * MIN + SESSION_REVIEW_IDLE_MS).join() !== key) bad.push("U3 the sweep should find the conversation due");
+  if (dueSessionReviews(paths, t0.getTime() + 3 * MIN + SESSION_REVIEW_IDLE_MS).keys.join() !== key) bad.push("U3 the sweep should find the conversation due");
+  if (dueSessionReviews(paths, Date.now() + 3 * MIN + SESSION_REVIEW_IDLE_MS + 40 * 24 * 3600_000).keys.length !== 1 || dueSessionReviews(paths, Date.now()).keys.length !== 0) bad.push("U3 a marker modified just now is skipped by its modification time");
   if ((fs.statSync(sessionReviewFile(key, paths)).mode & 0o777) !== 0o600) bad.push("U3 the marker is not 0600");
   retractSessionReviewTurns(key, ["u1"], paths);
   m = readSessionReviewMarker(key, paths);
@@ -139,17 +171,55 @@ if (/"text"|"note"\b|"reason"|"summary"|"description"/.test(schemaFields)) bad.p
   finishSessionReview(key, read, paths, new Date(t0.getTime() + 51 * MIN));
   m = readSessionReviewMarker(key, paths);
   if (m.turns.map((t) => t.userId).join() !== "u9" || !m.lastReviewAt) bad.push("U3 finish keeps only the turn recorded meanwhile: " + JSON.stringify(m));
+  finishSessionReview(key, ["u9"], paths);
+  if (fs.existsSync(sessionReviewFile(key, paths))) bad.push("U3 a marker left with no turns should be deleted");
+  // Retries count per review: a turn recorded after the review began is not dropped when it gives up.
+  for (let i = 0; i < 4; i += 1) recordSessionReviewTurn(key, { userId: `f${i}`, replyId: `fa${i}`, agentId: "default", runId: "rf", now: t0 }, paths);
+  const progress = beginSessionReview(key, ["f0", "f1", "f2", "f3"], paths, t0);
+  recordSessionReviewTurn(key, { userId: "late", replyId: "late-a", agentId: "default", runId: "rl", now: t0 }, paths);
   for (let i = 1; i <= SESSION_REVIEW_MAX_ATTEMPTS; i += 1) {
-    const a = failSessionReviewAttempt(key, ["u9"], paths);
+    const a = failSessionReviewAttempt(key, progress.reviewId, paths, t0);
     if (a.attempts !== i || a.gaveUp !== (i === SESSION_REVIEW_MAX_ATTEMPTS)) bad.push(`U3 attempt ${i}: ${JSON.stringify(a)}`);
+    if (i < SESSION_REVIEW_MAX_ATTEMPTS && !sessionReviewDue(readSessionReviewMarker(key, paths), t0.getTime())) bad.push(`U3 after a failed attempt the review is due again at once (the queue's pause still applies)`);
   }
-  if (readSessionReviewMarker(key, paths).turns.length !== 0) bad.push("U3 after 3 failed attempts the turns should be dropped");
+  m = readSessionReviewMarker(key, paths);
+  if (m?.turns.map((t) => t.userId).join() !== "late" || m.inProgress) bad.push("U3 giving up drops only the review's own turns: " + JSON.stringify(m));
+  finishSessionReview(key, ["late"], paths);
   // A copied marker under another name is never reviewed; a corrupt one is set aside.
   for (let i = 0; i < 4; i += 1) recordSessionReviewTurn(key, { userId: `c${i}`, replyId: `ca${i}`, agentId: "default", runId: "rc", now: t0 }, paths);
   fs.copyFileSync(sessionReviewFile(key, paths), sessionReviewFile("another-conversation", paths));
-  if (dueSessionReviews(paths, t0.getTime() + SESSION_REVIEW_IDLE_MS).length !== 1) bad.push("U3 a copied marker was counted as due");
+  if (dueSessionReviews(paths, t0.getTime() + SESSION_REVIEW_IDLE_MS).keys.length !== 1) bad.push("U3 a copied marker was counted as due");
   fs.writeFileSync(sessionReviewFile("corrupt-one", paths), "{ broken");
   if (readSessionReviewMarker("corrupt-one", paths) !== undefined || fs.existsSync(sessionReviewFile("corrupt-one", paths))) bad.push("U3 a corrupt marker should be set aside");
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// U3b. The sweep's file cap: a due marker past the cap's position is still found (the cursor carries on),
+// and markers written too recently to be due don't use up the cap.
+{
+  const root = tmp("u3b");
+  const paths = pathsAt(root);
+  const old = new Date(Date.now() - 2 * 3600_000);
+  const nameOf = (key) => path.basename(sessionReviewFile(key, paths));
+  // 40 fresh markers (just written, so they can't be due yet).
+  const fresh = Array.from({ length: 40 }, (_, i) => `fresh-${i}`);
+  for (const key of fresh) recordSessionReviewTurn(key, { userId: `${key}-u`, replyId: `${key}-a`, agentId: "default", runId: "r" }, paths);
+  const lastFresh = fresh.map(nameOf).sort().at(-1);
+  // 59 old markers that aren't due (one turn), and one old due marker whose file name sorts after every other.
+  let dueKey;
+  for (let i = 0; !dueKey; i += 1) if (nameOf(`agent:console:console:admin:due-${i}`) > lastFresh) dueKey = `agent:console:console:admin:due-${i}`;
+  const olds = [];
+  for (let i = 0; olds.length < 59; i += 1) { const key = `agent:console:console:admin:cap-${i}`; if (nameOf(key) < nameOf(dueKey)) olds.push(key); }
+  for (const key of olds) recordSessionReviewTurn(key, { userId: `${key}-u`, replyId: `${key}-a`, agentId: "default", runId: "r", now: old }, paths);
+  for (let i = 0; i < 4; i += 1) recordSessionReviewTurn(dueKey, { userId: `${dueKey}-u${i}`, replyId: `${dueKey}-a${i}`, agentId: "default", runId: "r", now: old }, paths);
+  for (const key of [...olds, dueKey]) fs.utimesSync(sessionReviewFile(key, paths), old, old);
+  // A cap of 60: the 60 old markers fit only if the fresh ones are skipped without counting.
+  const all = dueSessionReviews(paths, Date.now(), SESSION_REVIEW_IDLE_MS, { maxFiles: 60 });
+  if (all.keys.join() !== dueKey) bad.push("U3b markers too new to be due must not use up the cap: " + JSON.stringify(all));
+  // A cap of 50: the first sweep stops before the due marker; the next carries on from its cursor and finds it.
+  const first = dueSessionReviews(paths, Date.now(), SESSION_REVIEW_IDLE_MS, { maxFiles: 50 });
+  const second = dueSessionReviews(paths, Date.now(), SESSION_REVIEW_IDLE_MS, { maxFiles: 50, cursor: first.next });
+  if (first.keys.includes(dueKey) || !first.next || !second.keys.includes(dueKey)) bad.push("U3b a due marker past the cap is found by the next sweep: " + JSON.stringify({ first: first.keys.length, next: Boolean(first.next), second: second.keys }));
   fs.rmSync(root, { recursive: true, force: true });
 }
 
@@ -179,23 +249,31 @@ function reviewAnswer(user) {
   return JSON.stringify(out);
 }
 function fakeModel(state) {
+  let skillN = 0;
   return async (req) => {
     state.calls.push(req);
     if (state.fail) throw new Error(`stub down ${KEY}`);
-    if (req.system.startsWith("You review one finished")) return { text: reviewAnswer(req.user), model: req.model, usage: { total_tokens: 9 }, structured: Boolean(req.jsonSchema) };
+    if (req.system.startsWith("You review one finished")) {
+      state.onDecision?.();
+      return { text: reviewAnswer(req.user), model: req.model, usage: { total_tokens: 9 }, structured: Boolean(req.jsonSchema) };
+    }
+    if (state.hangWriterAfter !== undefined && state.calls.filter((c) => !c.system.startsWith("You review")).length > state.hangWriterAfter) return new Promise(() => {});
     if (req.system.startsWith("You write one short lesson")) {
       if (/SR-DUP/.test(req.user)) return { text: "I should keep DUPTEXT short.", model: req.model, structured: false };
-      return { text: `I should LESSON ${/SR-[A-Z]+/.exec(req.user)?.[0]} use metric units; key ${KEY}`, model: req.model, structured: false };
+      return { text: `I should LESSON ${/SR-[A-Z]+/.exec(req.user)?.[0]} ${/id=([^\]]+)/.exec(req.user)?.[1]} use metric units; key ${KEY}`, model: req.model, structured: false };
     }
-    if (req.system.startsWith("You draft one skill")) return { text: JSON.stringify({ id: `sr-unit-${state.calls.length}`, label: "Weekly report", description: "Drafts the weekly report", whenToUse: ["Fridays"], outputs: ["A draft"], safetyNotes: ["Ask first"], instructions: "1. Gather.\n2. Draft." }), model: req.model, structured: false };
+    if (req.system.startsWith("You draft one skill")) {
+      skillN += 1;
+      return { text: JSON.stringify({ id: state.skillId ?? `sr-unit-${Date.now().toString(36)}-${skillN}-${state.calls.length}`, label: "Weekly report", description: "Drafts the weekly report", whenToUse: ["Fridays"], outputs: ["A draft"], safetyNotes: ["Ask first"], instructions: "1. Gather.\n2. Draft." }), model: req.model, structured: false };
+    }
     throw new Error("unexpected call: " + req.system.slice(0, 40));
   };
 }
-function conversation(root, key, texts, t0) {
+function conversation(root, key, texts, t0, replyText = (i) => `CHAT-OK reply-planted ${i}`) {
   const entries = [];
   texts.forEach((text, i) => {
     const u = { id: `${key}-u${i}`, role: "user", text, sessionKey: key };
-    const a = { id: `${key}-a${i}`, role: "assistant", text: `CHAT-OK reply-planted ${i}`, sessionKey: key };
+    const a = { id: `${key}-a${i}`, role: "assistant", text: replyText(i), sessionKey: key };
     entries.push(u, a);
     recordSessionReviewTurn(key, { userId: u.id, replyId: a.id, agentId: "default", runId: `run-${i}`, now: new Date(t0 + i * MIN) }, pathsAt(root));
   });
@@ -206,18 +284,22 @@ function conversation(root, key, texts, t0) {
   const paths = pathsAt(root);
   const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
   process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
-  const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+  const t0 = T0;
   const clock = { t: t0 };
   const state = { calls: [], fail: false };
   const events = [];
   const indexed = [];
   const store = new ApprovalStore({ paths });
-  const live = { config: { routing: { backgroundDecisionModel: "stub/d" } } };
+  const ON = { routing: { backgroundDecisionModel: "stub/d" } };
+  const live = { config: ON };
   const transcripts = {};
-  const q = new SessionReviewQueue({
+  const installed = new Set();
+  const makeQueue = () => new SessionReviewQueue({
     call: fakeModel(state), appendEvent: (e) => events.push(e), readEntries: (k) => transcripts[k] ?? [], indexWritten: () => indexed.push(1),
-    liveConfig: () => live.config, paths: () => paths, approvals: () => store, skillExists: () => false, now: () => clock.t,
+    liveConfig: () => live.config, paths: () => paths, approvals: () => store, skillExists: (_c, id) => installed.has(id), now: () => clock.t,
   });
+  let q = makeQueue();
+  const reviewsOf = (key) => events.filter((e) => e.metadata.event === "session_review" && e.sessionKey === key).map((e) => e.metadata);
   const K = "agent:console:console:admin:u5";
   transcripts[K] = conversation(root, K, ["plan the week", "SR-CORRECT no, metric units, not imperial", "SR-SKILL every Friday draft my weekly report", "SR-REPLYLESSON ok"], t0);
   clock.t = t0 + 3 * MIN + SESSION_REVIEW_IDLE_MS - 1000;
@@ -225,9 +307,8 @@ function conversation(root, key, texts, t0) {
   clock.t = t0 + 3 * MIN + SESSION_REVIEW_IDLE_MS;
   if (q.sweep() !== 1) bad.push("U5 the idle conversation was not queued");
   await q.idle();
-  const ev = events.filter((e) => e.metadata.event === "session_review");
-  const m5 = ev[0]?.metadata;
-  if (ev.length !== 1 || m5.outcome !== "reviewed" || m5.lessons?.length !== 1 || m5.lessonCounts?.refused !== 1 || m5.lessons[0].source_message_ids.join() !== `${K}-u1`) bad.push("U5 one review, one lesson from the owner's correction, the reply-only lesson refused: " + JSON.stringify(m5));
+  const m5 = reviewsOf(K)[0];
+  if (reviewsOf(K).length !== 1 || m5.outcome !== "reviewed" || m5.lessons?.length !== 1 || m5.lessonCounts?.refused !== 1 || m5.lessons[0].source_message_ids.join() !== `${K}-u1`) bad.push("U5 one review, one lesson from the owner's correction, the reply-only lesson refused: " + JSON.stringify(m5));
   const decisionReq = state.calls.find((c) => c.system.startsWith("You review"));
   if (!decisionReq?.jsonSchema || decisionReq.jsonSchema.name !== "session_review" || !decisionReq.user.includes("reply-planted")) bad.push("U5 the decision should be structured and see the replies");
   const writerReqs = state.calls.filter((c) => !c.system.startsWith("You review"));
@@ -243,71 +324,142 @@ function conversation(root, key, texts, t0) {
   if (!undo.ok || listLearnedMemories({ config: live.config, paths }).items.some((i) => i.id === lessonId)) bad.push("U5 the lesson could not be undone: " + JSON.stringify(undo));
   const cards = store.pending().filter((a) => a.connectorId === SESSION_REVIEW_ORIGIN);
   if (cards.length !== 1 || cards[0].kind !== "skill_install" || !/session review/.test(cards[0].summary) || m5?.skillIdeas?.[0]?.approvalId !== cards[0].id) bad.push("U5 the skill idea should be one skill_install card: " + JSON.stringify(cards));
+  if (!cards[0]?.summary.includes(`owner message ${K}-u2`) || !cards[0]?.summary.includes("every Friday draft my weekly report") || cards[0]?.sessionReview?.sourceMessageIds?.join() !== `${K}-u2` || !cards[0]?.sessionReview?.reviewId) bad.push("U5 the card should carry its source owner message id and excerpt: " + JSON.stringify(cards[0]));
   if (fs.existsSync(path.join(root, "mindstone", "skills", cards[0]?.skill?.id ?? "x"))) bad.push("U5 the skill idea was installed");
   if (!events.some((e) => e.metadata.event === "approval_proposed" && e.metadata.approvalId === cards[0]?.id)) bad.push("U5 the card's approval_proposed event");
-  const flat = JSON.stringify(ev);
+  const flat = JSON.stringify(reviewsOf(K));
   if (/metric|LESSON|weekly|Friday|reply-planted|sk-proj/.test(flat)) bad.push("U5 the event holds prose: " + flat.slice(0, 500));
-  if (readSessionReviewMarker(K, paths).turns.length !== 0) bad.push("U5 the reviewed turns should leave the marker");
+  if (fs.existsSync(sessionReviewFile(K, paths))) bad.push("U5 a marker with every turn reviewed should be deleted");
   if (q.sweep() !== 0) bad.push("U5 a reviewed conversation was queued again");
+  let tNext = clock.t + 10 * MIN;
+  const idleAfter = (n) => { clock.t = tNext + (n - 1) * MIN + SESSION_REVIEW_IDLE_MS; };
+  const newConv = (name, texts, replyText) => { const key = `agent:console:console:admin:u5-${name}`; transcripts[key] = conversation(root, key, texts, tNext, replyText); idleAfter(texts.length); return key; };
+  const runSweep = async () => { q.sweep(); await q.idle(); };
 
-  // Dedupe: the same lesson text twice in one review is written once.
-  const KD = "agent:console:console:admin:u5d";
-  const t1 = t0 + 100 * MIN;
-  transcripts[KD] = conversation(root, KD, ["SR-DUP keep it short", "SR-DUP really, keep it short", "fine", "ok"], t1);
-  clock.t = t1 + 3 * MIN + SESSION_REVIEW_IDLE_MS;
-  q.sweep(); await q.idle();
-  const md = events.filter((e) => e.metadata.event === "session_review").at(-1)?.metadata;
+  // Long replies: 8 turns with 4,500-character replies are reviewed, none discarded unread.
+  const KL = newConv("long", ["SR-CORRECT one", "two", "three", "four", "five", "six", "seven", "eight"], () => "r".repeat(4500));
+  await runSweep();
+  const ml = reviewsOf(KL)[0];
+  if (ml?.outcome !== "reviewed" || ml.slice?.read !== 8 || ml.slice?.leftForLater !== 0 || !(ml.slice?.over_bound >= 8) || fs.existsSync(sessionReviewFile(KL, paths))) bad.push("U5 8 turns with long replies should be reviewed whole: " + JSON.stringify(ml?.slice ?? ml));
+
+  // Already learned: PR 1 learned from u3; a review lesson citing only u3 is dropped (counted), in code.
+  tNext = clock.t + 10 * MIN;
+  const KA = newConv("already", ["a", "b", "c", "SR-CORRECT no, the other way"], undefined);
+  writeLearnedMemory({ config: live.config, paths, decision: { keep: "correction", importance: 0.7, source_message_ids: [`${KA}-u3`], used_memory_ids: [], helped: null }, text: "I should do it the other way (a different wording).", sessionKey: KA, turnIds: [`${KA}-u3`, `${KA}-a3`], decisionModel: "stub/d", writerModel: "stub/w" });
+  if (learnedMemoriesOfConversation({ config: live.config, paths, sessionKey: KA })[0]?.sourceMessageIds?.join() !== `${KA}-u3`) bad.push("U5 learnedMemoriesOfConversation should return each memory's sources");
+  const writersBeforeA = state.calls.filter((c) => c.system.startsWith("You write one short lesson")).length;
+  await runSweep();
+  const ma = reviewsOf(KA)[0];
+  if (ma?.lessonCounts?.already_learned !== 1 || ma.lessonCounts.written !== 0 || state.calls.filter((c) => c.system.startsWith("You write one short lesson")).length !== writersBeforeA) bad.push("U5 a lesson whose sources are already learned should be dropped without a writer call: " + JSON.stringify(ma?.lessonCounts));
+
+  // Dedupe by exact text still holds.
+  tNext = clock.t + 10 * MIN;
+  const KD = newConv("dup", ["SR-DUP keep it short", "SR-DUP really, keep it short", "fine", "ok"]);
+  await runSweep();
+  const md = reviewsOf(KD)[0];
   if (md?.lessonCounts?.written !== 1 || md.lessonCounts.deduped !== 1) bad.push("U5 dedupe: " + JSON.stringify(md?.lessonCounts));
 
-  // The cap: with MAX_PENDING_COMPONENTS session-review cards waiting, no new one.
-  for (let i = 0; i < MAX_PENDING_COMPONENTS; i += 1) store.propose({ kind: "skill_install", connectorId: SESSION_REVIEW_ORIGIN, agentId: "default", summary: "x", skill: { id: `pre-${i}`, label: "x", description: "x", whenToUse: [], outputs: [], safetyNotes: [] } });
-  const KC = "agent:console:console:admin:u5c";
-  const t2 = t0 + 200 * MIN;
-  transcripts[KC] = conversation(root, KC, ["SR-SKILL draft my standup notes each morning", "a", "b", "c"], t2);
-  clock.t = t2 + 3 * MIN + SESSION_REVIEW_IDLE_MS;
-  const callsBeforeCap = state.calls.length;
+  // An id clash with an installed skill: no card.
+  tNext = clock.t + 10 * MIN;
+  state.skillId = "already-installed-skill";
+  installed.add("already-installed-skill");
+  const KX = newConv("clash", ["SR-SKILL draft my invoices each month", "b", "c", "d"]);
+  const cardsBeforeX = store.pending().length;
+  await runSweep();
+  const mx = reviewsOf(KX)[0];
+  if (mx?.skillCounts?.clash !== 1 || store.pending().length !== cardsBeforeX) bad.push("U5 an id clash with an installed skill makes no card: " + JSON.stringify(mx?.skillCounts));
+  delete state.skillId;
+
+  // A restart mid-review: the first queue writes one lesson and one card, then hangs on its next writer call
+  // (the gateway died). A new queue resumes after 20 minutes and makes neither again.
+  tNext = clock.t + 10 * MIN;
+  const KR = newConv("resume", ["SR-CORRECT use UTC", "SR-SKILL draft my standup notes", "SR-SKILL draft my weekly deck", "d"]);
+  state.hangWriterAfter = state.calls.filter((c) => !c.system.startsWith("You review")).length + 2;
+  q.sweep();
+  for (let i = 0; i < 50 && !(readSessionReviewMarker(KR, paths)?.inProgress?.done?.length >= 2); i += 1) await new Promise((r) => setTimeout(r, 20));
+  const crashed = readSessionReviewMarker(KR, paths)?.inProgress;
+  if (crashed?.done?.length !== 2) bad.push("U5 control: the first review should have written a lesson and a card before it hung: " + JSON.stringify(crashed));
+  delete state.hangWriterAfter;
+  const lessonsOfKR = () => learnedMemoriesOfConversation({ config: live.config, paths, sessionKey: KR });
+  const cardsOfKR = () => store.list().filter((a) => a.sessionKey === KR);
+  const before = { lessons: lessonsOfKR().length, cards: cardsOfKR().length };
+  q = makeQueue();
+  clock.t += 5 * MIN;
   q.sweep(); await q.idle();
-  const mc = events.filter((e) => e.metadata.event === "session_review").at(-1)?.metadata;
+  if (reviewsOf(KR).length) bad.push("U5 a review in progress resumed before 20 minutes");
+  clock.t += 20 * MIN;
+  q.sweep(); await q.idle();
+  const mr = reviewsOf(KR).at(-1);
+  const u0Lessons = lessonsOfKR().filter((l) => l.sourceMessageIds.includes(`${KR}-u0`));
+  const u1Cards = cardsOfKR().filter((a) => a.sessionReview?.sourceMessageIds?.includes(`${KR}-u1`));
+  if (!mr || mr.outcome !== "reviewed" || mr.slice?.resumed !== true || u0Lessons.length !== 1 || u1Cards.length !== 1 || cardsOfKR().length !== before.cards + 1 || lessonsOfKR().length !== before.lessons || mr.lessonCounts?.resumedDone !== 1 || mr.skillCounts?.resumedDone !== 1) bad.push("U5 the resumed review must not make the first lesson or the card again: " + JSON.stringify({ mr: mr && { outcome: mr.outcome, lessonCounts: mr.lessonCounts, skillCounts: mr.skillCounts }, u0: u0Lessons.length, cards: cardsOfKR().length, before, after: lessonsOfKR().length }));
+
+  // The pending-card cap.
+  for (let i = 0; i < MAX_PENDING_COMPONENTS; i += 1) store.propose({ kind: "skill_install", connectorId: SESSION_REVIEW_ORIGIN, agentId: "default", summary: "x", skill: { id: `pre-${i}`, label: "x", description: "x", whenToUse: [], outputs: [], safetyNotes: [] } });
+  tNext = clock.t + 10 * MIN;
+  const KC = newConv("cap", ["SR-SKILL draft my standup notes each morning", "a", "b", "c"]);
+  const callsBeforeCap = state.calls.length;
+  await runSweep();
+  const mc = reviewsOf(KC)[0];
   if (mc?.skillCounts?.capped !== 1 || mc.skillIdeas.length !== 0 || state.calls.slice(callsBeforeCap).some((c) => c.system.startsWith("You draft one skill"))) bad.push("U5 the pending-card cap: " + JSON.stringify(mc?.skillCounts));
 
-  // The live-config recheck: learning off, or the review off, means no call (queued before, off after).
-  for (const [label, config] of [["learning off", { routing: { backgroundDecisionModel: "stub/d" }, memory: { learning: { enabled: false } } }], ["review off", { routing: { backgroundDecisionModel: "stub/d" }, memory: { sessionReview: { enabled: false } } }]]) {
-    const KL = `agent:console:console:admin:u5-${label.replace(" ", "-")}`;
-    const t3 = clock.t + 10 * MIN;
-    transcripts[KL] = conversation(root, KL, ["a", "b", "c", "d"], t3);
-    clock.t = t3 + 3 * MIN + SESSION_REVIEW_IDLE_MS;
-    const before = state.calls.length;
-    live.config = config;
-    if (q.sweep() !== 0) bad.push(`U5 ${label}: the sweep queued a review`);
-    live.config = { routing: { backgroundDecisionModel: "stub/d" } };
-    q.enqueue(KL);
+  // The live-config recheck: queued while on, turned off before it runs: no call. On again: it runs.
+  for (const [label, config] of [["learning off", { ...ON, memory: { learning: { enabled: false } } }], ["review off", { ...ON, memory: { sessionReview: { enabled: false } } }]]) {
+    tNext = clock.t + 10 * MIN;
+    const KQ = newConv(`recheck-${label.replace(" ", "-")}`, ["a", "b", "c", "d"]);
+    const callsBefore = state.calls.length;
+    live.config = ON;
+    q.enqueue(KQ);
     live.config = config;
     await q.idle();
-    if (state.calls.length !== before) bad.push(`U5 ${label}: a call was made (the live config was not read)`);
-    live.config = { routing: { backgroundDecisionModel: "stub/d" } };
-    q.sweep(); await q.idle();
-    if (state.calls.length === before) bad.push(`U5 ${label} control: on again, the review should run`);
+    if (state.calls.length !== callsBefore) bad.push(`U5 ${label}: a call was made (the live config was not read)`);
+    live.config = ON;
+    q.enqueue(KQ); await q.idle();
+    if (state.calls.length === callsBefore) bad.push(`U5 ${label} control: on again, the review should run`);
   }
+  // Turned off mid-review (after the decision): no writer call, counted as turned off.
+  tNext = clock.t + 10 * MIN;
+  const KM = newConv("midway", ["SR-CORRECT one", "SR-SKILL draft the deck each week", "c", "d"]);
+  state.onDecision = () => { live.config = { ...ON, memory: { sessionReview: { enabled: false } } }; };
+  const callsBeforeMid = state.calls.length;
+  q.enqueue(KM); await q.idle();
+  delete state.onDecision;
+  live.config = ON;
+  const mm = reviewsOf(KM)[0];
+  if (mm?.lessonCounts?.turnedOff !== 1 || mm.skillCounts?.turnedOff !== 1 || state.calls.length !== callsBeforeMid + 1) bad.push("U5 turned off mid-review: no writer call: " + JSON.stringify({ l: mm?.lessonCounts, s: mm?.skillCounts, calls: state.calls.length - callsBeforeMid }));
 
-  // Failures back off: the turns stay, no sweep in the pause, given up after 3.
-  const KF = "agent:console:console:admin:u5f";
-  const t4 = clock.t + 10 * MIN;
-  transcripts[KF] = conversation(root, KF, ["a", "b", "c", "d"], t4);
-  clock.t = t4 + 3 * MIN + SESSION_REVIEW_IDLE_MS;
+  // Consent: turns recorded before the review was turned off are not reviewed after it is turned back on.
+  tNext = clock.t + 10 * MIN;
+  const KO = newConv("consent", ["SR-CORRECT before off", "b", "c", "d"]);
+  live.config = { ...ON, memory: { learning: { enabled: false } } };
+  q.sweep();
+  clock.t += MIN;
+  live.config = ON;
+  const callsBeforeOff = state.calls.length;
+  await runSweep();
+  if (state.calls.length !== callsBeforeOff || reviewsOf(KO).length || fs.existsSync(sessionReviewFile(KO, paths))) bad.push("U5 turns recorded before the review was turned off must not be reviewed: " + JSON.stringify({ calls: state.calls.length - callsBeforeOff, events: reviewsOf(KO).length }));
+  tNext = clock.t + MIN;
+  const KO2 = newConv("consent-after", ["SR-CORRECT after on", "f", "g", "h"]);
+  await runSweep();
+  if (reviewsOf(KO2)[0]?.outcome !== "reviewed") bad.push("U5 control: turns recorded after it was turned back on are reviewed");
+
+  // Failures back off: turns kept, no sweep in the pause, given up after 3 tries of the same review.
+  tNext = clock.t + 10 * MIN;
+  const KF = newConv("fail", ["a", "b", "c", "d"]);
   state.fail = true;
-  q.sweep(); await q.idle();
-  const mf = events.filter((e) => e.metadata.event === "session_review").at(-1)?.metadata;
+  await runSweep();
+  const mf = reviewsOf(KF).at(-1);
   if (mf?.outcome !== "failed" || !(mf.pausedForMs > 0) || mf.attempts !== 1 || readSessionReviewMarker(KF, paths).turns.length !== 4) bad.push("U5 a failure: " + JSON.stringify(mf));
   if (JSON.stringify(mf ?? {}).includes(KEY)) bad.push("U5 the failure's error was not masked");
   const callsInPause = state.calls.length;
   clock.t += 1000;
   if (q.sweep() !== 0 || state.calls.length !== callsInPause) bad.push("U5 a review was queued during the pause");
   clock.t += 31_000;
-  q.sweep(); await q.idle();
+  await runSweep();
   clock.t += 61_000;
-  q.sweep(); await q.idle();
-  const mg = events.filter((e) => e.metadata.event === "session_review").at(-1)?.metadata;
-  if (mg?.attempts !== SESSION_REVIEW_MAX_ATTEMPTS || mg.gaveUp !== true || readSessionReviewMarker(KF, paths).turns.length !== 0) bad.push("U5 after 3 failures the turns are dropped: " + JSON.stringify(mg));
+  await runSweep();
+  const mg = reviewsOf(KF).at(-1);
+  if (mg?.attempts !== SESSION_REVIEW_MAX_ATTEMPTS || mg.gaveUp !== true || fs.existsSync(sessionReviewFile(KF, paths))) bad.push("U5 after 3 failures the review's turns are dropped: " + JSON.stringify(mg));
   state.fail = false;
 
   // The sweep timer.
@@ -356,7 +508,7 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module <<'JS' || fail 
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { runtimePathsFromEnv, sessionReviewFile, sessionReviewDir, readSessionReviewMarker, learnedMemoryFiles, sqliteMemoryDatabasePath, SqliteMemoryRecallProvider } from "./packages/mindstone-core/dist/index.js";
+import { runtimePathsFromEnv, sessionReviewFile, sessionReviewDir, readSessionReviewMarker, readWorkingNote, learnedMemoryFiles, sqliteMemoryDatabasePath, SqliteMemoryRecallProvider } from "./packages/mindstone-core/dist/index.js";
 const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
 const paths = runtimePathsFromEnv();
 const configPath = `${root}/mindstone/config.json`;
@@ -401,8 +553,11 @@ const reviewEvents = (conv) => entriesOf(ofConv(conv)).filter((e) => e.metadata?
 const backdate = (conv) => {
   const file = sessionReviewFile(sessionOf(conv), paths);
   const m = JSON.parse(fs.readFileSync(file, "utf8"));
-  m.lastEligibleAt = new Date(Date.now() - 31 * 60_000).toISOString();
+  const then = new Date(Date.now() - 31 * 60_000);
+  m.lastEligibleAt = then.toISOString();
   fs.writeFileSync(file, JSON.stringify(m, null, 2));
+  // The sweep skips a marker modified within the idle time without reading it.
+  fs.utimesSync(file, then, then);
 };
 async function waitReview(conv, count = 1, ms = 15_000) {
   const until = Date.now() + ms;
@@ -464,11 +619,12 @@ const one = card ? await getJson(`/admin/approvals/${card.id}`) : { body: {} };
 const skill = one.body.action?.skill ?? one.body.skill;
 if (!skill || !/^sr-skill-/.test(skill.id ?? "") || JSON.stringify(skill).includes(FAKE_KEY)) bad.push("G1 the card's skill (validated, masked): " + JSON.stringify(one.body).slice(0, 600));
 if (skill && fs.existsSync(path.join(paths.dataDir, "skills", skill.id))) bad.push("G1 the skill idea was installed");
+if (!card?.summary?.includes(`owner message ${uA[2]?.id}`) || !card.summary.includes("every Friday draft my weekly status report") || one.body.action?.sessionReview?.sourceMessageIds?.join() !== uA[2]?.id) bad.push("G1 the card should show its source owner message id and an excerpt: " + JSON.stringify({ summary: card?.summary, sessionReview: one.body.action?.sessionReview }));
 if (card) {
   const approve = await post(`/admin/approvals/${card.id}/approve`, {});
   if (approve.status !== 403) bad.push("G1 approving a session-review skill should still need the advanced permission: " + JSON.stringify(approve));
 }
-if (readSessionReviewMarker(sessionOf(A), paths)?.turns?.length !== 0) bad.push("G1 the reviewed turns should leave the marker");
+if (fs.existsSync(sessionReviewFile(sessionOf(A), paths))) bad.push("G1 a marker whose turns were all reviewed should be deleted");
 await sleep(1200);
 if (reviewEvents(A).length !== 1) bad.push("G1 the conversation was reviewed again");
 
@@ -519,7 +675,8 @@ if (!/Session-end review is off/.test(doctor())) bad.push("G7 doctor should say 
 setConfig((c) => { delete c.memory.sessionReview; });
 if (!/Session-end review is on/.test(doctor())) bad.push("G7 doctor should say the review is on");
 
-// G5. Learning off, or the review off: no call. On again: the review runs.
+// G5. Learning off, or the review off: no call. On again, turns recorded before it was turned off are not
+// reviewed (consent was withdrawn), and turns recorded after are.
 const E = "sr-e";
 for (const text of ["SR-CORRECT use the 24-hour clock", "b", "c", "d"]) await chat(E, text);
 const reviewsBefore5 = reviews().length;
@@ -530,8 +687,61 @@ setConfig((c) => { delete c.memory.learning; c.memory.sessionReview = { enabled:
 await sleep(1500);
 if (reviews().length !== reviewsBefore5 || reviewEvents(E).length) bad.push("G5 a review ran with learning or the review off: " + (reviews().length - reviewsBefore5));
 setConfig((c) => { delete c.memory.sessionReview; });
-const evE = (await waitReview(E))[0]?.metadata;
-if (evE?.outcome !== "reviewed" || evE.lessons?.length !== 1) bad.push("G5 control: on again, the review should run: " + JSON.stringify(evE));
+await sleep(1500);
+if (reviews().length !== reviewsBefore5 || reviewEvents(E).length || fs.existsSync(sessionReviewFile(sessionOf(E), paths))) bad.push("G5 turns recorded before the review was turned off must not be reviewed after it is turned on: " + JSON.stringify(reviewEvents(E).map((e) => e.metadata.outcome)));
+const E2 = "sr-e2";
+for (const text of ["SR-CORRECT after it was turned back on", "b", "c", "d"]) await chat(E2, text);
+backdate(E2);
+const evE = (await waitReview(E2))[0]?.metadata;
+if (evE?.outcome !== "reviewed" || evE.lessons?.length !== 1) bad.push("G5 control: turns recorded after it was turned back on are reviewed: " + JSON.stringify(evE));
+
+// G10. Edits and regenerates take their turns out of the marker (the rewind wiring), with the review off too.
+{
+  const H = "sr-h";
+  const U = (content) => ({ role: "user", content });
+  const Asst = (content) => ({ role: "assistant", content });
+  const say = async (held, text) => {
+    const res = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": H }, body: JSON.stringify({ model: "mindstone/default", messages: [...held, U(text)] }) });
+    const raw = await res.text();
+    if (res.status !== 200) throw new Error(`chat ${H}: ${res.status} ${raw.slice(0, 200)}`);
+    return JSON.parse(raw).choices?.[0]?.message?.content ?? "";
+  };
+  const held = [];
+  for (const text of ["first message", "second message", "third message", "fourth message"]) { const r = await say(held, text); held.push(U(text), Asst(r)); }
+  const ids = () => (readSessionReviewMarker(sessionOf(H), paths)?.turns ?? []).map((t) => t.userId);
+  const users = () => userEntries(H);
+  if (ids().length !== 4) bad.push("G10 control: four turns recorded: " + JSON.stringify(ids()));
+  // Regenerate the fourth: the old turn leaves; the rewound turn isn't recorded (as learning skips it).
+  const fourth = users()[3]?.id;
+  await say(held.slice(0, 6), "fourth message");
+  if (!entriesOf(ofConv(H)).some((e) => e.metadata?.event === "conversation_rewound")) bad.push("G10 control: the regenerate did not rewind");
+  if (ids().includes(fourth) || ids().length !== 3) bad.push("G10 a regenerate should take the old turn out: " + JSON.stringify({ ids: ids(), fourth }));
+  // Edit the second with the review and the working note off: the second and third leave both anyway
+  // (retraction sends nothing; the working note's is PR 2's, moved out of its setting's block).
+  const second = users()[1]?.id;
+  const third = users()[2]?.id;
+  const notePending = () => readWorkingNote(sessionOf(H), paths).pending;
+  if (!notePending().includes(second) || !notePending().includes(third)) bad.push("G10 control: the working note should hold the second and third as waiting: " + JSON.stringify(notePending()));
+  setConfig((c) => { c.memory.sessionReview = { enabled: false }; c.memory.workingNote = { enabled: false }; });
+  await say(held.slice(0, 2), "second message, edited");
+  setConfig((c) => { delete c.memory.sessionReview; delete c.memory.workingNote; });
+  if (ids().includes(second) || ids().includes(third) || ids().length !== 1) bad.push("G10 an edit with the review off should still take its turns out: " + JSON.stringify({ ids: ids(), second, third }));
+  if (notePending().includes(second) || notePending().includes(third)) bad.push("G10 an edit with the working note off should still retract its waiting messages: " + JSON.stringify(notePending()));
+}
+
+// G11. A skill idea whose id is an installed skill's makes no card.
+{
+  const I = "sr-i";
+  for (const text of ["SR-SKILL every month draft my invoice reminders", "b", "c", "d"]) await chat(I, text);
+  const ownerId = userEntries(I)[0]?.id;
+  const { createHash } = await import("node:crypto");
+  const id = `sr-skill-${createHash("sha256").update(ownerId).digest("hex").slice(0, 8)}`;
+  fs.mkdirSync(path.join(paths.dataDir, "skills", id), { recursive: true });
+  fs.writeFileSync(path.join(paths.dataDir, "skills", id, "skill.json"), JSON.stringify({ id, label: "Installed already" }));
+  backdate(I);
+  const evI = (await waitReview(I))[0]?.metadata;
+  if (evI?.skillCounts?.clash !== 1 || evI.skillIdeas?.length !== 0 || (await getJson("/admin/approvals")).body.actions?.some((a) => a.summary?.includes(id))) bad.push("G11 an id clash with an installed skill makes no card: " + JSON.stringify(evI?.skillCounts));
+}
 
 // G8. A failing decision model (last: it pauses reviews for 30 s).
 const F = "sr-f";
@@ -568,4 +778,4 @@ process.exit(0);
 JS
 [[ -z "${units_failed}" ]] || fail "unit checks (see above)"
 
-echo "PASS: the session-end review: a conversation idle 30 minutes with 4+ trusted owner messages is reviewed once (structured output only, the replies seen by the decision and never by a writer); a lesson from the owner's correction is written with source session_review, indexed at once, listed in What I learned and undoable; a reply-only lesson is refused; a skill idea is a skill_install card on Approvals from the session review, validated as an agent's proposal, never installed, its approval still gated; helped and didn't-help are ids and codes; dedupe; no review when not idle, under 4 messages, or for a Console user, a connector, a tenant or a scoped run; learning or the review off means no call (the live config is read); off is free, back on needs the permission; doctor reports it; a failure backs off with the turns kept and is given up after 3; no prose in the event; the sweep timer stops on close"
+echo "PASS: the session-end review: a conversation idle 30 minutes with 4+ trusted owner turns is reviewed once (structured output only, the replies seen by the decision and never by a writer, long text cut to fit and no turn dropped); a lesson from the owner's correction is written with source session_review, indexed at once, listed in What I learned and undoable; a lesson already learned from its sources, a reply-only lesson and an exact duplicate are not written; a skill idea is a skill_install card on Approvals with its source ids and excerpt, validated as an agent's proposal, never installed, its approval still gated, and an installed id makes no card; a restart mid-review resumes without remaking its lesson or card; helped and didn't-help name replies; no review when not idle, under 4 turns, for a Console user, a connector, a tenant or a scoped run, or for turns from before an off; edits and regenerates retract (the working note's too) whatever the settings; learning or the review off means no call, also mid-review; off is free, back on needs the permission; doctor reports it; a failure backs off and gives up after 3 tries of the same review; empty markers are deleted and the sweep skips too-new files and carries on past its cap; no prose in the event; the sweep timer stops on close"

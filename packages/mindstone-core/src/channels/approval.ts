@@ -172,6 +172,11 @@ export type ProposedAction = {
   /** persona_kb_create: the private knowledge base to write and ingest on approval (#125). */
   knowledgebase?: PersonaKnowledgebasePayload;
   /**
+   * A skill idea from the session-end review (#317 phase 2, PR 3): the review and the owner messages
+   * (transcript entry ids) it came from. The card's summary says the same, with a short excerpt.
+   */
+  sessionReview?: { reviewId: string; sourceMessageIds: string[] };
+  /**
    * A component card's persona card (#125): it can be approved only after
    * that one is, and is rejected with it.
    */

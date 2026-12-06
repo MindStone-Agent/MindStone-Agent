@@ -476,10 +476,12 @@ export const LEARNED_CONVERSATION_SCAN_MAX = 2000;
 
 /**
  * The learned memories still in memory that came from one conversation (frontmatter `session_key`), newest
- * first, with their full text as written: for the session-end review's dedupe and the ids it shows the
- * decision model (#317 phase 2, PR 3). Reads at most LEARNED_CONVERSATION_SCAN_MAX of the newest files.
+ * first, with their full text as written and the owner messages each came from (`source_message_ids`): for
+ * the session-end review's dedupe (a lesson whose sources are all already sources of one of these is not
+ * written again) and the ids it shows the decision model (#317 phase 2, PR 3). Reads at most
+ * LEARNED_CONVERSATION_SCAN_MAX of the newest files.
  */
-export function learnedMemoriesOfConversation(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; sessionKey: string }): Array<{ id: string; text: string }> {
+export function learnedMemoriesOfConversation(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; sessionKey: string }): Array<{ id: string; text: string; sourceMessageIds: string[] }> {
   const root = learnedMemoryRoot(options.config, options.paths ?? runtimePathsFromEnv());
   const ids: string[] = [];
   for (const year of numericDirs(root, 4)) {
@@ -498,14 +500,15 @@ export function learnedMemoriesOfConversation(options: { config: MindStoneConfig
     }
   }
   ids.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
-  const out: Array<{ id: string; text: string }> = [];
+  const out: Array<{ id: string; text: string; sourceMessageIds: string[] }> = [];
   for (const id of ids.slice(0, LEARNED_CONVERSATION_SCAN_MAX)) {
     try {
       const file = join(root, relativeFileFor(id));
       if (!lstatSync(file).isFile()) continue;
       const parsed = parseMarkdown(readFileSync(file, "utf-8"));
       if (parsed.frontmatter.learned !== "true" || parsed.frontmatter.session_key !== frontmatterValue(options.sessionKey)) continue;
-      out.push({ id, text: parsed.body.trim() });
+      const sourceMessageIds = (parsed.frontmatter.source_message_ids ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+      out.push({ id, text: parsed.body.trim(), sourceMessageIds });
     } catch {
       // An unreadable file is skipped: the dedupe is best-effort, the write is not.
     }

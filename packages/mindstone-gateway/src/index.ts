@@ -201,8 +201,11 @@ import {
   retractWorkingNoteSources,
   workingNoteSettings,
   workingNoteUpdateDue,
+  workingNoteFile,
   SESSION_REVIEW_SWEEP_MS,
   readSessionReviewMarker,
+  noteSessionReviewSetting,
+  sessionReviewFile,
   recordSessionReviewTurn,
   retractSessionReviewTurns,
   sessionReviewSettings,
@@ -2907,33 +2910,38 @@ async function runConfiguredRouteUncounted(input: {
       const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
       const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
       // The working note (#201): the same gate decides which owner messages it may read. Fails open.
-      if (workingNoteSettings(input.config).on) {
+      // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
+      // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
+      // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
+      // The edited message itself is read like any other (learning still skips it). Retraction sends nothing,
+      // so it runs whatever the note's setting, on a conversation that has a note (#317 PR 3 review).
+      let movedToThisTurn = false;
+      if (signals.rewound && userEntry && existsSync(workingNoteFile(input.sessionKey))) {
         try {
-          // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
-          // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
-          // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
-          // The edited message itself is read like any other (learning still skips it).
-          let movedToThisTurn = false;
-          if (signals.rewound && userEntry) {
-            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
-            const droppedIds = change.retracted;
-            if (droppedIds.length || change.moved) {
-              const retracted = retractWorkingNoteSources(input.sessionKey, change);
-              // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
-              movedToThisTurn = retracted.movedSources > 0;
-              if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
-                appendTranscriptEntry({
-                  sessionKey: input.sessionKey,
-                  agentId: input.agentId,
-                  role: "event",
-                  text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
-                  runId: run.id,
-                  source,
-                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
-                });
-              }
+          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+          const droppedIds = change.retracted;
+          if (droppedIds.length || change.moved) {
+            const retracted = retractWorkingNoteSources(input.sessionKey, change);
+            // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
+            movedToThisTurn = retracted.movedSources > 0;
+            if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
+              appendTranscriptEntry({
+                sessionKey: input.sessionKey,
+                agentId: input.agentId,
+                role: "event",
+                text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
+                runId: run.id,
+                source,
+                metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+              });
             }
           }
+        } catch (error) {
+          console.warn(`[mindstone] the working note's taken-back messages were not retracted after this turn: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (workingNoteSettings(input.config).on) {
+        try {
           let noteState: ReturnType<typeof readWorkingNote>;
           // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
           if (ownerWordsOnly && userEntry && !movedToThisTurn) {
@@ -2953,14 +2961,17 @@ async function runConfiguredRouteUncounted(input: {
         }
       }
       // The session-end review (#317 phase 2, PR 3): the same gate decides which turns it may read. An edit
-      // or a regenerate takes its taken-back turns out of the conversation's marker; a trusted turn goes in.
-      // Fails open: nothing here touches the reply.
-      if (sessionReviewSettings(input.config).on) {
-        try {
-          if (signals.rewound && userEntry) {
-            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readSessionReviewMarker(input.sessionKey)?.retracted, ownerWordsOnly: false });
-            retractSessionReviewTurns(input.sessionKey, [...change.retracted, ...(change.moved?.from ?? [])]);
-          }
+      // or a regenerate takes its taken-back turns out of the conversation's marker, whatever the review's
+      // setting (it sends nothing); a trusted turn goes in while the review is on. Whether it is on is noted,
+      // so turns recorded before it was turned off are never reviewed. Fails open: nothing here touches the reply.
+      try {
+        if (signals.rewound && userEntry && existsSync(sessionReviewFile(input.sessionKey))) {
+          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readSessionReviewMarker(input.sessionKey)?.retracted, ownerWordsOnly: false });
+          retractSessionReviewTurns(input.sessionKey, [...change.retracted, ...(change.moved?.from ?? [])]);
+        }
+        const reviewOn = sessionReviewSettings(input.config).on;
+        noteSessionReviewSetting(reviewOn);
+        if (reviewOn) {
           if (userEntry && trustedOwnerMessage) {
             recordSessionReviewTurn(input.sessionKey, {
               userId: userEntry.id,
@@ -2972,9 +2983,9 @@ async function runConfiguredRouteUncounted(input: {
               chatModel: route.result.model?.id,
             });
           }
-        } catch (error) {
-          console.warn(`[mindstone] the session review marker was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
         }
+      } catch (error) {
+        console.warn(`[mindstone] the session review marker was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (userEntry && trustedOwnerMessage) {
         memoryLearning.enqueue({
@@ -3659,7 +3670,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           });
         })()
       : undefined;
-    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase, egress: action.egress } });
+    sendJson(res, 200, { ok: true, action: { ...approvalSummary(action), send: action.send, memory: action.memory, mutation: action.mutation, persona: action.persona, skill: action.skill, components: action.components, ...(listedWorkflows ? { listedWorkflows } : {}), workflow: action.workflow, knowledgebase: action.knowledgebase, egress: action.egress, ...(action.sessionReview ? { sessionReview: action.sessionReview } : {}) } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/skills") {
