@@ -418,6 +418,12 @@ export type MindStoneWorkflowsConfigSection = {
 export type MindStoneSkillsConfigSection = {
   /** Override the skills directory (defaults to <dataDir>/skills; drafts live under <dir>/drafts). */
   dir?: string;
+  /**
+   * Skills load on demand (#342 item 5): the gateway's pi-session turns get a catalog of skills (one line each)
+   * and the `skill_load` tool instead of every skill's full text. On unless set false; false puts every
+   * skill's full text in the prompt, as before. No effect without pi-session or with routing.pi.noExtensions.
+   */
+  loadOnDemand?: boolean;
 };
 
 export type MindStoneKnowledgebasesConfigSection = {

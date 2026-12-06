@@ -15,10 +15,14 @@ is in the agent's prompt only after an admin makes a draft from it and installs 
 from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 `mindstone skill install <id>`.
 
-| Id | What it is for | Size in the prompt |
-| --- | --- | --- |
-| `integration-builder` | Briefs and checklists for APIs, webhooks, channel adapters and tools. | about 2,900 characters |
-| `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. | about 9,300 characters |
+| Id | What it is for | Full text | Catalog line |
+| --- | --- | --- | --- |
+| `integration-builder` | Briefs and checklists for APIs, webhooks, channel adapters and tools. | about 2,900 characters | about 430 characters |
+| `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. | about 9,300 characters | about 520 characters |
+
+With skills on demand (the default on the gateway, see "How skills reach the
+prompt"), the prompt carries the catalog line and the agent loads the full
+text with `skill_load` when a request needs it.
 
 **What the QA skill tells the agent.** For work it did not write, to review it:
 findings ranked by severity with evidence, a verdict for each claim checked,
@@ -48,7 +52,10 @@ permission, and the admin audit log records it as `skill_installed` by user `sys
 - **It never pushes another skill out of the prompt budget.** If installing it would
   leave an installed skill over the budget (or skills are over it already), the gateway
   skips it, logs a warning, and tries again at each start until there is room. Disabled
-  skills aren't counted, so enabling one later can still go over.
+  skills aren't counted, so enabling one later can still go over. The budget is measured
+  in the form the install's turns use at that start: with skills on demand, `qa` takes
+  its catalog line (about 520 characters), not its full text. Turning skills on demand
+  off later can leave a skill over the budget; `mindstone doctor` says so.
 - **A config file that doesn't load** installs nothing; the next start tries again.
 - **Who gets it:** like any installed skill, every turn that gets skills, which includes
   the turns of channel senders allowed tools, not only the owner's own.
@@ -56,20 +63,88 @@ permission, and the admin audit log records it as `skill_installed` by user `sys
   (`409`, "already installed") without force: `skill build --from-builtin qa --force`,
   or uninstall it first.
 
+## How skills reach the prompt
+
+Skills reach the owner's prompt in one of two forms.
+
+**On demand (the default on the gateway).** The prompt carries a catalog: one
+line per skill with its id, its label, its description and its when-to-use
+lines. Each line is cleaned to a single line and capped: the label at 80
+characters, the description at 300, and at most 5 when-to-use lines of 160
+characters each. The prompt tells the agent to call `skill_load` with a skill's
+id before it follows a skill whose description matches the request, and not to
+load a skill that is only mentioned in passing. `skill_load` returns the
+skill's full text (every reviewed field and its `SKILL.md`), the same text the
+full form puts in the prompt. Installed skills are admin-approved, so that text
+is instructions the agent follows, as before.
+
+What `skill_load` enforces, whatever the model asks for:
+
+- **Only this turn's skills.** The id must be an installed skill that loads,
+  is on the turn's skill list (the active persona's, or a workflow step's), and
+  is not disabled. The skills are read again at each call, so a skill disabled
+  or uninstalled during a turn is not loaded. Anything else is refused, and the
+  refusal names the ids the turn can load. An id that is not a skill id
+  (lowercase letters, digits and hyphens) is refused before anything is read.
+- **Size.** At most 40,000 characters of a skill's text come back; past that it
+  is cut, with a line that says so.
+- **What it can't take back.** A skill's text the agent loaded is a tool result
+  in that conversation's history, and it stays there on later turns (until the
+  conversation is compacted or pruned), even after the skill is disabled,
+  uninstalled or replaced. The catalog is rebuilt on every turn, a disabled
+  skill is named in it with the instruction not to act on it, and `skill_load`
+  refuses to load it again; an older copy already in the conversation is not
+  removed. Start a new conversation to be sure the agent has none of it.
+- **Who gets it.** Exactly the turns that get the catalog: a turn that gets
+  skills at all (the owner's, and a connector's tool senders'), on the
+  `pi-session` route, without `routing.pi.noExtensions`, while
+  `skills.loadOnDemand` is not `false`, and only while the turn has a skill to
+  load.
+
+**In full.** Every skill's full text is in the prompt. This is the form for
+`skills.loadOnDemand: false`, for the `placeholder`, `mock` and `pi` routes,
+for `routing.pi.noExtensions` (which takes away every tool the gateway adds),
+for `mindstone chat`, and for the Pi adapter in the terminal. None of those has
+`skill_load`, so none of them gets the catalog.
+
+`skills.loadOnDemand` is set in the config file or with
+`PATCH /admin/config/skills`, and changing it needs no advanced-settings
+permission either way: both forms put only installed skills in the prompt. It
+applies from the next turn. `mindstone doctor` has a `skills.loadOnDemand`
+check, present once a skill is installed, that says which form the gateway's
+turns use and, for the full form, why.
+
 ## The prompt budget
 
-Installed skills share 24,000 characters of the owner's prompt. They load in
-order of id; one that no longer fits is listed by id, label and description
-only, and the agent is told its instructions are not loaded. Nothing is cut
-part-way. Two places say when that happens: the Console's Skills page marks the
-skill "Installed, but over the prompt budget: the agent sees only its name and
-description" (it shows the same line for a skill the active persona's list
-leaves out), and `mindstone doctor` has a `skills.promptBudget` check, present
-once a skill is installed, that warns and names the skills left out (it passes
-with the count and the characters used otherwise). Both measure what a turn
-loads: with an active persona that has its own skill list, only that list. To make room, remove
-or shorten a skill, or give a persona its own skill list: a persona with one
-loads only those.
+Installed skills share 24,000 characters of the owner's prompt. They are
+measured in order of id, in the form the turn uses:
+
+- **On demand**, the budget bounds the catalog. A skill whose catalog line no
+  longer fits gets a short line instead: its id, its label and the first 120
+  characters of its description. The agent can still load it with
+  `skill_load`. A catalog line is at most about 1,450 characters (the built-in
+  ones are about 430 and 520), so the budget holds at least 16 skills before any line
+  is cut short, and usually 40 or more. When the catalog itself is too big,
+  narrow it: give the active persona its own skill list, shorten long
+  descriptions and when-to-use lines, or remove skills.
+- **In full**, a skill that no longer fits is listed by id, label and
+  description only, and the agent is told its instructions are not loaded.
+
+A skill's instructions are never cut part-way in the prompt (`skill_load`
+cuts a skill's text only past 40,000 characters). Two places say when a skill
+is over the budget: the
+Console's Skills page marks the skill "Installed, but over the prompt budget:
+the agent sees only its name and description" (it shows the same line for a
+skill the active persona's list leaves out; on demand, the agent sees the start
+of the description and can still load the skill with `skill_load`, which that
+label doesn't say yet), and `mindstone doctor` has a
+`skills.promptBudget` check, present once a skill is installed, that warns and
+names the skills over the budget (it passes with the count and the characters
+used otherwise). Both measure what an owner's gateway turn loads: the form it
+uses and, with an active persona that has its own skill list, only that list.
+`GET /admin/skills` also carries `loadOnDemand`, the form the Skills page
+measured. To make room, remove or shorten a skill, or give a persona its own
+skill list: a persona with one loads only those.
 
 ## Artifact layout
 
@@ -192,7 +267,8 @@ disabled skill is allowed (it is installed).
 - `mindstone skill load <id> [--json]` — resolution order: installed → draft →
   built-in (an installed artifact shadows a draft of the same id).
 - `mindstone doctor` includes a `skills.catalog` check and, once a skill is
-  installed, `skills.promptBudget`; `mindstone status` reports skill counts.
+  installed, `skills.promptBudget` and `skills.loadOnDemand`; `mindstone status`
+  reports skill counts.
 
 Persona packages reference skills by id in `skills.json`
 ([PERSONAS.md](PERSONAS.md)). While a persona is active, only its listed
@@ -204,6 +280,13 @@ installed skills go into the owner's prompt; with none listed, all of them do
 
 The built-in QA skill and the prompt budget check: `npm run smoke:qa-skill`
 (no model is run; what the agent does with the skill is not tested there).
+
+Skills on demand: `npm run smoke:skill-load` (the catalog, `skill_load`'s set,
+refusals, a skill disabled during a turn, the caps, and a running gateway with
+a scripted stub model: the catalog in the prompt without any skill's text, the
+loaded text reaching the model, a refusal, and no tool with
+`routing.pi.noExtensions`). Whether a real model loads the right skill is the
+tool-use eval's `skill-*` cases (`npm run eval:tool-use`).
 
 Uninstall: `npm run smoke:skill-uninstall` (the admin API on a running
 gateway, with the prompt the mock provider receives) and `npm run smoke:skill`

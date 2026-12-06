@@ -17,6 +17,8 @@
 #   - the turn goes through the gateway: the tools it offered match the case, earlier exchanges are
 #     turns of their own first (answered with the case's reply, never the model's) and reach the model,
 #     and the when-to-use lines of exactly those tools are in the prompt the model gets
+#   - skill_load (#342 item 5): a case that lists it sees the eval's two skills as a catalog and gets the product's
+#     own tool's answer (the skill's text, or its refusal); a case that doesn't sees no skill
 # The harness picks its own free ports. Run it with no MINDSTONE_* settings of your own (it drops them).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,7 +37,8 @@ npm run build:mindstone >/dev/null
 # The scorer and the set checks on their own.
 node --input-type=module <<'JS' || fail "the scorer"
 import { aggregate, cannedResultFor, scoreCase, validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
-import { annotateTodoCalls, offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
+import { annotateTodoCalls, EVAL_SKILLS, offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
+import { EVAL_KNOWN_TOOLS } from "./scripts/tool-use-eval-score.mjs";
 const bad = [];
 const MEM = ["mindstone_memory_search", "mindstone_memory_read"];
 const c = (extra) => ({ id: "x", request: "r", tools: [...MEM, "delegate"], expected: ["mindstone_memory_search"], ...extra });
@@ -170,6 +173,14 @@ if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !=
   const withTodo = turnConfig([...MEM, "todo"]);
   if (withTodo.error || withTodo.todo !== true || turnConfig(MEM).todo !== false) bad.push("the harness's todo switch: " + JSON.stringify(withTodo));
 }
+// skill_load (#342 item 5): known to the harness, only with the memory tools, and the case's own skills switch.
+{
+  if (!EVAL_KNOWN_TOOLS.includes("skill_load")) bad.push("the harness doesn't know skill_load");
+  if (!turnConfig(["skill_load"]).error) bad.push("the harness accepts skill_load without the memory tools");
+  const withSkills = turnConfig([...MEM, "skill_load"]);
+  if (withSkills.error || withSkills.skills !== true || turnConfig(MEM).skills !== false) bad.push("the harness's skills switch: " + JSON.stringify(withSkills));
+  if (EVAL_SKILLS.length !== 2 || EVAL_SKILLS.some((s) => !/^EVAL-SKILL-BODY|\nEVAL-SKILL-BODY/.test(s.skillMarkdown))) bad.push("the eval's skills: " + JSON.stringify(EVAL_SKILLS.map((s) => s.artifact.id)));
+}
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("scorer checks passed");
 JS
@@ -300,6 +311,43 @@ code=$?
 set -e
 [[ "${code}" == "2" ]] && grep -q '^ERROR exact-call' "${TEMP}/dead.out" || { cat "${TEMP}/dead.out"; fail "an unreachable model exited ${code}, not 2 with the case as an ERROR"; }
 
+# skill_load (#342 item 5): a case that lists it has the eval's two skills as a catalog, and the product's own tool
+# answers its call with the skill's real text; a case that doesn't list it sees no skill at all (its prompt unchanged).
+node -e '
+const set = { version: 1, passBar: 1, cases: [
+  { id: "skill-load-call", note: "SMOKE expects PASS", request: "M-CALL skill_load {\"id\": \"trip-expenses\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "skill_load"], expected: ["skill_load"] },
+  { id: "skill-load-refused", note: "SMOKE expects PASS", request: "M-CALL skill_load {\"id\": \"qa\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "skill_load"], expected: ["skill_load"] },
+  { id: "no-skill-case", note: "SMOKE expects PASS", request: "plain answer please", tools: ["mindstone_memory_search", "mindstone_memory_read"], expected: "none" },
+] };
+require("fs").writeFileSync(process.argv[1], JSON.stringify(set));' "${TEMP}/skills.json"
+: >"${STUB_OPENAI_RECORD}"
+set +e
+node scripts/eval-tool-use.mjs --set "${TEMP}/skills.json" --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model --json "${TEMP}/skills-run.json" >"${TEMP}/skills.out" 2>&1
+code=$?
+set -e
+[[ "${code}" == "0" ]] || { cat "${TEMP}/skills.out"; fail "the skill_load run exited ${code}, not 0"; }
+node --input-type=module - "${TEMP}/skills-run.json" "${STUB_OPENAI_RECORD}" <<'JS' || fail "the skill_load run"
+import fs from "node:fs";
+const [file, record] = process.argv.slice(2);
+const run = JSON.parse(fs.readFileSync(file, "utf8"));
+const rows = fs.readFileSync(record, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.trigger !== undefined);
+const bad = [];
+const result = (id) => run.results.find((r) => r.id === id) ?? {};
+for (const r of run.results) if (r.status !== "PASS") bad.push(`${r.id}: ${r.status} ${r.error ?? ""}`);
+const catalog = result("skill-load-call").skillsSection ?? "";
+if (!catalog.includes("- trip-expenses (Trip expense report): ") || !catalog.includes("- incident-postmortem (Incident postmortem): ") || !catalog.includes("call skill_load")) bad.push("the skill case's catalog: " + catalog);
+if (catalog.includes("EVAL-SKILL-BODY")) bad.push("a skill's text is in the skill case's prompt: " + catalog);
+const loaded = rows.filter((r) => r.trigger.includes("trip-expenses")).at(-1)?.toolMessages?.[0] ?? "";
+if (!loaded.includes("EVAL-SKILL-BODY trip-expenses") || !loaded.includes('<skill id="trip-expenses">') || loaded.includes("EVAL-SKILL-BODY incident-postmortem")) bad.push("the product's skill_load did not answer with the skill's text: " + loaded);
+const refused = rows.filter((r) => r.trigger.includes("\"qa\"")).at(-1)?.toolMessages?.[0] ?? "";
+if (!refused.startsWith("Not loaded:") || !refused.includes("Skills you can load: incident-postmortem, trip-expenses.")) bad.push("a skill the eval doesn't have was not refused by the product's tool: " + refused);
+const plain = result("no-skill-case").skillsSection ?? "";
+if (!plain.startsWith("No skills are installed yet.") || plain.includes("trip-expenses") || plain.includes("skill_load")) bad.push("a case without skill_load saw skills: " + plain);
+if (result("no-skill-case").toolsSection?.includes("skill_load")) bad.push("a case without skill_load was told about it");
+if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
+console.log("skill_load run checks passed");
+JS
+
 # The starter set is valid.
 node --input-type=module -e '
 import { validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
@@ -310,4 +358,4 @@ const errors = validateEvalSet(set);
 for (const c of set.cases ?? []) { const setup = turnConfig(c.tools ?? []); if (setup.error) errors.push(c.id + ": " + setup.error); }
 if (errors.length) { console.error(errors.join("\n")); process.exit(1); }' || fail "the starter set scripts/eval-sets/tool-use.json is not valid"
 
-echo "PASS: the tool-use eval scores exact calls, over-calls, under-calls, wrong and unoffered tools, alternatives and allowed extras as labelled, with per-tool precision and recall as counted by hand and exit codes for the pass bar and a bad set; turns go through the gateway with the case's tools and when-to-use lines, earlier turns and canned results reach the model, and no tool runs"
+echo "PASS: the tool-use eval scores exact calls, over-calls, under-calls, wrong and unoffered tools, alternatives and allowed extras as labelled, with per-tool precision and recall as counted by hand and exit codes for the pass bar and a bad set; turns go through the gateway with the case's tools and when-to-use lines, earlier turns and canned results reach the model, and no tool runs but skill_load, which the product's own tool answers over the eval's two skills (a case without it sees no skill)"

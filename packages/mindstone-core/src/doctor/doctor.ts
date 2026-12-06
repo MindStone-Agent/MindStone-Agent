@@ -10,7 +10,7 @@ import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEna
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
-import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig } from "../skills/index.js";
+import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -790,21 +790,42 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   }
   // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
   // which looks like a skill that doesn't work. Say which.
-  // Measured as a turn measures it: an active persona with its own skill list loads only those.
+  // Measured as the gateway's owner turn measures it: an active persona with its own skill list loads only
+  // those, and with skills on demand (#342 item 5) the budget bounds the catalog, not the skills' full text.
   const budgetPersona = config?.personas?.active ? loadMindStonePersona(personasDirFromConfig(config, paths), config.personas.active) : undefined;
   const personaSkills = budgetPersona?.ok && budgetPersona.persona.skills.length ? budgetPersona.persona.skills : undefined;
-  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills });
+  const onDemand = skillsLoadOnDemand(config);
+  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand: onDemand });
   if (skillsPrompt.installed > 0) {
+    const scope = personaSkills ? " (measured for the active persona's skill list)" : "";
     check(
       checks,
       skillsPrompt.listedOnly.length > 0 ? "warn" : "pass",
       "skills.promptBudget",
       "Installed skills fit the prompt budget",
       skillsPrompt.listedOnly.length > 0
-        ? `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room${personaSkills ? " (measured for the active persona's skill list)" : ""}`
-        : personaSkills
-          ? `${skillsPrompt.inPrompt.length} skill(s) in the prompt, ${skillsPrompt.used} of ${skillsPrompt.budget} characters (the active persona's skill list)`
-          : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+        ? onDemand
+          ? `the skills catalog is over the budget of ${skillsPrompt.budget} characters, so the agent sees only the start of the description of: ${skillsPrompt.listedOnly.join(", ")} (it can still load them with skill_load). Skills are listed in order of id; remove a skill, shorten a description or when-to-use line, or give the persona a skill list to make room${scope}`
+          : `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room${scope}`
+        : onDemand
+          ? `${skillsPrompt.inPrompt.length} skill(s) in the catalog, ${skillsPrompt.used} of ${skillsPrompt.budget} characters; their instructions load on demand with skill_load${personaSkills ? " (the active persona's skill list)" : ""}`
+          : personaSkills
+            ? `${skillsPrompt.inPrompt.length} skill(s) in the prompt, ${skillsPrompt.used} of ${skillsPrompt.budget} characters (the active persona's skill list)`
+            : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+    );
+    // How skills reach the prompt (#342 item 5): on demand, or in full and why.
+    check(
+      checks,
+      onDemand ? "pass" : "info",
+      "skills.loadOnDemand",
+      onDemand ? "Skills load on demand" : "Skills are in the prompt in full",
+      onDemand
+        ? "gateway turns get a one-line catalog of skills and load a skill's instructions with skill_load"
+        : config?.skills?.loadOnDemand === false
+          ? "skills.loadOnDemand is false: every skill's full text is in the prompt, within the budget"
+          : config?.routing?.mode !== "pi-session"
+            ? `routing.mode is ${config?.routing?.mode ?? "placeholder"}, which runs no gateway tools: every skill's full text is in the prompt, within the budget`
+            : "routing.pi.noExtensions is set, which takes away skill_load: every skill's full text is in the prompt, within the budget",
     );
   }
 
