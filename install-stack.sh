@@ -61,6 +61,11 @@ Options:
   --without-ollama      Go back to Ollama on this machine (undoes --with-ollama)
   --ollama-url URL      Ollama as the gateway container sees it, ending in /v1.
                         Default: http://host.docker.internal:11434/v1
+  --with-updater        Let an admin update the stack from the Console (#322): installs a small
+                        host updater, run every minute by launchd (macOS) or a systemd user
+                        timer (Linux), that installs a published release by commit, with a
+                        backup, a health check and rollback. Needs python3
+  --without-updater     Remove the host updater (undoes --with-updater)
   --uninstall           Stop and remove the stack's containers. Data is kept
   --help                Show this help
 
@@ -404,9 +409,118 @@ port_is_ours() {
     grep -q "127.0.0.1:$1->"
 }
 
+# -------------------------------------------------------------------------
+# The host updater (#322 part C): a launchd agent (macOS) or a systemd user timer (Linux) that
+# runs <dir>/updater/mindstone-updater.sh every minute, as this user.
+updater_name() { printf 'mindstone-updater-%s' "${COMPOSE_PROJECT_NAME:-mindstone-stack}"; }
+xml_escape() { local v="$1"; v="${v//&/&amp;}"; v="${v//</&lt;}"; v="${v//>/&gt;}"; printf '%s' "${v}"; }
+
+install_updater_agent() {
+  local script="${INSTALL_DIR}/updater/mindstone-updater.sh" name path_dirs docker_dir
+  name="$(updater_name)"
+  docker_dir="$(dirname "$(command -v docker)")"
+  path_dirs="${docker_dir}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  [[ -f "${INSTALL_DIR}/updater/updater.conf" ]] || cat > "${INSTALL_DIR}/updater/updater.conf" <<'CONF'
+# The host updater's settings (#322). The repositories are read only from here, never from a request.
+REPO=MindStone-Agent/MindStone-Agent
+CONSOLE_REPO=MindStone-Agent/mindstone-console
+# Minutes after an update attempt before another is taken.
+COOLDOWN_MINUTES=30
+# Seconds to wait for the gateway and the Console to come up after an update.
+HEALTH_TIMEOUT_SECONDS=600
+CONF
+  case "$(uname -s)" in
+    Darwin)
+      local agents="${HOME}/Library/LaunchAgents" label plist
+      label="com.mindstone.${name}"
+      plist="${agents}/${label}.plist"
+      mkdir -p "${agents}"
+      cat > "${plist}" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$(xml_escape "${script}")</string>
+    <string>--dir</string>
+    <string>$(xml_escape "${INSTALL_DIR}")</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>$(xml_escape "${path_dirs}")</string></dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$(xml_escape "${INSTALL_DIR}/updater/updater.log")</string>
+  <key>StandardErrorPath</key><string>$(xml_escape "${INSTALL_DIR}/updater/updater.log")</string>
+</dict>
+</plist>
+PLIST
+      launchctl bootout "gui/$(id -u)/${label}" >/dev/null 2>&1 || true
+      launchctl bootstrap "gui/$(id -u)" "${plist}" || fail "launchd did not load the updater (${plist})."
+      log "Host updater: launchd agent ${label} (every minute)."
+      ;;
+    Linux)
+      command -v systemctl >/dev/null 2>&1 || fail "--with-updater needs systemd (systemctl --user) on Linux."
+      local units="${HOME}/.config/systemd/user"
+      mkdir -p "${units}"
+      cat > "${units}/${name}.service" <<UNIT
+[Unit]
+Description=MindStone host updater (${INSTALL_DIR})
+
+[Service]
+Type=oneshot
+Environment=PATH=${path_dirs}
+ExecStart=/bin/bash "${script}" --dir "${INSTALL_DIR}"
+StandardOutput=append:${INSTALL_DIR}/updater/updater.log
+StandardError=append:${INSTALL_DIR}/updater/updater.log
+UNIT
+      cat > "${units}/${name}.timer" <<UNIT
+[Unit]
+Description=Run the MindStone host updater every minute
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+
+[Install]
+WantedBy=timers.target
+UNIT
+      systemctl --user daemon-reload
+      systemctl --user enable --now "${name}.timer" || fail "systemd did not start the updater timer (${name}.timer)."
+      log "Host updater: systemd user timer ${name}.timer (every minute). To run it while you are logged out: loginctl enable-linger \$(id -un)"
+      ;;
+    *) fail "--with-updater is supported on macOS and Linux only." ;;
+  esac
+}
+
+remove_updater_agent() {
+  local name label
+  name="$(updater_name)"
+  label="com.mindstone.${name}"
+  case "$(uname -s)" in
+    Darwin)
+      if [[ -f "${HOME}/Library/LaunchAgents/${label}.plist" ]]; then
+        launchctl bootout "gui/$(id -u)/${label}" >/dev/null 2>&1 || true
+        rm -f "${HOME}/Library/LaunchAgents/${label}.plist"
+        log "Host updater removed (launchd agent ${label})."
+      fi
+      ;;
+    Linux)
+      if [[ -f "${HOME}/.config/systemd/user/${name}.timer" ]]; then
+        systemctl --user disable --now "${name}.timer" >/dev/null 2>&1 || true
+        rm -f "${HOME}/.config/systemd/user/${name}.timer" "${HOME}/.config/systemd/user/${name}.service"
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        log "Host updater removed (systemd user timer ${name}.timer)."
+      fi
+      ;;
+  esac
+}
+
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
-  local arg_source="" arg_console_source="" from_github=0
+  local arg_source="" arg_console_source="" from_github=0 updater_mode=""
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -422,6 +536,8 @@ main() {
       --with-ollama) ollama_mode="stack"; shift ;;
       --without-ollama) ollama_mode="host"; shift ;;
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
+      --with-updater) updater_mode="on"; shift ;;
+      --without-updater) updater_mode="off"; shift ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
@@ -449,6 +565,7 @@ main() {
     COMPOSE_PROJECT_NAME="$(env_get "${ENV_FILE}" COMPOSE_PROJECT_NAME)"
     COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-mindstone-stack}"
     log "Stopping the MindStone stack (project ${COMPOSE_PROJECT_NAME})..."
+    remove_updater_agent
     dc --profile ollama down --remove-orphans
     cat <<MSG
 
@@ -700,6 +817,19 @@ MSG
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
   mkdir -p "${INSTALL_DIR}/data/mongo" "${INSTALL_DIR}/data/uploads" "${INSTALL_DIR}/data/images" "${INSTALL_DIR}/data/logs"
+  # The host updater's status (#322), mounted read-only into the gateway. Made on every install,
+  # so the mount always has a folder the stack's user owns.
+  mkdir -p "${INSTALL_DIR}/data/update-status"
+  chmod 755 "${INSTALL_DIR}/data/update-status"
+  # The host updater: on with --with-updater, off with --without-updater, else as an earlier run left it.
+  [[ -n "${updater_mode}" ]] || updater_mode="$(env_get "${ENV_FILE}" MINDSTONE_UPDATER)"
+  [[ "${updater_mode}" == "on" ]] || updater_mode="off"
+  if [[ "${updater_mode}" == "on" ]]; then
+    command -v python3 >/dev/null 2>&1 || fail "--with-updater needs python3 on this machine."
+    mkdir -p "${INSTALL_DIR}/updater"
+    download "${msa_files}/deploy/updater/mindstone-updater.sh" "${INSTALL_DIR}/updater/mindstone-updater.sh"
+    chmod 755 "${INSTALL_DIR}/updater/mindstone-updater.sh"
+  fi
   if [[ -f "${INSTALL_DIR}/compose.override.yml" ]]; then
     log "Using your compose.override.yml."
   fi
@@ -782,6 +912,14 @@ MSG
   }
   wait_for gateway "http://127.0.0.1:${MINDSTONE_GATEWAY_PORT}/health" 180
   wait_for console "http://127.0.0.1:${CONSOLE_PORT}/" 300
+
+  # The host updater (#322): installed or removed after the stack is up.
+  env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"${updater_mode}"
+  if [[ "${updater_mode}" == "on" ]]; then
+    install_updater_agent
+  else
+    remove_updater_agent
+  fi
 
   # -------------------------------------------------------------------------
   # The Console's admin account
@@ -912,6 +1050,18 @@ COMPOSE_* or OLLAMA_BASE_URL exported in your shell overrides it, so unset those
   Start:      cd "${INSTALL_DIR}" && docker compose up -d
   Customise:  put your changes in ${INSTALL_DIR}/compose.override.yml (never overwritten)
 MSG
+  if [[ "${updater_mode}" == "on" ]]; then
+    cat <<MSG
+  Updates:    an admin can update from the Console (MindStone settings > Updates); the host
+              updater keeps a backup in ${INSTALL_DIR}/backups and rolls back if the new
+              version doesn't come up. Its log: ${INSTALL_DIR}/updater/updater.log
+MSG
+  else
+    cat <<MSG
+  Updates:    MindStone settings shows when a newer release is out. To let an admin install
+              it from the Console, run this again with --with-updater.
+MSG
+  fi
   if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
     cat <<MSG
   Update:     git pull in your checkout(s), then run install-stack.sh again${dir_flag}

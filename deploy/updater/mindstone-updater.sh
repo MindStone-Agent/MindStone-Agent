@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# MindStone host updater (#322 part C).
+#
+# Installed by `install-stack.sh --with-updater` into <dir>/updater/ and run every minute by
+# launchd (macOS) or a systemd user timer (Linux), as the user who owns the install. Each run:
+#   1. writes a heartbeat the gateway shows (data/update-status/updater.json);
+#   2. takes the lock (one update at a time) and looks for an admin's request in the gateway's
+#      data volume (docker compose cp), removing it at once so it is never run twice;
+#   3. checks the request: exactly {version, requestedBy, at}, a release version;
+#   4. refuses within the cooldown after any attempt;
+#   5. resolves the version against the releases API of the repository in ITS OWN config (never
+#      the request's): a published, non-draft release, its commit SHA, and the Console release its
+#      notes name and that release's commit SHA;
+#   6. backs up the install's config and secrets and the gateway's data volumes;
+#   7. runs that release's install-stack.sh with both SHAs, then health-checks the gateway and the
+#      Console; on a failure it runs the previous installer with the previous refs and checks again.
+# It writes data/update-status/status.json (the gateway mounts that folder read-only) and appends
+# each outcome to data/update-status/history.jsonl.
+#
+# Usage: mindstone-updater.sh --dir <install dir>
+set -euo pipefail
+umask 022
+
+UPDATER_VERSION=1
+REQUEST_IN_CONTAINER=/home/node/.mindstone-agent/data/admin/update-request.json
+
+die() { printf '[updater] %s\n' "$*" >&2; exit 1; }
+log() { printf '[updater] %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+
+DIR=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dir) DIR="${2:-}"; shift 2 ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+[[ -n "${DIR}" && -d "${DIR}" && -f "${DIR}/.mindstone-stack" ]] || die "--dir must be a stack install folder"
+DIR="$(cd -P "${DIR}" && pwd)"
+UPD="${DIR}/updater"
+STATUS_DIR="${DIR}/data/update-status"
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
+command -v docker >/dev/null 2>&1 || die "docker is required"
+command -v curl >/dev/null 2>&1 || die "curl is required"
+mkdir -p "${UPD}" "${STATUS_DIR}"
+chmod 755 "${STATUS_DIR}"
+
+# --- Settings: the updater's own file, read as KEY=VALUE (never sourced).
+conf() { # conf KEY DEFAULT
+  local value=""
+  if [[ -f "${UPD}/updater.conf" ]]; then
+    value="$(sed -n "s/^$1=//p" "${UPD}/updater.conf" | tail -n 1)"
+  fi
+  printf '%s' "${value:-$2}"
+}
+envval() { # envval KEY (from the install's .env)
+  sed -n "s/^$1=//p" "${DIR}/.env" 2>/dev/null | tail -n 1
+}
+REPO="$(conf REPO MindStone-Agent/MindStone-Agent)"
+CONSOLE_REPO="$(conf CONSOLE_REPO MindStone-Agent/mindstone-console)"
+COOLDOWN_MINUTES="$(conf COOLDOWN_MINUTES 30)"
+HEALTH_TIMEOUT_SECONDS="$(conf HEALTH_TIMEOUT_SECONDS 600)"
+API_BASE="$(conf API_BASE https://api.github.com)"
+RAW_BASE="$(conf RAW_BASE https://raw.githubusercontent.com)"
+# A test setting: makes every health check fail, to prove the rollback.
+FORCE_HEALTH_FAIL="$(conf FORCE_HEALTH_FAIL 0)"
+for repo in "${REPO}" "${CONSOLE_REPO}"; do
+  [[ "${repo}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "${repo}" != *..* ]] || die "not a repository: ${repo}"
+done
+[[ "${COOLDOWN_MINUTES}" =~ ^[0-9]{1,5}$ && "${HEALTH_TIMEOUT_SECONDS}" =~ ^[0-9]{1,5}$ ]] || die "COOLDOWN_MINUTES and HEALTH_TIMEOUT_SECONDS must be whole numbers"
+[[ "${API_BASE}" =~ ^https?://[^[:space:]]+$ && "${RAW_BASE}" =~ ^https?://[^[:space:]]+$ ]] || die "API_BASE and RAW_BASE must be http(s) URLs"
+
+PROJECT="$(envval COMPOSE_PROJECT_NAME)"
+PROJECT="${PROJECT:-mindstone-stack}"
+[[ "${PROJECT}" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "not a compose project name: ${PROJECT}"
+GATEWAY_PORT="$(envval MINDSTONE_GATEWAY_PORT)"; GATEWAY_PORT="${GATEWAY_PORT:-19789}"
+CONSOLE_PORT="$(envval CONSOLE_PORT)"; CONSOLE_PORT="${CONSOLE_PORT:-3080}"
+dc() { docker compose -p "${PROJECT}" --project-directory "${DIR}" -f "${DIR}/compose.yml" "$@"; }
+
+# --- JSON helpers (python3, no shell interpolation into JSON).
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+json_write() { # json_write FILE KEY=VALUE...  (atomic; values are strings)
+  local file="$1"; shift
+  python3 - "${file}" "$@" <<'PY'
+import json, os, sys, tempfile
+path, pairs = sys.argv[1], sys.argv[2:]
+data = {}
+for pair in pairs:
+    key, _, value = pair.partition("=")
+    if value != "":
+        data[key] = value
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+}
+json_append() { # json_append FILE KEY=VALUE...
+  local file="$1"; shift
+  python3 - "${file}" "$@" <<'PY'
+import json, sys
+path, pairs = sys.argv[1], sys.argv[2:]
+data = {k: v for k, _, v in (p.partition("=") for p in pairs) if v != ""}
+with open(path, "a") as f:
+    f.write(json.dumps(data) + "\n")
+PY
+  chmod 644 "${file}"
+}
+json_get() { # json_get FILE EXPR  (python expression on `d`; prints "" when missing)
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    v = eval(sys.argv[2], {"__builtins__": {}}, {"d": d})
+    print("" if v is None else v)
+except Exception:
+    print("")
+PY
+}
+
+STATUS_FILE="${STATUS_DIR}/status.json"
+HISTORY_FILE="${STATUS_DIR}/history.jsonl"
+status() { json_write "${STATUS_FILE}" "$@"; }
+record() { json_append "${HISTORY_FILE}" "at=$(now)" "$@"; }
+
+# --- 1. Heartbeat, every run.
+json_write "${STATUS_DIR}/updater.json" "lastSeen=$(now)" "updaterVersion=${UPDATER_VERSION}" "repo=${REPO}"
+
+# --- 2. One run at a time.
+LOCK="${UPD}/.lock"
+if ! mkdir "${LOCK}" 2>/dev/null; then
+  # A lock older than six hours is from a run that died (a reboot mid-update): take it over.
+  if [[ -n "$(find "${LOCK}" -maxdepth 0 -mmin +360 2>/dev/null)" ]]; then
+    rm -rf "${LOCK}" && mkdir "${LOCK}" || exit 0
+    log "took over a stale lock"
+  else
+    exit 0
+  fi
+fi
+trap 'rm -rf "${LOCK}"' EXIT
+
+REQ="${UPD}/request.json"
+rm -f "${REQ}"
+dc cp "gateway:${REQUEST_IN_CONTAINER}" "${REQ}" >/dev/null 2>&1 || exit 0
+[[ -s "${REQ}" ]] || exit 0
+# Taken: removed from the gateway at once, so a crash below can't run it again.
+dc exec -T gateway rm -f "${REQUEST_IN_CONTAINER}" >/dev/null 2>&1 || log "could not remove the request from the gateway"
+log "picked up an update request"
+
+# --- 3. The request: exactly {version, requestedBy, at}.
+parsed="$(python3 - "${REQ}" <<'PY'
+import json, re, sys
+try:
+    raw = open(sys.argv[1]).read()
+    if len(raw) > 4096:
+        raise ValueError
+    d = json.loads(raw)
+    ok = (isinstance(d, dict) and set(d) == {"version", "requestedBy", "at"}
+          and all(isinstance(d[k], str) for k in d)
+          and re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?", d["version"])
+          and len(d["version"]) <= 40
+          and re.fullmatch(r"[A-Za-z0-9_.@:-]{1,100}", d["requestedBy"])
+          and len(d["at"]) <= 40)
+    print(f'{d["version"]} {d["requestedBy"]}' if ok else "")
+except Exception:
+    print("")
+PY
+)" || parsed=""
+VERSION=""; REQUESTED_BY=""
+if [[ "${parsed}" == *" "* ]]; then VERSION="${parsed%% *}"; REQUESTED_BY="${parsed#* }"; fi
+rm -f "${REQ}"
+if [[ -z "${VERSION:-}" || -z "${REQUESTED_BY:-}" ]]; then
+  status "state=rejected" "finishedAt=$(now)" "error=the update request was not in the expected form"
+  record "outcome=rejected" "error=malformed request"
+  log "rejected a malformed request"
+  exit 0
+fi
+
+# --- 4. Cooldown after any attempt.
+LAST="${UPD}/last-attempt"
+if [[ -f "${LAST}" ]]; then
+  last="$(cat "${LAST}" 2>/dev/null || echo 0)"
+  if [[ "${last}" =~ ^[0-9]+$ ]] && (( $(date +%s) - last < COOLDOWN_MINUTES * 60 )); then
+    status "state=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "error=an update was attempted less than ${COOLDOWN_MINUTES} minutes ago; ask again later"
+    record "outcome=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=cooldown"
+    log "refused ${VERSION}: cooldown"
+    exit 0
+  fi
+fi
+date +%s > "${LAST}"
+
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+BK="${DIR}/backups/${TS}"
+mkdir -p "${BK}"
+chmod 700 "${DIR}/backups" "${BK}"
+LOGFILE="${BK}/update.log"
+exec 3>>"${LOGFILE}"
+fail_early() { # fail_early ERROR: nothing was changed
+  status "state=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
+  record "outcome=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=$1"
+  log "failed ${VERSION}: $1"
+  exit 0
+}
+
+# --- 5. Resolve the release by commit, from this updater's own repositories.
+api() { curl -fsS --max-time 30 -H 'Accept: application/vnd.github+json' -H "User-Agent: MindStone-updater/${UPDATER_VERSION}" "${API_BASE%/}$1"; }
+release_json="${BK}/release.json"
+api "/repos/${REPO}/releases/tags/v${VERSION}" > "${release_json}" 2>&3 || fail_early "v${VERSION} is not a published release of ${REPO}"
+[[ "$(json_get "${release_json}" 'd.get("draft") is False and d.get("tag_name") == "v'"${VERSION}"'"')" == "True" ]] || fail_early "v${VERSION} is not a published release of ${REPO}"
+CONSOLE_VERSION="$(python3 - "${release_json}" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+m = re.search(r"MindStone Console\W{0,4}v?((0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?)", d.get("body") or "")
+print(m.group(1) if m else "")
+PY
+)"
+[[ -n "${CONSOLE_VERSION}" ]] || fail_early "the v${VERSION} release notes name no MindStone Console version"
+sha_of() { # sha_of REPO TAG
+  local out="${BK}/commit-$(printf '%s' "$1$2" | tr -c 'A-Za-z0-9' '_').json"
+  api "/repos/$1/commits/$2" > "${out}" 2>&3 || return 1
+  local sha; sha="$(json_get "${out}" 'd.get("sha")')"
+  [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s' "${sha}"
+}
+TARGET_SHA="$(sha_of "${REPO}" "v${VERSION}")" || fail_early "v${VERSION} could not be resolved to a commit"
+console_release="${BK}/console-release.json"
+api "/repos/${CONSOLE_REPO}/releases/tags/v${CONSOLE_VERSION}" > "${console_release}" 2>&3 || fail_early "Console v${CONSOLE_VERSION} is not a published release of ${CONSOLE_REPO}"
+[[ "$(json_get "${console_release}" 'd.get("draft") is False')" == "True" ]] || fail_early "Console v${CONSOLE_VERSION} is not a published release"
+TARGET_CONSOLE_SHA="$(sha_of "${CONSOLE_REPO}" "v${CONSOLE_VERSION}")" || fail_early "Console v${CONSOLE_VERSION} could not be resolved to a commit"
+
+# The refs installed now, to roll back to.
+FROM_REF="$(envval MINDSTONE_REF)"
+FROM_CONSOLE_REF="$(envval CONSOLE_COMMIT)"; FROM_CONSOLE_REF="${FROM_CONSOLE_REF:-$(envval CONSOLE_REF)}"
+[[ -n "${FROM_REF}" && -n "${FROM_CONSOLE_REF}" ]] || fail_early "the install's current refs are not in .env"
+
+running() { # running STATE [ERROR]
+  status "state=$1" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "startedAt=${STARTED}" \
+    "fromRef=${FROM_REF}" "toRef=${TARGET_SHA}" "fromConsoleRef=${FROM_CONSOLE_REF}" "toConsoleRef=${TARGET_CONSOLE_SHA}" \
+    "backup=${BK}" "log=${LOGFILE}" "error=${2:-}" ${3:+"finishedAt=$3"}
+}
+STARTED="$(now)"
+running running
+log "updating to v${VERSION} (${TARGET_SHA}), Console v${CONSOLE_VERSION} (${TARGET_CONSOLE_SHA}); backup ${BK}"
+
+# --- 6. Backup: config and secrets, then the gateway's data volumes.
+mkdir -p "${BK}/files"
+for f in .env gateway.env console.env search.env compose.yml compose.override.yml librechat.yaml updater/updater.conf; do
+  [[ -f "${DIR}/${f}" ]] && cp -p "${DIR}/${f}" "${BK}/files/$(printf '%s' "${f}" | tr '/' '_')"
+done
+chmod -R go-rwx "${BK}/files"
+gateway_image="$(dc images -q gateway 2>/dev/null | head -n 1)"
+for vol in gateway-runtime pi-agent; do
+  if [[ -n "${gateway_image}" ]] && docker volume inspect "${PROJECT}_${vol}" >/dev/null 2>&1; then
+    docker run --rm --network none --entrypoint tar -v "${PROJECT}_${vol}:/v:ro" "${gateway_image}" czf - -C /v . > "${BK}/${vol}.tgz" 2>&3 \
+      || fail_early "the ${vol} volume could not be backed up"
+  fi
+done
+chmod 600 "${BK}"/*.tgz 2>/dev/null || true
+
+# --- 7. Install by commit, health-check, roll back on failure.
+fetch_installer() { # fetch_installer REF OUT
+  curl -fsS --max-time 60 "${RAW_BASE%/}/${REPO}/$1/install-stack.sh" -o "$2" 2>&3 && [[ -s "$2" ]]
+}
+fetch_installer "${TARGET_SHA}" "${BK}/install-stack.sh" || fail_early "the v${VERSION} installer could not be downloaded"
+fetch_installer "${FROM_REF}" "${BK}/install-stack.previous.sh" || fail_early "the current version's installer could not be downloaded, so a rollback would not be possible; nothing was changed"
+
+healthy() {
+  [[ "${FORCE_HEALTH_FAIL}" == "1" ]] && { echo "health check forced to fail (FORCE_HEALTH_FAIL=1)" >&3; return 1; }
+  local deadline=$(( $(date +%s) + HEALTH_TIMEOUT_SECONDS ))
+  while (( $(date +%s) < deadline )); do
+    if curl -fsS --max-time 10 "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 \
+      && [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:${CONSOLE_PORT}/login")" == "200" ]]; then
+      return 0
+    fi
+    sleep 10
+  done
+  return 1
+}
+install_refs() { # install_refs INSTALLER REF CONSOLE_REF
+  echo "== $(now) install-stack.sh --ref $2 --console-ref $3" >&3
+  bash "$1" --dir "${DIR}" --ref "$2" --console-ref "$3" >&3 2>&3
+}
+
+if install_refs "${BK}/install-stack.sh" "${TARGET_SHA}" "${TARGET_CONSOLE_SHA}" && healthy; then
+  running succeeded "" "$(now)"
+  record "outcome=succeeded" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "toRef=${TARGET_SHA}" "toConsoleRef=${TARGET_CONSOLE_SHA}" "fromRef=${FROM_REF}" "backup=${BK}"
+  log "updated to v${VERSION}"
+  exit 0
+fi
+
+reason="the update to v${VERSION} did not come up healthy"
+running rolling_back "${reason}; rolling back"
+log "${reason}; rolling back to ${FROM_REF} / ${FROM_CONSOLE_REF}"
+if install_refs "${BK}/install-stack.previous.sh" "${FROM_REF}" "${FROM_CONSOLE_REF}" && FORCE_HEALTH_FAIL=0 healthy; then
+  running rolled_back "${reason}; rolled back to the previous version" "$(now)"
+  record "outcome=rolled_back" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "fromRef=${FROM_REF}" "backup=${BK}"
+  log "rolled back"
+else
+  running rollback_failed "${reason}, and the rollback did not come up healthy either; the backup is in ${BK}" "$(now)"
+  record "outcome=rollback_failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "fromRef=${FROM_REF}" "backup=${BK}"
+  log "rollback failed; backup in ${BK}"
+fi
+exit 0
