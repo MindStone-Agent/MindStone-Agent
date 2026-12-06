@@ -217,7 +217,9 @@ if ! grep -q 'MindStone Gateway status' <<<"${OUTPUT}" || ! grep -q 'Live probe:
   echo "Pi adapter gateway status command did not report non-probing gateway status" >&2
   exit 1
 fi
-if ! grep -q 'MindStone channel/surface status' <<<"${OUTPUT}" || ! grep -q 'Telegram: not implemented/validated' <<<"${OUTPUT}" || ! grep -q 'diagnostic only' <<<"${OUTPUT}"; then
+# Honest status: a channel with a connector reads as available (Telegram, since its connector landed in
+# b19fe01, #17), and one that is only planned (Signal) still reads as not implemented.
+if ! grep -q 'MindStone channel/surface status' <<<"${OUTPUT}" || ! grep -q -- '- Telegram: available; configured=false' <<<"${OUTPUT}" || ! grep -q -- '- Signal: not implemented/validated yet; configured=false' <<<"${OUTPUT}" || ! grep -q 'diagnostic only' <<<"${OUTPUT}"; then
   echo "Pi adapter channels command did not report honest channel status" >&2
   exit 1
 fi
