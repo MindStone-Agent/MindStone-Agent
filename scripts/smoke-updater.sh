@@ -103,6 +103,9 @@ release acme/console v0.2.0-beta false "console" "${SHA_CON}"
 release acme/agent v0.4.0-beta true "a draft. MindStone Console 0.2.0-beta" 5555555555555555555555555555555555555555
 release acme/agent v0.5.0-beta false "no console named" 6666666666666666666666666666666666666666
 installer acme/agent "${SHA_NEW}" 0
+# The draft and the release with no Console have installers too, so only their own checks stop them.
+installer acme/agent 5555555555555555555555555555555555555555 0
+installer acme/agent 6666666666666666666666666666666666666666 0
 installer acme/agent 1111111111111111111111111111111111111111 0
 API_PORT="${API_PORT}" ROOT="${T}" node <<'NODE' >>"${T}/stub.log" 2>&1 &
 const { createServer } = require("node:http");
@@ -190,10 +193,12 @@ want "${S}/status.json" state refused "within the cooldown"
 [[ ! -f "${T}/installs.log" ]] || { echo "a refused request should install nothing" >&2; exit 1; }
 
 # --- 6. A draft, and notes with no Console: failed before anything changes.
-for v in 0.4.0-beta 0.5.0-beta 0.9.9; do
+for case in "0.4.0-beta|*is not a published release of acme/agent*" "0.5.0-beta|*name no MindStone Console version*" "0.9.9|*is not a published release of acme/agent*"; do
+  v="${case%%|*}"; why="${case#*|}"
   fresh; request "{\"version\":\"${v}\",\"requestedBy\":\"admin1\",\"at\":\"x\"}"
   run
   want "${S}/status.json" state failed "v${v}"
+  want_like "${S}/status.json" error "${why}" "v${v}: the reason"
   [[ ! -f "${T}/installs.log" ]] || { echo "v${v} should install nothing" >&2; exit 1; }
 done
 
