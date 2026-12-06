@@ -240,7 +240,8 @@ sandbox_exec() { docker exec -u 0 "${SANDBOX_ID}" sh -c "$1"; }
 [[ "$(turn hostname 'TOOL:bash:{"command":"hostname"}')" == 200 ]] || fail "the hostname turn"
 # The owner's turn: the sandbox's four tools and share_file, and the memory tools every owner turn on the
 # pi-session route has had since #120 (#320, 960dbf2); they run on the gateway, not in the sandbox or a shell.
-[[ "$(last_tools)" == '["bash","edit","mindstone_memory_read","mindstone_memory_search","read","share_file","web_fetch","write"]' ]] || fail "the owner should be offered exactly bash, edit, mindstone_memory_read, mindstone_memory_search, read, share_file, web_fetch, write: $(last_tools)"
+# Also the agent's save tools (#349) and web_fetch (#342), gateway tools on owner turns by default.
+[[ "$(last_tools)" == '["bash","edit","memory_save","mindstone_memory_read","mindstone_memory_search","read","share_file","web_fetch","working_note_add","write"]' ]] || fail "the owner should be offered exactly bash, edit, memory_save, mindstone_memory_read, mindstone_memory_search, read, share_file, web_fetch, working_note_add, write: $(last_tools)"
 R="$(tool_result)"
 expect_in "mindstone-sandbox" "${R}" "bash hostname"
 expect_out "$(hostname)" "${R}" "bash hostname (the gateway's host name)"
