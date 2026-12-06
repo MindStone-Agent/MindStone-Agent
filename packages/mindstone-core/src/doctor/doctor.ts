@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, sqliteMemoryIndexCoverage } from "../memory/index.js";
+import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
@@ -456,12 +456,19 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const probe = options.learningProbe;
   const calibration = `not calibrated`;
   if (learning.refused) {
-    check(checks, "warn", "memory.learning", "Learning from conversations and the working note are off: the decision model is refused", `decision model ${learning.decisionModel} (${calibration}): ${learning.refused.reason}. Fix: ${learning.refused.fix}`);
+    check(checks, "warn", "memory.learning", "Learning from conversations and the working note's background updates are off: the decision model is refused", `decision model ${learning.decisionModel} (${calibration}): ${learning.refused.reason}. Fix: ${learning.refused.fix}`);
   } else if (!learning.on) {
-    const suggestion = probe?.suggestion
-      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion} to turn learning on${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}`
+    // Implicit learning off (the default): both the opt-in and a decision model are needed to turn learning on.
+    const needs = learning.implicitOff
+      ? `; learning needs both memory.implicitLearning.enabled true (the advanced-settings permission in the admin API) and a decision model (routing.backgroundDecisionModel)`
       : "";
-    check(checks, "info", "memory.learning", "Learning from conversations is off", `${learning.reason ?? "off"}${suggestion}`);
+    const suggestion = probe?.suggestion
+      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion}${learning.implicitOff ? " and memory.implicitLearning.enabled to true" : ""} to turn learning on${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}`
+      : "";
+    // A configured decision model that would be refused is still shown, as information, with implicit learning off.
+    const configured = learning.implicitOff && learning.decisionModel ? decisionModelSettings(config, paths) : undefined;
+    const wouldRefuse = configured?.refused ? `; the configured decision model ${learning.decisionModel} would be refused: ${configured.refused.reason}. Fix: ${configured.refused.fix}` : "";
+    check(checks, "info", "memory.learning", "Learning from conversations is off", `${learning.reason ?? "off"}${needs}${wouldRefuse}${suggestion}`);
   } else {
     // The writer as the caller found it in Pi's registry (the probe), else as configured.
     const writer = probe?.writer?.detail ?? (learning.writerModel ? `writer ${learning.writerModel}` : "writer: the model each turn runs on");
@@ -476,7 +483,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     } else if (probe.ok) {
       check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} answers on /v1/systemone${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${calibration}, ${writer}${where}`);
     } else if (probe.refused) {
-      check(checks, "warn", "memory.learning", "Learning from conversations and the working note are off: the decision model is refused", `decision model ${learning.decisionModel} is refused (${calibration}): ${probe.error ?? "not a decision model"}. Learning and the working note stay off until it is fixed. Fix: ${probe.fix ?? "set routing.backgroundDecisionModel to a decision model on a local Ollama provider, or clear it"}; ${writer}`);
+      check(checks, "warn", "memory.learning", "Learning from conversations and the working note's background updates are off: the decision model is refused", `decision model ${learning.decisionModel} is refused (${calibration}): ${probe.error ?? "not a decision model"}. Learning and the working note's background updates stay off until it is fixed (an existing note is still placed in the prompt). Fix: ${probe.fix ?? "set routing.backgroundDecisionModel to a decision model on a local Ollama provider, or clear it"}; ${writer}`);
     } else {
       check(checks, "warn", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is not reachable: ${probe.error ?? "no answer"}${probe.fix ? ` (${probe.fix})` : ""}; turns are not learned from until it answers, ${calibration}, ${writer}${where}`);
     }

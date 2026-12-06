@@ -405,12 +405,12 @@ const w5 = workingNoteOpsFromRun(fake(sixAnswers), { messages: six, items: [] })
 if (w5.ops.add.length !== 4 || !w5.repairs.some((r) => /past the 4/.test(r)) || !w5.ops.add.some((a) => a.class === "rule") || !w5.ops.add.some((a) => a.source_entry_ids.join() === "e3") || w5.rulesRefused) bad.push("D8 past 4 adds: the rule kept first (the drop vetoes nothing), then the most important: " + JSON.stringify(w5));
 
 // D9. Setup default and doctor.
-const wizard = async (tags, current) => {
+const wizard = async (tags, current, implicit = false) => {
   let initial;
   const cfgPath = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, `wizard-${Math.random().toString(16).slice(2)}.json`);
   fs.writeFileSync(cfgPath, JSON.stringify(current ? { routing: { backgroundDecisionModel: current } } : {}));
   const prompter = {
-    note: async () => undefined, confirm: async () => false, text: async () => "",
+    note: async () => undefined, confirm: async ({ message }) => (/implicit learning/.test(message) ? implicit : false), text: async () => "",
     select: async ({ message, options, initialValue }) => {
       if (/Background decision model/.test(message)) { initial = initialValue; return initialValue; }
       if (message === "Vector store") return "sqlite-vec";
@@ -419,10 +419,13 @@ const wizard = async (tags, current) => {
     },
   };
   const result = await runMindStoneConfigWizard(prompter, { configPath: cfgPath, sections: ["memory"], dryRun: true, showIntro: false, showHeader: false, ...(tags ? { ollamaTags: tags } : {}) });
-  return { initial, model: result.config.routing?.backgroundDecisionModel };
+  return { initial, model: result.config.routing?.backgroundDecisionModel, implicit: result.config.memory?.implicitLearning?.enabled };
 };
 const withTev1 = await wizard(["llama3", "tev1:latest"]);
 if (withTev1.initial !== "tev1" || withTev1.model !== "ollama/tev1:latest") bad.push("D9 tev1 listed: the memory section's default is tev1: " + JSON.stringify(withTev1));
+if (withTev1.implicit !== false) bad.push("D9 declining implicit learning in the memory section leaves it off");
+const optIn = await wizard(["tev1:latest"], undefined, true);
+if (optIn.model !== "ollama/tev1:latest" || optIn.implicit !== true) bad.push("D9 answering yes to implicit learning turns it on: " + JSON.stringify(optIn));
 const without = await wizard(["llama3"]);
 if (without.initial !== "off" || without.model !== undefined) bad.push("D9 tev1 not listed: the default is off: " + JSON.stringify(without));
 const kept9 = await wizard(["tev1:latest"], "ollama/nimble:latest");
@@ -482,7 +485,7 @@ const dPending = doctorFor(cfg("ollama/tev1:latest"), { ok: false, notChecked: t
 if (dPending?.severity !== "info" || !/not checked yet/.test(dPending.detail) || /not reachable/.test(dPending.detail) || !/not calibrated/.test(dPending.detail)) bad.push("D9 doctor, a probe it couldn't wait for: " + JSON.stringify(dPending));
 const dGate = doctorFor(cfg("ollama/tev1:latest"), { ok: true, fromGateway: true, calibrated: false });
 if (dGate?.severity !== "pass" || !/passed the gateway's probe/.test(dGate.detail)) bad.push("D9 doctor, the gateway's own validation: " + JSON.stringify(dGate));
-if (!/^Learning from conversations and the working note are off/.test(dChat?.title ?? "") || !/^Learning from conversations and the working note are off/.test(dRefused?.title ?? "")) bad.push("D9 a refused decision model's doctor title says off: " + JSON.stringify([dChat?.title, dRefused?.title]));
+if (!/^Learning from conversations and the working note's background updates are off/.test(dChat?.title ?? "") || !/^Learning from conversations and the working note's background updates are off/.test(dRefused?.title ?? "")) bad.push("D9 a refused decision model's doctor title says off: " + JSON.stringify([dChat?.title, dRefused?.title]));
 
 // D10. The byte budget.
 const CJK = "\u6f22".repeat(2000);
@@ -624,18 +627,36 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const { scoreCase, passBar } = await import("./scripts/probe-score.mjs");
   const set13 = JSON.parse(fs.readFileSync("scripts/probe-sets/learning.json", "utf8"));
   const byId = Object.fromEntries(set13.cases.map((c) => [c.id, c]));
-  const over13 = scoreCase(byId["pref-clint"], ["preference", "decision"]);
-  if (over13.pass || over13.over.join() !== "decision" || over13.under.length) bad.push("D13 over-keeping [preference, decision] on pref-clint must fail, with decision over: " + JSON.stringify(over13));
-  if (!scoreCase(byId["pref-clint"], ["preference"]).pass) bad.push("D13 control: pref-clint keeping [preference] passes");
-  if (scoreCase(byId["pref-clint"], []).under.join() !== "preference") bad.push("D13 pref-clint keeping nothing is under by preference");
+  const over13 = scoreCase(byId["pref-sam"], ["preference", "decision"]);
+  if (over13.pass || over13.over.join() !== "decision" || over13.under.length) bad.push("D13 over-keeping [preference, decision] on pref-sam must fail, with decision over: " + JSON.stringify(over13));
+  if (!scoreCase(byId["pref-sam"], ["preference"]).pass) bad.push("D13 control: pref-sam keeping [preference] passes");
+  if (scoreCase(byId["pref-sam"], []).under.join() !== "preference") bad.push("D13 pref-sam keeping nothing is under by preference");
   if (!scoreCase(byId["correction-lark"], ["correction", "fact"]).pass || scoreCase(byId["correction-lark"], ["correction", "lesson"]).pass) bad.push("D13 allowExtra tolerates only the listed extra kinds");
   if (scoreCase(byId["conv-french"], ["decision"]).pass) bad.push("D13 a conversation-only case keeping a decision fails (nimble's leak)");
   if (scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: true, certain: true } }).guard !== true || scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: false, certain: true } }).guard !== false) bad.push("D13 the guard's expected answer is checked separately");
   if (set13.cases.some((c) => !Array.isArray(c.expect) || (c.allowExtra?.length && !c.why))) bad.push("D13 every case has expect, and every allowExtra a why");
-  const strictBar = passBar(set13.cases.map((c) => ({ c, ...scoreCase(c, c.id === "pref-clint" ? ["preference", "fact", "decision"] : c.expect) })));
-  if (strictBar.map((b) => b.ok).join() !== "true,true,true") bad.push("D13 the pass bar applies to the strict per-case results: " + JSON.stringify(strictBar));
+  if (scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: true, certain: false } }).guard !== false) bad.push("D13 an uncertain guard answer is not as expected");
+  if (scoreCase(byId["pref-sam"], ["preference"], {}, { error: "backend_error: down" }).pass) bad.push("D13 an error outcome is a FAIL, not kept nothing");
+  // The pass bar on the strict results. Every case as expected (guards certain and right) passes every line.
+  const guardOk = (c) => (c.guard === undefined ? {} : { this_conversation_only: { value: c.guard, certain: true } });
+  const allGood = set13.cases.map((c) => ({ c, ...scoreCase(c, c.expect, guardOk(c)) }));
+  if (passBar(allGood).some((b) => !b.ok)) bad.push("D13 control: every case as expected passes the bar: " + JSON.stringify(passBar(allGood)));
+  // nimble's over-keeping (conv cases keeping a decision, pref-sam keeping preference, fact and decision): a lenient
+  // check (no instruction kinds kept) would pass the conversation-only line; the strict bar fails it, and the
+  // lasting line counts pref-sam as a fail.
+  const overKept = set13.cases.map((c) => {
+    const kept = c.group === "conversation-only" ? ["decision"] : c.id === "pref-sam" ? ["preference", "fact", "decision"] : c.expect;
+    return { c, ...scoreCase(c, kept, guardOk(c)) };
+  });
+  const barOver = passBar(overKept);
+  if (barOver[0].ok || barOver[1].n !== "4/5" || !barOver[1].ok || !/at least 4 of 5/.test(barOver[1].label)) bad.push("D13 the strict bar fails nimble's over-keeping on the conversation-only line: " + JSON.stringify(barOver));
+  // Each further line fails on its own: a mixed or correction case failing, and a guard answered wrong.
+  const mixedFail = allGood.map((x) => (x.c.group === "mixed" ? { c: x.c, ...scoreCase(x.c, ["fact", "preference"], guardOk(x.c)) } : x));
+  if (passBar(mixedFail)[3].ok) bad.push("D13 a failing mixed case fails the bar");
+  const guardFail = allGood.map((x) => (x.c.id === "conv-french" ? { c: x.c, ...scoreCase(x.c, [], { this_conversation_only: { value: false, certain: true } }) } : x));
+  if (passBar(guardFail)[4].ok) bad.push("D13 a wrong guard answer fails the bar");
   // End to end: the runner against a decision stub in its own process (every yes/no answered yes, every choice its
-  // first option), which keeps a fact for every case: pref-clint must fail.
+  // first option), which keeps a fact for every case: pref-sam must fail.
   const { spawn } = await import("node:child_process");
   const stubProc = spawn("node", ["scripts/stub-systemone.mjs"], { stdio: ["ignore", "pipe", "inherit"] });
   const port13 = await new Promise((resolve) => stubProc.stdout.once("data", (d) => resolve(JSON.parse(String(d)).port)));
@@ -647,7 +668,7 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
     p.on("close", (code) => resolve({ code, out }));
   });
   stubProc.kill();
-  if (runOut.code !== 1 || !/FAIL pref-clint \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/12 cases pass/.test(runOut.out) || !/FAIL at least 4 of 5 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
+  if (runOut.code !== 1 || !/FAIL pref-sam \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/12 cases pass/.test(runOut.out) || !/FAIL at least 4 of 5 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
 }
 
 await stub.close();

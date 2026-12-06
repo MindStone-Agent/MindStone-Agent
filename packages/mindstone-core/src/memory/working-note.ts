@@ -68,9 +68,9 @@ function modelSetting(value: unknown): string | undefined {
  * Whether the working note's background maintainer runs: implicit learning is on (memory.implicitLearning.enabled
  * true; opt-in), `memory.learning.enabled` is not false (learning off turns the note off
  * too: an owner who stopped background sends stopped all of them), `memory.workingNote.enabled` is not
- * false, and `routing.backgroundDecisionModel` is set (the same opt-in as learning) and names a decision model
- * on a local Ollama provider (anything else is refused, as for learning). Off means no call and no note in the
- * prompt.
+ * false, and `routing.backgroundDecisionModel` is set and names a decision model on a local Ollama provider
+ * (anything else is refused, as for learning). Off means no background call. Placing an existing note in the
+ * prompt doesn't depend on this: only memory.workingNote.enabled false keeps it out.
  */
 export function workingNoteSettings(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): WorkingNoteSettings {
   const decisionModel = modelSetting(config?.routing?.backgroundDecisionModel);

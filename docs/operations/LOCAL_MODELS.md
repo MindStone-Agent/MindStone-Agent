@@ -183,8 +183,11 @@ Then set it, named under your Ollama provider (the setup registers that provider
 mindstone config --section memory   # offers ollama/tev1:latest first, the default when Ollama lists it
 ```
 
-or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nimble:latest`). Unset means
-learning and the working note stay off; nothing turns them on by itself. `mindstone doctor` names the
+or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nimble:latest`). A decision model
+alone turns nothing on: the background decisions (implicit learning and the working note's updates) run only
+once `memory.implicitLearning.enabled` is also true. That is opt-in and unmeasured until it passes the labelled
+probe set, and turning it on through the admin API needs the advanced-settings permission (the memory section
+asks for it after you choose a model). Nothing turns either on by itself. `mindstone doctor` names the
 decision model, says whether it answers on `/v1/systemone`, and reports it as "not calibrated" (no
 calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. How the decisions are asked
 is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".

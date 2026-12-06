@@ -80,8 +80,8 @@ export function decisionModelSettings(config: MindStoneConfig | undefined, paths
 }
 
 /**
- * Whether learning runs: `memory.learning.enabled` is not false, `routing.backgroundDecisionModel` is set
- * (unset means off: choosing it is the opt-in, and nothing ever sets it on its own) and names a decision model
+ * Whether learning runs: `memory.learning.enabled` is not false, implicit learning is opted into
+ * (`memory.implicitLearning.enabled` true; nothing sets it on its own), `routing.backgroundDecisionModel` is set and names a decision model
  * on a local Ollama provider (anything else is refused: off, with the reason and the fix), and discovery walks
  * the memory folder (a learned memory nobody can find would be written for nothing).
  */

@@ -1445,7 +1445,7 @@ async function chooseDecisionModel(prompter: MindStonePrompter, current: string 
   const nimbleListed = (options.ollamaTags ?? []).includes(DECISION_MODEL_LARGER);
   type Choice = "off" | "current" | "tev1" | "nimble" | "custom";
   const choices: Array<MindStoneSelectOption<Choice>> = [
-    { value: "off", label: "Off", hint: "no learning from conversations and no working note" },
+    { value: "off", label: "Off", hint: "no decision model; implicit learning stays off" },
   ];
   if (current) choices.push({ value: "current", label: `Keep current: ${current}` });
   choices.push(
@@ -1454,7 +1454,7 @@ async function chooseDecisionModel(prompter: MindStonePrompter, current: string 
     { value: "custom", label: "Another decision model", hint: "provider/model on a local Ollama provider; chat and cloud models are refused" },
   );
   const choice = await prompter.select<Choice>({
-    message: "Background decision model (learning from conversations and the working note; not calibrated)",
+    message: "Background decision model (used only once implicit learning is turned on; not calibrated)",
     options: choices,
     initialValue: current ? "current" : tev1Tag ? "tev1" : "off",
   });
@@ -2408,7 +2408,8 @@ export async function runMindStoneOnboardingWizard(
     );
     let after = await configureOnboardingModel(defaulted, prompter, options);
     // The decision model (#317 phase 2): offered when the local Ollama lists a tev1 tag (tev1 is the default);
-    // otherwise left for `mindstone config --section memory`, so learning stays off.
+    // otherwise left for `mindstone config --section memory`. QuickStart never turns implicit learning on: the
+    // model is used only once the owner opts in (the memory section, or the admin settings with the permission).
     if (suggestedDecisionTag(options.ollamaTags ?? []) && !after.routing?.backgroundDecisionModel) {
       const backgroundDecisionModel = await chooseDecisionModel(prompter, undefined, options);
       await ensureDecisionModelProvider(after, backgroundDecisionModel, options, prompter);

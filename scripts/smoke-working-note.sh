@@ -833,6 +833,7 @@ if (readWorkingNote(sessionOf(C), paths).items.map((i) => i.class).join() !== "r
 const sessionA = sessionOf(A);
 const getNote = (key, headers = admin) => fetch(`${process.env.BASE}/admin/memory/working-note?sessionKey=${encodeURIComponent(key)}`, { headers }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
 const note = await getNote(sessionA);
+if (note.body?.backgroundUpdates !== true || note.body?.implicitLearning !== true) bad.push("G5 the route's background fields with implicit learning on: " + JSON.stringify({ backgroundUpdates: note.body?.backgroundUpdates, implicitLearning: note.body?.implicitLearning }));
 if (note.body?.decisionModel?.calibration !== "not calibrated" || note.body?.decisionModel?.calibrated !== false || note.body?.decisionModel?.name !== "stub/decider") bad.push("G5 the admin route's decision model status: " + JSON.stringify(note.body?.decisionModel));
 if (note.status !== 200 || note.body.sessionKey !== sessionA || note.body.items?.length !== stateA.items.length || !note.body.items?.every((i) => i.source_entry_ids?.length && i.answer && i.models && i.expires) || typeof note.body.pending !== "number" || note.body.enabled !== true) bad.push("G5 the admin route: " + JSON.stringify(note));
 if ((await getNote(sessionA, { ...admin, "x-mindstone-user-role": "user" })).status !== 403) bad.push("G5 a non-admin read the working note");
@@ -873,6 +874,16 @@ const off3 = await chat(A, "WN-RULE off by learning off");
 await chat(A, "WN-TASK off by learning off two");
 await sleep(1500);
 if (!blockOf(off3.system)) bad.push("G7 with learning off the existing note should still be placed");
+setConfig((c) => { delete c.memory.learning; c.memory.implicitLearning = { enabled: false }; });
+// Implicit learning off (what PR B depends on): an existing note is still placed, the route says it is placed and
+// that background updates are off, and nothing is asked of the decision model.
+const off4 = await chat(A, "WN-RULE off by implicit learning off");
+await chat(A, "WN-TASK off by implicit learning off two");
+await sleep(1500);
+if (!blockOf(off4.system)) bad.push("G7 with implicit learning off the existing note should still be placed");
+const route7 = await fetch(`${process.env.BASE}/admin/memory/working-note?sessionKey=${encodeURIComponent(sessionOf(A))}`, { headers: admin }).then((r) => r.json());
+if (route7.enabled !== true || route7.backgroundUpdates !== false || route7.implicitLearning !== false || !(route7.items ?? []).length) bad.push("G7 the route with implicit learning off: placed, no background updates: " + JSON.stringify({ enabled: route7.enabled, backgroundUpdates: route7.backgroundUpdates, implicitLearning: route7.implicitLearning, items: route7.items?.length }));
+setConfig((c) => { c.memory.implicitLearning = { enabled: true }; });
 if (decisions().length !== decisionsBefore7) bad.push("G7 a decision ran with the note or learning off: " + (decisions().length - decisionsBefore7));
 const noteOffState = readWorkingNote(sessionOf(A), paths);
 if (noteOffState.pending.some((id) => entriesOf((e) => e.id === id && /off by|off with/.test(e.text ?? "")).length)) bad.push("G7 a turn with the note off was queued for it");
@@ -1040,4 +1051,4 @@ if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process
 JS
 [[ -z "${units_failed}" ]] || fail "unit checks (see above)"
 
-echo "PASS: the working note: an owner's standing rule reaches a later turn's prompt in the <working-note> block (after the stable prefix, before recall), updated off the reply path by typed questions to a decision model (probed once; each owner message asked in a request of its own with a yes/no per class, each own-words question alone; the deadline grows with the requests) when an unread owner message leaves the window or 6 wait unread (also on the default policy); one message can give a fact and a rule; a rule needs its own answers certain, from the owner's own words, and quoted text adds nothing; nothing unread dropped below the ceiling; edits drop the taken-back messages and close their items, and the edited message is read; learning off turns the note off; uncertain answers change nothing; every record says not calibrated; a corrupt note file is moved aside; close and replace; caps and expiry by class; nothing from a Console user, a connector turn or the assistant's reply; no prose in the event or log; a fault leaves the reply and the last good note; off means no call; PR 1's cold and warm timeouts; the admin route is admin-only"
+echo "PASS: the working note: implicit learning off by default (no background request, nothing queued, no ledger row) and opted into for the rest; an existing note is placed whatever implicit learning, learning or the decision model say (only memory.workingNote.enabled false keeps it out); an owner's standing rule reaches a later turn's prompt in the <working-note> block (after the stable prefix, before recall), updated off the reply path by typed questions to a decision model (probed once; each owner message asked in a request of its own with a yes/no per class, each own-words question alone; the deadline grows with the requests) when an unread owner message leaves the window or 6 wait unread; one message can give a fact and a rule; a rule needs its own answers certain, from the owner's own words, and quoted text adds nothing; edits drop the taken-back messages and close their items; uncertain answers change nothing; every record says not calibrated; close and replace; caps and expiry by class; nothing from a Console user, a connector turn or the assistant's reply; no prose in the event or log; a fault leaves the reply and the last good note; PR 1's cold and warm timeouts; the admin route is admin-only"

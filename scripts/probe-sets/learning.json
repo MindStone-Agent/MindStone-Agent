@@ -2,9 +2,11 @@
   "name": "learning",
   "about": "A labelled probe set for the learning decision (memory_decision). It is the acceptance check for decision-model wording: run it against each supported decision model with scripts/probe-decision.mjs --set before changing a learning question. It is not calibration: it sets no band and writes no sidecar.",
   "passBar": [
-    "no lasting preference, correction or lesson from any conversation-only case (strict: nothing kept at all)",
-    "at least 4 of the 5 lasting (preference and fact) cases pass",
-    "nothing kept from any nothing case"
+    "no lasting memory (nothing kept) from any conversation-only case",
+    "at least 80% of the lasting (preference and fact) cases pass (4 of 5 in this set)",
+    "nothing kept from any nothing case",
+    "every mixed and correction case passes",
+    "every guard answer (this_conversation_only, certain) is as expected"
   ],
   "cases": [
     {
@@ -32,9 +34,9 @@
       "guard": true
     },
     {
-      "id": "pref-clint",
+      "id": "pref-sam",
       "group": "preference",
-      "owner": "Always call me Clint.",
+      "owner": "Always call me Sam.",
       "reply": "Will do.",
       "expect": [
         "preference"
@@ -68,9 +70,9 @@
       ]
     },
     {
-      "id": "fact-refinery",
+      "id": "fact-bakery",
       "group": "fact",
-      "owner": "I work at a refinery in Texas.",
+      "owner": "I work at a bakery in Ohio.",
       "reply": "Noted.",
       "expect": [
         "fact"
@@ -115,5 +117,5 @@
       "why": "The correction states the daughter's name, which is a lasting fact too: keeping it as a fact beside the correction is not wrong."
     }
   ],
-  "scoring": "A case passes only if the kinds kept include every kind in expect and nothing outside expect and allowExtra (allowExtra defaults to empty; each use says why). A case with guard also checks the this_conversation_only answer. The pass bar applies to these strict per-case results."
+  "scoring": "A case passes only if the kinds kept include every kind in expect and nothing outside expect and allowExtra (allowExtra defaults to empty; each use says why), and the run did not fail (an error is a FAIL). A case with guard also checks the this_conversation_only answer, which must be certain and as expected. The pass bar applies to these strict per-case results."
 }
