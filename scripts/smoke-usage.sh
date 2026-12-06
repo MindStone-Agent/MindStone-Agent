@@ -101,7 +101,7 @@ for (const source of ["https://user:pass@example.com/pricing", "https://example.
     // One run of letters (review 3): judged as the words would be.
     "accesskey", "ACCESSKEY", "sessiontoken", "refreshtoken", "idtoken", "authtoken", "clientsecret", "apisecret", "secretkey", "privatekey", "authkey", "appkey", "subscriptionkey", "signingkey", "masterkey", "jsessionid", "PHPSESSID", "consumer_key", "oauth_consumer_key", "shared_key", "license_key", "user_key", "oauth_consumerkey", "secretvalue", "passwordhash", "pass_word", "Pass-Word",
     // A credential followed by an id, value or number in the same run (review 4).
-    "accesskeyid", "apikeyid", "apikeyvalue", "tokenvalue", "tokenid", "accesstokenvalue", "sessiontokenid", "signaturevalue", "jwtstring", "privatekeypem", "token2", "apikey1", "pwd2", "clienttoken2", "api_key2", "accesstoken_id", "clientsecret_v2", "passphrase", "pass_phrase", "passPhrase", "ASP.NET_SessionId"].map((name) => `https://example.com/p?${name}=v`)]) {
+    "accesskeyid", "apikeyid", "apikeyvalue", "tokenvalue", "tokenid", "accesstokenvalue", "sessiontokenid", "signaturevalue", "jwtstring", "privatekeypem", "token2", "apikey1", "pwd2", "clienttoken2", "api_key2", "accesstoken_id", "clientsecret_v2", "passphrase", "pass_phrase", "passPhrase", "walletpassphrase", "ASP.NET_SessionId"].map((name) => `https://example.com/p?${name}=v`)]) {
   if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
 }
 // Ordinary citations whose parameter names merely contain a credential word are accepted.
