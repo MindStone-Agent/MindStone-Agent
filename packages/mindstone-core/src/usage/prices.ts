@@ -54,15 +54,16 @@ const isOneLine = (value: unknown, max: number): value is string => typeof value
  * A price's `source` is a citation (a price page, a contract name), shown unmasked to admins by the price
  * table route, so a save must never put a credential there. Refused, never masked: a URL with userinfo
  * (`user:pass@`), a query parameter named as a credential (a credential word such as token, secret or
- * signature in its name; key after api, secret, client, access and the like; not `max_tokens=`,
- * `sortKey=` or `keyword=`), or anything the secret redactor would change.
+ * signature anywhere in its name; a key or token after api, secret, client, access and the like; a
+ * session id; not `max_tokens=`, `tokenizer=`, `sortKey=` or `keyword=`), or anything the secret redactor
+ * would change.
  * Checked by the price table route on the entries a save adds or changes (priceTableSourceIssues), not
  * by the whole-config check: a source stored before the check existed must not block other settings.
  */
 const URL_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i;
 /** Words that make a parameter a credential wherever they appear in its name. */
 const CREDENTIAL_WORDS = ["token", "secret", "password", "passwd", "passphrase", "pwd", "signature", "credential", "credentials", "jwt"];
-/** Words after which "key" names a credential (`api_key`, `x-api-key`, `secret_key`), but not `sortKey`. */
+/** Words after which "key" or "token" names a credential (`api_key`, `x-api-key`, `access_tokens`), but not `sortKey`. */
 const KEY_PREFIXES = [
   "api", "secret", "client", "app", "application", "access", "private", "subscription", "signing", "master",
   "account", "auth", "consumer", "shared", "license", "licence", "user", "session", "encryption", "storage",
