@@ -126,7 +126,8 @@
     "smoke:synapse": "./scripts/smoke-synapse.sh",
     "smoke:teams": "./scripts/smoke-teams.sh",
     "smoke:email": "./scripts/smoke-email.sh",
-    "smoke:calendar": "./scripts/smoke-calendar.sh"
+    "smoke:calendar": "./scripts/smoke-calendar.sh",
+    "smoke:update-check": "./scripts/smoke-update-check.sh"
   },
   "engines": {
     "node": ">=22.19.0"
