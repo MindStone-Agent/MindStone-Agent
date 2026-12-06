@@ -165,6 +165,14 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   is("W4b upper-case markup", sample, { title: "A & B", text: "One\nTwo\n\nThree <3> AB\n\nunclosed bold" });
   is("W4b an unclosed comment ends the text", web.htmlToText("<p>kept</p><!-- never closed <p>dropped").text, "kept");
   is("W4b an unclosed script ends the text", web.htmlToText("<p>kept</p><script>dropped").text, "kept");
+  // Valid pages a browser shows in full: an omitted </head>, a self-closed svg, a "<" in text, an svg's text.
+  is("W4b an omitted </head>", web.htmlToText("<html><head><meta charset=utf-8><title>Prices</title><body><h1>Plan</h1><p>Pro costs $20 a month.</p>"), { title: "Prices", text: "Plan\n\nPro costs $20 a month." });
+  is("W4b a self-closed svg", web.htmlToText("<p>Before</p><svg class=icon /><p>Important body text</p>").text, "Before\n\nImportant body text");
+  is("W4b a < in text", web.htmlToText("<p>if x < 5 then <b>stop</b></p>").text, "if x < 5 then stop");
+  is("W4b an svg's labels", web.htmlToText("<p>Chart</p><svg><text>Q1 revenue</text></svg>").text, "Chart\nQ1 revenue");
+  is("W4b </header> doesn't close a template", web.htmlToText("<template><p>hidden</p></header><p>still hidden</p></template><p>shown</p>").text, "shown");
+  is("W4b an unclosed template drops only its tag", web.htmlToText("<template><p>after</p>").text, "after");
+  is("W4b the title is the first real one, not one a script writes", web.htmlToText("<script>document.write('<title>Fake</title>')</script><title>Real</title><p>x</p>").title, "Real");
   is("W4b an entity too long isn't decoded", web.htmlToText("&" + "a".repeat(20) + ";").text, "&" + "a".repeat(20) + ";");
 }
 
@@ -244,6 +252,19 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   catch (error) { if (dripAbort.signal.aborted || !/took too long/.test(error.message)) bad.push(`W5 the dripping site: ${dripAbort.signal.aborted ? "the 700 ms deadline didn't end it (stopped by the smoke's own 5 s cap)" : error.message}`); }
   clearTimeout(dripCap);
   if (performance.now() - dripStart > 3000) bad.push(`W5 the deadline took ${Math.round(performance.now() - dripStart)} ms`);
+  // A name whose lookup never answers is ended by the same deadline.
+  const dnsStart = performance.now();
+  const dnsCap = new AbortController();
+  const dnsTimer = setTimeout(() => dnsCap.abort(new Error("NO-DEADLINE")), 5000);
+  try { await web.guardedFetch("http://slow-dns.example.com/", { fetchAllow: null, signal: dnsCap.signal, resolve: () => new Promise(() => {}), totalMs: 400 }); bad.push("W5 a lookup that never answers was fetched"); }
+  catch (error) { if (dnsCap.signal.aborted || !/took too long/.test(error.message)) bad.push(`W5 a lookup that never answers: ${dnsCap.signal.aborted ? "the 400 ms deadline didn't end it" : error.message}`); }
+  clearTimeout(dnsTimer);
+  // Stopped by the caller (the turn ended), it says so, not that the page took too long.
+  const stopper = new AbortController();
+  setTimeout(() => stopper.abort(new Error("stopped")), 100);
+  try { await web.guardedFetch("http://slow-dns.example.com/", { fetchAllow: null, signal: stopper.signal, resolve: () => new Promise(() => {}) }); bad.push("W5 a stopped fetch was fetched"); }
+  catch (error) { if (!/was stopped/.test(error.message)) bad.push("W5 a stopped fetch: " + error.message); }
+  if (performance.now() - dnsStart > 3000) bad.push(`W5 the lookup deadline took ${Math.round(performance.now() - dnsStart)} ms`);
   // A site that hangs up mid-page is a failure too.
   routes.set("/hangup", (req, res) => { res.setHeader("content-type", "text/plain"); res.setHeader("content-length", "1000"); res.write("partial"); setTimeout(() => res.socket.destroy(), 50); });
   try { const got = await fetchVia("http://site.example.com/hangup"); bad.push(`W5 a page cut by the site was returned as ${got.body.length} bytes`); }

@@ -93,6 +93,15 @@ export async function guardedFetch(rawUrl: string, options: {
   // The whole fetch, every hop, within one deadline: a site that drips a byte now and then can't hold it open.
   const deadline = AbortSignal.timeout(options.totalMs ?? WEB_FETCH_TOTAL_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  try {
+    return await fetchHops(rawUrl, options, guard, allow, signal);
+  } catch (error) {
+    if (options.signal?.aborted && !deadline.aborted) throw new Error("the fetch was stopped");
+    throw error;
+  }
+}
+
+async function fetchHops(rawUrl: string, options: Parameters<typeof guardedFetch>[1], guard: Awaited<ReturnType<typeof egressGuard>>, allow: ReturnType<Awaited<ReturnType<typeof egressGuard>>["parseAllowList"]> | null, signal: AbortSignal): Promise<WebFetchResult> {
   const resolve = options.resolve ?? guard.resolveAddresses;
   let current = rawUrl;
   for (let hop = 0; hop <= WEB_FETCH_MAX_REDIRECTS; hop += 1) {
@@ -111,8 +120,11 @@ export async function guardedFetch(rawUrl: string, options: {
     if ("refused" in target) throw new WebFetchRefused(hop ? `a redirect was refused: ${target.refused}` : target.refused);
     let addresses: string[];
     try {
-      addresses = await resolve(target.host);
-    } catch {
+      // The lookup can't be cancelled (getaddrinfo), but the fetch doesn't wait past the deadline for it.
+      addresses = await raceSignal(resolve(target.host), signal);
+    } catch (error) {
+      if (signal.aborted) throw new Error("the page took too long to read");
+      void error;
       addresses = [];
     }
     const picked = guard.judgeAddresses(target.host, addresses);
@@ -126,6 +138,25 @@ export async function guardedFetch(rawUrl: string, options: {
     return { url: url.href, status: response.status, contentType: response.contentType, body: response.body, truncated: response.truncated };
   }
   throw new WebFetchRefused(`more than ${WEB_FETCH_MAX_REDIRECTS} redirects`);
+}
+
+/** `work`, or a rejection as soon as `signal` aborts. */
+function raceSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolvePromise, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolvePromise(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /** One GET to the address that was checked; the name is still sent as the Host and TLS server name. */
@@ -198,33 +229,53 @@ function requestPinned(url: URL, address: string, signal: AbortSignal | undefine
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", mdash: "—", ndash: "–", hellip: "…", copy: "©", reg: "®", trade: "™", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“" };
 
-/** Elements whose content isn't text to read: skipped to their closing tag (or the end, if it never comes). */
-const SKIPPED_ELEMENTS = new Set(["script", "style", "noscript", "svg", "template", "head", "iframe", "canvas", "title"]);
+/**
+ * Elements whose content is raw text, never read: skipped to their closing tag. A browser treats the rest
+ * of the page as their content when that tag never comes, and so does this.
+ */
+const RAW_TEXT_ELEMENTS = new Set(["script", "style", "title", "noscript", "iframe"]);
+/**
+ * Elements whose content isn't shown, but which parse as markup: skipped to their closing tag when there
+ * is one; with none (or self-closed), only the tag itself is dropped. (`head` isn't one: what it holds is
+ * tags and raw-text elements, and its </head> may be left out.)
+ */
+const HIDDEN_ELEMENTS = new Set(["template"]);
 /** Elements that start a new line. */
-const BLOCK_ELEMENTS = new Set(["br", "hr", "p", "div", "section", "article", "header", "footer", "main", "nav", "aside", "li", "ul", "ol", "tr", "table", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "dd", "dt", "dl", "figure", "figcaption"]);
+const BLOCK_ELEMENTS = new Set(["br", "hr", "p", "div", "section", "article", "header", "footer", "main", "nav", "aside", "li", "ul", "ol", "tr", "table", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "dd", "dt", "dl", "figure", "figcaption", "body"]);
 
 /** ASCII lower case, the same length as the text (String#toLowerCase can change the length). */
 function asciiLower(text: string): string {
   return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
+/** Whether the character at `at` ends a tag name (or the text does). */
+function endsName(lower: string, at: number): boolean {
+  return at >= lower.length || /[\s/>]/.test(lower[at]!);
+}
+
 /**
  * A page's readable text: scripts, styles and markup gone, blocks on their own lines, entities decoded.
- * One pass, in time linear in the page (a page is the web's to write: an unclosed comment or tag must
- * not cost more than reading it once); a tag, comment or skipped element that never closes ends the text.
+ * One pass, in time linear in the page (a page is the web's to write: no input may cost more than reading
+ * it a few times). Every search moves forward; a closing tag searched for and not found is remembered as
+ * absent from there on, so it is never searched for again.
  */
 export function htmlToText(html: string): { title: string; text: string } {
   const lower = asciiLower(html);
+  const n = html.length;
+  const noCloseAfter = new Map<string, number>();
+  /** Where `</name` (whole name) is at or after `from`, or -1. */
+  const closeAt = (name: string, from: number): number => {
+    const known = noCloseAfter.get(name);
+    if (known !== undefined && from >= known) return -1;
+    const needle = `</${name}`;
+    let at = lower.indexOf(needle, from);
+    while (at >= 0 && !endsName(lower, at + needle.length)) at = lower.indexOf(needle, at + 1);
+    if (at < 0) noCloseAfter.set(name, from);
+    return at;
+  };
   let title = "";
-  const titleOpen = lower.indexOf("<title");
-  if (titleOpen >= 0) {
-    const start = lower.indexOf(">", titleOpen);
-    const end = start >= 0 ? lower.indexOf("</title", start) : -1;
-    if (start >= 0 && end >= 0) title = decodeEntities(html.slice(start + 1, end)).replace(/\s+/g, " ").trim();
-  }
   const parts: string[] = [];
   let i = 0;
-  const n = html.length;
   while (i < n) {
     const lt = html.indexOf("<", i);
     if (lt < 0) {
@@ -239,17 +290,37 @@ export function htmlToText(html: string): { title: string; text: string } {
       i = close + 3;
       continue;
     }
+    // A "<" that can't start a tag ("x < 5") is text.
+    if (!/[a-z/!?]/.test(lower[lt + 1] ?? "")) {
+      parts.push("<");
+      i = lt + 1;
+      continue;
+    }
     const gt = html.indexOf(">", lt + 1);
     if (gt < 0) break;
     const name = /^\/?([a-z][a-z0-9]*)/.exec(lower.slice(lt + 1, Math.min(gt, lt + 40)))?.[1] ?? "";
     const closing = lower[lt + 1] === "/";
-    if (!closing && SKIPPED_ELEMENTS.has(name)) {
-      const end = lower.indexOf(`</${name}`, gt + 1);
+    const selfClosed = lower[gt - 1] === "/";
+    if (!closing && RAW_TEXT_ELEMENTS.has(name)) {
+      const end = closeAt(name, gt + 1);
       if (end < 0) break;
+      if (name === "title" && !title) title = decodeEntities(html.slice(gt + 1, end)).replace(/\s+/g, " ").trim();
       const after = html.indexOf(">", end);
       parts.push(" ");
       if (after < 0) break;
       i = after + 1;
+      continue;
+    }
+    if (!closing && !selfClosed && HIDDEN_ELEMENTS.has(name)) {
+      const end = closeAt(name, gt + 1);
+      parts.push(" ");
+      if (end >= 0) {
+        const after = html.indexOf(">", end);
+        if (after < 0) break;
+        i = after + 1;
+        continue;
+      }
+      i = gt + 1;
       continue;
     }
     parts.push(BLOCK_ELEMENTS.has(name) ? "\n" : " ");
