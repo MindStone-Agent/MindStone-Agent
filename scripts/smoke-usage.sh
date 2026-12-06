@@ -103,11 +103,13 @@ for (const source of ["https://user:pass@example.com/pricing", "https://example.
     // A credential followed by an id, value or number in the same run (review 4).
     "accesskeyid", "apikeyid", "apikeyvalue", "tokenvalue", "tokenid", "accesstokenvalue", "sessiontokenid", "signaturevalue", "jwtstring", "privatekeypem", "token2", "apikey1", "pwd2", "clienttoken2", "api_key2", "accesstoken_id", "clientsecret_v2", "passphrase", "pass_phrase", "passPhrase", "walletpassphrase", "ASP.NET_SessionId",
     // Whatever follows the credential in the run (review 5), and the start rule on its own.
-    "apikeyv2", "clientsecretv2", "accesstokenb64", "pwdhash", "tokenhash", "tokenhex", "signaturev2", "tokenstring", "passphrasehash", "secretsmanager"].map((name) => `https://example.com/p?${name}=v`)]) {
+    "apikeyv2", "clientsecretv2", "accesstokenb64", "pwdhash", "tokenhash", "tokenhex", "signaturev2", "tokenstring", "passphrasehash", "secretsmanager",
+    // An s after the credential that does not end its word (review 6), and the start rule on each word.
+    "tokensig", "jwtsig", "apikeysig", "pwdsalt", "tokensha256", "webhooksecretsha256", "sessionidsalt", "tokensize", "passwords", "passwds", "passphrases", "my_passwords"].map((name) => `https://example.com/p?${name}=v`)]) {
   if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
 }
 // Ordinary citations whose parameter names merely contain a credential word are accepted.
-for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet", "https://example.com/p?monkey=1&keynote=a&client_id=c&region=eu", "https://example.com/p?maxtokens=8k&publickey=x&public_key=y&oauth=1&utm_source=z&format=json&hl=en&order=price&turkey=1&tokenizer=cl100k&tokens2=x&keyid=k&sortkeyid=1&resourcekey=r&mkt_tok=m&gclid=g&srsltid=s&armSkuName=a&meterId=m&kid=k&tokenise=t"]) {
+for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet", "https://example.com/p?monkey=1&keynote=a&client_id=c&region=eu", "https://example.com/p?maxtokens=8k&publickey=x&public_key=y&oauth=1&utm_source=z&format=json&hl=en&order=price&turkey=1&tokenizer=cl100k&tokens2=x&keyid=k&sortkeyid=1&resourcekey=r&mkt_tok=m&gclid=g&srsltid=s&armSkuName=a&meterId=m&kid=k&tokenise=t&tokens_per_minute=1&tokens_training=1&max_tokens_trimmed=1&user_keyword=x&api_keywords=y&session_idle=5&tokenization=bpe"]) {
   if (priceSourceHasCredential(source)) bad.push("U2 an ordinary citation was refused: " + source);
 }
 const leaked = { ...good.prices[0], source: "https://user:pass@example.com/pricing" };

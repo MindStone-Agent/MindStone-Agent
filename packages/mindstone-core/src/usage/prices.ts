@@ -81,21 +81,30 @@ function nameWords(name: string): string[] {
     .filter(Boolean);
 }
 
+/** A credential's letters with an optional word break between each, so `pass|word` is still password. */
+function spelled(credential: string): string {
+  return credential.split("").join("\\|?");
+}
+/** A plural `s` that ends its word, digits after it allowed (`tokens`, `tokens|per`, `tokens2`). */
+const PLURAL = "\\|?s\\d*(?:\\||$)";
 /**
- * One run with no separator in it (`accesstoken`, `clientsecret`, `apikeyv2`, `pwdhash`), judged the way its
- * words would be if it were split: a credential word, a key after a key prefix, or sessionid anywhere in
- * it, whatever follows; or the run starts with secret, password or credential. Only a plural or an -ize
- * after the word leaves it allowed (`maxtokens`, `tokenizer`), as the split word `tokens` is; `tokenstr`
- * is still refused.
+ * A name judged as its words written together, with the word breaks marked by "|" (`api|key|v2`), so a
+ * name written as one run (`accesstoken`, `apikeyv2`, `pwdhash`) is judged as it would be if split, and a
+ * credential split oddly (`pass_word`) still is. Refused: a credential word, a key after a key prefix, or
+ * sessionid, anywhere, whatever follows; or a word that starts with secret, password or passphrase.
+ * Allowed after the credential, and only these: a plural `s` that ends its word (`maxtokens`,
+ * `tokens_per_minute`, `tokens2`, but not `tokensig` or `pwdsalt`); after token, -ize, -ise and the like
+ * (`tokenizer`); after a prefixed key, word or note (`user_keyword`); after sessionid, le (`session_idle`).
  */
 const CREDENTIAL_RUN = new RegExp(
-  `(?:${[...CREDENTIAL_WORDS, ...KEY_PREFIXES.map((prefix) => `${prefix}key`), "sessionid"].join("|")})(?!s(?!tr)|i[sz])` +
-    "|^(?:secret|password|passwd|passphrase|credential)",
+  [
+    `(?:${CREDENTIAL_WORDS.filter((word) => word !== "token").map(spelled).join("|")})(?!${PLURAL})`,
+    `${spelled("token")}(?!${PLURAL}|\\|?i[sz](?:e|ation|ing))`,
+    `(?:${KEY_PREFIXES.map((prefix) => spelled(`${prefix}key`)).join("|")})(?!${PLURAL}|\\|?(?:word|note))`,
+    `${spelled("sessionid")}(?!${PLURAL}|\\|?le)`,
+    "(?:^|\\|)(?:secret|password|passwd|passphrase)",
+  ].join("|"),
 );
-
-function isCredentialRun(run: string): boolean {
-  return CREDENTIAL_RUN.test(run);
-}
 
 function isCredentialName(name: string): boolean {
   const words = nameWords(name);
@@ -104,8 +113,8 @@ function isCredentialName(name: string): boolean {
   if (CREDENTIAL_NAMES.has(joined)) return true;
   if (words.some((word) => CREDENTIAL_WORDS.includes(word))) return true;
   if (words.some((word, index) => word === "key" && index > 0 && KEY_PREFIXES.includes(words[index - 1]!))) return true;
-  // Names written as one run (`accesskey`, `sessiontoken`), or partly so (`oauth_consumerkey`).
-  return words.some(isCredentialRun) || isCredentialRun(joined);
+  // Names written as one run (`accesskey`, `sessiontoken`), or partly so (`oauth_consumerkey`, `pass_word`).
+  return CREDENTIAL_RUN.test(words.join("|"));
 }
 export const PRICE_SOURCE_CREDENTIAL = "a price source is a citation; remove the credential";
 /** What the price table route shows instead of a stored source that holds a credential. */
