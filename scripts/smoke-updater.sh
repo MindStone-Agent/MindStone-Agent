@@ -33,6 +33,9 @@ echo "== Host updater smoke test =="
 UPDATER="${PROJECT_ROOT}/deploy/updater/mindstone-updater.sh"
 bash -n "${UPDATER}"
 
+# Run it on the host. In Docker on macOS a bind mount reports other permissions, so the status folder's
+# 755 check fails there though the updater is right.
+
 # --- The install folder.
 DIR="${T}/stack"
 mkdir -p "${DIR}/updater" "${DIR}/data/update-status"
@@ -125,9 +128,11 @@ done
 API_PORT="${API_PORT}" ROOT="${T}" node <<'NODE' >>"${T}/stub.log" 2>&1 &
 const { createServer } = require("node:http");
 const { readFileSync, existsSync } = require("node:fs");
-createServer((req, res) => {
+createServer(async (req, res) => {
   const path = decodeURIComponent(req.url.split("?")[0]);
   console.log(`request ${path} ua=${req.headers["user-agent"]}`);
+  // While ${ROOT}/hold exists, answers wait: a run held in its network phase (section 14).
+  while (existsSync(`${process.env.ROOT}/hold`)) await new Promise((resolve) => setTimeout(resolve, 100));
   if (path.includes("..")) { res.writeHead(400); res.end(); return; }
   const file = path.startsWith("/raw/") ? `${process.env.ROOT}/raw${path}` : `${process.env.ROOT}/api${path}.json`;
   if (!existsSync(file)) { res.writeHead(404); res.end("{}"); return; }
@@ -319,5 +324,49 @@ want "${S}/status.json" state refused "a pinned commit whose package.json versio
 want_like "${S}/status.json" error "*holds no semantic version*" "the reason for a non-semver package.json"
 [[ ! -f "${T}/installs.log" ]] || { echo "an undetermined version should install nothing" >&2; exit 1; }
 cp "${T}/env.keep" "${DIR}/.env"
+
+# --- 14. The run is "running" from the moment it takes the request, before any network call, so the
+# gateway refuses a second request while it resolves the release (it would otherwise see nothing pending
+# and the previous run's status). Held in its network phase by the stub, then let go.
+wait_state() { # wait_state STATE SECONDS
+  local i; for (( i = 0; i < $2 * 10; i++ )); do [[ "$(field "${S}/status.json" state 2>/dev/null)" == "$1" ]] && return 0; sleep 0.1; done; return 1
+}
+gateway_decision() { # the gateway's own decideApply, reading the updater's status folder as the gateway does
+  (cd "${PROJECT_ROOT}" && MINDSTONE_UPDATE_STATUS_DIR="${S}" DATA_DIR="${T}/gateway-data" npx tsx -e '
+import { readUpdaterView, decideApply } from "./packages/mindstone-gateway/src/update-apply.ts";
+const view = readUpdaterView(process.env.DATA_DIR);
+const decision = decideApply({ version: "0.3.0-beta", latestVersion: "0.3.0-beta", updateAvailable: true, advancedSettings: true, updater: view });
+console.log(decision.ok ? "ok" : decision.reason);
+')
+}
+mkdir -p "${T}/gateway-data"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+touch "${T}/hold"
+bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1 &
+held_pid=$!
+# Wait for the pickup (the request out of the gateway), then ask the gateway, as a second admin would.
+for (( i = 0; i < 200; i++ )); do [[ -e "${FAKE_CONTAINER}/update-request.json" ]] || break; sleep 0.1; done
+[[ ! -e "${FAKE_CONTAINER}/update-request.json" ]] || { rm -f "${T}/hold"; echo "the held run should have taken the request" >&2; exit 1; }
+sleep 1
+decision="$(gateway_decision)"
+[[ "${decision}" == busy ]] || { rm -f "${T}/hold"; echo "a second request mid-run: the gateway decided '${decision}', expected 'busy'" >&2; exit 1; }
+want "${S}/status.json" state running "the held run, in its network phase"
+rm -f "${T}/hold"
+wait "${held_pid}" || { echo "the held run exited non-zero" >&2; exit 1; }
+want "${S}/status.json" state succeeded "the held run, let go"
+[[ "$(gateway_decision)" == ok ]] || { echo "after the run, a request should be accepted again" >&2; exit 1; }
+# A run that dies in its network phase leaves "running" and its lock: once the lock is stale (six hours),
+# the next run takes it over and marks the run failed (interrupted), as section 9 does.
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+touch "${T}/hold"
+bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1 &
+held_pid=$!
+wait_state running 20 || { rm -f "${T}/hold"; echo "the second held run should say running" >&2; exit 1; }
+kill -9 "${held_pid}" 2>/dev/null || true; wait "${held_pid}" 2>/dev/null || true
+rm -f "${T}/hold"
+touch -t "$(date -v-7H +%Y%m%d%H%M 2>/dev/null || date -d '7 hours ago' +%Y%m%d%H%M)" "${DIR}/updater/.lock"
+run
+want "${S}/status.json" state failed "a run killed in its network phase, once its lock is stale"
+want_like "${S}/status.json" error "*interrupted*" "the reason says interrupted"
 
 echo "Host updater smoke test passed."

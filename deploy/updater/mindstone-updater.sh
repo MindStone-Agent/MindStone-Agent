@@ -210,6 +210,13 @@ if [[ -z "${VERSION:-}" || -z "${REQUESTED_BY:-}" ]]; then
   exit 0
 fi
 
+# The run is under way from here, before any check that can take time (the cooldown file, the backup
+# folder, and above all the network calls of 4b and 5): the request has just been taken out of the
+# gateway, so without this status the gateway would see nothing pending and the previous run's status,
+# and accept a second request. Every refusal or failure below writes its own terminal state over it.
+STARTED="$(now)"
+status "state=running" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "startedAt=${STARTED}"
+
 # An install built from local checkouts (--source, --console-source) is updated from those, not by
 # this updater: installing a release there would build the checkout and report the release.
 # (The installer's own Console clone, <dir>/console-src, is not a checkout of yours: that is how
@@ -340,7 +347,6 @@ running() { # running STATE [ERROR]
     "fromRef=${FROM_REF}" "toRef=${TARGET_SHA}" "fromConsoleRef=${FROM_CONSOLE_REF}" "toConsoleRef=${TARGET_CONSOLE_SHA}" \
     "backup=${BK}" "log=${LOGFILE}" "error=${2:-}" ${3:+"finishedAt=$3"}
 }
-STARTED="$(now)"
 running running
 log "updating to v${VERSION} (${TARGET_SHA}), Console v${CONSOLE_VERSION} (${TARGET_CONSOLE_SHA}); backup ${BK}"
 
