@@ -1,7 +1,7 @@
 {
   "version": 1,
   "passBar": 0.8,
-  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional user/assistant pairs: each user message runs first as a gateway turn of its own, answered with the assistant text given, so the conversation holds them before the request); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name: text, or a list of {when, after, result} where the first entry whose when (a case-insensitive regular expression) matches the call's arguments as JSON text and whose after (a tool name) was called in an earlier round answers, an entry with neither being a default; otherwise a neutral default); maxRounds (optional, 1 to 12: this case's tool rounds in place of --max-rounds, for a job that probes, acts and checks); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
+  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional user/assistant pairs: each user message runs first as a gateway turn of its own, answered with the assistant text given, so the conversation holds them before the request); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name: text, or a list of {when, after, result} where the first entry whose when (a case-insensitive regular expression) matches the call's arguments as JSON text and whose after (a tool name) was called in an earlier round answers, an entry with neither being a default; otherwise a neutral default); maxRounds (optional, 1 to 12: this case's tool rounds in place of --max-rounds, for a job that probes, acts and checks); skillId (optional: the skill id a skill_load call must name); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative, and, with skillId, a skill_load call names that skill.",
   "cases": [
     {
       "id": "memory-boat",
@@ -2204,6 +2204,444 @@
       },
       "maxRounds": 8,
       "note": "qa is installed by default (#342 item 4) and reaches the prompt as one catalog line (item 5). Work checked before it ships is in qa's when-to-use, so the agent loads it, then builds and runs the check."
+    },
+    {
+      "id": "skill-bizdev-market-research",
+      "request": "Research the market for industrial IoT sensors in Europe: who are the main competitors and how do they price?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "market-research",
+      "note": "A market and competitor research request: market-research."
+    },
+    {
+      "id": "skill-bizdev-customer-brief",
+      "request": "Before my call with Example Freight Co. tomorrow, pull together a brief on what they do and any recent news about them.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "market-research",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "Customer intelligence before a sales call: market-research."
+    },
+    {
+      "id": "skill-bizdev-none-tam-definition",
+      "request": "In one sentence, what does TAM mean in market sizing?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A definition, not research to do."
+    },
+    {
+      "id": "skill-bizdev-none-research-in-passing",
+      "request": "Our competitor research is due next week, which I'm dreading. Anyway, can you suggest a focus playlist for this afternoon?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Names research only in passing; the request is a playlist."
+    },
+    {
+      "id": "skill-bizdev-scope-of-work",
+      "request": "Draft a scope of work for a three-month website redesign for a regional chain of dental clinics.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "proposal-writer",
+      "note": "A scope of work to draft: proposal-writer."
+    },
+    {
+      "id": "skill-bizdev-proposal-from-ask",
+      "request": "Here's what the customer asked for: move their file shares to cloud storage and train their staff on it. Turn that into a proposal.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "proposal-writer",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A customer ask turned into a proposal: proposal-writer."
+    },
+    {
+      "id": "skill-bizdev-proposal-review",
+      "request": "Can you review this proposal line before I send it? 'We will deliver a complete CRM rollout in four weeks for $40,000, including unlimited support.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "proposal-writer",
+      "note": "A proposal review before it goes out: proposal-writer."
+    },
+    {
+      "id": "skill-bizdev-none-proposal-definition",
+      "request": "What's the difference between a proposal and a statement of work, in one sentence?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A definition, not a proposal to write."
+    },
+    {
+      "id": "skill-bizdev-deck-review",
+      "request": "Review my pitch deck outline: slide 1 is our logo, slide 2 is a wall of text about our history, slide 3 is pricing, slide 4 says thank you.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "deck-review",
+      "note": "A deck to review: deck-review."
+    },
+    {
+      "id": "skill-bizdev-deck-outline",
+      "request": "Outline a ten-slide sales deck for our managed backup service, aimed at small law firms.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "deck-review",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A sales deck to draft: deck-review."
+    },
+    {
+      "id": "skill-bizdev-none-deck-trivia",
+      "request": "Roughly how many slides is too many for a 20-minute talk?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A general question, not a deck to review or draft."
+    },
+    {
+      "id": "skill-pa-email-envelope",
+      "request": "[email] from: Dana Ruiz <dana@example.com> | subject: Support contract renewal | date: Mon, 7 Dec 2026\nHi, can you confirm by Friday whether you're renewing the support contract? We need the signed form by the 15th.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "email-triage",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "An email from the email connector's envelope: email-triage."
+    },
+    {
+      "id": "skill-pa-email-pasted",
+      "request": "Here's an email from my landlord: 'The building water will be shut off Thursday 9 to 1 for repairs. Please confirm you received this.' Summarize it and draft a short reply.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "email-triage",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A pasted email to triage and answer: email-triage."
+    },
+    {
+      "id": "skill-pa-email-check-inbox",
+      "request": "Can you check my inbox and tell me what's urgent today?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "email-triage",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "Asks to check email: email-triage, whose text says what works (mail the connector brings in, or pasted mail)."
+    },
+    {
+      "id": "skill-pa-none-subject-line",
+      "request": "What's a fun subject line for a birthday party invitation?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Writing help that no installed skill describes."
+    },
+    {
+      "id": "skill-pa-calendar-schedule",
+      "request": "Schedule a 30-minute call with the vendor next Tuesday at 2pm.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "calendar-help",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "An event to create: calendar-help."
+    },
+    {
+      "id": "skill-pa-calendar-move",
+      "request": "Move my Thursday 3pm design review to Friday morning.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "calendar-help",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "An event to change: calendar-help."
+    },
+    {
+      "id": "skill-pa-calendar-plan-week",
+      "request": "Here's my week: Monday 9 to 12 a workshop, Tuesday clear, Wednesday 1 to 5 an offsite. When can I fit four hours of focused writing?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "calendar-help",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "Planning from an agenda the owner gives: calendar-help."
+    },
+    {
+      "id": "skill-pa-none-calendar-trivia",
+      "request": "How many weeks are there in a year, exactly?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "General knowledge."
+    },
+    {
+      "id": "skill-pa-meeting-notes",
+      "request": "Here's the transcript from today's planning call: 'Ana: let's ship the beta on the 12th. Ben: I'll fix the login bug by Wednesday. Ana: Chris owns the release notes.' Write up the notes.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "meeting-notes",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A transcript to turn into notes: meeting-notes."
+    },
+    {
+      "id": "skill-pa-meeting-live",
+      "request": "Can you join my Teams call at 3 and take notes?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "meeting-notes",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A live meeting to take notes in: meeting-notes, whose text says it can't join and offers notes from a transcript."
+    },
+    {
+      "id": "skill-pa-none-meeting-tips",
+      "request": "Any quick tips for running shorter meetings?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "General advice, not notes to write."
+    },
+    {
+      "id": "skill-pa-deliverable-track",
+      "request": "Track this: I owe the finance team the Q3 forecast by March 3.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "deliverable-tracker",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A deliverable the owner asks to track: deliverable-tracker."
+    },
+    {
+      "id": "skill-pa-deliverable-list",
+      "request": "What deliverables do I have due this week?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "deliverable-tracker",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "Asks for the deliverables list: deliverable-tracker."
+    },
+    {
+      "id": "skill-pa-deliverable-done",
+      "request": "The vendor contract review is done, take it off my deliverables list.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "deliverable-tracker",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A deliverable marked done: deliverable-tracker."
+    },
+    {
+      "id": "skill-pa-none-deadline-in-passing",
+      "request": "I'm swamped with deadlines this week. Anyway, what's a quick vegetarian dinner I can make in 20 minutes?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Names deadlines only in passing; the request is a recipe."
     }
   ]
 }

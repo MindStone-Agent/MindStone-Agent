@@ -4,6 +4,8 @@ import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { INTEGRATION_BUILDER_SKILL, formatIntegrationBuilderSkillMarkdown } from "./integration-builder.js";
 import { QA_SKILL, QA_SKILL_VERSION, formatQaSkillMarkdown } from "./qa.js";
+import { BUSINESS_DEVELOPMENT_SKILLS, BUSINESS_DEVELOPMENT_SKILL_VERSION } from "./business-development.js";
+import { PERSONAL_ASSISTANT_SKILLS, PERSONAL_ASSISTANT_SKILL_VERSION } from "./personal-assistant.js";
 import type { MindStoneSkillDefinition } from "./types.js";
 import { forgetDisabledMindStoneSkill, readDisabledMindStoneSkills } from "./disabled.js";
 
@@ -71,6 +73,17 @@ export function builtinMindStoneSkills(): MindStoneSkill[] {
       source: "builtin",
       skillMarkdown: formatQaSkillMarkdown(),
     },
+    // The Business Development Specialist's and the Personal Assistant's skills: built-ins to install, never seeded.
+    ...BUSINESS_DEVELOPMENT_SKILLS.map(({ definition, markdown }) => ({
+      artifact: { ...definition, version: BUSINESS_DEVELOPMENT_SKILL_VERSION, origin: "builtin" as const },
+      source: "builtin" as const,
+      skillMarkdown: markdown,
+    })),
+    ...PERSONAL_ASSISTANT_SKILLS.map(({ definition, markdown }) => ({
+      artifact: { ...definition, version: PERSONAL_ASSISTANT_SKILL_VERSION, origin: "builtin" as const },
+      source: "builtin" as const,
+      skillMarkdown: markdown,
+    })),
   ];
 }
 

@@ -8,8 +8,8 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Two skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
-"Default skills" below. `integration-builder`
+Nine skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
+"Default skills" below. Every other built-in
 is in the agent's prompt only after an admin makes a draft from it and installs it
 (installing needs advanced settings turned on): on the Console's Skills page (build one
 from a built-in skill), or `mindstone skill build --from-builtin <id>` then
@@ -19,6 +19,13 @@ from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 | --- | --- | --- | --- |
 | `integration-builder` | Briefs and checklists for APIs, webhooks, channel adapters and tools. | about 2,900 characters | about 430 characters |
 | `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. | about 9,300 characters | about 520 characters |
+| `market-research` | Business Development Specialist: market, competitor and customer research on the web, every claim cited to a page read; a plan for briefs with several parts. | about 2,700 characters | about 430 characters |
+| `proposal-writer` | Business Development Specialist: proposals and scopes of work (scope, deliverables, assumptions, exclusions, timeline) with placeholders for every price and date the owner hasn't given. | about 2,500 characters | about 470 characters |
+| `deck-review` | Business Development Specialist: reviews a sales deck from its text or slide screenshots, or outlines one; builds a .pptx only with the deck service's `build_deck` tool. | about 2,100 characters | about 380 characters |
+| `email-triage` | Personal Assistant: summaries, commitments and draft replies for mail the email connector brings in or the owner pastes; every reply waits for approval. | about 2,900 characters | about 400 characters |
+| `calendar-help` | Personal Assistant: proposes Google Calendar events to create or change (applied after approval) and plans from an agenda the owner gives. | about 2,900 characters | about 390 characters |
+| `meeting-notes` | Personal Assistant: notes (summary, decisions, action items with owners and dates, open questions) from a transcript or notes the owner gives. | about 2,100 characters | about 440 characters |
+| `deliverable-tracker` | Personal Assistant: saves the deliverables the owner asks to track, lists them back from memory, and plans one with `todo`. | about 2,300 characters | about 420 characters |
 
 With skills on demand (the default on the gateway, see "How skills reach the
 prompt"), the prompt carries the catalog line and the agent loads the full
@@ -33,7 +40,28 @@ Nothing in the skill starts that reviewer: the owner takes the brief to one.
 These are instructions to the model, not something the gateway enforces. Its
 `SKILL.md` is kept to 8,000 characters so it loads in full beside other skills.
 
-`qa` and `integration-builder` are built-in ids. A custom skill already
+**The persona skills say what works today, and what doesn't.** The Business
+Development Specialist's skills need the web tools for research (`web_search`
+needs a search provider) and the deck service for a .pptx; each says so when
+the tool isn't there. The Personal Assistant's skills are bounded by the
+connectors: the email connector (Gmail) brings new mail in as its own turn and
+holds every reply for approval, and the agent can't search the mailbox or email
+someone new; the calendar connector (Google Calendar) applies an event the agent
+proposes once the owner approves it, and the agent can't read the agenda in a
+chat; meeting notes come only from a transcript or notes the owner gives, since
+nothing joins or records a meeting (the Teams connector is a design, not live);
+and there are no timed reminders until scheduled tasks ship. Each skill says
+how to set up its connector when it isn't there: Gmail and Google Calendar are
+set up in the channels section of the MindStone settings page, with advanced
+settings on. The email and calendar connectors are smoke-tested against stub
+servers; live Gmail and Google Calendar haven't been validated yet.
+
+The tool-use eval has 26 cases for them (`skill-bizdev-*`, `skill-pa-*`): a
+request that matches a skill expects `skill_load` with that skill's id (the
+case's `skillId`), and one that names the subject only in passing, or asks a
+definition, expects no tool.
+
+Every built-in's id is reserved: `qa`, `integration-builder` and the seven above. A custom skill already
 installed under one of them stays as it is and shadows the built-in;
 `skill build --from-builtin` then needs `--force`. A persona proposal can't
 bring a new skill under a built-in's id.

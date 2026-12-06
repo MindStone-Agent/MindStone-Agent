@@ -8,7 +8,7 @@
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
 // model. Auto-recall, skills (no installed skill, the default qa included; a case that lists skill_load gets the two
-// fictional EVAL_SKILLS and the built-in qa, and only it) and context files are off, so the prompt is the same for every other case and
+// fictional EVAL_SKILLS, the built-in qa and the persona skills in EVAL_BUILTIN_SKILL_IDS, and only it) and context files are off, so the prompt is the same for every other case and
 // memory reaches the model only through the memory tools; a case without the memory tools runs with
 // routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
 // profile (the recorder's local address picks it), forwarded as they are: a server that needs another
@@ -127,6 +127,21 @@ export const EVAL_SKILLS = Object.freeze([
   },
 ]);
 
+/**
+ * The built-in persona skills a case that lists skill_load has installed too, as an admin who installed them would
+ * (the Business Development Specialist's and the Personal Assistant's): their catalog lines are what the model sees,
+ * and the skill-bizdev-* and skill-pa-* cases expect each loaded when a request matches.
+ */
+export const EVAL_BUILTIN_SKILL_IDS = Object.freeze([
+  "market-research",
+  "proposal-writer",
+  "deck-review",
+  "email-triage",
+  "calendar-help",
+  "meeting-notes",
+  "deliverable-tracker",
+]);
+
 let skillLoadTool;
 /** The product's skill_load over the eval's skills (#342 item 5): loaded on first use (it needs the built core). */
 export async function loadEvalSkillTool(skillsDir) {
@@ -138,6 +153,11 @@ export async function loadEvalSkillTool(skillsDir) {
   const qa = core.builtinMindStoneSkills().find((skill) => skill.artifact.id === "qa");
   if (!qa) throw Object.assign(new Error("the built-in qa skill is missing"), { exitCode: 2 });
   core.writeInstalledMindStoneSkill(skillsDir, qa.artifact, qa.skillMarkdown ?? "");
+  for (const id of EVAL_BUILTIN_SKILL_IDS) {
+    const builtin = core.builtinMindStoneSkills().find((skill) => skill.artifact.id === id);
+    if (!builtin) throw Object.assign(new Error(`the built-in ${id} skill is missing`), { exitCode: 2 });
+    core.writeInstalledMindStoneSkill(skillsDir, builtin.artifact, builtin.skillMarkdown ?? "");
+  }
   writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
   skillLoadTool = core.createSkillLoadTool({ skillsDir });
   return skillLoadTool;
