@@ -780,13 +780,15 @@ MSG
   env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
   # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
   env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"
-  # Built from a local checkout (#375): the Updates card then says to pull and run the installer again,
-  # since --ref isn't used with a local source. A flag only: the gateway is never told the paths.
-  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
-    env_set "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE <<<"1"
-  else
-    env_set "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE <<<"0"
+  # Which half is built from a local checkout (#375): both, msa, console, or 0 (none). A half from a checkout
+  # ignores its ref, a half from GitHub doesn't, so the Updates card gives each case its own command. Only which
+  # half: the gateway is never told the paths.
+  local local_source=0
+  if [[ -n "${MINDSTONE_SOURCE}" && -n "${CONSOLE_SOURCE}" ]]; then local_source=both
+  elif [[ -n "${MINDSTONE_SOURCE}" ]]; then local_source=msa
+  elif [[ -n "${CONSOLE_SOURCE}" ]]; then local_source=console
   fi
+  env_set "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE <<<"${local_source}"
   # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
   [[ "${console_clone}" == "1" ]] || env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
   env_set "${ENV_FILE}" CONSOLE_PORT <<<"${CONSOLE_PORT}"
@@ -1069,7 +1071,12 @@ COMPOSE_* or OLLAMA_BASE_URL exported in your shell overrides it, so unset those
   Start:      cd "${INSTALL_DIR}" && docker compose up -d
   Customise:  put your changes in ${INSTALL_DIR}/compose.override.yml (never overwritten)
 MSG
-  if [[ "${updater_mode}" == "on" ]]; then
+  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
+    cat <<MSG
+  Updates:    MindStone settings shows when a newer release is out, and how to install it
+              here. The host updater doesn't update an install built from local checkouts.
+MSG
+  elif [[ "${updater_mode}" == "on" ]]; then
     cat <<MSG
   Updates:    an admin can update from the Console (MindStone settings > Updates); the host
               updater keeps a backup in ${INSTALL_DIR}/backups and rolls back if the new
@@ -1081,11 +1088,23 @@ MSG
               it from the Console, run this again with --with-updater.
 MSG
   fi
-  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
+  if [[ -n "${MINDSTONE_SOURCE}" && -n "${CONSOLE_SOURCE}" ]]; then
     cat <<MSG
   Update:     git pull in your checkout(s), then run install-stack.sh again${dir_flag}
               (it builds from the same checkouts; secrets and data are kept;
               --from-github goes back to GitHub)
+MSG
+  elif [[ -n "${MINDSTONE_SOURCE}" ]]; then
+    cat <<MSG
+  Update:     git pull in your checkout, then run install-stack.sh again${dir_flag}
+              with --console-ref <the Console's release tag> (the Console is cloned at
+              its ref; secrets and data are kept; --from-github goes back to GitHub)
+MSG
+  elif [[ -n "${CONSOLE_SOURCE}" ]]; then
+    cat <<MSG
+  Update:     git pull in your Console checkout, then
+              curl -fsSL ${INSTALL_URL} | bash -s --${dir_flag} --ref <the release tag>
+              (MindStone-Agent comes from GitHub at its ref; secrets and data are kept)
 MSG
   else
     cat <<MSG

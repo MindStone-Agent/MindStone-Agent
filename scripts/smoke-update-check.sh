@@ -306,15 +306,15 @@ for kind in ps1 sh windows; do
   esac
   stop_gateway
 done
-# Built from local checkouts (#375): the installers write MINDSTONE_LOCAL_SOURCE=1 (0 otherwise), compose passes it
-# in, and the Updates view reports localSource: true, so the Console says to pull and run the installer again.
-for flag in 1 0 true yes; do
+# Which half is built from a local checkout (#375): the installers write MINDSTONE_LOCAL_SOURCE (both, msa, console or
+# 0), compose passes it in, and the Updates view reports it, so the Console gives each case its own update command.
+for flag in both msa console 0 1 true; do
   configure true
   MINDSTONE_INSTALLER=sh MINDSTONE_LOCAL_SOURCE="${flag}" start_gateway
   expect "$(get /admin/updates)" 200 "updates with MINDSTONE_LOCAL_SOURCE=${flag}"
   case "${flag}" in
-    1) want localSource true "a local-source install is reported" ;;
-    *) want localSource undefined "only 1 is a local source" ;;
+    both|msa|console) want localSource "${flag}" "which half is built from a local checkout" ;;
+    *) want localSource undefined "only both, msa or console is reported" ;;
   esac
   want installer sh "the installer is still reported"
   stop_gateway
@@ -323,9 +323,11 @@ grep -qF 'MINDSTONE_LOCAL_SOURCE: ${MINDSTONE_LOCAL_SOURCE:-}' deploy/docker/com
 # install-stack.sh's decision is run by smoke-docker-stack.sh; install-stack.ps1's is checked here by its text.
 node -e '
 const s = require("fs").readFileSync("install-stack.ps1", "utf8");
-const block = /if \(\$msaCheckout -or \$consoleCheckout\) \{\s*Write-EnvValue \$S\.EnvFile .MINDSTONE_LOCAL_SOURCE. .1.\s*\} else \{\s*Write-EnvValue \$S\.EnvFile .MINDSTONE_LOCAL_SOURCE. .0.\s*\}/;
-if (!block.test(s)) { console.error("install-stack.ps1 must write MINDSTONE_LOCAL_SOURCE 1 when either checkout is set, else 0"); process.exit(1); }
+const block = /\$localSource = .0.\s*if \(\$msaCheckout -and \$consoleCheckout\) \{ \$localSource = .both. \} elseif \(\$msaCheckout\) \{ \$localSource = .msa. \} elseif \(\$consoleCheckout\) \{ \$localSource = .console. \}\s*Write-EnvValue \$S\.EnvFile .MINDSTONE_LOCAL_SOURCE. \$localSource/;
+if (!block.test(s)) { console.error("install-stack.ps1 must write MINDSTONE_LOCAL_SOURCE as both, msa, console or 0 from its checkouts"); process.exit(1); }
+if (!/\$ComposeEnvPattern = .*\|MINDSTONE_LOCAL_SOURCE\|/.test(s)) { console.error("install-stack.ps1 must keep MINDSTONE_LOCAL_SOURCE from the shell out of its docker compose runs"); process.exit(1); }
 ' || exit 1
+grep -qE '^ +COMPOSE_\* \|.*\| MINDSTONE_LOCAL_SOURCE \|' install-stack.sh || { echo "install-stack.sh must keep MINDSTONE_LOCAL_SOURCE from the shell out of its docker compose runs" >&2; exit 1; }
 grep -qF 'MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}' deploy/docker/compose.yml || { echo "compose must pass MINDSTONE_INSTALLER to the gateway" >&2; exit 1; }
 grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'" install-stack.ps1 || { echo "install-stack.ps1 must write MINDSTONE_INSTALLER=ps1 to .env" >&2; exit 1; }
 grep -qF 'env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"' install-stack.sh || { echo "install-stack.sh must write MINDSTONE_INSTALLER=sh to .env" >&2; exit 1; }

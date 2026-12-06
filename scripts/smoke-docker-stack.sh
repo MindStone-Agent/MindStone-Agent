@@ -290,13 +290,13 @@ phys_msa="$(cd -P "${SRC_MSA}" && pwd -P)" phys_console="$(cd -P "${SRC_CONSOLE}
 src_out="$(run_installer "${INSTALL}" --source "${SRC_MSA}" --console-source "${SRC_CONSOLE}" 2>&1)"
 check "--source and --console-source go into .env as build contexts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
 check "a --console-source install records no clone commit" '! grep -q "^CONSOLE_COMMIT=" "${INSTALL}/.env"'
-check "a --source install is a local source (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "1" ]]'
+check "a --source and --console-source install is local on both halves (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "both" ]]'
 check "the stack's files come from the checkouts" 'cmp -s "${INSTALL}/librechat.yaml" "${SRC_CONSOLE}/mindstone/librechat.yaml"'
 check "the checkouts are named, and Update says git pull" '[[ "${src_out}" == *"MindStone Console:  ${phys_console}"* && "${src_out}" == *"git pull in your checkout"* ]]'
 check "a --source install uninstalls from the checkout, and doesn't warn about GitHub" '[[ "${src_out}" == *"./install-stack.sh --dir"*"--uninstall"* && "${src_out}" != *"curl -fsSL"*"--uninstall"* && "${src_out}" != *"installs from GitHub"* ]]'
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "a re-run keeps the checkouts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
-check "a re-run with the saved checkouts is still a local source (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "1" ]]'
+check "a re-run with the saved checkouts is still local on both halves (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "both" ]]'
 gh_out="$(run_installer "${INSTALL}" --from-github 2>&1)"
 check "from a checkout without --source, the log names the GitHub repository and warns it isn't this checkout" '[[ "${gh_out}" == *"MindStone-Agent:    github.com/MindStone-Agent/MindStone-Agent at main"* && "${gh_out}" == *"installs from GitHub"*"--source ${ROOT_PHYS}"* ]]'
 check "--from-github goes back to GitHub (the Console as a clone at its ref)" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(cat "${INSTALL}/librechat.yaml")" == "${CLONE_YAML_MAIN}" ]] && [[ "${gh_out}" == *"curl -fsSL"*"install-stack.sh | bash"* ]]'
@@ -310,10 +310,21 @@ cp "${SRC_CONSOLE}/mindstone/librechat.yaml" "${SRC_CONSOLE}/mindstone/.env.exam
 phys_one="$(cd -P "${ONE}" && pwd -P)"
 (cd "${ONE}" && PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 \
   MINDSTONE_PROJECT=smoketest bash "${ROOT}/install-stack.sh" --dir "${INSTALL}" --source . --console-source ./console </dev/null >/dev/null 2>&1)
-check "one repository with the Console in console/ builds both from it, and is a local source" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_one}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_one}/console" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "1" ]]'
+check "one repository with the Console in console/ builds both from it, local on both halves" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_one}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_one}/console" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "both" ]]'
+run_installer "${INSTALL}" --from-github >/dev/null 2>&1
+run_installer "${INSTALL}" --source "${SRC_MSA}" >/dev/null 2>&1
+check "a local MindStone-Agent with the Console as its clone is local on msa only" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "msa" ]]'
+# The Updates card's command for msa (#375): run again with the Console's release as its ref. The checkout is kept,
+# and the Console is cloned again at the release.
+run_installer "${INSTALL}" --console-ref v-smoke >/dev/null 2>&1
+check "the card's msa command updates the Console to its release and keeps the checkout" '[[ "$(value .env CONSOLE_REF)" == v-smoke && "$(value .env CONSOLE_COMMIT)" == "${TAG_SHA}" && "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "msa" ]]'
 run_installer "${INSTALL}" --from-github >/dev/null 2>&1
 run_installer "${INSTALL}" --console-source "${SRC_CONSOLE}" >/dev/null 2>&1
-check "a local Console with MindStone-Agent from GitHub is a local source too" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "1" ]]'
+check "a local Console with MindStone-Agent from GitHub is local on console only" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "console" ]]'
+# The Updates card's command for console (#375): MindStone-Agent at the release's ref, no Console ref. The Console
+# checkout is kept.
+run_installer "${INSTALL}" --ref v9.9.9 >/dev/null 2>&1
+check "the card's console command moves MindStone-Agent to the release and keeps the Console checkout" '[[ "$(value .env MINDSTONE_REF)" == v9.9.9 && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "console" ]]'
 run_installer "${INSTALL}" --from-github >/dev/null 2>&1
 check "a checkout without compose.yml is refused" '! run_installer "${INSTALL}" --source "${SRC_CONSOLE}" >/dev/null 2>&1'
 mkdir -p "${TMP_DIR}/src/with space"

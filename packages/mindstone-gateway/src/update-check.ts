@@ -225,7 +225,7 @@ export function updatesView(config: MindStoneConfig | undefined, dataDir: string
     updateAvailable,
     error: state.error,
     ...(installerKind() ? { installer: installerKind() } : {}),
-    ...(localSourceInstall() ? { localSource: true } : {}),
+    ...(localSourceInstall() ? { localSource: localSourceInstall() } : {}),
   };
 }
 
@@ -240,13 +240,15 @@ export function installerKind(env: NodeJS.ProcessEnv = process.env): "sh" | "ps1
 }
 
 /**
- * Whether the install was built from local checkouts (#375): `install-stack.sh --source/--console-source` or
- * `install-stack.ps1 -Source/-ConsoleSource`, which write MINDSTONE_LOCAL_SOURCE=1 to the stack's .env (0 otherwise).
- * The installer ignores a ref with a local source, so the Console says to pull and run the installer again instead of
- * giving the release command. Only "1" counts.
+ * Which half of the install was built from a local checkout (#375): `both` (MindStone-Agent and the Console, as in one
+ * repository with the Console in console/), `msa` (the Console cloned at its ref), or `console` (MindStone-Agent from
+ * GitHub), from MINDSTONE_LOCAL_SOURCE, which install-stack.sh and install-stack.ps1 write to the stack's .env (`0`
+ * for none). A half from a checkout ignores its ref and a half from GitHub doesn't, so the Console gives each case its
+ * own update command. Anything else is undefined.
  */
-export function localSourceInstall(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.MINDSTONE_LOCAL_SOURCE?.trim() === "1";
+export function localSourceInstall(env: NodeJS.ProcessEnv = process.env): "both" | "msa" | "console" | undefined {
+  const value = env.MINDSTONE_LOCAL_SOURCE?.trim();
+  return value === "both" || value === "msa" || value === "console" ? value : undefined;
 }
 
 export type UpdateChecks = { stop: () => void };
