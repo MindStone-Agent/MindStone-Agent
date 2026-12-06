@@ -51,17 +51,60 @@ const isPrice = (value: unknown): value is number => typeof value === "number" &
 const isOneLine = (value: unknown, max: number): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\r\n\u0000-\u001f\u007f]/.test(value);
 
 /**
- * A price's `source` is a citation (a price page, a contract name), shown unmasked to admins and in the
- * price table route, so it must never hold a credential. Refused, never masked: a URL with userinfo
- * (`user:pass@`), a query parameter named like a credential (token, key, secret, password, signature,
- * auth, credential: `api_key=`, `X-Amz-Signature=`), or anything the secret redactor would change.
+ * A price's `source` is a citation (a price page, a contract name), shown unmasked to admins by the price
+ * table route, so a save must never put a credential there. Refused, never masked: a URL with userinfo
+ * (`user:pass@`), a query parameter whose whole name is a credential's (`token=`, `api_key=`,
+ * `X-Amz-Signature=`; not `max_tokens=` or `sortKey=`), or anything the secret redactor would change.
+ * Checked by the price table route on the entries a save adds or changes (priceTableSourceIssues), not
+ * by the whole-config check: a source stored before the check existed must not block other settings.
  */
 const URL_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i;
-const CREDENTIAL_PARAM = /[?&;#][a-z0-9_.-]*(?:token|key|secret|passw(?:or)?d|pwd|signature|sig|auth|credential)[a-z0-9_.-]*=/i;
+const CREDENTIAL_PARAM_NAMES = new Set([
+  "token", "access_token", "accesstoken", "refresh_token", "id_token", "auth_token", "session_token", "sessiontoken",
+  "key", "api_key", "apikey", "api-key", "access_key", "accesskey", "private_key", "secret", "client_secret",
+  "password", "passwd", "pwd", "signature", "sig", "auth", "authorization", "credential", "credentials",
+  "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential",
+]);
+const QUERY_PARAM = /[?&;#]([^=&;#\s]+)=/g;
 export const PRICE_SOURCE_CREDENTIAL = "a price source is a citation; remove the credential";
+/** What the price table route shows instead of a stored source that holds a credential. */
+export const PRICE_SOURCE_HIDDEN = "[hidden: this source held a credential; replace it with a citation]";
 
 export function priceSourceHasCredential(source: string): boolean {
-  return URL_USERINFO.test(source) || CREDENTIAL_PARAM.test(source) || redactSecrets(source) !== source;
+  if (URL_USERINFO.test(source) || redactSecrets(source) !== source) return true;
+  for (const match of source.matchAll(QUERY_PARAM)) {
+    let name = match[1]!;
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      // not valid percent-encoding: judge it as written
+    }
+    if (CREDENTIAL_PARAM_NAMES.has(name.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/**
+ * The credential refusals for a price table save: only the entries that differ from the stored table
+ * (added, or changed in any field) are judged, so a stored entry sent back unchanged never blocks a save.
+ */
+export function priceTableSourceIssues(next: unknown[], stored: unknown[]): string[] {
+  const kept = new Set(stored.map((entry) => JSON.stringify(entry)));
+  const issues: string[] = [];
+  next.forEach((entry, index) => {
+    if (kept.has(JSON.stringify(entry))) return;
+    const source = (entry as { source?: unknown } | null)?.source;
+    if (typeof source === "string" && priceSourceHasCredential(source)) issues.push(`usage.prices[${index}].source: ${PRICE_SOURCE_CREDENTIAL}`);
+  });
+  return issues;
+}
+
+/** The table as the route shows it: a stored source that holds a credential is hidden, never sent. */
+export function priceTableForDisplay(prices: unknown[]): unknown[] {
+  return prices.map((entry) => {
+    const source = (entry as { source?: unknown } | null)?.source;
+    return typeof source === "string" && priceSourceHasCredential(source) ? { ...(entry as object), source: PRICE_SOURCE_HIDDEN } : entry;
+  });
 }
 
 function validDate(value: string): boolean {
@@ -108,7 +151,6 @@ export function usageConfigIssues(usage: unknown): string[] {
       if (price[key] !== undefined && !isPrice(price[key])) issues.push(`${at}.${key} must be a price in USD per million tokens, or left out`);
     }
     if (!isOneLine(price.source, 200)) issues.push(`${at}.source must say where the price came from (one line, at most 200 characters)`);
-    else if (priceSourceHasCredential(price.source)) issues.push(`${at}.source: ${PRICE_SOURCE_CREDENTIAL}`);
     if (typeof price.asOf !== "string" || !validDate(price.asOf)) issues.push(`${at}.asOf must be the date the price was read, as YYYY-MM-DD`);
     if (price.referencePrice !== undefined && typeof price.referencePrice !== "boolean") issues.push(`${at}.referencePrice must be true or false`);
   });

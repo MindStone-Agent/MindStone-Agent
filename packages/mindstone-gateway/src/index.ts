@@ -402,6 +402,8 @@ import {
   workflowIdsInUse,
   sandboxEgressAllowList,
   usageConfigIssues,
+  priceTableSourceIssues,
+  priceTableForDisplay,
 } from "@mindstone-agent/core";
 
 export type GatewayOptions = {
@@ -3414,7 +3416,7 @@ function priceTableChanges(before: unknown[], after: unknown[]): { added: number
 
 /**
  * GET /admin/usage/prices: `{ ok, prices, etag }`, the table as stored (a price source is a citation,
- * shown as written). PUT /admin/usage/prices `{ prices }`: replaces the table whole, with the strong
+ * shown as written, except one stored before the credential check that holds a credential: hidden). PUT /admin/usage/prices `{ prices }`: replaces the table whole, with the strong
  * etag the GET gave as If-Match (428 without one, with `*` or a weak one; 412 when the table changed
  * since), checked entry by entry (422, a source holding a credential included), audited with counts.
  */
@@ -3430,9 +3432,11 @@ async function handlePriceTableRequest(
       return;
     }
     const prices = priceTableOf(loaded.config);
+    // The etag is the stored table's; a stored source that holds a credential is shown hidden, so a save
+    // of the table as shown replaces it.
     const etag = priceTableEtag(prices);
     res.setHeader("ETag", etag);
-    sendJson(res, 200, { ok: true, prices, etag });
+    sendJson(res, 200, { ok: true, prices: priceTableForDisplay(prices), etag });
     return;
   }
   if (req.method !== "PUT") {
@@ -3470,7 +3474,7 @@ async function handlePriceTableRequest(
     }
     const usage = current.usage && typeof current.usage === "object" && !Array.isArray(current.usage) ? (current.usage as Record<string, unknown>) : {};
     const nextUsage = { ...usage, prices: nextPrices };
-    const priceIssues = usageConfigIssues(nextUsage);
+    const priceIssues = [...usageConfigIssues(nextUsage), ...priceTableSourceIssues(nextPrices, before)];
     if (priceIssues.length > 0) {
       sendJson(res, 422, { ok: false, error: "the price table doesn't validate", errors: priceIssues.map((issue) => ({ error: issue })) });
       return;

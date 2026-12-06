@@ -57,6 +57,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   usageLedgerId, usageConfigIssues, usagePriceTable, recordModelUsage, setModelUsageSink, withUsageAttribution, withUsagePurpose,
+  priceSourceHasCredential, priceTableSourceIssues, priceTableForDisplay, PRICE_SOURCE_HIDDEN,
   UsageLedger, usageCallsCsv, usageCsvField, validateMindStoneConfig,
 } from "./packages/mindstone-core/dist/index.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
@@ -89,20 +90,27 @@ for (const [label, usage] of [
   ["retention a fraction", { retentionDays: 1.5 }],
   ["an unknown setting", { keepForever: true }],
   ["prices not a list", { prices: { "stub/m1": {} } }],
-  // A price source is a citation: a credential in it is refused, never masked.
-  ["a source with URL userinfo", { prices: [{ ...good.prices[0], source: "https://user:pass@example.com/pricing" }] }],
-  ["a source with a key parameter", { prices: [{ ...good.prices[0], source: "https://example.com/pricing?api_key=abc123" }] }],
-  ["a source with a signed-URL signature", { prices: [{ ...good.prices[0], source: "https://bucket.example.com/p.pdf?X-Amz-Signature=deadbeef" }] }],
-  ["a source holding a key the redactor knows", { prices: [{ ...good.prices[0], source: "contract AKIAIOSFODNN7EXAMPLE" }] }],
 ]) {
   if (usageConfigIssues(usage).length === 0) bad.push(`U2 ${label} was accepted`);
   if (validateMindStoneConfig({ usage }).length === 0) bad.push(`U2 validateMindStoneConfig accepted ${label}`);
 }
 if (usagePriceTable({ prices: [{ ...good.prices[0], input: -1 }, good.prices[1]] }).size !== 1) bad.push("U2 an invalid entry priced something");
-const credentialIssue = usageConfigIssues({ prices: [{ ...good.prices[0], source: "https://user:pass@example.com/pricing" }] }).join(" ");
+// A price source is a citation: a credential in a source a save adds or changes is refused, never masked.
+for (const source of ["https://user:pass@example.com/pricing", "https://example.com/pricing?api_key=abc123", "https://bucket.example.com/p.pdf?X-Amz-Signature=deadbeef", "https://example.com/p?ACCESS_TOKEN=x", "https://example.com/p?api%5Fkey=x", "contract AKIAIOSFODNN7EXAMPLE"]) {
+  if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
+}
+// Ordinary citations whose parameter names merely contain a credential word are accepted.
+for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet"]) {
+  if (priceSourceHasCredential(source)) bad.push("U2 an ordinary citation was refused: " + source);
+}
+const leaked = { ...good.prices[0], source: "https://user:pass@example.com/pricing" };
+const credentialIssue = priceTableSourceIssues([leaked], []).join(" ");
 if (!credentialIssue.includes("a price source is a citation; remove the credential")) bad.push("U2 the credential refusal says why: " + credentialIssue);
-// A long dated URL is a citation, not a credential: accepted (the masked config GET would hide it).
-if (usageConfigIssues({ prices: [{ ...good.prices[0], source: "https://platform.openai.com/docs/models/gpt-4o-2024-08-06" }] }).length) bad.push("U2 a plain price-page URL was refused");
+// A stored entry sent back unchanged is not judged; whole-config validation doesn't judge sources at all.
+if (priceTableSourceIssues([leaked], [leaked]).length) bad.push("U2 an unchanged stored entry blocked a save");
+if (usageConfigIssues({ prices: [leaked] }).length || validateMindStoneConfig({ usage: { prices: [leaked] } }).length) bad.push("U2 a stored credential source blocks whole-config validation");
+// Shown hidden by the route, so a save of the table as shown replaces it.
+if (priceTableForDisplay([leaked])[0].source !== PRICE_SOURCE_HIDDEN) bad.push("U2 a stored credential source is shown");
 
 // U3.
 const cfg = (usage) => ({ usage });
@@ -449,11 +457,27 @@ if ((await get(PRICES)).body.etag !== afterTwo.body.etag) bad.push("G12 a refuse
 const auditLines = fs.readFileSync(`${root}/mindstone/admin/audit.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.action === "usage_prices_saved");
 const lastSave = auditLines[auditLines.length - 1];
 if (!lastSave || lastSave.added !== 1 || lastSave.changed !== 0 || lastSave.removed !== 0 || lastSave.userId !== "smoke-admin") bad.push("G12 the save's audit entry: " + JSON.stringify(lastSave));
+// A source stored before the check (here written into the config directly) that holds a credential:
+// shown hidden, never sent; other settings still save; a save of the table as shown replaces it.
+const configFile = `${root}/mindstone/config.json`;
+const onDisk = JSON.parse(fs.readFileSync(configFile, "utf8"));
+onDisk.usage = { ...(onDisk.usage ?? {}), prices: [{ model: "stub/m9", input: 1, output: 1, source: "https://bob:hunter2pass@prices.example.com/sheet", asOf: "2026-12-01" }] };
+fs.writeFileSync(configFile, JSON.stringify(onDisk, null, 2));
+const seeded = await get(PRICES);
+if (JSON.stringify(seeded.body).includes("hunter2pass") || seeded.body.prices?.[0]?.source !== "[hidden: this source held a credential; replace it with a citation]") bad.push("G12 a stored credential was shown: " + JSON.stringify(seeded.body).slice(0, 200));
+// A real change, so whole-config validation runs: it must pass (the change is then refused for the
+// advanced permission, 403, which comes after validation), never 422 over the stored source.
+const otherSave = await patch({ retentionDays: 36500 });
+if (otherSave.status !== 403) bad.push("G12 a stored credential source blocked a config save (expected the permission's 403, not validation): " + JSON.stringify(otherSave));
+const resaved = await put({ prices: seeded.body.prices }, seeded.body.etag);
+if (resaved.status !== 200 || fs.readFileSync(configFile, "utf8").includes("hunter2pass")) bad.push("G12 saving the table as shown did not replace the stored credential: " + JSON.stringify(resaved));
+const afterSeed = await get(PRICES);
+
 // PATCH config/usage with prices is refused, pointing to the route (it would meet the masked copy);
 // the rest of the usage section (retention) still patches as before, which G11 checks.
 const legacy = await patch({ prices: table });
 if (legacy.status !== 400 || !String(legacy.body.error).includes("PUT /admin/usage/prices")) bad.push("G12 PATCH config/usage with prices: " + JSON.stringify(legacy));
-if ((await get(PRICES)).body.etag !== afterTwo.body.etag) bad.push("G12 the refused PATCH changed the table");
+if ((await get(PRICES)).body.etag !== afterSeed.body.etag) bad.push("G12 the refused PATCH changed the table");
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log(`gateway ok (${totalCalls} calls in the ledger)`);
