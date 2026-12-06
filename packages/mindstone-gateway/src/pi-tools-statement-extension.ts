@@ -143,17 +143,19 @@ export const SAVE_TOOLS_WHEN_TO_USE: readonly string[] = [
 ];
 
 /**
- * Eval probes only (scripts/eval-tool-use.mjs --tool-line / --drop-tool-line): MINDSTONE_EVAL_TOOL_LINES, a JSON
+ * Eval probes only (scripts/eval-tool-use.mjs --tool-line / --drop-tool-line): with MINDSTONE_EVAL=1, MINDSTONE_EVAL_TOOL_LINES, a JSON
  * object of tool name to a replacement line, or null to drop that tool's line. Unset in every install; anything
  * that isn't such an object is ignored.
  */
 export function evalToolLineOverrides(env: NodeJS.ProcessEnv = process.env): Record<string, string | null> {
   const raw = env.MINDSTONE_EVAL_TOOL_LINES;
-  if (!raw) return {};
+  // Only with MINDSTONE_EVAL=1 as well (the harness sets both), so one stray variable can't change an install's prompt.
+  if (!raw || env.MINDSTONE_EVAL !== "1") return {};
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter(([, value]) => value === null || typeof value === "string")) as Record<string, string | null>;
+    // One line each, control characters out, at most 400 characters.
+    return Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter(([, value]) => value === null || typeof value === "string").map(([name, value]) => [name, value === null ? null : (value as string).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 400)])) as Record<string, string | null>;
   } catch {
     return {};
   }

@@ -201,6 +201,13 @@ const paths = core.runtimePathsFromEnv();
   if (!TOOL_WHEN_TO_USE.todo || !withTodo.includes(`- todo: ${TOOL_WHEN_TO_USE.todo}`)) bad.push("U5 the todo line is not in the statement: " + withTodo);
   if ((TOOL_WHEN_TO_USE.todo ?? "").length > 200) bad.push("U5 the todo line is over 200 characters");
   if (toolsStatement(["mindstone_memory_search"]).includes("- todo:")) bad.push("U5 the todo line is in a statement without todo");
+  // Eval probes: only with MINDSTONE_EVAL=1 as well; never a line for a tool the turn lacks.
+  process.env.MINDSTONE_EVAL_TOOL_LINES = JSON.stringify({ todo: "PROBE\nLINE", mindstone_memory_search: null, web_fetch: "ADDED" });
+  if (toolsStatement(["todo", "mindstone_memory_search"]).includes("PROBE")) bad.push("U5 a probe changed the prompt without MINDSTONE_EVAL=1");
+  process.env.MINDSTONE_EVAL = "1";
+  const probed = toolsStatement(["todo", "mindstone_memory_search"]);
+  if (!probed.includes("- todo: PROBE LINE") || probed.includes("- mindstone_memory_search:") || probed.includes("ADDED")) bad.push("U5 the probe: " + probed);
+  delete process.env.MINDSTONE_EVAL; delete process.env.MINDSTONE_EVAL_TOOL_LINES;
 }
 
 // U6. Doctor.

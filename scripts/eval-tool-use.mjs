@@ -574,7 +574,7 @@ async function main() {
   try {
     const probe = Object.keys(args.toolLines).length > 0;
     if (probe) console.log(`PROBE: when-to-use lines changed for this run: ${JSON.stringify(args.toolLines)} (not the product's prompt)`);
-    const baseEnv = gatewayEnv({ MINDSTONE_AGENT_RUNTIME_DIR: runtime, ...(probe ? { MINDSTONE_EVAL_TOOL_LINES: JSON.stringify(args.toolLines) } : {}) });
+    const baseEnv = gatewayEnv({ MINDSTONE_AGENT_RUNTIME_DIR: runtime, ...(probe ? { MINDSTONE_EVAL: "1", MINDSTONE_EVAL_TOOL_LINES: JSON.stringify(args.toolLines) } : {}) });
     const init = spawnSync(join(ROOT, "scripts/init-runtime.sh"), { cwd: ROOT, env: baseEnv, encoding: "utf8" });
     if (init.status !== 0) throw Object.assign(new Error(`init-runtime failed: ${init.stderr.slice(-500)}`), { exitCode: 2 });
     const agentDir = join(runtime, "eval-pi-agent");

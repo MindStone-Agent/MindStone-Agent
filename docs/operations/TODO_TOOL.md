@@ -1,6 +1,6 @@
 # The plan: the todo tool
 
-The agent can keep a plan for a conversation with the built-in `todo` tool (#342 item 3). On a request with several steps it writes the steps first, keeps one in progress, and marks each done as it goes. The Console shows the plan beside the chat.
+The agent can keep a plan for a conversation with the built-in `todo` tool (#342 item 3). On work it will do itself in three or more steps, it writes the plan first, then searches or acts, and marks each step done as it goes. The Console shows the plan beside the chat.
 
 ## Who gets it
 
