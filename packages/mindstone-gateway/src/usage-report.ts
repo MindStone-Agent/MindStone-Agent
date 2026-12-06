@@ -87,23 +87,23 @@ function count(value: number): string {
 }
 
 /**
- * A total's cost as words, as the Console's costText: "-" with no calls (or only reference-priced
+ * A total's cost as words, as the Console's costText: "—" with no calls (or only reference-priced
  * ones, which have no metered cost), "Unpriced" when no call is priced, and the priced figure plus
  * its unpriced calls when some are.
  */
 export function reportCost(totals: Pick<Totals, "cost" | "unpricedCalls" | "pricing">): string {
-  if (totals.pricing === "none") return "-";
+  if (totals.pricing === "none") return "—";
   if (totals.pricing === "unpriced") return "Unpriced";
   const figure = totals.cost === null ? null : reportMoney(totals.cost);
   if (totals.pricing === "partial") {
     const unpriced = `+ ${count(totals.unpricedCalls)} unpriced calls`;
     return figure === null ? unpriced : `${figure} ${unpriced}`;
   }
-  return figure ?? "-";
+  return figure ?? "—";
 }
 
 function wouldBe(totals: Pick<Totals, "referenceCost">): string {
-  return totals.referenceCost === null ? "-" : reportMoney(totals.referenceCost);
+  return totals.referenceCost === null ? "—" : reportMoney(totals.referenceCost);
 }
 
 const COUNTS = ["calls", "inputTokens", "outputTokens", "cachedTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens", "estimatedCalls", "unpricedCalls"] as const;
@@ -181,7 +181,7 @@ function groupTable(view: UsageReportView, groups: Group[], more: boolean, title
       reportCost(group),
       wouldBe(group),
     ]),
-    ...(more ? { note: `Only the first ${count(groups.length)} rows are shown. The CSV export has every row.` } : {}),
+    ...(more ? { note: `Only the first ${count(groups.length)} rows are shown: narrow the dates or filters for the rest.` } : {}),
   };
 }
 

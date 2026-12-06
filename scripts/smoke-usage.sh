@@ -269,7 +269,7 @@ ledger.close();
   if (plain.shown.includes('shown as "?"')) bad.push("U6 the PDF said characters were lost when none were");
   const long = pdfCheck(renderPdf({ ...doc, tables: [{ title: "Many", columns: [{ label: "K" }], rows: Array.from({ length: 200 }, (_, i) => [`row ${i}`]) }] }));
   if (long.pages < 3 || !long.shown.includes("row 199") || (long.shown.match(/^K\s*$/gm) ?? []).length < long.pages - 1) bad.push(`U6 a long table: ${long.pages} pages, header repeated ${(long.shown.match(/^K\s*$/gm) ?? []).length} times`);
-  if (reportCost({ pricing: "none", cost: null, unpricedCalls: 0 }) !== "-" || reportCost({ pricing: "unpriced", cost: null, unpricedCalls: 2 }) !== "Unpriced" || reportCost({ pricing: "partial", cost: 1.5, unpricedCalls: 2 }) !== "$1.50 + 2 unpriced calls" || reportCost({ pricing: "partial", cost: null, unpricedCalls: 2 }) !== "+ 2 unpriced calls" || reportCost({ pricing: "priced", cost: 0.01234, unpricedCalls: 0 }) !== "$0.0123") bad.push("U6 reportCost");
+  if (reportCost({ pricing: "none", cost: null, unpricedCalls: 0 }) !== "—" || reportCost({ pricing: "unpriced", cost: null, unpricedCalls: 2 }) !== "Unpriced" || reportCost({ pricing: "partial", cost: 1.5, unpricedCalls: 2 }) !== "$1.50 + 2 unpriced calls" || reportCost({ pricing: "partial", cost: null, unpricedCalls: 2 }) !== "+ 2 unpriced calls" || reportCost({ pricing: "priced", cost: 0.01234, unpricedCalls: 0 }) !== "$0.0123") bad.push("U6 reportCost");
   const day = (key, calls, cost, unpriced) => ({ key, calls, inputTokens: calls, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: calls, estimatedCalls: 0, cost, referenceCost: null, unpricedCalls: unpriced, pricing: "priced" });
   let weeks = [];
   try { weeks = rollUpDays([day("2026-11-30", 1, 1, 0), day("2026-12-06", 2, null, 2), day("2026-12-07", 4, 0.5, 0), day(null, 9, 9, 0)], "week"); } catch (error) { bad.push("U6 a day with no key broke the roll-up: " + error.message); }
@@ -621,6 +621,20 @@ if (legacy.status !== 400 || !String(legacy.body.error).includes("PUT /admin/usa
 if ((await get(PRICES)).body.etag !== afterSeed.body.etag) bad.push("G12 the refused PATCH changed the table");
 
 // G13. The report as Word and PDF.
+// A docx's headed tables, in order: the Heading1 before each table is its title (a reader apart from the writer).
+const wText = (frag) => [...frag.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map((m) => m[1]).join("").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+const docxTables = (xml) => {
+  const out = [];
+  let title = null;
+  for (const m of xml.matchAll(/<w:p><w:pPr><w:pStyle w:val="Heading1"\/><\/w:pPr>([\s\S]*?)<\/w:p>|<w:tbl>([\s\S]*?)<\/w:tbl>/g)) {
+    if (m[1] !== undefined) title = wText(m[1]);
+    else out.push({ title, rows: [...m[2].matchAll(/<w:tr>([\s\S]*?)<\/w:tr>/g)].map((r) => [...r[1].matchAll(/<w:tc>([\s\S]*?)<\/w:tc>/g)].map((c) => wText(c[1]))) });
+  }
+  return out;
+};
+const figure = (text) => Number(String(text).replace(/,/g, ""));
+const callsSum = (table) => table.rows.slice(1).reduce((sum, row) => sum + figure(row[1]), 0);
+const modelCalls = (xml) => figure(/Model calls: ([\d,]+)/.exec(wText(xml))?.[1] ?? "NaN");
 const getBin = async (path, headers = ADMIN) => { const res = await fetch(`${process.env.BASE}${path}`, { headers }); return { status: res.status, buf: Buffer.from(await res.arrayBuffer()), headers: res.headers }; };
 const storedSource = (await get(PRICES)).body.prices?.find((p) => p.model === "stub/m1")?.source;
 const adminDocx = await getBin("/admin/usage/export.docx?groupBy=user");
@@ -642,10 +656,55 @@ for (const view of ["day", "week", "month", "agent", "model", "purpose", "conver
   const r = await getBin(`/admin/usage/export.pdf?groupBy=${view}`);
   if (r.status !== 200 || pdfCheck(r.buf).problems.length || Number(r.headers.get("x-mindstone-usage-rows")) < 1) bad.push(`G13 groupBy=${view}: ${r.status} rows ${r.headers.get("x-mindstone-usage-rows")}`);
 }
+// A non-admin's figures are their own: the totals and every table's calls add up to their rows.
+for (const view of ["conversation", "week"]) {
+  const ownBefore = rowsWhere("user_id = ?", "smoke-user").length;
+  const r = await getBin(`/admin/usage/export.docx?groupBy=${view}`, USER);
+  const ownAfter = rowsWhere("user_id = ?", "smoke-user").length;
+  if (ownBefore !== ownAfter) bad.push(`G13 control: the non-admin's rows changed during the ${view} report (${ownBefore} to ${ownAfter})`);
+  const ownCount = ownBefore;
+  let xml = "";
+  try { xml = unzipEntries(r.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push(`G13 the non-admin ${view} docx zip: ${error.message}`); }
+  const tables = docxTables(xml);
+  if (modelCalls(xml) !== ownCount) bad.push(`G13 a non-admin's ${view} report's Model calls: ${modelCalls(xml)}, not their ${ownCount}`);
+  const want = view === "week" ? ["By week (Monday to Sunday, UTC)", "By model", "By task", "Prices used (USD per million tokens)"] : ["Chats, most expensive first", "By model", "By task", "Prices used (USD per million tokens)"];
+  for (const title of want) {
+    const table = tables.find((t) => t.title === title);
+    if (!table || callsSum(table) !== ownCount) bad.push(`G13 a non-admin's ${view} report, "${title}": calls ${table ? callsSum(table) : "missing"}, not their ${ownCount}`);
+  }
+}
+// An admin's report has every table, and the rows header counts the rows written.
+{
+  const xmlTables = docxTables(adminXml);
+  const titles = xmlTables.map((t) => t.title);
+  for (const title of ["By user", "By model", "By task", "The 10 most expensive chats", "Prices used (USD per million tokens)"]) if (!titles.includes(title)) bad.push(`G13 the admin report has no "${title}" table: ${JSON.stringify(titles)}`);
+  const written = xmlTables.reduce((sum, t) => sum + t.rows.length - 1, 0);
+  if (adminDocx.headers.get("x-mindstone-usage-rows") !== String(written)) bad.push(`G13 x-mindstone-usage-rows ${adminDocx.headers.get("x-mindstone-usage-rows")}, but ${written} rows written`);
+  const allBefore = rowsWhere("1 = 1").length;
+  const again = await getBin("/admin/usage/export.docx?groupBy=user");
+  const allAfter = rowsWhere("1 = 1").length;
+  let againXml = "";
+  try { againXml = unzipEntries(again.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push("G13 the admin docx zip (again): " + error.message); }
+  const shownCalls = modelCalls(againXml);
+  if (!(shownCalls >= allBefore && shownCalls <= allAfter)) bad.push(`G13 the admin report's Model calls: ${shownCalls}, not between ${allBefore} and ${allAfter}`);
+  if (adminDocx.headers.get("x-mindstone-usage-truncated") !== null) bad.push("G13 a report under 500 rows said it was cut short");
+}
 if ((await get("/admin/usage/export.docx?groupBy=team")).status !== 400) bad.push("G13 a bad grouping was not refused");
 if ((await get("/admin/usage/export.pdf?user=smoke-admin", USER)).status !== 403) bad.push("G13 a non-admin's report of another user was not refused");
 const emptyRange = pdfCheck((await getBin("/admin/usage/export.pdf?from=2001-01-01&to=2001-01-02")).buf);
 if (emptyRange.problems.length || !emptyRange.shown.includes("Nothing in this range.") || !emptyRange.shown.includes("2001-01-01 to 2001-01-02")) bad.push("G13 an empty range: " + emptyRange.shown.slice(0, 300));
+// Past 500 rows a table is cut short: the header says so and the document says what to do.
+{
+  const { UsageLedger } = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
+  const seeder = new UsageLedger(dbPath);
+  for (let i = 0; i < 501; i += 1) seeder.append({ at: "2026-12-04T10:00:00.000Z", provider: "stub", model: "m1", purpose: "chat_reply", userId: "smoke-seed", agentId: `seed-agent-${i}`, inputTokens: 1, outputTokens: 1, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, estimated: false, toolNames: [] });
+  seeder.close();
+  const cut = await getBin("/admin/usage/export.docx?groupBy=agent");
+  let xml = "";
+  try { xml = unzipEntries(cut.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push("G13 the cut-short docx zip: " + error.message); }
+  const agents = docxTables(xml).find((t) => t.title === "By agent");
+  if (cut.headers.get("x-mindstone-usage-truncated") !== "true" || agents?.rows.length !== 501 || !wText(xml).includes("Only the first 500 rows are shown: narrow the dates or filters for the rest.")) bad.push(`G13 a cut-short report: truncated ${cut.headers.get("x-mindstone-usage-truncated")}, ${agents ? agents.rows.length - 1 : "no"} agent rows`);
+}
 const exported = fs.readFileSync(`${root}/mindstone/admin/audit.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.action === "usage_exported");
 if (!exported.some((e) => e.format === "docx" && e.scope === "all" && e.groupBy === "user") || !exported.some((e) => e.format === "pdf" && e.scope === "own")) bad.push("G13 the document exports' audit entries: " + JSON.stringify(exported.slice(-3)));
 

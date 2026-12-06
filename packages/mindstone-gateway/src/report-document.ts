@@ -8,7 +8,7 @@
  * - PDF uses the standard Courier and Helvetica fonts, so nothing is embedded. Courier's glyphs are all
  *   600/1000 em wide, which lets tables line up and be cut to fit exactly. Those fonts show only the
  *   Windows-1252 characters: anything else is shown as "?", and the document then says so and points
- *   to the Word and CSV exports, which keep every character.
+ *   to the Word and CSV exports, which show them (Word keeps every character XML allows).
  */
 import { crc32 } from "node:zlib";
 
@@ -329,7 +329,8 @@ export function renderPdf(doc: ReportDocument): Buffer {
     text(bold ? "F3" : "F2", BODY_SIZE, MARGIN, line);
   };
   const heading = (title: string, size: number) => {
-    need(size * 2 + LINE * 2);
+    // Kept with what follows: room for the heading, a table's header and its first rows.
+    need(size * 1.6 + 4 + LINE * 5);
     y -= size * 1.6;
     text("F1", size, MARGIN, fit(chars(title), Math.floor((PAGE_W - 2 * MARGIN) / (size * 0.6))));
     y -= 4;
@@ -394,7 +395,7 @@ export function renderPdf(doc: ReportDocument): Buffer {
   const notes = [...doc.notes];
   for (const note of notes) wrap(chars(note), COLS).forEach((line) => body(line));
   if (lossy) {
-    const said = "Some characters can't be shown in this PDF's fonts and are shown as \"?\". The Word and CSV exports show every character.";
+    const said = "Some characters can't be shown in this PDF's fonts and are shown as \"?\". The Word and CSV exports show them.";
     y -= 4;
     wrap(chars(said), COLS).forEach((line) => body(line));
   }
