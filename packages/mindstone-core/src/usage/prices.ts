@@ -61,11 +61,14 @@ const isOneLine = (value: unknown, max: number): value is string => typeof value
  */
 const URL_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i;
 /** Words that make a parameter a credential wherever they appear in its name. */
-const CREDENTIAL_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "signature", "credential", "credentials", "jwt"]);
+const CREDENTIAL_WORDS = ["token", "secret", "password", "passwd", "pwd", "signature", "credential", "credentials", "jwt"];
 /** Words after which "key" names a credential (`api_key`, `x-api-key`, `secret_key`), but not `sortKey`. */
-const KEY_PREFIXES = new Set(["api", "secret", "client", "app", "application", "access", "private", "subscription", "signing", "master", "account", "auth"]);
+const KEY_PREFIXES = [
+  "api", "secret", "client", "app", "application", "access", "private", "subscription", "signing", "master",
+  "account", "auth", "consumer", "shared", "license", "licence", "user", "session", "encryption", "storage",
+];
 /** Whole names that are credentials on their own. */
-const CREDENTIAL_NAMES = new Set(["key", "sig", "auth", "authorization", "pass", "apikey", "apitoken", "accesstoken", "sessionid", "sas"]);
+const CREDENTIAL_NAMES = new Set(["key", "sig", "auth", "authorization", "pass", "apikey", "sessionid", "jsessionid", "phpsessid", "sas"]);
 const QUERY_PARAM = /[?&;#]([^=&;#\s]+)=/g;
 
 /** A parameter name's words: split at separators and case changes (`AWSAccessKeyId` is aws, access, key, id). */
@@ -78,12 +81,26 @@ function nameWords(name: string): string[] {
     .filter(Boolean);
 }
 
+/**
+ * One run of letters with no separator in it (`accesstoken`, `clientsecret`, `secretkey`), judged the way
+ * the words would be if it were split: it ends in a credential word, starts with secret or password, or
+ * ends in "key" after a key prefix. A plural is not a credential word, so `maxtokens` stays allowed.
+ */
+function isCredentialRun(run: string): boolean {
+  if (CREDENTIAL_WORDS.some((word) => run.endsWith(word))) return true;
+  if (["secret", "password", "passwd", "credential"].some((word) => run.startsWith(word))) return true;
+  return KEY_PREFIXES.some((prefix) => run.endsWith(`${prefix}key`));
+}
+
 function isCredentialName(name: string): boolean {
   const words = nameWords(name);
   if (words.length === 0) return false;
-  if (CREDENTIAL_NAMES.has(words.join(""))) return true;
-  if (words.some((word) => CREDENTIAL_WORDS.has(word))) return true;
-  return words.some((word, index) => word === "key" && index > 0 && KEY_PREFIXES.has(words[index - 1]!));
+  const joined = words.join("");
+  if (CREDENTIAL_NAMES.has(joined)) return true;
+  if (words.some((word) => CREDENTIAL_WORDS.includes(word))) return true;
+  if (words.some((word, index) => word === "key" && index > 0 && KEY_PREFIXES.includes(words[index - 1]!))) return true;
+  // Names written as one run (`accesskey`, `sessiontoken`), or partly so (`oauth_consumerkey`).
+  return words.some(isCredentialRun) || isCredentialRun(joined);
 }
 export const PRICE_SOURCE_CREDENTIAL = "a price source is a citation; remove the credential";
 /** What the price table route shows instead of a stored source that holds a credential. */

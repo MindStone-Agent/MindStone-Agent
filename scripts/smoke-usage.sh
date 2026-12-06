@@ -97,11 +97,13 @@ for (const [label, usage] of [
 if (usagePriceTable({ prices: [{ ...good.prices[0], input: -1 }, good.prices[1]] }).size !== 1) bad.push("U2 an invalid entry priced something");
 // A price source is a citation: a credential in a source a save adds or changes is refused, never masked.
 for (const source of ["https://user:pass@example.com/pricing", "https://example.com/pricing?api_key=abc123", "https://bucket.example.com/p.pdf?X-Amz-Signature=deadbeef", "https://example.com/p?ACCESS_TOKEN=x", "https://example.com/p?api%5Fkey=x", "contract AKIAIOSFODNN7EXAMPLE",
-  ...["api_token", "apiToken", "apitoken", "private_token", "x-api-key", "subscription-key", "secret_key", "client_key", "app_key", "application_key", "access_key_id", "AWSAccessKeyId", "jwt", "sig", "key", "client_secret", "Ocp-Apim-Subscription-Key"].map((name) => `https://example.com/p?${name}=v`)]) {
+  ...["api_token", "apiToken", "apitoken", "private_token", "x-api-key", "subscription-key", "secret_key", "client_key", "app_key", "application_key", "access_key_id", "AWSAccessKeyId", "jwt", "sig", "key", "client_secret", "Ocp-Apim-Subscription-Key",
+    // One run of letters (review 3): judged as the words would be.
+    "accesskey", "ACCESSKEY", "sessiontoken", "refreshtoken", "idtoken", "authtoken", "clientsecret", "apisecret", "secretkey", "privatekey", "authkey", "appkey", "subscriptionkey", "signingkey", "masterkey", "jsessionid", "PHPSESSID", "consumer_key", "oauth_consumer_key", "shared_key", "license_key", "user_key", "oauth_consumerkey", "secretvalue", "passwordhash"].map((name) => `https://example.com/p?${name}=v`)]) {
   if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
 }
 // Ordinary citations whose parameter names merely contain a credential word are accepted.
-for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet", "https://example.com/p?monkey=1&keynote=a&client_id=c&region=eu"]) {
+for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet", "https://example.com/p?monkey=1&keynote=a&client_id=c&region=eu", "https://example.com/p?maxtokens=8k&publickey=x&public_key=y&oauth=1&utm_source=z&format=json&hl=en&order=price&turkey=1"]) {
   if (priceSourceHasCredential(source)) bad.push("U2 an ordinary citation was refused: " + source);
 }
 const leaked = { ...good.prices[0], source: "https://user:pass@example.com/pricing" };
