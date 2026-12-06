@@ -105,7 +105,7 @@ for (const source of ["https://user:pass@example.com/pricing", "https://example.
     // Whatever follows the credential in the run (review 5), and the start rule on its own.
     "apikeyv2", "clientsecretv2", "accesstokenb64", "pwdhash", "tokenhash", "tokenhex", "signaturev2", "tokenstring", "passphrasehash", "secretsmanager",
     // An s after the credential that does not end its word (review 6), and the start rule on each word.
-    "tokensig", "jwtsig", "apikeysig", "pwdsalt", "tokensha256", "webhooksecretsha256", "sessionidsalt", "tokensize", "passwords", "passwds", "passphrases", "my_passwords"].map((name) => `https://example.com/p?${name}=v`)]) {
+    "tokensig", "jwtsig", "apikeysig", "pwdsalt", "tokensha256", "webhooksecretsha256", "sessionidsalt", "tokensize", "passwords", "passwds", "passphrases", "my_passwords", "jwtlegacy", "secret_keynote_x"].map((name) => `https://example.com/p?${name}=v`)]) {
   if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
 }
 // Ordinary citations whose parameter names merely contain a credential word are accepted.
