@@ -278,8 +278,8 @@ export function htmlToText(html: string): { title: string; text: string } {
     return at;
   };
   let title: string | undefined;
-  /** Inside an inline svg, where <title> names a shape, not the page. */
-  let svgDepth = 0;
+  /** Inside inline svg or MathML (foreign content), where <title> names a shape and "/>" closes any element. */
+  let foreignDepth = 0;
   const parts: string[] = [];
   let i = 0;
   while (i < n) {
@@ -304,15 +304,20 @@ export function htmlToText(html: string): { title: string; text: string } {
     }
     const gt = html.indexOf(">", lt + 1);
     if (gt < 0) break;
-    const name = /^\/?([a-z][a-z0-9]*)/.exec(lower.slice(lt + 1, Math.min(gt, lt + 40)))?.[1] ?? "";
+    // The whole name, hyphens included: <title-bar> is a custom element, not a title.
+    const name = /^\/?([a-z][a-z0-9-]*)/.exec(lower.slice(lt + 1, Math.min(gt, lt + 40)))?.[1] ?? "";
     const closing = lower[lt + 1] === "/";
     // "/>" ends an element only where HTML lets it (foreign content, void elements); template ignores it.
     const selfClosed = lower[gt - 1] === "/" && name !== "template";
-    if (name === "svg" && !selfClosed) svgDepth = Math.max(0, svgDepth + (closing ? -1 : 1));
-    if (!closing && RAW_TEXT_ELEMENTS.has(name)) {
+    if (name === "svg" || name === "math") {
+      if (closing) foreignDepth = Math.max(0, foreignDepth - 1);
+      else if (!selfClosed) foreignDepth += 1;
+    }
+    // In foreign content "/>" closes any element: only the tag goes.
+    if (!closing && RAW_TEXT_ELEMENTS.has(name) && !(selfClosed && foreignDepth > 0)) {
       const end = closeAt(name, gt + 1);
       if (end < 0) break;
-      if (name === "title" && title === undefined && svgDepth === 0) title = decodeEntities(html.slice(gt + 1, end)).replace(/\s+/g, " ").trim();
+      if (name === "title" && title === undefined && foreignDepth === 0) title = decodeEntities(html.slice(gt + 1, end)).replace(/\s+/g, " ").trim();
       const after = html.indexOf(">", end);
       parts.push(" ");
       if (after < 0) break;

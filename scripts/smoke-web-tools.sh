@@ -176,6 +176,13 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   is("W4b <template/> still hides its content", web.htmlToText("<template/><p>hidden</p></template><p>shown</p>").text, "shown");
   is("W4b the first title wins", web.htmlToText("<title>First</title><title>Second</title>").title, "First");
   is("W4b an empty first title stays empty", web.htmlToText("<title></title><title>Second</title>").title, "");
+  is("W4b a self-closed title in an svg drops only its tag", web.htmlToText("<title>Real</title><svg><title/><path/></svg><p>body text</p>"), { title: "Real", text: "body text" });
+  is("W4b a self-closed style in an svg drops only its tag", web.htmlToText("<svg><style/></svg><p>body text</p>").text, "body text");
+  is("W4b <title-bar> is a custom element", web.htmlToText("<title>Real</title><title-bar>Hi</title-bar><p>body text</p>"), { title: "Real", text: "Hi\nbody text" });
+  is("W4b <script-loader> is a custom element", web.htmlToText("<script-loader></script-loader><p>body text</p>").text, "body text");
+  is("W4b </svg/> ends the svg", web.htmlToText("<svg><title>icon</title></svg/><title>Real</title>").title, "Real");
+  is("W4b an unclosed <svg-icon> isn't an svg", web.htmlToText("<svg-icon><title>Real</title>").title, "Real");
+  is("W4b a MathML title isn't the page's", web.htmlToText("<math><title>m</title></math><title>Real</title>").title, "Real");
   is("W4b an svg's title isn't the page's", web.htmlToText("<svg><symbol><title>Close icon</title></symbol></svg><title>Real</title>").title, "Real");
   is("W4b an unclosed template drops only its tag", web.htmlToText("<template><p>after</p>").text, "after");
   is("W4b the title is the first real one, not one a script writes", web.htmlToText("<script>document.write('<title>Fake</title>')</script><title>Real</title><p>x</p>").title, "Real");
