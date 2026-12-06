@@ -9,3 +9,4 @@ export * from "./ledger.js";
 export * from "./sidecar.js";
 export * from "./events.js";
 export * from "./turn.js";
+export * from "./scope.js";

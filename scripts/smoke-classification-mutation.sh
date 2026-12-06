@@ -8,7 +8,7 @@
 #   them: core's own refuse and route, the raise, the detectors, a required rewind, invalid config,
 #   approval refusing, the context-window fit, the reset's permission and a connector's rotation.
 # The working tree is never changed: mutants are built in a temporary copy that links node_modules
-# and vendor. Binds base+75..78 (the preflight and config smokes' ports), one mutant at a time. Takes a while.
+# and vendor. Binds base+75..80 (the preflight, config and ticketed smokes' ports), one mutant at a time. Takes a while.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -35,9 +35,14 @@ run_smoke() {
   (cd "${WORK}/tree" && npm run build:mindstone >"${WORK}/build.log" 2>&1) || { echo "build failed:"; tail -20 "${WORK}/build.log"; return 2; }
   # Each smoke must pass, and a pass is its own last line, not only its exit code.
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-classification-preflight.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is each smoke's own last line, not only its exit code.
   grep -q "^Classification preflight smoke test passed.$" "${WORK}/smoke.log" || return 1
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-classification-config.sh >>"${WORK}/smoke.log" 2>&1) || return 1
-  grep -q "^Classification config section smoke test passed.$" "${WORK}/smoke.log"
+  grep -q "^Classification config section smoke test passed.$" "${WORK}/smoke.log" || return 1
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-classification-ticketed.sh >>"${WORK}/smoke.log" 2>&1) || return 1
+  grep -q "^Classification ticketed entry points smoke test passed.$" "${WORK}/smoke.log" || return 1
+  (cd "${WORK}/tree" && ./scripts/smoke-classification-inventory.sh >>"${WORK}/smoke.log" 2>&1) || return 1
+  grep -q "^Classification inventory passed.$" "${WORK}/smoke.log"
 }
 
 # The unmutated copy passes first, or nothing below means anything.
@@ -84,6 +89,28 @@ classification problems don't quote the value|packages/mindstone-gateway/src/ind
 the credential detector isn't masked as a secret|packages/mindstone-gateway/src/admin-api.ts|  if (isDetectorSettings(key, value)) return false;|  void isDetectorSettings;
 the credential detector can be written|packages/mindstone-gateway/src/admin-api.ts|  const secretSlot = !detectorSlot && (|  const secretSlot = (detectorSlot \|\| true) && (
 classification warnings are returned|packages/mindstone-gateway/src/index.ts|...(classificationWarnings.length ? { warnings: classificationWarnings } : {})|...({})
+the guarded runtime checks completeSimple|packages/mindstone-gateway/src/classification-runtime.ts|          try {\n            checkClassifiedModelCall(modelId(model));\n          } catch (error) {\n            return Promise.reject(error);|          try {\n            void modelId;\n          } catch (error) {\n            return Promise.reject(error);
+the guarded runtime checks streamSimple|packages/mindstone-gateway/src/classification-runtime.ts|          try {\n            checkClassifiedModelCall(modelId(model));\n          } catch (error) {\n            if (error instanceof ClassificationCallRefusedError)|          try {\n            void modelId;\n          } catch (error) {\n            if (error instanceof ClassificationCallRefusedError)
+a forged ticket is refused at runtime|packages/mindstone-core/src/classification/scope.ts|    if (!check.ok) refuse(|    if (!check.ok && (false as boolean)) refuse(
+a call after the turn ended is refused|packages/mindstone-core/src/classification/scope.ts|  if (scope!.closed) refuse(|  if (scope!.closed && (false as boolean)) refuse(
+a call outside any scope is refused when on|packages/mindstone-core/src/classification/scope.ts|  if (!scope) refuse({ model, level: policy.order.top, reasons: [], why: "no_scope" });|  if (!scope) return;
+the payload backstop stops the request|packages/mindstone-gateway/src/pi-session-executor.ts|    if (refused) throw new Error(|    if (refused && (false as boolean)) throw new Error(
+the turn's calls run in its classification scope|packages/mindstone-gateway/src/index.ts|  const inCallScope = <T,>(fn: () => T): T => (callScope ? withClassificationScope(callScope, fn) : fn());|  const inCallScope = <T,>(fn: () => T): T => fn();
+a mid-turn refusal becomes a notice and raises the conversation|packages/mindstone-gateway/src/index.ts|    if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof PiSessionRewindRequiredError)|    if ((false as boolean) && classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof PiSessionRewindRequiredError)
+a title written without a model masks what the detectors find|packages/mindstone-gateway/src/classification-gate.ts|  const masked = maskDetectorHits(firstLine, detectClassified(firstLine, policyDetectorOptions(policy)));|  const masked = firstLine;
+a summary no model is cleared for is refused|packages/mindstone-gateway/src/index.ts|      if (summaryClassification?.outcome.outcome === "refuse") {|      if (summaryClassification?.outcome.outcome === "refuse" && (false as boolean)) {
+old messages under a fresh conversation id keep their level|packages/mindstone-gateway/src/classification-gate.ts|  if (indexed) labels.push({ level: indexed, by: "inherited" });|  void indexed;
+the vision model's refusal is the image's note|packages/mindstone-gateway/src/turn-images.ts|      if (error instanceof ClassificationCallRefusedError) {|      if (error instanceof ClassificationCallRefusedError && (false as boolean)) {
+no discovered extensions or context files when on|packages/mindstone-gateway/src/index.ts|  if (classificationPolicyFor(config).enabled) {\n    options.noDiscoveredExtensions = true;|  if ((false as boolean) && classificationPolicyFor(config).enabled) {\n    options.noDiscoveredExtensions = true;
+learning above clearance is skipped|packages/mindstone-gateway/src/memory-learning.ts|    if (turn.classification?.skip) {|    if (turn.classification?.skip && (false as boolean)) {
+CLI chat's route target must fit|packages/mindstone-core/src/chat/run.ts|      fits: (candidate) => routeTargetFitsProvider(input.provider, candidate, entries, reservedPromptTokens(input.metadata)),|      fits: undefined,
+the decision model is checked like any model|packages/mindstone-gateway/src/decision-model.ts|    checkClassifiedModelCall(input.target.name);|    void input.target.name;
+the route note is stripped before a model reads it|packages/mindstone-core/src/channels/gateway-notes.ts|  if (CLASSIFICATION_ROUTE_NOTE.test(text)) return true;|  void CLASSIFICATION_ROUTE_NOTE;
+a refusal after earlier text still ends the turn as refused|packages/mindstone-gateway/src/pi-session-executor.ts|        if (stoppedByClassification?.includes(CLASSIFICATION_REFUSAL_MARKER)) throw|        if ((false as boolean) && stoppedByClassification?.includes(CLASSIFICATION_REFUSAL_MARKER)) throw
+the runtime's other model methods are guarded|packages/mindstone-gateway/src/classification-runtime.ts|const PROMISE_METHODS = new Set(["completeSimple", "complete", "fetchDeferred"]);|const PROMISE_METHODS = new Set(["completeSimple", "fetchDeferred"]);
+a turn is reported refused only when its failure is the refusal|packages/mindstone-core/src/chat/run.ts|    if (classified && callScope?.refused && isClassificationRefusal(error) &&|    if (classified && callScope?.refused &&
+a refused background call is a skip, not a failure|packages/mindstone-gateway/src/memory-learning.ts|      if (isClassificationRefusal(error)) {\n        this.#record(turn, "skipped_classification", { model: decisionModel,|      if ((false as boolean) && isClassificationRefusal(error)) {\n        this.#record(turn, "skipped_classification", { model: decisionModel,
+the provider's runtime is guarded|packages/mindstone-gateway/src/pi-provider.ts|    const runtime = guardModelRuntime(await modules.ModelRuntime.create(|    const runtime = (await modules.ModelRuntime.create(
 EOF
 
 killed=0
@@ -113,14 +140,14 @@ PY
   else
     status=$?
     if [[ "${status}" -eq 2 ]]; then echo "BUILD FAILED: ${name}"; cp "${WORK}/original" "${WORK}/tree/${file}"; exit 1; fi
-    failed_at="$(grep -E '^FAIL|AssertionError|Error \[ERR_ASSERTION\]|^  message:|^[a-z].*!= ' "${WORK}/smoke.log" | head -1 | cut -c1-160)"
+    failed_at="$(grep -E '^FAIL|AssertionError|Error \[ERR_ASSERTION\]|^  message:|^[a-z].*!= |^packages/.*(allowed|missing|gone)' "${WORK}/smoke.log" | head -1 | cut -c1-160 || true)"
     echo "killed: ${name} (${failed_at:-smoke failed})"
     killed=$((killed + 1))
   fi
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 36 ]]; then echo "only ${total} mutants were read; expected 36"; exit 1; fi
+if [[ "${total}" -lt 58 ]]; then echo "only ${total} mutants were read; expected 58"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"
