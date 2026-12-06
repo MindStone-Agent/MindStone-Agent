@@ -1024,6 +1024,8 @@ if (records().some((r) => (r.role === "decision" || r.role === "writer") && /ans
     } else {
       if (!after.pending.includes(formal?.id)) bad.push("G10d a stop before any text must leave the edited-away message queued (the rewind is undone): " + JSON.stringify(after.pending));
       if (retractedEvents.length) bad.push("G10d a stop before any text must record no retraction: " + JSON.stringify(retractedEvents.map((e) => e.metadata)));
+      // The control that the stop reached the turn: the session undid the rewind, so no conversation_rewound event.
+      if (entriesOf(ofConv(conv)).some((e) => e.metadata?.event === "conversation_rewound")) bad.push("G10d control: a stop before any text should leave no rewind standing");
     }
   }
 }
