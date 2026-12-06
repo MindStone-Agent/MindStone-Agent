@@ -435,6 +435,12 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
   value === false || ((value === true || value === undefined) && previous !== false);
 /** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
 const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
+/**
+ * The web tools are on unless `enabled` is false (#342), so a missing value is on: turning them off is
+ * free, and so is keeping them on; anything that turns them on from off (true, null, or removing the
+ * key or the whole block) needs the permission.
+ */
+const webToolsOffOrUnchanged: Check = (value, previous) => value === false || (value !== false && previous !== false);
 /** Only removing the setting is free (a model that would receive the owner's turns). */
 const onlyCleared: Check = (value) => value === undefined;
 /** usage.retentionDays: clearing it (keep everything) or making it longer is free; setting or shortening it deletes history. */
@@ -522,7 +528,7 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "memory.implicitLearning.enabled", value: optInOffOrUnchanged },
   // The web tools (#342): the Console's switch turns them off freely; on again, other audiences, the
   // provider, the list and the level are default-deny (advanced).
-  { pattern: "tools.web.enabled", value: optInOffOrUnchanged },
+  { pattern: "tools.web.enabled", value: webToolsOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

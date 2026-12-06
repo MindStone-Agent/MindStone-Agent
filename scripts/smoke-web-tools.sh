@@ -298,6 +298,20 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   catch (error) { bad.push("W11 the Console's SearXNG save is refused by the admin PATCH: " + error.message); }
   is("W11 turning them off is free", isAdvancedChange("tools.web.enabled", cfg({ enabled: false }), cfg(undefined)), false);
   is("W11 turning them on again needs the permission", isAdvancedChange("tools.web.enabled", cfg({ enabled: true }), cfg({ enabled: false })), true);
+  // A missing value is on: removing the key, or the whole block, from off is turning them on.
+  is("W11 removing enabled from off needs the permission", isAdvancedChange("tools.web.enabled", cfg({}), cfg({ enabled: false })), true);
+  is("W11 removing the block from off needs the permission", isAdvancedChange("tools.web.enabled", cfg(undefined), cfg({ enabled: false })), true);
+  is("W11 keeping them on (unset to true) is free", isAdvancedChange("tools.web.enabled", cfg({ enabled: true }), cfg({})), false);
+  // ...and end to end through the admin PATCH's own path list: {web:null} and {web:{enabled:null}} from off.
+  {
+    const { mergeConfigPatch: merge, changedPaths } = await import("./packages/mindstone-gateway/dist/admin-api.js");
+    const before = { tools: { web: { enabled: false } } };
+    for (const patch of [{ web: null }, { web: { enabled: null } }, { web: { enabled: true } }]) {
+      const after = { ...before, tools: merge(before.tools, patch, "tools") };
+      const advanced = changedPaths(before, after).filter((p) => isAdvancedChange(p, after, before));
+      if (!advanced.length) bad.push(`W11 the patch ${JSON.stringify(patch)} turned the web tools on from off without the permission`);
+    }
+  }
   is("W11 audiences need the permission", isAdvancedChange("tools.web.audiences", cfg({ audiences: ["owner", "non_owner"] }), cfg({})), true);
   is("W11 the provider needs the permission", isAdvancedChange("tools.web.search.provider", cfg({ search: { provider: "searxng" } }), cfg({})), true);
   is("W11 the list needs the permission", isAdvancedChange("tools.web.fetchAllow", cfg({ fetchAllow: ["example.com"] }), cfg({})), true);
