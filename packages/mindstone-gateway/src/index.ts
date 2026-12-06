@@ -4497,7 +4497,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const personaSkills = activePersona?.ok && activePersona.persona.skills.length ? activePersona.persona.skills : undefined;
     // Measured as an owner's gateway turn measures it (#342 item 5): with skills on demand, the catalog line.
     const loadOnDemand = skillsLoadOnDemand(gateConfig.config);
-    const inPrompt = new Set(buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand }).inPrompt);
+    const measured = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand });
+    const inPrompt = new Set(measured.inPrompt);
+    // Past the budget (listed short, and with skills on demand still loadable), as opposed to left out by the
+    // persona's list or disabled: the Console says which.
+    const overBudget = new Set(measured.listedOnly);
     // Disabled skills (#287) stay installed and listed, marked, and are never in the prompt.
     // A list of them that can't be read counts every installed skill as disabled (fail closed).
     const disabledList = readDisabledMindStoneSkills(skillsDir);
@@ -4508,6 +4512,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       version: skill.version,
       source: skill.source,
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
+      ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
       ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));

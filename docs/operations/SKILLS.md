@@ -94,7 +94,10 @@ What `skill_load` enforces, whatever the model asks for:
   uninstalled or replaced. The catalog is rebuilt on every turn, a disabled
   skill is named in it with the instruction not to act on it, and `skill_load`
   refuses to load it again; an older copy already in the conversation is not
-  removed. Start a new conversation to be sure the agent has none of it.
+  removed. The same goes for a skill the turn's list no longer holds (another persona, or a
+  workflow step that narrows it): the catalog tells the agent that a skill loaded
+  earlier and not listed now no longer applies, but the text stays in the
+  history. Start a new conversation to be sure the agent has none of it.
 - **Who gets it.** Exactly the turns that get the catalog: a turn that gets
   skills at all (the owner's, and a connector's tool senders'), on the
   `pi-session` route, without `routing.pi.noExtensions`, while
@@ -133,17 +136,19 @@ measured in order of id, in the form the turn uses:
 A skill's instructions are never cut part-way in the prompt (`skill_load`
 cuts a skill's text only past 40,000 characters). Two places say when a skill
 is over the budget: the
-Console's Skills page marks the skill "Installed, but over the prompt budget:
-the agent sees only its name and description" (it shows the same line for a
-skill the active persona's list leaves out; on demand, the agent sees the start
-of the description and can still load the skill with `skill_load`, which that
-label doesn't say yet), and `mindstone doctor` has a
+Console's Skills page marks the skill. With skills on demand it reads
+"Installed, past the prompt budget: the agent sees a short entry for it and can
+still load it when a request matches". In the full form it reads "Installed,
+but over the prompt budget: the agent sees only its name and description", and
+that line also shows for a skill the active persona's list leaves out, which
+is in neither form. `mindstone doctor` has a
 `skills.promptBudget` check, present once a skill is installed, that warns and
 names the skills over the budget (it passes with the count and the characters
 used otherwise). Both measure what an owner's gateway turn loads: the form it
 uses and, with an active persona that has its own skill list, only that list.
 `GET /admin/skills` also carries `loadOnDemand`, the form the Skills page
-measured. To make room, remove or shorten a skill, or give a persona its own
+measured, and `overBudget: true` on a skill past the budget (as opposed to one
+left out by the persona's list). To make room, remove or shorten a skill, or give a persona its own
 skill list: a persona with one loads only those.
 
 ## Artifact layout

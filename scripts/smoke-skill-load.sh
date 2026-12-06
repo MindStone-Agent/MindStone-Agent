@@ -24,7 +24,7 @@
 #   G3. A regular Console user's turn gets neither skills nor skill_load.
 #   G4. routing.pi.noExtensions: no skill_load, and the skills' full text is in the prompt.
 #   G5. skills.loadOnDemand false: the same.
-#   G6. GET /admin/skills: loadOnDemand and inPrompt as an owner's turn measures them.
+#   G6. GET /admin/skills: loadOnDemand, inPrompt and overBudget as an owner's turn measures them.
 # Binds gateway port base+91; the model stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -77,6 +77,8 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
   check("U1 one line per skill", cat.promptText.includes("\n- alpha (Alpha): ALPHA-DESC does alpha things Use when: asked for alpha.\n"), cat.promptText);
   check("U1 no skill's text in the catalog", !/BODY-SENTINEL/.test(cat.promptText) && !cat.promptText.includes("<skill id="), cat.promptText);
   check("U1 the skill_load line", cat.promptText.includes("call skill_load with that skill's id before you answer"), cat.promptText);
+  // A skill loaded earlier in the conversation and no longer on the turn's list (another persona, a step) stops applying.
+  check("U1 a skill no longer listed no longer applies", cat.promptText.includes("a skill loaded earlier in this conversation that isn't listed now no longer applies"), cat.promptText);
   check("U1 the escaping", (cat.promptText.match(/<\/mindstone-skills>/g) ?? []).length === 1 && cat.promptText.includes("</ mindstone-skills>") && cat.promptText.includes("</ skill>"), cat.promptText);
   check("U1 the disabled line", cat.promptText.includes("An admin has disabled these installed skills") && cat.promptText.includes(": gamma.") && !cat.promptText.includes("- gamma ("), cat.promptText);
   check("U1 the proposal instructions", cat.promptText.includes("```mindstone-skill-proposal") && cat.promptText.includes("The block itself is never shown to the owner"));
@@ -398,10 +400,14 @@ const skillsPage = async () => {
 let page = await skillsPage();
 check("G6 off: loadOnDemand false", page.loadOnDemand === false, JSON.stringify(page.loadOnDemand));
 check("G6 off: a skill over the budget in full is not inPrompt", page.skills?.find((s) => s.id === "bigone")?.inPrompt === false, JSON.stringify(page.skills));
+// overBudget marks a skill past the budget, never one that is in it or disabled (the Console tells them apart).
+check("G6 off: overBudget on the skill past the budget", page.skills?.find((s) => s.id === "bigone")?.overBudget === true, JSON.stringify(page.skills));
+check("G6 off: no overBudget on a skill in the prompt or a disabled one", !page.skills?.some((s) => s.id !== "bigone" && s.overBudget), JSON.stringify(page.skills));
 setConfig((c) => { delete c.skills.loadOnDemand; });
 page = await skillsPage();
 const row = (id) => page.skills?.find((s) => s.id === id && s.source === "installed");
 check("G6 on: loadOnDemand true", page.loadOnDemand === true, JSON.stringify(page.loadOnDemand));
+check("G6 on: nothing is overBudget when the catalog fits", !page.skills?.some((s) => s.overBudget), JSON.stringify(page.skills));
 check("G6 inPrompt: the catalog's", row("alpha")?.inPrompt === true && row("beta")?.inPrompt === true && row("bigone")?.inPrompt === true && row("gamma")?.inPrompt === false && row("gamma")?.disabled === true, JSON.stringify(page.skills));
 // Control: back on, the owner's turn has the tool again (the config is read per turn).
 t = call({ id: "beta" }, "g6");

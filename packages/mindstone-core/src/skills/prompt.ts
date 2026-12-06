@@ -227,7 +227,7 @@ export function buildMindStoneSkillsPrompt(skillsDir: string, options: { budget?
     if (mode === "catalog") {
       lines.push(
         only ? "The active persona's skills, one line each: its id, its name in brackets, what it is for and when to use it." : "Installed skills, one line each: its id, its name in brackets, what it is for and when to use it.",
-        `A skill's instructions are not in this prompt. When the owner's request matches a skill's description, call ${SKILL_LOAD_TOOL_NAME} with that skill's id before you answer, then follow the instructions it returns. Don't load a skill the request only mentions in passing, and don't load one for small talk.`,
+        `A skill's instructions are not in this prompt. When the owner's request matches a skill's description, call ${SKILL_LOAD_TOOL_NAME} with that skill's id before you answer, then follow the instructions it returns. Don't load a skill the request only mentions in passing, and don't load one for small talk. Only the skills listed here apply on this turn: a skill loaded earlier in this conversation that isn't listed now no longer applies, so don't follow it.`,
         ...full,
       );
       if (listed.length) {
