@@ -253,7 +253,8 @@ function readSidecar(paths: MindStoneRuntimePaths, strict: boolean): SidecarStat
   try {
     const parsed = JSON.parse(readFileSync(file, "utf-8")) as SidecarState;
     if (!parsed || typeof parsed !== "object" || typeof parsed.memories !== "object" || parsed.memories === null) throw new Error("not a weights state");
-    return parsed;
+    // A null-prototype map, so an id such as `__proto__` or `constructor` is only ever a key, never Object's own.
+    return { ...parsed, memories: Object.assign(Object.create(null) as Record<string, SidecarEntry>, parsed.memories) };
   } catch (error) {
     // Reads for ranking fail open (no weights); writes refuse rather than overwrite a file that can't be read.
     if (strict) throw new ExperientialStoreError(`the memory weights state can't be read: ${error instanceof Error ? error.message : String(error)}`);
@@ -675,38 +676,69 @@ export const LAST_RECALLED_KEEP_DAYS = 30;
 const finiteRounded = (value: unknown, places: number): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? Math.round(value * 10 ** places) / 10 ** places : undefined;
 
+/** Ids never used as a sidecar key on a write or a read: they name Object's own properties. */
+const UNSAFE_IDS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+/** A recorded last recall, or undefined when any field has the wrong type (an edited or damaged sidecar). */
+function validLastRecalled(value: unknown): LastRecalled | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { at, rank, similarity, score } = value as Record<string, unknown>;
+  if (typeof at !== "string" || !Number.isFinite(Date.parse(at))) return undefined;
+  if (typeof rank !== "number" || !Number.isInteger(rank) || rank < 1) return undefined;
+  if (typeof similarity !== "number" || !(similarity >= 0 && similarity <= 1)) return undefined;
+  if (typeof score !== "number" || !Number.isFinite(score)) return undefined;
+  return { at, rank, similarity, score };
+}
+
 /**
  * Records, for each memory auto-recall just injected, its latest recall: the time, its final SCRI rank among the turn's
- * candidates, its raw similarity and its final score (numbers only, never text). One sidecar write for the whole turn;
- * each memory keeps only its latest recall, which replaces the one before. Knowledge-base hits are not recorded. Called
- * only for auto-recall, never for the agent's manual search. Throws on a sidecar it can't read (the caller swallows it).
+ * candidates, its raw similarity and its final score (numbers only, never text). Only a memory the turn's trusted
+ * caller may weight is recorded (mayWeighMemory: a shared memory, or a chat-derived memory of their own
+ * conversations), so it is always the owner's own recall. A memory recalled as several chunks is recorded once, with
+ * its best rank. Knowledge-base hits are not recorded. One sidecar write for the whole turn; each memory keeps only
+ * its latest recall, which replaces the one before. Called only for auto-recall, never for the agent's manual search.
+ * Throws on a sidecar it can't read, and never overwrites it (the caller swallows the error).
  */
-export function recordLastRecalled(hits: ReadonlyArray<{ memoryId: string; kind?: string; rank?: unknown; similarity?: unknown; score?: unknown }>, options: { paths?: MindStoneRuntimePaths; now?: Date } = {}): number {
+export function recordLastRecalled(
+  hits: ReadonlyArray<{ memoryId: string; kind?: string; rank?: unknown; similarity?: unknown; score?: unknown }>,
+  options: { callerKey: string; config?: MindStoneConfig; paths?: MindStoneRuntimePaths; now?: Date },
+): number {
   const usable = hits.flatMap((hit) => {
-    if (!hit.memoryId || hit.kind === "kb") return [];
+    if (typeof hit.memoryId !== "string" || !hit.memoryId || hit.kind === "kb") return [];
     const rank = finiteRounded(hit.rank, 0);
     const similarity = finiteRounded(hit.similarity, 4);
     const score = finiteRounded(hit.score, 4);
-    return rank !== undefined && rank >= 1 && similarity !== undefined && score !== undefined ? [{ memoryId: hit.memoryId, rank, similarity, score }] : [];
+    return rank !== undefined && rank >= 1 && similarity !== undefined && similarity >= 0 && similarity <= 1 && score !== undefined ? [{ memoryId: hit.memoryId, rank, similarity, score }] : [];
   });
   if (usable.length === 0) return 0;
   const paths = options.paths ?? runtimePathsFromEnv();
+  const memories = resolveWeightableMemories(usable.map((hit) => hit.memoryId), { config: options.config, paths });
+  const best = new Map<string, (typeof usable)[number]>();
+  for (const hit of usable) {
+    const memory = memories.get(hit.memoryId);
+    if (!memory || !mayWeighMemory(memory, options.callerKey) || UNSAFE_IDS.has(memory.memoryId)) continue;
+    const before = best.get(memory.memoryId);
+    if (before && before.rank <= hit.rank) continue;
+    best.set(memory.memoryId, hit);
+  }
+  if (best.size === 0) return 0;
   const now = options.now ?? new Date();
   const state = readSidecar(paths, true);
-  for (const hit of usable) {
-    const entry = (state.memories[hit.memoryId] ??= {});
+  for (const [memoryId, hit] of best) {
+    const entry = (state.memories[memoryId] ??= {});
     entry.lastRecalled = { at: now.toISOString(), rank: hit.rank, similarity: hit.similarity, score: hit.score };
   }
   writeSidecar(paths, state, now);
-  return usable.length;
+  return best.size;
 }
 
-/** The memories' latest recalls, as recorded (read only; an unreadable sidecar reads as none). */
+/** The memories' latest recalls, as recorded (read only; an unreadable sidecar, or an entry of the wrong types, reads as none). */
 export function readLastRecalled(memoryIds: readonly string[], options: { paths?: MindStoneRuntimePaths } = {}): Map<string, LastRecalled> {
   const state = readSidecar(options.paths ?? runtimePathsFromEnv(), false);
   const out = new Map<string, LastRecalled>();
   for (const id of memoryIds) {
-    const last = state.memories[id]?.lastRecalled;
+    if (typeof id !== "string" || UNSAFE_IDS.has(id) || !Object.hasOwn(state.memories, id)) continue;
+    const last = validLastRecalled(state.memories[id]?.lastRecalled);
     if (last) out.set(id, last);
   }
   return out;

@@ -1806,21 +1806,22 @@ function weightChangeView(entry: { ts: string; source: string; changes: Record<s
 }
 
 /**
- * Records each memory auto-recall injected into a turn, its rank, similarity and score (#188 follow-up), on a later
- * tick, so the turn never waits on it, and swallowing any failure (an unreadable sidecar, a full disk): the record is a
- * convenience, the turn is not. Only auto-recall calls this; the agent's memory search never does.
+ * Records each memory auto-recall injected into a completed turn, its rank, similarity and score (#188 follow-up), on a
+ * later tick, so the turn never waits on it, and swallowing any failure (an unreadable sidecar, a full disk): the record
+ * is a convenience, the turn is not. Only the owner's own turn records (no non-owner, tenant or scoped run, no delegated
+ * child), and only memories its trusted caller may weight (recordLastRecalled). Only auto-recall calls this; the
+ * agent's memory search never does.
  */
-function scheduleLastRecalled(hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>): void {
-  const seen = new Set<string>();
-  const recalled = hits.flatMap((hit) => {
-    const memoryId = hit.sourceId || hit.id;
-    if (seen.has(memoryId)) return [];
-    seen.add(memoryId);
-    return [{ memoryId, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }];
-  });
+function scheduleLastRecalled(
+  hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>,
+  turn: { config?: MindStoneConfig; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
+): void {
+  if (turn.audience !== "owner" || turn.scoped || turn.delegateChild) return;
+  // Every chunk goes on: recordLastRecalled keeps one per memory, the best rank.
+  const recalled = hits.map((hit) => ({ memoryId: hit.sourceId || hit.id, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }));
   setImmediate(() => {
     try {
-      recordLastRecalled(recalled);
+      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config });
     } catch (error) {
       console.warn(`[mindstone] the memories' last recall was not recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -3481,7 +3482,9 @@ async function runConfiguredRouteUncounted(input: {
       });
     }
     // Each injected memory's latest recall (#188 follow-up): after this turn's own work, never in its way.
-    if (route.memoryRecall?.hits.length) scheduleLastRecalled(route.memoryRecall.hits);
+    if (route.memoryRecall?.hits.length) {
+      scheduleLastRecalled(route.memoryRecall.hits, { config: input.config, callerKey: weightingCallerKeyOfTurn(input.metadata), audience: input.audience, scoped: Boolean(input.scope), delegateChild });
+    }
 
     if (route.memoryRecall?.check) {
       // The recall check's record (#317 PR C): counts, the Definition's hash and "not calibrated"; never a memory's text.
