@@ -62,6 +62,9 @@ import {
   recordTurnClassification,
   rotatedSessionKey,
   withConversationClassificationLock,
+  classificationModelCheck,
+  ClassificationModelCheckError,
+  CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
   type PreflightOutcome,
   type TurnClassification,
 } from "@mindstone-agent/core";
@@ -2654,6 +2657,8 @@ async function runConfiguredRouteUncounted(input: {
         };
         turnMetadata = { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: wrapped };
       }
+      // The last check, made by the Pi provider with the model it actually resolved, just before it sends.
+      turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
       // A route is said before the reply starts, beside it, as a tool line is (§4.3).
       if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
     }
@@ -3192,8 +3197,10 @@ async function runConfiguredRouteUncounted(input: {
     runManager.fail(run.id);
     // The turn was cleared only on the conversation as an edit would leave it, and the session didn't
     // move: nothing was sent, and the user is told as for any refusal (#324 PR 2, §3.3).
-    if (classified && error instanceof PiSessionRewindRequiredError) {
-      const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: requestedModelId, why: "uncleared", level: classified.fullLedger.level, reasons: classified.fullLedger.reasons, ruleId: classified.outcome.ruleId };
+    if (classified && (error instanceof PiSessionRewindRequiredError || error instanceof ClassificationModelCheckError)) {
+      // The model check names the model the turn would actually have reached and the level it found.
+      const checked = error instanceof ClassificationModelCheckError ? error : undefined;
+      const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: checked?.model ?? requestedModelId, why: "uncleared", level: checked?.level ?? classified.fullLedger.level, reasons: classified.fullLedger.reasons, ruleId: checked ? "model_check" : classified.outcome.ruleId };
       return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
     }
     // A model that never answered (#147): the provider's words are kept with credentials masked, then cut.

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import type { ClassificationLabelSource } from "./types.js";
@@ -49,8 +49,8 @@ export function appendClassificationEvent(
   };
   const path = classificationEventsPath(options.paths);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const existed = existsSync(path);
   writeFileSync(path, `${JSON.stringify(record)}\n`, { flag: "a", mode: 0o600 });
-  if (!existed) chmodSync(path, 0o600);
+  // Kept 0600 even when the file was made looser some other way.
+  chmodSync(path, 0o600);
   return record;
 }

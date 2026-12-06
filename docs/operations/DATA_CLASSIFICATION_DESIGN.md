@@ -53,6 +53,12 @@ PR 2 settles these:
   the block is unchanged; the gateway has always checked.
 - **One turn at a time per conversation** decides and records its level (an in-process lock in the
   gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise.
+- **The last check before a turn is sent.** The Pi providers call a check with the model they
+  actually resolved (Pi answers an id it doesn't know on its default model), inside the Pi session's
+  file lock on `pi-session`, after any rewind: the turn's level and the conversation's level as it is
+  then (a concurrent turn may have raised it since preflight) must be within that model's clearance,
+  or nothing is sent (a moved rewind is put back) and the turn is refused with a notice. PR 3's
+  runtime wrapper extends this to every call; this check covers the turn's first call only.
 - **A route target must be in Pi's registry** on the Pi routes: Pi answers an id it doesn't know on
   its default model, usually the one the turn was routed away from. CLI chat doesn't check the
   context-window fit yet, and a routed turn keeps the agent's window setting.
@@ -60,7 +66,8 @@ PR 2 settles these:
   detectors every turn, since the conversation level holds no raise for them.
 - **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
   memory learning and the working note (M8) still call models without a check, and on the `pi` route
-  the route note stays in the stored reply the model reads back next turn.
+  the route note stays in the stored reply the model reads back next turn. A delegated child's task
+  is labelled by detectors only; the parent's level as its floor is PR 7's.
 - **Known gap until PR 5:** a refused or routed message is still indexed for recall after the turn,
   as every message is today, so recall could later bring it into a turn on a less-cleared model.
 

@@ -1,7 +1,8 @@
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import type { TranscriptEntry } from "../transcript/types.js";
 import { appendClassificationEvent, type ClassificationEvent } from "./events.js";
-import { levelRank } from "./levels.js";
+import { levelRank, maxLevel } from "./levels.js";
+import { destinationClearance } from "./policy.js";
 import {
   buildTurnLedger,
   preflightTurn,
@@ -186,4 +187,53 @@ export async function withConversationClassificationLock<T>(sessionKey: string, 
     release();
     if (LOCKS.get(sessionKey) === chained) LOCKS.delete(sessionKey);
   }
+}
+
+/**
+ * Request metadata key: a function the Pi providers call with the model they actually resolved, just
+ * before anything is sent (inside the Pi session's file lock on `pi-session`, after any rewind). It
+ * throws ClassificationModelCheckError to stop the turn. Request bodies can't carry it (keys starting
+ * `__mindstone` are dropped).
+ */
+export const CLASSIFICATION_MODEL_CHECK_METADATA_KEY = "__mindstoneClassificationCheck";
+
+export type ClassificationModelCheck = (input: { model: string; rewound: boolean }) => void;
+
+/** The model a turn would actually reach isn't cleared for what the conversation now holds: nothing was sent. */
+export class ClassificationModelCheckError extends Error {
+  readonly level: string;
+  readonly model: string;
+  constructor(level: string, model: string) {
+    super(`the model this turn would reach (${model}) isn't cleared for the conversation's level (${level}), so nothing was sent`);
+    this.name = "ClassificationModelCheckError";
+    this.level = level;
+    this.model = model;
+  }
+}
+
+/**
+ * The last check before a turn is sent (§3.2, §3.3): the model Pi actually resolved (it answers an id
+ * it doesn't know on its default model) against the turn's level and the conversation's level as it
+ * is now, which a concurrent turn may have raised since preflight. With a settled-in rewind, the
+ * taken-back messages' raises don't count.
+ */
+export function classificationModelCheck(input: {
+  classified: TurnClassification;
+  sessionKey: string;
+  rewind?: { takenBack: readonly string[]; kept: readonly string[] };
+  paths?: MindStoneRuntimePaths;
+}): ClassificationModelCheck {
+  const { classified } = input;
+  const policy = classified.loaded.policy;
+  return ({ model, rewound }) => {
+    const levels = [classified.ledger.level];
+    if (classified.history === "session") {
+      const now = sidecarLevel(policy, readConversationSidecar(input.sessionKey, { paths: input.paths }), rewound ? input.rewind : undefined);
+      if (now) levels.push(now.level);
+    }
+    const level = maxLevel(policy.order, levels, policy.defaultLevel);
+    if (levelRank(policy.order, level) > levelRank(policy.order, destinationClearance(policy, { kind: "model", id: model }).level)) {
+      throw new ClassificationModelCheckError(level, model);
+    }
+  };
 }

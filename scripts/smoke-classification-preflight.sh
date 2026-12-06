@@ -216,6 +216,22 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   ok(conversationHmac(key) === conversationHmac(key) && /^[0-9a-f]{32}$/.test(conversationHmac(key)) && conversationHmac(key) !== conversationHmac(key + "x"), "the conversation id is a stable HMAC");
 }
 
+// --- The last check: the model actually reached, against the conversation's level now. ---
+{
+  const loaded = classificationPolicyFor(config(on));
+  const key = "agent:console:console:u:check";
+  const classified = await classifyTurn({ loaded, sessionKey: key, history: "session", entries: [entry("user", "plain", { level: "public", by: "default" })], model: "openai/gpt-5", actor: { ...actor, sessionKey: key }, purpose: "chat_reply" });
+  const check = core.classificationModelCheck({ classified, sessionKey: key, rewind: { takenBack: ["d".repeat(64)], kept: [] } });
+  check({ model: "openai/gpt-5", rewound: false }); count += 1;
+  // A concurrent turn raised the conversation after this turn's preflight.
+  raiseConversationLevel(loaded.policy, { sessionKey: key, level: "confidential", reasons: ["payment_card"], userTextHash: "d".repeat(64) });
+  assert.throws(() => check({ model: "openai/gpt-5", rewound: false }), (error) => error instanceof core.ClassificationModelCheckError && error.level === "confidential", "a level risen since preflight stops the send"); count += 1;
+  check({ model: "local/big", rewound: false }); count += 1;
+  check({ model: "openai/gpt-5", rewound: true }); count += 1; // the raise is a taken-back message's
+  const restricted = await classifyTurn({ loaded, sessionKey: "agent:check2", history: "transcript", entries: [entry("user", TOKEN, labelEntry(loaded.policy, { text: TOKEN }))], model: "local/big", actor, purpose: "chat_reply" });
+  assert.throws(() => core.classificationModelCheck({ classified: restricted, sessionKey: "agent:check2" })({ model: "openai/gpt-5", rewound: false }), /isn't cleared/, "a fallback to another model than the one decided is checked"); count += 1;
+}
+
 // --- One turn's classification at a time per conversation. ---
 {
   const order = [];
@@ -503,6 +519,15 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   a = await turn("c-nomove", [g1, ga1, U("gone second, edited")]);
   same(stubCalls().length, before, "no-move: nothing was sent");
   check(a.reply.startsWith("Not sent.") && a.body.mindstone.classification.outcome === "refuse" && a.body.mindstone.classification.level === "confidential", `no-move: refused at the conversation's level: ${a.reply}`);
+}
+
+// A model id Pi doesn't know: preflight clears it by its rule, Pi would answer on the default model,
+// which isn't cleared: the last check stops it.
+{
+  const before = stubCalls().length;
+  const a = await turn("c-unknown", [U(`with ${TOKEN}`)], { body: { model: "stub/m9" } });
+  same(stubCalls().length, before, "unknown model: nothing was sent to the default model");
+  check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1 isn't cleared for Restricted"), `unknown model: refused naming the model it would have reached: ${a.reply}`);
 }
 
 // The REST surface: the refusal's way out is a new session; the response carries the field.

@@ -60,6 +60,8 @@ a route target must fit the conversation|packages/mindstone-core/src/classificat
 a reset needs advanced settings|packages/mindstone-gateway/src/index.ts|    if (!readAdminPermissions(paths.dataDir).advancedSettings) {\n      refuse(403, { error: "resetting a conversation's classification level|    if ((false as boolean) && !readAdminPermissions(paths.dataDir).advancedSettings) {\n      refuse(403, { error: "resetting a conversation's classification level
 concurrent turns on a conversation decide one at a time|packages/mindstone-core/src/classification/turn.ts|  await previous;\n  try {|  void previous;\n  try {
 a route target Pi's registry doesn't list never fits|packages/mindstone-gateway/src/classification-gate.ts|  if (!listed) return false;|  if (!listed) return true;
+the last check on the model Pi resolved (pi-session)|packages/mindstone-gateway/src/pi-session-executor.ts|      if (typeof classificationCheck === "function") {|      if (typeof classificationCheck === "function" && (false as boolean)) {
+the last check counts a level risen since preflight|packages/mindstone-core/src/classification/turn.ts|      if (now) levels.push(now.level);|      void now;
 a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
 EOF
 
@@ -97,7 +99,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 18 ]]; then echo "only ${total} mutants were read; expected 18"; exit 1; fi
+if [[ "${total}" -lt 20 ]]; then echo "only ${total} mutants were read; expected 20"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"

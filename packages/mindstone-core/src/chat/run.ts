@@ -22,6 +22,10 @@ import {
   noticeSurfaceOf,
   recordTurnClassification,
   withConversationClassificationLock,
+  classificationModelCheck,
+  ClassificationModelCheckError,
+  CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
+  type PreflightOutcome,
 } from "../classification/index.js";
 import { runMindStoneRoute } from "../routing/run.js";
 import {
@@ -526,42 +530,46 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     return decided;
   });
   const noticeSurface = noticeSurfaceOf(input.source?.substrate ?? "mindstone-chat");
+  // A refused turn: no model asked; the notice is a classification_decision event, returned as the reply.
+  const refusedTurn = (outcome: Extract<PreflightOutcome, { outcome: "refuse" }>): MindStoneChatTurnResult => {
+    const refusal = appendTranscriptEntry({
+      sessionKey: input.sessionKey,
+      agentId: input.agentId,
+      role: "event",
+      text: classificationNoticeText(classification.policy, outcome, noticeSurface),
+      source: input.source,
+      runId,
+      metadata: { event: "classification_decision", ...classificationResponseField(outcome), why: outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
+      classification: { level: outcome.level, by: "inherited", ...(outcome.reasons.length ? { reasons: [...outcome.reasons] } : {}) },
+    });
+    const now = new Date().toISOString();
+    const window = planMindStonePromptWindow({ entries, model: input.model, config: input.config, reservedTokens: reservedPromptTokens(input.metadata) });
+    return {
+      ok: true,
+      runId,
+      sessionKey: input.sessionKey,
+      agentId: input.agentId,
+      provider: input.provider.id,
+      model: input.model.id,
+      userEntry,
+      assistantEntry: refusal,
+      events: [refusal],
+      promptWindow: {
+        mode: window.policy.mode,
+        pruned: window.pruned,
+        tokensBefore: window.tokensBefore,
+        tokensAfter: window.tokensAfter,
+        promptEntries: window.promptEntries.length,
+        prunedEntries: window.prunedEntries.length,
+      },
+      runner: { id: "classification", mode: "refused", startedAt: now, completedAt: now, durationMs: 0, runId, surface: input.source?.substrate ?? "mindstone-chat" },
+      classification: classificationResponseField(outcome),
+    };
+  };
   if (classified) {
     if (classified.outcome.outcome === "refuse") {
       recordTurnClassification({ classified, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
-      const refusal = appendTranscriptEntry({
-        sessionKey: input.sessionKey,
-        agentId: input.agentId,
-        role: "event",
-        text: classificationNoticeText(classification.policy, classified.outcome, noticeSurface),
-        source: input.source,
-        runId,
-        metadata: { event: "classification_decision", ...classificationResponseField(classified.outcome), why: classified.outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
-        classification: { level: classified.outcome.level, by: "inherited", ...(classified.outcome.reasons.length ? { reasons: [...classified.outcome.reasons] } : {}) },
-      });
-      const now = new Date().toISOString();
-      const window = planMindStonePromptWindow({ entries, model: input.model, config: input.config, reservedTokens: reservedPromptTokens(input.metadata) });
-      return {
-        ok: true,
-        runId,
-        sessionKey: input.sessionKey,
-        agentId: input.agentId,
-        provider: input.provider.id,
-        model: input.model.id,
-        userEntry,
-        assistantEntry: refusal,
-        events: [refusal],
-        promptWindow: {
-          mode: window.policy.mode,
-          pruned: window.pruned,
-          tokensBefore: window.tokensBefore,
-          tokensAfter: window.tokensAfter,
-          promptEntries: window.promptEntries.length,
-          prunedEntries: window.prunedEntries.length,
-        },
-        runner: { id: "classification", mode: "refused", startedAt: now, completedAt: now, durationMs: 0, runId, surface: input.source?.substrate ?? "mindstone-chat" },
-        classification: classificationResponseField(classified.outcome),
-      };
+      return refusedTurn(classified.outcome);
     }
   }
   const turnModel: MindStoneModelInfo = classified?.outcome.outcome === "route" ? { ...input.model, id: classified.outcome.model } : input.model;
@@ -612,70 +620,81 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
 
   const runner = input.runner ?? createProviderRouteAgentRunner();
   const streamOptions = resolveRunnerStreamOptions(input);
-  const { route, streamEvents } = await runAgentRunner({
-    runner,
-    streamOptions,
-    onRunnerStreamEvent: input.onRunnerStreamEvent,
-    runInput: {
-      agentId: input.agentId,
-      sessionKey: input.sessionKey,
-      entries,
-      model: turnModel,
-      provider: input.provider,
-      identityContext: ((context) => (ownerContext || !context ? context : { ...context, userMarkdown: undefined, userPath: undefined }))(
-        loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
-      ),
-      personaContext: personaResolution.context,
-      contextManagement: input.config?.contextManagement,
-      reservedTokens: reservedPromptTokens(input.metadata),
-      handoffReplay,
-      identityFormation,
-      // With this install's ids, so a proposal never copies the example's (#160).
-      ownerInstructions: ownerContext ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
-      memoryRecall: {
-        enabled: isAutoRecallEnabled(input.config),
-        // One query embedding for memory and KB recall (#125 §5).
-        provider: ((embedder) => selectMemoryRecallProvider({
-          sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
-          localDocuments: input.config?.memory?.localDocuments,
-          fileMemory: fileMemoryDocuments,
-          knowledgebases: createKnowledgebaseRecallProvider({
-            config: input.config,
-            only: turnComponents.globalKnowledgebases,
-            step: turnComponents.stepKnowledgebases,
-            private: turnComponents.privateKnowledgebases,
-            embedder,
-          }),
-        }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
-        config: input.config?.memory?.recall,
-        scope: input.recallScope ?? input.scope,
-        // An App Engine run that isn't the owner's never gets the owner's chats,
-        // even when its recall scope comes out empty (#106 review).
-        excludeOwnerTranscripts: !ownerContext,
-      },
-      invariants: {
-        enabled: input.config?.memory?.invariants?.enabled !== false,
-        documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
-          (document) => ownerContext || document.metadata?.invariantAudience === "all",
+  let ran: Awaited<ReturnType<typeof runAgentRunner>>;
+  try {
+    ran = await runAgentRunner({
+      runner,
+      streamOptions,
+      onRunnerStreamEvent: input.onRunnerStreamEvent,
+      runInput: {
+        agentId: input.agentId,
+        sessionKey: input.sessionKey,
+        entries,
+        model: turnModel,
+        provider: input.provider,
+        identityContext: ((context) => (ownerContext || !context ? context : { ...context, userMarkdown: undefined, userPath: undefined }))(
+          loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
         ),
-        maxPromptTokens: input.config?.memory?.invariants?.maxPromptTokens,
+        personaContext: personaResolution.context,
+        contextManagement: input.config?.contextManagement,
+        reservedTokens: reservedPromptTokens(input.metadata),
+        handoffReplay,
+        identityFormation,
+        // With this install's ids, so a proposal never copies the example's (#160).
+        ownerInstructions: ownerContext ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
+        memoryRecall: {
+          enabled: isAutoRecallEnabled(input.config),
+          // One query embedding for memory and KB recall (#125 §5).
+          provider: ((embedder) => selectMemoryRecallProvider({
+            sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
+            localDocuments: input.config?.memory?.localDocuments,
+            fileMemory: fileMemoryDocuments,
+            knowledgebases: createKnowledgebaseRecallProvider({
+              config: input.config,
+              only: turnComponents.globalKnowledgebases,
+              step: turnComponents.stepKnowledgebases,
+              private: turnComponents.privateKnowledgebases,
+              embedder,
+            }),
+          }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
+          config: input.config?.memory?.recall,
+          scope: input.recallScope ?? input.scope,
+          // An App Engine run that isn't the owner's never gets the owner's chats,
+          // even when its recall scope comes out empty (#106 review).
+          excludeOwnerTranscripts: !ownerContext,
+        },
+        invariants: {
+          enabled: input.config?.memory?.invariants?.enabled !== false,
+          documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
+            (document) => ownerContext || document.metadata?.invariantAudience === "all",
+          ),
+          maxPromptTokens: input.config?.memory?.invariants?.maxPromptTokens,
+        },
+        memoryIndex: {
+          enabled: ownerContext && input.config?.memory?.index?.enabled !== false,
+          documents: fileMemoryDocuments,
+          maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
+        },
+        // Installed skills, and how to propose one (#104): the owner's turns only.
+        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        signal: input.signal,
+        // With classification on, the Pi provider's last check on the model it actually resolved.
+        metadata: classified ? { ...input.metadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey }) } : input.metadata,
+        runContext: {
+          runId,
+          surface: input.source?.substrate ?? "mindstone-chat",
+          metadata: input.metadata,
+        },
       },
-      memoryIndex: {
-        enabled: ownerContext && input.config?.memory?.index?.enabled !== false,
-        documents: fileMemoryDocuments,
-        maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
-      },
-      // Installed skills, and how to propose one (#104): the owner's turns only.
-      skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
-      signal: input.signal,
-      metadata: input.metadata,
-      runContext: {
-        runId,
-        surface: input.source?.substrate ?? "mindstone-chat",
-        metadata: input.metadata,
-      },
-    },
-  });
+    });
+  } catch (error) {
+    // The model the turn would really reach isn't cleared: nothing was sent, and the user is told.
+    if (classified && error instanceof ClassificationModelCheckError) {
+      return refusedTurn({ outcome: "refuse", requestedModel: error.model, why: "uncleared", level: error.level, reasons: classified.ledger.reasons, ruleId: "model_check" });
+    }
+    throw error;
+  }
+  const { route, streamEvents } = ran;
 
   const events: TranscriptEntry[] = [];
   for (const workflowEvent of workflowOutcome?.events ?? []) {
