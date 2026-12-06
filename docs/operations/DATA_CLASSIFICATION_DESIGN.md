@@ -49,8 +49,8 @@ PR 2 settles these:
   classification is on.
 - **An `enabled: true` block that doesn't validate refuses every turn** until it is fixed (the doctor
   fails it too), and entries stored meanwhile are labelled at the top level. Off and invalid changes nothing.
-- **CLI chat's handoff session check applies only with classification on**, so an install without
-  the block is unchanged; the gateway has always checked.
+- **Core's chat turn replays a handoff only into the session that wrote it**, with or without the
+  block (the follow-up to PR 2), as the gateway has since #38.
 - **One turn at a time per conversation** decides and records its level (an in-process lock in the
   gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise. The lock
   doesn't span processes (CLI chat and the gateway on one session key); the last check below covers
@@ -77,8 +77,8 @@ PR 2 settles these:
   - **No context-window check when CLI chat routes** (and no Pi-registry check of the target; the
     providers' last check still refuses a fallback to an uncleared model). Owner: **PR 3**, with the
     ticketed entry points that CLI chat shares.
-  - **CLI chat's handoff session check applies only with classification on.** Owner: a small follow-up
-    PR right after this one makes it always on, with its own byte-for-byte note and test.
+  - ~~CLI chat's handoff session check applies only with classification on.~~ Done: the follow-up PR
+    makes it always on (`scripts/smoke-handoff-session.sh`).
 - **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
   memory learning and the working note (M8) still call models without a check, and on the `pi` route
   the route note stays in the stored reply the model reads back next turn. A delegated child's task
