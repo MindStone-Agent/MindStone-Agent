@@ -96,11 +96,12 @@ for (const [label, usage] of [
 }
 if (usagePriceTable({ prices: [{ ...good.prices[0], input: -1 }, good.prices[1]] }).size !== 1) bad.push("U2 an invalid entry priced something");
 // A price source is a citation: a credential in a source a save adds or changes is refused, never masked.
-for (const source of ["https://user:pass@example.com/pricing", "https://example.com/pricing?api_key=abc123", "https://bucket.example.com/p.pdf?X-Amz-Signature=deadbeef", "https://example.com/p?ACCESS_TOKEN=x", "https://example.com/p?api%5Fkey=x", "contract AKIAIOSFODNN7EXAMPLE"]) {
+for (const source of ["https://user:pass@example.com/pricing", "https://example.com/pricing?api_key=abc123", "https://bucket.example.com/p.pdf?X-Amz-Signature=deadbeef", "https://example.com/p?ACCESS_TOKEN=x", "https://example.com/p?api%5Fkey=x", "contract AKIAIOSFODNN7EXAMPLE",
+  ...["api_token", "apiToken", "apitoken", "private_token", "x-api-key", "subscription-key", "secret_key", "client_key", "app_key", "application_key", "access_key_id", "AWSAccessKeyId", "jwt", "sig", "key", "client_secret", "Ocp-Apim-Subscription-Key"].map((name) => `https://example.com/p?${name}=v`)]) {
   if (!priceSourceHasCredential(source)) bad.push("U2 a credential source was accepted: " + source);
 }
 // Ordinary citations whose parameter names merely contain a credential word are accepted.
-for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet"]) {
+for (const source of ["https://platform.openai.com/docs/models/gpt-4o-2024-08-06", "https://example.com/models?max_tokens=128k", "https://example.com/p?sortKey=price", "https://example.com/p?author=jane&design=pro", "https://example.com/p?keyword=gpt&tokens=1M", "monkey business price sheet", "https://example.com/p?monkey=1&keynote=a&client_id=c&region=eu"]) {
   if (priceSourceHasCredential(source)) bad.push("U2 an ordinary citation was refused: " + source);
 }
 const leaked = { ...good.prices[0], source: "https://user:pass@example.com/pricing" };
@@ -461,12 +462,18 @@ if (!lastSave || lastSave.added !== 1 || lastSave.changed !== 0 || lastSave.remo
 // shown hidden, never sent; other settings still save; a save of the table as shown replaces it.
 const configFile = `${root}/mindstone/config.json`;
 const onDisk = JSON.parse(fs.readFileSync(configFile, "utf8"));
-onDisk.usage = { ...(onDisk.usage ?? {}), prices: [{ model: "stub/m9", input: 1, output: 1, source: "https://bob:hunter2pass@prices.example.com/sheet", asOf: "2026-12-01" }] };
+onDisk.usage = { ...(onDisk.usage ?? {}), prices: [{ model: "stub/m1", input: 1, output: 1, source: "https://bob:hunter2pass@prices.example.com/sheet", asOf: "2026-12-01" }] };
 fs.writeFileSync(configFile, JSON.stringify(onDisk, null, 2));
 const seeded = await get(PRICES);
 if (JSON.stringify(seeded.body).includes("hunter2pass") || seeded.body.prices?.[0]?.source !== "[hidden: this source held a credential; replace it with a citation]") bad.push("G12 a stored credential was shown: " + JSON.stringify(seeded.body).slice(0, 200));
 // A real change, so whole-config validation runs: it must pass (the change is then refused for the
 // advanced permission, 403, which comes after validation), never 422 over the stored source.
+// The models route (any role) hides it too: hidden for an admin, no source at all for a user.
+const modelsAdmin = await get("/admin/usage/models");
+const modelsUser = await get("/admin/usage/models", USER);
+const m1Admin = modelsAdmin.body.models?.find((m) => m.model === "stub/m1");
+if (JSON.stringify(modelsAdmin.body).includes("hunter2pass") || m1Admin?.price?.source !== "[hidden: this source held a credential; replace it with a citation]") bad.push("G12 the models route showed a stored credential to an admin: " + JSON.stringify(m1Admin));
+if (JSON.stringify(modelsUser.body).includes("hunter2pass") || JSON.stringify(modelsUser.body).includes('"source"')) bad.push("G12 the models route showed a price source to a non-admin: " + JSON.stringify(modelsUser.body).slice(0, 300));
 const otherSave = await patch({ retentionDays: 36500 });
 if (otherSave.status !== 403) bad.push("G12 a stored credential source blocked a config save (expected the permission's 403, not validation): " + JSON.stringify(otherSave));
 const resaved = await put({ prices: seeded.body.prices }, seeded.body.etag);

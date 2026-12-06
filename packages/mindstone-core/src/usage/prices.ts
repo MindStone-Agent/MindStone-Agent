@@ -53,19 +53,38 @@ const isOneLine = (value: unknown, max: number): value is string => typeof value
 /**
  * A price's `source` is a citation (a price page, a contract name), shown unmasked to admins by the price
  * table route, so a save must never put a credential there. Refused, never masked: a URL with userinfo
- * (`user:pass@`), a query parameter whose whole name is a credential's (`token=`, `api_key=`,
- * `X-Amz-Signature=`; not `max_tokens=` or `sortKey=`), or anything the secret redactor would change.
+ * (`user:pass@`), a query parameter named as a credential (a credential word such as token, secret or
+ * signature in its name; key after api, secret, client, access and the like; not `max_tokens=`,
+ * `sortKey=` or `keyword=`), or anything the secret redactor would change.
  * Checked by the price table route on the entries a save adds or changes (priceTableSourceIssues), not
  * by the whole-config check: a source stored before the check existed must not block other settings.
  */
 const URL_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i;
-const CREDENTIAL_PARAM_NAMES = new Set([
-  "token", "access_token", "accesstoken", "refresh_token", "id_token", "auth_token", "session_token", "sessiontoken",
-  "key", "api_key", "apikey", "api-key", "access_key", "accesskey", "private_key", "secret", "client_secret",
-  "password", "passwd", "pwd", "signature", "sig", "auth", "authorization", "credential", "credentials",
-  "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature", "x-goog-credential",
-]);
+/** Words that make a parameter a credential wherever they appear in its name. */
+const CREDENTIAL_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "signature", "credential", "credentials", "jwt"]);
+/** Words after which "key" names a credential (`api_key`, `x-api-key`, `secret_key`), but not `sortKey`. */
+const KEY_PREFIXES = new Set(["api", "secret", "client", "app", "application", "access", "private", "subscription", "signing", "master", "account", "auth"]);
+/** Whole names that are credentials on their own. */
+const CREDENTIAL_NAMES = new Set(["key", "sig", "auth", "authorization", "pass", "apikey", "apitoken", "accesstoken", "sessionid", "sas"]);
 const QUERY_PARAM = /[?&;#]([^=&;#\s]+)=/g;
+
+/** A parameter name's words: split at separators and case changes (`AWSAccessKeyId` is aws, access, key, id). */
+function nameWords(name: string): string[] {
+  return name
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isCredentialName(name: string): boolean {
+  const words = nameWords(name);
+  if (words.length === 0) return false;
+  if (CREDENTIAL_NAMES.has(words.join(""))) return true;
+  if (words.some((word) => CREDENTIAL_WORDS.has(word))) return true;
+  return words.some((word, index) => word === "key" && index > 0 && KEY_PREFIXES.has(words[index - 1]!));
+}
 export const PRICE_SOURCE_CREDENTIAL = "a price source is a citation; remove the credential";
 /** What the price table route shows instead of a stored source that holds a credential. */
 export const PRICE_SOURCE_HIDDEN = "[hidden: this source held a credential; replace it with a citation]";
@@ -79,7 +98,7 @@ export function priceSourceHasCredential(source: string): boolean {
     } catch {
       // not valid percent-encoding: judge it as written
     }
-    if (CREDENTIAL_PARAM_NAMES.has(name.toLowerCase())) return true;
+    if (isCredentialName(name)) return true;
   }
   return false;
 }
