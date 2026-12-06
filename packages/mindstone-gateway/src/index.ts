@@ -238,6 +238,7 @@ import {
   readWorkingNote,
   revertTodoForRewind,
   clearTodo,
+  todoSettings,
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
@@ -3894,6 +3895,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const sessionKey = consoleConversationSessionKey(planGate.admin ? userId : `non-owner:${userId}`, conversationId);
       const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
       if (req.method === "GET") {
+        // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
+        if (!todoSettings(gateConfig.config).enabled) return notFound();
         const plan = todoForConsole(gateConfig.config, sessionKey, paths);
         if (!plan.exists || plan.corrupt || plan.items.length === 0) return notFound();
         sendJson(res, 200, { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) });
