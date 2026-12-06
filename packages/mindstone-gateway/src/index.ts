@@ -281,6 +281,8 @@ import {
   memoryOwnerKeyOfSession,
   readExperientialFields,
   recentWeightChanges,
+  recordLastRecalled,
+  readLastRecalled,
   setMemoryWeightSettings,
   isHalfLifeDays,
   ExperientialStoreError,
@@ -1801,6 +1803,29 @@ const NO_WEIGHABLE_MEMORY = "no memory you can weight has that id (it may not ex
 function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string }): Record<string, unknown> {
   // No turn id: it names a turn of a conversation; the log file keeps it.
   return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.reason ? { reason: entry.reason } : {}) };
+}
+
+/**
+ * Records each memory auto-recall injected into a completed turn, its rank, similarity and score (#188 follow-up), on a
+ * later tick, so the turn never waits on it, and swallowing any failure (an unreadable sidecar, a full disk): the record
+ * is a convenience, the turn is not. Only the owner's own turn records (no non-owner, tenant or scoped run, no delegated
+ * child), and only memories its trusted caller may weight (recordLastRecalled). Only auto-recall calls this; the
+ * agent's memory search never does.
+ */
+function scheduleLastRecalled(
+  hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>,
+  turn: { config?: MindStoneConfig; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
+): void {
+  if (turn.audience !== "owner" || turn.scoped || turn.delegateChild) return;
+  // Every chunk goes on: recordLastRecalled keeps one per memory, the best rank.
+  const recalled = hits.map((hit) => ({ memoryId: hit.sourceId || hit.id, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }));
+  setImmediate(() => {
+    try {
+      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config });
+    } catch (error) {
+      console.warn(`[mindstone] the memories' last recall was not recorded: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
 }
 
 /** The id of the turn's newest user entry (the owner's current message), if any. */
@@ -3456,6 +3481,10 @@ async function runConfiguredRouteUncounted(input: {
         },
       });
     }
+    // Each injected memory's latest recall (#188 follow-up): after this turn's own work, never in its way.
+    if (route.memoryRecall?.hits.length) {
+      scheduleLastRecalled(route.memoryRecall.hits, { config: input.config, callerKey: weightingCallerKeyOfTurn(input.metadata), audience: input.audience, scoped: Boolean(input.scope), delegateChild });
+    }
 
     if (route.memoryRecall?.check) {
       // The recall check's record (#317 PR C): counts, the Definition's hash and "not calibrated"; never a memory's text.
@@ -4423,7 +4452,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     });
     // Experiential weighting, read-only (#188): each item's ranker fields (from its front matter) and its latest weight changes.
     const changes = recentWeightChanges(page.items.map((item) => item.memoryId), { limit: WEIGHT_CHANGES_SHOWN, paths });
-    const items = page.items.map((item) => ({ ...item, owner: ownerOf.get(item.id) ?? "install", recentWeightChanges: (changes.get(item.memoryId) ?? []).map(weightChangeView) }));
+    const lastRecalled = readLastRecalled(page.items.map((item) => item.memoryId), { paths });
+    const items = page.items.map((item) => ({
+      ...item,
+      owner: ownerOf.get(item.id) ?? "install",
+      weights: { ...item.weights, ...(lastRecalled.has(item.memoryId) ? { lastRecalled: lastRecalled.get(item.memoryId) } : {}) },
+      recentWeightChanges: (changes.get(item.memoryId) ?? []).map(weightChangeView),
+    }));
     sendJson(res, 200, { ok: true, items, ...(page.next ? { next: page.next } : {}), decisionModel: decisionModelStatus(gateConfig.config) });
     return;
   }
@@ -4449,7 +4484,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });
       return;
     }
-    const fields = readExperientialFields(memory, { paths });
+    const last = readLastRecalled([memory.memoryId], { paths }).get(memory.memoryId);
+    const fields = { ...readExperientialFields(memory, { paths }), ...(last ? { lastRecalled: last } : {}) };
     sendJson(res, 200, {
       ok: true,
       memoryId: memory.memoryId,
