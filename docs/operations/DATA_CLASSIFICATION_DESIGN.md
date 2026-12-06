@@ -52,7 +52,7 @@ behaviour. That keeps every PR in §9 shippable on its own.
     { "id": "confidential", "name": "Confidential" },
     { "id": "restricted",   "name": "Restricted" }
   ],
-  "defaultLevel": "internal",       // content with no label from any source (§2.6)
+  "defaultLevel": "public",         // content with no label from any source (§2.6); fail-open, D5
   "models": { ... },                // §4.1
   "outcomes": { ... },              // §4.2
   "zones": [ ... ],                 // §5
@@ -211,13 +211,13 @@ Chat attachments are a third path:
     context is Restricted.
   - Tool and event entries get the level of what they hold.
   - **`/chat/inject`** (index.ts) writes any role with caller-chosen metadata. Its entries get
-    detectors plus `classification.injectLevel` (default: the top level), because the gateway
-    can't know where the text came from.
+    detectors plus `classification.injectLevel` (default: `defaultLevel`, so Public under fail-open;
+    an admin who restricts models should raise it, and the enable-step warning list says so).
 - **Writers outside the gateway** label too:
   - The Pi terminal adapter appends transcript entries itself (`mindstone-pi-adapter/src/index.ts`).
   - CLI chat and core App Engine runs append through `runMindStoneChatTurn` (core `chat/run.ts`).
-  - Both default to `classification.hostLevel` (default: the top level), because they share the
-    recall index with the gateway.
+  - Both are labelled at `classification.hostLevel` (default: `defaultLevel`), because they share
+    the recall index with the gateway. The same advice applies as for `injectLevel`.
 - **Labels are raised by overlay, never by rewrite.** Transcripts are append-only. A later raise
   (§6.4) is a `classification_raised` event entry naming the entry ids. Readers take the max.
   Re-labelling a chunk must not go through the `memory_chunks_search_rewrite` trigger
@@ -228,6 +228,9 @@ Chat attachments are a third path:
   by a migration, like the existing `ALTER TABLE memory_chunks ADD COLUMN embedding_spec`. Recall
   can then filter in SQL (`level_rank <= ?`) *before* ranking, so chunks the model can't see don't
   use up the top-k.
+- **The #317 nightly journal** (PR 4, not on main yet) is a memory file written from stored
+  content. It gets `classification` frontmatter like a learned memory: the max level of what it
+  summarises, capped by `memory.maxLevel` the same way.
 - **Learned memories** get `classification` frontmatter: the max level of the user entry, the
   reply and every recalled memory id the decision saw (`LearningTurn.recalledMemoryIds`).
 - **`classification.memory.maxLevel`** (default `confidential`) answers the issue's example
@@ -318,8 +321,8 @@ by construction and timed by `scripts/smoke-redact.sh`.
 ### 2.6 Content no source labels
 
 Identity files, persona prompts, skills, invariants, owner instructions and text with no zone take
-`classification.defaultLevel` (default `internal`). An admin who wants these to reach a
-Public-cleared model sets the "agent files" zone (§5) to `public`.
+`classification.defaultLevel` (default `public`, because the install fails open, D5). An admin
+who wants them treated as Internal sets the "agent files" zone (§5) to `internal`.
 
 ### 2.7 Reasons, not extra levels
 
@@ -340,7 +343,8 @@ A turn's level only goes up within a conversation (§3.3).
 
 ### 3.1 The shape
 
-- **Core gets a pure function**, in `packages/mindstone-core/src/classification/policy.ts`:
+- **Core gets a function that is pure apart from minting the ticket** (it records each ticket it
+  issues, below), in `packages/mindstone-core/src/classification/policy.ts`:
 
   ```ts
   decide(request: PolicyRequest, policy: ClassificationPolicy): PolicyDecision
@@ -372,7 +376,9 @@ A turn's level only goes up within a conversation (§3.3).
     ticket it doesn't hold.
   - **The low-level runtime is wrapped too.** The Pi `ModelRuntime` that `#load()` returns (in
     pi-provider.ts and pi-session-executor.ts) is wrapped so that `completeSimple` and
-    `streamSimple` refuse a call made without a ticket for the turn in scope. That catches calls the
+    `streamSimple` refuse a call made without a ticket for the turn in scope, **and check the
+    actual `model` argument's clearance against the turn ledger's live level**. Holding a ticket
+    isn't enough: the model the runtime is asked to call is the one that receives the text. That catches calls the
     gateway never wrote: Pi's cache warmer re-sends the whole context with `streamSimple` when
     `cacheWarming` is set (vendored Pi `cache-warmer.ts`; the gateway turns it off unless the owner
     sets it, `disablePiCacheWarmingUnlessSet`), and Pi's compaction and branch summarization run
@@ -447,11 +453,27 @@ memory never makes a turn slower or refused.
   description. It is *optional* and filtered per document, so an above-clearance file's entry is
   left out of the list.
 
+**The #317 working note is required content.** #317 PR 2 adds a working note to every prompt.
+That PR isn't on main at the time of writing, so it has no code citation here. Because the note is
+in every prompt, it counts as *required*. Its level is the max level of the entries it cites, and
+the note records those levels when it is written.
+
 **Routing has to fit the context window.** A long `pi-session` conversation routed to a local
 model with a small window could overflow it. `routeTo` takes an ordered list, and the first model
 whose `contextWindowTokens` fits the session is chosen. A mid-conversation switch of model
-(thinking blocks, tool-call ids) must be verified against vendored Pi before PR 2 lands; Pi records
-model changes in the session (`appendModelChange`).
+(thinking blocks, tool-call ids) must be verified against vendored Pi before PR 2 lands.
+
+**The gateway records the routed model itself.** Pi doesn't, on this path: `createAgentSession`
+(vendored Pi `sdk.ts`) appends a `model_change` entry only when it creates a *new* session, and the
+gateway passes the model in on every turn (`PiSessionExecutor.completeChat`). So the session file
+can't say which model answered which turn. The assistant entry's `classification` field and the
+turn's `classification_decision` event record the model the turn actually ran on, and the
+requested model when it was routed.
+
+**Thinking crosses models as plain text.** When a conversation moves to another model, Pi turns
+the earlier model's thinking blocks into plain text for the new one. That text came from the
+conversation's own context, so the conversation's sticky level (§3.3) already covers it. No
+separate label is needed.
 
 ### 3.3 The conversation label (pi-session)
 
@@ -499,13 +521,16 @@ Model and embedder calls (`flow: model_call` / `embed`):
 | M1 | Main turn, stateless `pi` route | `completeMindStoneRoutePlan` (core `routing/run.ts`), then `PiMindStoneProvider.completeChat` (pi-provider.ts) | ledger level | preflight outcome (§3.2) |
 | M2 | Main turn, `pi-session` route, first call and every tool round | `PiSessionExecutor.completeChat` → `session.prompt` (pi-session-executor.ts) | ledger level, live (raised by reads during the turn) | preflight decides the first call. Later rounds go through the backstop M3 |
 | M3 | Backstop on every provider request of a Pi session | `guardPiSessionProviderPayloads` wraps `agent.onPayload` (pi-session-executor.ts). It already sees the system prompt, history, tool results and tool-call arguments for every request, with the **actual** model | ledger level, plus detectors over the payload's text, against the model Pi is actually calling | refuse: abort the turn (`session.abort`) and say why. This catches Pi falling back to another model (`modelFallbackMessage`, `createAgentSession`), and anything that entered unlabelled |
-| M4 | Pi's own compaction during a turn | inside `session.prompt`. The `guardPiSessionProviderPayloads` comment notes Pi's summarization request doesn't call `onPayload` | conversation level | can't be intercepted per call. Pi compacts on the session's model, which the preflight cleared. **Verify** in vendored Pi that compaction never uses another model; if it can, turn auto-compaction off while classification is on and compact through M5 |
+| M4 | Pi's own compaction during a turn | inside `session.prompt`. It doesn't call `onPayload` (the `guardPiSessionProviderPayloads` comment), but it calls `compact(..., this.agent.streamFunction)` (vendored Pi `agent-session.ts`), which reaches `modelRuntime.streamSimple(model, …)` with the actual model | conversation level | **covered by the runtime wrapper** (§3.1), which checks that model's clearance against the ledger. Auto-compaction stays on. An uncleared compaction is refused and the turn ends with a notice, as at M3 |
 | M5 | Gateway-requested compaction | `appendAutoCompactTranscriptEvent` → `runner.compact` (index.ts) → `PiSessionAgentRunner.compact` → `PiSessionExecutor.compactSession` → `session.compact` | conversation level | route to a cleared model, else skip (a handoff is still written) |
-| M6 | Conversation title | `conversationTitle` → `PiMindStoneProvider.completeBrief` (index.ts), answered in the `/v1/chat/completions` handler **before any turn or ledger exists**, from client-supplied messages | the sidecar's level, looked up by the session key `consoleTurnCaller` gives, max detectors over the source text; with no session key (a bare service-token call), detectors plus the top level | route, else a title made without a model (first words, detector spans masked) |
-| M7 | Conversation summary (the Console's summarization, #275) | `conversationSummary` → `completeBrief` (index.ts), same handler, before any ledger; its source includes system messages (`summarySourceText`, `includeSystem`) | as M6 | route, else refuse with a notice |
+| M6 | Conversation title | `conversationTitle` → `PiMindStoneProvider.completeBrief` (index.ts), answered in the `/v1/chat/completions` handler **before any turn or ledger exists**, from client-supplied messages | the sidecar's level, looked up by the session key `consoleTurnCaller` gives, max detectors over the source text; with no session key (a bare service-token call), detectors plus the top level. **Bypass check:** a Console call can supply a fresh session key for an old conversation, which finds an empty sidecar. So the level is also taken from the content: the gateway keeps a hash index of labelled entries above `defaultLevel` (`conversationTextHash`, console-conversation-path.ts), keyed per user, and any supplied message whose hash matches carries that entry's level, whatever session key came with it | route, else a title made without a model (first words, detector spans masked) |
+| M7 | Conversation summary (the Console's summarization, #275) | `conversationSummary` → `completeBrief` (index.ts), same handler, before any ledger; its source includes system messages (`summarySourceText`, `includeSystem`) | as M6, including the content-hash check | route, else refuse with a notice |
 | M8 | Memory learning decision and writer | `MemoryLearningQueue.#learn` → the `call` dep → `PiMindStoneProvider.completeExact` (index.ts, `memoryLearning`) | max(user entry, reply, recalled ids) | skip with outcome `skipped_classification` (also when above `memory.maxLevel`) |
 | M9 | Vision describer | `visionModelDescriber` → `runtime.completeSimple` (turn-images.ts), from both `completeChat`s | the message's level (the picker; images aren't scanned) | the existing "image can't be seen" note (`imageNotReadNote`) with the reason |
 | M10 | Classification decision model | new, §2.2 step 2 and §6.4 | the content's floor | nothing proposed; the user picks |
+| M11 | #317 working note: decision and writer calls | #317 PR 2 (not on main yet); same queue shape as M8 | max level of the entries the note would cite | skip above clearance, as M8; the note keeps its previous text |
+| M12 | #317 session-end review | #317 PR 3 (not on main yet): a model call over a finished session's stored content | the session's high-water level | skip above clearance, recorded as an event |
+| M13 | #317 nightly journal | #317 PR 4 (not on main yet): a model call over the day's stored content | max level of the content it reads, per conversation | conversations above the journal model's clearance are left out, with a count in the event |
 | E1 | Query embedding for recall | `SqliteMemoryRecallProvider.#embeddingSearch` and `KnowledgebaseRecallProvider.#semanticSearch`, through `sharedQueryEmbedder` (core `memory/embedding.ts`) | the user message's level | skip the meaning search; word match only |
 | E2 | Embedding memory chunks | `backfillSqliteMemoryEmbeddings` (core `sqlite-memory.ts`), from `indexSqliteMemoryTurn` and the re-embed job | each chunk's level | that chunk isn't embedded and is found by word match. Recorded like `memory_embed_rejections` |
 | E4 | The memory tool's query | `runMemorySearch` → a fresh embedder from `createSqliteMemoryRecallProvider({ config })` (memory-tools.ts, sqlite-memory.ts), not `sharedQueryEmbedder`; the query is written by the **model** mid-turn | the turn's live level | word match only |
@@ -589,9 +614,12 @@ every level below. That keeps the table monotone by construction.
 
 - **Matching.** Rules match the `provider/model` id the registry uses (`resolveAgentModelId`, core),
   first match wins, and `*` is the catch-all. Embedders match `embedding:<memoryEmbeddingSpec>`.
-- **An unmatched model gets the lowest level.** With no catch-all, an unlisted model is cleared
-  for nothing above Public. This fails closed (decision D5).
-- **A level with no models** (Clint's "Restricted: local only, or none") means content at that
+- **An unmatched model gets the top level (fail-open, decided D5).** Every model is allowed until
+  an admin restricts it. Restricting means adding rules: a model or pattern at a lower level, or a
+  catch-all such as `{ "match": "*", "level": "public" }` that turns the install fail-closed. The
+  example above is a restricted install.
+- **A level with no models** (Clint's "Restricted: local only, or none") can only exist once a
+  catch-all below it is set, because unmatched models are cleared for everything. It means content at that
   level is never sent to any model. It can be stored and read by people, and any turn that needs it
   is refused.
 - **"Local" is not inferred** from a provider name. A provider id says where it's registered, not
@@ -599,7 +627,8 @@ every level below. That keeps the table monotone by construction.
   can *suggest* local for providers whose address is on the host or the stack network (the check
   `stackAddressDoctorResult` makes, index.ts), never apply it.
 - **Doctor** lists each configured model and agent with its clearance, plus the agents whose
-  `defaultModel` can't see `defaultLevel` (they would refuse every turn).
+  `defaultModel` isn't cleared for a level its zones or labels use, which are the turns that would
+  be refused. Under fail-open (D5) this list is empty until an admin adds a clearance rule.
 
 ### 4.2 Outcomes
 
@@ -826,8 +855,9 @@ Clint's rule: admins never read chats. The issue asks for a redacted excerpt. Bo
 - **no excerpt is kept at or above `events.excerptMaxLevel`**. Those events
   show level, reasons, destination and size only;
 - `events.excerptMaxLevel` defaults to `confidential`, so Confidential and Restricted events carry
-  none;
-- `events.excerpts: false` turns them off entirely (decision D3).
+  none even when excerpts are on;
+- **excerpts are off by default** (`events.excerpts: false`, decided D3). An admin can turn them
+  on, and then every rule above applies.
 
 ### 6.3 The admin view
 
@@ -920,11 +950,12 @@ requires. Per-user downloads need the session key and audience already stored in
 - **The after-reply audit has gaps.** It skips turns its own model isn't cleared for, and drops
   turns when its queue is full. Both are counted and shown on the Data protection page.
 - **Turning it on over existing data.** Every existing chunk and KB entry starts at `defaultLevel`
-  (or `classification.legacyLevel` when set). The enable step offers a detector backfill over the
+  (or `classification.legacyLevel` when set; both default to Public under fail-open). The enable step offers a detector backfill over the
   recall index and KB indexes that raises what it finds. It can't find what detectors can't.
 - **Clearance follows the provider id, so an edited endpoint keeps it.** The Console records a
   fingerprint of each cleared provider's base address. When a provider's address is edited, its
-  clearance drops to the lowest level until an admin confirms it again.
+  explicit rule is suspended until an admin confirms it again. The model then falls to the catch-all
+  (the top level under fail-open, D5), and the Console flags it as unconfirmed.
 
 ---
 
@@ -939,7 +970,8 @@ INTEGRATION_DESIGN.md` §7) were read in September 2026 and don't cover Purview'
 - **Label definitions.** The plan is to read the tenant's sensitivity labels (id, name, parent,
   priority) through Microsoft Graph with the agent identity from the tenant design (W4) and map
   each label id to a MindStone level in `classification.purview.map`. Labels the map doesn't name
-  get the top level, which fails closed. The label priority could seed a suggested mapping that an
+  get the top level. This is not at odds with fail-open (D5): fail-open covers *unlabelled*
+  content, and these items carry a label the tenant applied on purpose. The label priority could seed a suggested mapping that an
   admin confirms. **Verify:** which Graph endpoint lists labels for an app identity (v1.0 or beta),
   the permission it needs, and the licensing.
 - **Labelled Office files that are uploaded.** Office files are expected to carry the applied
@@ -983,17 +1015,18 @@ the Console repo.
 
 | PR | Scope | Tests |
 |---|---|---|
-| **1. Core policy, levels, detectors** | `packages/mindstone-core/src/classification/`: config types and validation, level ordering, the clearance matcher, `decide()`, `PolicyTicket`, `detectClassified()` (reusing `redactSecrets` patterns, plus Luhn, IBAN and SSN), doctor checks. No call sites | Unit: ordering, monotone table, first-match, unmatched → lowest, each outcome, ticket can't be forged (type test), detectors' true and false positives, linear-time timing joins `smoke-redact.sh` |
+| **1. Core policy, levels, detectors** | `packages/mindstone-core/src/classification/`: config types and validation, level ordering, the clearance matcher, `decide()`, `PolicyTicket`, `detectClassified()` (reusing `redactSecrets` patterns, plus Luhn, IBAN and SSN), doctor checks (including the `classification.fail_open` warning). Defaults are fail-open (D5). No call sites | Unit: ordering, monotone table, first-match, unmatched → top level (fail-open), a catch-all rule restricts, each outcome, ticket can't be forged (type test), detectors' true and false positives, linear-time timing joins `smoke-redact.sh` |
 | **2. Ledger, preflight, notices** | The turn ledger (a core helper called by `runConfiguredRouteUncounted` and `runMindStoneChatTurn`); `labelEntry` at every append site, the gateway-only `classification` field, `requestBodyMetadata` stripping it, `/chat/inject` at `injectLevel`; core handoff replay gets the session check; conversation sidecar, rewind by turn hash, and level reset; route and refuse at preflight (approval lands in PR 10; until then `approval` behaves as `refuse`); notices via the approvals-note mechanism; `mindstone.classification` in API responses; a **stub event writer** (same schema as PR 8, file only) so every later PR can assert its events | Route tests with the mock provider: allowed, routed (model replaced, agent setting unchanged, context-window fit), refused (no provider call, event written, nothing in the Pi session), sticky conversation, rewind lowers it and `undo()` restores it, reset rotates a connector session, a client-sent `classification` is ignored, CLI chat no longer replays another session's handoff, notice text per surface (Console, connector, REST) |
-| **3. Ticketed entry points and backstop** | Tickets (type and `WeakSet` runtime check; `completeChat`'s ticket in `MindStoneChatRequest`); the wrapped Pi `ModelRuntime` (`completeSimple`, `streamSimple`); the `onPayload` backstop with detectors, the actual model, and raising the sidecar; Pi fallback model refused; `noDiscoveredExtensions`/`noContextFiles` when on; M6/M7 sidecar lookup in the chat handler; the inventory test over every package | Pi fallback to an uncleared model aborts and raises the sidecar; a credential in user text aborts on a Public model; a forged `as PolicyTicket` is refused at runtime; a `streamSimple` without a ticket (cache warming on) is refused; inventory test fails on an unguarded call in any package; titles fall back to non-model text; M5, M7 and M8 behaviour |
+| **3. Ticketed entry points and backstop** | Tickets (type and `WeakSet` runtime check; `completeChat`'s ticket in `MindStoneChatRequest`); the wrapped Pi `ModelRuntime` (`completeSimple`, `streamSimple`, checking the actual model's clearance); the `onPayload` backstop with detectors, the actual model, and raising the sidecar; Pi fallback model refused; `noDiscoveredExtensions`/`noContextFiles` when on; M6/M7 sidecar lookup in the chat handler; the inventory test over every package | Pi fallback to an uncleared model aborts and raises the sidecar; a credential in user text aborts on a Public model; a forged `as PolicyTicket` is refused at runtime; a `streamSimple` without a ticket (cache warming on) is refused; inventory test fails on an unguarded call in any package; titles fall back to non-model text; a fresh session key for an old conversation still gets its level from the content-hash index (M6/M7); compaction on an uncleared model is refused by the runtime wrapper (M4) with auto-compaction on; M5, M7 and M8 behaviour |
 | **4. Embedders** | E1 to E5 checks; per-chunk and per-entry skip with word match | An embedder cleared for Internal never receives a Confidential chunk or query (stub embedder records inputs); word-match recall still finds it for a cleared model |
 | **5. Recall carry-through** | `memory_search.level_rank` migration (direct write, not through the rewrite trigger); chunk labels from entries and `classification_raised` overlays; learned-memory frontmatter; `memory.maxLevel`, `skipped_classification` and placeholder chunks above it; proposals carry their turn's level and approval refuses above the limit; invariants as required, memory index filtered per document; file-memory frontmatter; `above_clearance` recall stage; memory tools filter; KB entry labels (extending `sensitivity`) | Restricted fact never recalled into an Internal-model turn and doesn't use up top-k; recalled Confidential fact raises the turn; learning skipped above `maxLevel`; migration on an existing index |
 | **6. Zones, uploads and ingest** | Zone config; upload route `classification` field with floor and detector checks; KB ingest stamping; connector zone on inbound; `kb.json` level | 422 below floor; missing field → floor; detector raises an upload; ingest stamps entries; connector inbound labelled |
 | **7. Mid-turn reads and egress** | Wrappers for sandbox tools (with span masking in output and the path rule), `share_file`, MCP results, MCP registration filter and argument check, memory tools, delegate (child floor, agent filter, labelling on delivery); connector outbound (T2) and approved sends and mutations (T5); `sandbox.maxLevel` and `sandbox.egress.maxLevel`; built-in tools withheld whenever on | Sandbox `read` of a zoned path withheld; `bash` output labelled by folder; sandbox tools withheld above ceiling; child on uncleared model not offered; child's Restricted reply withheld from an Internal parent; MCP call refused by `maxLevel`; email reply held |
-| **8. Events and admin API** | Event store replaces PR 2's stub writer; HMAC conversation id, excerpt builder (non-chat sources only), list, summary and export routes, retention; §6.5 body hiding on approvals, file downloads and learned memory | No event holds unmasked detector text; Restricted events have no excerpt; HMAC stable per install; export audited; non-admin 403; retention drops old lines |
+| **8. Events and admin API** | Event store replaces PR 2's stub writer; HMAC conversation id, excerpt builder (non-chat sources only), list, summary and export routes, retention; §6.5 body hiding on approvals, file downloads and learned memory | No event holds unmasked detector text; excerpts off by default, and when on, Restricted events have none; HMAC stable per install; export audited; non-admin 403; retention drops old lines |
 | **9. Decision model** | `CLASSIFICATION_DECISION_SCHEMA`, `parseClassificationDecision`, the `/admin/classification/propose` route, reliability counts, `ClassificationAuditQueue` | Strict validation (invalid → nothing proposed), decision model uncleared for the floor → nothing sent, backoff, reliability count from confirm events, audit raises the conversation level |
+| **9b. #317 background calls** | M11, M12 and M13 checks, the working note's level as required content, and journal frontmatter, once #317 PRs 2 to 4 are on main | Working note above clearance routes the turn; decision, writer, review and journal calls skip above clearance; the journal is labelled and capped by `memory.maxLevel` |
 | **10. Approval exceptions** | `classification_exception` approval kind, grant in the sidecar, expiry | Card holds no content; approve needs advanced settings; grant scoped to one conversation, model and level; expiry |
-| **C1–C3 (Console)** | C1 Settings → Classification (levels, model table as Clint's level → models view, outcomes, zones); C2 upload picker with proposal and reliability, composer picker; C3 Data protection page | Console unit and e2e: picker never offers below the floor; route notice shown before the stream; the page has no conversation links; export downloads |
+| **C1–C3 (Console)** | C1 Settings → Classification (levels, model table as Clint's level → models view, outcomes, zones; the fail-open banner and the warning list of agents that would be refused); C2 upload picker with proposal and reliability, composer picker; C3 Data protection page | Console unit and e2e: picker never offers below the floor; route notice shown before the stream; the page has no conversation links; export downloads |
 | **P1–P2 (later)** | Purview label read and map; event reporting (§8) | After verification against Microsoft Learn |
 
 **Order:**
@@ -1001,7 +1034,7 @@ the Console repo.
 - 1 → 2 → 3 is the spine.
 - 5 and 6 can run in parallel after 3. 4 comes after 5 and 6, because its tests need chunk and
   entry labels to exist. 7 comes after 5 and 6. 8 can come any time after 2. 9 comes after 6 and
-  8. 10 comes after 2.
+  8. 9b comes after 5 and #317's PRs. 10 comes after 2.
 - C1 after 1; C2 after 6 and 9; C3 after 8.
 
 ---
@@ -1016,33 +1049,51 @@ the Console repo.
 
 ---
 
-## 11. Risks and open decisions for Clint
+## 11. Risks and decisions
 
-1. **D1. Conversation label stickiness on pi-session.** Once a conversation holds Restricted
-   content, Pi sends it with every later call. The options are to make the conversation sticky
-   (route or refuse every later turn), or to redact labelled blocks inside the provider payload.
-   **Recommendation: sticky in v1, with exits.** It is simple and fails closed. The ways out are a
-   new conversation, editing the message, or an audited level reset that rotates a connector's
-   session. Detector hits in tool output mask the span instead of raising the level, so false
-   positives don't make a conversation sticky. Payload redaction depends on provider wire formats matching what was
-   labelled, and a mismatch would leak. Revisit after v1 with real usage.
-2. **D2. Where the decision model runs on chat turns.** Inline before the call (strict, adds a
-   model call ahead of every reply) or after the reply (monitor; raises the conversation level for
-   the next turn). **Recommendation:** detectors, zones and the user's label inline; the decision
-   model at upload (propose and confirm) and after the reply (the audit queue). Offer inline per
-   level as an opt-in for Restricted-heavy deployments.
-3. **D3. Excerpts in the admin view.** Clint's rule is that admins never read chats; the issue
-   asks for redacted excerpts. **Recommendation:** excerpts only from the triggering item, every
-   detector span masked, at most 80 characters, only from non-chat sources (KB entries, uploads,
-   tool results), none at Confidential or above, no link to the conversation,
-   and a switch to turn them off entirely. If any excerpt is too much, set the default to off.
-4. **D4. The shared sandbox.** `bash` in one conversation can read every other conversation's
-   folder, so it can't be zoned per path. **Recommendation:** a sandbox ceiling (`sandbox.maxLevel`,
-   default Internal). Turns above it get no sandbox tools until #223's per-conversation sandboxes
-   exist. Above `sandbox.egress.maxLevel` (default Public), a turn gets the shell only while no
-   egress domain is approved. The cost is that Confidential work can't use the shell for now.
-5. **D5. Defaults when an admin turns it on.** Unlabelled content at Internal and unlisted models at
-   Public fail closed, but every turn is refused until the admin maps the models. **Recommendation:**
-   keep those defaults. The enable step in the Console shows the model table first, lists the
-   agents that would refuse every turn, and won't save until each agent's model is cleared for
-   `defaultLevel`, or the admin confirms that it shouldn't be.
+Clint decided D1, D3, D4 and D5 on 2026-12-05. He wasn't asked about D2, so it stays Hearth's call
+and can be revised.
+
+1. **D1. Conversation label stickiness on pi-session. Decided (2026-12-05): the conversation stays
+   restricted,** as recommended. Once a conversation holds Restricted content, Pi sends it with
+   every later call, so every later turn is routed or refused.
+   - The ways out are a new conversation, editing the message, or an audited level reset that
+     rotates a connector's session.
+   - Detector hits in tool output mask the span instead of raising the level, so false positives
+     don't make a conversation sticky.
+   - Redacting history inside the provider payload is deferred. It depends on provider wire
+     formats matching what was labelled, and a mismatch would leak. Revisit after v1 with real
+     usage.
+2. **D2. Where the decision model runs on chat turns. Hearth's call, revisable.** Detectors, zones
+   and the user's label run inline. The decision model runs at upload (propose and confirm) and
+   after the reply (the audit queue, which raises the conversation level for the next turn).
+   Running it inline before the call, which adds a model call ahead of every reply, is an opt-in
+   per level for Restricted-heavy deployments.
+3. **D3. Excerpts in the admin view. Decided (2026-12-05): off by default, can be switched on,** as
+   recommended. Switched on, excerpts:
+   - come only from non-chat sources (KB entries, uploads, tool results);
+   - have every detector span masked;
+   - are at most 80 characters;
+   - are never kept at Confidential or above;
+   - never link to the conversation.
+4. **D4. The shared sandbox. Decided (2026-12-05): capped at Internal** (`sandbox.maxLevel`), as
+   recommended. `bash` in one conversation can read every other conversation's folder, so the
+   sandbox can't be zoned per path.
+   - Turns above the cap get no sandbox tools until #223's per-conversation sandboxes exist.
+   - Above `sandbox.egress.maxLevel` (default Public), a turn gets the shell only while no egress
+     domain is approved.
+   - The cost is that Confidential work can't use the shell for now.
+5. **D5. Defaults when an admin turns it on. Decided (2026-12-05): fail open.** Clint chose this
+   over the fail-closed recommendation.
+   - Unlabelled content counts as Public (`defaultLevel: "public"`; `injectLevel`, `hostLevel`
+     and `legacyLevel` follow it).
+   - Every model is allowed until the admin restricts it (an unmatched model gets the top level,
+     §4.1).
+   - Turning classification on therefore refuses nothing by itself. Enforcement begins as the
+     admin adds clearance rules, zones, and upload or detector labels.
+   - The enable step and the model-table editor keep the warning list: the agents whose model
+     would be refused at the configured levels, and the zones and detector categories that no
+     cleared model can read.
+   - **The risk this accepts:** until an admin restricts models, Confidential and Restricted labels
+     are recorded and monitored but don't stop anything. Doctor reports
+     `classification.fail_open` as a warning while no clearance rule below the top level exists.
