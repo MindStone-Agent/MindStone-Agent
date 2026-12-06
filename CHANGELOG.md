@@ -6,7 +6,6 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
-
 ### Added
 - **An admin can update the stack from the Console, through a host updater** (#322 part C).
   - **The host updater:** `install-stack.sh --with-updater` installs `<dir>/updater/mindstone-updater.sh`, run every minute by launchd (macOS) or a systemd user timer (Linux). Each run it checks for an admin's request (`POST /admin/updates/apply`, which needs the advanced-settings permission, a running updater and the newer release the last check found, and is audited).
