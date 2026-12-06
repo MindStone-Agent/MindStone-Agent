@@ -81,7 +81,7 @@ whole-suite number.
 
 **In the gateway, smoke-tested, Console page not built yet:** a usage and cost ledger (#323): one row per model call (tokens by user, agent, model, purpose and conversation, never message text), an admin-edited price table with no built-in prices, and the admin API's usage report and CSV export, where an admin sees everyone's usage and anyone else only their own (`smoke:usage`).
 
-**Known limits on main** (#317): nothing writes journals yet. Facts, preferences and lessons are learned from the owner's Console and API chats only once a background decision model is set (`routing.backgroundDecisionModel`); connector chats are not learned from. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the rest of the learning loop (#317: working note, nightly journal, weighting), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
+**Known limits on main** (#317): nothing writes journals yet. Facts, preferences and lessons are learned from the owner's Console and API chats only once a background decision model is set (`routing.backgroundDecisionModel`); connector chats are not learned from. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the rest of the learning loop (#317: working note, nightly journal, weighting), several agents in one Console (#203), Microsoft Teams live validation (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
 
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
 
@@ -99,7 +99,7 @@ whole-suite number.
 
 - content system — persona overlays (`mindstone persona`), skills plus the Skill/Integration Builder (`mindstone skill`), extractive knowledgebases (`mindstone kb`), and the deterministic workflow router; every artifact sits *below* the core `IDENTITY.md`/`USER.md` and never overrides identity, user boundaries, or safety (`smoke:persona`, `smoke:skill`, `smoke:kb`, `smoke:kb-sources`, `smoke:workflow`);
 - content packs — Phase 1 signed local pack lifecycle: `build` / `inspect` / `install` / `verify` / `remove` / `status` / `keygen` / `trust-add`, ed25519-signed `.mspack` bundles with a shipped-publisher trust seed, an extraction guard (path traversal refused), a prompt-surface integrity gate, and a knowledgebase whitelist (`smoke:packs` — green **2026-07-14**);
-- channel connector framework v1 — a deterministic loopback reference connector, a persistent delivery queue with retry/dead-letter, fail-closed allowlist/pairing, and the approval framework (send policies + fenced action proposals); Telegram / Slack / Discord / Synapse / email / calendar connectors implemented against the shared contract (`smoke:connector`, `smoke:telegram`, `smoke:slack`, `smoke:discord`, `smoke:synapse`, `smoke:email`, `smoke:calendar`);
+- channel connector framework v1 — a deterministic loopback reference connector, a persistent delivery queue with retry/dead-letter, fail-closed allowlist/pairing, and the approval framework (send policies + fenced action proposals); Telegram / Slack / Discord / Synapse / email / calendar / Microsoft Teams connectors implemented against the shared contract (`smoke:connector`, `smoke:telegram`, `smoke:slack`, `smoke:discord`, `smoke:synapse`, `smoke:email`, `smoke:calendar`, `smoke:teams`); Teams receives on a Gateway route (`/api/messages`) that verifies every Bot Connector token itself, against a local stub Bot Connector and test signing keys;
 - App Engine / Agent Mesh v1 scaffold — in-process `runMindStone()` runtime and logically-isolated multi-agent mode (`smoke:app-engine`);
 - the newest features, each with its own smoke, non-live: the sandboxed shell and its owner-approved network access (`scripts/smoke-sandbox.sh`, `smoke:egress-proxy`, `smoke:egress-approval`), files the agent hands the user (`scripts/smoke-files.sh`), MCP tools and the deck service (`smoke:mcp`, `smoke:decks`), delegation (`scripts/smoke-delegate.sh`), images in a chat turn (`scripts/smoke-chat-vision.sh`), and document upload into knowledge bases (`smoke:kb-upload`).
 
@@ -120,9 +120,9 @@ Bounds and what remains untested for these three: `docs/operations/LOCAL_MODELS.
 **Pending (documented, not claimed):**
 
 - human-at-keyboard TUI `/quit` spot-check (pty-verified already);
-- live validation of the production channel connectors against real Telegram / Slack / Discord / Synapse / email / calendar services (the framework and connectors are smoke-tested non-live only);
+- live validation of the production channel connectors against real Telegram / Slack / Discord / Synapse / email / calendar / Microsoft Teams services (the framework and connectors are smoke-tested non-live only);
 - pack registry Phase 2 — the signed static registry index and a `mindstone packs install <id>` auto-resolver (Phase 1 install is manual from a local `.mspack` + `.sig`);
-- Microsoft Teams connector (designed under issue #20 in `docs/operations/TEAMS_CONNECTOR_DESIGN.md`; implementation tracked as #32, next on the roadmap).
+- Microsoft Teams: the live tenant leg (a real Entra app, Azure Bot and public HTTPS endpoint) of `docs/operations/TEAMS_CONNECTOR_DESIGN.md` §7 (#32); the connector is smoke-tested non-live only.
 
 ## Media and demos
 
@@ -1057,13 +1057,14 @@ mindstone approvals list    # pending proposed actions
 mindstone approvals approve <id>
 ```
 
-Telegram, Slack, Discord, Synapse, email, and calendar connectors are implemented
-against the shared contract and smoke-tested **non-live**; live validation
-against the real services is pending (see [Current status](#current-status)).
-A Microsoft Teams connector is designed but not implemented (design #20; implementation tracked as #32).
+Telegram, Slack, Discord, Synapse, email, calendar, and Microsoft Teams connectors
+are implemented against the shared contract and smoke-tested **non-live**; live
+validation against the real services is pending (see [Current status](#current-status)).
+Teams is the one connector that needs a public HTTPS endpoint: the Azure Bot Service
+POSTs to the Gateway's `/api/messages` (design #20, implementation #32).
 
 See `docs/operations/CONNECTORS.md`, `EMAIL_CONNECTOR.md`, and
-`CALENDAR_CONNECTOR.md`.
+`CALENDAR_CONNECTOR.md`, and `TEAMS_CONNECTOR_DESIGN.md`.
 
 ## Docker
 
@@ -1204,7 +1205,7 @@ Current operational docs:
 - [OpenWebUI Setup Prep](docs/gateway/OPENWEBUI.md)
 - [Personas](docs/operations/PERSONAS.md) · [Skills](docs/operations/SKILLS.md) · [Knowledgebases](docs/operations/KNOWLEDGEBASES.md) · [Workflows](docs/operations/WORKFLOWS.md)
 - [Pack Authoring Guide](docs/operations/PACK_AUTHORING.md)
-- [Channel Connectors](docs/operations/CONNECTORS.md) · [Email](docs/operations/EMAIL_CONNECTOR.md) · [Calendar](docs/operations/CALENDAR_CONNECTOR.md) · [Teams (design)](docs/operations/TEAMS_CONNECTOR_DESIGN.md)
+- [Channel Connectors](docs/operations/CONNECTORS.md) · [Email](docs/operations/EMAIL_CONNECTOR.md) · [Calendar](docs/operations/CALENDAR_CONNECTOR.md) · [Teams](docs/operations/TEAMS_CONNECTOR_DESIGN.md)
 - [Sandboxed shell and network approvals](docs/operations/SANDBOX.md) · [Files out](docs/operations/FILES.md)
 - [MCP servers](docs/operations/MCP.md) · [The deck service](docs/operations/DECKS.md)
 - [Delegation](docs/operations/DELEGATION.md)

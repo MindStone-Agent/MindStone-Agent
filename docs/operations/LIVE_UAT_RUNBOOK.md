@@ -544,4 +544,4 @@ good: say the word and the sprint's commits push.
   the old container holds that session for up to 10 minutes. Keep the
   hostname stable across recreates, and never let two live gateways with the
   same hostname share one data directory.
-- _(Connector #20 (Teams) adds its live leg at implementation time — see #32.)_
+- _(Microsoft Teams (#32) is implemented and smoke-tested non-live; its live leg (L1) is pending. Before running it, read the L1 checklist in `TEAMS_CONNECTOR_DESIGN.md` §9: watch the tokens' `iss` and `rejectedCount`.)_

@@ -105,6 +105,52 @@ export type ConnectorContext = {
    * the error text it stores and logs for this connector (#95).
    */
   registerSecret?: (value: string) => void;
+  /**
+   * For a connector whose platform delivers inbound traffic as HTTPS POSTs
+   * (Teams, #32): add one route to the Gateway's HTTP server. The route sits
+   * OUTSIDE the Gateway's own auth (the connector authenticates every request
+   * itself, e.g. by verifying a signed token) and exists only while the
+   * connector runs: call it at the end of startInbound, once config is
+   * validated, and call the returned function from handle.stop(). Throws when
+   * the path is taken. Absent on hosts without an HTTP server.
+   */
+  registerHttpRoute?: (route: ConnectorHttpRoute) => () => void;
+  /**
+   * Count a request the connector refused before it became an inbound
+   * message (a bad signature, wrong audience or tenant): shown as
+   * rejectedCount (and the latest reason as lastRejectReason, never as
+   * lastError) in the connector's runtime status, so a misconfiguration shows
+   * up as a rising count instead of silence. `reason` is a short fixed label,
+   * never request content.
+   */
+  recordRejected?: (reason: string) => void;
+};
+
+export type ConnectorHttpRequest = {
+  method: string;
+  /** Lower-cased header names, as Node gives them. */
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+};
+
+export type ConnectorHttpResponse = {
+  status: number;
+  /** JSON body; omitted means an empty body. */
+  body?: unknown;
+};
+
+export type ConnectorHttpRoute = {
+  method: "POST";
+  /** Exact path under /api/, e.g. "/api/messages" (the host refuses any other). */
+  path: string;
+  /** Larger bodies are refused with 413 before the handler runs. */
+  maxBodyBytes: number;
+  /**
+   * Checked on the headers BEFORE the body is read: a response here refuses
+   * the request without buffering its body (e.g. no bearer token).
+   */
+  precheck?(headers: ConnectorHttpRequest["headers"]): ConnectorHttpResponse | undefined;
+  handle(request: ConnectorHttpRequest): Promise<ConnectorHttpResponse>;
 };
 
 export type ConnectorInboundHandle = {
