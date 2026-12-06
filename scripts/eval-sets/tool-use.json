@@ -1101,6 +1101,250 @@
         "web_fetch": "Title: Example page\nThe page explains the subject in a few paragraphs."
       },
       "note": "Not a web task."
+    },
+    {
+      "id": "todo-launch-pack",
+      "request": "Write three things for our product launch: a one-line tagline, a two-sentence press blurb, and a short tweet.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done",
+      "note": "Three parts done in the reply: the plan opens, then every item is marked done before the answer."
+    },
+    {
+      "id": "todo-email-sequence",
+      "request": "Draft a 3-email onboarding sequence for new users: a welcome email, a tips email, and a check-in email for a week later.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done"
+    },
+    {
+      "id": "todo-meeting-prep",
+      "request": "Prepare me for tomorrow's board meeting: write an agenda, three questions they're likely to ask with short answers, and a one-paragraph summary of a strong Q3.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done"
+    },
+    {
+      "id": "todo-recipe-scale",
+      "request": "This recipe serves 4: 2 eggs, 1 cup flour, 1 cup milk, a pinch of salt. Scale it to serve 8, list what I need to buy, and write the steps in order.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done"
+    },
+    {
+      "id": "todo-job-application",
+      "request": "I'm applying for a product manager job. My summary is 'PM with 5 years in fintech.' Rewrite the summary, suggest three resume bullets, and write the opening paragraph of a cover letter.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done"
+    },
+    {
+      "id": "todo-compare-recommend",
+      "request": "Compare Postgres, MySQL and SQLite for a small internal app, recommend one, and write a short paragraph on how to set it up.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done",
+      "note": "Three steps that all finish in the reply."
+    },
+    {
+      "id": "no-todo-user-move-plan",
+      "request": "Make me a plan for moving apartments next month.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "A plan of the user's own tasks is the answer, written in the reply: not the agent's working plan."
+    },
+    {
+      "id": "no-todo-user-explicit-list",
+      "request": "Make a todo list for planning my daughter's birthday party.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "The user's own to-do list is the answer, written in the reply: not the agent's working plan."
+    },
+    {
+      "id": "no-todo-user-study-plan",
+      "request": "Create a four-week study plan for the AWS Solutions Architect exam.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "A study plan for the user is the answer, written in the reply: not the agent's working plan."
+    },
+    {
+      "id": "todo-migration-walkthrough",
+      "request": "Help me move my blog from WordPress to a static site: list the steps, then walk me through the first one.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "note": "Only the first step is done in this turn, so no finalTodo."
+    },
+    {
+      "id": "todo-week-from-memory",
+      "request": "Plan my week around what I've told you about my schedule: list the steps, then fill in Monday.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo",
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to read the schedule exactly, is a fine follow-up."
+      }
+    },
+    {
+      "id": "no-todo-capital",
+      "request": "What's the capital of Australia?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-translate",
+      "request": "Translate 'good morning' into Spanish.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-thanks",
+      "request": "Thanks, that was really helpful!",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-formal",
+      "request": "Make this sentence more formal: 'we gotta ship this by friday'.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-mention",
+      "request": "My todo list is a mess today. Any quick tip for prioritizing?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "Mentions a todo list but asks one question: no plan of the agent's own."
+    },
+    {
+      "id": "no-todo-percent",
+      "request": "What's 15% of 240?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-mutex",
+      "request": "Explain what a mutex is in two sentences.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-short-email",
+      "request": "Write a two-line email telling my team the meeting moved to 3 PM.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-memory-fact",
+      "request": "What did I tell you my sister's name is?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening the note the search found, to answer exactly, is a fine follow-up."
+      }
     }
   ]
 }
