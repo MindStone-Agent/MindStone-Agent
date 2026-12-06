@@ -76,11 +76,13 @@ export async function classifyTurn(input: {
     const after = ledgerAt(input.rewind);
     if (levelRank(policy.order, after.level) < levelRank(policy.order, ledger.level)) {
       const afterOutcome = await preflightTurn({ ...base, ledger: after });
+      // Refused either way: the refusal names the conversation's level as it is.
+      if (afterOutcome.outcome === "refuse") return { loaded, ledger, fullLedger: ledger, outcome, history: input.history, actor: input.actor, rewindRequired: false };
       // The same model either way (a route to the same target): no need to depend on the rewind.
-      if (outcome.outcome === "route" && afterOutcome.outcome !== "refuse" && afterOutcome.model === outcome.model) {
+      if (outcome.outcome === "route" && afterOutcome.model === outcome.model) {
         return { loaded, ledger, fullLedger: ledger, outcome, history: input.history, actor: input.actor, rewindRequired: false };
       }
-      return { loaded, ledger: after, fullLedger: ledger, outcome: afterOutcome, history: input.history, actor: input.actor, rewindRequired: afterOutcome.outcome !== "refuse" };
+      return { loaded, ledger: after, fullLedger: ledger, outcome: afterOutcome, history: input.history, actor: input.actor, rewindRequired: true };
     }
   }
   return { loaded, ledger, fullLedger: ledger, outcome, history: input.history, actor: input.actor, rewindRequired: false };

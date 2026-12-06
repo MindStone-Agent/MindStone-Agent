@@ -76,6 +76,8 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   const invalid = classificationPolicyFor(config({ enabled: true, defaultLevel: "nope" }));
   ok(invalid.enabled && invalid.invalid?.errors.length > 0, "on with a block that doesn't validate: marked invalid");
   eq(classificationPolicyFor(config({ enabled: false, defaultLevel: "nope" })).enabled, false, "off and invalid: off");
+  // While on but invalid, every turn is refused and what is stored meanwhile is labelled at the top level.
+  eq(labelEntry(invalid.policy, { text: "plain words" }).level, "restricted", "on but invalid: entries are labelled at the top level, so fixing the config lets nothing out lower");
   // A ticket preflight minted is good under the same policy object, and only that one: off too.
   for (const loaded of [off, a]) {
     const ledger = buildTurnLedger({ policy: loaded.policy, history: "transcript", entries: [entry("user", "hello")] });

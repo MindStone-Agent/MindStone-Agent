@@ -48,7 +48,7 @@ PR 2 settles these:
   session. Any other conversation gets `409`: the user starts a new one. Rotation applies only while
   classification is on.
 - **An `enabled: true` block that doesn't validate refuses every turn** until it is fixed (the doctor
-  fails it too). Off and invalid changes nothing.
+  fails it too), and entries stored meanwhile are labelled at the top level. Off and invalid changes nothing.
 - **CLI chat's handoff session check applies only with classification on**, so an install without
   the block is unchanged; the gateway has always checked.
 - **One turn at a time per conversation** decides and records its level (an in-process lock in the

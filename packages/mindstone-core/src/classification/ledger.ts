@@ -34,6 +34,16 @@ const OFF_POLICY = (() => {
   return resolved.policy;
 })();
 const OFF: LoadedClassificationPolicy = Object.freeze({ policy: OFF_POLICY, enabled: false });
+/**
+ * The policy entries are labelled with while an `enabled: true` block doesn't validate: every turn is
+ * refused then, and whatever is stored meanwhile is labelled at the top level (an id a later level set
+ * doesn't hold also counts as its top), so fixing the config never lets it out at a lower level.
+ */
+const INVALID_LABEL_POLICY = (() => {
+  const resolved = resolveClassificationPolicy({ enabled: true, defaultLevel: OFF_POLICY.order.top });
+  if (!resolved.ok) throw new Error("the invalid-config label policy doesn't validate");
+  return resolved.policy;
+})();
 const LOADED = new WeakMap<object, LoadedClassificationPolicy>();
 
 /**
@@ -53,7 +63,7 @@ export function classificationPolicyFor(config: MindStoneConfig | undefined): Lo
   if (resolved.ok) loaded = resolved.policy.enabled ? Object.freeze({ policy: resolved.policy, enabled: true }) : Object.freeze({ policy: resolved.policy, enabled: false });
   // An admin turned it on with a block that doesn't validate: nothing is sent until it's fixed (doctor
   // fails it too). A block that is off and invalid changes nothing.
-  else loaded = askedOn ? Object.freeze({ policy: OFF_POLICY, enabled: true, invalid: Object.freeze({ errors: Object.freeze([...resolved.errors]) }) }) : OFF;
+  else loaded = askedOn ? Object.freeze({ policy: INVALID_LABEL_POLICY, enabled: true, invalid: Object.freeze({ errors: Object.freeze([...resolved.errors]) }) }) : OFF;
   LOADED.set(config, loaded);
   return loaded;
 }
