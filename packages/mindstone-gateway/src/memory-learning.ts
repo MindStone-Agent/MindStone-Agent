@@ -89,6 +89,8 @@ export type LearningDeps = {
   appendEvent: (input: { sessionKey: string; agentId: string; runId: string; source?: TranscriptEntry["source"]; text: string; metadata: Record<string, unknown> }) => void;
   /** Indexes memory files just written (the one indexing entry point). */
   indexWritten: (config: MindStoneConfig | undefined) => void;
+  /** The config as it is when the decision runs (the gateway's loader); absent: the turn's. */
+  liveConfig?: () => MindStoneConfig | undefined;
   now?: () => number;
 };
 
@@ -169,7 +171,11 @@ export class MemoryLearningQueue {
     this.#tail = this.#tail
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
-        await this.#learn(turn, settings.decisionModel!, settings.writerModel);
+        // Settings as they are now, not when the turn was queued: learning turned off since means no call.
+        const config = this.#deps.liveConfig ? this.#deps.liveConfig() : turn.config;
+        const live = memoryLearningSettings(config);
+        if (!live.on || !live.decisionModel) return;
+        await this.#learn({ ...turn, config }, live.decisionModel, live.writerModel);
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] learning from a turn failed: ${error instanceof Error ? error.message : String(error)}`);

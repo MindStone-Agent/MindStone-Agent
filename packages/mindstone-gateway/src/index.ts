@@ -34,10 +34,12 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
+import { WorkingNoteMaintainer } from "./working-note.js";
+import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { checkForUpdates, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
@@ -193,6 +195,14 @@ import {
   restoreLearnedMemory,
   isLearnedMemoryFileId,
   LEARNED_LIST_MAX_LIMIT,
+  addWorkingNotePending,
+  isWorkingNoteSessionKey,
+  peekWorkingNote,
+  readWorkingNote,
+  renderWorkingNote,
+  retractWorkingNoteSources,
+  workingNoteSettings,
+  workingNoteUpdateDue,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
@@ -1588,7 +1598,41 @@ const memoryLearning = new MemoryLearningQueue({
     appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
   },
   indexWritten: (config) => indexMemoryNow(config),
+  // The config as it is now: learning turned off since the turn was queued makes no call.
+  liveConfig: () => loadGatewayConfig().config,
 });
+
+/**
+ * The working note (#317 phase 2, PR 2; working-note.ts): one maintainer for the gateway, a sibling of
+ * the learning queue with the same timeouts and backoff, called by exact name.
+ */
+const workingNoteMaintainer = new WorkingNoteMaintainer({
+  call: async (input) => {
+    const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+    return new PiMindStoneProvider({ agentDir }).completeExact(input);
+  },
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  readEntries: (sessionKey) => readTranscriptEntries(sessionKey),
+  // The config as it is now: a note or learning turned off since the turn queued its update makes no call.
+  liveConfig: () => loadGatewayConfig().config,
+});
+
+/**
+ * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
+ * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
+ */
+function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
+  if (!eligible || !workingNoteSettings(config).on) return undefined;
+  try {
+    const text = renderWorkingNote(readWorkingNote(sessionKey));
+    return text ? { promptText: text } : undefined;
+  } catch (error) {
+    console.warn(`[mindstone] the working note was left out of this turn: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
 
 /**
  * After a switch of embedding model, a turn's index update is followed by a
@@ -2512,6 +2556,8 @@ async function runConfiguredRouteUncounted(input: {
       : undefined;
     // The memory tools (#120): an owner's own unscoped turn only (memory-tools.ts). A delegated child
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
+    // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
+    const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
@@ -2575,6 +2621,8 @@ async function runConfiguredRouteUncounted(input: {
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
         skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // The conversation's working note (#201), after the stable prefix and before recall.
+        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : input.metadata,
@@ -2847,12 +2895,60 @@ async function runConfiguredRouteUncounted(input: {
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
-    if (memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild })) {
+    if (ownerLearningTurn) {
       const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
       const signals = learningTurnSignals(route.result.raw);
       // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
       // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
-      if (userEntry && learningSourceAllowed(userEntry.source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry)) {
+      const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
+      const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
+      // The working note (#201): the same gate decides which owner messages it may read. Fails open.
+      if (workingNoteSettings(input.config).on) {
+        try {
+          // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
+          // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
+          // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
+          // The edited message itself is read like any other (learning still skips it).
+          let movedToThisTurn = false;
+          if (signals.rewound && userEntry) {
+            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+            const droppedIds = change.retracted;
+            if (droppedIds.length || change.moved) {
+              const retracted = retractWorkingNoteSources(input.sessionKey, change);
+              // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
+              movedToThisTurn = retracted.movedSources > 0;
+              if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
+                appendTranscriptEntry({
+                  sessionKey: input.sessionKey,
+                  agentId: input.agentId,
+                  role: "event",
+                  text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
+                  runId: run.id,
+                  source,
+                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+                });
+              }
+            }
+          }
+          let noteState: ReturnType<typeof readWorkingNote>;
+          // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
+          if (ownerWordsOnly && userEntry && !movedToThisTurn) {
+            const added = addWorkingNotePending(input.sessionKey, userEntry.id);
+            noteState = added.state;
+            if (added.dropped) console.warn(`[mindstone] the working note's queue passed its ceiling: ${added.dropped} unread owner message(s) dropped (they stay recallable)`);
+          } else {
+            noteState = readWorkingNote(input.sessionKey);
+          }
+          const due = workingNoteUpdateDue({
+            pending: noteState.pending,
+            prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
+          });
+          if (due) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
+        } catch (error) {
+          console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (userEntry && trustedOwnerMessage) {
         memoryLearning.enqueue({
           config: input.config,
           sessionKey: input.sessionKey,
@@ -3341,6 +3437,35 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const page = listLearnedMemories({ config: gateConfig.config, paths, limit, before });
     sendJson(res, 200, { ok: true, items: page.items, ...(page.next ? { next: page.next } : {}) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
+    // The working note of one conversation (#317 phase 2, PR 2; #201), by its session key: the items
+    // with their citations, and how many owner messages wait for the next update.
+    const sessionKey = url.searchParams.get("sessionKey");
+    if (!isWorkingNoteSessionKey(sessionKey)) {
+      sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
+      return;
+    }
+    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside).
+    let peek: ReturnType<typeof peekWorkingNote>;
+    try {
+      peek = peekWorkingNote(sessionKey, paths);
+    } catch {
+      sendJson(res, 503, { ok: false, error: "the working note could not be read" });
+      return;
+    }
+    const state = peek.state;
+    sendJson(res, 200, {
+      ok: true,
+      sessionKey,
+      exists: peek.exists,
+      ...(peek.corrupt ? { corrupt: true } : {}),
+      enabled: workingNoteSettings(gateConfig.config).on,
+      items: state.items,
+      pending: state.pending.length,
+      ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
+    });
     return;
   }
   // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for
@@ -7915,7 +8040,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
+    const storedPath = conversationPaths ? readConversationPath(conversationPaths, sessionKey) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(storedPath, pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.
@@ -7927,6 +8053,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           },
           keptUserHashes: takenBack.kept,
           userHashes: takenBack.dropped,
+          ...(takenBack.droppedEntryIds ? { userEntryIds: takenBack.droppedEntryIds } : {}),
           onRewound: (droppedUserTurns) => {
             console.info(`[mindstone] [chat] conversation taken back ${droppedUserTurns} turn(s) before this one (a regenerated reply or an edited message)`);
             try {
@@ -7956,7 +8083,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (!conversationPaths || !pathHistory || !pathNewTurn) return;
       if (takenBack && !turnInSession) return;
       try {
-        writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
+        // The new turn's user messages carry the transcript ids just stored (#201), so a later rewind names them exactly.
+        const newTurnUserIds = messages.slice(newTurnStart).flatMap((message, offset) => {
+          const role = (records[newTurnStart + offset] ?? {}).role;
+          if (role === "system" || role === "developer") return [];
+          return role === "user" || role === undefined ? [turnEntries[offset]?.id] : [];
+        });
+        writeConversationPath(conversationPaths, sessionKey, [...pathWithEntryIds(storedPath, pathHistory, pathNewTurn, newTurnUserIds), { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {
         console.warn(`[mindstone] [chat] the conversation's path could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
       }

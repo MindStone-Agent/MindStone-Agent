@@ -511,6 +511,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // leaves it on (absent means on); turning it back on from false needs the permission, like setting
   // a decision model.
   { pattern: "memory.learning.enabled", value: autoRecallOffOrUnchanged },
+  // The working note (#201), the same way: off is free, a change that leaves it on is free, back on
+  // from false needs the permission (it sends the owner's messages to the background models).
+  { pattern: "memory.workingNote.enabled", value: autoRecallOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

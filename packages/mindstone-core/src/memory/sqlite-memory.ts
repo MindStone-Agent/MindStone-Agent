@@ -864,6 +864,8 @@ const BOOKKEEPING_EVENTS = new Set([
   // Learning from the turn (#317 phase 2): the decision's record is about the turn, not said in it;
   // a learned memory is recalled from its own file.
   "memory_decision",
+  // The working note's update record (#201): ops, item ids and models, about the conversation, not said in it.
+  "working_note_update",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */

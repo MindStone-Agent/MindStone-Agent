@@ -16,6 +16,7 @@
 #   U7. The settings' admin categories: the models and the switch are free; a bad value is not.
 #   U8. The undo entry point removes a removed file's source from the index (by its id), and nothing else.
 #   U9. A tenant query whose words match many learned rows still gets its own record (the SQL filter).
+#   U13. The decision checks the live config: learning turned off since the turn was queued makes no call.
 #   Gateway (token auth, pi-session, a stub with chat, decider and decider2 models):
 #   G1. keep fact: one structured decision call, then the writer (the chat model by default); a file
 #       with full provenance, the key masked (in the file and in what the decision was sent); a
@@ -334,6 +335,26 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   failNext = true; clock += 30_000; q.enqueue(turn(4)); await q.idle();
   clock += 60_000; q.enqueue(turn(5)); await q.idle();
   if (timeouts.join() !== "120000,60000,120000,60000,120000") bad.push("U12 cold, warm, cold after 5 idle minutes, warm, then cold after a failure: " + timeouts.join());
+  if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
+}
+
+// U13. The decision checks the live config: learning turned off since the turn was queued makes no call.
+{
+  const root = tmp("u13");
+  const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+  process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
+  let live = { routing: { backgroundDecisionModel: "stub/d" }, memory: { learning: { enabled: false } } };
+  const calls13 = [];
+  const q = new MemoryLearningQueue({
+    call: async (req) => { calls13.push(req); return { text: JSON.stringify({ keep: "none", importance: 0, source_message_ids: [], used_memory_ids: [], helped: null }), model: req.model }; },
+    appendEvent: () => {}, indexWritten: () => {}, liveConfig: () => live,
+  });
+  const turn13 = { config: { routing: { backgroundDecisionModel: "stub/d" } }, sessionKey: "s", agentId: "default", runId: "r13", userEntry: { id: "u13", role: "user", text: "hi" }, assistantEntry: { id: "a13", role: "assistant", text: "hello" }, recalledMemoryIds: [] };
+  q.enqueue(turn13); await q.idle();
+  if (calls13.length) bad.push("U13 a decision ran although learning was off in the live config");
+  live = { routing: { backgroundDecisionModel: "stub/d" } };
+  q.enqueue(turn13); await q.idle();
+  if (calls13.length !== 1) bad.push("U13 control: with learning on in the live config, one decision call: " + calls13.length);
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
 }
 
