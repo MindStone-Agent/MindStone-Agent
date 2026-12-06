@@ -834,6 +834,7 @@ function recordScope(value: unknown): Record<string, string> | undefined {
 /** Runtime bookkeeping events left out of the recall index (#106). */
 const BOOKKEEPING_EVENTS = new Set([
   "memory_recall_injected",
+  "memory_recall_check",
   "memory_invariants_injected",
   "memory_index_injected",
   "identity_formation_prompted",

@@ -41,10 +41,30 @@ export type DecideInput = {
   target: DecisionModelTarget;
   definition: DecisionDefinition;
   state: Record<string, unknown>;
-  timeoutMs: number;
+  /** How long the run may take, from when it starts (after validation). */
+  timeoutMs?: number;
+  /**
+   * An absolute cut-off (ms since the epoch) in place of timeoutMs, for a caller on the reply path (the recall
+   * check): a request still running is cut off at it, and a failure caused by it (the caller's own budget) does not
+   * make the model validate again. With it set, a model not validated is never probed here: the probe starts in
+   * the background (warm) and the call fails with DecisionModelNotValidatedError, which counts against nothing.
+   */
+  deadline?: number;
+  /** With `deadline`: epoch ms after which no request (or retry) starts, the caller's budget. Defaults to `deadline`. */
+  startBy?: number;
+  /** Called just before each HTTP request is sent (a caller counting what was really sent). */
+  onSend?: () => void;
 };
 
 export type DecideResult = DecisionRun & { model: string };
+
+/** A reply-path call found the model not validated: its probe was started in the background; nothing was sent. */
+export class DecisionModelNotValidatedError extends Error {
+  constructor(name: string) {
+    super(`the decision model ${name} is not validated yet; its probe runs in the background`);
+    this.name = "DecisionModelNotValidatedError";
+  }
+}
 
 /** What the queues call for a decision. Throws DecisionModelRefusedError, DecisionError or another error. */
 export type DecisionCall = (input: DecideInput) => Promise<DecideResult>;
@@ -133,25 +153,56 @@ export class DecisionModelGate {
     throw new Error(`the decision model ${target.name} did not answer the probe: ${probe.error}`);
   }
 
+  /**
+   * Starts the model's validation (the probe, shared with any already in flight) without waiting for it: the
+   * recall check (#317 PR C) runs on the reply path and can't wait up to 120 s for a cold probe, so a turn that
+   * finds the model not yet validated asks nothing, and a later turn finds it validated. Never throws.
+   */
+  warm(target: DecisionModelTarget): void {
+    this.#validate(target).catch(() => undefined);
+  }
+
   /** Validates the model (once, until a failure), then runs the Definition. Usage is counted per request under the caller's purpose. */
   decide: DecisionCall = async (input) => {
     // Data classification (#324 PR 3): the decision model reads the owner's messages, so it is checked
     // like any model call against the scope the job runs in (the probe below sends fixed text only).
     checkClassifiedModelCall(input.target.name);
-    await this.#validate(input.target);
+    if (input.deadline !== undefined) {
+      // On the reply path: never wait for a probe (up to 120 s cold). A held refusal is still a refusal.
+      const held = this.refusal(input.target);
+      if (held) throw new DecisionModelRefusedError(held.reason, held.fix);
+      if (!this.validated(input.target)) {
+        this.warm(input.target);
+        throw new DecisionModelNotValidatedError(input.target.name);
+      }
+    } else {
+      await this.#validate(input.target);
+    }
+    const startBy = input.startBy ?? input.deadline;
+    if (startBy !== undefined && this.#now() >= startBy) {
+      // The caller's budget ended: nothing is sent, and nothing is held against the model.
+      throw new DecisionError("backend_error", "the caller's start-by time passed before the request could start");
+    }
+    const timeoutMs = input.deadline !== undefined ? input.deadline - this.#now() : input.timeoutMs ?? DECISION_PROBE_TIMEOUT_MS;
     try {
       const run = await runDecision({
         definition: input.definition,
         state: input.state,
         model: input.target.model,
         baseUrl: input.target.baseUrl,
-        timeoutMs: input.timeoutMs,
+        timeoutMs,
+        ...(startBy !== undefined ? { startBy } : {}),
+        ...(input.onSend ? { onSend: input.onSend } : {}),
         ...(this.#options.fetchImpl ? { fetchImpl: this.#options.fetchImpl } : {}),
         ...(this.#options.now ? { now: this.#options.now } : {}),
         onAttempt: (attempt) => this.#recordAttempt(input.target, attempt, "memory_decision"),
       });
       return { ...run, model: input.target.name };
     } catch (error) {
+      // A request the caller's own budget stopped (cut off at the deadline, or not started after start-by) says nothing
+      // about the model: it stays validated. Any other failure (a server error, a malformed answer) does.
+      const callerStopped = input.deadline !== undefined && (this.#now() >= input.deadline || (startBy !== undefined && this.#now() >= startBy && error instanceof DecisionError && /start-by/.test(error.message)));
+      if (callerStopped && !(error instanceof DecisionError && error.kind === "no_systemone")) throw error;
       this.invalidate(input.target);
       if (error instanceof DecisionError && error.kind === "no_systemone") {
         // The server has no /v1/systemone: held as refused, like the probe's verdict.

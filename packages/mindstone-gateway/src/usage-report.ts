@@ -43,6 +43,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   memory_writer: "Learning: writing memories",
   working_note_decision: "Working note: what to keep",
   working_note_writer: "Working note: writing it",
+  recall_relevance: "Recall check: is a memory relevant",
   vision_describe: "Image description",
   provider_test: "Provider test",
   skill_builder: "Skill Builder",

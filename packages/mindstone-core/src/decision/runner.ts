@@ -55,6 +55,10 @@ export type DecisionRunOptions = {
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   onAttempt?: (attempt: SystemOneAttempt) => void;
+  /** Called just before each HTTP attempt is sent. */
+  onSend?: () => void;
+  /** Epoch ms after which no request (or retry) starts. */
+  startBy?: number;
 };
 
 function wireQuestion(question: DecisionQuestion): SystemOneWireQuestion {
@@ -175,6 +179,8 @@ export async function runDecision(options: DecisionRunOptions): Promise<Decision
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       now,
       ...(options.sleep ? { sleep: options.sleep } : {}),
+      ...(options.onSend ? { onSend: options.onSend } : {}),
+      ...(options.startBy !== undefined ? { startBy: options.startBy } : {}),
       onAttempt: (attempt) => {
         requests += 1;
         options.onAttempt?.(attempt);

@@ -549,6 +549,11 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
   // or the key removed) needs the permission, like the working note.
   { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },
+  // The recall check (#317 PR C), the same way: opt-in and off when absent. Off is free; turning it on needs the
+  // permission (it sends the owner's messages and recalled memories to the decision model before each reply).
+  { pattern: "memory.recallCheck.enabled", value: optInOffOrUnchanged },
+  // How the recall check asks (#317 PR C): which Definition, not whether anything is sent, so it is free.
+  { pattern: "memory.recallCheck.framing", value: oneOf("direct", "useful", "two_question") },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

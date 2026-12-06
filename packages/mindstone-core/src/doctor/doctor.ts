@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage } from "../memory/index.js";
+import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
@@ -516,6 +516,21 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     } else {
       check(checks, "warn", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is not reachable: ${probe.error ?? "no answer"}${probe.fix ? ` (${probe.fix})` : ""}; turns are not learned from until it answers, ${calibration}, ${writer}${where}`);
     }
+  }
+
+  // The recall check (#317 PR C): off and why, refused (the fix), or on with its decision model, budget and calibration.
+  const recallCheck = recallCheckSettings(config, paths);
+  if (recallCheck.refused) {
+    check(checks, "warn", "memory.recallCheck", "The recall check is off: the decision model is refused", `decision model ${recallCheck.decisionModel} (${calibration}): ${recallCheck.refused.reason}. Recall is unfiltered until it is fixed. Fix: ${recallCheck.refused.fix}`);
+  } else if (!recallCheck.on) {
+    const needs = recallCheckOn(config) ? "" : "; it needs memory.recallCheck.enabled true (the advanced-settings permission in the admin API) and a decision model (routing.backgroundDecisionModel); no decision model has passed its probe set (scripts/probe-sets/recall-relevance.json) yet: nimble with the useful framing came closest, so use nimble if you turn it on";
+    check(checks, "info", "memory.recallCheck", "The recall check is off", `${recallCheck.reason ?? "off"}${needs}`);
+  } else {
+    const autoRecall = isAutoRecallEnabled(config) ? "" : "; memory.autoRecall is off, so there is nothing to check";
+    const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so recall is unfiltered until it is fixed` : "";
+    // Measured (2c52655): tev1 can't filter both safely and usefully; nimble with the useful framing came closest.
+    const tev1 = /tev1/i.test(recallCheck.decisionModel ?? "") ? "; measured on its probe set, tev1 can't filter both safely and usefully: nimble with the useful framing came closest" : "";
+    check(checks, autoRecall || refusedByProbe ? "warn" : "pass", "memory.recallCheck", "The recall check is on", `decision model ${recallCheck.decisionModel}, framing ${recallCheckFraming(config)}, ${calibration}; each auto-recalled memory is asked on its own, a certain no is left out, anything else is kept, within ${RECALL_CHECK_BUDGET_MS} ms a turn${autoRecall}${refusedByProbe}${tev1}`);
   }
 
   const routingMode = config?.routing?.mode ?? "placeholder";
