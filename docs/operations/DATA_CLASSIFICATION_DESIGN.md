@@ -70,6 +70,15 @@ PR 2 settles these:
   conversation at its level for good (the Console's "edit the message" helps only on `pi-session`).
 - **An auto-compact handoff is recorded at the level of every entry its tail can copy**, refused and
   taken-back messages included, never below the turn's level.
+- **Open items with an owner PR** (so they aren't lost):
+  - **A refused or edited-away message pins the conversation's level on the `pi` route** (the
+    transcript-built window still holds it). Owner: **PR 5**, which can leave refused entries out of
+    the window and give the `pi` route its own rewind of labels.
+  - **No context-window check when CLI chat routes** (and no Pi-registry check of the target; the
+    providers' last check still refuses a fallback to an uncleared model). Owner: **PR 3**, with the
+    ticketed entry points that CLI chat shares.
+  - **CLI chat's handoff session check applies only with classification on.** Owner: a small follow-up
+    PR right after this one makes it always on, with its own byte-for-byte note and test.
 - **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
   memory learning and the working note (M8) still call models without a check, and on the `pi` route
   the route note stays in the stored reply the model reads back next turn. A delegated child's task

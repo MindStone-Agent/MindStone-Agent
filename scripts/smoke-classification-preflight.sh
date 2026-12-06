@@ -176,7 +176,11 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   ok(classificationNoticeText(policy, refuse, "rest").includes("use a new session"), "REST refusal: a new session");
   ok(/Approvals for classified data aren't available yet, so for now it is refused/.test(classificationNoticeText(approvalLoaded.policy, approval, "console")), "the approval notice says it is refused until approvals land");
   ok(classificationNoticeText(policy, noFit, "console").includes("can take a conversation this long"), "the no-fit notice");
-  ok(classificationNoticeText(invalid.policy, { outcome: "refuse", why: "invalid_config", level: "restricted", reasons: [], requestedModel: "x", ruleId: "" }, "console").includes("mindstone doctor"), "the invalid-config notice");
+  const invalidText = classificationNoticeText(invalid.policy, { outcome: "refuse", why: "invalid_config", level: "restricted", reasons: [], requestedModel: "x", ruleId: "" }, "console");
+  ok(invalidText.startsWith("Not sent.") && invalidText.includes("an admin fixes the classification settings") && invalidText.includes("mindstone doctor"), "the invalid-config notice says an admin must fix the classification settings");
+  // The doctor fails it, naming the exact problem and the fix.
+  const invalidDoctor = core.classificationDoctorChecks({ raw: { enabled: true, defaultLevel: "nope" } }).find((check) => check.id === "classification.config");
+  ok(invalidDoctor.severity === "fail" && invalidDoctor.detail.includes("classification.defaultLevel must name a level") && invalidDoctor.detail.includes("Fix:") && invalidDoctor.detail.includes("classification.enabled to false"), "doctor: an invalid enabled block is an error with the exact problem and the fix");
   for (const text of [routeText, consoleText]) ok(!text.includes(TOKEN) && !text.includes("4111"), "a notice never quotes the content");
   eq(classifyTurn !== undefined, true, "classifyTurn exported");
   eq(classificationResponseField(route), { outcome: "route", level: "confidential", model: "local/small", requestedModel: "openai/gpt-5", reasons: ["payment_card"] }, "the API field");
@@ -783,6 +787,16 @@ if (JSON.stringify(first.metadata.classification) !== JSON.stringify({ level: "p
 if (!parsed.responses[2].body.entry.text.startsWith("Mock: token ghp_")) { console.error("off: a credential message is no longer answered as before"); process.exit(1); }
 console.log(`no classification block, enabled: false and a full block that is off: byte-for-byte the same output (${parsed.responses.length} turns over /chat/send, /chat/inject, /v1/chat/completions and /v1/responses; ${Object.keys(parsed.transcripts).length} transcripts; the data folder)`);
 JS
+
+# Mock mode, on but invalid: every turn is refused, and the notice says an admin must fix the settings.
+run_mock_gateway "invalid" '{"enabled": true, "defaultLevel": "nope"}'
+URL="http://127.0.0.1:${MOCK_PORT}" node --input-type=module <<'JS' || fail "invalid config refuses"
+const r = await fetch(process.env.URL + "/chat/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sessionKey: "agent:default:inv", text: "hello" }) });
+const body = await r.json();
+if (body.classification?.outcome !== "refuse" || body.entry?.role !== "event" || !body.entry.text.includes("an admin fixes the classification settings")) { console.error(`FAIL invalid config: ${JSON.stringify(body).slice(0, 400)}`); process.exit(1); }
+console.log("invalid enabled config: refused with the admin-fix notice (1)");
+JS
+stop_mock_gateway
 
 # Mock mode, on: the window is built from the transcript, so entry labels hold the conversation.
 run_mock_gateway "on" '{"enabled": true, "models": {"clearance": [{"match": "local/big", "level": "restricted"}, {"match": "*", "level": "internal"}]}, "outcomes": {"confidential": {"uncleared": "route", "routeTo": "local/big"}, "restricted": {"uncleared": "refuse"}}}'

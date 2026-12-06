@@ -38,8 +38,8 @@ export function classificationDoctorChecks(input: ClassificationDoctorInput): Mi
     checks.push({
       id: "classification.config",
       severity: meantOn ? "fail" : "warn",
-      title: meantOn ? "Classification config is invalid" : "Classification config is invalid (classification is off)",
-      detail: resolved.errors.join("; "),
+      title: meantOn ? "Classification config is invalid: every chat turn is refused until it is fixed" : "Classification config is invalid (classification is off)",
+      detail: `${resolved.errors.join("; ")}. Fix: correct these settings in the classification block of config.json${meantOn ? ", or set classification.enabled to false to turn classification off" : ""}, then run mindstone doctor again`,
     });
   }
   if (resolved.warnings.length > 0) {

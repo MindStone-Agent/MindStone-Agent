@@ -342,7 +342,7 @@ export function classificationNoticeText(policy: ClassificationPolicy, outcome: 
   const what = holds ? `This contains ${holds} (${name})` : `This conversation holds ${name} data`;
   switch (outcome.why) {
     case "invalid_config":
-      return "Not sent. Data classification is on, but its settings don't validate, so no model is asked until an admin fixes them (`mindstone doctor` says what is wrong).";
+      return "Not sent. Data classification is turned on but its settings are invalid, so no message is sent to any model until an admin fixes the classification settings (`mindstone doctor` shows what is wrong and how to fix it).";
     case "approval_pending":
       return `Not sent. ${what}, and sending ${name} data to ${outcome.requestedModel} needs an admin's approval. Approvals for classified data aren't available yet, so for now it is refused. ${WAY_OUT[surface]}`;
     case "no_fit":

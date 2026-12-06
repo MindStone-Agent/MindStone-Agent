@@ -72,6 +72,7 @@ a handoff is recorded at the level of its whole tail|packages/mindstone-core/src
 an unreadable raise makes the sidecar unreadable|packages/mindstone-core/src/classification/sidecar.ts|    if (raises.length !== parsed.raises.length) return undefined;|    void raises;
 entries stored while the config is invalid are labelled at the top|packages/mindstone-core/src/classification/ledger.ts|  else loaded = askedOn ? Object.freeze({ policy: INVALID_LABEL_POLICY,|  else loaded = askedOn ? Object.freeze({ policy: OFF_POLICY,
 a stopped reply is labelled at its turn's level|packages/mindstone-gateway/src/index.ts|          decidedTurn = decided;|          void decided;
+the invalid-config notice tells the user an admin must fix the settings|packages/mindstone-core/src/classification/ledger.ts|no message is sent to any model until an admin fixes the classification settings|no message is sent to any model for now
 a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
 EOF
 
@@ -109,7 +110,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 28 ]]; then echo "only ${total} mutants were read; expected 28"; exit 1; fi
+if [[ "${total}" -lt 29 ]]; then echo "only ${total} mutants were read; expected 29"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"
