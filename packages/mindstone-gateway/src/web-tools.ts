@@ -261,7 +261,8 @@ function endsName(lower: string, at: number): boolean {
 /**
  * A page's readable text: scripts, styles and markup gone, blocks on their own lines, entities decoded.
  * One pass, in time linear in the page (a page is the web's to write: no input may cost more than reading
- * it a few times). Only an unclosed comment ends the text early. Every search moves forward; a closing tag searched for and not found is remembered as
+ * it a few times). It isn't a full HTML parser: an unclosed comment, or a tag with no ">" before the end,
+ * ends the text; a comment ends only at "-->"; a tag ends at its first ">". Every search moves forward; a closing tag searched for and not found is remembered as
  * absent from there on, so it is never searched for again.
  */
 export function htmlToText(html: string): { title: string; text: string } {
