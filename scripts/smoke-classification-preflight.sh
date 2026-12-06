@@ -285,7 +285,8 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   const provider = { id: "fake", async completeChat(request) { calls.push(request); return { role: "assistant", text: "fine", model: request.model }; } };
   const turn = (sessionKey, message, cfg) => runMindStoneChatTurn({ agentId: "default", sessionKey, message, config: cfg, provider, model: { id: "openai/gpt-5", provider: "fake", contextWindowTokens: 128000 } });
   const off = await turn("agent:default:cli-off", "hello", { routing: { mode: "mock" } });
-  ok(off.handoffReplay !== undefined, "off: core replays the current handoff into any owner turn, as before");
+  eq(off.handoffReplay, undefined, "off too: core replays a handoff only into the session that wrote it (as the gateway does)");
+  ok(!JSON.stringify(calls.at(-1).messages).includes("a tail line from the other session"), "off: the model wasn't sent another session's tail");
   eq(off.classification, undefined, "off: no classification on the result");
   eq("classification" in off.userEntry || "classification" in off.assistantEntry, false, "off: entries carry no label");
   const onCfg = { routing: { mode: "mock" }, classification: on };
@@ -683,6 +684,7 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
     a = await turn("c-pi-unknown", [U(`pi route ${TOKEN}`)], { body: { model: "stub/m9" } });
     same(stubCalls().length, before + 1, "pi route: an unknown model's fallback to the default gets nothing");
     check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1"), `pi route: refused naming the model it would have reached: ${a.reply}`);
+    same(events().filter((event) => event.outcome === "refuse").at(-1).ruleId, "model_check", "pi route: stopped by the provider's last check (the runtime's guard is the next line)");
   } finally {
     fs.writeFileSync(file, original);
   }

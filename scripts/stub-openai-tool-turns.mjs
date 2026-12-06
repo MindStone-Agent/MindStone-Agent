@@ -2,6 +2,8 @@
 // check what a connector posts when a turn has text between tool calls.
 // Serves GET /v1/models and POST /v1/chat/completions (SSE and JSON).
 // Prints {"port": N} on stdout once listening; keeps running until killed.
+// Also serves the decision routes (/v1/systemone, /api/show, /api/tags; scripts/stub-systemone.mjs) for a
+// "tev1..." decision model: every yes/no is no (so learning keeps nothing) and the probe answers.
 //
 // The reply depends on the latest user message and on how many tool results
 // follow it:
@@ -11,6 +13,7 @@
 //   Q-HANG      : waits STUB_OPENAI_HANG_MS (default 8000) before answering "LATE-ANSWER"
 //   Q-SLOW      : waits STUB_OPENAI_SLOW_MS (default 5000) before answering "SLOW-ANSWER"
 //   Q-EMPTY     : an empty answer, no tool calls (a turn with no text at all)
+//   Q-UNAVAILABLE: HTTP 503 (an error a client would retry)
 //   Q-ECHO      : "ECHO-SENTINEL as you asked" (a plain turn that echoes what it was asked to)
 //   Q-TOOLREPLY : "TOOLREPLY-SENTINEL done" (a reply written by a turn with tools)
 //   Delegation (#177): a parent trigger P-* calls the delegate tool, then answers "<trigger>-DONE";
@@ -23,6 +26,9 @@
 //   Q-NETWORK-WILD asks for a wildcard (never proposed); Q-NETWORK-NPM asks for registry.npmjs.org
 //   Memory tools (#120): "M-CALL <tool> <json arguments>" calls that tool with those arguments, then answers
 //   "M-CALL-DONE" (a turn without the tool gets Pi's tool error back, and answers the same)
+//   Tool-use eval (#342): "M-MULTI <json list of {name, arguments}>" calls all of those tools in one
+//   message, then answers "M-CALL-DONE"; "M-SILENT <tool> <json arguments>" calls that tool, then answers
+//   with no text at all
 //   Usage (#323): Q-USAGE-CACHED answers "USAGE-CACHED-OK" with usage that has 40 cached prompt tokens and
 //   12 reasoning tokens (prompt 100, completion 30); Q-USAGE-NONE answers "USAGE-NONE-OK" with no usage
 //   at all, so the gateway estimates the counts.
@@ -31,6 +37,7 @@
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { handleOllamaDecisionRoutes, defaultAnswer, learningNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_OPENAI_RECORD;
 // Comma-separated strings; the record says which ones each request carried anywhere.
@@ -58,6 +65,16 @@ function plan(messages) {
   const toolResults = messages.slice(lastUser + 1).filter((message) => message?.role === "tool").length;
   const call = (n) => ({ id: `call_${n}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: "README.md" }) } });
   const delegateCall = (n, agent, task) => ({ id: `call_d${n}`, type: "function", function: { name: "delegate", arguments: JSON.stringify({ agent, task }) } });
+  const multiCall = /^M-MULTI (\[[\s\S]*\])$/.exec(userText.trim());
+  if (multiCall) {
+    if (toolResults === 0) return { content: "", toolCalls: JSON.parse(multiCall[1]).map((call, n) => ({ id: `call_mm${n + 1}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) } })) };
+    return { content: "M-CALL-DONE" };
+  }
+  const silentCall = /^M-SILENT (\S+) (\{[\s\S]*\})$/.exec(userText.trim());
+  if (silentCall) {
+    if (toolResults === 0) return { content: "", toolCalls: [{ id: "call_s1", type: "function", function: { name: silentCall[1], arguments: silentCall[2] } }] };
+    return { content: "" };
+  }
   const memoryCall = /^M-CALL (\S+) (\{[\s\S]*\})$/.exec(userText.trim());
   if (memoryCall) {
     if (toolResults === 0) return { content: "", toolCalls: [{ id: "call_m1", type: "function", function: { name: memoryCall[1], arguments: memoryCall[2] } }] };
@@ -94,6 +111,7 @@ function plan(messages) {
   if (userText.includes("Q-NETWORK-NPM")) return { content: "NETWORK-NPM-ASKED\n```mindstone-network-proposal\n{\"domain\":\"registry.npmjs.org\",\"reason\":\"npm packages\"}\n```" };
   if (userText.includes("Q-NETWORK-WILD")) return { content: "NETWORK-WILD-ASKED\n```mindstone-network-proposal\n{\"domain\":\"*.pythonhosted.org\",\"reason\":\"package files\"}\n```" };
   if (userText.includes("Q-NETWORK")) return { content: "NETWORK-ASKED I need PyPI to install the packages.\n```mindstone-network-proposal\n{\"domain\":\"PyPI.org.\",\"reason\":\"install the report's packages\"}\n```" };
+  if (userText.includes("Q-UNAVAILABLE")) return { error: 503 };
   if (userText.includes("Q-EMPTY")) return { content: "" };
   if (userText.includes("Q-ECHO")) return { content: "ECHO-SENTINEL as you asked" };
   if (userText.includes("Q-TOOLREPLY")) return { content: "TOOLREPLY-SENTINEL done" };
@@ -124,11 +142,15 @@ function embed(text) {
 }
 
 const server = createServer((req, res) => {
-  let body = "";
+  const chunks = [];
   req.on("data", (chunk) => {
-    body += chunk;
+    chunks.push(chunk);
   });
   req.on("end", () => {
+    // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString("utf-8");
+    if (handleOllamaDecisionRoutes(req, raw, res, { needs: learningNeeds, answer: (ctx) => (ctx.question.type === "noul" ? { noul: 0.05 } : defaultAnswer(ctx)) })) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));

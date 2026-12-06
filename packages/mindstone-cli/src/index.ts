@@ -9,6 +9,8 @@ import { piLoginInteraction, type PiLoginInteraction } from "./pi-login.js";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import {
+  classificationPiResourceOverrides,
+  classificationPolicyFor,
   ApprovalStore,
   approveProposedAction,
   checkApprovable,
@@ -95,6 +97,8 @@ import {
   type MindStonePrompter,
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
+  ollamaDecisionSetupOptions,
+  DECISION_PROBE_TIMEOUT_MS,
 } from "@mindstone-agent/core";
 import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
@@ -544,6 +548,8 @@ function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["con
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       builtinTools: config?.routing?.pi?.builtinTools,
       trustProjectResources: config?.routing?.pi?.trustProjectResources,
     });
@@ -579,6 +585,8 @@ function resolveChatRunner(config: ReturnType<typeof loadMindStoneConfig>["confi
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
+    // Data classification on (#324 PR 3): no discovered extensions or context files.
+    ...classificationPiResourceOverrides(classificationPolicyFor(config)),
     builtinTools: config?.routing?.pi?.builtinTools,
     trustProjectResources: config?.routing?.pi?.trustProjectResources,
   });
@@ -2264,8 +2272,8 @@ async function main(): Promise<void> {
     const embeddingProbe = loaded.config?.memory?.embeddingProvider
       ? await probeMemoryEmbeddingProvider(loaded.config)
       : undefined;
-    // The background decision model (#317 phase 2): the Console's provider Test, against exactly that model.
-    const learningProbe = await probeLearningDecisionModel(loaded.config, { agentDir: loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir, timeoutMs: 15_000 });
+    // The background decision model (#317 phase 2): the decision probe, with its full 120 s (a cold load is slow).
+    const learningProbe = await probeLearningDecisionModel(loaded.config, { agentDir: loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir, timeoutMs: DECISION_PROBE_TIMEOUT_MS });
     const report = getMindStoneDoctorReport({
       providerDiscovery: {
         providerCount: discovery.providers.length,
@@ -2285,6 +2293,7 @@ async function main(): Promise<void> {
     const discovery = await discoverPiModels();
     if (command === "onboard") {
       await runMindStoneOnboardingWizard(prompter, {
+        ...(await ollamaDecisionSetupOptions()),
         showHeader: false,
         availableModels: discovery.models,
         availableProviders: discovery.providers,
@@ -2293,6 +2302,7 @@ async function main(): Promise<void> {
       });
     } else {
       await runMindStoneConfigWizard(prompter, {
+        ...(await ollamaDecisionSetupOptions()),
         configPath: optionValue(process.argv, "--config"),
         sections: parseConfigWizardSections(process.argv),
         dryRun: hasOption(process.argv, "--dry-run"),

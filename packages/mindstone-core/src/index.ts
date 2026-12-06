@@ -29,4 +29,6 @@ export * from "./doctor/index.js";
 export * from "./lifecycle/index.js";
 export * from "./mcp/index.js";
 export * from "./usage/index.js";
+export * from "./tools/web-config.js";
+export * from "./decision/index.js";
 export * from "./classification/index.js";

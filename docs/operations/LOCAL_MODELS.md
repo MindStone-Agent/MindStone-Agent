@@ -40,6 +40,8 @@ The wizard:
 If the endpoint is down, you can still register it with a manually entered model id —
 it just needs to be running by chat time.
 
+**Saving what the owner says (#342 PR B).** How well the agent saves depends on the configured chat model. On the 44-case agent-saves set, deepseek-v4.1-flash scored 95.5% and gemma4:26b 75% (it missed some saves outright), so weaker local models may miss saves. Check yours with `npm run eval:tool-use -- --base-url <url> --model <model> --set scripts/eval-sets/agent-saves.json`.
+
 ## Ollama Cloud setup
 
 During onboarding choose **"Use Ollama Cloud"**, or the **"Ollama Cloud"** entry in the
@@ -154,3 +156,40 @@ npm run smoke:onboard-model-setup  # onboarding lanes incl. local lane against a
 npm run smoke:local-route          # fresh runtime -> wizard-equivalent registration -> real chat turn
                                    # through pi-session against a local OpenAI-compatible endpoint
 ```
+
+## Decision models (tev1, nimble)
+
+Learning from conversations and the working note (#317) need a **decision model**: a model that answers
+typed questions with probabilities over Ollama's `POST /v1/systemone`. A chat model can't sit in this slot
+(it is refused), and neither can a cloud or remote model. The writer that words a memory stays your chat
+model.
+
+- **Source:** Ollama's public library (registry.ollama.ai/library). Pull them on the Ollama host, before
+  going offline if the host runs offline:
+
+  ```bash
+  ollama pull tev1:latest
+  ollama pull nimble:latest
+  ```
+
+- **Ollama version:** 0.35.0 or later serves `/v1/systemone`. An older server is refused with that fix.
+- **Sizes for planning:** tev1 about 4.6 GB, nimble about 9.5 GB. tev1 is the suggested default.
+- **License and where they run:** both are Apache-2.0 per their model files, and run locally only.
+- **Check the ID:** `:latest` can move upstream, so after pulling, confirm the ID with `ollama list`. The IDs
+  verified with another deployment are tev1:latest `7954dce22bc6` and nimble:latest `6aa3fde96874`. Those
+  are the ones verified, not required.
+
+Then set it, named under your Ollama provider (the setup registers that provider as `ollama`):
+
+```bash
+mindstone config --section memory   # offers ollama/tev1:latest first, the default when Ollama lists it
+```
+
+or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nimble:latest`). A decision model
+alone turns nothing on: the background decisions (implicit learning and the working note's updates) run only
+once `memory.implicitLearning.enabled` is also true. That is opt-in and unmeasured until it passes the labelled
+probe set, and turning it on through the admin API needs the advanced-settings permission (the memory section
+asks for it after you choose a model). Nothing turns either on by itself. `mindstone doctor` names the
+decision model, says whether it answers on `/v1/systemone`, and reports it as "not calibrated" (no
+calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. How the decisions are asked
+is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".

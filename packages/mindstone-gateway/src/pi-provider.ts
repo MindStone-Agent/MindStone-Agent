@@ -8,6 +8,7 @@ import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnI
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { recordPiModelCall } from "./usage-ledger.js";
+import { guardModelRuntime } from "./classification-runtime.js";
 
 type PiModel = {
   id: string;
@@ -319,7 +320,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const modelsPath = join(this.#agentDir, "models.json");
     // Only this install's agent dir: a missing models.json means none (null),
     // never Pi's global default. No catalog fetches at run time.
-    const runtime = await modules.ModelRuntime.create({ authPath, modelsPath: existsSync(modelsPath) ? modelsPath : null, allowModelNetwork: false });
+    // Every model call checked against data classification's scope (#324 PR 3); off, unchanged.
+    const runtime = guardModelRuntime(await modules.ModelRuntime.create({ authPath, modelsPath: existsSync(modelsPath) ? modelsPath : null, allowModelNetwork: false }));
     const registry = new modules.ModelRegistry(runtime);
     this.#runtime = runtime;
     this.#registry = registry;

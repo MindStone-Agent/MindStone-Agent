@@ -26,8 +26,16 @@ import {
   ClassificationModelCheckError,
   dropConversationRaise,
   CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
+  maxLevel,
+  raiseConversationLevel,
+  readConversationSidecar,
+  sidecarLevel,
+  withClassificationScope,
+  isClassificationRefusal,
+  type ClassificationCallScope,
   type PreflightOutcome,
 } from "../classification/index.js";
+import { estimatePromptTokens } from "../context/index.js";
 import { runMindStoneRoute } from "../routing/run.js";
 import {
   loadRoutePersonaContextById,
@@ -497,10 +505,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : undefined;
   const currentHandoff = readCurrentHandoff();
-  // With classification on, a handoff is replayed only into the session that wrote it, as the gateway
-  // does (#38): another session's tail could hold data this turn's model isn't cleared for (§2.3).
+  // A handoff is replayed only into the session that wrote it, as the gateway does (#38): the handoff
+  // file is install-wide, and another session's verbatim tail must not reach this one (#324 §2.3).
   const handoffReplay = ownerContext && currentHandoff
-    && (!classification.enabled || handoffSessionKey(currentHandoff.text) === input.sessionKey)
+    && handoffSessionKey(currentHandoff.text) === input.sessionKey
     && !hasReplayedHandoff(entries, currentHandoff.sha256)
     ? {
         path: currentHandoff.path,
@@ -525,6 +533,9 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       model: input.model.id,
       actor: { audience: ownerContext ? "owner" : "tenant", agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: false },
       purpose: "chat_reply",
+      // A route target must be one this provider lists (Pi answers an unknown id on its default model)
+      // and its window must take the conversation (§3.2).
+      fits: (candidate) => routeTargetFitsProvider(input.provider, candidate, entries, reservedPromptTokens(input.metadata)),
     });
     // The level is recorded before the model is asked: a turn that fails half-way may still be in the session.
     if (decided && decided.outcome.outcome !== "refuse") recordTurnClassification({ classified: decided, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
@@ -622,8 +633,22 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   const runner = input.runner ?? createProviderRouteAgentRunner();
   const streamOptions = resolveRunnerStreamOptions(input);
   let ran: Awaited<ReturnType<typeof runAgentRunner>>;
+  // Every model call of this turn runs in its classification scope (#324 PR 3, §3.1), closed when the turn ends.
+  const callScope: ClassificationCallScope | undefined = classified
+    ? {
+        loaded: classification,
+        ...(classified.outcome.outcome !== "refuse" ? { ticket: classified.outcome.ticket } : {}),
+        level: () => {
+          const now = historyMode === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey)) : undefined;
+          return maxLevel(classification.policy.order, [classified.ledger.level, ...(now ? [now.level] : [])], classification.policy.defaultLevel);
+        },
+        reasons: classified.ledger.reasons,
+        purpose: "chat_reply",
+        sessionKey: input.sessionKey,
+      }
+    : undefined;
   try {
-    ran = await runAgentRunner({
+    const runTurn = () => runAgentRunner({
       runner,
       streamOptions,
       onRunnerStreamEvent: input.onRunnerStreamEvent,
@@ -688,7 +713,23 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         },
       },
     });
+    ran = callScope ? await withClassificationScope(callScope, runTurn) : await runTurn();
   } catch (error) {
+    // A model call the guarded runtime refused mid-turn (a fallback model, Pi's compaction, a payload
+    // carrying data the model isn't cleared for): nothing was sent by it, and the user is told.
+    if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof ClassificationModelCheckError)) {
+      const stopped = callScope.refused;
+      if (stopped.why === "payload") {
+        try {
+          raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons });
+        } catch {
+          // Not raised: the next turn's own checks still apply.
+        }
+      }
+      const refusal: Extract<PreflightOutcome, { outcome: "refuse" }> = { outcome: "refuse", requestedModel: stopped.model, why: "uncleared", level: stopped.level, reasons: stopped.reasons.length ? stopped.reasons : [...classified.ledger.reasons], ruleId: stopped.why === "payload" ? "backstop.payload" : `runtime.${stopped.why}` };
+      recordTurnClassification({ classified: { ...classified, outcome: refusal }, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+      return refusedTurn(refusal);
+    }
     // The model the turn would really reach isn't cleared: nothing was sent, and the user is told.
     if (classified && error instanceof ClassificationModelCheckError) {
       const refusal: Extract<PreflightOutcome, { outcome: "refuse" }> = { outcome: "refuse", requestedModel: error.model, why: "uncleared", level: error.level, reasons: classified.ledger.reasons, ruleId: "model_check" };
@@ -702,6 +743,8 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       return refusedTurn(refusal);
     }
     throw error;
+  } finally {
+    if (callScope) callScope.closed = true;
   }
   const { route, streamEvents } = ran;
 
@@ -972,4 +1015,23 @@ export function planMindStonePromptWindow(input: {
     policy: input.config?.contextManagement,
     reservedTokens: input.reservedTokens,
   });
+}
+
+/**
+ * Whether a classification route target can take a CLI chat turn (#324 PR 3, §3.2): on Pi providers
+ * it must be a model the provider lists (Pi answers an unknown id on its default model) and its context
+ * window must take the conversation; a provider that lists no windows (the mock) takes any.
+ */
+async function routeTargetFitsProvider(provider: MindStoneModelProvider, model: string, entries: readonly TranscriptEntry[], reservedTokens: number): Promise<boolean> {
+  if (provider.id !== "pi" && provider.id !== "pi-session") return true;
+  let listed: MindStoneModelInfo | undefined;
+  try {
+    listed = (await provider.listModels()).find((info) => info.id === model);
+  } catch {
+    return false;
+  }
+  if (!listed) return false;
+  const window = listed.contextWindowTokens;
+  if (!window || !Number.isFinite(window) || window <= 0) return true;
+  return entries.reduce((sum, entry) => sum + estimatePromptTokens(entry.text ?? ""), 0) + Math.max(0, reservedTokens) <= window;
 }
