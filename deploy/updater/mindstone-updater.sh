@@ -215,11 +215,11 @@ fi
 # (The installer's own Console clone, <dir>/console-src, is not a checkout of yours: that is how
 # every standard install builds the Console.)
 console_context="$(envval CONSOLE_BUILD_CONTEXT)"
-if [[ -n "${console_context}" ]]; then
-  # Compared as physical paths, as DIR is.
-  console_physical="$(cd -P "${console_context}" 2>/dev/null && pwd || printf '%s' "${console_context}")"
-  [[ "${console_physical}" != "${DIR}/console-src" ]] || console_context=""
-fi
+# The installer's own test, as written (install-stack.sh, CONSOLE_SOURCE): the exact string
+# <INSTALL_DIR>/console-src, unresolved. The installer is given --dir "${DIR}", so its INSTALL_DIR is
+# this DIR. Any other spelling (a trailing slash, "..", a symlinked path) is a source build to the
+# installer, so it is one here too.
+[[ "${console_context}" != "${DIR}/console-src" ]] || console_context=""
 if [[ -n "$(envval MINDSTONE_BUILD_CONTEXT)" || -n "${console_context}" ]]; then
   status "state=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "error=this install builds from local checkouts (--source or --console-source); update it with install-stack.sh"
   record "outcome=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=source install"

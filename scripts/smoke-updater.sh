@@ -253,4 +253,22 @@ want "${S}/status.json" state failed "a source install"
 want_like "${S}/status.json" error "*builds from local checkouts*" "the reason"
 [[ ! -f "${T}/installs.log" ]] || { echo "a source install should install nothing" >&2; exit 1; }
 
+# --- 12. The Console clone counts only as the installer itself writes it: <dir>/console-src, as is.
+# The installer builds any other spelling from what is there, without cloning the release's Console,
+# so each one is a source install here too. The clone exists, so a check that resolved paths would
+# take every one of these for it.
+grep -v '^MINDSTONE_BUILD_CONTEXT=' "${DIR}/.env" > "${DIR}/.env.tmp" && mv "${DIR}/.env.tmp" "${DIR}/.env"
+mkdir -p "${DIR}/console-src"
+ln -s "${DIR}" "${T}/stack-link"
+for spelling in "${DIR}/console-src/" "${DIR}/console-src/../console-src" "${T}/stack-link/console-src" "/somewhere/mindstone-console"; do
+  fresh
+  grep -v '^CONSOLE_BUILD_CONTEXT=' "${DIR}/.env" > "${DIR}/.env.tmp" && mv "${DIR}/.env.tmp" "${DIR}/.env"
+  echo "CONSOLE_BUILD_CONTEXT=${spelling}" >> "${DIR}/.env"
+  request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+  run
+  want "${S}/status.json" state failed "the Console built from ${spelling}"
+  want_like "${S}/status.json" error "*builds from local checkouts*" "the reason for ${spelling}"
+  [[ ! -f "${T}/installs.log" ]] || { echo "the Console built from ${spelling} should install nothing" >&2; exit 1; }
+done
+
 echo "Host updater smoke test passed."
