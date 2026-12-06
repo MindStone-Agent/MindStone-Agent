@@ -701,8 +701,9 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
           documents: fileMemoryDocuments,
           maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
         },
-        // Installed skills, and how to propose one (#104): the owner's turns only.
-        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // Installed skills, and how to propose one (#104): the owner's turns only. In full: a CLI chat runs no
+        // gateway tools, so it has no skill_load to load a catalog's skills with (#342 item 5).
+        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false },
         signal: input.signal,
         // With classification on, the Pi provider's last check on the model it actually resolved.
         metadata: classified ? { ...input.metadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey }) } : input.metadata,

@@ -544,6 +544,13 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // The web tools (#342): the Console's switch turns them off freely; on again, other audiences, the
   // provider, the list and the level are default-deny (advanced).
   { pattern: "tools.web.enabled", value: webToolsOffOrUnchanged },
+  // kb_search (#342 item 7): off and on are both free. It searches only the knowledge bases a turn's automatic recall
+  // already uses, for the same audiences, and sends nothing anywhere new.
+  { pattern: "tools.kbSearch.enabled", value: isBool },
+  // The todo tool (#342 item 3): on or off, both free; it touches nothing outside the conversation. Its audiences are default-deny.
+  { pattern: "tools.todo.enabled", value: isBool },
+  // Skills on demand (#342 item 5): on or off, both free; either way only installed (admin-approved) skills reach the prompt.
+  { pattern: "skills.loadOnDemand", value: isBool },
   // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
   // or the key removed) needs the permission, like the working note.
   { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },

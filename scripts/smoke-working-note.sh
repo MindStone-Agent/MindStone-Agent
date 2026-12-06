@@ -37,7 +37,9 @@
 #   G9. The default policy numbers: with nothing pruned, 6 owner messages make an update due and a rule from
 #       message 1 is in the 7th turn's prompt; a pasted email reaches the decision with the quoted-rule wording.
 #   G10. Edits: French edited to German, German becomes the rule and French never reaches the maintainer;
-#       editing the rule's message away closes its item (replaced).
+#       editing the rule's message away closes its item (replaced). G10d (#359): an edit the client stops after
+#       some text was shown retracts the edited-away message as a completed edit does; stopped before any text,
+#       nothing is retracted.
 #   G8. A maintainer fault (a 200 that isn't JSON from the decision model): the reply is normal, no rule is
 #       added, the note stays the last good one, and updates pause.
 # Binds gateway port base+94; the model stub picks a free port.
@@ -933,6 +935,100 @@ for (const until = Date.now() + 15_000; Date.now() < until && !updF; await sleep
 const ruleF = readWorkingNote(sessionOf(F), paths).items.find((i) => i.class === "rule");
 if (!updF || ruleF?.source_entry_ids.join() !== de?.id) bad.push("G10 the German message should become the rule: " + JSON.stringify({ updF, ruleF }));
 if (records().some((r) => (r.role === "decision" || r.role === "writer") && /answer in French/.test(r.user ?? ""))) bad.push("G10 the edited-away French message reached the maintainer");
+// G10b. An edit whose reply comes back empty fails (no text): the session puts the conversation back, so nothing
+// is taken back. The edited-away message stays queued and no retraction is recorded; the same edit answered
+// normally retracts it.
+// G10c. #355's own case: an edit whose reply is only a tool call (no text after the tool result). The turn returns
+// normally and the session undoes the rewind; the message must stay queued with no retraction.
+{
+  const K = "wn-k";
+  const kStart = U("hello again, a plain start");
+  const k1 = await chatMany(K, [kStart]);
+  const kHeld = [kStart, Asst(k1.reply)];
+  await chatMany(K, [...kHeld, U("WN-RULE keep every answer brief")]);
+  const brief = userEntries(K).find((e) => /keep every answer brief/.test(e.text ?? ""));
+  if (!readWorkingNote(sessionOf(K), paths).pending.includes(brief?.id)) bad.push("G10b control: the rule message should be queued before the edit");
+  await chatMany(K, [...kHeld, U("CHAT-EMPTY an edit whose reply comes back empty")]).catch(() => undefined);
+  const stK = readWorkingNote(sessionOf(K), paths);
+  if (!stK.pending.includes(brief?.id)) bad.push("G10b an undone edit (empty reply) must leave the edited-away message queued: " + JSON.stringify(stK.pending));
+  if (noteEvents(K).some((e) => e.metadata.outcome === "retracted")) bad.push("G10b an undone edit must record no retraction");
+  {
+    await chatMany(K, [...kHeld, U("CHAT-TOOLONLY an edit whose reply is only a tool call")]);
+    const stT = readWorkingNote(sessionOf(K), paths);
+    if (!stT.pending.includes(brief?.id)) bad.push("G10c an undone edit (tool-only reply) must leave the edited-away message queued: " + JSON.stringify(stT.pending));
+    if (noteEvents(K).some((e) => e.metadata.outcome === "retracted")) bad.push("G10c an undone tool-only edit must record no retraction");
+  }
+  // Control: the same edit answered normally does retract (the rewind settled).
+  await chatMany(K, [...kHeld, U("an edit answered normally")]);
+  if (readWorkingNote(sessionOf(K), paths).pending.includes(brief?.id)) bad.push("G10b control: a settled edit should take the message out of the queue");
+}
+// G10d (#359). A stopped edit: the client streams the reply and leaves. After some text was shown the rewind stands
+// (the session keeps it), so the edited-away message leaves the queue as for a completed edit, though the turn ends
+// in the abort; stopped before any text, the session undoes the rewind and nothing is taken back.
+{
+  const streamedThenStopped = async (conv, messages, waitForText) => {
+    const stop = new AbortController();
+    // Not awaited yet: a turn that never writes text sends no headers either (nothing is sent before text).
+    const pending = fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", signal: stop.signal, headers: { ...auth, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": conv }, body: JSON.stringify({ model: "mindstone/default", messages, stream: true }) });
+    if (!waitForText) {
+      // Until the gateway has asked the model (which answers nothing), then a moment more; then leave.
+      for (const until = Date.now() + 10_000; Date.now() < until && !records().some((r) => r.role === "chat" && /CHAT-HANG/.test(r.user ?? "")); ) await sleep(50);
+      if (!records().some((r) => r.role === "chat" && /CHAT-HANG/.test(r.user ?? ""))) bad.push(`G10d control (${conv}): the gateway never asked the model`);
+      await sleep(300);
+      stop.abort();
+      await pending.catch(() => undefined);
+      return "";
+    }
+    const res = await pending;
+    if (res.status !== 200) throw new Error(`stream ${conv}: ${res.status}`);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffered = "";
+    // Until two pieces of reply text have arrived (the Console has shown them).
+    while ((buffered.match(/"content":"[^"]/g) || []).length < 2) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error(`stream ${conv} ended before two pieces of text: ${buffered.slice(-300)}`);
+      buffered += decoder.decode(value, { stream: true });
+    }
+    stop.abort();
+    await reader.cancel().catch(() => undefined);
+    return buffered;
+  };
+  // The stopped turn finishes on the gateway after the client has left: wait for its outcome rather than send
+  // anything (a new message would itself rewrite the conversation's history).
+  const settledAfterStop = async (conv, shown) => {
+    if (shown) {
+      for (const until = Date.now() + 15_000; Date.now() < until; await sleep(150)) {
+        if (noteEvents(conv).some((e) => e.metadata.outcome === "retracted")) return;
+      }
+      return;
+    }
+    // Nothing to wait for when nothing should happen: long enough for a retraction to have been written.
+    await sleep(4_000);
+  };
+  for (const [conv, shown] of [["wn-stop-shown", true], ["wn-stop-silent", false]]) {
+    const start = U("hello, a plain start before the stop");
+    const first = await chatMany(conv, [start]);
+    const held = [start, Asst(first.reply)];
+    await chatMany(conv, [...held, U("WN-RULE keep every answer formal")]);
+    const formal = userEntries(conv).find((e) => /keep every answer formal/.test(e.text ?? ""));
+    if (!readWorkingNote(sessionOf(conv), paths).pending.includes(formal?.id)) bad.push(`G10d control (${conv}): the rule message should be queued before the edit`);
+    await streamedThenStopped(conv, [...held, U(shown ? "CHAT-SLOW an edit the owner stops after some text" : "CHAT-HANG an edit the owner stops before any text")], shown);
+    await settledAfterStop(conv, shown);
+    const after = readWorkingNote(sessionOf(conv), paths);
+    const retractedEvents = noteEvents(conv).filter((e) => e.metadata.outcome === "retracted");
+    if (shown) {
+      if (after.pending.includes(formal?.id)) bad.push("G10d a stopped edit that showed text must take the edited-away message out of the queue: " + JSON.stringify(after.pending));
+      if (!retractedEvents.some((e) => (e.metadata.takenBackEntryIds ?? []).includes(formal?.id))) bad.push("G10d a stopped edit that showed text must record the retraction: " + JSON.stringify(retractedEvents.map((e) => e.metadata)));
+      if (!entriesOf(ofConv(conv)).some((e) => e.metadata?.event === "conversation_rewound")) bad.push("G10d control: the stopped edit that showed text should keep its rewind");
+    } else {
+      if (!after.pending.includes(formal?.id)) bad.push("G10d a stop before any text must leave the edited-away message queued (the rewind is undone): " + JSON.stringify(after.pending));
+      if (retractedEvents.length) bad.push("G10d a stop before any text must record no retraction: " + JSON.stringify(retractedEvents.map((e) => e.metadata)));
+      // The control that the stop reached the turn: the session undid the rewind, so no conversation_rewound event.
+      if (entriesOf(ofConv(conv)).some((e) => e.metadata?.event === "conversation_rewound")) bad.push("G10d control: a stop before any text should leave no rewind standing");
+    }
+  }
+}
 // Editing the German message away closes its item (why "replaced"), recorded in the event.
 await chatMany(F, [...held, U("plain, no rule after all")]);
 const retractF = noteEvents(F).filter((e) => e.metadata.outcome === "retracted").at(-1)?.metadata;

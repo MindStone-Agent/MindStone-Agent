@@ -22,7 +22,18 @@ cd MindStone-Agent
 
 With `--source` and `--console-source` the images are built from the checkouts as they are (uncommitted changes included), and the compose file and the Console's config come from them too, not from GitHub. The installer prints each checkout's commit. It keeps both paths in `<install dir>/.env`, so updating is `git pull` in each checkout followed by `./install-stack.sh` again. `--from-github` goes back to building from GitHub. A checkout's path may hold only letters, digits and `. _ / @ + -`.
 
-Run from a checkout without `--source`, the installer still installs from GitHub: its log names the repository it builds (`github.com/MindStone-Agent/MindStone-Agent at main`) and warns that this checkout isn't it. This is the bash installer only; on Windows, run it in WSL.
+On Windows, the PowerShell installer takes the same choices as `-Source`, `-ConsoleSource` and `-FromGitHub` (Docker Desktop and Git for Windows installed; see the README's [path A6](../../README.md#a6-windows-powershell)):
+
+```powershell
+git clone <your MindStone-Agent repository> MindStone-Agent
+git clone <your mindstone-console repository> mindstone-console
+Set-Location MindStone-Agent
+powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleSource ..\mindstone-console -AdminEmail <admin email>
+```
+
+A single private repository with MindStone-Agent at its root and the Console in a `console` folder installs with `-Source . -ConsoleSource .\console`. On Windows a checkout's path may also hold spaces, and a MindStone-Agent checkout with CRLF line endings is refused with the commands that fix it.
+
+Run from a checkout without `--source` (or `-Source`), the installer still installs from GitHub: its log names the repository it builds (`github.com/MindStone-Agent/MindStone-Agent at main`) and warns that this checkout isn't it.
 
 ## 2. Install without prompts
 

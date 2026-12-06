@@ -40,7 +40,7 @@ The wizard:
 If the endpoint is down, you can still register it with a manually entered model id —
 it just needs to be running by chat time.
 
-**Saving what the owner says (#342 PR B).** How well the agent saves depends on the configured chat model. On the 44-case agent-saves set, deepseek-v4.1-flash scored 95.5% and gemma4:26b 75% (it missed some saves outright), so weaker local models may miss saves. Check yours with `npm run eval:tool-use -- --base-url <url> --model <model> --set scripts/eval-sets/agent-saves.json`.
+**Saving what the owner says (#342 PR B).** How well the agent saves depends on the configured chat model. On the 47-case agent-saves set (2026-12-06), `memory_save` scored precision and recall 1.00 on `glm-5.3:cloud`, `deepseek-v4.1-flash:1017-cloud` and `qwen4:35b-a3b`. On the earlier 44-case set, deepseek-v4.1-flash scored 95.5% and gemma4:26b 75% (it missed some saves outright), so weaker local models may miss saves. Check yours with `npm run eval:tool-use -- --base-url <url> --model <model> --set scripts/eval-sets/agent-saves.json`.
 
 ## Ollama Cloud setup
 

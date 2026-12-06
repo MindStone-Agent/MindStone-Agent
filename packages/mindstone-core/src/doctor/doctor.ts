@@ -1,4 +1,6 @@
 import { webToolsSettings } from "../tools/web-config.js";
+import { kbSearchSettings } from "../tools/kb-search-config.js";
+import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +11,7 @@ import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEna
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
-import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig } from "../skills/index.js";
+import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -435,6 +437,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const fileMemoryDocs = discoverFileMemoryDocuments({ config, paths });
   check(checks, fileMemoryDocs.length > 0 ? "pass" : "warn", "memory.files", "File-backed memory documents are discoverable", `${fileMemoryDocs.length} documents`);
   const deterministicMemorySources = (memory?.localDocuments?.length ?? 0) + fileMemoryDocs.length;
+  // The todo tool (#342 item 3).
+  {
+    const todo = todoSettings(config);
+    if (!todo.enabled) check(checks, "info", "tools.todo", "The plan tool is off", "tools.todo.enabled is false: no turn gets todo, and no plan is shown or placed in a prompt");
+    else check(checks, "pass", "tools.todo", `The plan tool is on for ${todo.audiences.join(", ")} turns`, "todo keeps each conversation's plan; the Console shows it beside the chat");
+  }
   // The web tools (#342 item 2).
   {
     const web = webToolsSettings(config);
@@ -450,6 +458,14 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         else check(checks, "info", "tools.web.search.live", "The web search provider wasn't asked here", "The Console's doctor (GET /admin/doctor) asks it, with the stored key");
       }
     }
+  }
+  // kb_search (#342 item 7): the knowledge bases a turn's recall would use, searched on purpose.
+  if (!kbSearchSettings(config).enabled) {
+    check(checks, "info", "tools.kbSearch", "kb_search is off", "tools.kbSearch.enabled is false: no turn gets kb_search");
+  } else if (config?.knowledgebases?.recall?.enabled === false) {
+    check(checks, "info", "tools.kbSearch", "kb_search has nothing to search", "knowledgebases.recall.enabled is false, and kb_search searches only the knowledge bases recall would use");
+  } else {
+    check(checks, "pass", "tools.kbSearch", "kb_search is on", "Offered on pi-session owner and tenant turns that have an indexed knowledge base to search (not with routing.pi.noExtensions)");
   }
   if (isAutoRecallEnabled(config) && !memory?.embeddingProvider && deterministicMemorySources === 0) {
     check(checks, "warn", "memory.embedding", "Auto-recall has an embedding provider", "memory.autoRecall is on (the default) but memory.embeddingProvider is unset");
@@ -806,21 +822,42 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   }
   // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
   // which looks like a skill that doesn't work. Say which.
-  // Measured as a turn measures it: an active persona with its own skill list loads only those.
+  // Measured as the gateway's owner turn measures it: an active persona with its own skill list loads only
+  // those, and with skills on demand (#342 item 5) the budget bounds the catalog, not the skills' full text.
   const budgetPersona = config?.personas?.active ? loadMindStonePersona(personasDirFromConfig(config, paths), config.personas.active) : undefined;
   const personaSkills = budgetPersona?.ok && budgetPersona.persona.skills.length ? budgetPersona.persona.skills : undefined;
-  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills });
+  const onDemand = skillsLoadOnDemand(config);
+  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand: onDemand });
   if (skillsPrompt.installed > 0) {
+    const scope = personaSkills ? " (measured for the active persona's skill list)" : "";
     check(
       checks,
       skillsPrompt.listedOnly.length > 0 ? "warn" : "pass",
       "skills.promptBudget",
       "Installed skills fit the prompt budget",
       skillsPrompt.listedOnly.length > 0
-        ? `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room${personaSkills ? " (measured for the active persona's skill list)" : ""}`
-        : personaSkills
-          ? `${skillsPrompt.inPrompt.length} skill(s) in the prompt, ${skillsPrompt.used} of ${skillsPrompt.budget} characters (the active persona's skill list)`
-          : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+        ? onDemand
+          ? `the skills catalog is over the budget of ${skillsPrompt.budget} characters, so the agent sees only the start of the description of: ${skillsPrompt.listedOnly.join(", ")} (it can still load them with skill_load). Skills are listed in order of id; remove a skill, shorten a description or when-to-use line, or give the persona a skill list to make room${scope}`
+          : `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room${scope}`
+        : onDemand
+          ? `${skillsPrompt.inPrompt.length} skill(s) in the catalog, ${skillsPrompt.used} of ${skillsPrompt.budget} characters; their instructions load on demand with skill_load${personaSkills ? " (the active persona's skill list)" : ""}`
+          : personaSkills
+            ? `${skillsPrompt.inPrompt.length} skill(s) in the prompt, ${skillsPrompt.used} of ${skillsPrompt.budget} characters (the active persona's skill list)`
+            : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+    );
+    // How skills reach the prompt (#342 item 5): on demand, or in full and why.
+    check(
+      checks,
+      onDemand ? "pass" : "info",
+      "skills.loadOnDemand",
+      onDemand ? "Skills load on demand" : "Skills are in the prompt in full",
+      onDemand
+        ? "gateway turns get a one-line catalog of skills and load a skill's instructions with skill_load"
+        : config?.skills?.loadOnDemand === false
+          ? "skills.loadOnDemand is false: every skill's full text is in the prompt, within the budget"
+          : config?.routing?.mode !== "pi-session"
+            ? `routing.mode is ${config?.routing?.mode ?? "placeholder"}, which runs no gateway tools: every skill's full text is in the prompt, within the budget`
+            : "routing.pi.noExtensions is set, which takes away skill_load: every skill's full text is in the prompt, within the budget",
     );
   }
 

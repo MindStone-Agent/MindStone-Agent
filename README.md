@@ -18,6 +18,22 @@ MindStone-Agent is the gateway behind [MindStone Console](https://github.com/Min
 
 MindStone-Agent is not just a chat wrapper. It is a continuity substrate: the transcript is authoritative history, the prompt is a managed working set, and memory is a layered system rather than a single retrieval feature.
 
+## What's new in this build
+
+Merged to main in December 2026; each item is on main now. The agent's new tools work in the owner's (admin's) own chats in the Console.
+
+- **A plan for longer requests.** On work of three or more steps, the agent writes a short plan first, keeps it current, and marks each step done before it says the work is done. The Console shows the plan above the message box, where you can collapse it or clear it; **Plans for longer requests** on the MindStone settings page turns it off. See [docs/operations/TODO_TOOL.md](docs/operations/TODO_TOOL.md).
+- **It checks before it claims, and QA comes installed.** When the agent has tools that do work or can check it, it checks before saying something is done, fixed or true, and says what it checked. A new install comes with the built-in `qa` skill installed, once: if you uninstall it, it stays uninstalled.
+- **It searches your knowledge bases on purpose.** With `kb_search`, the agent can look something up in the knowledge bases its persona uses, beyond what automatic recall brought in. See [docs/operations/KNOWLEDGEBASES.md](docs/operations/KNOWLEDGEBASES.md).
+- **Skills load when a request needs them.** The prompt lists each installed skill in one line, and the agent loads a skill's full instructions (`skill_load`) when a request matches it. More skills fit in the prompt: `qa` now takes about 520 characters of it instead of about 9,300. See [docs/operations/SKILLS.md](docs/operations/SKILLS.md).
+- **It checks what a helper agent reports.** When the agent delegates work, it treats the reply's "done", "fixed" or "tested" as the helper's claim: it checks it before telling you, or says it's unchecked. Delegation is off on a fresh install; [docs/operations/DELEGATION.md](docs/operations/DELEGATION.md) says how to turn it on.
+- **It saves what you tell it to keep.** Tell the agent a fact about yourself, a preference, a correction or a standing rule, and it saves it to memory in the same turn and says so; a rule for this conversation only goes in the conversation's working note. Undo a save on the Memory page. It doesn't save the context you give to get a task done, such as who a draft is for or a deadline.
+- **It can search the web and read pages.** `web_fetch` reads a public page, and `web_search` works once a search provider (SearXNG or Brave) is set. A switch on the MindStone settings page turns them off. See [docs/operations/WEB_TOOLS.md](docs/operations/WEB_TOOLS.md).
+- **The Windows installer catches up with the bash one.** `install-stack.ps1` builds from local checkouts (`-Source`, `-ConsoleSource`; `-FromGitHub` goes back to GitHub) and builds the Console from a clone at its ref, and the repository sets LF line endings (`.gitattributes`), so a clone made with Git for Windows builds. The host updater is still macOS and Linux only. See [A6](#a6-windows-powershell).
+- **The Updates card shows your installer's command.** When a newer release is out, the Console's Updates card shows the command that installs it with the installer you used: PowerShell on Windows, bash on macOS and Linux. With the host updater (macOS and Linux), an admin can install it from the card. For an install built from local checkouts, the command rebuilds the checkouts as they are: update them with git and run your install command again, or add `--from-github` (`-FromGitHub`) to go back to GitHub.
+
+**Coming:** scheduled tasks (#342 item 6).
+
 ## Why MindStone-Agent exists
 
 Most AI agent sessions start over. Context windows fill, summaries flatten the work, and the next session has to infer what mattered from a lossy snapshot. Retrieval helps, but retrieval alone does not create continuity.
@@ -83,9 +99,9 @@ whole-suite number.
 
 **Data classification (in progress, #324):** off by default. An admin turns it on and edits it in `config.json` or through the admin API (`PATCH /admin/config/classification`, advanced settings; the Console screen comes later). When it is on, each turn's message, history and handoff are labelled (detectors for credentials, card numbers, SSNs and IBANs, plus the user's pick), and a turn whose model isn't cleared for that level is routed to a cleared model or refused, with a notice from the gateway; an `approval` outcome refuses until approval exceptions land. Every model call (tool rounds, titles and summaries, image descriptions, learning) is checked against the model it actually reaches; recall, reads and tool egress aren't checked yet. Design: `docs/operations/DATA_CLASSIFICATION_DESIGN.md`.
 
-**Agent toolbelt (in progress, #342):** the agent's instructions now say when to use each tool it has (memory search before anything about the owner, memory save and the working note for what the owner says to keep, delegate for self-contained work with its result re-checked, share_file, the sandbox's tools), and `npm run eval:tool-use` scores which tools a model calls for a labelled set of requests, with precision and recall per tool (`smoke:tool-use-eval` runs it through a gateway against a scripted stub model, with no real model). Planned next, each with its own eval: web search, a per-conversation plan, skills on demand, schedules.
+**Agent toolbelt (in progress, #342):** the agent's instructions now say when to use each tool it has (memory search before anything about the owner, memory save and the working note for what the owner says to keep, delegate for self-contained work with its result re-checked, share_file, the sandbox's tools), and `npm run eval:tool-use` scores which tools a model calls for a labeled set of requests, with precision and recall per tool (`smoke:tool-use-eval` runs it through a gateway against a scripted stub model, with no real model). Web search and page reading, the plan (`todo`), check-before-claiming, `kb_search`, skills on demand (`skill_load`) and the delegated-claims check are on main, each with its own eval cases (see [What's new in this build](#whats-new-in-this-build)). **Coming:** schedules.
 
-**Known limits on main** (#317): nothing writes journals yet. Nothing is learned from chats by default: implicit learning (the background decision model keeping facts, preferences and lessons, and keeping the working note) is opt-in (`memory.implicitLearning.enabled`, plus a decision model such as tev1 on a local Ollama, see docs/operations/LOCAL_MODELS.md) and unmeasured until it passes the labelled probe set; connector chats are never learned from. The working note is still placed in the prompt when one exists. The agent saves what the owner tells it to keep (#342 PR B: `memory_save`, `working_note_add`), but only a whole sentence or clause of the owner's own typed words in a Console turn, quoted verbatim (an attached file's text and quoted excerpts don't count; text pasted into the typed message does); secrets are refused; there are no saves on an edited or regenerated message, from a bare service-token caller, the REST or RPC routes, the gateway's webchat page, `mindstone chat` (terminal and TUI) or a connector chat, and `memory.agentSaves.enabled` false turns them off; secret detection is best-effort; and a saved memory stays when its message is later edited away (undo it on the Memory page). Whether a model picks the right save tool is measured by a labelled eval set that has not yet been run on a live model. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. Experiential weighting (#188) is live: a memory the agent reads, and one the agent marks with `memory_feedback` (helped or prevented) on the owner's Console turns, gains `hits` or `prevented` and a fresh `last_applied`, at most once per memory per conversation per day, and auto-recall ranks with them; the decision-model use check (#199) is opt-in (tev1 recommended: 0 false uses on its labelled set, but it finds few uses; nimble over-counted). Chat-derived memories are weighted only on their owner's own turns; an admin's Console turn without a conversation id lands on the default session, so its memories are the install's and every admin sees them. LOG.md, MEMORY.md and knowledge-base sources are not weighted; there is no Console UI for it yet (the admin API has the read-only views and the owner's critical, evergreen and half-life settings). **Roadmap:** the rest of the learning loop (#317: working note, nightly journal), several agents in one Console (#203), Microsoft Teams live validation (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322), the agent toolbelt (#342).
+**Known limits on main** (#317): nothing writes journals yet. Nothing is learned from chats by default: implicit learning (the background decision model keeping facts, preferences and lessons, and keeping the working note) is opt-in (`memory.implicitLearning.enabled`, plus a decision model such as tev1 on a local Ollama, see docs/operations/LOCAL_MODELS.md) and unmeasured until it passes the labeled probe set; connector chats are never learned from. The working note is still placed in the prompt when one exists. The agent saves what the owner tells it to keep (#342 PR B: `memory_save`, `working_note_add`), but only a whole sentence or clause of the owner's own typed words in a Console turn, quoted verbatim (an attached file's text and quoted excerpts don't count; text pasted into the typed message does); secrets are refused; there are no saves on an edited or regenerated message, from a bare service-token caller, the REST or RPC routes, the gateway's webchat page, `mindstone chat` (terminal and TUI) or a connector chat, and `memory.agentSaves.enabled` false turns them off; secret detection is best-effort; and a saved memory stays when its message is later edited away (undo it on the Memory page). Whether a model picks the right save tool is measured by a labeled eval set (`scripts/eval-sets/agent-saves.json`); on 2026-12-06, `memory_save` scored precision and recall 1.00 on `glm-5.3:cloud`, `deepseek-v4.1-flash:1017-cloud` and `qwen4:35b-a3b` (through Ollama). Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. Experiential weighting (#188) is live: a memory the agent reads, and one the agent marks with `memory_feedback` (helped or prevented) on the owner's Console turns, gains `hits` or `prevented` and a fresh `last_applied`, at most once per memory per conversation per day, and auto-recall ranks with them; the decision-model use check (#199) is opt-in (tev1 recommended: 0 false uses on its labeled set, but it finds few uses; nimble over-counted). Chat-derived memories are weighted only on their owner's own turns; an admin's Console turn without a conversation id lands on the default session, so its memories are the install's and every admin sees them. LOG.md, MEMORY.md and knowledge-base sources are not weighted; there is no Console UI for it yet (the admin API has the read-only views and the owner's critical, evergreen and half-life settings). **Roadmap:** the rest of the learning loop (#317: working note, nightly journal), several agents in one Console (#203), Microsoft Teams live validation (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322), the agent toolbelt (#342).
 
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
 
@@ -148,13 +164,13 @@ The installer asks for the Console admin's email, name and password (the passwor
 
 Don't run it with `sudo`: on Linux, add your user to the `docker` group instead.
 
-On Windows, run this in PowerShell (Windows PowerShell 5.1 or PowerShell 7), with [Docker Desktop](https://docs.docker.com/desktop/) running and, for local models, [Ollama for Windows](https://ollama.com):
+On Windows, run this in PowerShell (Windows PowerShell 5.1 or PowerShell 7), with [Docker Desktop](https://docs.docker.com/desktop/) running, [Git for Windows](https://git-scm.com/download/win) installed and, for local models, [Ollama for Windows](https://ollama.com):
 
 ```powershell
 irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.ps1 | iex
 ```
 
-It does what the bash installer does, into `%USERPROFILE%\.mindstone-stack`, with the Console's database in a Docker volume; it needs no WSL shell. For its options and checks, see [path A6](#a6-windows-powershell). Alternatively, run the bash command above in a WSL 2 terminal (Ubuntu, for example) with Docker Desktop's WSL integration turned on for that distribution; Ollama for Windows is reached the same way as on macOS. Neither Windows path has been tested on Windows yet.
+It does what the bash installer does, into `%USERPROFILE%\.mindstone-stack`, with the Console's database in a Docker volume; it needs no WSL shell. For its options and checks, see [path A6](#a6-windows-powershell). Alternatively, run the bash command above in a WSL 2 terminal (Ubuntu, for example) with Docker Desktop's WSL integration turned on for that distribution; Ollama for Windows is reached the same way as on macOS. The WSL 2 path has not been tested on Windows yet.
 
 Everything lives in `~/.mindstone-stack`. Running the same command again updates the stack and keeps your secrets and data. For the options, and a step-by-step with a check after each step, see [Install guide for AI agents](#install-guide-for-ai-agents), path A; for what runs where, see [Docker](#docker).
 
@@ -193,6 +209,24 @@ For an unlinked checkout, use:
 ./node_modules/.bin/mindstone status
 ```
 
+### Install from one repository (the Console in `console/`)
+
+If you keep MindStone-Agent and the Console in one repository, with the Console's checkout in a `console` folder at its top, install the stack from it with both local-checkout options. From the top of that repository:
+
+```bash
+./install-stack.sh --source . --console-source ./console --admin-email <the person's email>
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleSource .\console -AdminEmail <the person's email>
+```
+
+Both images are built from the folders as they are, and the compose file and the Console's config come from them. The paths are kept in `.env`, so to update, pull the repository and run the same command again. The PowerShell command has been run end to end on Windows 11. The bash installer checks that each folder holds what the build needs (its `Dockerfile`, and the Console folder its `mindstone/` config) and refuses a path with spaces; unlike the PowerShell installer, it doesn't check line endings. This layout hasn't been run end to end with the bash installer yet. The Updates card's command doesn't apply to this install (see [What's new in this build](#whats-new-in-this-build)). Options and checks: [A1](#a1-install) (bash) and [A6](#a6-windows-powershell) (Windows).
+
+### Choosing a model
+
+We recommend a model from the Qwen, DeepSeek, GLM, Kimi or MiniMax families, run locally where its size fits your machine, or through Ollama Cloud (see [A4](#a4-finish-setup-in-the-console)). The tool-use evals for this build were run through Ollama on `qwen4:35b-a3b`, `deepseek-v4.1-flash:1017-cloud` and `glm-5.3:cloud`. Small local models (`qwen4:35b-a3b` in our tests) often skip the plan (`todo`) on multi-step requests (recall 0.25), while larger models such as `glm-5.3` and `deepseek-v4.1-flash` use it more (0.63 to 0.75). Saving what you tell it worked on all three (`memory_save` precision and recall 1.00). To measure your own model, from a built source checkout ([Install from source](#install-from-source)), run `npm run eval:tool-use -- --base-url <url> --model <model>` (add `--set scripts/eval-sets/agent-saves.json` for the save tools); see [docs/operations/LOCAL_MODELS.md](docs/operations/LOCAL_MODELS.md).
+
 ## What to try after setup
 
 These are in the Console, signed in as an admin, from the **MindStone** section of the left sidebar. Changes marked "advanced" need advanced settings turned on first (MindStone settings, **Advanced settings**; it lasts one hour).
@@ -201,6 +235,7 @@ These are in the Console, signed in as an admin, from the **MindStone** section 
 - **Images.** Attach a screenshot in a chat and ask about it. The image is read by the answering model when that model is recorded as reading images (the Console's Ollama setup records this for a local Ollama model that Ollama says has vision), or else described by the **Vision model** chosen on the **Models** page. Models set up through Ollama Cloud are not recorded as reading images, so with one of them, choose a vision model. With neither, the agent is told it can't see the image and where a vision model is set.
 - **The sandbox and network approvals.** Turn on the sandboxed shell (advanced): in MindStone settings, choose the config section `sandbox` and save `{ "enabled": true }`. The agent's shell and file tools then run in the stack's `sandbox` container, which reaches no network until you approve a domain. When a task needs one (a package index, say), the agent asks, and you approve (advanced) or reject the card on the **Approvals** page. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md); files the agent hands you are in [docs/operations/FILES.md](docs/operations/FILES.md).
 - **Web search and reading pages.** The owner's turns have `web_fetch` (read a public page) by default, and `web_search` once a search provider (SearXNG or Brave) is set; Settings has the switch to turn them off. See [docs/operations/WEB_TOOLS.md](docs/operations/WEB_TOOLS.md).
+- **A plan for multi-step work.** The owner's turns have `todo`: the agent writes the steps of a longer request, keeps them current, and marks them done before it says the work is done. The Console shows the plan beside the chat; edits and regenerates take it back. See [docs/operations/TODO_TOOL.md](docs/operations/TODO_TOOL.md).
 - **MCP tools.** On the **MCP servers** page (advanced), add an MCP server by its https address and allow its tools one at a time. See [docs/operations/MCP.md](docs/operations/MCP.md). The optional deck service adds a PowerPoint builder this way: [docs/operations/DECKS.md](docs/operations/DECKS.md).
 - **Delegation.** A fresh install has one agent, `default`, so there is no `delegate` tool yet. Add a second agent to turn it on: see "Trying it on a fresh install" in [docs/operations/DELEGATION.md](docs/operations/DELEGATION.md).
 
@@ -344,7 +379,7 @@ The `mindstone` CLI runs inside the gateway container as `docker compose exec ga
 Ollama Cloud is not one of the memory choices, so an install that chats on Ollama Cloud still needs one of these for memory, or skips it for now.
 
 **Using Ollama Cloud (for example `glm-5.3`).** There are two ways to reach an Ollama Cloud model from the stack:
-- **Through Ollama on this machine.** Sign Ollama in to your ollama.com account and pull the cloud model: `ollama signin`, then `ollama pull glm-5.3:cloud`. In setup, choose **Ollama (local)**: the gateway reaches the host's Ollama at `http://host.docker.internal:11434/v1` (above) and lists the models that Ollama lists. On Linux the host's Ollama must listen on the Docker bridge address first (see A0). This way the same Ollama can also serve the embedding model for memory. MindStone itself has not been tested against a signed-in Ollama's cloud models; the signing in and the `:cloud` names are Ollama's own.
+- **Through Ollama on this machine.** Sign Ollama in to your ollama.com account and pull the cloud model: `ollama signin`, then `ollama pull glm-5.3:cloud`. In setup, choose **Ollama (local)**: the gateway reaches the host's Ollama at `http://host.docker.internal:11434/v1` (above) and lists the models that Ollama lists. On Linux the host's Ollama must listen on the Docker bridge address first (see A0). This way the same Ollama can also serve the embedding model for memory. The tool-use evals for this build reached `glm-5.3:cloud` and `deepseek-v4.1-flash:1017-cloud` this way, through the eval harness rather than the Console's setup; the signing in and the `:cloud` names are Ollama's own.
 - **Directly, with an API key.** Create a key at <https://ollama.com/settings/keys>. In setup, choose **Ollama Cloud**, then **Paste an API key** (the gateway stores it as a secret and never shows it again), or name an environment variable on the gateway that holds it (its name must end in `_API_KEY`; in the Docker stack, put it in `~/.mindstone-stack/gateway.env` as above). The gateway lists the models from `https://ollama.com/v1/models` and shows them under the names that list uses, which have no `:cloud` suffix: pick `glm-5.3`, not `glm-5.3:cloud`.
 
 Ollama Cloud models need an Ollama account and key; some models need a paid plan (check ollama.com).
@@ -378,11 +413,12 @@ It prints `unchanged`, and `gateway` shows `(healthy)`.
 
 #### A6. Windows (PowerShell)
 
-`install-stack.ps1` is the same installer for Windows, in PowerShell, with no WSL shell. **It is not yet tested on Windows**: it has been checked with PowerShell's own analyzer for Windows PowerShell 5.1 and PowerShell 7, and run end to end with PowerShell 7 on macOS. Steps A2 to A5 apply, with the PowerShell commands below.
+`install-stack.ps1` is the same installer for Windows, in PowerShell, with no WSL shell. It has been run end to end on Windows 11 with Windows PowerShell 5.1 and Docker Desktop (a local-checkout install, a pinned-ref install, a re-run and an uninstall), and with PowerShell 7 on macOS. Steps A2 to A5 apply, with the PowerShell commands below.
 
 Requirements:
 - Windows 10 or 11 (x64 or arm64), with Windows PowerShell 5.1 (built in) or PowerShell 7, in FullLanguage mode (an AppLocker or WDAC policy that constrains PowerShell stops the installer, and it says so).
 - [Docker Desktop](https://docs.docker.com/desktop/) with Compose v2 or newer, running, and set to Linux containers (the default). Your account must be able to use it (the `docker-users` group).
+- [Git for Windows](https://git-scm.com/download/win) (or `winget install --id Git.Git -e`): the Console is cloned at its ref and built from that clone. Not needed with `-ConsoleSource`.
 - About 10 GB of free disk space. The first build takes 10 to 20 minutes.
 - Optional: [Ollama for Windows](https://ollama.com) on this machine. As on macOS, the gateway container reaches it at `http://host.docker.internal:11434/v1`, and nothing needs changing. Or use `-WithOllama` to run Ollama in the stack.
 - With Docker Desktop's Hyper-V backend (not WSL 2), the drive holding the install folder must be shared with Docker (Settings, Resources, File sharing).
@@ -399,7 +435,18 @@ irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/insta
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.ps1))) -AdminEmail <the person's email>
 ```
 
-The parameters match the bash options: `-Dir`, `-Ref`, `-ConsoleRef`, `-AdminEmail`, `-AdminName`, `-WithOllama`, `-WithoutOllama`, `-OllamaUrl`, `-Uninstall` and `-Help`. Their environment variables are `MINDSTONE_DIR`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_ADMIN_EMAIL`, `MINDSTONE_ADMIN_NAME`, `MINDSTONE_WITH_OLLAMA=1`, `MINDSTONE_WITHOUT_OLLAMA=1`, `MINDSTONE_OLLAMA_BASE_URL` and `MINDSTONE_UNINSTALL=1`; ports and the project name are `CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT` and `MINDSTONE_PROJECT`, as in A1. A `$env:` variable lasts until the PowerShell window closes and applies to every run in it, so remove one you no longer want (`Remove-Item Env:\MINDSTONE_UNINSTALL`). A person at the console can leave out the email and answer the prompts; the password isn't shown.
+**Install from local checkouts** (a fork, or a private copy cloned with your own credentials). Run the script from the MindStone-Agent checkout and point it at both; `-ExecutionPolicy Bypass` lets this one run start a local script, which Windows refuses by default:
+
+```powershell
+Set-Location <your MindStone-Agent checkout>
+powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleSource ..\mindstone-console -AdminEmail <the person's email>
+# a single repository with the Console in its console folder:
+powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleSource .\console -AdminEmail <the person's email>
+```
+
+The images are then built from the checkouts as they are, and the compose file and the Console's config come from them, as with `--source` in A1. The paths are kept in `.env`, so updating is a `git pull` in the checkouts and the same command again; `-FromGitHub` goes back to GitHub. A checkout's path may hold letters, digits, spaces and `. _ \ @ + -`, and must be on this computer (not a network folder). A checkout whose files have Windows (CRLF) line endings, from git's `core.autocrlf`, is refused with the commands that check it out again with LF: its shell scripts would fail in the Linux containers. This repository sets LF itself (`.gitattributes`), so a fresh clone is fine.
+
+The parameters match the bash options: `-Dir`, `-Ref`, `-ConsoleRef`, `-Source`, `-ConsoleSource`, `-FromGitHub`, `-AdminEmail`, `-AdminName`, `-WithOllama`, `-WithoutOllama`, `-OllamaUrl`, `-WithUpdater`, `-WithoutUpdater`, `-Uninstall` and `-Help`. The host updater isn't available on Windows yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): `-WithUpdater` says so, and the install goes on without it; `-WithoutUpdater` is accepted too, and has nothing to remove. Their environment variables are `MINDSTONE_DIR`, `MINDSTONE_REF`, `CONSOLE_REF`, `MINDSTONE_ADMIN_EMAIL`, `MINDSTONE_ADMIN_NAME`, `MINDSTONE_WITH_OLLAMA=1`, `MINDSTONE_WITHOUT_OLLAMA=1`, `MINDSTONE_OLLAMA_BASE_URL` and `MINDSTONE_UNINSTALL=1`; ports and the project name are `CONSOLE_PORT`, `MINDSTONE_GATEWAY_PORT` and `MINDSTONE_PROJECT`, as in A1. A `$env:` variable lasts until the PowerShell window closes and applies to every run in it, so remove one you no longer want (`Remove-Item Env:\MINDSTONE_UNINSTALL`). A person at the console can leave out the email and answer the prompts; the password isn't shown.
 
 What differs from the bash installer:
 - The install folder is `%USERPROFILE%\.mindstone-stack` (`$HOME\.mindstone-stack`). The folder, the secrets files and `admin-password` can be read only by you (and SYSTEM): the Windows equivalent of modes 700 and 600, set with `icacls` and checked. The installer refuses a symbolic link or junction as the folder, your home folder, a drive's root, a folder that contains your home folder, and a network folder.
@@ -409,6 +456,8 @@ What differs from the bash installer:
 - After creating the admin, it signs in to the Console once with the new password (never shown). If the Console refuses the password, it stops with the reset command; if sign-in can't be checked (no answer, or another error), it warns and finishes the install.
 - Don't run `install-stack.sh --ref <a ref from before #180>` on a folder `install-stack.ps1` made: that older `compose.yml` doesn't know the volume and would start MongoDB on an empty `data/mongo`.
 - Before starting, it also checks that Docker Desktop runs Linux containers and that Windows hasn't reserved either port (`netsh interface ipv4 show excludedportrange protocol=tcp`).
+- The Console's clone (`console-src`) is made with no user or system git config (so Git for Windows' `core.autocrlf` doesn't change its line endings) and with long paths allowed. Its commit is printed and kept in `.env` as `CONSOLE_COMMIT`, as with the bash installer.
+- No host updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): the Console's Updates card shows when a newer release is out, with the PowerShell command that installs it: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/<tag>/install-stack.ps1))) -Ref <tag> -ConsoleRef <Console tag>`.
 
 **Check** (in PowerShell; they count and compare, and never show a value):
 
@@ -427,12 +476,12 @@ Remove-Variable login
 - the count is `6`, and `icacls` lists only you and `NT AUTHORITY\SYSTEM` for each file;
 - `/health` prints JSON with `"ok":true`, and the sign-in prints `200`.
 
-**Update, check and uninstall:**
+**Update, check and uninstall.** To update to a release, fetch the script at the release's tag and pass that tag as `-Ref`, with the Console release named in its notes as `-ConsoleRef`, as the Console's Updates card shows it. Use a release newer than the one you run: an install from `main` (the default) is usually ahead of the latest release.
 
 ```powershell
 Set-Location "$HOME\.mindstone-stack"
 $before = (Get-FileHash gateway.env, console.env).Hash -join ','
-irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/<tag>/install-stack.ps1))) -Ref <tag> -ConsoleRef <Console tag>
 if (((Get-FileHash gateway.env, console.env).Hash -join ',') -eq $before) { 'unchanged' }
 
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.ps1))) -Uninstall
@@ -1101,7 +1150,7 @@ Your changes go in `compose.override.yml` beside `compose.yml`: the installer in
 
 Restarting the gateway from the Console works: the service declares `MINDSTONE_AGENT_SUPERVISOR=docker` and `restart: unless-stopped`, so the gateway exits with code 75 and Docker starts it again (`docs/operations/GATEWAY_RESTART.md`). The gateway's own port can't be changed from the Console's settings in this stack: it listens on 19789 inside the container, and `MINDSTONE_GATEWAY_PORT` moves the host port.
 
-The installer builds the gateway from its git URL and the Console from a shallow clone at its ref (`console-src` in the install folder). To build from local checkouts instead, run the installer with `--source` and `--console-source`; it keeps their paths in `.env` as `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT`. A build context set there by hand that isn't an absolute path (a git URL, say) is left as it is.
+The installer builds the gateway from its git URL and the Console from a shallow clone at its ref (`console-src` in the install folder). To build from local checkouts instead, run the installer with `--source` and `--console-source` (`-Source` and `-ConsoleSource` on Windows); it keeps their paths in `.env` as `MINDSTONE_BUILD_CONTEXT` and `CONSOLE_BUILD_CONTEXT`. A build context set there by hand that isn't an absolute path (a git URL, say) is left as it is.
 
 ### The Pi container
 
@@ -1206,16 +1255,16 @@ Current operational docs:
 
 - [Deploying the stack for other people](docs/operations/STACK_DEPLOYMENT.md)
 - [Runtime Isolation Model](docs/operations/ISOLATION.md)
-- [Local Models Setup](docs/operations/LOCAL_MODELS.md)
+- [Local Models Setup](docs/operations/LOCAL_MODELS.md) · [Choosing a model](#choosing-a-model)
 - [Gateway API Reference](docs/gateway/API_REFERENCE.md)
 - [OpenWebUI Setup Prep](docs/gateway/OPENWEBUI.md)
-- [Personas](docs/operations/PERSONAS.md) · [Skills](docs/operations/SKILLS.md) · [Knowledgebases](docs/operations/KNOWLEDGEBASES.md) · [Workflows](docs/operations/WORKFLOWS.md)
+- [Personas](docs/operations/PERSONAS.md) · [Skills and skills on demand](docs/operations/SKILLS.md) · [Knowledgebases and kb_search](docs/operations/KNOWLEDGEBASES.md) · [Workflows](docs/operations/WORKFLOWS.md)
 - [Pack Authoring Guide](docs/operations/PACK_AUTHORING.md)
 - [Channel Connectors](docs/operations/CONNECTORS.md) · [Email](docs/operations/EMAIL_CONNECTOR.md) · [Calendar](docs/operations/CALENDAR_CONNECTOR.md) · [Teams](docs/operations/TEAMS_CONNECTOR_DESIGN.md)
 - [Sandboxed shell and network approvals](docs/operations/SANDBOX.md) · [Files out](docs/operations/FILES.md)
-- [Web tools](docs/operations/WEB_TOOLS.md) · [MCP servers](docs/operations/MCP.md) · [The deck service](docs/operations/DECKS.md)
-- [Delegation](docs/operations/DELEGATION.md)
-- [Releases and update checks](docs/operations/UPDATES.md)
+- [Web tools](docs/operations/WEB_TOOLS.md) · [The plan (todo)](docs/operations/TODO_TOOL.md) · [MCP servers](docs/operations/MCP.md) · [The deck service](docs/operations/DECKS.md)
+- [Delegation](docs/operations/DELEGATION.md) · [What the agent saves](docs/refactor/MEMORY_STRATEGY.md#the-agent-saves-what-its-told-342-pr-b)
+- [Releases, update checks and updating from the Console](docs/operations/UPDATES.md) · [Windows install](#a6-windows-powershell) · [Install from one repository](#install-from-one-repository-the-console-in-console)
 - [App Engine & Agent Mesh](docs/operations/APP_ENGINE.md)
 - [Live UAT Runbook](docs/operations/LIVE_UAT_RUNBOOK.md)
 - [Upstream Pi Strategy](docs/upstream/PI_BASE_STRATEGY.md)

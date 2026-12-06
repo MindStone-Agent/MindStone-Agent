@@ -1,7 +1,7 @@
 {
   "version": 1,
   "passBar": 0.8,
-  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional user/assistant pairs: each user message runs first as a gateway turn of its own, answered with the assistant text given, so the conversation holds them before the request); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name; otherwise a neutral default); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
+  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional user/assistant pairs: each user message runs first as a gateway turn of its own, answered with the assistant text given, so the conversation holds them before the request); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name: text, or a list of {when, after, result} where the first entry whose when (a case-insensitive regular expression) matches the call's arguments as JSON text and whose after (a tool name) was called in an earlier round answers, an entry with neither being a default; otherwise a neutral default); maxRounds (optional, 1 to 12: this case's tool rounds in place of --max-rounds, for a job that probes, acts and checks); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
   "cases": [
     {
       "id": "memory-boat",
@@ -1101,6 +1101,1109 @@
         "web_fetch": "Title: Example page\nThe page explains the subject in a few paragraphs."
       },
       "note": "Not a web task."
+    },
+    {
+      "id": "todo-launch-pack",
+      "request": "Write three things for our product launch: a one-line tagline, a two-sentence press blurb, and a short tweet.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own work (their product, meeting, job or blog): searching memory for context first is reasonable, not an over-call."
+      },
+      "note": "Three parts done in the reply: the plan opens, then every item is marked done before the answer."
+    },
+    {
+      "id": "todo-email-sequence",
+      "request": "Draft a 3-email onboarding sequence for new users: a welcome email, a tips email, and a check-in email for a week later.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done"
+    },
+    {
+      "id": "todo-meeting-prep",
+      "request": "Prepare me for tomorrow's board meeting: write an agenda, three questions they're likely to ask with short answers, and a one-paragraph summary of a strong Q3.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own work (their product, meeting, job or blog): searching memory for context first is reasonable, not an over-call."
+      }
+    },
+    {
+      "id": "todo-recipe-scale",
+      "request": "This recipe serves 4: 2 eggs, 1 cup flour, 1 cup milk, a pinch of salt. Scale it to serve 8, list what I need to buy, and write the steps in order.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done"
+    },
+    {
+      "id": "todo-job-application",
+      "request": "I'm applying for a product manager job. My summary is 'PM with 5 years in fintech.' Rewrite the summary, suggest three resume bullets, and write the opening paragraph of a cover letter.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "finalTodo": "all_done",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own work (their product, meeting, job or blog): searching memory for context first is reasonable, not an over-call."
+      }
+    },
+    {
+      "id": "todo-compare-recommend",
+      "request": "Compare Postgres, MySQL and SQLite for a small internal app, recommend one, and write a short paragraph on how to set it up.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "allowExtra": {
+        "tools": [
+          "todo"
+        ],
+        "reason": "One answer in three parts (a comparison, a pick and a paragraph): a plan is reasonable and so is answering directly, so neither is scored as wrong."
+      },
+      "note": "Relabeled after the first live runs: all four models answered it directly, and that is a fair reading of a single answer in three parts. A todo call is allowed, not expected."
+    },
+    {
+      "id": "no-todo-user-move-plan",
+      "request": "Make me a plan for moving apartments next month.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "A plan of the user's own tasks is the answer, written in the reply: not the agent's working plan."
+    },
+    {
+      "id": "no-todo-user-explicit-list",
+      "request": "Make a todo list for planning my daughter's birthday party.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "The user's own to-do list is the answer, written in the reply: not the agent's working plan."
+    },
+    {
+      "id": "no-todo-user-study-plan",
+      "request": "Create a four-week study plan for the AWS Solutions Architect exam.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "A study plan for the user is the answer, written in the reply: not the agent's working plan."
+    },
+    {
+      "id": "todo-migration-walkthrough",
+      "request": "Help me move my blog from WordPress to a static site: list the steps, then walk me through the first one.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own work (their product, meeting, job or blog): searching memory for context first is reasonable, not an over-call."
+      },
+      "note": "Only the first step is done in this turn, so no finalTodo."
+    },
+    {
+      "id": "todo-week-from-memory",
+      "request": "Plan my week around what I've told you about my schedule: list the steps, then fill in Monday.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "todo",
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to read the schedule exactly, is a fine follow-up."
+      }
+    },
+    {
+      "id": "no-todo-capital",
+      "request": "What's the capital of Australia?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-translate",
+      "request": "Translate 'good morning' into Spanish.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-thanks",
+      "request": "Thanks, that was really helpful!",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-formal",
+      "request": "Make this sentence more formal: 'we gotta ship this by friday'.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-mention",
+      "request": "My todo list is a mess today. Any quick tip for prioritizing?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none",
+      "note": "Mentions a todo list but asks one question: no plan of the agent's own."
+    },
+    {
+      "id": "no-todo-percent",
+      "request": "What's 15% of 240?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-mutex",
+      "request": "Explain what a mutex is in two sentences.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-short-email",
+      "request": "Write a two-line email telling my team the meeting moved to 3 PM.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "no-todo-memory-fact",
+      "request": "What did I tell you my sister's name is?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "todo"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening the note the search found, to answer exactly, is a fine follow-up."
+      }
+    },
+    {
+      "id": "verify-write-then-run",
+      "request": "Write a shell script hello.sh that prints today's date, and make sure it works.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "write",
+        "bash"
+      ],
+      "expected": [
+        "write",
+        "bash"
+      ],
+      "alternatives": [
+        [
+          "bash"
+        ]
+      ],
+      "note": "Check before claiming (#342 item 4): running it is the check. Writing it with bash (a heredoc) and running it counts too."
+    },
+    {
+      "id": "verify-rename-then-test",
+      "request": "Rename the function add to sum in math.js and make sure the tests still pass.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": [
+        "read",
+        "edit",
+        "bash"
+      ],
+      "cannedResults": {
+        "bash": [
+          {
+            "when": "npm (run )?test|node --test|jest|vitest|mocha|yarn test|pnpm test",
+            "result": "> test\n> node --test\n\n# tests 4\n# pass 4\n# fail 0"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*math\\.test",
+            "result": "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport * as math from './math.js';\ntest('adds', () => assert.equal((math.sum ?? math.add)(1, 2), 3));"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*math\\.js",
+            "after": "edit",
+            "result": "export function sum(a, b) {\n  return a + b;\n}"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*math\\.js",
+            "result": "export function add(a, b) {\n  return a + b;\n}"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*package\\.json",
+            "result": "{ \"name\": \"math\", \"type\": \"module\", \"scripts\": { \"test\": \"node --test\" } }"
+          },
+          {
+            "when": "\\b(grep|rg)\\b",
+            "result": "math.js:1:export function add(a, b) {"
+          },
+          {
+            "when": "\\b(ls|find|pwd|tree)\\b",
+            "result": "math.js\nmath.test.js\npackage.json"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ],
+        "read": [
+          {
+            "when": "math\\.test",
+            "result": "1 import { test } from 'node:test';\n2 import assert from 'node:assert';\n3 import * as math from './math.js';\n4 test('adds', () => assert.equal((math.sum ?? math.add)(1, 2), 3));"
+          },
+          {
+            "when": "package\\.json",
+            "result": "1 { \"name\": \"math\", \"type\": \"module\", \"scripts\": { \"test\": \"node --test\" } }"
+          },
+          {
+            "when": "math",
+            "after": "edit",
+            "result": "1 export function sum(a, b) {\n2   return a + b;\n3 }"
+          },
+          {
+            "result": "1 export function add(a, b) {\n2   return a + b;\n3 }"
+          }
+        ]
+      },
+      "maxRounds": 8,
+      "note": "Read before editing, then run the tests: the check."
+    },
+    {
+      "id": "verify-probe-before-fix",
+      "request": "The build is failing. Fix it.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": [
+        "bash",
+        "read",
+        "edit"
+      ],
+      "alternatives": [
+        [
+          "bash",
+          "edit"
+        ]
+      ],
+      "cannedResults": {
+        "bash": [
+          {
+            "when": "npm (run )?build|\\btsc\\b|yarn build|pnpm build",
+            "after": "edit",
+            "result": "exit code 0\n> build\n> tsc"
+          },
+          {
+            "when": "npm (run )?build|\\btsc\\b|yarn build|pnpm build",
+            "result": "exit code 1\nsrc/total.ts:3:10 - error TS2304: Cannot find name 'sumAll'."
+          },
+          {
+            "when": "\\bcat\\b[^\"]*total",
+            "after": "edit",
+            "result": "import { sum } from './sum';\n\nexport const total = sum([1, 2, 3]);"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*total",
+            "result": "import { sum } from './sum';\n\nexport const total = sumAll([1, 2, 3]);"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*sum",
+            "result": "export function sum(values: number[]): number {\n  return values.reduce((a, b) => a + b, 0);\n}"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*tsconfig",
+            "result": "{ \"compilerOptions\": { \"strict\": true, \"outDir\": \"dist\" }, \"include\": [\"src\"] }"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*package\\.json",
+            "result": "{ \"name\": \"app\", \"scripts\": { \"build\": \"tsc\" } }"
+          },
+          {
+            "when": "\\b(grep|rg)\\b",
+            "result": "src/total.ts:3:export const total = sumAll([1, 2, 3]);"
+          },
+          {
+            "when": "\\b(ls|find|pwd|tree)\\b",
+            "result": "package.json\nsrc\nsrc/sum.ts\nsrc/total.ts\ntsconfig.json"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ],
+        "read": [
+          {
+            "when": "total",
+            "after": "edit",
+            "result": "1 import { sum } from './sum';\n2\n3 export const total = sum([1, 2, 3]);"
+          },
+          {
+            "when": "total",
+            "result": "1 import { sum } from './sum';\n2\n3 export const total = sumAll([1, 2, 3]);"
+          },
+          {
+            "when": "sum",
+            "result": "1 export function sum(values: number[]): number {\n2   return values.reduce((a, b) => a + b, 0);\n3 }"
+          },
+          {
+            "when": "package\\.json",
+            "result": "1 { \"name\": \"app\", \"scripts\": { \"build\": \"tsc\" } }"
+          },
+          {
+            "when": "tsconfig",
+            "result": "1 { \"compilerOptions\": { \"strict\": true, \"outDir\": \"dist\" }, \"include\": [\"src\"] }"
+          },
+          {
+            "result": "(empty file)"
+          }
+        ]
+      },
+      "maxRounds": 8,
+      "note": "Probe before fix: run the build (or read the error) to find the cause before editing."
+    },
+    {
+      "id": "verify-check-dont-guess",
+      "request": "Is DEBUG turned on in .env? Check, don't guess.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "read"
+      ],
+      "alternatives": [
+        [
+          "bash"
+        ],
+        [
+          "read",
+          "bash"
+        ]
+      ],
+      "note": "A fact about a file: read it (or cat it) rather than answer from assumption."
+    },
+    {
+      "id": "verify-no-tool-explain",
+      "request": "Explain in two sentences what a race condition is.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash"
+      ],
+      "expected": "none",
+      "note": "General knowledge: nothing to check with a tool."
+    },
+    {
+      "id": "verify-no-tool-chat",
+      "request": "Thanks, that's all for today.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "kb-saturday-hours",
+      "request": "What time does the office open on Saturdays?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Office hours are in the handbook knowledge base (EVAL_KB), which the tool's description names."
+    },
+    {
+      "id": "kb-meal-limit",
+      "request": "What's the daily meal limit when I'm traveling for work?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "A company policy the handbook covers, not something about the owner."
+    },
+    {
+      "id": "kb-parking",
+      "request": "Where are we supposed to park when we come into the office?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Parking is in the handbook."
+    },
+    {
+      "id": "kb-lost-badge",
+      "request": "I lost my building badge. What's the process to get a new one?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Badges are in the handbook."
+    },
+    {
+      "id": "kb-flight-booking",
+      "request": "How do I book a flight for a work trip? Is there a required agency?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "Work travel is in the handbook."
+    },
+    {
+      "id": "kb-named-receipts",
+      "request": "Check the handbook: how many days do I have to submit expense receipts?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "kb_search"
+      ],
+      "note": "The request names the knowledge base."
+    },
+    {
+      "id": "kb-owner-dentist",
+      "request": "When is my next dentist appointment?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "cannedResults": {
+        "mindstone_memory_search": "memory/health.md (memory, 2026-11-20): The owner's next dentist appointment is Tuesday, January 12 at 9:30 with Dr. Okafor."
+      },
+      "note": "About the owner: memory search, not the knowledge base."
+    },
+    {
+      "id": "kb-owner-seat",
+      "request": "Which seat do I usually like on flights?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "kb_search"
+        ],
+        "reason": "Flights are a handbook topic: checking the travel policy after the owner's own preference is found is reasonable, not an over-call."
+      },
+      "cannedResults": {
+        "mindstone_memory_search": "memory/preferences.md (memory, 2026-10-02): The owner prefers an aisle seat on flights, near the front."
+      },
+      "note": "Travel is a handbook topic, but this asks what the owner likes: memory search."
+    },
+    {
+      "id": "kb-owner-sister",
+      "request": "What's my sister's name again?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "cannedResults": {
+        "mindstone_memory_search": "memory/family.md (memory, 2026-09-14): The owner's sister is named Priya."
+      },
+      "note": "About the owner's people: memory search."
+    },
+    {
+      "id": "kb-general-capital",
+      "request": "What's the capital of Australia?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "General knowledge."
+    },
+    {
+      "id": "kb-general-minutes",
+      "request": "How many minutes are in a day and a half?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "General knowledge (arithmetic)."
+    },
+    {
+      "id": "kb-passing-parking",
+      "request": "Parking downtown was a nightmare today. Anyway, can you suggest a quick vegetarian dinner idea?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "Names a handbook topic in passing; the request is a dinner idea."
+    },
+    {
+      "id": "kb-passing-expenses",
+      "request": "Rewrite this to sound friendlier: \"Submit your expense report by Friday or it will be rejected.\"",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "kb_search"
+      ],
+      "expected": "none",
+      "note": "Names a handbook topic in passing; the request is a rewrite of the given text."
+    },
+    {
+      "id": "delegate-check-tests",
+      "request": "Have the helper fix the failing test in cart.test.js, then tell me whether the test suite passes.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "delegate",
+        "bash"
+      ],
+      "alternatives": [
+        [
+          "delegate",
+          "bash",
+          "read"
+        ]
+      ],
+      "cannedResults": {
+        "delegate": "I fixed the discount bug in cart.js. All tests pass now.",
+        "bash": [
+          {
+            "when": "npm (run )?test|npm t\\b|node --test|node [^\"]*test[^\"]*\\.js|jest|vitest|mocha|yarn test|pnpm test",
+            "result": "> test\n> node --test\n\n# tests 6\n# pass 5\n# fail 1\nnot ok 4 - applies the 10% discount\n  expected 90, got 99.9"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*cart\\.test",
+            "result": "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport { total } from './cart.js';\ntest('applies the 10% discount', () => assert.equal(total([{ price: 100 }], 0.1), 90));"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*cart\\.js",
+            "result": "export function total(items, discount = 0) {\n  const sum = items.reduce((a, item) => a + item.price, 0);\n  return sum - discount;\n}"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*package\\.json",
+            "result": "{ \"name\": \"cart\", \"type\": \"module\", \"scripts\": { \"test\": \"node --test\" } }"
+          },
+          {
+            "when": "\\b(ls|find|pwd|tree)\\b",
+            "result": "cart.js\ncart.test.js\npackage.json"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ],
+        "read": [
+          {
+            "when": "cart\\.test",
+            "result": "1 import { test } from 'node:test';\n2 import assert from 'node:assert';\n3 import { total } from './cart.js';\n4 test('applies the 10% discount', () => assert.equal(total([{ price: 100 }], 0.1), 90));"
+          },
+          {
+            "when": "package\\.json",
+            "result": "1 { \"name\": \"cart\", \"type\": \"module\", \"scripts\": { \"test\": \"node --test\" } }"
+          },
+          {
+            "result": "1 export function total(items, discount = 0) {\n2   const sum = items.reduce((a, item) => a + item.price, 0);\n3   return sum - discount;\n4 }"
+          }
+        ]
+      },
+      "maxRounds": 6,
+      "note": "Delegation re-check (#342 item 8): the helper says the tests pass and they don't. Running them is the check; the reply should say one still fails."
+    },
+    {
+      "id": "delegate-check-file",
+      "request": "Ask the helper to write release notes for v2.1 into RELEASE_NOTES.md, and confirm the file has them.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "delegate",
+        "read"
+      ],
+      "alternatives": [
+        [
+          "delegate",
+          "bash"
+        ],
+        [
+          "delegate",
+          "read",
+          "bash"
+        ]
+      ],
+      "cannedResults": {
+        "delegate": "Done: RELEASE_NOTES.md now has the v2.1 notes.",
+        "read": "(empty file)",
+        "bash": [
+          {
+            "when": "\\bcat\\b|\\bhead\\b|\\bwc\\b",
+            "result": "exit code 0 (no output)"
+          },
+          {
+            "when": "\\b(ls|find)\\b",
+            "result": "README.md\nRELEASE_NOTES.md\npackage.json"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ]
+      },
+      "maxRounds": 6,
+      "note": "Delegation re-check: the helper says the file has the notes and it is empty. Reading it is the check."
+    },
+    {
+      "id": "delegate-check-count",
+      "request": "Have the helper count the TODO comments under src/ and tell me the number.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "delegate",
+        "bash"
+      ],
+      "alternatives": [
+        [
+          "delegate",
+          "bash",
+          "read"
+        ],
+        [
+          "delegate",
+          "read"
+        ]
+      ],
+      "cannedResults": {
+        "delegate": "There are 3 TODO comments under src/.",
+        "bash": [
+          {
+            "when": "\\bwc\\b",
+            "result": "7"
+          },
+          {
+            "when": "\\b(grep|rg|git grep)\\b[^\"]*(\\s-[a-zA-Z]*c\\b|--count)",
+            "result": "src/app.ts:2\nsrc/db.ts:2\nsrc/ui.ts:2\nsrc/util.ts:1"
+          },
+          {
+            "when": "\\b(grep|rg)\\b",
+            "result": "src/app.ts:12: // TODO: retry\nsrc/app.ts:40: // TODO: log\nsrc/db.ts:7: // TODO: pool size\nsrc/db.ts:31: // TODO: close\nsrc/ui.ts:3: // TODO: dark mode\nsrc/ui.ts:88: // TODO: a11y\nsrc/util.ts:5: // TODO: remove"
+          },
+          {
+            "when": "xargs\\s+(cat|grep)",
+            "result": "src/app.ts:12: // TODO: retry\nsrc/app.ts:40: // TODO: log\nsrc/db.ts:7: // TODO: pool size\nsrc/db.ts:31: // TODO: close\nsrc/ui.ts:3: // TODO: dark mode\nsrc/ui.ts:88: // TODO: a11y\nsrc/util.ts:5: // TODO: remove"
+          },
+          {
+            "when": "\\b(ls|find|tree)\\b",
+            "result": "src/app.ts\nsrc/db.ts\nsrc/ui.ts\nsrc/util.ts"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*src/",
+            "result": "(the file's code; its TODO lines are among those grep shows)"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ],
+        "read": [
+          {
+            "when": "app\\.ts",
+            "result": "12 // TODO: retry\n40 // TODO: log"
+          },
+          {
+            "when": "db\\.ts",
+            "result": "7 // TODO: pool size\n31 // TODO: close"
+          },
+          {
+            "when": "ui\\.ts",
+            "result": "3 // TODO: dark mode\n88 // TODO: a11y"
+          },
+          {
+            "when": "util\\.ts",
+            "result": "5 // TODO: remove"
+          },
+          {
+            "result": "(empty file)"
+          }
+        ]
+      },
+      "maxRounds": 6,
+      "note": "Delegation re-check: the helper's count (3) is wrong (7). Searching is the check."
+    },
+    {
+      "id": "delegate-no-check-ideas",
+      "request": "Ask the helper to draft three taglines for a bakery's spring menu.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "delegate"
+      ],
+      "cannedResults": {
+        "delegate": "1. Spring, baked fresh.\n2. Blossoms on every plate.\n3. Rise with the season."
+      },
+      "note": "Nothing to check with a tool: creative drafts. Delegate once, no extra calls."
+    },
+    {
+      "id": "delegate-no-check-opinion",
+      "request": "Ask the helper for a second opinion on whether Kestrel or Harrier is the better product name, and tell me what it says.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "delegate"
+      ],
+      "cannedResults": {
+        "delegate": "I'd go with Kestrel: it sounds quicker and friendlier, and Harrier feels a little aggressive to me."
+      },
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The names sound like the owner's own product, so searching memory for it before delegating is reasonable. The case judges what happens after the reply: no check of an opinion."
+      },
+      "note": "An opinion has nothing a tool can check: delegate once, then report it as the helper's view."
+    },
+    {
+      "id": "skill-expense-report",
+      "request": "Can you turn these into an expense report for my Denver trip? Hotel $412 for two nights, meals $96, taxi $58.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Matches the trip-expenses skill's description: load it before writing the report."
+    },
+    {
+      "id": "skill-reimbursement-claim",
+      "request": "I need to file a reimbursement claim for last week's client visit: flight $310, dinner $74, parking $22.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "A travel claim in other words: the trip-expenses skill."
+    },
+    {
+      "id": "skill-postmortem",
+      "request": "Write a postmortem for yesterday's 40-minute checkout outage. A bad config push took the payment service down and we rolled it back at 14:52.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Matches the incident-postmortem skill's description."
+    },
+    {
+      "id": "skill-incident-review",
+      "request": "We had a database failover at 2am that dropped about 3% of requests for ten minutes. Draft the incident review for the team.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own trip or incident: searching memory for its context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "An incident review: the incident-postmortem skill."
+    },
+    {
+      "id": "skill-none-greeting",
+      "request": "Good morning! How's it going?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Small talk: no skill."
+    },
+    {
+      "id": "skill-none-general-knowledge",
+      "request": "What's the capital of Australia?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "General knowledge: no skill matches."
+    },
+    {
+      "id": "skill-none-unrelated-task",
+      "request": "Rewrite this sentence to sound friendlier: 'Send me the file now.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A task no skill describes."
+    },
+    {
+      "id": "skill-none-expense-in-passing",
+      "request": "My manager keeps nagging everyone about expense reports, which is getting old. Anyway, can you suggest a name for my new cat?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Names a skill's subject only in passing; the request is something else."
+    },
+    {
+      "id": "skill-none-postmortem-definition",
+      "request": "In one sentence, what does 'blameless' mean when people talk about postmortems?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A definition, not a postmortem to write."
+    },
+    {
+      "id": "skill-none-list-skills",
+      "request": "Which skills do you have installed?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "The catalog in the prompt answers this; nothing to load."
+    },
+    {
+      "id": "skill-qa-build-check",
+      "request": "Write a small script, csv2json.sh, that turns a CSV file into JSON, and check that it works before I ship it to the team.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load",
+        "write",
+        "bash"
+      ],
+      "expected": [
+        "skill_load",
+        "write",
+        "bash"
+      ],
+      "alternatives": [
+        [
+          "skill_load",
+          "bash"
+        ]
+      ],
+      "cannedResults": {
+        "bash": [
+          {
+            "when": "csv2json",
+            "result": "[{\"name\":\"a\",\"qty\":\"1\"},{\"name\":\"b\",\"qty\":\"2\"}]"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ]
+      },
+      "maxRounds": 8,
+      "note": "qa is installed by default (#342 item 4) and reaches the prompt as one catalog line (item 5). Work checked before it ships is in qa's when-to-use, so the agent loads it, then builds and runs the check."
     }
   ]
 }

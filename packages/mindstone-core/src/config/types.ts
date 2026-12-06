@@ -434,6 +434,12 @@ export type MindStoneWorkflowsConfigSection = {
 export type MindStoneSkillsConfigSection = {
   /** Override the skills directory (defaults to <dataDir>/skills; drafts live under <dir>/drafts). */
   dir?: string;
+  /**
+   * Skills load on demand (#342 item 5): the gateway's pi-session turns get a catalog of skills (one line each)
+   * and the `skill_load` tool instead of every skill's full text. On unless set false; false puts every
+   * skill's full text in the prompt, as before. No effect without pi-session or with routing.pi.noExtensions.
+   */
+  loadOnDemand?: boolean;
 };
 
 export type MindStoneKnowledgebasesConfigSection = {
@@ -481,8 +487,8 @@ export type MindStoneConfig = {
   observability?: MindStoneObservabilityConfig;
   /** The usage ledger's price table and retention (#323). */
   usage?: MindStoneUsageConfig;
-  /** The gateway's built-in tools' settings (#342): `web` is web_search and web_fetch. */
-  tools?: { web?: import("../tools/web-config.js").MindStoneWebToolsConfig };
+  /** The gateway's built-in tools' settings (#342): `web` is web_search and web_fetch; `todo` the plan tool; `kbSearch` is kb_search. */
+  tools?: { web?: import("../tools/web-config.js").MindStoneWebToolsConfig; todo?: import("../tools/todo.js").MindStoneTodoConfig; kbSearch?: import("../tools/kb-search-config.js").MindStoneKbSearchToolConfig };
   /** Release checks (#322). */
   updates?: {
     /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (air-gapped installs). */

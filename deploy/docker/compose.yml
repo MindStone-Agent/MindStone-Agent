@@ -11,7 +11,7 @@
 #   librechat.yaml  the Console's config (from mindstone-console/mindstone/).
 #
 # Both images are built locally: the gateway from its public git repo at
-# MINDSTONE_REF, and the Console from the shallow clone install-stack.sh makes at
+# MINDSTONE_REF, and the Console from the shallow clone the installer makes at
 # CONSOLE_REF (console-src, set as CONSOLE_BUILD_CONTEXT in .env). To build from
 # local checkouts instead, set MINDSTONE_BUILD_CONTEXT and CONSOLE_BUILD_CONTEXT
 # to their paths.
@@ -60,6 +60,9 @@ services:
       MINDSTONE_EGRESS_ALLOW_FILE: /home/node/.mindstone-egress/allow.json
       # The host updater's status (#322), read-only: the gateway shows it and can't write it.
       MINDSTONE_UPDATE_STATUS_DIR: /home/node/.mindstone-update
+      # Which installer made the install (#357, written to .env by install-stack.sh or install-stack.ps1): the
+      # Console's Updates card shows that installer's update command. Empty for a stack started another way.
+      MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # The DNS search domain is pinned: the host's search domain is never added to the stack's

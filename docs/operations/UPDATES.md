@@ -55,8 +55,11 @@ Both endpoints are admin-only, behind the same credential and role as the rest o
   - `checkedAt`;
   - `latest`: `version`, `tag`, `url`, `publishedAt`, `prerelease`, the release `notes`, and `consoleVersion` (the Console version the notes name);
   - `updateAvailable`: true when `latest` is newer than this install;
-  - `error`.
+  - `error`;
+  - `installer`: `sh` or `ps1`, the installer that made the install (#357), absent when unknown.
 - `POST /admin/updates/check` checks now and answers the same, and it is audited (`updates_checked`). With `check` false it answers `409`, and that refusal is audited.
+
+**Which installer made the install (#357).** `install-stack.sh` and `install-stack.ps1` each write `MINDSTONE_INSTALLER` (`sh` or `ps1`) to the stack's `.env`, and compose passes it to the gateway, which reports it as `installer` in `GET /admin/updates`. Without the host updater, the Console's Updates card shows that installer's command for the newer release, fetching the installer at the release's own tag as it is run: `curl -fsSL https://raw.githubusercontent.com/<repo>/<tag>/install-stack.sh | bash -s -- --ref <tag> --console-ref <Console tag>` on macOS and Linux, and `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/<repo>/<tag>/install-stack.ps1))) -Ref <tag> -ConsoleRef <Console tag>` on Windows (`<repo>` is the one the gateway checks for releases; `--console-ref` / `-ConsoleRef` is there only when the release notes name a Console version). For an install built from local checkouts, that command rebuilds the checkouts as they are (`--ref` isn't used with a local source): update them with git and run the install command again, or add `--from-github` (`-FromGitHub`). For a stack started another way (no `MINDSTONE_INSTALLER`), it points at the README's update steps instead of a command. An install made before this change has no `MINDSTONE_INSTALLER` until the installer runs again.
 
 ## Updating from the Console (host updater)
 
@@ -70,11 +73,11 @@ It installs a small script, `<dir>/updater/mindstone-updater.sh`, that runs ever
 - **macOS:** a launchd agent (`~/Library/LaunchAgents/com.mindstone.mindstone-updater-<project>.plist`).
 - **Linux:** a systemd user timer (`mindstone-updater-<project>.timer`). To keep it running while you are logged out, run `loginctl enable-linger $USER`.
 
-It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without-updater` (or `--uninstall`) removes it. Windows (`install-stack.ps1`) has no updater yet.
+It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without-updater` (or `--uninstall`) removes it. Windows (`install-stack.ps1`) has no updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): `-WithUpdater` there says so and installs without it.
 
 ### What an update does
 
-1. **The admin asks.** `POST /admin/updates/apply` with the version records a request in the gateway's own data folder (`<dataDir>/admin/update-request.json`) and audits it (`update_requested`). The request is refused unless all of these hold:
+1. **The admin asks.** In the Console, the Updates card's **Update to <version>** button, then the confirmation, sends `POST /admin/updates/apply` with the version. That records a request in the gateway's own data folder (`<dataDir>/admin/update-request.json`) and audits it (`update_requested`). The request is refused unless all of these hold:
    - the advanced-settings permission is on;
    - an updater has checked in within 10 minutes;
    - the version is exactly the newer release the last check found;
@@ -113,7 +116,6 @@ The updater's settings (`<dir>/updater/updater.conf`, `KEY=VALUE`):
 | `COOLDOWN_MINUTES` | `30` | Minutes after an attempt before another is taken. |
 | `HEALTH_TIMEOUT_SECONDS` | `600` | How long the new version has to come up (at most 3600). |
 
-## Not yet
+## Coming
 
-- **Console button:** an Update button in the Console's Updates card (a separate mindstone-console change). Until then, the request is `POST /admin/updates/apply`.
-- **Windows:** a scheduled task for `install-stack.ps1`.
+- **Windows:** a host updater (a scheduled task) for `install-stack.ps1` (#357). Until then, a Windows install updates by running the installer again (see the README's A6).

@@ -33,6 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
+import { kbSearchToolsForTurn } from "./kb-search-tool.js";
 import { probeWebSearch, webToolsForTurn } from "./web-tools.js";
 import { agentSaveToolsForTurn } from "./agent-saves.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
@@ -41,6 +42,8 @@ import { DecisionModelGate } from "./decision-model.js";
 import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
 import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn } from "./experiential-weighting.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
+import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
+import { skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -259,6 +262,9 @@ import {
   isWorkingNoteSessionKey,
   peekWorkingNote,
   readWorkingNote,
+  revertTodoForRewind,
+  clearTodo,
+  todoSettings,
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
@@ -420,8 +426,10 @@ import {
   loadMindStoneSkillArtifact,
   parseSkillProposal,
   buildMindStoneSkillsPrompt,
+  skillsLoadOnDemand,
   skillDraftsDir,
   skillsDirFromConfig,
+  seedDefaultMindStoneSkills,
   uninstallMindStoneSkill,
   readDisabledMindStoneSkills,
   setMindStoneSkillDisabled,
@@ -2827,7 +2835,26 @@ async function runConfiguredRouteUncounted(input: {
   // is skipped and the turn runs exactly as before.
   const classification = classificationPolicyFor(input.config);
   const delegateChildTurn = isDelegateChildRun(input.metadata);
-  const rewindRequest = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
+  // Set when the session settles this turn's rewind (an edit or a regenerate that stood). A rewind the
+  // session undoes (an empty or failed reply) never calls onRewound, so nothing taken back is retracted (#355).
+  // If the undo itself fails, the session stays on the new branch but onRewound is still not called: the note
+  // keeps those items (a kept item, never a wrongful retraction).
+  let rewindSettled = false;
+  // The working note's retraction for this turn's settled rewind, set once the turn knows its owner context. A
+  // stopped turn that showed text keeps its rewind (the session settles it) but ends by throwing, so the catch
+  // runs this too (#359); a rewind the session undoes never settles, so nothing is retracted.
+  let retractWorkingNoteForSettledRewind: (() => boolean) | undefined;
+  const askedRewind = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
+  const rewindRequest: unknown =
+    typeof askedRewind === "object" && askedRewind !== null
+      ? {
+          ...(askedRewind as PiSessionRewindRequest),
+          onRewound: (droppedUserTurns: number) => {
+            rewindSettled = true;
+            (askedRewind as PiSessionRewindRequest).onRewound?.(droppedUserTurns);
+          },
+        }
+      : askedRewind;
   const classificationSurface = source?.substrate ?? "gateway";
   // What this turn's raise is marked with: a rewind that settles in this turn keeps it.
   const raiseToken = randomUUID();
@@ -2905,6 +2932,12 @@ async function runConfiguredRouteUncounted(input: {
     });
   }
 
+  // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
+  const turnUserEntry = [...entries].reverse().find((entry) => entry.role === "user");
+  const turnUserEntryId = typeof turnUserEntry?.id === "string" && turnUserEntry.id ? turnUserEntry.id : undefined;
+  // The user messages an edit or a regenerate in this turn takes back (#342 item 3): the plan in the prompt leaves
+  // out what their turns wrote, and when the rewind settles (onRewound, below) those versions go.
+  const todoTakenBack = resolveRoutingMode(input.config) === "pi-session" && rewindRequest !== undefined && turnUserEntry ? workingNoteRewindChange(entries, turnUserEntry, rewindRequest, { ownerWordsOnly: false }).retracted : [];
   // The scope every model call of this turn runs in (#324 PR 3, §3.1): the ticket preflight minted and
   // the turn's level, read again on each call (a concurrent turn may raise the conversation). The guarded
   // Pi runtime checks each call's actual model against it; it closes when the turn ends, so a call made
@@ -2928,7 +2961,7 @@ async function runConfiguredRouteUncounted(input: {
   const inCallScope = <T,>(fn: () => T): T => (callScope ? withClassificationScope(callScope, fn) : fn());
   // The rewind this turn carries, with classification's part added (§3.3): a rewind that settles drops
   // the taken-back messages' raises; one the decision needed and didn't get stops the turn unsent.
-  let turnMetadata = input.metadata;
+  let turnMetadata = rewindRequest !== askedRewind ? { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: rewindRequest } : input.metadata;
   try {
     if (classified) {
       const hashes = resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined;
@@ -2953,6 +2986,30 @@ async function runConfiguredRouteUncounted(input: {
       turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
       // A route is said before the reply starts, beside it, as a tool line is (§4.3).
       if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
+    }
+    // The plan's part of the rewind (#342 item 3): only a rewind that settles (onRewound, which fires when the
+    // session keeps it, not when it is undone after an empty or failed reply) takes the plan back.
+    if (todoTakenBack.length > 0) {
+      const current = turnMetadata?.[PI_SESSION_REWIND_METADATA_KEY];
+      if (current && typeof current === "object") {
+        const asked = current as PiSessionRewindRequest;
+        const takenBack = todoTakenBack;
+        turnMetadata = {
+          ...turnMetadata,
+          [PI_SESSION_REWIND_METADATA_KEY]: {
+            ...asked,
+            onRewound: (droppedUserTurns: number) => {
+              try {
+                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id });
+                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
+              } catch (error) {
+                console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
+              }
+              asked.onRewound?.(droppedUserTurns);
+            },
+          } satisfies PiSessionRewindRequest,
+        };
+      }
     }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
@@ -3020,6 +3077,42 @@ async function runConfiguredRouteUncounted(input: {
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
     // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
     const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
+    // The working note's retraction for a settled rewind (#201, #359), shared by the reply path and the catch: the
+    // taken-back owner messages leave the note's queue and an item made only from them closes. Returns whether a
+    // regenerate's citations moved to this turn's entry.
+    let workingNoteRetractionRan = false;
+    retractWorkingNoteForSettledRewind = ownerLearningTurn
+      ? () => {
+          // Once a turn: a failure after the reply path already retracted must not retract again.
+          if (!rewindSettled || workingNoteRetractionRan) return false;
+          workingNoteRetractionRan = true;
+          // The note is touched only when it is on in the config or already has a file (as on the reply path).
+          if (!workingNoteConfiguredOn(input.config) && !existsSync(workingNoteFile(input.sessionKey))) return false;
+          const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
+          if (!userEntry) return false;
+          const ownerWordsOnly = learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry);
+          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+          const droppedIds = change.retracted;
+          if (!droppedIds.length && !change.moved) return false;
+          const retracted = retractWorkingNoteSources(input.sessionKey, change);
+          if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
+            appendTranscriptEntry({
+              sessionKey: input.sessionKey,
+              agentId: input.agentId,
+              role: "event",
+              text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
+              runId: run.id,
+              source,
+              metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+            });
+          }
+          // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
+          return retracted.movedSources > 0;
+        }
+      : undefined;
+    // Skills on demand (#342 item 5): one decision for the skills block's form and the skill_load tool.
+    const skillsDir = skillsDirFromConfig(input.config);
+    const skillsCatalog = skillsCatalogForTurn({ config: input.config, toolsAllowed });
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({
@@ -3031,6 +3124,14 @@ async function runConfiguredRouteUncounted(input: {
         onRead: (documentId) => {
           countMemoryRead({ config: input.config, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
         },
+      }),
+      // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
+      ...kbSearchToolsForTurn({
+        config: input.config,
+        audience: input.audience,
+        ...((input.recallScope ?? input.scope) ? { scope: input.recallScope ?? input.scope } : {}),
+        components: turnComponents,
+        ...(classified ? { classified } : {}),
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
       ...webToolsForTurn({
@@ -3088,6 +3189,23 @@ async function runConfiguredRouteUncounted(input: {
         callerKey: weightingCallerKeyOfTurn(input.metadata),
         appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
       }),
+      // The conversation's plan (#342 item 3): the todo tool (todo-tool.ts).
+      ...todoToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        ...(turnUserEntryId ? { entryId: turnUserEntryId } : {}),
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+      }),
+      // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -3149,9 +3267,12 @@ async function runConfiguredRouteUncounted(input: {
         },
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
-        skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
+        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog },
         // The conversation's working note (#201), after the stable prefix and before recall.
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
+        // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
+        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...turnMetadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : turnMetadata,
@@ -3468,27 +3589,7 @@ async function runConfiguredRouteUncounted(input: {
           // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
           // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
           // The edited message itself is read like any other (learning still skips it).
-          let movedToThisTurn = false;
-          if (signals.rewound && userEntry) {
-            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
-            const droppedIds = change.retracted;
-            if (droppedIds.length || change.moved) {
-              const retracted = retractWorkingNoteSources(input.sessionKey, change);
-              // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
-              movedToThisTurn = retracted.movedSources > 0;
-              if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
-                appendTranscriptEntry({
-                  sessionKey: input.sessionKey,
-                  agentId: input.agentId,
-                  role: "event",
-                  text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
-                  runId: run.id,
-                  source,
-                  metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
-                });
-              }
-            }
-          }
+          const movedToThisTurn = retractWorkingNoteForSettledRewind?.() ?? false;
           let noteState: ReturnType<typeof readWorkingNote>;
           // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
           // Owner messages are recorded whenever the note is on in the config, refused model or not: a refusal can
@@ -3611,6 +3712,15 @@ async function runConfiguredRouteUncounted(input: {
     };
   } catch (error) {
     runManager.fail(run.id);
+    // A stopped edit or regenerate that showed text keeps its rewind, and the turn ends here (#359): the working
+    // note retracts the taken-back messages as a completed turn does. A rewind the session undid never settled.
+    if (rewindSettled && retractWorkingNoteForSettledRewind) {
+      try {
+        retractWorkingNoteForSettledRewind();
+      } catch (noteError) {
+        console.warn(`[mindstone] the working note was not updated after a stopped turn's rewind: ${noteError instanceof Error ? noteError.message : String(noteError)}`);
+      }
+    }
     // The turn was cleared only on the conversation as an edit would leave it, and the session didn't
     // move: nothing was sent, and the user is told as for any refusal (#324 PR 2, §3.3).
     // A model call the guarded runtime refused mid-turn (§3.4 M3, M4): Pi falling back to an uncleared
@@ -4123,6 +4233,50 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const configPath = resolveConfigPath(process.env, paths);
   const gateConfig = loadMindStoneConfig(configPath);
   const userId = forwardedUser(req).userId;
+  // A conversation's plan (#342 item 3): every Console user reads and clears their own conversation's plan only.
+  // The admin credential is still required (the Console server holds it and forwards who asks); any role passes.
+  // The key is rebuilt from the forwarded user and the conversation id, as a chat turn builds it, so no one can
+  // name another user's conversation; one with no plan, someone else's and one that doesn't exist all get the same 404.
+  {
+    const planPath = /^\/admin\/conversations\/([^/]+)\/plan$/.exec(url.pathname);
+    if (planPath) {
+      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+      if (!planGate.allowed) {
+        sendJson(res, planGate.status, { ok: false, error: planGate.error });
+        return;
+      }
+      let conversationId: string;
+      try {
+        conversationId = decodeURIComponent(planPath[1]!);
+      } catch {
+        conversationId = "";
+      }
+      if (!userId || !/^[^\u0000-\u001F\u007F]{1,256}$/.test(conversationId)) {
+        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
+        return;
+      }
+      // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
+      const sessionKey = consoleConversationSessionKey(requestAudience(req) === "owner" ? userId : `non-owner:${userId}`, conversationId);
+      const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
+      if (req.method === "GET") {
+        // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
+        if (!todoSettings(gateConfig.config).enabled) return notFound();
+        const plan = todoForConsole(gateConfig.config, sessionKey, paths);
+        if (!plan.exists || plan.corrupt || plan.items.length === 0) return notFound();
+        sendJson(res, 200, { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) });
+        return;
+      }
+      if (req.method === "DELETE") {
+        // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
+        // Nothing to clear (no file) is the same 404 as GET's.
+        if (!clearTodo(sessionKey, paths)) return notFound();
+        sendJson(res, 200, { ok: true, cleared: true });
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: "GET or DELETE" });
+      return;
+    }
+  }
   // The usage report (#323): every Console user sees their own usage and cost, an admin everyone's.
   // The admin credential is still required (the Console server holds it and forwards who asks); any
   // role passes the gate, and a non-admin is held to their own rows server side.
@@ -4547,12 +4701,18 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // The Skill Builder (#104): built-in, installed and draft skills. Errors
     // name paths relative to the skills directory, never the host's.
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
-    // Which installed skills the owner's prompt holds in full; the rest are
-    // over the budget, or left out by the active persona's list (#125).
+    // Which installed skills the owner's prompt holds within the budget (their full text, or with skills on
+    // demand their catalog line); the rest are over the budget, or left out by the active persona's list (#125).
     const activePersonaId = gateConfig.config?.personas?.active;
     const activePersona = activePersonaId ? loadMindStonePersona(personasDirFromConfig(gateConfig.config, paths), activePersonaId) : undefined;
     const personaSkills = activePersona?.ok && activePersona.persona.skills.length ? activePersona.persona.skills : undefined;
-    const inPrompt = new Set(buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills }).inPrompt);
+    // Measured as an owner's gateway turn measures it (#342 item 5): with skills on demand, the catalog line.
+    const loadOnDemand = skillsLoadOnDemand(gateConfig.config);
+    const measured = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand });
+    const inPrompt = new Set(measured.inPrompt);
+    // Past the budget (listed short, and with skills on demand still loadable), as opposed to left out by the
+    // persona's list or disabled: the Console says which.
+    const overBudget = new Set(measured.listedOnly);
     // Disabled skills (#287) stay installed and listed, marked, and are never in the prompt.
     // A list of them that can't be read counts every installed skill as disabled (fail closed).
     const disabledList = readDisabledMindStoneSkills(skillsDir);
@@ -4563,10 +4723,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       version: skill.version,
       source: skill.source,
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
+      ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
       ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
-    sendJson(res, 200, { ok: true, skills, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
+    sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
     return;
   }
   const skillReadMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
@@ -8367,6 +8528,55 @@ function writeFileAtomic(path: string, content: string, mode: number): void {
   }
 }
 
+/** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */
+function skillUninstalledBefore(dataDir: string, id: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(`${dataDir}/admin/audit.jsonl`, "utf8");
+  } catch {
+    return false;
+  }
+  return text.split("\n").some((line) => {
+    if (!line.includes("skill_uninstalled")) return false;
+    try {
+      const event = JSON.parse(line) as { action?: unknown; skill?: unknown };
+      return event.action === "skill_uninstalled" && event.skill === id;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Skills every install starts with (#342 item 4: qa), each installed once; see SKILLS.md "Default skills". Under the
+ * admin write lock, like any skill install, and audited as the system's. A config that doesn't load seeds nothing:
+ * the skills directory can't be known, and a later start tries again.
+ */
+async function seedDefaultSkillsAtStart(): Promise<void> {
+  const paths = runtimePathsFromEnv();
+  const loaded = loadGatewayConfig();
+  if (loaded.error) {
+    console.warn("[mindstone] the default skills were not checked: the config file doesn't load");
+    return;
+  }
+  await withAdminWriteLock(() => {
+    try {
+      const result = seedDefaultMindStoneSkills(skillsDirFromConfig(loaded.config, paths), {
+        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        // Measured in the form this install's turns use (#342 item 5): with skills on demand, one catalog line.
+        loadOnDemand: skillsLoadOnDemand(loaded.config),
+      });
+      for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill" });
+      if (result.installed.length > 0) console.log(`[mindstone] installed the default skill(s): ${result.installed.join(", ")}`);
+      for (const skip of result.skipped) {
+        console.warn(`[mindstone] the default skill "${skip.id}" was not installed: it would push an installed skill out of the skills prompt budget`);
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the default skills were not installed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+}
+
 /** Append-only audit of admin writes and refusals, with the deciding user id. Never holds secret values. */
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
@@ -10164,6 +10374,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  await seedDefaultSkillsAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;

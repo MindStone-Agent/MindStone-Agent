@@ -474,7 +474,7 @@ setScript([
 const reply1 = await chat("u339", U339);
 const r1 = firstOf("my sailboat is named Kestrel-339");
 if (!r1 || !["memory_save", "working_note_add"].every((t) => r1.tools.includes(t))) bad.push("G1 the owner's turn was not offered both save tools: " + r1?.tools);
-if (!r1?.system.includes("- memory_save: the owner states a fact about themselves") || !r1.system.includes("- which tool: a rule is lasting") || !r1.system.includes("- save in the same turn: ") || !r1.system.includes("- working_note_add: ") || !r1.system.includes("mindstone-memory-proposal")) bad.push("G1 the save guidance is not in the prompt");
+if (!r1?.system.includes("- memory_save: the owner states a fact about themselves") || !r1.system.includes("- which tool: a rule is lasting") || !r1.system.includes("- save in the same turn: ") || !r1.system.includes("get a task done (who it's for, a deadline, where it's going) is not a fact to save.") || !r1.system.includes("- working_note_add: ") || !r1.system.includes("mindstone-memory-proposal")) bad.push("G1 the save guidance is not in the prompt");
 const final1 = lastOf("my sailboat is named Kestrel-339");
 const [res1, res2] = final1?.toolMessages ?? [];
 if (!/^Saved to memory as a fact \(id \d{8}T\d{9}Z-[0-9a-f]{8}\)/.test(res1 ?? "")) bad.push("G1 memory_save's result: " + res1);
