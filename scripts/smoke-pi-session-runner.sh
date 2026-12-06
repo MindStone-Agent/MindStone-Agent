@@ -220,7 +220,9 @@ if (contextPruningFactories.length !== 2) throw new Error('sliding-window contex
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('compaction safeguard fallback did not create Pi extension factory');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 3) throw new Error('context pruning plus compaction safeguard should create two Pi extension factories besides the earlier-images one');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true }, noExtensions: true }).length !== 0) throw new Error('noExtensions should suppress MindStone inline factories');
-// Run a factory list's context handlers in order, as Pi does: each sees the messages the one before it returned.
+// Run a factory list's context handlers in order, as Pi's emitContext does (vendor/pi coding-agent
+// core/extensions/runner.ts): each sees the messages the one before it returned, without the system
+// messages, which are put back in front of a changed list.
 const contextChain = (factories) => {
   const handlers = [];
   for (const factory of factories) factory({ on(event, handler) { if (event === 'context') handlers.push(handler); } });
@@ -228,14 +230,18 @@ const contextChain = (factories) => {
     let messages = event.messages;
     let changed = false;
     for (const handler of handlers) {
-      const result = await handler({ ...event, messages }, ctx);
-      if (result?.messages) { messages = result.messages; changed = true; }
+      const visible = messages.filter((message) => message.role !== 'system');
+      const result = await handler({ ...event, messages: visible }, ctx);
+      if (!result?.messages) continue;
+      const head = messages.find((message) => message.role === 'system');
+      messages = head ? [head, ...result.messages] : result.messages;
+      changed = true;
     }
     return changed ? { messages } : undefined;
   } };
 };
 const contextHandlers = contextChain(contextPruningFactories).handlers;
-if (contextHandlers.length !== 2) throw new Error('context pruning factory did not register context handler');
+if (contextHandlers.length !== 2) throw new Error('the sliding-window factory list should register two context handlers (earlier-images, then pruning)');
 const bulky = 'x'.repeat(900);
 const bulkyEvent = {
   type: 'context',
@@ -246,8 +252,8 @@ const bulkyEvent = {
     { role: 'user', content: 'preserve latest user' },
   ],
 };
-// Control: without the sliding-window policy the same messages are left whole.
-if ((await contextChain(baseFactories).run(bulkyEvent, { model: { contextWindow: 1000 } }))?.messages?.length < 4) throw new Error('the earlier-images extension alone pruned context');
+// Control: without the sliding-window policy the same messages are left as they are.
+if ((await contextChain(baseFactories).run(bulkyEvent, { model: { contextWindow: 1000 } })) !== undefined) throw new Error('the earlier-images extension changed a context with no earlier images');
 const prunedContext = await contextChain(contextPruningFactories).run(bulkyEvent, { model: { contextWindow: 1000 } });
 if (!prunedContext || prunedContext.messages.length >= 4) throw new Error('context pruning extension did not prune live context');
 if (prunedContext.messages[0].role !== 'system') throw new Error('context pruning extension pruned system context');

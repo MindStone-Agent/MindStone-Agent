@@ -13,8 +13,8 @@ set -euo pipefail
 #   change files in the sandbox and nothing on the gateway; a stopped turn kills its `sleep 600`.
 # Fail closed: an unreachable sandbox, a wrong token and a missing token each run nothing anywhere.
 # Also: the compose definition and the running container carry the hardening; no service mounts the
-# Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode (and a
-# regular user's live turn no tools at all, the memory tools being the owner's); the
+# Docker socket; the image is pinned by digest; non-owner turns get no built-ins in sandbox mode, and a
+# regular user's live turn gets no tools at all (the memory tools are owner-only); the
 # guard refuses a session whose built-in names aren't exactly the sandbox's tools.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -239,7 +239,7 @@ sandbox_exec() { docker exec -u 0 "${SANDBOX_ID}" sh -c "$1"; }
 # --- The proof --------------------------------------------------------------------
 [[ "$(turn hostname 'TOOL:bash:{"command":"hostname"}')" == 200 ]] || fail "the hostname turn"
 # The owner's turn: the sandbox's four tools and share_file, and the memory tools every owner turn on the
-# pi-session route has had since #120 (#320, 960dbf2), which runs in neither the sandbox nor a shell.
+# pi-session route has had since #120 (#320, 960dbf2); they run on the gateway, not in the sandbox or a shell.
 [[ "$(last_tools)" == '["bash","edit","mindstone_memory_read","mindstone_memory_search","read","share_file","write"]' ]] || fail "the owner should be offered exactly bash, edit, mindstone_memory_read, mindstone_memory_search, read, share_file, write: $(last_tools)"
 R="$(tool_result)"
 expect_in "mindstone-sandbox" "${R}" "bash hostname"
