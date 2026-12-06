@@ -222,8 +222,9 @@ export class MemoryLearningQueue {
 
   #record(turn: LearningTurn, outcome: Outcome, detail: Record<string, unknown>): void {
     const decision = detail.decision as MemoryDecision | undefined;
+    const kept = detail.decisions as MemoryDecision[] | undefined;
     const base = outcome === "kept" && decision
-      ? `Memory decision: kept a ${decision.keep} (importance ${decision.importance.toFixed(2)}).`
+      ? `Memory decision: kept ${kept && kept.length > 1 ? `${kept.length} memories (${kept.map((d) => d.keep).join(", ")})` : `a ${decision.keep}`} (importance ${decision.importance.toFixed(2)}).`
       : outcome === "none"
         ? "Memory decision: nothing to keep."
         : outcome === "invalid"
@@ -327,70 +328,95 @@ export class MemoryLearningQueue {
       this.#failures = 0;
       if (outcome.outcome === "none") this.#record(turn, "none", { ...decisionCall, decision: outcome.decision });
       else if (outcome.outcome === "uncertain") this.#record(turn, "uncertain", { ...decisionCall, uncertain: outcome.uncertain });
-      else if (outcome.outcome === "conversation_only") this.#record(turn, "conversation_only", { ...decisionCall, kind: outcome.kind });
+      else if (outcome.outcome === "conversation_only") this.#record(turn, "conversation_only", { ...decisionCall, kind: outcome.kinds.join(", "), kinds: outcome.kinds });
       else this.#record(turn, "not_owner", decisionCall);
       return;
     }
-    const decision = outcome.decision;
-    const kind = decision.keep;
+    const decisions = outcome.decisions;
+    const decision = decisions[0]!;
+    if (outcome.repairs.length) Object.assign(decisionCall, { repairs: outcome.repairs });
     // The writer: the one set, else the model the turn actually ran on (the executor may have fallen back from
     // the configured one). Never the decision model: it answers typed questions only.
     const writer = writerModel ?? turn.chatModel;
     if (!writer) {
       this.#failures = 0;
-      this.#record(turn, "no_writer", { ...decisionCall, decision });
+      this.#record(turn, "no_writer", { ...decisionCall, decision, decisions });
       return;
     }
-    const writerStarted = this.#now();
-    let written: Awaited<ReturnType<BackgroundCall>>;
-    try {
-      written = await withUsagePurpose("memory_writer", () => this.#deps.call({
-        config: turn.config,
-        model: writer,
-        system: memoryWriterSystemPrompt(kind),
-        user: memoryWriterPrompt(learningTurn),
-        maxTokens: LEARNING_WRITER_MAX_TOKENS,
-        timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
-      }));
-    } catch (error) {
-      const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
-      // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
-      this.#lastAnswered.delete(writer);
-      const pause = this.#failed();
-      console.warn(`[mindstone] the memory writer ${writer} failed (${message}); nothing was kept from this turn, and decisions pause for ${Math.round(pause / 1000)} s`);
-      this.#record(turn, "writer_failed", { ...decisionCall, decision, writer: { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message }, pausedForMs: pause });
-      return;
+    // One memory per kept kind, each from its own writer call scoped to that kind (LEARNED_WRITER_SCOPE).
+    const writerCalls: Array<Record<string, unknown>> = [];
+    const learnedIds: string[] = [];
+    const keptDecisions: typeof decisions = [];
+    const texts = new Set<string>();
+    let writerEmpty = 0;
+    let deduped = 0;
+    for (const one of decisions) {
+      const writerStarted = this.#now();
+      let written: Awaited<ReturnType<BackgroundCall>>;
+      try {
+        written = await withUsagePurpose("memory_writer", () => this.#deps.call({
+          config: turn.config,
+          model: writer,
+          system: memoryWriterSystemPrompt(one.keep),
+          user: memoryWriterPrompt(learningTurn),
+          maxTokens: LEARNING_WRITER_MAX_TOKENS,
+          timeoutMs: this.#timeout(writer, LEARNING_WRITER_TIMEOUT_MS),
+        }));
+      } catch (error) {
+        const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
+        // A failing writer pauses learning like a failing decision model: no call per turn into a model that can't answer.
+        this.#lastAnswered.delete(writer);
+        const pause = this.#failed();
+        console.warn(`[mindstone] the memory writer ${writer} failed (${message}); nothing more was kept from this turn, and decisions pause for ${Math.round(pause / 1000)} s`);
+        this.#record(turn, "writer_failed", { ...decisionCall, decision, decisions, writer: { model: writer, purpose: "memory_writer", durationMs: this.#now() - writerStarted, error: message }, ...(learnedIds.length ? { learnedIds } : {}), pausedForMs: pause });
+        if (learnedIds.length) this.#deps.indexWritten(turn.config);
+        return;
+      }
+      this.#failures = 0;
+      this.#lastAnswered.set(writer, this.#now());
+      const writerCall = { model: written.model, purpose: "memory_writer", kind: one.keep, durationMs: this.#now() - writerStarted, usage: written.usage };
+      writerCalls.push(writerCall);
+      const text = cleanLearnedMemoryText(written.text);
+      if (!text) {
+        writerEmpty += 1;
+        continue;
+      }
+      // Dedupe: two kinds the writer worded the same are one memory.
+      if (texts.has(text)) {
+        deduped += 1;
+        continue;
+      }
+      texts.add(text);
+      try {
+        const learned = writeLearnedMemory({
+          config: turn.config,
+          decision: one,
+          text,
+          sessionKey: turn.sessionKey,
+          conversationId: memoryConversationLabel(turn.sessionKey),
+          turnIds: [turn.userEntry.id, turn.assistantEntry.id],
+          runId: turn.runId,
+          agentId: turn.agentId,
+          decisionModel: run.model,
+          writerModel: written.model,
+        });
+        learnedIds.push(learned.id);
+        keptDecisions.push(one);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[mindstone] the learned memory could not be written: ${message}`);
+        this.#record(turn, "write_failed", { ...decisionCall, decision, decisions, writer: writerCall, ...(learnedIds.length ? { learnedIds } : {}), error: message.slice(0, 300) });
+        if (learnedIds.length) this.#deps.indexWritten(turn.config);
+        return;
+      }
     }
-    this.#failures = 0;
-    this.#lastAnswered.set(writer, this.#now());
-    const writerCall = { model: written.model, purpose: "memory_writer", durationMs: this.#now() - writerStarted, usage: written.usage };
-    const text = cleanLearnedMemoryText(written.text);
-    if (!text) {
-      this.#record(turn, "writer_empty", { ...decisionCall, decision, writer: writerCall });
-      return;
-    }
-    let learned: { id: string; file: string };
-    try {
-      learned = writeLearnedMemory({
-        config: turn.config,
-        decision,
-        text,
-        sessionKey: turn.sessionKey,
-        conversationId: memoryConversationLabel(turn.sessionKey),
-        turnIds: [turn.userEntry.id, turn.assistantEntry.id],
-        runId: turn.runId,
-        agentId: turn.agentId,
-        decisionModel: run.model,
-        writerModel: written.model,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(`[mindstone] the learned memory could not be written: ${message}`);
-      this.#record(turn, "write_failed", { ...decisionCall, decision, writer: writerCall, error: message.slice(0, 300) });
+    const extra = { ...(writerEmpty ? { writerEmpty } : {}), ...(deduped ? { deduped } : {}) };
+    if (!learnedIds.length) {
+      this.#record(turn, "writer_empty", { ...decisionCall, decision, decisions, writer: writerCalls[0], writers: writerCalls, ...extra });
       return;
     }
     this.#deps.indexWritten(turn.config);
-    this.#record(turn, "kept", { ...decisionCall, decision, writer: writerCall, learnedId: learned.id });
+    this.#record(turn, "kept", { ...decisionCall, decision: keptDecisions[0], decisions: keptDecisions, writer: writerCalls[0], writers: writerCalls, learnedId: learnedIds[0], learnedIds, ...extra });
   }
 }
 

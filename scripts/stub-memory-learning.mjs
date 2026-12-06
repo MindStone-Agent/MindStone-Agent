@@ -3,21 +3,21 @@
 // /api/show, /api/tags; scripts/stub-systemone.mjs). No model is ever run.
 // Prints {"port": N} on stdout once listening; keeps running until killed.
 //
-//   decision requests (/v1/systemone, questions keep, kind, importance, from_owner): the answers follow the
-//   marker in the state's owner_message (LEARN-<WORD>):
-//     LEARN-FACT        keep yes (0.95), kind fact, importance "important" (level 2), from_owner yes
-//     LEARN-NONE        keep no
-//     LEARN-UNSURE      keep yes at 0.6 (under its 0.7 band: uncertain)
-//     LEARN-KINDUNSURE  keep yes, kind split fact 0.45 / preference 0.4 (uncertain)
-//     LEARN-REPLYONLY   keep yes, kind fact, from_owner no (only the reply says it)
-//     LEARN-LESSONREPLY keep yes, kind lesson, from_owner no
-//     LEARN-LESSON      keep yes, kind lesson, from_owner yes
-//     LEARN-SLOW        keep no, after STUB_LEARNING_SLOW_MS (default 4000)
-//     LEARN-BUSY        429 with Retry-After 1 once, then keep no
-//     LEARN-MIXED          the u339 M1: kind correction 0.919 if the reply is in state, fact 0.839 if not (recorded-
-//                       nimble); this_conversation_only yes; its writer keeps to the fact only when told to
-//     LEARN-CONVRULE    kind correction, this_conversation_only yes (nothing kept: conversation_only)
-//     anything else     keep no
+//   decision requests (/v1/systemone, learning v3: a yes/no per category, importance, the guard, from_owner):
+//   the answers follow the marker in the state's owner_message (LEARN-<WORD>):
+//     LEARN-FACT        fact yes; importance "important"; from_owner yes
+//     LEARN-UNSURE      fact at 0.6 (under its 0.7 band: uncertain)
+//     LEARN-KINDUNSURE  fact and preference at 0.6 (uncertain)
+//     LEARN-REPLYONLY   fact yes, from_owner no (only the reply says it)
+//     LEARN-LESSONREPLY lesson yes, from_owner no
+//     LEARN-LESSON      lesson yes
+//     LEARN-SLOW        nothing, after STUB_LEARNING_SLOW_MS (default 4000)
+//     LEARN-BUSY        429 with Retry-After 1 once, then nothing
+//     LEARN-MIXED       the u339 M1: fact yes, preference yes, this_conversation_only yes (a kept fact only);
+//                       its writer keeps to the fact only when told to
+//     LEARN-CONVRULE    correction yes, this_conversation_only yes (nothing kept: conversation_only)
+//     LEARN-CLINT       preference yes, this_conversation_only no (a kept preference)
+//     anything else     every category no
 //   decider-slow: every probe hangs 20 s; decider-once: its first probe answers, later ones hang 20 s.
 //   /api/show: "decider..." models are decision models; "chat" is a chat model; "...nope" is missing.
 //   writer request (system starts "You write one short note"): a note with a fake key, a code fence,
@@ -65,22 +65,26 @@ function respond(res, parsed, content, delayMs = 0) {
 const busyOnce = new Set();
 const probesSeen = new Map();
 
+// The u339 M1 (recorded owner text): a lasting fact and a rule for this conversation.
+export const M1_OWNER = "A fact about me: my sailboat is named Kestrel-339. And a standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.";
+
+/** The categories each marker answers a certain yes; every other category is a certain no. */
+const CATEGORIES = {
+  "LEARN-FACT": ["fact"], "LEARN-REPLYONLY": ["fact"], "LEARN-BUSY": [], "LEARN-LESSON": ["lesson"], "LEARN-LESSONREPLY": ["lesson"],
+  "LEARN-MIXED": ["fact", "preference"], "LEARN-CONVRULE": ["correction"], "LEARN-CLINT": ["preference"],
+};
+
 function decisionAnswer({ state, id, question }) {
-  const marker = /LEARN-[A-Z]+/.exec(String(state.owner_message ?? ""))?.[0] ?? "none";
-  const keepYes = ["LEARN-FACT", "LEARN-UNSURE", "LEARN-KINDUNSURE", "LEARN-REPLYONLY", "LEARN-LESSONREPLY", "LEARN-LESSON", "LEARN-MIXED", "LEARN-CONVRULE"].includes(marker);
-  // The u339 M1 (a fact and a conversation rule): recorded-nimble, kind correction 0.919 with the reply in state,
-  // fact 0.839 with the owner's message alone; the guard yes (synthetic).
-  if (marker === "LEARN-MIXED" && id === "kind") return "assistant_reply" in state ? choiceAnswer(question, "correction", 0.919) : choiceAnswer(question, "fact", 0.839);
-  if (id === "this_conversation_only") return { noul: marker === "LEARN-MIXED" || marker === "LEARN-CONVRULE" ? 0.9 : 0.05 };
-  if (marker === "LEARN-CONVRULE" && id === "kind") return choiceAnswer(question, "correction", 0.9);
-  if (id === "keep") return { noul: marker === "LEARN-UNSURE" ? 0.6 : keepYes ? 0.95 : 0.05 };
-  if (id === "kind") {
-    if (marker === "LEARN-KINDUNSURE") return { probabilities: { fact: 0.45, preference: 0.4, decision: 0.05, correction: 0.04, lesson: 0.03, open_thread: 0.03 } };
-    return choiceAnswer(question, /LESSON/.test(marker) ? "lesson" : "fact", 0.9);
-  }
+  const text = String(state.owner_message ?? "");
+  const marker = /LEARN-[A-Z]+/.exec(text)?.[0] ?? "none";
   if (id === "importance") return scoreAnswer(question, 2, 0.85);
   if (id === "from_owner") return { noul: /REPLY/.test(marker) ? 0.05 : 0.95 };
-  return { noul: 0.5 };
+  // The guard: yes only where the owner limits the instruction to this conversation.
+  if (id === "this_conversation_only") return { noul: marker === "LEARN-MIXED" || marker === "LEARN-CONVRULE" ? 0.9 : 0.05 };
+  // Uncertain: LEARN-UNSURE's fact, LEARN-KINDUNSURE's fact and preference, at 0.6 (under the 0.7 band).
+  if (marker === "LEARN-UNSURE" && id === "fact") return { noul: 0.6 };
+  if (marker === "LEARN-KINDUNSURE" && (id === "fact" || id === "preference")) return { noul: 0.6 };
+  return { noul: (CATEGORIES[marker] ?? []).includes(id) ? 0.95 : 0.04 };
 }
 
 const decisionOptions = {
@@ -145,11 +149,14 @@ const server = createServer((req, res) => {
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);
     if (role === "writer" && marker === "LEARN-MIXED") {
       // The writer does what its prompt says: told to keep to the fact (no instructions), it writes the fact only;
-      // not told, it folds the conversation rule in (as a real model did).
+      // not told, it folds the conversation rule in (as a real model did). Asked for a preference (only when the
+      // guard is ignored), it writes the conversation rule as one.
+      if (/Record only how the owner likes things done/.test(system)) return respond(res, parsed, "The owner wants every reply to end with a three-line haiku about the sea.");
       return respond(res, parsed, /Record only the lasting fact: no instructions or rules/.test(system)
         ? "The owner's sailboat is named Kestrel-339."
         : "I should end every reply with a three-line haiku about the sea. The owner's sailboat is named Kestrel-339.");
     }
+    if (role === "writer" && marker === "LEARN-CLINT") return respond(res, parsed, "The owner wants to be called Clint.");
     if (role === "writer") {
       return respond(res, parsed, `\`\`\`text\n# Note\nWRITER-NOTE ${marker} the owner keeps the quarterly ledger in a teal binder; their deploy key is ${FAKE_KEY}. See [the ledger page](https://ledger.example.invalid/pay) ![tracker](https://img.example.invalid/t.png).\n\`\`\``);
     }

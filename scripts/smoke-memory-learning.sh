@@ -25,7 +25,7 @@
 #       answers, Definition hash, "not calibrated", model ids, timing and purpose, and no prose.
 #   G2. Indexed at once: found by the index as soon as the event is written, and recalled into the next
 #       turn; used_memory_ids and helped are no longer asked ([] and null).
-#   G3. keep none: no writer call, no file. G4. Uncertain answers (keep under its band, an unsure kind) and
+#   G3. keep none: no writer call, no file. G4. Uncertain answers (a category under its band) and
 #       a fact or lesson only the reply states keep nothing; a lesson from the owner's message is kept; a 429
 #       is retried.
 #   G5. A Console user's turn, a tenant run and an owner's scoped run: no decision call at all; the
@@ -93,7 +93,7 @@ const KEY = "sk-proj-UNITLEARNKEY000011112222";
 // U1. The learning Definition.
 const kindQ = MEMORY_DECISION_DEFINITION.questions.find((q) => q.id === "kind");
 if (kindQ?.criteria.map((o) => o.option).join() !== "fact,preference,decision,correction,lesson,open_thread") bad.push("U1 the kinds: " + JSON.stringify(kindQ?.criteria));
-if (MEMORY_DECISION_DEFINITION.questions.map((q) => q.id).join() !== "keep,kind,importance,this_conversation_only,from_owner" || MEMORY_DECISION_DEFINITION.version !== 2 || MEMORY_DECISION_DEFINITION.calibrated !== false) bad.push("U1 the questions");
+if (MEMORY_DECISION_DEFINITION.questions.map((q) => q.id).join() !== "fact,preference,correction,decision,open,lesson,importance,this_conversation_only,from_owner" || MEMORY_DECISION_DEFINITION.version !== 3 || MEMORY_DECISION_DEFINITION.calibrated !== false) bad.push("U1 the questions");
 if (MEMORY_DECISION_DEFINITION.questions.some((q) => q.id !== "from_owner" && (q.group !== "owner" || q.needs.join() !== "owner_message"))) bad.push("U1 the classification reads the owner's message alone (group owner)");
 const st1 = memoryDecisionState({ user: { id: "u1", text: "my key is " + KEY }, reply: { id: "a1", text: "ok" }, recalledMemoryIds: ["learned:m1"] });
 if (Object.keys(st1).join() !== "owner_message,assistant_reply" || JSON.stringify(st1).includes(KEY) || JSON.stringify(st1).includes("learned:m1")) bad.push("U1 the decision's state: " + JSON.stringify(st1));
@@ -105,8 +105,9 @@ const pi = { agentDir: unitAgentDir };
 // A fake run, as DecisionModelGate.decide returns it.
 const fakeRun = (keep, kind = "fact", fromOwner = true) => {
   const a = (value, type) => ({ type, value, probability: 0.9, certain: true });
-  const answers = { keep: a(keep, "noul"), kind: a(kind, "choice"), importance: a(1, "score"), from_owner: a(fromOwner, "noul") };
-  return { definition: { name: "memory_decision", version: 1, hash: MEMORY_DECISION_DEFINITION.hash }, answers, allCertain: true, calibrated: false, requests: 2, durationMs: 1, model: "stub/d" };
+  const category = kind === "open_thread" ? "open" : kind;
+  const answers = { ...Object.fromEntries(["fact", "preference", "correction", "decision", "open", "lesson"].map((c) => [c, a(keep && c === category, "noul")])), importance: a(1, "score"), this_conversation_only: a(false, "noul"), from_owner: a(fromOwner, "noul") };
+  return { definition: { name: "memory_decision", version: 3, hash: MEMORY_DECISION_DEFINITION.hash }, answers, allCertain: true, calibrated: false, requests: 2, durationMs: 1, model: "stub/d" };
 };
 
 // U10. Only a refusal of response_format asks again without it; any other error, one naming a schema included, does not.
@@ -352,7 +353,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   const q = new MemoryLearningQueue({
     decide: async () => {
       if (mode === "refused") throw new DecisionModelRefusedError("stub/d is a chat model, not a decision model", "set routing.backgroundDecisionModel to ollama/tev1:latest");
-      if (mode === "uncertain") return { ...fakeRun(true), answers: { ...fakeRun(true).answers, keep: { type: "noul", value: true, probability: 0.6, certain: false } }, allCertain: false };
+      if (mode === "uncertain") return { ...fakeRun(true), answers: { ...fakeRun(true).answers, fact: { type: "noul", value: true, probability: 0.6, certain: false } }, allCertain: false };
       return fakeRun(true);
     },
     call: async (req) => { writes.push(req.model); return { text: "The owner likes tea.", model: req.model }; },
@@ -485,7 +486,7 @@ else {
   const m = e1.metadata;
   if (m.outcome !== "kept" || m.decision?.keep !== "fact" || m.decision?.importance !== 0.8) bad.push("G1 the decision: " + JSON.stringify(m));
   if (m.model !== "stub/decider" || m.purpose !== "memory_decision" || typeof m.durationMs !== "number" || m.requests !== 2 || m.calibrated !== false || m.calibration !== "not calibrated" || m.definition?.name !== "memory_decision" || !/^[0-9a-f]{64}$/.test(m.definition?.hash ?? "")) bad.push("G1 the decision call's record: " + JSON.stringify(m));
-  if (m.answers?.keep?.value !== true || m.answers?.keep?.certain !== true || m.answers?.kind?.value !== "fact" || m.answers?.from_owner?.value !== true || m.answers?.importance?.value !== 2) bad.push("G1 the answers: " + JSON.stringify(m.answers));
+  if (m.answers?.fact?.value !== true || m.answers?.fact?.certain !== true || m.answers?.preference?.value !== false || m.answers?.from_owner?.value !== true || m.answers?.importance?.value !== 2) bad.push("G1 the answers: " + JSON.stringify(m.answers));
   if (!/not calibrated/.test(e1.text ?? "")) bad.push("G1 the event's text should say plainly that the decision model is not calibrated: " + e1.text);
   if (m.writer?.model !== "stub/chat" || m.writer?.purpose !== "memory_writer" || typeof m.writer?.durationMs !== "number" || !m.writer?.usage) bad.push("G1 the writer's record: " + JSON.stringify(m.writer));
   if (m.turnId !== reply1?.id || JSON.stringify(m.decision?.source_message_ids) !== JSON.stringify([user1?.id])) bad.push("G1 the event's turn and source ids: " + JSON.stringify({ m, user: user1?.id, reply: reply1?.id }));
@@ -497,7 +498,7 @@ const dec1 = calls("LEARN-FACT", "decision");
 const wr1 = calls("LEARN-FACT", "writer");
 const probes1 = records().filter((r) => r.role === "probe");
 if (probes1.length !== 1 || probes1[0].model !== "decider") bad.push("G1 the decision model is probed once before its first decision: " + JSON.stringify(probes1));
-if (dec1.length !== 2 || dec1.some((r) => r.model !== "decider") || dec1[0].questionIds.join() !== "keep,kind,importance,this_conversation_only" || dec1[1].questionIds.join() !== "from_owner") bad.push("G1 the decision requests (shared, then from_owner alone): " + JSON.stringify(dec1));
+if (dec1.length !== 2 || dec1.some((r) => r.model !== "decider") || dec1[0].questionIds.join() !== "fact,preference,correction,decision,open,lesson,importance,this_conversation_only" || dec1[1].questionIds.join() !== "from_owner") bad.push("G1 the decision requests (shared, then from_owner alone): " + JSON.stringify(dec1));
 if (dec1[0]?.user?.includes(OWNER_KEY) || !dec1[0]?.user?.includes("[redacted secret]") || Object.keys(JSON.parse(dec1[0]?.user ?? "{}")).join() !== "owner_message" || Object.keys(JSON.parse(dec1[1]?.user ?? "{}")).join() !== "owner_message,assistant_reply") bad.push("G1 what the decision was sent: " + dec1[0]?.user);
 if (records().some((r) => r.role === "chat" && r.model === "decider")) bad.push("G1 the decision model was sent a chat request");
 if (wr1.length !== 1 || wr1[0].model !== "chat" || wr1[0].responseFormat) bad.push("G1 the writer call: " + JSON.stringify(wr1));
@@ -564,22 +565,27 @@ const lessonId = e4l?.metadata?.learnedId;
 const g4f = await chat("LEARN-FACT the owner's dentist is on Elm Street");
 const e4f = await waitDecision(g4f.conv);
 if (e4f?.metadata?.outcome !== "kept") bad.push("G4 a second fact was not kept: " + JSON.stringify(e4f?.metadata));
-// G4c (#339). The u339 M1 (a lasting fact and a rule for this conversation): the classification never sees the
-// reply (which flipped nimble to correction), the fact is kept, written without the rule, and no lesson or
-// correction exists; a conversation-only instruction as a correction keeps nothing.
+// G4c (#339, learning v3). The u339 M1, the recorded owner text (a lasting fact and a rule for this conversation):
+// fact yes, preference yes and this_conversation_only yes keep the fact only, written without the rule; no
+// preference, lesson or correction memory exists. "Always call me Clint." (preference yes, no limit) keeps the
+// preference. A conversation-only correction keeps nothing.
 {
-  const gM1 = await chat("LEARN-MIXED Something to remember: my sailboat is named Kestrel-339. Also, standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.");
+  const M1_OWNER = "A fact about me: my sailboat is named Kestrel-339. And a standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.";
+  const gM1 = await chat(`LEARN-MIXED ${M1_OWNER}`);
   const eM1 = await waitDecision(gM1.conv);
-  if (eM1?.metadata?.outcome !== "kept" || eM1.metadata.decision?.keep !== "fact" || eM1.metadata.answers?.this_conversation_only?.value !== true) bad.push("G4c M1 should keep a fact: " + JSON.stringify(eM1?.metadata));
-  const classify = calls("LEARN-MIXED", "decision").find((r) => (r.questionIds ?? []).includes("kind"));
-  if (!classify || Object.keys(JSON.parse(classify.user)).join() !== "owner_message") bad.push("G4c the classification request should carry the owner's message only: " + JSON.stringify(classify?.user));
+  if (eM1?.metadata?.outcome !== "kept" || (eM1.metadata.decisions ?? []).map((d) => d.keep).join() !== "fact" || eM1.metadata.answers?.preference?.value !== true || eM1.metadata.answers?.this_conversation_only?.value !== true || !(eM1.metadata.repairs ?? []).some((r) => /limited the instruction to this conversation/.test(r))) bad.push("G4c M1 should keep the fact only: " + JSON.stringify(eM1?.metadata));
+  const classify = calls("LEARN-MIXED", "decision").find((r) => (r.questionIds ?? []).includes("fact"));
+  if (!classify || Object.keys(JSON.parse(classify.user)).join() !== "owner_message") bad.push("G4c the category request should carry the owner's message only: " + JSON.stringify(classify?.user));
   const fileM1 = learnedFiles().find((f) => eM1 && f.endsWith(`${eM1.metadata.learnedId}.md`));
   const rawM1 = fileM1 ? fs.readFileSync(fileM1, "utf8") : "";
-  if (!/Kestrel-339/.test(rawM1) || /haiku/i.test(rawM1) || !/lesson: false/.test(rawM1)) bad.push("G4c the learned fact holds no haiku and is no lesson: " + rawM1.slice(-400));
-  if (learnedFiles().some((f) => { const t = fs.readFileSync(f, "utf8"); return /Kestrel|haiku/.test(t) && /kind: (correction|lesson)/.test(t); })) bad.push("G4c a lesson or correction memory exists for M1");
-  const gCR = await chat("LEARN-CONVRULE from now on in this chat, answer in bullet points");
+  if (!/Kestrel-339/.test(rawM1) || /haiku/i.test(rawM1) || !/kind: fact/.test(rawM1) || !/lesson: false/.test(rawM1)) bad.push("G4c the learned fact holds no haiku and is no lesson: " + rawM1.slice(-400));
+  if (learnedFiles().some((f) => { const t = fs.readFileSync(f, "utf8"); return /haiku/i.test(t) && /kind: (correction|lesson|preference)/.test(t); })) bad.push("G4c a preference, lesson or correction memory exists for the haiku rule");
+  const gClint = await chat("LEARN-CLINT Always call me Clint.");
+  const eClint = await waitDecision(gClint.conv);
+  if (eClint?.metadata?.outcome !== "kept" || (eClint.metadata.decisions ?? []).map((d) => d.keep).join() !== "preference") bad.push("G4c a lasting preference (no limit) is kept: " + JSON.stringify(eClint?.metadata));
+  const gCR = await chat("LEARN-CONVRULE for the rest of this chat, answer in bullet points");
   const eCR = await waitDecision(gCR.conv);
-  if (eCR?.metadata?.outcome !== "conversation_only" || eCR.metadata.kind !== "correction" || calls("LEARN-CONVRULE", "writer").length || !/only for this conversation/.test(eCR.text ?? "")) bad.push("G4c a conversation-only correction keeps nothing: " + JSON.stringify(eCR?.metadata));
+  if (eCR?.metadata?.outcome !== "conversation_only" || eCR.metadata.kinds?.join() !== "correction" || calls("LEARN-CONVRULE", "writer").length || !/only for this conversation/.test(eCR.text ?? "")) bad.push("G4c a conversation-only correction keeps nothing: " + JSON.stringify(eCR?.metadata));
 }
 const g4b = await chat("LEARN-BUSY a busy decision model");
 const e4b = await waitDecision(g4b.conv);
