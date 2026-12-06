@@ -49,8 +49,8 @@ PR 2 settles these:
   classification is on.
 - **An `enabled: true` block that doesn't validate refuses every turn** until it is fixed (the doctor
   fails it too), and entries stored meanwhile are labelled at the top level. Off and invalid changes nothing.
-- **CLI chat's handoff session check applies only with classification on**, so an install without
-  the block is unchanged; the gateway has always checked.
+- **Core's chat turn replays a handoff only into the session that wrote it**, with or without the
+  block (the follow-up to PR 2), as the gateway has since #38.
 - **One turn at a time per conversation** decides and records its level (an in-process lock in the
   gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise. The lock
   doesn't span processes (CLI chat and the gateway on one session key); the last check below covers
@@ -77,8 +77,8 @@ PR 2 settles these:
   - **No context-window check when CLI chat routes** (and no Pi-registry check of the target; the
     providers' last check still refuses a fallback to an uncleared model). Owner: **PR 3**, with the
     ticketed entry points that CLI chat shares.
-  - **CLI chat's handoff session check applies only with classification on.** Owner: a small follow-up
-    PR right after this one makes it always on, with its own byte-for-byte note and test.
+  - ~~CLI chat's handoff session check applies only with classification on.~~ Done: the follow-up PR
+    makes it always on (`scripts/smoke-handoff-session.sh`).
 - **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
   memory learning and the working note (M8) still call models without a check, and on the `pi` route
   the route note stays in the stored reply the model reads back next turn. A delegated child's task
@@ -353,11 +353,12 @@ Chat attachments are a third path:
   `lifecycle/auto-compact.ts`) is the session's verbatim tail, written to one install-wide file.
   - The gateway replays it only into the session that wrote it (`handoffSessionKey` check in
     `runConfiguredRouteUncounted`).
-  - **Core's CLI path doesn't check:** `runMindStoneChatTurn` (core `chat/run.ts`) replays the
-    current handoff into any owner turn. A Restricted gateway conversation's tail could reach CLI
+  - **Core's CLI path didn't check:** `runMindStoneChatTurn` (core `chat/run.ts`) replayed the
+    current handoff into any owner turn, so a Restricted gateway conversation's tail could reach CLI
     chat on any model.
-  - The fix (PR 2): core's replay gets the same session check. The handoff file records its
-    session's level, and a replay checks it like any required content.
+  - The fix: PR 2 gave core's replay the same session check with classification on, and its
+    follow-up makes it always on. The handoff file records its session's level, and a replay checks
+    it like any required content.
 
 ### 2.4 Recall carry-through
 

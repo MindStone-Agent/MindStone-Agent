@@ -104,6 +104,14 @@ export type MindStoneMemoryConfig = {
      */
     enabled?: boolean;
   };
+  /**
+   * The agent saves what it is told (#342 PR B): `memory_save` and `working_note_add` on the owner's own Console
+   * turns. Off when false (neither tool is offered); absent means on. Memory files, the working note and recall
+   * are untouched either way.
+   */
+  agentSaves?: {
+    enabled?: boolean;
+  };
   /** Transcript backfill into the memory index (#62). */
   transcripts?: {
     /**
