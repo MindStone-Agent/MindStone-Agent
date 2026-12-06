@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn } from "../memory/index.js";
+import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
@@ -533,13 +533,20 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     config?.memory?.experientialWeighting?.agentFeedback !== false ? "the agent's memory_feedback tool is offered on the owner's own Console turns" : undefined,
   ].filter(Boolean).join("; ");
   const writersText = writers ? `${writers}; at most one use per memory per conversation per day` : "the memory-read count and the agent's memory_feedback tool are both turned off";
+  // The weights sidecar can't be read: every weight write is refused (paused) until it is fixed or moved aside.
+  const stateProblem = experientialStateProblem(paths);
+  if (stateProblem) {
+    check(checks, "warn", "memory.experientialWeighting.state", "Experiential weighting is paused: its state file can't be read", `${stateProblem}. No memory read, memory_feedback call or use check changes a weight until <dataDir>/memory-weights/state.json is fixed or moved aside (moving it aside loses the transcript chunks' and local documents' counts and the day's caps).`);
+  }
+  // Measured on scripts/probe-sets/experiential-weighting.json: tev1 0 false uses; nimble 2 false uses (fails the bar).
+  const nimbleNote = /nimble/i.test(weighting.decisionModel ?? "") ? "; nimble over-counted on the probe set (2 false uses) and is not recommended for the use check: use tev1" : "";
   if (weighting.refused) {
     check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, the decision model is refused", `${writersText}. Decision model ${weighting.decisionModel} (${calibration}): ${weighting.refused.reason}. Fix: ${weighting.refused.fix}`);
   } else if (!weighting.on) {
-    check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. ${weighting.reason ?? "off"}${experientialWeightingOn(config) ? "" : "; it needs memory.experientialWeighting.enabled true (the advanced-settings permission) and a decision model; no decision model has passed its probe set (scripts/probe-sets/experiential-weighting.json) yet"}`);
+    check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. ${weighting.reason ?? "off"}${experientialWeightingOn(config) ? "" : "; it needs memory.experientialWeighting.enabled true (the advanced-settings permission) and a decision model; tev1 is the recommended one (0 false uses on scripts/probe-sets/experiential-weighting.json, with 3 of 13 uses found); nimble over-counted (2 false uses) and is not recommended"}`);
   } else {
     const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so nothing is counted by it until it is fixed` : "";
-    check(checks, refusedByProbe ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel}, ${calibration}; after an owner's reply each injected memory is asked whether the reply used it and depended on it, and only a certain yes to both counts as a use${refusedByProbe}`);
+    check(checks, refusedByProbe || nimbleNote ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel}, ${calibration}; after an owner's reply each injected memory is asked whether the reply used it and depended on it, and only a certain yes to both counts as a use${refusedByProbe}${nimbleNote}`);
   }
 
   const routingMode = config?.routing?.mode ?? "placeholder";

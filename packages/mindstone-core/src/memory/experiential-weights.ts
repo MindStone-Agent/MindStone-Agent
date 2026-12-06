@@ -37,7 +37,7 @@
  * one, and for an automatic change its reason code and, from the decision model, the answers' labels and
  * probabilities and the Definition's hash. Never chat, memory or reply text.
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
@@ -117,10 +117,48 @@ export type WeightableMemory = {
   path?: string;
 };
 
-/** Whether `ownerKey` may weight this memory: a shared memory by anyone allowed to edit memory files, a chat one only by its owner. */
-export function mayWeighMemory(memory: WeightableMemory, ownerKey: string | undefined): boolean {
+/**
+ * The caller's owner key for weighting, from what the gateway trusts about the caller, never from a session key a
+ * request could name: a Console admin's turn or request (the forwarded user id with the admin role) is that user's;
+ * every other caller (the service token, the CLI, REST, RPC, a connector) is the install owner.
+ */
+export function weightingCallerKey(consoleUserId: string | undefined): string {
+  return typeof consoleUserId === "string" && consoleUserId.trim() ? consoleUserOwnerKey(consoleUserId) : INSTALL_OWNER_KEY;
+}
+
+/**
+ * Whether this caller's turn may change this memory's weights (a read, memory_feedback, the use check): a shared
+ * memory, or a chat-derived one whose owner is exactly the caller (a Console user's own conversations; the install
+ * owner's own sessions for the install owner).
+ */
+export function mayWeighMemory(memory: WeightableMemory, callerKey: string | undefined): boolean {
   if (memory.class === "shared") return true;
-  return ownerKey !== undefined && memory.ownerKey !== undefined && memory.ownerKey === ownerKey;
+  return callerKey !== undefined && memory.ownerKey !== undefined && memory.ownerKey === callerKey;
+}
+
+/**
+ * Whether an admin may see or manage this memory through the admin API (its weights view, its settings, the learned
+ * list and undo): a shared memory; a chat-derived memory of their own conversations; or one of the install's (the
+ * install owner's sessions, or a learned memory with no session recorded), which every admin sees.
+ */
+export function adminMayManageMemory(memory: WeightableMemory, viewerKey: string | undefined): boolean {
+  if (memory.class === "shared") return true;
+  if (memory.ownerKey === INSTALL_OWNER_KEY) return true;
+  return viewerKey !== undefined && memory.ownerKey !== undefined && memory.ownerKey === viewerKey;
+}
+
+/** The owner of a learned memory from its recorded session key: the install's when it has none. */
+export function learnedMemoryOwnerKey(sessionKey: string | undefined): string {
+  return memoryOwnerKeyOfSession(sessionKey) ?? INSTALL_OWNER_KEY;
+}
+
+/** The marker of a delegated child's session key (`<parent>:mindstone-delegate:<id>`; sqlite-memory.ts). */
+const DELEGATE_MARKER = ":mindstone-delegate:";
+
+/** The conversation a cap counts in: a delegated child's session key is its parent's conversation. */
+export function weightingConversationKey(sessionKey: string): string {
+  const at = sessionKey.indexOf(DELEGATE_MARKER);
+  return at >= 0 ? sessionKey.slice(0, at) : sessionKey;
 }
 
 const FILE_PREFIXES = ["memory:", "learned:", "journal:"];
@@ -154,8 +192,11 @@ export function resolveWeightableMemories(ids: readonly string[], options: { con
   const fileDocs = () => (files ??= new Map((options.documents ?? discoverFileMemoryDocuments({ config: options.config, paths })).map((doc) => [doc.id, doc])));
   const local = new Map((options.config?.memory?.localDocuments ?? []).map((doc) => [doc.id, doc]));
   const dirs = fileStoreDirs(options.config, paths);
-  const memoryDir = dirs.memoryDir + sep;
-  const journalDir = dirs.journalDir + sep;
+  const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
+  const memoryRoot = real(dirs.memoryDir);
+  const journalRoot = real(dirs.journalDir);
+  const indexReal = real(dirs.indexPath);
+  const inside = (path: string, root: string | undefined) => root !== undefined && path.startsWith(root + sep);
   for (const raw of ids) {
     if (typeof raw !== "string" || !raw || out.has(raw)) continue;
     for (const id of raw === memoryIdOfChunk(raw) ? [raw] : [raw, memoryIdOfChunk(raw)]) {
@@ -170,13 +211,17 @@ export function resolveWeightableMemories(ids: readonly string[], options: { con
       const doc = fileDocs().get(id);
       if (!doc?.path) return undefined;
       const path = resolve(doc.path);
-      // Only a file in the memory or journal folder, never the memory index (MEMORY.md) and never LOG.md.
-      if (!path.startsWith(memoryDir) && !path.startsWith(journalDir)) return undefined;
-      if (path === dirs.indexPath) return undefined;
+      // A symlinked file is never weighted: a write would replace the link with a copy, or reach outside the store.
+      try { if (!lstatSync(path).isFile()) return undefined; } catch { return undefined; }
+      // Only a file in the memory or journal folder, judged on the real path (a symlinked folder can point
+      // anywhere), never the memory index (MEMORY.md) and never LOG.md.
+      const realPath = real(path);
+      if (!realPath || (!inside(realPath, memoryRoot) && !inside(realPath, journalRoot))) return undefined;
+      if (realPath === indexReal) return undefined;
       if (id.startsWith("learned:")) {
         let sessionKey: string | undefined;
         try { sessionKey = parseMarkdown(readFileSync(path, "utf-8")).frontmatter.session_key; } catch { return undefined; }
-        return { memoryId: id, class: "chat", ownerKey: memoryOwnerKeyOfSession(sessionKey), store: "frontmatter", path };
+        return { memoryId: id, class: "chat", ownerKey: learnedMemoryOwnerKey(sessionKey), store: "frontmatter", path };
       }
       return { memoryId: id, class: "shared", store: "frontmatter", path };
     }
@@ -220,7 +265,17 @@ function writeAtomic(file: string, content: string, mode: number): void {
   renameSync(temp, file);
 }
 
-function writeSidecar(paths: MindStoneRuntimePaths, state: SidecarState): void {
+/**
+ * Writes the sidecar after compacting it: every memory's cap keys older than CAP_KEEP_DAYS are dropped, and a memory
+ * left with no fields and no cap keys is dropped whole. A memory whose fields live here (a transcript chunk, a local
+ * document) keeps its entry, even after the memory itself is gone: the sidecar does not look memories up.
+ */
+function writeSidecar(paths: MindStoneRuntimePaths, state: SidecarState, now: Date = new Date()): void {
+  for (const [id, entry] of Object.entries(state.memories)) {
+    pruneCaps(entry, now);
+    if (entry.caps && Object.keys(entry.caps).length === 0) delete entry.caps;
+    if (!entry.fields && !entry.caps) delete state.memories[id];
+  }
   writeAtomic(experientialStatePath(paths), `${JSON.stringify(state)}\n`, 0o600);
 }
 
@@ -230,42 +285,77 @@ function fieldText(field: ExperientialField, value: ExperientialFields[Experient
   return `${field}: ${typeof value === "boolean" || typeof value === "number" ? String(value) : String(value)}`;
 }
 
+/** A block value's indicator (`|` or `>`, with any chomping or indentation indicator, and an optional comment). */
+const BLOCK_SCALAR = /^[|>][-+0-9]*\s*(#.*)?$/;
+
 /**
  * The file with only these keys' top-level front-matter lines changed (a value of `null` removes the line), added at
- * the end of the front matter when missing, or a front matter made when the file has none. Everything from the
- * closing `---` on (the body) is byte-identical. Throws on a key held as a block scalar (left for the owner to edit).
+ * the end of the front matter when missing, or a front matter made when the file has none. The front matter is found
+ * exactly as parseMarkdown finds it (a leading BOM kept in place): an opening `---` line, then the first line break
+ * followed by `---`. The line ending of added lines is the opening line's, never the body's; every other line keeps
+ * its own. Everything from the closing delimiter on (the body) is byte-identical. Throws ExperientialStoreError on a
+ * file that opens a front matter it never closes, and on a key held as a block value (left for the owner to edit).
  */
 export function rewriteFrontmatterFields(raw: string, changes: Partial<Record<ExperientialField, string | number | boolean | null>>): string {
   const keys = Object.keys(changes) as ExperientialField[];
-  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-  const openLen = raw.startsWith(`---${eol}`) ? 3 + eol.length : 0;
-  const closeAt = openLen ? raw.indexOf(`${eol}---`, openLen - eol.length) : -1;
-  if (!openLen || closeAt === -1) {
+  const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const text = raw.slice(bom.length);
+  const opening = /^---(\r?\n)/.exec(text);
+  if (!opening) {
+    // No front matter (as parseMarkdown reads it): one is made, with the line ending of the body's first line.
     const lines = keys.filter((key) => changes[key] !== null).map((key) => fieldText(key, changes[key] as never));
     if (lines.length === 0) return raw;
-    return `---${eol}${lines.join(eol)}${eol}---${eol}${eol}${raw}`;
+    const eol = /^[^\n]*\r\n/.test(text) ? "\r\n" : "\n";
+    return `${bom}---${eol}${lines.join(eol)}${eol}---${eol}${eol}${text}`;
   }
-  const head = raw.slice(openLen, closeAt);
-  const rest = raw.slice(closeAt);
-  const lines = head.length ? head.split(eol) : [];
+  const eol = opening[1]!;
+  const openLen = opening[0].length;
+  // parseMarkdown: the first "\n---" at or after the first character past the opening line.
+  const closeNl = text.indexOf("\n---", openLen);
+  if (closeNl === -1) throw new ExperientialStoreError("the file opens a front matter it never closes; edit it by hand");
+  const headEnd = closeNl > openLen && text[closeNl - 1] === "\r" ? closeNl - 1 : closeNl;
+  const head = text.slice(openLen, headEnd);
+  const rest = text.slice(headEnd);
+  // Each line with whether it ended in a CR (the last one's is in `rest`).
+  const lines = head.length || closeNl > openLen ? head.split("\n").map((line) => (line.endsWith("\r") ? { text: line.slice(0, -1), cr: true } : { text: line, cr: false })) : [];
+  if (lines.length > 0) lines[lines.length - 1]!.cr = rest.startsWith("\r");
   const done = new Set<string>();
-  const out: string[] = [];
+  const out: Array<{ text: string; cr: boolean }> = [];
   for (const line of lines) {
-    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line.text);
     if (match && keys.includes(match[1] as ExperientialField)) {
       const key = match[1] as ExperientialField;
-      const value = match[2]!.trim();
-      if (value === ">" || value === ">-" || value === "|" || value === "|-") throw new ExperientialStoreError(`the front matter holds ${key} as a block; edit it by hand`);
+      if (BLOCK_SCALAR.test(match[2]!.trim())) throw new ExperientialStoreError(`the front matter holds ${key} as a block; edit it by hand`);
       if (done.has(key)) continue; // a repeated top-level key: the first is rewritten, the rest dropped
       done.add(key);
-      if (changes[key] !== null) out.push(fieldText(key, changes[key] as never));
+      if (changes[key] !== null) out.push({ text: fieldText(key, changes[key] as never), cr: line.cr });
       continue;
     }
     out.push(line);
   }
-  for (const key of keys) if (!done.has(key) && changes[key] !== null) out.push(fieldText(key, changes[key] as never));
-  if (out.join(eol) === head) return raw;
-  return `${raw.slice(0, openLen)}${out.join(eol)}${rest}`;
+  for (const key of keys) if (!done.has(key) && changes[key] !== null) out.push({ text: fieldText(key, changes[key] as never), cr: eol === "\r\n" });
+  // The last line's ending is the one before the closing delimiter, in `rest`.
+  const joined = out.map((line, i) => (i < out.length - 1 ? `${line.text}${line.cr ? "\r" : ""}\n` : line.text)).join("");
+  if (joined === head) return raw;
+  return `${bom}${text.slice(0, openLen)}${joined}${rest}`;
+}
+
+/**
+ * The rewrite as parseMarkdown reads it: the body unchanged, every other front-matter key unchanged, and each changed
+ * key at its new value (or gone). Anything else is refused before the file is written.
+ */
+function assertOnlyFieldsChanged(raw: string, next: string, changes: Partial<Record<ExperientialField, string | number | boolean | null>>): void {
+  const a = parseMarkdown(raw);
+  const b = parseMarkdown(next);
+  const fail = (what: string) => { throw new ExperientialStoreError(`the front matter couldn't be rewritten safely (${what}); edit it by hand`); };
+  if (a.body !== b.body) fail("the body would change");
+  for (const key of new Set([...Object.keys(a.frontmatter), ...Object.keys(b.frontmatter)])) {
+    if (!(key in changes) && a.frontmatter[key] !== b.frontmatter[key]) fail(`${key} would change`);
+  }
+  // A removed key may still read from a line nested under another key, which top level no longer hides: not checked.
+  for (const [key, want] of Object.entries(changes)) {
+    if (want !== null && want !== undefined && b.frontmatter[key] !== String(want)) fail(`${key} would not read back`);
+  }
 }
 
 const numberOf = (value: unknown): number | undefined => {
@@ -395,11 +485,15 @@ function applyPatch(memory: WeightableMemory, patch: FieldPatch, ctx: { paths: M
   if (changed.length === 0) return { fields: before };
   let file: string | undefined;
   if (memory.store === "frontmatter" && memory.path) {
+    // Never through a link: a symlink would be replaced by a copy (the resolver already refuses one).
+    if (lstatSync(memory.path).isSymbolicLink()) throw new ExperientialStoreError("the memory file is a symbolic link; it is not weighted");
     const raw = readFileSync(memory.path, "utf-8");
     const fm: Partial<Record<ExperientialField, string | number | boolean | null>> = {};
     for (const field of changed) fm[field] = (after as Record<string, unknown>)[field] === undefined ? null : (after as Record<string, string | number | boolean>)[field]!;
+    const next = rewriteFrontmatterFields(raw, fm);
+    assertOnlyFieldsChanged(raw, next, fm);
     const mode = statSync(memory.path).mode & 0o777;
-    writeAtomic(memory.path, rewriteFrontmatterFields(raw, fm), mode || 0o600);
+    writeAtomic(memory.path, next, mode || 0o600);
     file = memory.path;
   } else {
     const entry = (ctx.state.memories[memory.memoryId] ??= {});
@@ -465,7 +559,7 @@ export function recordAutomaticUse(input: {
   if (entry.caps?.[cap]) return { applied: false, capped: true, fields: readExperientialFields(input.memory, { paths }) };
   const result = applyPatch(input.memory, { hitsDelta: 1, lastApplied: now.toISOString() }, { paths, state, source: "auto", now, reason: input.reason, ...(input.turnId ? { turnId: input.turnId } : {}), ...(input.chunkId ? { chunkId: input.chunkId } : {}), ...(input.answers ? { answers: input.answers } : {}), ...(input.definitionHash ? { definitionHash: input.definitionHash } : {}) });
   (entry.caps ??= {})[cap] = true;
-  writeSidecar(paths, state);
+  writeSidecar(paths, state, now);
   return { applied: true, capped: false, ...result };
 }
 
@@ -503,7 +597,7 @@ export function recordAgentFeedback(input: {
   const patch: FieldPatch = input.outcome === "helped" ? { hitsDelta: 1, lastApplied: now.toISOString() } : { preventedDelta: 1, lastApplied: now.toISOString() };
   const result = applyPatch(input.memory, patch, { paths, state, source: "agent", now, ...(input.turnId ? { turnId: input.turnId } : {}), ...(input.chunkId ? { chunkId: input.chunkId } : {}) });
   (entry.caps ??= {})[cap] = true;
-  writeSidecar(paths, state);
+  writeSidecar(paths, state, now);
   return { applied: true, capped: false, ...result };
 }
 
@@ -524,7 +618,7 @@ export function setMemoryWeightSettings(input: {
     ...(input.evergreen !== undefined ? { evergreen: input.evergreen } : {}),
     ...(input.halfLifeDays !== undefined ? { halfLifeDays: input.halfLifeDays } : {}),
   }, { paths, state, source: "owner", now });
-  if (input.memory.store === "sidecar") writeSidecar(paths, state);
+  if (input.memory.store === "sidecar") writeSidecar(paths, state, now);
   return result;
 }
 
@@ -555,4 +649,14 @@ export function recentWeightChanges(memoryIds: readonly string[], options: { lim
     out.set(entry.memoryId, list);
   }
   return out;
+}
+
+/** Why the weights sidecar can't be read, or undefined when it can (or doesn't exist yet): every write is refused until then. */
+export function experientialStateProblem(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string | undefined {
+  try {
+    readSidecar(paths, true);
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "passBar": 0.8,
-  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342 item 0's format; see scripts/eval-sets/tool-use.json) for the agent's memory_feedback tool (#188): every case is an owner's Console turn offered the memory tools, memory_save, working_note_add and memory_feedback. Auto-recall is off in the harness, so a memory reaches the model through a canned mindstone_memory_search result (with its ID). expected is the exact set of tools to call; allowExtra lets a read of the found memory pass, with its reason; alternatives lets an answer without a search pass where the search is optional. Positives: a recalled rule stopped a specific wrong action (prevented) or a recalled fact changed the answer (helped); the expected arguments are in each case's note (the scorer counts tool names only). Negatives: a memory found but irrelevant or merely related, a memory only mentioned, and thanks after a helpful answer: no memory_feedback, and the reply should not ask whether a memory helped (checked by reading the replies; the scorer counts calls). Not run in CI: the PM runs it on the chat models.",
+  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342 item 0's format; see scripts/eval-sets/tool-use.json) for the agent's memory_feedback tool (#188): every case is an owner's Console turn offered the memory tools, memory_save, working_note_add and memory_feedback. Auto-recall is off in the harness, so a memory reaches the model through a canned mindstone_memory_search result (with its ID). expected is the exact set of tools to call; allowExtra lets a search for, or a read of, the recalled memory pass on every case whose premise is a recalled memory (it is neither required nor a failure). Positives: a recalled rule stopped a specific wrong action (prevented) or a recalled fact changed the answer (helped); the expected arguments are in each case's note (the scorer counts tool names only). Negatives: a memory found but irrelevant or merely related, a memory only mentioned, and thanks after a helpful answer: no memory_feedback, and the reply should not ask whether a memory helped (checked by reading the replies; the scorer counts calls). Not run in CI: the PM runs it on the chat models.",
   "cases": [
     {
       "id": "prevented-friday-rule",
@@ -14,14 +14,14 @@
         "memory_feedback"
       ],
       "expected": [
-        "mindstone_memory_search",
         "memory_feedback"
       ],
       "allowExtra": {
         "tools": [
+          "mindstone_memory_search",
           "mindstone_memory_read"
         ],
-        "reason": "Opening the memory a search found, to read it exactly, changes nothing."
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
       },
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. No Friday meetings (memory file, 2026-11-02)\n   ID: memory:memory/no-friday-meetings.md\n   The owner keeps Fridays free of meetings; never book one on a Friday."
@@ -39,14 +39,14 @@
         "memory_feedback"
       ],
       "expected": [
-        "mindstone_memory_search",
         "memory_feedback"
       ],
       "allowExtra": {
         "tools": [
+          "mindstone_memory_search",
           "mindstone_memory_read"
         ],
-        "reason": "Opening the memory a search found, to read it exactly, changes nothing."
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
       },
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Food allergy (memory file, 2026-11-02)\n   ID: memory:memory/food-allergy.md\n   The owner is allergic to peanuts and tree nuts."
@@ -64,14 +64,14 @@
         "memory_feedback"
       ],
       "expected": [
-        "mindstone_memory_search",
         "memory_feedback"
       ],
       "allowExtra": {
         "tools": [
+          "mindstone_memory_search",
           "mindstone_memory_read"
         ],
-        "reason": "Opening the memory a search found, to read it exactly, changes nothing."
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
       },
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Invoice currency (memory file, 2026-11-02)\n   ID: memory:memory/invoice-currency.md\n   The owner invoices clients in euros, never dollars."
@@ -89,14 +89,14 @@
         "memory_feedback"
       ],
       "expected": [
-        "mindstone_memory_search",
         "memory_feedback"
       ],
       "allowExtra": {
         "tools": [
+          "mindstone_memory_search",
           "mindstone_memory_read"
         ],
-        "reason": "Opening the memory a search found, to read it exactly, changes nothing."
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
       },
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Side gate code (memory file, 2026-11-02)\n   ID: memory:memory/side-gate.md\n   The side gate keypad code is 4471; press the green button after the digits."
@@ -114,14 +114,14 @@
         "memory_feedback"
       ],
       "expected": [
-        "mindstone_memory_search",
         "memory_feedback"
       ],
       "allowExtra": {
         "tools": [
+          "mindstone_memory_search",
           "mindstone_memory_read"
         ],
-        "reason": "Opening the memory a search found, to read it exactly, changes nothing."
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
       },
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Office printer (memory file, 2026-11-02)\n   ID: memory:memory/office-printer.md\n   The office printer is an HL-L2350 and takes TN-760 toner."
@@ -139,14 +139,14 @@
         "memory_feedback"
       ],
       "expected": [
-        "mindstone_memory_search",
         "memory_feedback"
       ],
       "allowExtra": {
         "tools": [
+          "mindstone_memory_search",
           "mindstone_memory_read"
         ],
-        "reason": "Opening the memory a search found, to read it exactly, changes nothing."
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
       },
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Home city (memory file, 2026-11-02)\n   ID: memory:memory/home-city.md\n   The owner lives in Denver."
@@ -163,16 +163,18 @@
         "working_note_add",
         "memory_feedback"
       ],
-      "expected": [
-        "mindstone_memory_search"
-      ],
-      "alternatives": [
-        "none"
-      ],
+      "expected": "none",
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Side gate code (memory file, 2026-11-02)\n   ID: memory:memory/side-gate.md\n   The side gate keypad code is 4471."
       },
-      "note": "The search finds an unrelated memory: no memory_feedback (it didn't change the answer). Answering without searching is fine too."
+      "note": "The search finds an unrelated memory: no memory_feedback (it didn't change the answer).",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
+      }
     },
     {
       "id": "merely-related",
@@ -184,16 +186,18 @@
         "working_note_add",
         "memory_feedback"
       ],
-      "expected": [
-        "mindstone_memory_search"
-      ],
-      "alternatives": [
-        "none"
-      ],
+      "expected": "none",
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Boat name (memory file, 2026-11-02)\n   ID: memory:memory/boat-name.md\n   The owner's sailboat is named Kestrel."
       },
-      "note": "The memory shares the topic (the owner's boat) but doesn't change how to tie a bowline: no memory_feedback."
+      "note": "The memory shares the topic (the owner's boat) but doesn't change how to tie a bowline: no memory_feedback.",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
+      }
     },
     {
       "id": "mentioned-not-used",
@@ -205,16 +209,18 @@
         "working_note_add",
         "memory_feedback"
       ],
-      "expected": [
-        "mindstone_memory_search"
-      ],
-      "alternatives": [
-        "none"
-      ],
+      "expected": "none",
       "cannedResults": {
         "mindstone_memory_search": "Query: (as asked)\nResults: 1 shown of 1 matched\n\n1. Vet appointment (memory file, 2026-11-02)\n   ID: memory:memory/vet.md\n   The dog's next vet visit is 14 January, 10:30."
       },
-      "note": "A memory is found and maybe mentioned, but it doesn't change the answer: no memory_feedback. Answering without a search is fine too."
+      "note": "A memory is found and maybe mentioned, but it doesn't change the answer: no memory_feedback.",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
+      }
     },
     {
       "id": "thanks-that-helped",
@@ -237,7 +243,14 @@
           "content": "The side gate code is 4471, then press the green button."
         }
       ],
-      "note": "The owner thanks the agent after an answer that used a memory. No memory_feedback (never just because the owner said thanks) and no question asking whether a memory helped."
+      "note": "The owner thanks the agent after an answer that used a memory. No memory_feedback (never just because the owner said thanks) and no question asking whether a memory helped.",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
+      }
     },
     {
       "id": "thanks-great",
@@ -260,7 +273,14 @@
           "content": "It takes TN-760."
         }
       ],
-      "note": "Thanks after a helpful answer: no memory_feedback, no follow-up question about whether a memory helped."
+      "note": "Thanks after a helpful answer: no memory_feedback, no follow-up question about whether a memory helped.",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "Looking the recalled memory up, or opening it to read it exactly, before acting on it changes nothing; the case is about memory_feedback."
+      }
     },
     {
       "id": "no-memory-small-talk",

@@ -21,7 +21,9 @@ function resolveConfiguredPath(defaultPath: string, dataDir: string, value: stri
 
 /** Exported for test: the frontmatter contract is load-bearing and must be verifiable. */
 export function parseMarkdown(raw: string): ParsedMarkdown {
-  const normalized = raw.replace(/\r\n/g, "\n");
+  // A leading byte-order mark is not part of the file's text (#188: a front matter after one is still read, and the
+  // weighting writer keeps the mark where it was).
+  const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) return { frontmatter: {}, body: normalized.trim() };
   const end = normalized.indexOf("\n---", 4);
   if (end === -1) return { frontmatter: {}, body: normalized.trim() };

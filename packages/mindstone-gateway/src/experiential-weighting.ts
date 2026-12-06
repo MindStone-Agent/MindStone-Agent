@@ -25,7 +25,8 @@ import {
   experientialWeightingSettings,
   isClassificationRefusal,
   mayWeighMemory,
-  memoryOwnerKeyOfSession,
+  WEIGHTING_MAX_MEMORIES,
+  weightingConversationKey,
   quotableOwnerText,
   recallCandidateLabel,
   recordAgentFeedback,
@@ -66,12 +67,21 @@ export function memoryFeedbackToolOn(config: MindStoneConfig | undefined): boole
  * A memory read counts as a use: the memory resolved, the turn's person may weight it, and its one bump of the day in
  * this conversation not yet taken. Returns what happened (for tests); never throws.
  */
-export function countMemoryRead(input: { config: MindStoneConfig | undefined; sessionKey: string; turnId?: string; documentId: string; paths?: MindStoneRuntimePaths; now?: Date }): "counted" | "capped" | "not_weightable" | "off" | "failed" {
+export function countMemoryRead(input: {
+  config: MindStoneConfig | undefined;
+  sessionKey: string;
+  /** Who the turn is for, from what the gateway trusts (weightingCallerKey), never from the session key. */
+  callerKey: string;
+  turnId?: string;
+  documentId: string;
+  paths?: MindStoneRuntimePaths;
+  now?: Date;
+}): "counted" | "capped" | "not_weightable" | "off" | "failed" {
   if (!memoryReadCountsOn(input.config)) return "off";
   try {
     const memory = resolveWeightableMemories([input.documentId], { config: input.config, ...(input.paths ? { paths: input.paths } : {}) }).get(input.documentId);
-    if (!memory || !mayWeighMemory(memory, memoryOwnerKeyOfSession(input.sessionKey))) return "not_weightable";
-    const result = recordAutomaticUse({ memory, reason: "memory_read", conversationKey: input.sessionKey, ...(input.turnId ? { turnId: input.turnId } : {}), ...(input.paths ? { paths: input.paths } : {}), ...(input.now ? { now: input.now } : {}) });
+    if (!memory || !mayWeighMemory(memory, input.callerKey)) return "not_weightable";
+    const result = recordAutomaticUse({ memory, reason: "memory_read", conversationKey: weightingConversationKey(input.sessionKey), ...(input.turnId ? { turnId: input.turnId } : {}), ...(input.paths ? { paths: input.paths } : {}), ...(input.now ? { now: input.now } : {}) });
     return result.applied ? "counted" : "capped";
   } catch (error) {
     console.warn(`[mindstone] a memory read was not counted as a use: ${error instanceof Error ? error.message : String(error)}`);
@@ -108,12 +118,21 @@ function textResult(text: string, details: Record<string, unknown>): MemoryToolR
  * memory" and "not yours", so nothing says another person's memory exists). One transcript event per call
  * (`agent_memory_feedback`): outcome, reason, the memory id when it was applied or capped, the tool call id. No text.
  */
-export function memoryFeedbackToolForTurn(turn: AgentSaveTurn, deps: { appendEvent: AgentSaveAppendEvent; paths?: MindStoneRuntimePaths; now?: () => Date }): MemoryToolDefinition[] {
+export function memoryFeedbackToolForTurn(turn: AgentSaveTurn, deps: {
+  appendEvent: AgentSaveAppendEvent;
+  /** Who the turn is for, from what the gateway trusts (the Console admin's forwarded user id), never the session key. */
+  callerKey: string;
+  paths?: MindStoneRuntimePaths;
+  now?: () => Date;
+}): MemoryToolDefinition[] {
   const { config } = turn;
   if (config?.routing?.pi?.noExtensions) return [];
   if (!memoryFeedbackToolOn(config)) return [];
+  // The same turns as memory_save: memory.agentSaves.enabled false turns this tool off too.
+  if (config?.memory?.agentSaves?.enabled === false) return [];
   if (!agentSaveTurnTrusted(turn)) return [];
-  const ownerKey = memoryOwnerKeyOfSession(turn.sessionKey);
+  const ownerKey = deps.callerKey;
+  const conversationKey = weightingConversationKey(turn.sessionKey);
   const turnId = [...turn.entries].reverse().find((entry) => entry.role === "user")?.id;
   let calls = 0;
   const record = (outcome: "applied" | "capped" | "refused", detail: Record<string, unknown>) => {
@@ -155,7 +174,7 @@ export function memoryFeedbackToolForTurn(turn: AgentSaveTurn, deps: { appendEve
       if (!memory || !mayWeighMemory(memory, ownerKey)) return refuse("unknown_memory");
       let result: ReturnType<typeof recordAgentFeedback>;
       try {
-        result = recordAgentFeedback({ memory, outcome, conversationKey: turn.sessionKey, ...(turnId ? { turnId } : {}), ...(id !== memory.memoryId ? { chunkId: id } : {}), ...(deps.paths ? { paths: deps.paths } : {}), ...(deps.now ? { now: deps.now() } : {}) });
+        result = recordAgentFeedback({ memory, outcome, conversationKey, ...(turnId ? { turnId } : {}), ...(id !== memory.memoryId ? { chunkId: id } : {}), ...(deps.paths ? { paths: deps.paths } : {}), ...(deps.now ? { now: deps.now() } : {}) });
       } catch (error) {
         console.warn(`[mindstone] the agent's memory feedback could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
         return refuse("write_failed");
@@ -179,6 +198,8 @@ export type WeightingTurn = {
   runId: string;
   userEntry: TranscriptEntry;
   assistantEntry: TranscriptEntry;
+  /** Who the turn is for, from what the gateway trusts (weightingCallerKey), never from the session key. */
+  callerKey: string;
   /** What auto-recall put in this turn's prompt (after the recall check). */
   injected: ReadonlyArray<Pick<MemoryHit, "id" | "chunkId" | "sourceId" | "kind" | "text" | "title" | "timestamp" | "metadata">>;
   source?: TranscriptEntry["source"];
@@ -286,7 +307,8 @@ export class ExperientialWeightingQueue {
       this.#record(turn, quotable.ok ? "skipped_no_typed_text" : "skipped_file_context_unparsed", { model: target.name });
       return;
     }
-    const ownerKey = memoryOwnerKeyOfSession(turn.sessionKey);
+    const ownerKey = turn.callerKey;
+    const conversationKey = weightingConversationKey(turn.sessionKey);
     const now = () => this.#deps.now?.() ?? new Date();
     // One per memory (its first injected chunk), in the prompt's order.
     const seen = new Set<string>();
@@ -299,6 +321,7 @@ export class ExperientialWeightingQueue {
     const resolved = resolveWeightableMemories(hits.map((hit) => hit.sourceId || hit.id), { config: turn.config, ...(this.#deps.paths ? { paths: this.#deps.paths } : {}) });
     const results: MemoryResult[] = [];
     const ask: typeof hits = [];
+    let skippedPastMax = 0;
     for (const hit of hits) {
       const id = hit.sourceId || hit.id;
       const memory = resolved.get(id);
@@ -307,8 +330,13 @@ export class ExperientialWeightingQueue {
         continue;
       }
       // Already counted today in this conversation: nothing to ask (the cap would stop the bump anyway).
-      if (useCapReached(memory.memoryId, turn.sessionKey, { ...(this.#deps.paths ? { paths: this.#deps.paths } : {}), now: now() })) {
+      if (useCapReached(memory.memoryId, conversationKey, { ...(this.#deps.paths ? { paths: this.#deps.paths } : {}), now: now() })) {
         results.push({ memoryId: memory.memoryId, chunkId: hit.chunkId, outcome: "capped" });
+        continue;
+      }
+      if (ask.length >= WEIGHTING_MAX_MEMORIES) {
+        // Past the most a turn asks about: not asked, nothing changes, counted on the event.
+        skippedPastMax += 1;
         continue;
       }
       ask.push(hit);
@@ -344,7 +372,7 @@ export class ExperientialWeightingQueue {
       const entry: MemoryResult = { memoryId: memory.memoryId, chunkId: hit.chunkId, outcome: answer.outcome, ...(answer.answers ? { answers: answer.answers } : {}), ...(answer.contradicted ? { contradicted: true } : {}) };
       if (answer.outcome === "used") {
         try {
-          const use = recordAutomaticUse({ memory, reason: "decision_used_and_depended", conversationKey: turn.sessionKey, turnId: turn.assistantEntry.id, chunkId: hit.chunkId, ...(answer.answers ? { answers: answer.answers } : {}), definitionHash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, ...(this.#deps.paths ? { paths: this.#deps.paths } : {}), now: now() });
+          const use = recordAutomaticUse({ memory, reason: "decision_used_and_depended", conversationKey, turnId: turn.assistantEntry.id, chunkId: hit.chunkId, ...(answer.answers ? { answers: answer.answers } : {}), definitionHash: EXPERIENTIAL_WEIGHTING_DEFINITION.hash, ...(this.#deps.paths ? { paths: this.#deps.paths } : {}), now: now() });
           entry.outcome = use.applied ? "counted" : "capped";
         } catch (error) {
           console.warn(`[mindstone] a use the decision model found could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
@@ -377,6 +405,7 @@ export class ExperientialWeightingQueue {
         capped: count("capped"),
         notWeightable: count("not_weightable"),
         contradicted: results.filter((r) => r.contradicted).length,
+        skippedPastMax,
       },
       // Ids, outcomes and answer labels only: never a memory's, the message's or the reply's text.
       memories: results.map((r) => ({ memoryId: r.memoryId, chunkId: r.chunkId, outcome: r.outcome, ...(r.answers ? { answers: r.answers } : {}), ...(r.contradicted ? { contradicted: true } : {}) })),

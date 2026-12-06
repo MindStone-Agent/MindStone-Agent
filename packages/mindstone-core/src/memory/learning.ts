@@ -444,12 +444,12 @@ function learnedWeights(fm: Record<string, string>): LearnedMemoryItem["weights"
   return out;
 }
 
-function readLearnedFile(file: string, id: string, dataDir: string, include?: (meta: { sessionKey?: string }) => boolean): LearnedMemoryItem | undefined {
+function readLearnedFile(file: string, id: string, dataDir: string, include?: (meta: { sessionKey?: string; id: string }) => boolean): LearnedMemoryItem | undefined {
   try {
     if (!lstatSync(file).isFile()) return undefined;
     const parsed = parseMarkdown(readFileSync(file, "utf-8"));
     if (parsed.frontmatter.learned !== "true") return undefined;
-    if (include && !include({ ...(parsed.frontmatter.session_key ? { sessionKey: parsed.frontmatter.session_key } : {}) })) return undefined;
+    if (include && !include({ id, ...(parsed.frontmatter.session_key ? { sessionKey: parsed.frontmatter.session_key } : {}) })) return undefined;
     const importance = Number(parsed.frontmatter.importance);
     const excerpt = redactSecrets(parsed.body.replace(/\s+/g, " ").trim());
     return {
@@ -536,7 +536,7 @@ export function listLearnedMemories(options: {
   limit?: number;
   before?: string;
   /** Only the memories this accepts (by the session key it was learned in): the gateway's owner rule (#188). */
-  include?: (meta: { sessionKey?: string }) => boolean;
+  include?: (meta: { sessionKey?: string; id: string }) => boolean;
 }): { items: LearnedMemoryItem[]; next?: string } {
   const paths = options.paths ?? runtimePathsFromEnv();
   const root = learnedMemoryRoot(options.config, paths);
@@ -566,9 +566,28 @@ export type LearnedMemoryUndo =
  * the index (indexSqliteMemorySources with removedFiles) and audits it; `restoreLearnedMemory` puts
  * it back if that fails.
  */
-export function undoLearnedMemory(options: { config: MindStoneConfig | undefined; paths?: MindStoneRuntimePaths; id: string }): LearnedMemoryUndo {
+export function undoLearnedMemory(options: {
+  config: MindStoneConfig | undefined;
+  paths?: MindStoneRuntimePaths;
+  id: string;
+  /** Only a memory this accepts (by the session key it was learned in); any other is answered as no such memory (#188). */
+  include?: (meta: { sessionKey?: string; id: string }) => boolean;
+}): LearnedMemoryUndo {
   if (!isLearnedMemoryFileId(options.id)) return { ok: false, status: 400, error: "not a learned memory id" };
   const { file, undone } = learnedMemoryFiles(options.config, options.id, options.paths);
+  if (options.include) {
+    // Whoever may not see it gets the same answer as for no such memory, the undone copy included.
+    const accepted = (path: string) => {
+      try {
+        const sessionKey = parseMarkdown(readFileSync(path, "utf-8")).frontmatter.session_key;
+        return options.include!({ id: options.id, ...(sessionKey ? { sessionKey } : {}) });
+      } catch {
+        return false;
+      }
+    };
+    const seen = existsSync(file) ? accepted(file) : existsSync(undone) ? accepted(undone) : true;
+    if (!seen) return { ok: false, status: 404, error: "no such learned memory" };
+  }
   const item = existsSync(file) ? readLearnedFile(file, options.id, (options.paths ?? runtimePathsFromEnv()).dataDir) : undefined;
   if (!item) {
     if (existsSync(undone)) return { ok: false, status: 409, error: "that learned memory was already undone" };

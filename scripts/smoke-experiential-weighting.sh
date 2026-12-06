@@ -77,6 +77,7 @@ const {
   recallMindStoneMemory, createLocalMemoryRecallProvider, discoverFileMemoryDocuments, runMemorySearch, indexSqliteMemorySources,
   EXPERIENTIAL_WEIGHTING_DEFINITION, readWeightingAnswers, weighInjectedMemories, experientialWeightingOn, experientialWeightingSettings,
   experientialLogPath, experientialStatePath, rankMemoryHitsWithScri, recentWeightChanges,
+  weightingConversationKey, adminMayManageMemory, learnedMemoryOwnerKey, experientialStateProblem,
 } = core;
 const { consoleConversationSessionKey } = await import("./packages/mindstone-gateway/dist/index.js");
 const { memoryFeedbackToolForTurn, countMemoryRead } = await import("./packages/mindstone-gateway/dist/experiential-weighting.js");
@@ -106,6 +107,28 @@ const logLines = () => fs.existsSync(experientialLogPath(paths)) ? fs.readFileSy
   try { rewriteFrontmatterFields("---\nhits: >-\n  3\n---\nbody\n", { hits: 4 }); } catch { refused = true; }
   if (!refused) bad.push("U1 a block value should be refused");
   if (rewriteFrontmatterFields(lf, { half_life_days: null }) !== lf) bad.push("U1 clearing an absent key changed the file");
+  // S1 regression: LF front matter, CRLF body. The four keys stay in the front matter with their values; the body is
+  // byte-identical; nothing is prepended.
+  const sk = "agent:console:console:admin-a:c1";
+  const mixed = `---\nlearned: true\nsession_key: ${sk}\ncritical: true\ninvariant: Never book a Friday meeting.\n---\n\nLine one\r\nLine two\r\n`;
+  const outMixed = rewriteFrontmatterFields(mixed, { hits: 3, last_applied: "2026-12-06T00:00:00.000Z" });
+  const fmMixed = parseMarkdown(outMixed).frontmatter;
+  if (fmMixed.learned !== "true" || fmMixed.session_key !== sk || fmMixed.critical !== "true" || fmMixed.invariant !== "Never book a Friday meeting." || fmMixed.hits !== "3") bad.push("U1 LF front matter, CRLF body: the keys: " + JSON.stringify(fmMixed));
+  if (outMixed.slice(outMixed.indexOf("\n---", 4)) !== mixed.slice(mixed.indexOf("\n---", 4)) || !outMixed.startsWith("---\nlearned: true\n") || (outMixed.match(/^---$/gm) ?? []).length !== 2) bad.push("U1 LF front matter, CRLF body: the body or a second block: " + JSON.stringify(outMixed));
+  // CRLF front matter, LF body.
+  const crlfHead = "---\r\nname: Crlf\r\ncritical: true\r\n---\r\nBody line\nSecond line\n";
+  const outCrlf = rewriteFrontmatterFields(crlfHead, { hits: 1 });
+  if (!outCrlf.startsWith("---\r\nname: Crlf\r\ncritical: true\r\nhits: 1\r\n---\r\n") || !outCrlf.endsWith("Body line\nSecond line\n") || parseMarkdown(outCrlf).frontmatter.critical !== "true") bad.push("U1 CRLF front matter, LF body: " + JSON.stringify(outCrlf));
+  // A byte-order mark stays first, and the front matter after it is the one rewritten.
+  const bomFile = "\uFEFF---\nname: Bom\ncritical: true\n---\nBom body.\n";
+  const outBom = rewriteFrontmatterFields(bomFile, { hits: 2 });
+  if (outBom !== "\uFEFF---\nname: Bom\ncritical: true\nhits: 2\n---\nBom body.\n" || parseMarkdown(outBom).frontmatter.critical !== "true" || parseMarkdown(outBom).body !== "Bom body.") bad.push("U1 a BOM: " + JSON.stringify(outBom));
+  // An opened front matter never closed is refused, never prepended to.
+  for (const [label, raw] of [["unclosed", "---\nname: Open\ncritical: true\nBody with no closing line.\n"], ["block |+", "---\nhits: |+\n  5\n---\nb\n"], ["block >+", "---\nhits: >+\n  5\n---\nb\n"], ["block |2", "---\nprevented: |2\n  5\n---\nb\n"], ["block >-2 # note", "---\nhits: >-2 # note\n  5\n---\nb\n"]]) {
+    let refused = false;
+    try { rewriteFrontmatterFields(raw, { hits: 4, prevented: 1 }); } catch { refused = true; }
+    if (!refused) bad.push(`U1 ${label} should be refused`);
+  }
 }
 
 // U2. Ownership.
@@ -116,6 +139,14 @@ if (memoryOwnerKeyOfSession(consoleConversationSessionKey("admin-b", "c1")) === 
 if (memoryOwnerKeyOfSession("agent:default:main") !== "install-owner" || memoryOwnerKeyOfSession(undefined) !== undefined) bad.push("U2 the install owner and unknown");
 if (memoryOwnerKeyOfSession(consoleConversationSessionKey("non-owner:user-c", "c1")) === consoleUserOwnerKey("user-c")) bad.push("U2 a non-owner is not an admin");
 if (memoryOwnerKeyOfSession(`${consoleConversationSessionKey("admin-a", "c1")}:mindstone-delegate:x1`) !== consoleUserOwnerKey("admin-a")) bad.push("U2 a delegated child is its parent's");
+if (weightingConversationKey("agent:console:console:a:c1:mindstone-delegate:x1-research") !== "agent:console:console:a:c1" || weightingConversationKey("agent:default:main") !== "agent:default:main") bad.push("U2 a delegated child's conversation is its parent's");
+if (learnedMemoryOwnerKey(undefined) !== "install-owner" || learnedMemoryOwnerKey("agent:default:main") !== "install-owner") bad.push("U2 a learned memory with no Console session is the install's");
+{
+  const chatA = { memoryId: "learned:x", class: "chat", ownerKey: consoleUserOwnerKey("admin-a"), store: "frontmatter" };
+  const install = { memoryId: "learned:y", class: "chat", ownerKey: "install-owner", store: "frontmatter" };
+  if (!adminMayManageMemory(chatA, consoleUserOwnerKey("admin-a")) || adminMayManageMemory(chatA, consoleUserOwnerKey("admin-b")) || !adminMayManageMemory(install, consoleUserOwnerKey("admin-b"))) bad.push("U2 the admin view rule");
+  if (mayWeighMemory(install, consoleUserOwnerKey("admin-b")) || !mayWeighMemory(install, "install-owner")) bad.push("U2 a writer may change an install memory only on the install owner's own turn");
+}
 
 // U3. Resolution, per store.
 const adminAKey = consoleConversationSessionKey("admin-a", "conv-a");
@@ -144,6 +175,30 @@ for (const i of [3, 5, 6, 7, 8]) if (r(ids[i])) bad.push(`U3 ${ids[i]} should no
 if (r(ids[9])?.memoryId !== ids[0]) bad.push("U3 a chunk id resolves to its memory");
 if (!mayWeighMemory(r(ids[1]), consoleUserOwnerKey("admin-a")) || mayWeighMemory(r(ids[1]), consoleUserOwnerKey("admin-b")) || mayWeighMemory(r(ids[1]), undefined)) bad.push("U3 the owner rule on a learned memory");
 if (!mayWeighMemory(r(ids[0]), consoleUserOwnerKey("admin-b"))) bad.push("U3 a shared memory is any admin's to weight");
+{
+  // A symlinked memory file, and a file in a symlinked folder that points outside the store, are not weighable.
+  const outside = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "ew-outside-"));
+  fs.writeFileSync(path.join(outside, "target.md"), "Linked note kept outside.\n");
+  fs.mkdirSync(path.join(outside, "dir"));
+  fs.writeFileSync(path.join(outside, "dir", "inner.md"), "Inner note kept outside.\n");
+  fs.symlinkSync(path.join(outside, "target.md"), path.join(paths.memoryDir, "ew-link.md"));
+  fs.symlinkSync(path.join(outside, "dir"), path.join(paths.memoryDir, "ew-linkdir"));
+  // A link to a file inside the store: its real path is in the store, so only the link check stops it.
+  fs.symlinkSync(shared, path.join(paths.memoryDir, "ew-link-in.md"));
+  const linkIds = ["memory:memory/ew-link.md", "memory:memory/ew-linkdir/inner.md", "memory:memory/ew-link-in.md"];
+  const discovered = new Set(discoverFileMemoryDocuments({ paths }).map((d) => d.id));
+  if (!linkIds.every((id) => discovered.has(id))) bad.push("U3 discovery should find the linked files (the precondition): " + [...discovered].filter((d) => d.includes("link")));
+  const linked = resolveWeightableMemories(linkIds, { paths });
+  if (linked.size !== 0) bad.push("U3 a symlinked file or folder should not be weighable: " + JSON.stringify([...linked.keys()]));
+  // Even handed a resolved memory by mistake, the writer never writes through a link.
+  let threw = false;
+  try { recordAgentFeedback({ memory: { memoryId: linkIds[0], class: "shared", store: "frontmatter", path: path.join(paths.memoryDir, "ew-link.md") }, outcome: "helped", conversationKey: "conv-link", paths }); } catch { threw = true; }
+  if (!threw || !fs.lstatSync(path.join(paths.memoryDir, "ew-link.md")).isSymbolicLink() || fs.readFileSync(path.join(outside, "target.md"), "utf8") !== "Linked note kept outside.\n") bad.push("U3 a write through a link");
+  fs.unlinkSync(path.join(paths.memoryDir, "ew-link.md"));
+  fs.unlinkSync(path.join(paths.memoryDir, "ew-link-in.md"));
+  fs.unlinkSync(path.join(paths.memoryDir, "ew-linkdir"));
+  fs.rmSync(outside, { recursive: true, force: true });
+}
 
 // U4. Agent feedback and a read: one use cap, prevented's own cap, the body untouched.
 {
@@ -164,6 +219,23 @@ if (!mayWeighMemory(r(ids[0]), consoleUserOwnerKey("admin-b"))) bad.push("U3 a s
   const f = readExperientialFields(memory, { paths });
   if (!p1.applied || p2.applied || f.prevented !== 1 || f.hits !== 3 || f.last_applied !== "2026-12-07T10:00:00.000Z") bad.push("U4 prevented and its cap: " + JSON.stringify(f));
   if (bodyOf(fs.readFileSync(shared, "utf8")) !== bodyOf(before)) bad.push("U4 the body changed");
+  // Cap keys older than 3 days are dropped when the sidecar is written, and a memory left with nothing is dropped whole.
+  const state0 = JSON.parse(fs.readFileSync(experientialStatePath(paths), "utf8"));
+  state0.memories["memory:memory/gone.md"] = { caps: { "aaaaaaaaaaaaaaaa|2026-11-01": true } };
+  state0.memories[ids[0]].caps["bbbbbbbbbbbbbbbb|2026-11-02"] = true;
+  fs.writeFileSync(experientialStatePath(paths), JSON.stringify(state0));
+  recordAutomaticUse({ memory, reason: "memory_read", conversationKey: "conv-prune", paths, now: new Date("2026-12-08T09:00:00.000Z") });
+  const state1 = JSON.parse(fs.readFileSync(experientialStatePath(paths), "utf8"));
+  if (state1.memories["memory:memory/gone.md"] || state1.memories[ids[0]].caps["bbbbbbbbbbbbbbbb|2026-11-02"] || Object.keys(state1.memories[ids[0]].caps).some((k) => k.endsWith("2026-12-04"))) bad.push("U4 pruning: " + JSON.stringify(state1.memories));
+  if (!Object.keys(state1.memories[ids[0]].caps).some((k) => k.endsWith("2026-12-07")) || !Object.keys(state1.memories[ids[0]].caps).some((k) => k.endsWith("2026-12-08"))) bad.push("U4 pruning kept too little: " + JSON.stringify(state1.memories[ids[0]]));
+  // An unreadable sidecar pauses every write and says why.
+  const good = fs.readFileSync(experientialStatePath(paths), "utf8");
+  fs.writeFileSync(experientialStatePath(paths), "{ not json");
+  let paused = false;
+  try { recordAutomaticUse({ memory, reason: "memory_read", conversationKey: "conv-broken", paths }); } catch { paused = true; }
+  if (!paused || !experientialStateProblem(paths)) bad.push("U4 an unreadable sidecar should pause writes and be reported");
+  fs.writeFileSync(experientialStatePath(paths), good);
+  if (experientialStateProblem(paths)) bad.push("U4 a readable sidecar reported as a problem");
 }
 
 // U5. The sidecar (a transcript chunk).
@@ -283,28 +355,45 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
     entries: [{ id: "u-1", role: "user", text: "That rule kept me from a mistake.", source: { substrate: "openai" } }],
     sessionKey: consoleConversationSessionKey("admin-a", "conv-u9"), agentId: "default", runId: "run-1", ...over,
   });
-  const deps = { appendEvent: (e) => events.push(e), paths };
+  const KEY_A = consoleUserOwnerKey("admin-a");
+  const KEY_B = consoleUserOwnerKey("admin-b");
+  const deps = { appendEvent: (e) => events.push(e), paths, callerKey: KEY_A };
   const offered = (over) => memoryFeedbackToolForTurn(turnFor(over), deps).map((t) => t.name).join();
   if (offered({}) !== "memory_feedback") bad.push("U9 the owner's own Console turn should get the tool");
-  for (const [label, over] of [["a bare service-token caller", { consoleOwner: false }], ["a delegated child", { delegateChild: true }], ["a non-owner", { audience: "non_owner" }], ["a tenant", { audience: "tenant" }], ["a scoped run", { scope: { tenant: "t1" } }], ["an edit or regenerate", { rewindRequested: true }], ["a connector", { entries: [{ id: "u-1", role: "user", text: "hi", source: { substrate: "connector:telegram" } }] }], ["switched off", { config: { routing: { mode: "pi-session" }, memory: { experientialWeighting: { agentFeedback: false } } } }], ["no extensions", { config: { routing: { mode: "pi-session", pi: { noExtensions: true } } } }]]) {
+  for (const [label, over] of [["a bare service-token caller", { consoleOwner: false }], ["a delegated child", { delegateChild: true }], ["a non-owner", { audience: "non_owner" }], ["a tenant", { audience: "tenant" }], ["a scoped run", { scope: { tenant: "t1" } }], ["an edit or regenerate", { rewindRequested: true }], ["a connector", { entries: [{ id: "u-1", role: "user", text: "hi", source: { substrate: "connector:telegram" } }] }], ["switched off", { config: { routing: { mode: "pi-session" }, memory: { experientialWeighting: { agentFeedback: false } } } }], ["the agent's saves switched off", { config: { routing: { mode: "pi-session" }, memory: { agentSaves: { enabled: false } } } }], ["no extensions", { config: { routing: { mode: "pi-session", pi: { noExtensions: true } } } }]]) {
     if (offered(over)) bad.push(`U9 ${label} should not get the tool`);
   }
-  const call = async (sessionKey, params) => (await memoryFeedbackToolForTurn(turnFor({ sessionKey }), deps)[0].execute("tc-1", params));
-  const unknown = await call(consoleConversationSessionKey("admin-b", "c"), { memoryId: "memory:memory/does-not-exist.md", outcome: "helped" });
-  const adminBTry = await call(consoleConversationSessionKey("admin-b", "c"), { memoryId: ids[1], outcome: "prevented" });
+  // Who the turn is for comes from the caller key (the Console admin's forwarded id), never the session key.
+  const call = async (callerKey, params, sessionKey = consoleConversationSessionKey("admin-x", `conv-${Math.random()}`)) => (await memoryFeedbackToolForTurn(turnFor({ sessionKey }), { ...deps, callerKey })[0].execute("tc-1", params));
+  const unknown = await call(KEY_B, { memoryId: "memory:memory/does-not-exist.md", outcome: "helped" });
+  const adminBTry = await call(KEY_B, { memoryId: ids[1], outcome: "prevented" });
   if (unknown.details.reason !== "unknown_memory" || adminBTry.details.reason !== "unknown_memory" || unknown.content[0].text !== adminBTry.content[0].text) bad.push("U9 an unknown memory and another person's should be refused alike: " + JSON.stringify([unknown.content[0].text, adminBTry.content[0].text]));
+  // A session key shaped like admin A's (a caller can choose metadata.sessionKey) doesn't make admin B the owner.
+  const spoof = await call(KEY_B, { memoryId: ids[1], outcome: "prevented" }, adminAKey);
+  if (spoof.details.reason !== "unknown_memory") bad.push("U9 a session key naming admin A should not let admin B bump A's memory: " + JSON.stringify(spoof.details));
   const before = readExperientialFields(r(ids[1]), { paths });
-  const ownA = await call(adminAKey, { memoryId: ids[1], outcome: "prevented" });
+  const ownA = await call(KEY_A, { memoryId: ids[1], outcome: "prevented" });
   const after = readExperientialFields(r(ids[1]), { paths });
   if (ownA.details.outcome !== "applied" || (after.prevented ?? 0) !== (before.prevented ?? 0) + 1) bad.push("U9 admin A's own memory: " + JSON.stringify(ownA.details));
-  const badOutcome = await call(adminAKey, { memoryId: ids[1], outcome: "great" });
+  const badOutcome = await call(KEY_A, { memoryId: ids[1], outcome: "great" });
   if (badOutcome.details.reason !== "bad_outcome") bad.push("U9 a bad outcome");
+  // At most 4 calls a turn: the fifth is refused whatever it names.
+  const tool = memoryFeedbackToolForTurn(turnFor({ sessionKey: consoleConversationSessionKey("admin-a", "conv-cap4") }), deps)[0];
+  const five = [];
+  for (let i = 0; i < 5; i += 1) five.push((await tool.execute(`tc-${i}`, { memoryId: ids[0], outcome: "helped" })).details);
+  if (five[4].reason !== "over_cap" || five.slice(0, 4).some((d) => d.reason === "over_cap")) bad.push("U9 the per-turn cap of 4: " + JSON.stringify(five));
   if (events.some((e) => JSON.stringify(e).includes("harbor"))) bad.push("U9 an event holds memory text");
-  if (countMemoryRead({ config: undefined, sessionKey: consoleConversationSessionKey("admin-b", "c2"), documentId: ids[1], paths }) !== "not_weightable") bad.push("U9 admin B's read of admin A's memory should not count");
-  if (countMemoryRead({ config: undefined, sessionKey: adminAKey, documentId: ids[1], paths }) !== "counted") bad.push("U9 admin A's read of their memory should count");
-  if (countMemoryRead({ config: { memory: { experientialWeighting: { readCounts: false } } }, sessionKey: adminAKey, documentId: ids[0], paths }) !== "off") bad.push("U9 readCounts false");
+  if (countMemoryRead({ config: undefined, sessionKey: consoleConversationSessionKey("admin-b", "c2"), callerKey: KEY_B, documentId: ids[1], paths }) !== "not_weightable") bad.push("U9 admin B's read of admin A's memory should not count");
+  if (countMemoryRead({ config: undefined, sessionKey: adminAKey, callerKey: "install-owner", documentId: ids[1], paths }) !== "not_weightable") bad.push("U9 a service-token read of admin A's memory should not count, whatever the session key");
+  if (countMemoryRead({ config: undefined, sessionKey: adminAKey, callerKey: KEY_A, documentId: ids[1], paths }) !== "counted") bad.push("U9 admin A's read of their memory should count");
+  if (countMemoryRead({ config: { memory: { experientialWeighting: { readCounts: false } } }, sessionKey: adminAKey, callerKey: KEY_A, documentId: ids[0], paths }) !== "off") bad.push("U9 readCounts false");
+  // A delegated child counts in its parent's conversation: the parent and two children make one bump.
+  const parentKey = consoleConversationSessionKey("admin-a", "conv-delegate");
+  const hitsBefore = readExperientialFields(r(ids[0]), { paths }).hits ?? 0;
+  const results = [parentKey, `${parentKey}:mindstone-delegate:c1-research`, `${parentKey}:mindstone-delegate:c2-draft`].map((sessionKey) => countMemoryRead({ config: undefined, sessionKey, callerKey: KEY_A, documentId: ids[0], paths }));
+  if (results.join() !== "counted,capped,capped" || (readExperientialFields(r(ids[0]), { paths }).hits ?? 0) !== hitsBefore + 1) bad.push("U9 a parent and its delegated children should make one bump: " + results);
   const statement = toolsStatement(["memory_feedback", "mindstone_memory_read"]);
-  if (!statement.includes("- memory_feedback: with prevented only when you can name the specific wrong thing") || !statement.includes("Never ask the user whether a memory helped")) bad.push("U9 the when-to-use line");
+  if (!statement.includes("- memory_feedback: with prevented only when you can name the specific wrong thing") || !statement.includes("Never ask the user whether a memory helped") || !statement.includes("A memory you only mentioned or restated doesn't count; it must have changed what you did.")) bad.push("U9 the when-to-use line");
 }
 
 // U10. The weight log.
@@ -445,11 +534,13 @@ const logLines = () => fs.existsSync(experientialLogPath(paths)) ? fs.readFileSy
 const memFile = (name) => path.join(paths.memoryDir, name);
 const fm = (name) => parseMarkdown(fs.readFileSync(memFile(name), "utf8")).frontmatter;
 let n = 0;
-async function chat(text, { user = "admin-a", role = "admin", conv } = {}) {
+async function chat(text, { user = "admin-a", role = "admin", conv, bare = false, metadata } = {}) {
   n += 1;
   const c = conv ?? `ew-${n}`;
   const before = records().length;
-  const res = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json", "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": c }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: text }] }) });
+  // bare: the service token alone (no Console headers), the install owner's caller.
+  const consoleHeaders = bare ? {} : { "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": c };
+  const res = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json", ...consoleHeaders }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: text }], ...(metadata ? { metadata } : {}) }) });
   const raw = await res.text();
   if (res.status !== 200) throw new Error(`chat ${n}: ${res.status} ${raw.slice(0, 300)}`);
   const sent = records().slice(before);
@@ -570,6 +661,39 @@ if (item2?.weights?.prevented !== 1 || item2?.weights?.evergreen !== true || !it
 const badSettings = await settings({ memoryId: LEARNED, halfLifeDays: 0 });
 if (badSettings.status !== 400) bad.push("G5 a bad half-life should be a 400");
 
+// G5b. Spoofing and the install's memories.
+// Admin B names admin A's session in the body's metadata.sessionKey: still admin B's caller, so A's memory is refused.
+const learnedFileRel = path.relative(paths.memoryDir, path.join(paths.dataDir, LEARNED.slice("learned:".length)));
+const prevBefore = fm(learnedFileRel).prevented;
+const aSession = eventsOf("ew-g5", "agent_memory_save").at(-1)?.sessionKey;
+await chat(`M-CALL memory_feedback {"memoryId":"${LEARNED}","outcome":"prevented"}`, { user: "admin-b", conv: "ew-g5spoof", metadata: { sessionKey: aSession } });
+const spoofEvents = entriesOf("ew-g5").filter((e) => e.metadata?.event === "agent_memory_feedback");
+if (fm(learnedFileRel).prevented !== prevBefore || spoofEvents.some((e) => e.metadata?.outcome === "applied") || !spoofEvents.some((e) => e.metadata?.reason === "unknown_memory")) bad.push("G5b admin B naming admin A's session should not bump A's memory: " + JSON.stringify([aSession, fm(learnedFileRel), spoofEvents.map((e) => e.metadata)]));
+// A service-token turn (no Console headers) that reads admin A's memory doesn't count it, and is never offered memory_feedback.
+const hitsBefore5 = fm(learnedFileRel).hits;
+const bareTurn = await chat(`Read.\nM-CALLS [["mindstone_memory_read",{"id":"${LEARNED}"}]]`, { bare: true });
+if (bareTurn.tools.includes("memory_feedback") || fm(learnedFileRel).hits !== hitsBefore5) bad.push("G5b a service-token read of admin A's memory: " + JSON.stringify([bareTurn.tools, fm(learnedFileRel).hits, hitsBefore5]));
+if (!bareTurn.toolMessages.some((m) => /orange/.test(m))) bad.push("G5b the precondition: the service-token turn read the memory");
+// Undo of admin A's memory by admin B is refused like an unknown id.
+const undo = (id, user) => fetch(`${process.env.BASE}/admin/memory/learned/${id}/undo`, { method: "POST", headers: adminAs(user), body: "{}" }).then(async (r) => ({ status: r.status, body: await r.json() }));
+const undoB = await undo(savedEvent.learnedId, "admin-b");
+const undoNone = await undo("20260101T000000000Z-00000000", "admin-b");
+if (undoB.status !== 404 || undoB.body.error !== undoNone.body.error || !fs.existsSync(path.join(paths.memoryDir, learnedFileRel))) bad.push("G5b admin B's undo of admin A's memory: " + JSON.stringify([undoB, undoNone]));
+// The install's learned memory (no Console session): every admin lists, reads and may set it, marked install.
+const installRel = "learned/2026/12/20261201T000000000Z-0badc0de.md";
+fs.mkdirSync(path.join(paths.memoryDir, "learned/2026/12"), { recursive: true });
+fs.writeFileSync(path.join(paths.memoryDir, installRel), "---\nlearned: true\nname: Install note\nkind: fact\nsession_key: agent:default:main\n---\n\nThe workshop key hangs by the door.\n");
+const INSTALL_ID = "learned:" + path.relative(paths.dataDir, path.join(paths.memoryDir, installRel));
+for (const user of ["admin-a", "admin-b"]) {
+  const list = await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: adminAs(user) }).then((r) => r.json());
+  const inst = list.items?.find((i) => i.memoryId === INSTALL_ID);
+  if (inst?.owner !== "install") bad.push(`G5b ${user} should list the install's memory marked install: ` + JSON.stringify(list.items?.map((i) => [i.memoryId, i.owner])));
+  if ((await weights(INSTALL_ID, user)).status !== 200) bad.push(`G5b ${user} should read the install's memory's weights`);
+}
+const listA3 = await fetch(`${process.env.BASE}/admin/memory/learned`, { headers: adminAs("admin-a") }).then((r) => r.json());
+if (listA3.items?.find((i) => i.memoryId === LEARNED)?.owner !== "you") bad.push("G5b admin A's own memory should be marked you");
+if (JSON.stringify(listA3).includes('"turnId"') || JSON.stringify(await weights(LEARNED)).includes('"turnId"')) bad.push("G5b the weights views should leave the turn id out");
+
 // G6. Thanks writes nothing; the use check is off by default.
 const linesBefore = logLines().length;
 await chat("thanks, that helped");
@@ -615,6 +739,14 @@ if (g8.tools.includes("memory_feedback")) bad.push("G8 agentFeedback false shoul
 let doc = "";
 try { doc = execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8", env: process.env }); } catch (error) { doc = String(error.stdout ?? ""); }
 if (!/Experiential weighting: the automatic use check is off/.test(doc.replace(/\n\s+/g, " "))) bad.push("G8 doctor: " + doc.split("\n").filter((l) => /xperiential/.test(l)).join(" | "));
+// An unreadable weights state: doctor says weighting is paused.
+const statePath = path.join(paths.dataDir, "memory-weights", "state.json");
+const goodState = fs.readFileSync(statePath, "utf8");
+fs.writeFileSync(statePath, "{ broken");
+let doc2 = "";
+try { doc2 = execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8", env: process.env }); } catch (error) { doc2 = String(error.stdout ?? ""); }
+fs.writeFileSync(statePath, goodState);
+if (!/Experiential weighting is paused: its state file can't be read/.test(doc2.replace(/\n\s+/g, " "))) bad.push("G8 doctor should say weighting is paused on an unreadable state: " + doc2.split("\n").filter((l) => /xperiential/.test(l)).join(" | "));
 
 const rejected = records().filter((r) => r.rejected);
 if (rejected.length) bad.push("the stub refused requests: " + JSON.stringify(rejected));

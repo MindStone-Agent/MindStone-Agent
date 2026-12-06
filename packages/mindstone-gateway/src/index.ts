@@ -268,6 +268,10 @@ import {
   mayWeighMemory,
   consoleUserOwnerKey,
   consoleSessionKeyPart,
+  weightingCallerKey,
+  adminMayManageMemory,
+  learnedMemoryOwnerKey,
+  INSTALL_OWNER_KEY,
   memoryOwnerKeyOfSession,
   readExperientialFields,
   recentWeightChanges,
@@ -1785,9 +1789,10 @@ const WEIGHT_CHANGES_SHOWN = 10;
 /** One answer for a memory that doesn't exist and one the asking admin may not weight, so neither says the other exists. */
 const NO_WEIGHABLE_MEMORY = "no memory you can weight has that id (it may not exist, it may not be weighable, or it may come from someone else's conversations)";
 
-/** A weight-log entry as the admin routes show it: source, changes (deltas or values), time, turn id, reason. Never text. */
-function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; turnId?: string; reason?: string }): Record<string, unknown> {
-  return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.turnId ? { turnId: entry.turnId } : {}), ...(entry.reason ? { reason: entry.reason } : {}) };
+/** A weight-log entry as the admin routes show it: source, changes (deltas or values), time, reason. Never text. */
+function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string }): Record<string, unknown> {
+  // No turn id: it names a turn of a conversation; the log file keeps it.
+  return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.reason ? { reason: entry.reason } : {}) };
 }
 
 /** The id of the turn's newest user entry (the owner's current message), if any. */
@@ -2104,6 +2109,22 @@ function isConsoleOwnerTurn(metadata: Record<string, unknown> | undefined): bool
   return metadata?.[CONSOLE_OWNER_METADATA_KEY] === CONSOLE_OWNER_TOKEN;
 }
 
+/**
+ * The Console admin's forwarded user id on such a turn (#188), held in an instance of a class only this module makes,
+ * so a request's JSON metadata can't name it. Experiential weighting reads who the turn is for from it, never from the
+ * session key (a caller can choose metadata.sessionKey).
+ */
+const CONSOLE_OWNER_USER_METADATA_KEY = "mindstoneConsoleOwnerUser";
+class ConsoleOwnerUser {
+  constructor(readonly userId: string) {}
+}
+
+/** Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. */
+function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined): string {
+  const user = metadata?.[CONSOLE_OWNER_USER_METADATA_KEY];
+  return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);
+}
+
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
   | { error: string }
   | {
@@ -2124,11 +2145,11 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
   const metadata: Record<string, unknown> = {
-    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY)),
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
     ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
     ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
     // The Console's logged-in admin (#342 PR B): both headers, never the body.
-    ...(audience === "owner" && forwarded.userId && forwarded.userRole?.toLowerCase() === "admin" ? { [CONSOLE_OWNER_METADATA_KEY]: CONSOLE_OWNER_TOKEN } : {}),
+    ...(audience === "owner" && forwarded.userId && forwarded.userRole?.toLowerCase() === "admin" ? { [CONSOLE_OWNER_METADATA_KEY]: CONSOLE_OWNER_TOKEN, [CONSOLE_OWNER_USER_METADATA_KEY]: new ConsoleOwnerUser(forwarded.userId) } : {}),
   };
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
   const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
@@ -3008,7 +3029,7 @@ async function runConfiguredRouteUncounted(input: {
         agentId: input.agentId,
         // Experiential weighting (#188): a memory the agent reads is a use (hits +1, last_applied), capped, owner rule.
         onRead: (documentId) => {
-          countMemoryRead({ config: input.config, sessionKey: input.sessionKey, documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
+          countMemoryRead({ config: input.config, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
         },
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
@@ -3064,6 +3085,7 @@ async function runConfiguredRouteUncounted(input: {
         runId: run.id,
         source,
       }, {
+        callerKey: weightingCallerKeyOfTurn(input.metadata),
         appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
       }),
     ];
@@ -3528,6 +3550,7 @@ async function runConfiguredRouteUncounted(input: {
           runId: run.id,
           userEntry: weighUser,
           assistantEntry,
+          callerKey: weightingCallerKeyOfTurn(input.metadata),
           injected: route.memoryRecall.hits,
           source,
           ...(classified && weighSettings.on ? { classification: backgroundClassification({ classified, models: [weighSettings.decisionModel], purpose: "experiential_weighting", sessionKey: input.sessionKey, memoryCap: true }) } : {}),
@@ -4227,11 +4250,26 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     // The owner rule (#188): a learned memory comes from one person's conversations, so each admin lists only their own.
+    // The install's own (the install owner's sessions, or no session recorded) are every admin's; a Console user's
+    // own conversations are theirs alone.
     const viewerKey = userId ? consoleUserOwnerKey(userId) : undefined;
-    const page = listLearnedMemories({ config: gateConfig.config, paths, limit, before, include: ({ sessionKey }) => viewerKey !== undefined && memoryOwnerKeyOfSession(sessionKey) === viewerKey });
+    const ownerOf = new Map<string, "you" | "install">();
+    const page = listLearnedMemories({
+      config: gateConfig.config,
+      paths,
+      limit,
+      before,
+      include: ({ sessionKey, id }) => {
+        const owner = learnedMemoryOwnerKey(sessionKey);
+        if (owner === INSTALL_OWNER_KEY) ownerOf.set(id, "install");
+        else if (viewerKey !== undefined && owner === viewerKey) ownerOf.set(id, "you");
+        else return false;
+        return true;
+      },
+    });
     // Experiential weighting, read-only (#188): each item's ranker fields (from its front matter) and its latest weight changes.
     const changes = recentWeightChanges(page.items.map((item) => item.memoryId), { limit: WEIGHT_CHANGES_SHOWN, paths });
-    const items = page.items.map((item) => ({ ...item, recentWeightChanges: (changes.get(item.memoryId) ?? []).map(weightChangeView) }));
+    const items = page.items.map((item) => ({ ...item, owner: ownerOf.get(item.id) ?? "install", recentWeightChanges: (changes.get(item.memoryId) ?? []).map(weightChangeView) }));
     sendJson(res, 200, { ok: true, items, ...(page.next ? { next: page.next } : {}), decisionModel: decisionModelStatus(gateConfig.config) });
     return;
   }
@@ -4253,7 +4291,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const memory = resolveWeightableMemories([id], { config: gateConfig.config, paths }).get(id);
-    if (!memory || !mayWeighMemory(memory, consoleUserOwnerKey(userId))) {
+    if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
       sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });
       return;
     }
@@ -6401,7 +6439,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
         return;
       }
-      const undo = undoLearnedMemory({ config: loaded.config, paths, id });
+      // The owner rule (#188): the install's learned memories are every admin's; a Console user's are theirs alone.
+      const undoViewer = consoleUserOwnerKey(userId);
+      const undo = undoLearnedMemory({ config: loaded.config, paths, id, include: ({ sessionKey }) => { const owner = learnedMemoryOwnerKey(sessionKey); return owner === INSTALL_OWNER_KEY || owner === undoViewer; } });
       if (!undo.ok) {
         refuse(undo.status, { error: undo.error }, { reason: undo.status === 404 ? "not_found" : "already_undone", target: "memory_learned", id });
         return;
@@ -6444,7 +6484,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       const memory = resolveWeightableMemories([id], { config: loaded.config, paths }).get(id);
-      if (!memory || !mayWeighMemory(memory, consoleUserOwnerKey(userId))) {
+      if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
         refuse(404, { error: NO_WEIGHABLE_MEMORY }, { reason: "not_found", target: "memory_settings" });
         return;
       }
