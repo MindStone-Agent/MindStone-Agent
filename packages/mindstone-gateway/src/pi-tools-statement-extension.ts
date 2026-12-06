@@ -98,23 +98,20 @@ export function toolsStatement(tools: readonly string[], options: ToolsStatement
 
 /**
  * When to use each tool (#342): one line per known tool, for the tools of this turn only. A tool
- * without a line here (a new one, an extension's) is still listed above, just without advice.
+ * without a line here (a new one, an extension's) is still listed above, just without advice. Of Pi's
+ * built-ins only the four MindStone can switch on (PI_ENABLEABLE_BUILTIN_TOOL_NAMES) have one.
  */
 export const TOOL_WHEN_TO_USE: Readonly<Record<string, string>> = {
   mindstone_memory_search:
-    "search before you answer or act on anything about the owner (preferences, people, plans, what they told you, past decisions) that isn't already in this conversation. Not for general knowledge or small talk.",
+    "search before you answer or act on anything about the owner (preferences, people, plans, what they told you, past decisions) not already in this conversation. Not for general knowledge or small talk.",
   mindstone_memory_read: "open a document mindstone_memory_search found when its snippet isn't enough.",
   delegate:
     "hand off self-contained work (research, a long draft, parallel parts); do quick requests yourself. Treat its result as a hypothesis: re-check it before stating it as fact.",
   share_file: "give the user a sandbox file when they want a file or download (a report, a deck, an archive).",
   bash: "run a command when the work needs one (compute, inspect or change files); not for what you can answer yourself.",
-  powershell: "run a command when the request needs one; not for what you can answer yourself.",
   read: "read a file when the answer depends on what it says.",
   write: "create or fully replace a file when the user wants one or the work needs it.",
   edit: "change part of an existing file; read it first.",
-  grep: "search file contents for a pattern.",
-  find: "find files by name.",
-  ls: "list a folder.",
 };
 
 /** The when-to-use section's lines for these (already stated) tool names; none for a turn without a known tool. */

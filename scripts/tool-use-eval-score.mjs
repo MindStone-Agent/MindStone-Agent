@@ -16,9 +16,6 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "bash",
   "edit",
   "write",
-  "grep",
-  "find",
-  "ls",
 ]);
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;

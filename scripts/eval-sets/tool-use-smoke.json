@@ -181,6 +181,16 @@
         "mindstone_memory_read"
       ],
       "expected": "none"
+    },
+    {
+      "id": "model-unavailable",
+      "note": "SMOKE expects ERROR: the model answers HTTP 503, which Pi would retry if its retries were on; it is asked once",
+      "request": "Q-UNAVAILABLE please",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
     }
   ]
 }

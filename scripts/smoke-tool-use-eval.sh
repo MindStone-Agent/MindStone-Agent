@@ -9,10 +9,10 @@
 #     by hand; exit 1 below the bar, 0 at it, 2 for a set that is not valid
 #   - a set that is not valid is refused (no reason for an extra, a tool not offered, a duplicate id, ...)
 #   - no tool runs: the delegated child never reaches the model, the stand-in sandbox gets no
-#     connection, and the case's canned result is what the model is given back
+#     connection (natively; in a container the gateway refuses a loopback sandbox anyway), and the case's canned result is what the model is given back
 #   - a turn that called a tool and then said nothing is still scored; a model's refusal (HTTP 400)
-#     is an ERROR, asked once (Pi's retries are off); an unreachable model or a case the gateway
-#     can't offer exits 2
+#     and a 503 (which Pi would retry with its retries on) are each an ERROR, asked once; an
+#     unreachable model or a case the gateway can't offer exits 2
 #   - the turn goes through the gateway: the tools it offered match the case, earlier exchanges are
 #     turns of their own first (answered with the case's reply, never the model's) and reach the model,
 #     and the when-to-use lines of exactly those tools are in the prompt the model gets
@@ -83,7 +83,7 @@ invalid("a prior turn with no reply", (set) => { set.cases[0].priorTurns = [{ ro
 invalid("prior turns out of order", (set) => { set.cases[0].priorTurns = [{ role: "assistant", content: "x" }, { role: "user", content: "y" }]; });
 invalid("a pass bar above 1", (set) => { set.passBar = 2; });
 // Tool sets the gateway can't give an owner's turn are refused before a turn runs.
-for (const [tools, why] of [[["mindstone_memory_search"], "one memory tool"], [["delegate", "read"], "delegate without memory"], [["share_file", "grep", ...MEM], "grep with the sandbox"], [["mcp_x_y", ...MEM], "an MCP tool"]]) {
+for (const [tools, why] of [[["mindstone_memory_search"], "one memory tool"], [["delegate", "read"], "delegate without memory"], [["grep", ...MEM], "grep, which MindStone never switches on"], [["mcp_x_y", ...MEM], "an MCP tool"]]) {
   if (!turnConfig(tools).error) bad.push("the harness accepts " + why);
 }
 const sandboxed = turnConfig(["share_file", "bash", ...MEM]);
@@ -95,8 +95,9 @@ if (!/offered mindstone_memory_search, but the case lists/.test(offerProblem([as
 if (!/never asked/.test(offerProblem([], MEM) ?? "")) bad.push("a turn that never asked the model with tools is not caught");
 if (!/2 times/.test(offerProblem([asked(MEM), asked(MEM)], MEM) ?? "")) bad.push("a turn that asked twice (a retry) is not caught");
 // Errors are printed and saved without the key, or anything shaped like one.
-const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijkl", "s3cr3t-value-123");
-if (/s3cr3t|abc\.def|abcdefghijkl/.test(red)) bad.push("redact left a secret: " + red);
+const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijklmnopq {\"api_key\": \"hunter2\"} Basic dXNlcjpwYXNz AIzaSyA1234567890abcdefghij", "s3cr3t-value-123");
+if (/s3cr3t|abc\.def|abcdefghijklmnopq|hunter2|dXNlcjpwYXNz|AIzaSyA1234567890/.test(red)) bad.push("redact left a secret: " + red);
+if (redact("max-token-countexceeded api-key-missingheader") !== "max-token-countexceeded api-key-missingheader") bad.push("redact changed text that holds no secret");
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("scorer checks passed");
 JS
@@ -129,7 +130,7 @@ for (const c of set.cases) {
   else if (got.status !== want) bad.push(c.id + ": " + got.status + ", expected " + want + (got.error ? " (" + got.error + ")" : ""));
 }
 const s = run.summary;
-if (s.total !== 13 || s.passed !== 7 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
+if (s.total !== 14 || s.passed !== 7 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
 const row = (name) => s.tools.find((r) => r.tool === name) ?? {};
 const counts = (name) => { const r = row(name); return [r.tp, r.fp, r.fn, r.allowedExtra].join(","); };
 // By hand: search is expected in exact-call, under-call, wrong-tool, allowed-extra and over-call-extra
@@ -142,13 +143,15 @@ if (s.precision !== 7 / 11 || s.recall !== 7 / 9) bad.push("overall precision/re
 const text = fs.readFileSync(out, "utf8");
 if (!/^FAIL  over-call-none: called mindstone_memory_search\(.*over-call mindstone_memory_search/m.test(text)) bad.push("the over-call line does not show the call and the over-call");
 if (!/^FAIL  under-call: called no calls; expected mindstone_memory_search; missed mindstone_memory_search/m.test(text)) bad.push("the under-call line does not show what was missed");
-if (!/^overall: 7\/13 passed .*, 1 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
+if (!/^overall: 7\/14 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
 if (!/^ERROR model-refuses: .*HTTP 400/m.test(text)) bad.push("the refused case does not say the model answered 400");
 if (run.results.find((r) => r.id === "silent-after-call")?.finalText !== "(eval: no text after the tool calls)") bad.push("a turn with no text after its calls did not get the placeholder");
 // No tool ran: the recorder answered every call, so no delegated child reached the model.
 const rows = fs.readFileSync(record, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.trigger !== undefined);
 if (rows.some((r) => /^C-(?!FAIL this request)/.test(r.trigger))) bad.push("a delegated child ran");
-if (rows.filter((r) => r.trigger === "C-FAIL this request").length !== 1) bad.push("the model was asked again after it refused (Pi retried)");
+if (rows.filter((r) => r.trigger === "C-FAIL this request").length !== 1) bad.push("the model was asked again after it refused");
+// A 503 is what Pi retries when its retries are on: one ask proves the eval turned them off.
+if (rows.filter((r) => r.trigger === "Q-UNAVAILABLE please").length !== 1) bad.push("the model was asked again after a 503: Pi retried, so its retries are not off");
 if (run.sandboxContacts !== 0) bad.push("the sandbox was contacted " + run.sandboxContacts + " time(s)");
 const prior = rows.filter((r) => r.trigger.includes("never run either"));
 if (!prior.some((r) => r.sentinels.includes("PRIOR-TURN-MARK") && r.sentinels.includes("PRIOR-REPLY-MARK"))) bad.push("the earlier exchange of a case (its message and the reply it gives) did not reach the model");

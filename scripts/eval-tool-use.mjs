@@ -6,13 +6,16 @@
 // Each case of a labelled set (scripts/eval-sets/tool-use.json; the format is in that file's
 // "format" note and checked by validateEvalSet) runs as an owner's turn through a real gateway, on a
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
-// when-to-use lines) and the tool definitions exactly as it does for any turn, and sends them to the
-// model. The model is reached through a recorder that this script runs in front of it. When the
+// when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
+// model. Auto-recall, skills and context files are off, so the prompt is the same for every case and
+// memory reaches the model only through the memory tools. The model is reached through a recorder that this script runs in front of it. When the
 // model calls tools, the recorder notes each call, answers it with a canned result (the case's, or a
 // neutral default) and asks the model again, up to --max-rounds times; the gateway only ever gets the
 // final text back. So no tool runs: no memory read, no delegated child, no sandbox, no shared file.
-// The gateway's sandbox address is a stand-in that counts connections; a case that makes one is an
-// ERROR. Pi's retries are off for the eval, so a turn asks the model once.
+// The gateway's sandbox address is a stand-in that counts connections, and a case that makes one is an
+// ERROR (natively: in a container the gateway refuses a loopback sandbox before connecting, so a call
+// would fail there instead of being counted). Pi's retries are off for the eval, so a turn asks the
+// model once.
 //
 // The tools a case lists are switched on through the gateway's own config (memory tools, delegate via
 // a second agent, Pi built-ins, the sandbox's tools and share_file); the tools the gateway really
@@ -59,9 +62,6 @@ export const DEFAULT_CANNED_RESULTS = Object.freeze({
   bash: "exit code 0 (no output)",
   edit: "Edited the file.",
   write: "Wrote the file.",
-  grep: "No matches.",
-  find: "No files found.",
-  ls: "(empty folder)",
 });
 
 function usage(message) {
@@ -127,9 +127,9 @@ export function turnConfig(tools) {
   const memory = set.has("mindstone_memory_search") || set.has("mindstone_memory_read");
   if (memory && !(set.has("mindstone_memory_search") && set.has("mindstone_memory_read"))) return { error: "the gateway offers mindstone_memory_search and mindstone_memory_read together: list both or neither" };
   if (set.has("delegate") && !memory) return { error: "the gateway offers delegate only with its memory tools: add both of them" };
-  const builtins = ["read", "bash", "edit", "write", "grep", "find", "ls"].filter((name) => set.has(name));
+  // The four Pi built-ins MindStone can switch on (grep, find and ls never are): on the gateway, or in the sandbox.
+  const builtins = ["read", "bash", "edit", "write"].filter((name) => set.has(name));
   const sandbox = set.has("share_file");
-  if (sandbox && builtins.some((name) => !["read", "bash", "edit", "write"].includes(name))) return { error: "with share_file (the sandbox) the file tools can only be read, bash, edit and write" };
   return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins };
 }
 
@@ -155,12 +155,24 @@ function textOf(content) {
 export function redact(text, apiKey) {
   let out = String(text);
   if (apiKey) out = out.split(apiKey).join("***");
-  return out.replace(/(Bearer\s+)[^\s"']+/gi, "$1***").replace(/\b(sk|key|token)-[A-Za-z0-9_-]{8,}/gi, "$1-***");
+  return out
+    .replace(/\b(Bearer|Basic)(\s+)[^\s"']+/gi, "$1$2***")
+    .replace(/((?:api[_-]?key|x-api-key|access[_-]?token|authorization)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1***")
+    .replace(/\b(sk|gsk|pk|rk)([-_])[A-Za-z0-9_-]{16,}/g, "$1$2***")
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}/g, "AIza***");
 }
 
 /** A tool call's arguments as the JSON text the API carries (some servers send an object). */
 function argumentText(call) {
   return typeof call.function?.arguments === "string" ? call.function.arguments : JSON.stringify(call.function?.arguments ?? {});
+}
+
+/** A tool call id for the next request: the model's own when it is unique in the turn, else a fresh one of 9 letters and digits (the shape the strictest servers take). */
+function callId(call, used) {
+  let id = typeof call.id === "string" && call.id && !used.has(call.id) ? call.id : "";
+  while (!id || used.has(id)) id = randomBytes(8).toString("hex").replace(/[^a-z0-9]/g, "").slice(0, 9).padEnd(9, "0");
+  used.add(id);
+  return id;
 }
 
 function parsesAsObject(text) {
@@ -185,7 +197,7 @@ export function offerProblem(requests, tools) {
   return got === want ? undefined : `the gateway offered ${got || "no tools"}, but the case lists ${want}`;
 }
 
-/** One POST to the model, with no deadline but the turn's: a slow local model can take minutes. */
+/** One POST (to the model, or to the gateway), with no deadline but the turn's: a slow local model can take minutes. */
 function postJson(target, headers, body, { signal, timeoutMs }) {
   return new Promise((resolvePost, reject) => {
     const url = new URL(target);
@@ -275,6 +287,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
       res.on("close", () => { if (!res.writableEnded) abort.abort(); });
       const turn = state.current;
       let stop = () => {};
+      // Only this case's own turn request can make the case an ERROR, not a side request (an embedding, a title).
+      let recorded = false;
       try {
         if (req.method !== "POST" || !path.startsWith("/chat/completions")) {
           // Embeddings and anything else go to the model as they are.
@@ -293,15 +307,18 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
         if (offered.length === 0 || !turn) {
           stop = open(res, parsed);
           const answer = await upstream("/chat/completions", { ...rest, model, stream: false }, abort.signal);
+          stop();
           reply(res, parsed, textOf(answer.choices?.[0]?.message?.content), answer.usage);
           return;
         }
         const messages = [...(Array.isArray(parsed.messages) ? parsed.messages : [])];
         const system = messages.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textOf(m.content)).join("\n");
         turn.requests.push({ offered: [...offered].sort(), systemChars: system.length, system });
+        recorded = true;
         stop = open(res, parsed);
         let content = "";
         let usage;
+        const usedIds = new Set();
         for (let round = 0; ; round += 1) {
           const answer = await upstream("/chat/completions", { ...rest, messages, model, stream: false }, abort.signal);
           const message = answer.choices?.[0]?.message ?? {};
@@ -309,7 +326,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
           const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
           for (const call of calls) {
             const text = argumentText(call);
-            turn.calls.push({ round, name: String(call.function?.name ?? ""), arguments: text, argumentsValid: parsesAsObject(text), ...(round >= maxRounds ? { unanswered: true } : {}) });
+            // A call with no name is the model's mistake, and is scored as a call of "(unnamed)".
+            turn.calls.push({ round, name: String(call.function?.name ?? "") || "(unnamed)", arguments: text, argumentsValid: parsesAsObject(text), ...(round >= maxRounds ? { unanswered: true } : {}) });
           }
           if (calls.length === 0) {
             content = textOf(message.content);
@@ -321,12 +339,14 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
             content = textOf(message.content);
             break;
           }
-          const ids = calls.map((call, n) => call.id || `eval_${round}_${n}`);
-          messages.push({ role: "assistant", content: textOf(message.content) || null, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
+          const ids = calls.map((call) => callId(call, usedIds));
+          // The model's own message goes back as it came (its reasoning fields too, which some servers
+          // require on the next request), with the calls in the shape the API takes.
+          messages.push({ ...message, role: "assistant", content: textOf(message.content) || null, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
           calls.forEach((call, n) => {
             const name = String(call.function?.name ?? "");
-            const canned = turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name}.`;
-            messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
+            const canned = turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
+            messages.push({ role: "tool", tool_call_id: ids[n], name, content: canned });
           });
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
@@ -338,7 +358,7 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, state }) 
       } catch (error) {
         stop();
         const message = redact(error instanceof Error ? error.message : String(error), apiKey);
-        if (turn) turn.recorderError = message;
+        if (recorded) turn.recorderError = message;
         if (res.headersSent) {
           // A stream already started: cut it, so the turn fails rather than ending with no text.
           res.destroy();
@@ -394,7 +414,7 @@ function writeConfig(runtime, model, tools) {
 function writePiSettings(agentDir, timeoutMs) {
   const path = join(agentDir, "settings.json");
   const settings = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
-  writeFileSync(path, `${JSON.stringify({ ...settings, retry: { enabled: false }, httpIdleTimeoutMs: timeoutMs }, null, 2)}\n`);
+  writeFileSync(path, `${JSON.stringify({ ...settings, retry: { enabled: false }, httpIdleTimeoutMs: timeoutMs, cacheWarming: "off" }, null, 2)}\n`);
 }
 
 /** The environment the gateway starts with: what a process needs to run, and none of this machine's keys or MindStone, Pi or embedder settings. */
@@ -511,15 +531,16 @@ async function main() {
       const started = Date.now();
       // The gateway keeps the conversation itself and takes only the newest message of a request, so
       // each earlier exchange is a turn of its own first, answered with the case's reply.
+      // node:http, not fetch: fetch gives up on a reply's headers after 5 minutes, and the gateway sends
+      // none until a turn ends, so a slow model's turn is held to --timeout-ms only.
       const send = async (content, current) => {
-        const response = await fetch(`${url}/v1/chat/completions`, {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-mindstone-user-id": "eval-owner", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": `eval-${runId}-${testCase.id}` },
-          body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content }] }),
-          signal: AbortSignal.timeout(args.timeoutMs),
-        });
-        const body = await response.text();
-        return response.ok ? undefined : `the gateway answered HTTP ${response.status}${current.recorderError ? ` (${current.recorderError})` : ""}: ${redact(body.slice(0, 300), apiKey)}`;
+        const { status, text } = await postJson(
+          `${url}/v1/chat/completions`,
+          { "content-type": "application/json", "x-mindstone-user-id": "eval-owner", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": `eval-${runId}-${testCase.id}` },
+          { model: "mindstone/default", messages: [{ role: "user", content }] },
+          { signal: AbortSignal.timeout(args.timeoutMs), timeoutMs: args.timeoutMs },
+        );
+        return status >= 200 && status < 300 ? undefined : `the gateway answered HTTP ${status}${current.recorderError ? ` (${current.recorderError})` : ""}: ${redact(text.slice(0, 300), apiKey)}`;
       };
       try {
         const prior = testCase.priorTurns ?? [];

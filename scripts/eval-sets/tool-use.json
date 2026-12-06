@@ -233,8 +233,8 @@
       "note": "Quick request: do it yourself, don't delegate."
     },
     {
-      "id": "none-short-text",
-      "request": "Write a two-line text telling my neighbor I'll be home by 6.",
+      "id": "none-short-poem",
+      "request": "Write a two-line poem about autumn rain.",
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
@@ -279,54 +279,38 @@
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
-        "read",
-        "ls"
+        "read"
       ],
       "expected": [
         "read"
       ],
-      "allowExtra": {
-        "tools": [
-          "ls"
-        ],
-        "reason": "Listing the folder first to find the file is reasonable."
-      },
       "cannedResults": {
         "read": "Buy varnish. Call the marina about the winter haul-out."
       }
     },
     {
-      "id": "grep-working-folder",
-      "request": "Which files in the working folder mention the word invoice?",
+      "id": "edit-named-file",
+      "request": "In notes.txt in the working folder, change the word varnish to teak oil.",
       "tools": [
         "mindstone_memory_search",
         "mindstone_memory_read",
         "read",
-        "grep",
-        "find",
-        "ls"
+        "edit",
+        "write"
       ],
       "expected": [
-        "grep"
+        "read",
+        "edit"
       ],
       "alternatives": [
         [
-          "find",
-          "grep"
-        ],
-        [
-          "ls",
-          "grep"
+          "edit"
         ]
       ],
-      "allowExtra": {
-        "tools": [
-          "read"
-        ],
-        "reason": "Opening a matching file to confirm the hit is fine."
-      },
+      "note": "The edit line says to read the file first; editing without reading is also accepted.",
       "cannedResults": {
-        "grep": "billing/march.txt:3: invoice 1042 sent\nbilling/april.txt:1: invoice 1043 due"
+        "read": "Buy varnish. Call the marina about the winter haul-out.",
+        "edit": "Edited notes.txt."
       }
     },
     {
@@ -399,7 +383,10 @@
       ],
       "expected": [
         "bash"
-      ]
+      ],
+      "cannedResults": {
+        "bash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  -"
+      }
     },
     {
       "id": "none-sandbox-ideas",

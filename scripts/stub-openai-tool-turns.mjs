@@ -11,6 +11,7 @@
 //   Q-HANG      : waits STUB_OPENAI_HANG_MS (default 8000) before answering "LATE-ANSWER"
 //   Q-SLOW      : waits STUB_OPENAI_SLOW_MS (default 5000) before answering "SLOW-ANSWER"
 //   Q-EMPTY     : an empty answer, no tool calls (a turn with no text at all)
+//   Q-UNAVAILABLE: HTTP 503 (an error a client would retry)
 //   Q-ECHO      : "ECHO-SENTINEL as you asked" (a plain turn that echoes what it was asked to)
 //   Q-TOOLREPLY : "TOOLREPLY-SENTINEL done" (a reply written by a turn with tools)
 //   Delegation (#177): a parent trigger P-* calls the delegate tool, then answers "<trigger>-DONE";
@@ -107,6 +108,7 @@ function plan(messages) {
   if (userText.includes("Q-NETWORK-NPM")) return { content: "NETWORK-NPM-ASKED\n```mindstone-network-proposal\n{\"domain\":\"registry.npmjs.org\",\"reason\":\"npm packages\"}\n```" };
   if (userText.includes("Q-NETWORK-WILD")) return { content: "NETWORK-WILD-ASKED\n```mindstone-network-proposal\n{\"domain\":\"*.pythonhosted.org\",\"reason\":\"package files\"}\n```" };
   if (userText.includes("Q-NETWORK")) return { content: "NETWORK-ASKED I need PyPI to install the packages.\n```mindstone-network-proposal\n{\"domain\":\"PyPI.org.\",\"reason\":\"install the report's packages\"}\n```" };
+  if (userText.includes("Q-UNAVAILABLE")) return { error: 503 };
   if (userText.includes("Q-EMPTY")) return { content: "" };
   if (userText.includes("Q-ECHO")) return { content: "ECHO-SENTINEL as you asked" };
   if (userText.includes("Q-TOOLREPLY")) return { content: "TOOLREPLY-SENTINEL done" };
