@@ -5,6 +5,7 @@
 #   - every pattern is timed on long adversarial text built from its own prefix
 #   - keys with "-" and "_" in the body are masked whole, with no tail left
 #   - ordinary text is left as it is
+#   - the classification detectors (#324) are timed the same way
 # Binds no port. Synthetic secrets only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +15,7 @@ npx tsc -b packages/mindstone-core >/dev/null
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
 import { redactSecrets, REDACTED_SECRET } from "./packages/mindstone-core/dist/memory/redact.js";
+import { detectClassified } from "./packages/mindstone-core/dist/classification/detectors.js";
 
 // 1. Each shape is masked whole: no part of the sentinel survives.
 const whole = [
@@ -107,5 +109,38 @@ for (const [label, text] of Object.entries(hostile)) {
   assert.ok(ms < 1000, `${label}: ${Math.round(ms)} ms on ${SIZE} characters`);
 }
 console.log("redact assertions passed");
+
+// 4. The classification detectors (core classification/detectors.ts, #324) run inline on prompts,
+// tool results and uploads, so they keep the same rule: every one of them, on the hostile text
+// above (credential reuses these patterns) and on text built from each detector's own shape.
+const detectorHostile = {
+  ...hostile,
+  "digit groups of one": fill("1 "),
+  "digit groups split by hyphens": fill("4-"),
+  "card-length groups": fill("4111 1111 1111 1111 "),
+  "card groups glued to a letter": fill("4111 1111 1111 1111x "),
+  "one long digit run": "4".repeat(SIZE),
+  "digit runs glued to a letter": fill("1".repeat(24) + "x "),
+  "digit groups glued to a letter": fill("1111 1111 1111 1111 1111 1111x "),
+  "Luhn-valid cards back to back": fill("4111111111111111 "),
+  "SSN prefix repeated": fill("536-90-"),
+  "SSN-shaped chain": fill("536-90-4399-"),
+  "IBAN starts repeated": fill("DE89"),
+  "IBAN starts with spaces": fill("DE89 "),
+  "IBAN groups repeated": fill("DE89 3704 "),
+  "lower-case IBAN starts": fill("gb82 west "),
+  "unknown country starts": fill("ZZ12 3456 "),
+  "a near-IBAN repeated": fill("DE8937040044053201300 "),
+  "digit groups split by dots": fill("4."),
+  "digit groups split by no-break spaces": fill("4\u00a0"),
+  "IBAN groups split by no-break spaces": fill("DE89\u00a03704\u00a0"),
+};
+for (const [label, text] of Object.entries(detectorHostile)) {
+  const started = performance.now();
+  detectClassified(text);
+  const ms = performance.now() - started;
+  assert.ok(ms < 1000, `detectClassified, ${label}: ${Math.round(ms)} ms on ${text.length} characters`);
+}
+console.log("classification detector timing passed");
 NODE
 echo "Redact smoke test passed."

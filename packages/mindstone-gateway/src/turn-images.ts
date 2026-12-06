@@ -17,6 +17,7 @@
  */
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { IMAGE_ATTACHED_NOTE } from "./console-conversation-path.js";
+import { recordPiModelCall } from "./usage-ledger.js";
 
 /**
  * Request metadata key: a function that returns the newest user message's images and the vision
@@ -279,12 +280,15 @@ export function visionModelDescriber(input: {
     const stop = (): void => controller.abort();
     if (input.signal?.aborted) controller.abort();
     input.signal?.addEventListener("abort", stop, { once: true });
+    const started = Date.now();
     try {
       const assistant = (await input.runtime.completeSimple(model as never, {
         systemPrompt: DESCRIBE_IMAGE_SYSTEM,
         messages: [{ role: "user", content: [{ type: "text", text: DESCRIBE_IMAGE_PROMPT }, prepared], timestamp: Date.now() }],
         tools: [],
       }, { signal: controller.signal, maxTokens: 1024, onPayload: (payload: unknown) => neutralizeProviderPayload(payload) })) as { stopReason?: unknown; content?: unknown } | undefined;
+      // The usage ledger (#323): an image's tokens aren't estimated from text, so a provider with no counts reports the prompt's only.
+      recordPiModelCall(model as { provider: string; id: string; api?: string }, assistant, "vision_describe", { sent: [DESCRIBE_IMAGE_SYSTEM, DESCRIBE_IMAGE_PROMPT], startedAt: started });
       if (assistant?.stopReason === "error" || assistant?.stopReason === "aborted") {
         throw new VisionDescribeError(controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : "the model returned an error");
       }

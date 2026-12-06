@@ -2,6 +2,7 @@ import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { enterpriseEmbeddingEndpoint, isEnterpriseEmbeddingProvider } from "../provider/enterprise.js";
 import { ollamaBaseUrl } from "../provider/local-models.js";
+import { estimateUsageTokens, recordModelUsage, withUsagePurpose } from "../usage/attribution.js";
 
 export type MemoryEmbeddingProviderConfig = {
   id: string;
@@ -123,6 +124,7 @@ export function resolveMemoryEmbeddingProviderConfig(
 type OpenAiEmbeddingResponse = {
   data?: Array<{ index?: number; embedding?: unknown }>;
   error?: { message?: string };
+  usage?: { prompt_tokens?: unknown; total_tokens?: unknown };
 };
 
 function validateEmbedding(value: unknown): number[] {
@@ -164,6 +166,7 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.#timeoutMs);
+    const started = Date.now();
     try {
       let response: Response;
       try {
@@ -204,6 +207,15 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
       if (!Array.isArray(data) || data.length !== normalized.length) {
         throw new Error(`embedding response returned ${data?.length ?? 0} vectors for ${normalized.length} inputs`);
       }
+      // The usage ledger (#323): the provider's count, else an estimate from the text's length (marked so).
+      const reported = [body.usage?.prompt_tokens, body.usage?.total_tokens].find((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+      recordModelUsage({
+        provider: this.id,
+        model: this.model,
+        inputTokens: reported ?? estimateUsageTokens(...normalized),
+        estimated: reported === undefined,
+        durationMs: Date.now() - started,
+      }, "memory_embed");
       return [...data]
         .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
         .map((entry) => validateEmbedding(entry.embedding));
@@ -288,7 +300,7 @@ export async function probeMemoryEmbeddingProvider(
   const timeoutMs = Math.max(configured, options.timeoutMs ?? 0);
   try {
     const provider = new OpenAiCompatibleEmbeddingProvider({ ...resolved, timeoutMs });
-    const [embedding] = await provider.embedTexts(["MindStone embedding health check"]);
+    const [embedding] = await withUsagePurpose("embed_probe", () => provider.embedTexts(["MindStone embedding health check"]));
     return {
       providerId: resolved.id,
       model: resolved.model,

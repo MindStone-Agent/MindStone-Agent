@@ -17,13 +17,15 @@
  * A turn that was asked and not answered is recorded with an empty reply.
  *
  * Kept in `<dataDir>/console/paths/<hash of the session key>.json` (0600).
- * Only hashes are stored: the text is in the transcript.
+ * Only hashes are stored: the text is in the transcript. Since the working note (#201), each user message
+ * also carries its gateway transcript entry id where it is known, so a rewind can say exactly which
+ * entries it took back; a path written before that has no ids.
  */
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-export type ConversationPathEntry = { role: "user" | "assistant"; hash: string };
+export type ConversationPathEntry = { role: "user" | "assistant"; hash: string; /** A user message's gateway transcript entry id, when known. */ entryId?: string };
 
 /** The most entries kept for one conversation; a longer one keeps its newest part and is then never matched from its start. */
 const MAX_PATH_ENTRIES = 4000;
@@ -71,7 +73,8 @@ export function conversationPathFile(dataDir: string, sessionKey: string): strin
 
 function isEntry(value: unknown): value is ConversationPathEntry {
   const entry = value as ConversationPathEntry | null;
-  return typeof entry === "object" && entry !== null && (entry.role === "user" || entry.role === "assistant") && typeof entry.hash === "string" && /^[0-9a-f]{64}$/.test(entry.hash);
+  return typeof entry === "object" && entry !== null && (entry.role === "user" || entry.role === "assistant") && typeof entry.hash === "string" && /^[0-9a-f]{64}$/.test(entry.hash)
+    && (entry.entryId === undefined || (typeof entry.entryId === "string" && entry.entryId.length > 0 && entry.entryId.length <= 200));
 }
 
 /** The stored path; undefined when there is none or it can't be read (then nothing is ever taken back). */
@@ -122,8 +125,12 @@ export function conversationEntries(
   return entries;
 }
 
-/** The user messages of a conversation that stay and the ones that were taken back, as hashes, oldest first. */
-export type TurnsTakenBack = { kept: string[]; dropped: string[] };
+/**
+ * The user messages of a conversation that stay and the ones that were taken back, as hashes, oldest first.
+ * `droppedEntryIds`: the taken-back messages' transcript entry ids, in the same order, given only when the
+ * stored path has an id for every one of them.
+ */
+export type TurnsTakenBack = { kept: string[]; dropped: string[]; droppedEntryIds?: string[] };
 
 /**
  * The user messages that stay and the ones that were taken back, or undefined
@@ -173,5 +180,42 @@ export function turnsTakenBack(
     if (options.wholeConversation === true) return undefined;
     if (next.hash !== newTurn[0]!.hash) return undefined;
   }
-  return { kept: users(history), dropped: users(stored.slice(history.length)) };
+  const droppedUsers = stored.slice(history.length).filter((entry) => entry.role === "user");
+  const ids = droppedUsers.map((entry) => entry.entryId);
+  return {
+    kept: users(history),
+    dropped: droppedUsers.map((entry) => entry.hash),
+    ...(ids.length > 0 && ids.every((id): id is string => typeof id === "string") ? { droppedEntryIds: ids } : {}),
+  };
+}
+
+/**
+ * The path to record after a turn, with user entry ids: the history's ids are carried from the stored path
+ * position by position while the two agree (role and hash), and the new turn's from the entries just stored.
+ * Where neither is known, an entry has no id.
+ */
+export function pathWithEntryIds(
+  stored: readonly ConversationPathEntry[] | undefined,
+  history: readonly ConversationPathEntry[],
+  newTurn: readonly ConversationPathEntry[],
+  newTurnUserIds: readonly (string | undefined)[],
+): ConversationPathEntry[] {
+  const out: ConversationPathEntry[] = [];
+  let agree = Boolean(stored);
+  history.forEach((entry, index) => {
+    const prior = stored?.[index];
+    if (!prior || prior.role !== entry.role || prior.hash !== entry.hash) agree = false;
+    out.push(agree && entry.role === "user" && prior?.entryId ? { ...entry, entryId: prior.entryId } : { role: entry.role, hash: entry.hash });
+  });
+  let userIndex = 0;
+  for (const entry of newTurn) {
+    if (entry.role === "user") {
+      const id = newTurnUserIds[userIndex];
+      userIndex += 1;
+      out.push(id ? { ...entry, entryId: id } : { role: entry.role, hash: entry.hash });
+    } else {
+      out.push({ role: entry.role, hash: entry.hash });
+    }
+  }
+  return out;
 }

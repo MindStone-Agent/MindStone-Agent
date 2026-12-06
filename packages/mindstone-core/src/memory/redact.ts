@@ -44,3 +44,19 @@ export const REDACTED_SECRET = "[redacted secret]";
 export function redactSecrets(text: string): string {
   return SECRET_PATTERNS.reduce((result, pattern) => result.replace(pattern, REDACTED_SECRET), text);
 }
+
+/**
+ * Where the same credential shapes occur in `text`, as half-open [start, end) spans of the original
+ * text, sorted by start and possibly overlapping (classification's `credential` detector, #324).
+ * `matchAll` copies each pattern, so the shared `lastIndex` is never touched.
+ */
+export function findSecretSpans(text: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const pattern of SECRET_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      if (match[0].length === 0) continue;
+      spans.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+  return spans.sort((a, b) => a.start - b.start || b.end - a.end);
+}

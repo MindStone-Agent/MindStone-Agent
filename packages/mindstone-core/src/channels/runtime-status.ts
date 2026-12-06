@@ -24,6 +24,10 @@ export type ConnectorRuntimeStatusFile = {
   inboundCount?: number;
   /** Inbound messages rejected by the allowlist/pairing policy (fail-closed denials). */
   deniedCount?: number;
+  /** Inbound requests the connector refused before they became messages (bad signature, wrong audience or tenant; Teams, #32). */
+  rejectedCount?: number;
+  /** The latest refusal's fixed reason label. Kept apart from lastError, so refused traffic never hides a real error. */
+  lastRejectReason?: string;
   updatedAt?: string;
 };
 

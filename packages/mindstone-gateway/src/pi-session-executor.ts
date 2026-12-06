@@ -12,6 +12,7 @@ import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionK
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
+import { recordPiSessionUsageEvent, recordPiCompactionUsage } from "./usage-ledger.js";
 import { assertSandboxTools, createSandboxToolDefinitions, sandboxToolNames, type PiSessionSandboxOptions, type PiToolDefinition, type PiToolFactories } from "./sandbox-tools.js";
 
 export type PiSessionResourceLoaderOptions = {
@@ -851,6 +852,8 @@ export const PI_SESSION_REWIND_METADATA_KEY = "__mindstoneRewind";
 export type PiSessionRewindRequest = {
   keptUserHashes: string[];
   userHashes: string[];
+  /** The taken-back messages' gateway transcript entry ids, same order as userHashes, when the path knew them all (#201). Not used by the session. */
+  userEntryIds?: string[];
   onRewound?: (droppedUserTurns: number) => void;
   onTurnInSession?: () => void;
 };
@@ -1459,6 +1462,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           return unavailable("pi_agent_session_compact_not_available", { sessionFile });
         }
         const result = await session.compact(input.customInstructions);
+        recordPiCompactionUsage(result, model);
         throwIfAborted(input.signal);
         return {
           requested: true,
@@ -1552,8 +1556,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
+      // The tools this session offers: only their names are recorded; a call to any other name (a model's
+      // invention, which can carry text) is recorded as unknown_tool (#323 review).
+      const usageClock = { roundStartedAt: Date.now(), knownTools: new Set(((session as { getAllTools?(): PiToolInfoLike[] }).getAllTools?.() ?? []).map((tool) => tool.name)) };
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        // The usage ledger (#323): each model call the session makes (a reply, a tool round, a compaction).
+        recordPiSessionUsageEvent(event, model, usageClock);
         // "Asked <agent>" only when this turn offers delegate and may name that agent; otherwise the call
         // asks no one (#177 review), and the line says what any other call would.
         if (summary.toolNote) {

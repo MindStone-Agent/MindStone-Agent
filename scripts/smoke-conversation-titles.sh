@@ -57,9 +57,10 @@ PY
 
 # Every file the gateway keeps, with its checksum: what a title request must leave exactly as it was. Left
 # out: this script's own files, logs, the config this script rewrites, and the Pi agent dirs it points at
-# (Pi writes two small files of its own there on its first call).
+# (Pi writes two small files of its own there on its first call), and the usage ledger, where a title's
+# model call is counted (#323: counts only, never the text; smoke:usage checks that).
 transcripts() {
-  (cd "${TEMP_RUNTIME}" && find . -type f ! -path './out/*' ! -name '*.log' ! -path './mindstone/config.json' ! -path './empty-pi-agent/*' ! -path './stub-pi-agent/*' ! -path './stub-flags/*' -print0 | sort -z | xargs -0 shasum 2>/dev/null) || true
+  (cd "${TEMP_RUNTIME}" && find . -type f ! -path './out/*' ! -name '*.log' ! -path './mindstone/config.json' ! -path './mindstone/usage/*' ! -path './empty-pi-agent/*' ! -path './stub-pi-agent/*' ! -path './stub-flags/*' -print0 | sort -z | xargs -0 shasum 2>/dev/null) || true
 }
 
 post() { # post NAME BODY: the status code is printed, the body goes to ${OUT}/NAME
