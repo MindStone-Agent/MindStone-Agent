@@ -447,7 +447,7 @@ export type MindStoneConfig = {
   /** The usage ledger's price table and retention (#323). */
   usage?: MindStoneUsageConfig;
   /** The gateway's built-in tools' settings (#342): `web` is web_search and web_fetch. */
-  tools?: { web?: import("../tools/web-config.js").MindStoneWebToolsConfig };
+  tools?: { web?: import("../tools/web-config.js").MindStoneWebToolsConfig; todo?: import("../tools/todo.js").MindStoneTodoConfig };
   /** Release checks (#322). */
   updates?: {
     /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (air-gapped installs). */

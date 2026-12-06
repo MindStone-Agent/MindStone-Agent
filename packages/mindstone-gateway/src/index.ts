@@ -39,6 +39,7 @@ import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText,
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
+import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -235,6 +236,8 @@ import {
   isWorkingNoteSessionKey,
   peekWorkingNote,
   readWorkingNote,
+  revertTodoForRewind,
+  clearTodo,
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
@@ -2825,6 +2828,11 @@ async function runConfiguredRouteUncounted(input: {
     // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
     // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
     const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
+    // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
+    const turnUserEntry = [...entries].reverse().find((entry) => entry.role === "user");
+    const turnUserEntryId = typeof turnUserEntry?.id === "string" && turnUserEntry.id ? turnUserEntry.id : undefined;
+    // The user messages an edit or a regenerate in this turn takes back: the plan in the prompt leaves out what their turns wrote.
+    const todoTakenBack = rewindRequest !== undefined && turnUserEntry ? workingNoteRewindChange(entries, turnUserEntry, rewindRequest, { ownerWordsOnly: false }).retracted : [];
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
@@ -2865,6 +2873,21 @@ async function runConfiguredRouteUncounted(input: {
       }, {
         appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
         indexWritten: (config) => indexMemoryNow(config),
+      }),
+      // The conversation's plan (#342 item 3): the todo tool (todo-tool.ts).
+      ...todoToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        ...(turnUserEntryId ? { entryId: turnUserEntryId } : {}),
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
       }),
     ];
     const { route, streamEvents } = await runGatewayRunner({
@@ -2928,6 +2951,8 @@ async function runConfiguredRouteUncounted(input: {
         skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
         // The conversation's working note (#201), after the stable prefix and before recall.
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
+        // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
+        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...turnMetadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : turnMetadata,
@@ -3206,6 +3231,15 @@ async function runConfiguredRouteUncounted(input: {
       },
     });
     runManager.complete(run.id);
+    // An edit or a regenerate that settled takes back the plan its taken-back messages' turns wrote (#342 item 3).
+    if (todoTakenBack.length > 0 && learningTurnSignals(route.result.raw).rewound) {
+      try {
+        const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack: todoTakenBack, runId: run.id });
+        if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
+      } catch (error) {
+        console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
     // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
@@ -3835,6 +3869,45 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const configPath = resolveConfigPath(process.env, paths);
   const gateConfig = loadMindStoneConfig(configPath);
   const userId = forwardedUser(req).userId;
+  // A conversation's plan (#342 item 3): every Console user reads and clears their own conversation's plan only.
+  // The admin credential is still required (the Console server holds it and forwards who asks); any role passes.
+  // The key is rebuilt from the forwarded user and the conversation id, as a chat turn builds it, so no one can
+  // name another user's conversation; one with no plan, someone else's and one that doesn't exist all get the same 404.
+  {
+    const planPath = /^\/admin\/conversations\/([^/]+)\/plan$/.exec(url.pathname);
+    if (planPath) {
+      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+      if (!planGate.allowed) {
+        sendJson(res, planGate.status, { ok: false, error: planGate.error });
+        return;
+      }
+      let conversationId: string;
+      try {
+        conversationId = decodeURIComponent(planPath[1]!);
+      } catch {
+        conversationId = "";
+      }
+      if (!userId || !/^[^\u0000-\u001F\u007F]{1,256}$/.test(conversationId)) {
+        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
+        return;
+      }
+      const sessionKey = consoleConversationSessionKey(planGate.admin ? userId : `non-owner:${userId}`, conversationId);
+      const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
+      if (req.method === "GET") {
+        const plan = todoForConsole(gateConfig.config, sessionKey, paths);
+        if (!plan.exists || plan.corrupt || plan.items.length === 0) return notFound();
+        sendJson(res, 200, { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) });
+        return;
+      }
+      if (req.method === "DELETE") {
+        if (!clearTodo(sessionKey, paths)) return notFound();
+        sendJson(res, 200, { ok: true, cleared: true });
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: "GET or DELETE" });
+      return;
+    }
+  }
   // The usage report (#323): every Console user sees their own usage and cost, an admin everyone's.
   // The admin credential is still required (the Console server holds it and forwards who asks); any
   // role passes the gate, and a non-admin is held to their own rows server side.
