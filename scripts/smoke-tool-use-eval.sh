@@ -110,6 +110,10 @@ if (cannedResultFor("TEXT", "{}") !== "TEXT") bad.push("plain text is not answer
 for (const [tools, why] of [[["mindstone_memory_search"], "one memory tool"], [["delegate", "read"], "delegate without memory"], [["grep", ...MEM], "grep, which MindStone never switches on"], [["mcp_x_y", ...MEM], "an MCP tool"]]) {
   if (!turnConfig(tools).error) bad.push("the harness accepts " + why);
 }
+// kb_search (#342 item 7) comes with the memory tools, with the harness's knowledge base; other cases get no KB.
+if (!turnConfig(["kb_search"]).error) bad.push("the harness accepts kb_search without the memory tools");
+if (turnConfig([...MEM, "kb_search"]).error || turnConfig([...MEM, "kb_search"]).kbSearch !== true) bad.push("the kb_search config: " + JSON.stringify(turnConfig([...MEM, "kb_search"])));
+if (turnConfig(MEM).kbSearch !== false) bad.push("a case without kb_search would be offered it: " + JSON.stringify(turnConfig(MEM)));
 const sandboxed = turnConfig(["share_file", "bash", ...MEM]);
 if (sandboxed.error || !sandboxed.sandbox || sandboxed.noExtensions || sandboxed.builtins.join() !== "bash") bad.push("the sandbox config: " + JSON.stringify(sandboxed));
 // What the gateway offered has to be the case's tools, asked once.
@@ -260,6 +264,35 @@ code=$?
 set -e
 [[ "${code}" == "0" ]] || { cat "${TEMP}/pass.out"; fail "a run at the pass bar exited ${code}, not 0"; }
 grep -q '^overall: 8/8 passed .*: MET' "${TEMP}/pass.out" || { cat "${TEMP}/pass.out"; fail "the passing run's overall line"; }
+
+# kb_search (#342 item 7): the harness's knowledge base makes the gateway offer it, its when-to-use line is in the
+# prompt, and the case passes; the next case, without it, is offered no kb_search (its turn would be an ERROR otherwise).
+node -e '
+const s = { version: 1, passBar: 1, cases: [
+  { id: "kb-offered", request: "M-CALL kb_search {\"query\": \"office hours\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "kb_search"], expected: ["kb_search"] },
+  { id: "kb-not-offered", request: "plain answer please", tools: ["mindstone_memory_search", "mindstone_memory_read"], expected: "none" },
+  { id: "kb-canned", request: "M-CALL kb_search {\"query\": \"office hours canned\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "kb_search"], expected: ["kb_search"], cannedResults: { kb_search: "CANNED-KB-RESULT" } },
+  { id: "kb-no-match", request: "M-CALL kb_search {\"query\": \"zebra xylophone\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "kb_search"], expected: ["kb_search"] },
+] };
+require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/kb.json"
+set +e
+node scripts/eval-tool-use.mjs --set "${TEMP}/kb.json" --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model --json "${TEMP}/kb-run.json" >"${TEMP}/kb.out" 2>&1
+code=$?
+set -e
+[[ "${code}" == "0" ]] && grep -q '^PASS  kb-offered: called kb_search' "${TEMP}/kb.out" && grep -q '^PASS  kb-not-offered' "${TEMP}/kb.out" || { cat "${TEMP}/kb.out"; fail "the kb_search case exited ${code}, not 0 with both cases passing"; }
+node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).results.find((x) => x.id === "kb-offered"); if (!(r.toolsSection ?? "").includes("- kb_search: ")) { console.error("the kb_search case prompt has no kb_search line: " + r.toolsSection); process.exit(1); }' "${TEMP}/kb-run.json" || fail "the kb_search when-to-use line"
+# The recorder answers kb_search with the product's tool over the eval KB: the hours passage for "office hours", framed
+# as the tool frames it; "No results" for a query the handbook doesn't hold; a case's canned result when it has one.
+node -e '
+const rows = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const answer = (trigger) => rows.filter((r) => r.trigger === trigger).flatMap((r) => r.toolMessages).join("\n---\n");
+const bad = [];
+const hours = answer("M-CALL kb_search {\"query\": \"office hours\"}");
+if (!hours.includes("Result of kb_search") || !hours.includes("open 8 to 6 on weekdays") || !/^----- [0-9a-f]{16} begin$/m.test(hours)) bad.push("office hours: " + hours.slice(0, 500));
+const none = answer("M-CALL kb_search {\"query\": \"zebra xylophone\"}");
+if (!none.includes("No results.") || none.includes("open 8 to 6")) bad.push("no match: " + none.slice(0, 500));
+if (answer("M-CALL kb_search {\"query\": \"office hours canned\"}") !== "CANNED-KB-RESULT") bad.push("canned: " + answer("M-CALL kb_search {\"query\": \"office hours canned\"}").slice(0, 300));
+if (bad.length) { console.error(bad.join("\n")); process.exit(1); }' "${STUB_OPENAI_RECORD}" || fail "the recorder'"'"'s kb_search answers"
 
 # A set that is not valid is refused before anything runs: exit 2.
 node -e 'const s = JSON.parse(require("fs").readFileSync("scripts/eval-sets/tool-use-smoke.json", "utf8")); delete s.cases.find((c) => c.id === "allowed-extra").allowExtra.reason; require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/bad.json"
