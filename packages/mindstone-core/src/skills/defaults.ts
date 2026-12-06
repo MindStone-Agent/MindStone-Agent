@@ -4,12 +4,17 @@
  *
  * Each default is installed once and remembered in `<skillsDir>/defaults-seeded.json`: an admin who uninstalls it
  * later keeps it uninstalled, a disabled one stays disabled (the disabled list is separate), and a custom skill
- * already installed under the same id is left alone (and counted as seeded, so it is never replaced).
+ * already installed under the same id is left alone (and counted as seeded, so it is never replaced). A default the
+ * caller says was uninstalled before (the admin audit log, on an install from before this file) counts as seeded too.
+ *
+ * A default that would push an installed skill out of the skills prompt budget (or skills already over it) is skipped
+ * and not remembered, so a later start tries again.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { builtinMindStoneSkills, writeInstalledMindStoneSkill } from "./artifacts.js";
+import { buildMindStoneSkillsPrompt, renderMindStoneSkillForPrompt } from "./prompt.js";
 
 /** The built-in skills every install starts with. */
 export const DEFAULT_SKILL_IDS: readonly string[] = ["qa"];
@@ -28,27 +33,50 @@ export function readSeededDefaultSkills(skillsDir: string): string[] {
   }
 }
 
+export type SeedDefaultSkillsOptions = {
+  /** True when this default was uninstalled here before (the admin audit log says so): it is not installed again. */
+  uninstalledBefore?: (id: string) => boolean;
+};
+
+export type SeedDefaultSkillsResult = {
+  installed: string[];
+  seeded: string[];
+  /** Defaults left out this time, with why; not remembered, so a later start tries again. */
+  skipped: { id: string; reason: "over_budget" }[];
+};
+
 /** Installs each default not seeded before; returns the ids installed now. Never replaces an installed skill. */
-export function seedDefaultMindStoneSkills(skillsDir: string): { installed: string[]; seeded: string[] } {
-  const seeded = new Set(readSeededDefaultSkills(skillsDir));
+export function seedDefaultMindStoneSkills(skillsDir: string, options: SeedDefaultSkillsOptions = {}): SeedDefaultSkillsResult {
+  const before = readSeededDefaultSkills(skillsDir);
+  const seeded = new Set(before);
   const installed: string[] = [];
+  const skipped: SeedDefaultSkillsResult["skipped"] = [];
   const builtins = builtinMindStoneSkills();
   for (const id of DEFAULT_SKILL_IDS) {
     if (seeded.has(id)) continue;
     const builtin = builtins.find((skill) => skill.artifact.id === id);
     if (!builtin) continue;
     // A skill already installed under this id (a custom one, or one an admin installed) stays as it is.
-    if (!existsSync(join(skillsDir, id, "skill.json"))) {
-      writeInstalledMindStoneSkill(skillsDir, builtin.artifact, builtin.skillMarkdown ?? "");
-      installed.push(id);
+    if (existsSync(join(skillsDir, id, "skill.json")) || options.uninstalledBefore?.(id)) {
+      seeded.add(id);
+      continue;
     }
+    // Never at the cost of a skill the admin installed: the default goes in only if every installed skill still fits.
+    const current = buildMindStoneSkillsPrompt(skillsDir);
+    const block = renderMindStoneSkillForPrompt(builtin.artifact, builtin.skillMarkdown ?? "");
+    if (current.listedOnly.length > 0 || current.used + block.length > current.budget) {
+      skipped.push({ id, reason: "over_budget" });
+      continue;
+    }
+    writeInstalledMindStoneSkill(skillsDir, builtin.artifact, builtin.skillMarkdown ?? "");
+    installed.push(id);
     seeded.add(id);
   }
-  if (installed.length > 0 || seeded.size !== readSeededDefaultSkills(skillsDir).length) {
+  if (seeded.size !== before.length) {
     mkdirSync(skillsDir, { recursive: true });
     const temp = `${seededFile(skillsDir)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     writeFileSync(temp, `${JSON.stringify({ seeded: [...seeded].sort() }, null, 2)}\n`, { mode: 0o600 });
     renameSync(temp, seededFile(skillsDir));
   }
-  return { installed, seeded: [...seeded].sort() };
+  return { installed, seeded: [...seeded].sort(), skipped };
 }

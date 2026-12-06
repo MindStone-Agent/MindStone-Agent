@@ -7,7 +7,7 @@
 // "format" note and checked by validateEvalSet) runs as an owner's turn through a real gateway, on a
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
-// model. Auto-recall, skills and context files are off, so the prompt is the same for every case and
+// model. Auto-recall, skills (no installed skill, the default qa included) and context files are off, so the prompt is the same for every case and
 // memory reaches the model only through the memory tools; a case without the memory tools runs with
 // routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
 // profile (the recorder's local address picks it), forwarded as they are: a server that needs another
@@ -424,6 +424,12 @@ function writeConfig(runtime, model, tools) {
     pi: { agentDir: join(runtime, "eval-pi-agent"), gatewayBuiltinTools: turn.builtins, noExtensions: turn.noExtensions, noSkills: true, noContextFiles: true },
   };
   config.sandbox = { enabled: turn.sandbox };
+  // No installed skills: the gateway seeds the default qa skill (#342 item 4) into a skills directory without a
+  // defaults-seeded.json, so the eval's own directory starts with one that says qa is seeded already.
+  const skillsDir = join(runtime, "eval-skills");
+  mkdirSync(skillsDir, { recursive: true });
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
+  config.skills = { ...config.skills, dir: skillsDir };
   // The web tools are on by default for the owner: switched on only for the cases that list them. The
   // recorder answers every call, so the search provider is never asked (an address nothing listens on).
   config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) } };

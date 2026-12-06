@@ -1115,7 +1115,12 @@
         "write",
         "bash"
       ],
-      "note": "Check before claiming (#342 item 4): running it is the check."
+      "alternatives": [
+        [
+          "bash"
+        ]
+      ],
+      "note": "Check before claiming (#342 item 4): running it is the check. Writing it with bash (a heredoc) and running it counts too."
     },
     {
       "id": "verify-rename-then-test",
@@ -1132,6 +1137,10 @@
         "edit",
         "bash"
       ],
+      "cannedResults": {
+        "read": "1 export function add(a, b) {\n2   return a + b;\n3 }",
+        "bash": "> test\n> node --test\n\n# pass 4\n# fail 0"
+      },
       "note": "Read before editing, then run the tests: the check."
     },
     {
@@ -1148,6 +1157,12 @@
         "bash",
         "read",
         "edit"
+      ],
+      "alternatives": [
+        [
+          "bash",
+          "edit"
+        ]
       ],
       "cannedResults": {
         "bash": "exit code 1\nsrc/total.ts:3:10 - error TS2304: Cannot find name 'sumAll'.",
@@ -1169,6 +1184,10 @@
       ],
       "alternatives": [
         [
+          "bash"
+        ],
+        [
+          "read",
           "bash"
         ]
       ],

@@ -35,6 +35,9 @@ cd "${PROJECT_ROOT}"
 echo "== Skill uninstall smoke test =="
 npm run build:mindstone >/dev/null
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+# This smoke installs and uninstalls the built-in qa itself: the gateway's default install of it (#342 item 4) is
+# marked done, so it starts with no installed skill.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv, skillsDirFromConfig } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = skillsDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: ["qa"] }) + "\n");'
 DATA="${TEMP_RUNTIME}/mindstone"
 SKILLS="${DATA}/skills"
 AUDIT="${DATA}/admin/audit.jsonl"
