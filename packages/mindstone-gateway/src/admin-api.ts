@@ -529,6 +529,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // The web tools (#342): the Console's switch turns them off freely; on again, other audiences, the
   // provider, the list and the level are default-deny (advanced).
   { pattern: "tools.web.enabled", value: webToolsOffOrUnchanged },
+  // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
+  // or the key removed) needs the permission, like the working note.
+  { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

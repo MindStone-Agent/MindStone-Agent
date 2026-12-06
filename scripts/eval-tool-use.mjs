@@ -68,6 +68,8 @@ export const DEFAULT_CANNED_RESULTS = Object.freeze({
   write: "Wrote the file.",
   web_search: "No results.",
   web_fetch: "The page is empty.",
+  memory_save: "Saved to memory (id 20260101T000000000Z-00000000). Say in your reply what you saved; the owner can undo it on the Memory page.",
+  working_note_add: "Added to this conversation's working note as a rule (item wn-00000000). It applies for the rest of this conversation.",
 });
 
 function usage(message) {
@@ -124,7 +126,9 @@ function parseArgs(argv) {
 /**
  * The gateway config that gives an owner's turn exactly these tools, or why it can't. The memory tools
  * come as a pair and only with extensions on, as delegate does; delegate needs a second agent; share_file
- * comes with the sandbox, whose tools are then the turn's read/bash/edit/write.
+ * comes with the sandbox, whose tools are then the turn's read/bash/edit/write; memory_save and working_note_add
+ * (#342 PR B) come together with the memory tools on the owner's Console turn (the harness sends the admin role and
+ * a user id), and are switched off with memory.agentSaves.enabled false when the case doesn't list them.
  */
 export function turnConfig(tools) {
   const set = new Set(tools);
@@ -133,6 +137,11 @@ export function turnConfig(tools) {
   const memory = set.has("mindstone_memory_search") || set.has("mindstone_memory_read");
   if (memory && !(set.has("mindstone_memory_search") && set.has("mindstone_memory_read"))) return { error: "the gateway offers mindstone_memory_search and mindstone_memory_read together: list both or neither" };
   if (set.has("delegate") && !memory) return { error: "the gateway offers delegate only with its memory tools: add both of them" };
+  // The agent's save tools (#342 PR B) come together on the owner's Console turns with the memory tools, and are
+  // switched off with memory.agentSaves.enabled false when not listed, which changes nothing else in the prompt.
+  const agentSaves = set.has("memory_save") || set.has("working_note_add");
+  if (agentSaves && !(set.has("memory_save") && set.has("working_note_add"))) return { error: "the gateway offers memory_save and working_note_add together: list both or neither" };
+  if (agentSaves && !memory) return { error: "the gateway offers memory_save and working_note_add only with its memory tools: add both of them" };
   // The four Pi built-ins MindStone can switch on (grep, find and ls never are): on the gateway, or in the sandbox.
   const builtins = ["read", "bash", "edit", "write"].filter((name) => set.has(name));
   const sandbox = set.has("share_file");
@@ -140,7 +149,7 @@ export function turnConfig(tools) {
   // only with a search provider, so web_search alone can't be offered.
   if (set.has("web_search") && !set.has("web_fetch")) return { error: "the gateway offers web_search only with web_fetch: list both" };
   if (set.has("web_fetch") && !memory) return { error: "the gateway offers the web tools only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
-  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search") };
+  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves };
 }
 
 function freePort() {
@@ -407,7 +416,7 @@ function writeConfig(runtime, model, tools) {
   const turn = turnConfig(tools);
   config.gateway = { ...config.gateway, auth: { mode: "none" }, http: { ...config.gateway?.http, chatCompletions: { enabled: true } } };
   config.workspace = { root: join(runtime, "work") };
-  config.memory = { ...config.memory, autoRecall: false };
+  config.memory = { ...config.memory, autoRecall: false, agentSaves: { enabled: turn.agentSaves === true } };
   config.routing = {
     mode: "pi-session",
     defaultAgentId: "default",

@@ -34,6 +34,7 @@ import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterpr
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { probeWebSearch, webToolsForTurn } from "./web-tools.js";
+import { agentSaveToolsForTurn } from "./agent-saves.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
@@ -1992,6 +1993,18 @@ function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: stri
  *   owner sessions, and without a conversation id gets its own session
  *   rather than the owner's main one.
  */
+/**
+ * Marks a turn the Console sent for its logged-in admin (#342 PR B): the forwarded user id and the admin role
+ * headers. A symbol value: a request's JSON metadata can't hold one, so no caller can mark its own turn, and
+ * metadata written as JSON leaves it out. Only such a turn is offered the agent's save tools.
+ */
+const CONSOLE_OWNER_METADATA_KEY = "mindstoneConsoleOwner";
+const CONSOLE_OWNER_TOKEN = Symbol("mindstone-console-owner");
+
+function isConsoleOwnerTurn(metadata: Record<string, unknown> | undefined): boolean {
+  return metadata?.[CONSOLE_OWNER_METADATA_KEY] === CONSOLE_OWNER_TOKEN;
+}
+
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
   | { error: string }
   | {
@@ -2011,7 +2024,13 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const metadata0 = audience === "owner"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
-  const metadata: Record<string, unknown> = { ...metadata0, ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}), ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}) };
+  const metadata: Record<string, unknown> = {
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY)),
+    ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
+    ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
+    // The Console's logged-in admin (#342 PR B): both headers, never the body.
+    ...(audience === "owner" && forwarded.userId && forwarded.userRole?.toLowerCase() === "admin" ? { [CONSOLE_OWNER_METADATA_KEY]: CONSOLE_OWNER_TOKEN } : {}),
+  };
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
   const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
@@ -2828,6 +2847,24 @@ async function runConfiguredRouteUncounted(input: {
           const read = readProviderSecret(name, loaded.config, configPath, paths);
           return "error" in read ? { error: String(read.error) } : { value: read.value };
         },
+      }),
+      // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
+      ...agentSaveToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        entries,
+        rewindRequested: rewindRequest !== undefined,
+        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        indexWritten: (config) => indexMemoryNow(config),
       }),
     ];
     const { route, streamEvents } = await runGatewayRunner({
