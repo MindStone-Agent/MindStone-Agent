@@ -1112,7 +1112,7 @@ MSG
               (the same refs and ports as now; secrets and data are kept)
 MSG
   fi
-  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
+  if [[ -n "${MINDSTONE_SOURCE}" ]]; then
     cat <<MSG
   Uninstall:  ./install-stack.sh${dir_flag} --uninstall   (from your checkout)
               (stops the stack; data is kept, and it says how to delete it)

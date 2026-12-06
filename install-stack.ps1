@@ -1615,7 +1615,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
                 $updateCommand = "git pull in your Console checkout, then run this installer again$dirArg -Ref <the release tag>"
                 $updateNote = '(MindStone-Agent comes from GitHub at its ref; secrets and data are kept)'
             }
-            $uninstallCommand = "powershell -ExecutionPolicy Bypass -File .\install-stack.ps1$dirArg -Uninstall   (from your checkout)"
+            if ($msaCheckout) { $uninstallCommand = "powershell -ExecutionPolicy Bypass -File .\install-stack.ps1$dirArg -Uninstall   (from your checkout)" }
         }
         Write-Host @"
 

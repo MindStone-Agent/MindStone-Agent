@@ -457,7 +457,7 @@ What differs from the bash installer:
 - Don't run `install-stack.sh --ref <a ref from before #180>` on a folder `install-stack.ps1` made: that older `compose.yml` doesn't know the volume and would start MongoDB on an empty `data/mongo`.
 - Before starting, it also checks that Docker Desktop runs Linux containers and that Windows hasn't reserved either port (`netsh interface ipv4 show excludedportrange protocol=tcp`).
 - The Console's clone (`console-src`) is made with no user or system git config (so Git for Windows' `core.autocrlf` doesn't change its line endings) and with long paths allowed. Its commit is printed and kept in `.env` as `CONSOLE_COMMIT`, as with the bash installer.
-- No host updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): the Console's Updates card shows when a newer release is out, with the PowerShell command that installs it: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/<tag>/install-stack.ps1))) -Ref <tag> -ConsoleRef <Console tag>`.
+- No host updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): the Console's Updates card shows when a newer release is out, with the PowerShell command that installs it: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/<tag>/install-stack.ps1))) -Ref <tag> -ConsoleRef <Console tag>`. For an install from local checkouts, it says to pull the release and shows the command for that layout instead.
 
 **Check** (in PowerShell; they count and compare, and never show a value):
 
@@ -476,7 +476,7 @@ Remove-Variable login
 - the count is `6`, and `icacls` lists only you and `NT AUTHORITY\SYSTEM` for each file;
 - `/health` prints JSON with `"ok":true`, and the sign-in prints `200`.
 
-**Update, check and uninstall.** To update to a release, fetch the script at the release's tag and pass that tag as `-Ref`, with the Console release named in its notes as `-ConsoleRef`, as the Console's Updates card shows it. Use a release newer than the one you run: an install from `main` (the default) is usually ahead of the latest release.
+**Update, check and uninstall.** An install from local checkouts (above) updates by pulling the release into the checkouts and running the installer again; the Updates card shows the command for its layout. Otherwise, to update to a release, fetch the script at the release's tag and pass that tag as `-Ref`, with the Console release named in its notes as `-ConsoleRef`, as the Console's Updates card shows it. Use a release newer than the one you run: an install from `main` (the default) is usually ahead of the latest release.
 
 ```powershell
 Set-Location "$HOME\.mindstone-stack"
