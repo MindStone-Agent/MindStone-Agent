@@ -344,11 +344,12 @@ Chat attachments are a third path:
   `lifecycle/auto-compact.ts`) is the session's verbatim tail, written to one install-wide file.
   - The gateway replays it only into the session that wrote it (`handoffSessionKey` check in
     `runConfiguredRouteUncounted`).
-  - **Core's CLI path doesn't check:** `runMindStoneChatTurn` (core `chat/run.ts`) replays the
-    current handoff into any owner turn. A Restricted gateway conversation's tail could reach CLI
+  - **Core's CLI path didn't check:** `runMindStoneChatTurn` (core `chat/run.ts`) replayed the
+    current handoff into any owner turn, so a Restricted gateway conversation's tail could reach CLI
     chat on any model.
-  - The fix (PR 2): core's replay gets the same session check. The handoff file records its
-    session's level, and a replay checks it like any required content.
+  - The fix: PR 2 gave core's replay the same session check with classification on, and its
+    follow-up makes it always on. The handoff file records its session's level, and a replay checks
+    it like any required content.
 
 ### 2.4 Recall carry-through
 
