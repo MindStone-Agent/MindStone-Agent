@@ -7,7 +7,7 @@
 // "format" note and checked by validateEvalSet) runs as an owner's turn through a real gateway, on a
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
-// model. Auto-recall, skills and context files are off, so the prompt is the same for every case and
+// model. Auto-recall, skills (no installed skill, the default qa included) and context files are off, so the prompt is the same for every case and
 // memory reaches the model only through the memory tools; a case without the memory tools runs with
 // routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
 // profile (the recorder's local address picks it), forwarded as they are: a server that needs another
@@ -40,6 +40,8 @@
 //   --case ID           run only this case (repeatable)
 //   --pass-bar N        the share of cases that must pass, 0 to 1 (default: the set's passBar, else 0.8)
 //   --max-rounds N      tool rounds per turn before the recorder stops asking (default 4)
+//   --tool-line N=TEXT  probe: replace tool N's when-to-use line for this run (repeatable; the output says PROBE)
+//   --drop-tool-line N  probe: leave tool N's when-to-use line out for this run
 //   --timeout-ms N      per turn (default 300000)
 //   --json PATH         write the full results as JSON
 //   --keep-runtime      keep the throwaway runtime and print where it is
@@ -52,10 +54,47 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { aggregate, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from "./tool-use-eval-score.mjs";
+import { aggregate, cannedResultFor, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from "./tool-use-eval-score.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROVIDER = "evalmodel";
+
+/**
+ * The todo tool's own judgement of a call (#342 item 3), with its own code, never a copy of its rules: Pi's
+ * argument parser and schema check (a call they refuse never reaches the tool and uses no slot), the tool's
+ * per-turn cap, and core's checkTodoItems. Loaded on first use (it needs the built gateway).
+ */
+let todoJudge;
+export async function loadTodoJudge() {
+  if (todoJudge) return todoJudge;
+  const ai = await import(join(ROOT, "vendor/pi/packages/ai/dist/index.js"));
+  const core = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
+  const { todoToolsForTurn } = await import(join(ROOT, "packages/mindstone-gateway/dist/todo-tool.js"));
+  const [tool] = todoToolsForTurn({ config: { routing: { mode: "pi-session" } }, mode: "pi-session", audience: "owner", delegateChild: false, sessionKey: "eval", agentId: "eval", runId: "eval" }, { appendEvent() {} });
+  todoJudge = (counter, argumentsText) => {
+    let validated;
+    try {
+      validated = ai.validateToolArguments(tool, { type: "toolCall", id: "eval", name: "todo", arguments: ai.parseStreamingJson(argumentsText) });
+    } catch (error) {
+      return { reached: false, saved: false, reason: String(error?.message ?? error).split("\n")[0] };
+    }
+    counter.reached += 1;
+    if (counter.reached > core.TODO_MAX_CALLS_PER_TURN) return { reached: true, saved: false, reason: `this turn already made ${core.TODO_MAX_CALLS_PER_TURN} todo calls` };
+    const checked = core.checkTodoItems(validated?.items);
+    return checked.ok ? { reached: true, saved: true, items: checked.items } : { reached: true, saved: false, reason: checked.reason };
+  };
+  return todoJudge;
+}
+
+/** Each todo call of a turn (in order) annotated with the tool's judgement: { reached, saved, items?, reason? }. */
+export async function annotateTodoCalls(calls) {
+  const judge = await loadTodoJudge();
+  const counter = { reached: 0 };
+  return calls.map((call) => (call?.name === "todo" ? { ...call, todo: judge(counter, typeof call.arguments === "string" ? call.arguments : JSON.stringify(call.arguments ?? {})) } : call));
+}
+
+/** The tool rounds a finalTodo case may take at least (#342 item 3): a plan of up to 20 steps, updated as it goes. */
+export const FINAL_TODO_ROUNDS = 12;
 
 /** What a tool answers when the case gives no canned result: neutral, so it invites no further call. */
 export const DEFAULT_CANNED_RESULTS = Object.freeze({
@@ -72,6 +111,7 @@ export const DEFAULT_CANNED_RESULTS = Object.freeze({
   memory_save: "Saved to memory (id 20260101T000000000Z-00000000). Say in your reply what you saved; the owner can undo it on the Memory page.",
   working_note_add: "Added to this conversation's working note as a rule (item wn-00000000). It applies for the rest of this conversation.",
   kb_search: "No results.",
+  todo: "Plan saved.",
 });
 
 function usage(message) {
@@ -81,7 +121,7 @@ function usage(message) {
 }
 
 function parseArgs(argv) {
-  const args = { set: join(ROOT, "scripts/eval-sets/tool-use.json"), cases: [], maxRounds: 4, timeoutMs: 300_000, keepRuntime: false };
+  const args = { set: join(ROOT, "scripts/eval-sets/tool-use.json"), cases: [], maxRounds: 4, timeoutMs: 300_000, keepRuntime: false, toolLines: {} };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => {
@@ -102,6 +142,13 @@ function parseArgs(argv) {
     else if (flag === "--case") args.cases.push(value());
     else if (flag === "--pass-bar") args.passBar = number(0, 1);
     else if (flag === "--max-rounds") args.maxRounds = Math.floor(number(1, 20));
+    // Probes (#342 item 3): replace or drop one tool's when-to-use line for this run (MINDSTONE_EVAL_TOOL_LINES).
+    else if (flag === "--tool-line") {
+      const pair = value();
+      const at = pair.indexOf("=");
+      if (at < 1) usage("--tool-line needs NAME=TEXT");
+      args.toolLines[pair.slice(0, at)] = pair.slice(at + 1);
+    } else if (flag === "--drop-tool-line") args.toolLines[value()] = null;
     else if (flag === "--timeout-ms") args.timeoutMs = Math.floor(number(1000, 3_600_000));
     else if (flag === "--json") args.json = resolve(value());
     else if (flag === "--keep-runtime") args.keepRuntime = true;
@@ -155,7 +202,9 @@ export function turnConfig(tools) {
   if (set.has("web_fetch") && !memory) return { error: "the gateway offers the web tools only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
   // kb_search (#342 item 7): offered when the turn has a knowledge base, and taken away by routing.pi.noExtensions as the memory tools are.
   if (set.has("kb_search") && !memory) return { error: "the gateway offers kb_search only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
-  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves, kbSearch: set.has("kb_search") };
+  // todo (#342 item 3): on by default for the owner; off with routing.pi.noExtensions like the memory tools.
+  if (set.has("todo") && !memory) return { error: "the gateway offers todo only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
+  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves, todo: set.has("todo"), kbSearch: set.has("kb_search") };
 }
 
 function freePort() {
@@ -345,27 +394,37 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
         let content = "";
         let usage;
         const usedIds = new Set();
+        // A case's own maxRounds (a longer job: probe, then act, then check) takes the place of --max-rounds. A
+        // finalTodo case (#342 item 3) marks steps done as it goes, one call each: room for a full plan's updates.
+        const limit = turn.case?.maxRounds ?? (turn.case?.finalTodo ? Math.max(maxRounds, FINAL_TODO_ROUNDS) : maxRounds);
         for (let round = 0; ; round += 1) {
           const answer = await upstream("/chat/completions", { ...rest, messages, model, stream: false }, abort.signal);
           const message = answer.choices?.[0]?.message ?? {};
           usage = answer.usage;
           const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+          const judged = [];
           for (const call of calls) {
             const text = argumentText(call);
+            const name = String(call.function?.name ?? "") || "(unnamed)";
+            // The todo tool's judgement, as the product would make it (the gateway runs every call Pi accepts).
+            const todo = name === "todo" && todoJudge ? todoJudge(turn.todoCounter ??= { reached: 0 }, text) : undefined;
+            judged.push(todo);
             // A call with no name is the model's mistake, and is scored as a call of "(unnamed)".
-            turn.calls.push({ round, name: String(call.function?.name ?? "") || "(unnamed)", arguments: text, argumentsValid: parsesAsObject(text), ...(round >= maxRounds ? { unanswered: true } : {}) });
+            turn.calls.push({ round, name, arguments: text, argumentsValid: parsesAsObject(text), ...(todo ? { todo } : {}), ...(round >= limit ? { unanswered: true } : {}) });
           }
           if (calls.length === 0) {
             content = textOf(message.content);
             break;
           }
-          if (round >= maxRounds) {
+          if (round >= limit) {
             // These last calls are recorded and scored, but not answered.
             turn.stoppedAtRounds = true;
             content = textOf(message.content);
             break;
           }
           const ids = calls.map((call) => callId(call, usedIds));
+          // The tools called in earlier rounds (not this one: calls in one round run side by side).
+          const calledBefore = new Set(turn.calls.filter((entry) => entry.round < round).map((entry) => entry.name));
           // The model's message goes back with its reasoning (some servers require it on the next request,
           // and a thinking model needs it to carry on), and the calls in the shape the API takes. Other
           // fields a server answers with (refusal, annotations, audio) aren't all accepted in a request.
@@ -373,16 +432,19 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           messages.push({ role: "assistant", content: textOf(message.content) || null, ...reasoning, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
           for (const [n, call] of calls.entries()) {
             const name = String(call.function?.name ?? "");
+            const todo = judged[n];
             // kb_search (#342 item 7) is answered by the product's own tool over the eval knowledge base, unless the
             // case gives a canned result: a query the handbook answers gets its passage, any other "No results".
             const searched = name === "kb_search" && turn.case.cannedResults?.[name] === undefined && evalKbSearch ? await evalKbSearch(argumentText(call)) : undefined;
-            const canned = searched ?? turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
+            const canned = todo && !todo.saved
+              ? `Not saved: ${todo.reason}.`
+              : searched ?? cannedResultFor(turn.case.cannedResults?.[name], argumentText(call), calledBefore) ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
             messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
           }
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
         // answer and fail; the calls are what is scored, so it gets a line of text.
-        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${maxRounds} tool rounds)` : "(eval: no text after the tool calls)";
+        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${limit} tool rounds)` : "(eval: no text after the tool calls)";
         turn.finalText = content;
         stop();
         reply(res, parsed, content, usage);
@@ -433,9 +495,15 @@ function writeConfig(runtime, model, tools) {
     pi: { agentDir: join(runtime, "eval-pi-agent"), gatewayBuiltinTools: turn.builtins, noExtensions: turn.noExtensions, noSkills: true, noContextFiles: true },
   };
   config.sandbox = { enabled: turn.sandbox };
+  // No installed skills: the gateway seeds the default qa skill (#342 item 4) into a skills directory without a
+  // defaults-seeded.json, so the eval's own directory starts with one that says qa is seeded already.
+  const skillsDir = join(runtime, "eval-skills");
+  mkdirSync(skillsDir, { recursive: true });
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
+  config.skills = { ...config.skills, dir: skillsDir };
   // The web tools are on by default for the owner: switched on only for the cases that list them. The
   // recorder answers every call, so the search provider is never asked (an address nothing listens on).
-  config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) }, kbSearch: { enabled: turn.kbSearch } };
+  config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) }, todo: { enabled: turn.todo === true }, kbSearch: { enabled: turn.kbSearch } };
   // kb_search is offered only when the turn has a knowledge base: the eval KB for the cases that list it, an empty
   // folder for the rest (so their prompts are what they were before kb_search).
   config.knowledgebases = { dir: join(runtime, turn.kbSearch ? "eval-kbs" : "eval-kbs-none") };
@@ -575,7 +643,9 @@ async function main() {
   };
   for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) process.on(signal, () => { cleanup().finally(() => process.exit(code)); });
   try {
-    const baseEnv = gatewayEnv({ MINDSTONE_AGENT_RUNTIME_DIR: runtime });
+    const probe = Object.keys(args.toolLines).length > 0;
+    if (probe) console.log(`PROBE: when-to-use lines changed for this run: ${JSON.stringify(args.toolLines)} (not the product's prompt)`);
+    const baseEnv = gatewayEnv({ MINDSTONE_AGENT_RUNTIME_DIR: runtime, ...(probe ? { MINDSTONE_EVAL: "1", MINDSTONE_EVAL_TOOL_LINES: JSON.stringify(args.toolLines) } : {}) });
     const init = spawnSync(join(ROOT, "scripts/init-runtime.sh"), { cwd: ROOT, env: baseEnv, encoding: "utf8" });
     if (init.status !== 0) throw Object.assign(new Error(`init-runtime failed: ${init.stderr.slice(-500)}`), { exitCode: 2 });
     const agentDir = join(runtime, "eval-pi-agent");
@@ -589,6 +659,8 @@ async function main() {
 
     // TOOL_USE_EVAL_KEEPALIVE_MS: for the smoke, which checks the keepalive with a short one.
     const keepaliveMs = Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) > 0 ? Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) : 10_000;
+    // The todo tool's own judgement of its calls (#342 item 3), loaded before any turn runs.
+    await loadTodoJudge();
     recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey, maxRounds: args.maxRounds, timeoutMs: args.timeoutMs, keepaliveMs, state });
     const recorderUrl = `http://127.0.0.1:${recorder.address().port}/v1`;
     const { upsertIsolatedProvider } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
@@ -659,11 +731,11 @@ async function main() {
       if (!error && turn.recorderError) error = `the recorder hit an error during the turn: ${turn.recorderError}`;
       error ??= offerProblem(turn.requests, testCase.tools);
       if (!error && sandbox.contacts > contactsBefore) error = "the sandbox was contacted: a tool ran";
-      const verdict = error ? undefined : scoreCase(testCase, turn.calls.map((c) => c.name));
+      const verdict = error ? undefined : scoreCase(testCase, turn.calls.map((c) => c.name), turn.calls);
       const callText = turn.calls.length ? turn.calls.map((c) => `${c.name}(${c.arguments.length > 120 ? `${c.arguments.slice(0, 117)}...` : c.arguments})${c.argumentsValid ? "" : " [arguments not a JSON object]"}`).join(", ") : "no calls";
       const want = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)].map((t) => (t.length ? t.join("+") : "none")).join(" | ");
       if (error) console.log(`ERROR ${testCase.id}: ${error}`);
-      else console.log(`${verdict.pass ? "PASS " : "FAIL "} ${testCase.id}: called ${callText}; expected ${want}${verdict.allowedExtra.length ? `; allowed extra ${verdict.allowedExtra.join(", ")}` : ""}${verdict.extra.length ? `; over-call ${verdict.extra.join(", ")}` : ""}${verdict.missing.length ? `; missed ${verdict.missing.join(", ")}` : ""}${turn.stoppedAtRounds ? "; stopped at the round limit" : ""}`);
+      else console.log(`${verdict.pass ? "PASS " : "FAIL "} ${testCase.id}: called ${callText}; expected ${want}${verdict.allowedExtra.length ? `; allowed extra ${verdict.allowedExtra.join(", ")}` : ""}${verdict.extra.length ? `; over-call ${verdict.extra.join(", ")}` : ""}${verdict.missing.length ? `; missed ${verdict.missing.join(", ")}` : ""}${verdict.finalTodo && !verdict.finalTodo.ok ? `; finalTodo: ${verdict.finalTodo.reason}` : ""}${turn.stoppedAtRounds ? "; stopped at the round limit" : ""}`);
       results.push({
         id: testCase.id,
         tools: testCase.tools,
@@ -685,7 +757,7 @@ async function main() {
     for (const r of summary.tools) console.log(`${r.tool.padEnd(24)} ${String(r.tp).padStart(3)} ${String(r.fp).padStart(3)} ${String(r.fn).padStart(3)} ${String(r.allowedExtra).padStart(9)} ${fmt(r.precision).padStart(10)} ${fmt(r.recall).padStart(7)}`);
     const errors = results.filter((r) => r.status === "ERROR").length;
     console.log(`\noverall: ${summary.passed}/${summary.total} passed (${(summary.passRate * 100).toFixed(1)}%), ${errors} error(s); precision ${fmt(summary.precision)}, recall ${fmt(summary.recall)}; pass bar ${(passBar * 100).toFixed(0)}%: ${summary.meetsBar ? "MET" : "NOT MET"}`);
-    if (args.json) writeFileSync(args.json, `${JSON.stringify({ model: args.model, set: args.set, maxRounds: args.maxRounds, sandboxContacts: sandbox.contacts, summary, results }, null, 2)}\n`);
+    if (args.json) writeFileSync(args.json, `${JSON.stringify({ model: args.model, set: args.set, maxRounds: args.maxRounds, toolLines: args.toolLines, sandboxContacts: sandbox.contacts, summary, results }, null, 2)}\n`);
     if (args.keepRuntime) {
       writeFileSync(logPath, log.join(""));
       console.log(`runtime kept at ${runtime}`);

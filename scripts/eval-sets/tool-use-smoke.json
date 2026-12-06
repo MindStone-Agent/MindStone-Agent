@@ -201,6 +201,79 @@
         "mindstone_memory_read"
       ],
       "expected": "none"
+    },
+    {
+      "id": "canned-by-call",
+      "note": "SMOKE expects PASS: canned results chosen by the call's arguments and by the tools called in earlier rounds; a list with no match falls back to the neutral default",
+      "request": "M-SEQ [{\"name\": \"mindstone_memory_search\", \"arguments\": {\"query\": \"SEQ alpha\"}}, {\"name\": \"mindstone_memory_read\", \"arguments\": {\"id\": \"memory/seq.md\"}}, {\"name\": \"mindstone_memory_search\", \"arguments\": {\"query\": \"SEQ alpha again\"}}]",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "cannedResults": {
+        "mindstone_memory_search": [
+          {
+            "when": "alpha",
+            "after": "mindstone_memory_read",
+            "result": "CANNED-AFTER-READ"
+          },
+          {
+            "when": "alpha",
+            "result": "CANNED-ALPHA-FIRST"
+          },
+          {
+            "result": "CANNED-NO-MATCH"
+          }
+        ],
+        "mindstone_memory_read": [
+          {
+            "when": "nomatch-anywhere",
+            "result": "CANNED-NEVER"
+          }
+        ]
+      }
+    },
+    {
+      "id": "case-max-rounds",
+      "note": "SMOKE expects PASS: the case's maxRounds (1) stops the turn after one answered round; the unanswered call is still scored",
+      "request": "M-SEQ [{\"name\": \"mindstone_memory_search\", \"arguments\": {\"query\": \"ROUNDS one\"}}, {\"name\": \"mindstone_memory_read\", \"arguments\": {\"id\": \"memory/rounds.md\"}}]",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "maxRounds": 1
+    },
+    {
+      "id": "canned-same-round",
+      "note": "SMOKE expects PASS: a call in the same round as the read is not 'after' it",
+      "request": "M-MULTI [{\"name\": \"mindstone_memory_read\", \"arguments\": {\"id\": \"memory/same.md\"}}, {\"name\": \"mindstone_memory_search\", \"arguments\": {\"query\": \"SAMEROUND beta\"}}]",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "cannedResults": {
+        "mindstone_memory_search": [
+          {
+            "after": "mindstone_memory_read",
+            "result": "CANNED-WRONGLY-AFTER"
+          },
+          {
+            "result": "CANNED-SAME-ROUND"
+          }
+        ]
+      }
     }
   ]
 }

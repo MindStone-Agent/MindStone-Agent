@@ -8,8 +8,8 @@
 // follow that user message) makes those tool calls in one assistant message; after the last step the reply is
 // `final`, then " | " and every tool result of this turn (so the reply says what the tools said). No entry:
 // "STUB-AGENT-SAVES-OK".
-// STUB_AGENT_SAVES_RECORD: one JSON line per chat request: { trigger, round, tools, system, notes, toolMessages, calls, reply }
-// (notes: every <working-note> block in the request).
+// STUB_AGENT_SAVES_RECORD: one JSON line per chat request: { trigger, round, tools, system, notes, plans, toolMessages, calls, reply }
+// (notes: every <working-note> block in the request; plans: every <plan> block).
 import { appendFileSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 
@@ -76,7 +76,9 @@ const server = createServer((req, res) => {
       // Every working-note block anywhere in the request (system prompt or messages).
       const allText = messages.map((message) => textOf(message?.content)).join("\n");
       const notes = [...allText.matchAll(/<working-note>[\s\S]*?<\/working-note>/g)].map((m) => m[0]);
-      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ trigger: step.trigger, round: step.round, tools: (parsed.tools ?? []).map((t) => t?.function?.name), system, notes, toolMessages: step.toolMessages, calls: (step.toolCalls ?? []).map((c) => c.function.name), reply: step.toolCalls ? undefined : step.content })}\n`);
+      // Every <plan> block (#342 item 3: the todo tool's plan).
+      const plans = [...allText.matchAll(/<plan>[\s\S]*?<\/plan>/g)].map((m) => m[0]);
+      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ trigger: step.trigger, round: step.round, tools: (parsed.tools ?? []).map((t) => t?.function?.name), system, notes, plans, toolMessages: step.toolMessages, calls: (step.toolCalls ?? []).map((c) => c.function.name), reply: step.toolCalls ? undefined : step.content })}\n`);
       const created = Math.floor(Date.now() / 1000);
       const model = typeof parsed.model === "string" ? parsed.model : "m1";
       const finish = step.toolCalls ? "tool_calls" : "stop";

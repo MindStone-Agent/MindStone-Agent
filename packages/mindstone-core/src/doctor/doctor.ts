@@ -1,5 +1,6 @@
 import { webToolsSettings } from "../tools/web-config.js";
 import { kbSearchSettings } from "../tools/kb-search-config.js";
+import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -436,6 +437,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const fileMemoryDocs = discoverFileMemoryDocuments({ config, paths });
   check(checks, fileMemoryDocs.length > 0 ? "pass" : "warn", "memory.files", "File-backed memory documents are discoverable", `${fileMemoryDocs.length} documents`);
   const deterministicMemorySources = (memory?.localDocuments?.length ?? 0) + fileMemoryDocs.length;
+  // The todo tool (#342 item 3).
+  {
+    const todo = todoSettings(config);
+    if (!todo.enabled) check(checks, "info", "tools.todo", "The plan tool is off", "tools.todo.enabled is false: no turn gets todo, and no plan is shown or placed in a prompt");
+    else check(checks, "pass", "tools.todo", `The plan tool is on for ${todo.audiences.join(", ")} turns`, "todo keeps each conversation's plan; the Console shows it beside the chat");
+  }
   // The web tools (#342 item 2).
   {
     const web = webToolsSettings(config);

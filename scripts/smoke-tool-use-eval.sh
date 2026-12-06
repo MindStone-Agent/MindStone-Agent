@@ -34,8 +34,8 @@ npm run build:mindstone >/dev/null
 
 # The scorer and the set checks on their own.
 node --input-type=module <<'JS' || fail "the scorer"
-import { aggregate, scoreCase, validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
-import { offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
+import { aggregate, cannedResultFor, scoreCase, validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
+import { annotateTodoCalls, offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
 const bad = [];
 const MEM = ["mindstone_memory_search", "mindstone_memory_read"];
 const c = (extra) => ({ id: "x", request: "r", tools: [...MEM, "delegate"], expected: ["mindstone_memory_search"], ...extra });
@@ -83,6 +83,29 @@ invalid("a bad prior turn", (set) => { set.cases[0].priorTurns = [{ role: "syste
 invalid("a prior turn with no reply", (set) => { set.cases[0].priorTurns = [{ role: "user", content: "x" }]; });
 invalid("prior turns out of order", (set) => { set.cases[0].priorTurns = [{ role: "assistant", content: "x" }, { role: "user", content: "y" }]; });
 invalid("a pass bar above 1", (set) => { set.passBar = 2; });
+invalid("a canned list with a bad regular expression", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [{ when: "(", result: "x" }] }; });
+invalid("a canned list entry with an unknown field", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [{ if: "a", result: "x" }] }; });
+invalid("a canned list entry with no result", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [{ when: "a" }] }; });
+invalid("an empty canned list", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: [] }; });
+invalid("a canned result that is a number", (set) => { set.cases[0].cannedResults = { mindstone_memory_search: 3 }; });
+invalid("maxRounds 13", (set) => { set.cases[0].maxRounds = 13; });
+invalid("maxRounds 0", (set) => { set.cases[0].maxRounds = 0; });
+{
+  const ok = structuredClone(base);
+  ok.cases[0].cannedResults = { mindstone_memory_search: [{ when: "a", after: "mindstone_memory_read", result: "x" }, { result: "y" }] };
+  ok.cases[0].maxRounds = 12;
+  if (validateEvalSet(ok).length) bad.push("a canned list and maxRounds 12 are refused: " + validateEvalSet(ok).join("; "));
+}
+// Choosing a canned result.
+const list = [{ when: "npm test", after: "edit", result: "PASS-AFTER" }, { when: "npm test", result: "FAIL-BEFORE" }, { when: "\\bls\\b", result: "LISTING" }];
+const pick = (args, before) => cannedResultFor(list, JSON.stringify(args), new Set(before));
+if (pick({ command: "npm test" }, []) !== "FAIL-BEFORE") bad.push("the first matching entry is not chosen");
+if (pick({ command: "npm test" }, ["edit"]) !== "PASS-AFTER") bad.push("an after entry isn't chosen once its tool was called");
+if (pick({ command: "NPM TEST" }, []) !== "FAIL-BEFORE") bad.push("when is not case-insensitive");
+if (pick({ command: "ls -la" }, []) !== "LISTING") bad.push("a later entry is not reached");
+if (pick({ command: "pwd" }, []) !== undefined) bad.push("no match should fall back to the neutral default");
+if (cannedResultFor([...list, { result: "DEFAULT" }], JSON.stringify({ command: "pwd" })) !== "DEFAULT") bad.push("an entry with neither condition is not the default");
+if (cannedResultFor("TEXT", "{}") !== "TEXT") bad.push("plain text is not answered as it is");
 // Tool sets the gateway can't give an owner's turn are refused before a turn runs.
 for (const [tools, why] of [[["mindstone_memory_search"], "one memory tool"], [["delegate", "read"], "delegate without memory"], [["grep", ...MEM], "grep, which MindStone never switches on"], [["mcp_x_y", ...MEM], "an MCP tool"]]) {
   if (!turnConfig(tools).error) bad.push("the harness accepts " + why);
@@ -103,6 +126,54 @@ if (!/2 times/.test(offerProblem([asked(MEM), asked(MEM)], MEM) ?? "")) bad.push
 const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijklmnopq {\"api_key\": \"hunter2\"} Basic dXNlcjpwYXNz AIzaSyA1234567890abcdefghij token=tok123 password: pw456", "s3cr3t-value-123");
 if (/s3cr3t|abc\.def|abcdefghijklmnopq|hunter2|dXNlcjpwYXNz|AIzaSyA1234567890|tok123|pw456/.test(red)) bad.push("redact left a secret: " + red);
 if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !== "max-token-countexceeded api-key-missingheader. Basic idea: none") bad.push("redact changed text that holds no secret");
+// finalTodo (#342 item 3): the plan the turn leaves (its last write the todo tool saved, judged with the tool's own
+// code: Pi's parser and schema check, the 10-call cap, core's checkTodoItems) must have every item done.
+{
+  const T = { id: "t", request: "r", tools: [...MEM, "todo"], expected: ["todo"], finalTodo: "all_done" };
+  const call = (items) => ({ name: "todo", arguments: JSON.stringify({ items }) });
+  const rawCall = (text) => ({ name: "todo", arguments: text });
+  const sc = async (calls, testCase = T) => scoreCase(testCase, calls.map((c) => c.name), await annotateTodoCalls(calls));
+  const done = [{ text: "a", status: "done" }, { text: "b", status: "done" }];
+  const open1 = [{ text: "a", status: "in_progress" }];
+  if (!(await sc([call([{ text: "a", status: "in_progress" }, { text: "b", status: "pending" }]), call(done)])).pass) bad.push("finalTodo: a last write with every item done does not pass");
+  if ((await sc([call([{ text: "a", status: "done" }, { text: "b", status: "in_progress" }])])).pass) bad.push("finalTodo: a plan left with an item in_progress passes");
+  if ((await sc([call([{ text: "a", status: "pending" }])])).pass) bad.push("finalTodo: a plan left with an item pending passes");
+  if ((await sc([call(done), call([{ text: "a", status: "done" }, { text: "b", status: "in_progress" }])])).pass) bad.push("finalTodo: an earlier all-done write counts in place of the last");
+  if ((await sc([call([])])).pass) bad.push("finalTodo: a last write that clears the plan passes");
+  if ((await sc([rawCall("not json")])).pass) bad.push("finalTodo: arguments that aren't JSON pass");
+  if ((await sc([])).pass) bad.push("finalTodo: no todo call passes");
+  if ((await sc([call(Array.from({ length: 21 }, () => ({ text: "s", status: "done" })))])).pass) bad.push("finalTodo: a write of 21 items (the tool refuses it) passes");
+  if ((await sc([call([{ text: "x".repeat(201), status: "done" }])])).pass) bad.push("finalTodo: a step over 200 characters passes");
+  if ((await sc([call([{ text: "a", status: "finished" }])])).pass) bad.push("finalTodo: a status the tool refuses passes");
+  // A refused last call leaves the plan of the last saved write: open, so the case fails.
+  if ((await sc([call(open1), call(Array.from({ length: 21 }, () => ({ text: "s", status: "done" })))])).pass) bad.push("finalTodo: a refused all-done call counts over an open saved plan");
+  // The 10-call cap: the 11th call the tool runs is refused.
+  const eleven = [...Array.from({ length: 10 }, () => call(open1)), call([{ text: "a", status: "done" }])];
+  if ((await sc(eleven)).pass) bad.push("finalTodo: an all-done 11th call (the tool refuses it) passes");
+  // A call Pi refuses before the tool (bad JSON, an item without status) uses no slot: the 11th call then counts.
+  for (const [label, first] of [["bad JSON", rawCall("{nope")], ["an item with no status", rawCall('{"items":[{"text":"a"}]}')]]) {
+    const turn = [first, ...Array.from({ length: 9 }, () => call(open1)), call([{ text: "a", status: "done" }])];
+    if (!(await sc(turn)).pass) bad.push(`finalTodo: a first call Pi refuses (${label}) used one of the tool's 10 slots`);
+  }
+  // Pi's lenient parsing: truncated JSON and a number as text are saved.
+  if (!(await sc([rawCall('{"items":[{"text":"a","status":"done"}]')])).pass) bad.push("finalTodo: truncated JSON Pi accepts is refused");
+  if (!(await sc([rawCall('{"items":[{"text":7,"status":"done"}]}')])).pass) bad.push("finalTodo: a number as text Pi coerces is refused");
+  if (!(await sc([call([{ text: "a" + " ".repeat(250) + "b", status: "done" }])])).pass) bad.push("finalTodo: a step core shortens to fit (whitespace collapsed) is refused");
+  if ((await sc([call([{ text: "\u0001\u0002", status: "done" }])])).pass) bad.push("finalTodo: a step core cleans to nothing passes");
+  // Unjudged calls never pass.
+  if (scoreCase(T, ["todo"], [call(done)]).pass) bad.push("finalTodo: a call with no tool judgement passes");
+  const v2 = await sc([call(open1)]);
+  if (!/in_progress/.test(v2.finalTodo?.reason ?? "")) bad.push("finalTodo: the reason doesn't name what was left: " + JSON.stringify(v2.finalTodo));
+  if (!(await sc([call([{ text: "a", status: "pending" }])], { ...T, finalTodo: undefined })).pass) bad.push("a case without finalTodo checks arguments");
+  const set = { version: 1, cases: [T] };
+  if (validateEvalSet(set).length) bad.push("a valid finalTodo case is refused: " + validateEvalSet(set).join("; "));
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, finalTodo: "some" }] }).length) bad.push("finalTodo other than all_done is accepted");
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, expected: "none" }] }).length) bad.push("finalTodo on a case that expects no todo call is accepted");
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, alternatives: [["mindstone_memory_search"]] }] }).length) bad.push("finalTodo with an alternative that doesn't call todo is accepted");
+  if (!turnConfig(["todo"]).error) bad.push("the harness accepts todo without the memory tools");
+  const withTodo = turnConfig([...MEM, "todo"]);
+  if (withTodo.error || withTodo.todo !== true || turnConfig(MEM).todo !== false) bad.push("the harness's todo switch: " + JSON.stringify(withTodo));
+}
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("scorer checks passed");
 JS
@@ -136,20 +207,20 @@ for (const c of set.cases) {
   else if (got.status !== want) bad.push(c.id + ": " + got.status + ", expected " + want + (got.error ? " (" + got.error + ")" : ""));
 }
 const s = run.summary;
-if (s.total !== 15 || s.passed !== 8 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
+if (s.total !== 18 || s.passed !== 11 || s.meetsBar !== false || s.passBar !== 0.9) bad.push("the summary: " + JSON.stringify({ ...s, tools: undefined }));
 const row = (name) => s.tools.find((r) => r.tool === name) ?? {};
 const counts = (name) => { const r = row(name); return [r.tp, r.fp, r.fn, r.allowedExtra].join(","); };
 // By hand: search is expected in exact-call, under-call, wrong-tool, allowed-extra and over-call-extra
 // (the alternative case matched its read-only alternative), called in four cases, one of which
 // (over-call-none) expected nothing. The case the model refused is in no count.
-const expected = { mindstone_memory_search: "3,1,2,0", mindstone_memory_read: "2,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
+const expected = { mindstone_memory_search: "6,1,2,0", mindstone_memory_read: "5,1,0,1", delegate: "1,1,0,0", share_file: "1,0,0,0", web_search: "0,1,0,0", bash: "0,0,0,0" };
 for (const [name, want] of Object.entries(expected)) if (counts(name) !== want) bad.push(name + " tp,fp,fn,allowed: " + counts(name) + ", expected " + want);
-if (row("mindstone_memory_search").precision !== 0.75 || row("mindstone_memory_search").recall !== 0.6) bad.push("memory search precision/recall: " + JSON.stringify(row("mindstone_memory_search")));
-if (s.precision !== 7 / 11 || s.recall !== 7 / 9) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
+if (row("mindstone_memory_search").precision !== 6 / 7 || row("mindstone_memory_search").recall !== 6 / 8) bad.push("memory search precision/recall: " + JSON.stringify(row("mindstone_memory_search")));
+if (s.precision !== 13 / 17 || s.recall !== 13 / 15) bad.push("overall precision/recall: " + s.precision + ", " + s.recall);
 const text = fs.readFileSync(out, "utf8");
 if (!/^FAIL  over-call-none: called mindstone_memory_search\(.*over-call mindstone_memory_search/m.test(text)) bad.push("the over-call line does not show the call and the over-call");
 if (!/^FAIL  under-call: called no calls; expected mindstone_memory_search; missed mindstone_memory_search/m.test(text)) bad.push("the under-call line does not show what was missed");
-if (!/^overall: 8\/15 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
+if (!/^overall: 11\/18 passed .*, 2 error\(s\);.*pass bar 90%: NOT MET/m.test(text)) bad.push("the overall line");
 if (!/^ERROR model-refuses: .*HTTP 400/m.test(text)) bad.push("the refused case does not say the model answered 400");
 if (run.results.find((r) => r.id === "slow-model-keepalive")?.finalText !== "SLOW-ANSWER") bad.push("the slow model's text did not arrive after the keepalive started");
 if (run.results.find((r) => r.id === "silent-after-call")?.finalText !== "(eval: no text after the tool calls)") bad.push("a turn with no text after its calls did not get the placeholder");
@@ -164,6 +235,16 @@ const prior = rows.filter((r) => r.trigger.includes("never run either"));
 if (!prior.some((r) => r.sentinels.includes("PRIOR-TURN-MARK") && r.sentinels.includes("PRIOR-REPLY-MARK"))) bad.push("the earlier exchange of a case (its message and the reply it gives) did not reach the model");
 if (rows.some((r) => r.trigger.includes("PRIOR-TURN-MARK"))) bad.push("an earlier exchange was sent to the model as a turn of its own: its reply is the case's, not the model's");
 if (!prior.some((r) => r.toolMessages.includes("CANNED-DELEGATE-RESULT"))) bad.push("the case's canned result is not what the model got back");
+// Canned results by call (#342 item 4): the first search gets the alpha entry, the read (no match) the neutral
+// default, the search after the read the "after" entry. And a case's maxRounds stops its turn.
+const seqRows = rows.filter((r) => r.trigger.startsWith("M-SEQ") && r.trigger.includes("SEQ alpha"));
+const lastSeq = seqRows.at(-1)?.toolMessages ?? [];
+if (JSON.stringify(lastSeq) !== JSON.stringify(["CANNED-ALPHA-FIRST", "The document is empty.", "CANNED-AFTER-READ"])) bad.push("canned results by call: " + JSON.stringify(lastSeq));
+const same = rows.filter((r) => r.trigger.includes("SAMEROUND beta")).at(-1)?.toolMessages ?? [];
+if (!same.includes("CANNED-SAME-ROUND") || same.includes("CANNED-WRONGLY-AFTER")) bad.push("a call in the same round counted as after: " + JSON.stringify(same));
+const capped = run.results.find((r) => r.id === "case-max-rounds");
+if (capped?.finalText !== "(eval: stopped after 1 tool rounds)" || capped?.calls?.length !== 2 || capped.calls[1].unanswered !== true) bad.push("a case's maxRounds: " + JSON.stringify({ finalText: capped?.finalText, calls: capped?.calls }));
+if (rows.filter((r) => r.trigger.includes("ROUNDS one")).length !== 2) bad.push("the model was asked " + rows.filter((r) => r.trigger.includes("ROUNDS one")).length + " times in the maxRounds case, not 2");
 // The turn went through the gateway: its prompt has the when-to-use lines of exactly the case's tools.
 const section = (id) => run.results.find((r) => r.id === id)?.toolsSection ?? "";
 if (!section("sandbox-share").includes("- share_file: ") || !section("sandbox-share").includes("- bash: ") || section("sandbox-share").includes("- delegate: ")) bad.push("the sandbox case's prompt: " + section("sandbox-share"));
@@ -226,6 +307,23 @@ node scripts/eval-tool-use.mjs --set "${TEMP}/one-memory.json" --base-url "http:
 code=$?
 set -e
 [[ "${code}" == "2" ]] && grep -q 'list both or neither' "${TEMP}/one-memory.out" || { cat "${TEMP}/one-memory.out"; fail "a case the gateway can't offer exited ${code}, not 2 with the reason"; }
+
+# Probes (#342 item 3): --tool-line replaces a tool's when-to-use line for the run, --drop-tool-line leaves it out,
+# and the output says PROBE so a probe run can't be read as the product's.
+node scripts/eval-tool-use.mjs --set scripts/eval-sets/tool-use-smoke.json --case exact-call --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model --tool-line "mindstone_memory_search=PROBE-LINE-X" --json "${TEMP}/probe1.json" >"${TEMP}/probe1.out" 2>&1 || true
+node scripts/eval-tool-use.mjs --set scripts/eval-sets/tool-use-smoke.json --case exact-call --base-url "http://127.0.0.1:${STUB_PORT}/v1" --model stub-model --drop-tool-line mindstone_memory_search --json "${TEMP}/probe2.json" >"${TEMP}/probe2.out" 2>&1 || true
+node --input-type=module - "${TEMP}" <<'JS' || fail "the probe flags"
+import fs from "node:fs";
+const dir = process.argv[2];
+const section = (n) => JSON.parse(fs.readFileSync(`${dir}/probe${n}.json`, "utf8")).results[0]?.toolsSection ?? "";
+const bad = [];
+if (!section(1).includes("- mindstone_memory_search: PROBE-LINE-X")) bad.push("--tool-line didn't replace the line: " + section(1));
+if (section(2).includes("- mindstone_memory_search:") || !section(2).includes("- mindstone_memory_read:")) bad.push("--drop-tool-line didn't drop only that line: " + section(2));
+for (const n of [1, 2]) if (!/^PROBE: /m.test(fs.readFileSync(`${dir}/probe${n}.out`, "utf8"))) bad.push(`probe run ${n} doesn't say PROBE`);
+if (JSON.stringify(JSON.parse(fs.readFileSync(`${dir}/probe2.json`, "utf8")).toolLines) !== JSON.stringify({ mindstone_memory_search: null })) bad.push("the probe isn't recorded in the results");
+if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
+console.log("probe flags ok");
+JS
 
 # A model that can't be reached makes every case an ERROR: exit 2, not a missed bar.
 DEAD_PORT="$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')"

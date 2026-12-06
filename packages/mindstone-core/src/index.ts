@@ -31,5 +31,6 @@ export * from "./mcp/index.js";
 export * from "./usage/index.js";
 export * from "./tools/web-config.js";
 export * from "./tools/kb-search-config.js";
+export * from "./tools/todo.js";
 export * from "./decision/index.js";
 export * from "./classification/index.js";

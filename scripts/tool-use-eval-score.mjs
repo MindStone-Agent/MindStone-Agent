@@ -21,6 +21,7 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "memory_save",
   "working_note_add",
   "kb_search",
+  "todo",
 ]);
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -40,6 +41,55 @@ function isToolList(value) {
   return Array.isArray(value) && value.every((name) => typeof name === "string" && TOOL_NAME.test(name));
 }
 
+/** The most tool rounds a case may ask for with maxRounds. */
+export const MAX_CASE_ROUNDS = 12;
+
+/**
+ * A canned result is text, or a list of { when, after, result } read in order: the first that matches gives the
+ * answer. `when` (a regular expression, case-insensitive) must match the call's arguments as JSON text; `after`
+ * (a tool name) must have been called in an earlier round of this turn (so a build run again after the edit can
+ * pass). An entry with neither matches any call, so it can close the list as its default. No match: the tool's
+ * neutral default.
+ */
+function cannedResultProblems(value) {
+  if (typeof value === "string") return [];
+  if (!Array.isArray(value) || value.length === 0) return ["must be text or a non-empty list of {when, result}"];
+  const problems = [];
+  value.forEach((entry, n) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return problems.push(`[${n}] must be an object`);
+    for (const key of Object.keys(entry)) if (key !== "when" && key !== "after" && key !== "result") problems.push(`[${n}] has an unknown field ${key}`);
+    if (entry.after !== undefined && (typeof entry.after !== "string" || !entry.after)) problems.push(`[${n}].after must be a tool name`);
+    if (typeof entry.result !== "string") problems.push(`[${n}].result must be text`);
+    if (entry.when !== undefined) {
+      if (typeof entry.when !== "string" || !entry.when) problems.push(`[${n}].when must be a non-empty regular expression`);
+      else {
+        try {
+          new RegExp(entry.when, "i");
+        } catch {
+          problems.push(`[${n}].when is not a valid regular expression`);
+        }
+      }
+    }
+  });
+  return problems;
+}
+
+/**
+ * What a canned result answers for one call: its arguments as the model sent them, and the tools called in this
+ * turn's earlier rounds. Undefined when nothing matches.
+ */
+export function cannedResultFor(value, argumentsText, calledBefore = new Set()) {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return undefined;
+  const text = typeof argumentsText === "string" ? argumentsText : "";
+  for (const entry of value) {
+    if (entry?.when !== undefined && !new RegExp(entry.when, "i").test(text)) continue;
+    if (entry?.after !== undefined && !calledBefore.has(entry.after)) continue;
+    return entry?.result;
+  }
+  return undefined;
+}
+
 /** Everything wrong with a labelled set, as sentences; empty when the set can be run. */
 export function validateEvalSet(set) {
   const errors = [];
@@ -51,7 +101,7 @@ export function validateEvalSet(set) {
   set.cases.forEach((c, index) => {
     const at = `case ${typeof c?.id === "string" ? c.id : `#${index + 1}`}`;
     if (!c || typeof c !== "object") return errors.push(`${at}: not an object`);
-    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "note"]);
+    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "finalTodo", "maxRounds", "note"]);
     for (const key of Object.keys(c)) if (!known.has(key)) errors.push(`${at}: unknown field ${key}`);
     if (typeof c.id !== "string" || !CASE_ID.test(c.id)) errors.push(`${at}: id must be lower-case letters, digits and dashes`);
     else if (ids.has(c.id)) errors.push(`${at}: duplicate id`);
@@ -98,10 +148,16 @@ export function validateEvalSet(set) {
     }
     if (c.cannedResults !== undefined) {
       if (!c.cannedResults || typeof c.cannedResults !== "object" || Array.isArray(c.cannedResults)) errors.push(`${at}: cannedResults must be an object of tool name to text`);
-      else for (const [name, text] of Object.entries(c.cannedResults)) {
+      else for (const [name, value] of Object.entries(c.cannedResults)) {
         if (!offered.has(name)) errors.push(`${at}: cannedResults names ${name}, which is not in tools`);
-        if (typeof text !== "string") errors.push(`${at}: cannedResults.${name} must be text`);
+        for (const problem of cannedResultProblems(value)) errors.push(`${at}: cannedResults.${name} ${problem}`);
       }
+    }
+    if (c.maxRounds !== undefined && !(Number.isInteger(c.maxRounds) && c.maxRounds >= 1 && c.maxRounds <= MAX_CASE_ROUNDS)) errors.push(`${at}: maxRounds must be a whole number from 1 to ${MAX_CASE_ROUNDS}`);
+    // finalTodo (#342 item 3): a check on the arguments of the turn's last todo call, not only which tools were called.
+    if (c.finalTodo !== undefined) {
+      if (c.finalTodo !== "all_done") errors.push(`${at}: finalTodo must be "all_done"`);
+      else if (!targets.length || targets.some((t) => !t.includes("todo"))) errors.push(`${at}: finalTodo needs every expected set to call todo`);
     }
     if (c.note !== undefined && typeof c.note !== "string") errors.push(`${at}: note must be text`);
   });
@@ -113,8 +169,9 @@ export function validateEvalSet(set) {
  * `target` is the expected set the precision and recall count against: the one that matched, or else
  * the closest (fewest differences; the primary expected set on a tie).
  */
-export function scoreCase(testCase, calledNames) {
+export function scoreCase(testCase, calledNames, calls = []) {
   const called = toolSet(calledNames);
+  const finalTodo = testCase.finalTodo === "all_done" ? finalTodoVerdict(calls) : undefined;
   const allowed = toolSet(testCase.allowExtra?.tools ?? []);
   const effective = called.filter((name) => !allowed.includes(name));
   const targets = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)];
@@ -126,13 +183,33 @@ export function scoreCase(testCase, calledNames) {
     for (const candidate of targets.slice(1)) if (distance(candidate) < distance(target)) target = candidate;
   }
   return {
-    pass: matched !== undefined,
+    pass: matched !== undefined && (finalTodo === undefined || finalTodo.ok),
+    ...(finalTodo ? { finalTodo } : {}),
     called,
     target,
     extra: effective.filter((name) => !target.includes(name)),
     missing: target.filter((name) => !effective.includes(name)),
     allowedExtra: called.filter((name) => allowed.includes(name)),
   };
+}
+
+/**
+ * finalTodo "all_done": the plan the turn leaves (its last write the todo tool saved) is non-empty with every
+ * step done. Each todo call carries the tool's own judgement (`todo`: { reached, saved, items, reason }), made by
+ * scripts/eval-tool-use.mjs with the tool's code (Pi's parser and schema check, its per-turn cap, core's
+ * checkTodoItems); this file copies none of those rules. A call with no judgement counts as not saved.
+ */
+export function finalTodoVerdict(calls) {
+  const todoCalls = calls.filter((call) => call?.name === "todo");
+  if (todoCalls.length === 0) return { ok: false, reason: "no todo call" };
+  const saved = todoCalls.filter((call) => call.todo?.saved === true);
+  const last = saved.at(-1);
+  if (!last) return { ok: false, reason: `no todo call was saved by the tool (${todoCalls.map((call) => call.todo?.reason ?? "not judged").join("; ")})` };
+  const items = Array.isArray(last.todo.items) ? last.todo.items : [];
+  if (items.length === 0) return { ok: false, reason: "the plan the turn leaves is empty" };
+  const open = items.filter((item) => item?.status !== "done");
+  if (open.length) return { ok: false, reason: `the plan the turn leaves has ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
+  return { ok: true };
 }
 
 function ratio(numerator, denominator) {
