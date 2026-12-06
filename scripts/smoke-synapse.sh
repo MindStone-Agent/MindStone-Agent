@@ -1788,7 +1788,7 @@ for (const r of of("Q-PI-PLAIN")) {
 }
 for (const r of of("Q-PI-OWNER")) {
   // The owner's turn also has the memory tools (#120); a tool sender's turn above has read only.
-  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["mindstone_memory_read", "mindstone_memory_search", "read", "web_fetch"]), "the owner's channel turn was not offered the read tool, the memory tools and web_fetch (#342: on for owner turns by default)");
+  assert(JSON.stringify([...r.tools].sort()) === JSON.stringify(["mindstone_memory_read", "mindstone_memory_search", "read", "todo", "web_fetch"]), "the owner's channel turn was not offered the read tool, the memory tools, todo and web_fetch (#342: on for owner turns by default)");
   assert(r.sentinels.includes("TEAL-OWNER-PROFILE") && r.sentinels.includes("INDIGO-SKILL-BODY"), "the owner's channel turn is missing USER.md or the skill");
 }
 console.log("pi-session tool and context assertions passed");

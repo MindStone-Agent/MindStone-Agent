@@ -35,7 +35,7 @@ npm run build:mindstone >/dev/null
 # The scorer and the set checks on their own.
 node --input-type=module <<'JS' || fail "the scorer"
 import { aggregate, scoreCase, validateEvalSet } from "./scripts/tool-use-eval-score.mjs";
-import { offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
+import { annotateTodoCalls, offerProblem, redact, turnConfig } from "./scripts/eval-tool-use.mjs";
 const bad = [];
 const MEM = ["mindstone_memory_search", "mindstone_memory_read"];
 const c = (extra) => ({ id: "x", request: "r", tools: [...MEM, "delegate"], expected: ["mindstone_memory_search"], ...extra });
@@ -99,6 +99,54 @@ if (!/2 times/.test(offerProblem([asked(MEM), asked(MEM)], MEM) ?? "")) bad.push
 const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijklmnopq {\"api_key\": \"hunter2\"} Basic dXNlcjpwYXNz AIzaSyA1234567890abcdefghij token=tok123 password: pw456", "s3cr3t-value-123");
 if (/s3cr3t|abc\.def|abcdefghijklmnopq|hunter2|dXNlcjpwYXNz|AIzaSyA1234567890|tok123|pw456/.test(red)) bad.push("redact left a secret: " + red);
 if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !== "max-token-countexceeded api-key-missingheader. Basic idea: none") bad.push("redact changed text that holds no secret");
+// finalTodo (#342 item 3): the plan the turn leaves (its last write the todo tool saved, judged with the tool's own
+// code: Pi's parser and schema check, the 10-call cap, core's checkTodoItems) must have every item done.
+{
+  const T = { id: "t", request: "r", tools: [...MEM, "todo"], expected: ["todo"], finalTodo: "all_done" };
+  const call = (items) => ({ name: "todo", arguments: JSON.stringify({ items }) });
+  const rawCall = (text) => ({ name: "todo", arguments: text });
+  const sc = async (calls, testCase = T) => scoreCase(testCase, calls.map((c) => c.name), await annotateTodoCalls(calls));
+  const done = [{ text: "a", status: "done" }, { text: "b", status: "done" }];
+  const open1 = [{ text: "a", status: "in_progress" }];
+  if (!(await sc([call([{ text: "a", status: "in_progress" }, { text: "b", status: "pending" }]), call(done)])).pass) bad.push("finalTodo: a last write with every item done does not pass");
+  if ((await sc([call([{ text: "a", status: "done" }, { text: "b", status: "in_progress" }])])).pass) bad.push("finalTodo: a plan left with an item in_progress passes");
+  if ((await sc([call([{ text: "a", status: "pending" }])])).pass) bad.push("finalTodo: a plan left with an item pending passes");
+  if ((await sc([call(done), call([{ text: "a", status: "done" }, { text: "b", status: "in_progress" }])])).pass) bad.push("finalTodo: an earlier all-done write counts in place of the last");
+  if ((await sc([call([])])).pass) bad.push("finalTodo: a last write that clears the plan passes");
+  if ((await sc([rawCall("not json")])).pass) bad.push("finalTodo: arguments that aren't JSON pass");
+  if ((await sc([])).pass) bad.push("finalTodo: no todo call passes");
+  if ((await sc([call(Array.from({ length: 21 }, () => ({ text: "s", status: "done" })))])).pass) bad.push("finalTodo: a write of 21 items (the tool refuses it) passes");
+  if ((await sc([call([{ text: "x".repeat(201), status: "done" }])])).pass) bad.push("finalTodo: a step over 200 characters passes");
+  if ((await sc([call([{ text: "a", status: "finished" }])])).pass) bad.push("finalTodo: a status the tool refuses passes");
+  // A refused last call leaves the plan of the last saved write: open, so the case fails.
+  if ((await sc([call(open1), call(Array.from({ length: 21 }, () => ({ text: "s", status: "done" })))])).pass) bad.push("finalTodo: a refused all-done call counts over an open saved plan");
+  // The 10-call cap: the 11th call the tool runs is refused.
+  const eleven = [...Array.from({ length: 10 }, () => call(open1)), call([{ text: "a", status: "done" }])];
+  if ((await sc(eleven)).pass) bad.push("finalTodo: an all-done 11th call (the tool refuses it) passes");
+  // A call Pi refuses before the tool (bad JSON, an item without status) uses no slot: the 11th call then counts.
+  for (const [label, first] of [["bad JSON", rawCall("{nope")], ["an item with no status", rawCall('{"items":[{"text":"a"}]}')]]) {
+    const turn = [first, ...Array.from({ length: 9 }, () => call(open1)), call([{ text: "a", status: "done" }])];
+    if (!(await sc(turn)).pass) bad.push(`finalTodo: a first call Pi refuses (${label}) used one of the tool's 10 slots`);
+  }
+  // Pi's lenient parsing: truncated JSON and a number as text are saved.
+  if (!(await sc([rawCall('{"items":[{"text":"a","status":"done"}]')])).pass) bad.push("finalTodo: truncated JSON Pi accepts is refused");
+  if (!(await sc([rawCall('{"items":[{"text":7,"status":"done"}]}')])).pass) bad.push("finalTodo: a number as text Pi coerces is refused");
+  if (!(await sc([call([{ text: "a" + " ".repeat(250) + "b", status: "done" }])])).pass) bad.push("finalTodo: a step core shortens to fit (whitespace collapsed) is refused");
+  if ((await sc([call([{ text: "\u0001\u0002", status: "done" }])])).pass) bad.push("finalTodo: a step core cleans to nothing passes");
+  // Unjudged calls never pass.
+  if (scoreCase(T, ["todo"], [call(done)]).pass) bad.push("finalTodo: a call with no tool judgement passes");
+  const v2 = await sc([call(open1)]);
+  if (!/in_progress/.test(v2.finalTodo?.reason ?? "")) bad.push("finalTodo: the reason doesn't name what was left: " + JSON.stringify(v2.finalTodo));
+  if (!(await sc([call([{ text: "a", status: "pending" }])], { ...T, finalTodo: undefined })).pass) bad.push("a case without finalTodo checks arguments");
+  const set = { version: 1, cases: [T] };
+  if (validateEvalSet(set).length) bad.push("a valid finalTodo case is refused: " + validateEvalSet(set).join("; "));
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, finalTodo: "some" }] }).length) bad.push("finalTodo other than all_done is accepted");
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, expected: "none" }] }).length) bad.push("finalTodo on a case that expects no todo call is accepted");
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, alternatives: [["mindstone_memory_search"]] }] }).length) bad.push("finalTodo with an alternative that doesn't call todo is accepted");
+  if (!turnConfig(["todo"]).error) bad.push("the harness accepts todo without the memory tools");
+  const withTodo = turnConfig([...MEM, "todo"]);
+  if (withTodo.error || withTodo.todo !== true || turnConfig(MEM).todo !== false) bad.push("the harness's todo switch: " + JSON.stringify(withTodo));
+}
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("scorer checks passed");
 JS

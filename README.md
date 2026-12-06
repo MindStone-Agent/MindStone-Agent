@@ -201,6 +201,7 @@ These are in the Console, signed in as an admin, from the **MindStone** section 
 - **Images.** Attach a screenshot in a chat and ask about it. The image is read by the answering model when that model is recorded as reading images (the Console's Ollama setup records this for a local Ollama model that Ollama says has vision), or else described by the **Vision model** chosen on the **Models** page. Models set up through Ollama Cloud are not recorded as reading images, so with one of them, choose a vision model. With neither, the agent is told it can't see the image and where a vision model is set.
 - **The sandbox and network approvals.** Turn on the sandboxed shell (advanced): in MindStone settings, choose the config section `sandbox` and save `{ "enabled": true }`. The agent's shell and file tools then run in the stack's `sandbox` container, which reaches no network until you approve a domain. When a task needs one (a package index, say), the agent asks, and you approve (advanced) or reject the card on the **Approvals** page. See [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md); files the agent hands you are in [docs/operations/FILES.md](docs/operations/FILES.md).
 - **Web search and reading pages.** The owner's turns have `web_fetch` (read a public page) by default, and `web_search` once a search provider (SearXNG or Brave) is set; Settings has the switch to turn them off. See [docs/operations/WEB_TOOLS.md](docs/operations/WEB_TOOLS.md).
+- **A plan for multi-step work.** The owner's turns have `todo`: the agent writes the steps of a longer request, keeps them current, and marks them done before it says the work is done. The Console shows the plan beside the chat; edits and regenerates take it back. See [docs/operations/TODO_TOOL.md](docs/operations/TODO_TOOL.md).
 - **MCP tools.** On the **MCP servers** page (advanced), add an MCP server by its https address and allow its tools one at a time. See [docs/operations/MCP.md](docs/operations/MCP.md). The optional deck service adds a PowerPoint builder this way: [docs/operations/DECKS.md](docs/operations/DECKS.md).
 - **Delegation.** A fresh install has one agent, `default`, so there is no `delegate` tool yet. Add a second agent to turn it on: see "Trying it on a fresh install" in [docs/operations/DELEGATION.md](docs/operations/DELEGATION.md).
 
@@ -1213,7 +1214,7 @@ Current operational docs:
 - [Pack Authoring Guide](docs/operations/PACK_AUTHORING.md)
 - [Channel Connectors](docs/operations/CONNECTORS.md) · [Email](docs/operations/EMAIL_CONNECTOR.md) · [Calendar](docs/operations/CALENDAR_CONNECTOR.md) · [Teams](docs/operations/TEAMS_CONNECTOR_DESIGN.md)
 - [Sandboxed shell and network approvals](docs/operations/SANDBOX.md) · [Files out](docs/operations/FILES.md)
-- [Web tools](docs/operations/WEB_TOOLS.md) · [MCP servers](docs/operations/MCP.md) · [The deck service](docs/operations/DECKS.md)
+- [Web tools](docs/operations/WEB_TOOLS.md) · [The plan (todo)](docs/operations/TODO_TOOL.md) · [MCP servers](docs/operations/MCP.md) · [The deck service](docs/operations/DECKS.md)
 - [Delegation](docs/operations/DELEGATION.md)
 - [Releases and update checks](docs/operations/UPDATES.md)
 - [App Engine & Agent Mesh](docs/operations/APP_ENGINE.md)

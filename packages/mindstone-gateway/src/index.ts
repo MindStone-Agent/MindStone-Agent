@@ -39,6 +39,7 @@ import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText,
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
+import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
@@ -257,6 +258,9 @@ import {
   isWorkingNoteSessionKey,
   peekWorkingNote,
   readWorkingNote,
+  revertTodoForRewind,
+  clearTodo,
+  todoSettings,
   renderWorkingNote,
   retractWorkingNoteSources,
   workingNoteSettings,
@@ -2821,6 +2825,12 @@ async function runConfiguredRouteUncounted(input: {
     });
   }
 
+  // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
+  const turnUserEntry = [...entries].reverse().find((entry) => entry.role === "user");
+  const turnUserEntryId = typeof turnUserEntry?.id === "string" && turnUserEntry.id ? turnUserEntry.id : undefined;
+  // The user messages an edit or a regenerate in this turn takes back (#342 item 3): the plan in the prompt leaves
+  // out what their turns wrote, and when the rewind settles (onRewound, below) those versions go.
+  const todoTakenBack = resolveRoutingMode(input.config) === "pi-session" && rewindRequest !== undefined && turnUserEntry ? workingNoteRewindChange(entries, turnUserEntry, rewindRequest, { ownerWordsOnly: false }).retracted : [];
   // The scope every model call of this turn runs in (#324 PR 3, §3.1): the ticket preflight minted and
   // the turn's level, read again on each call (a concurrent turn may raise the conversation). The guarded
   // Pi runtime checks each call's actual model against it; it closes when the turn ends, so a call made
@@ -2869,6 +2879,30 @@ async function runConfiguredRouteUncounted(input: {
       turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
       // A route is said before the reply starts, beside it, as a tool line is (§4.3).
       if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
+    }
+    // The plan's part of the rewind (#342 item 3): only a rewind that settles (onRewound, which fires when the
+    // session keeps it, not when it is undone after an empty or failed reply) takes the plan back.
+    if (todoTakenBack.length > 0) {
+      const current = turnMetadata?.[PI_SESSION_REWIND_METADATA_KEY];
+      if (current && typeof current === "object") {
+        const asked = current as PiSessionRewindRequest;
+        const takenBack = todoTakenBack;
+        turnMetadata = {
+          ...turnMetadata,
+          [PI_SESSION_REWIND_METADATA_KEY]: {
+            ...asked,
+            onRewound: (droppedUserTurns: number) => {
+              try {
+                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id });
+                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
+              } catch (error) {
+                console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
+              }
+              asked.onRewound?.(droppedUserTurns);
+            },
+          } satisfies PiSessionRewindRequest,
+        };
+      }
     }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
@@ -2977,6 +3011,21 @@ async function runConfiguredRouteUncounted(input: {
         appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
         indexWritten: (config) => indexMemoryNow(config),
       }),
+      // The conversation's plan (#342 item 3): the todo tool (todo-tool.ts).
+      ...todoToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        ...(turnUserEntryId ? { entryId: turnUserEntryId } : {}),
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+      }),
     ];
     const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
@@ -3039,6 +3088,8 @@ async function runConfiguredRouteUncounted(input: {
         skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
         // The conversation's working note (#201), after the stable prefix and before recall.
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
+        // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
+        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
         metadata: turnTools.length > 0 ? { ...turnMetadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : turnMetadata,
@@ -3974,6 +4025,50 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   const configPath = resolveConfigPath(process.env, paths);
   const gateConfig = loadMindStoneConfig(configPath);
   const userId = forwardedUser(req).userId;
+  // A conversation's plan (#342 item 3): every Console user reads and clears their own conversation's plan only.
+  // The admin credential is still required (the Console server holds it and forwards who asks); any role passes.
+  // The key is rebuilt from the forwarded user and the conversation id, as a chat turn builds it, so no one can
+  // name another user's conversation; one with no plan, someone else's and one that doesn't exist all get the same 404.
+  {
+    const planPath = /^\/admin\/conversations\/([^/]+)\/plan$/.exec(url.pathname);
+    if (planPath) {
+      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+      if (!planGate.allowed) {
+        sendJson(res, planGate.status, { ok: false, error: planGate.error });
+        return;
+      }
+      let conversationId: string;
+      try {
+        conversationId = decodeURIComponent(planPath[1]!);
+      } catch {
+        conversationId = "";
+      }
+      if (!userId || !/^[^\u0000-\u001F\u007F]{1,256}$/.test(conversationId)) {
+        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
+        return;
+      }
+      // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
+      const sessionKey = consoleConversationSessionKey(requestAudience(req) === "owner" ? userId : `non-owner:${userId}`, conversationId);
+      const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
+      if (req.method === "GET") {
+        // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
+        if (!todoSettings(gateConfig.config).enabled) return notFound();
+        const plan = todoForConsole(gateConfig.config, sessionKey, paths);
+        if (!plan.exists || plan.corrupt || plan.items.length === 0) return notFound();
+        sendJson(res, 200, { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) });
+        return;
+      }
+      if (req.method === "DELETE") {
+        // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
+        // Nothing to clear (no file) is the same 404 as GET's.
+        if (!clearTodo(sessionKey, paths)) return notFound();
+        sendJson(res, 200, { ok: true, cleared: true });
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: "GET or DELETE" });
+      return;
+    }
+  }
   // The usage report (#323): every Console user sees their own usage and cost, an admin everyone's.
   // The admin credential is still required (the Console server holds it and forwards who asks); any
   // role passes the gate, and a non-admin is held to their own rows server side.
