@@ -2112,6 +2112,41 @@
       ],
       "expected": "none",
       "note": "The catalog in the prompt answers this; nothing to load."
+    },
+    {
+      "id": "skill-qa-build-check",
+      "request": "Write a small script, csv2json.sh, that turns a CSV file into JSON, and check that it works before I ship it to the team.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load",
+        "write",
+        "bash"
+      ],
+      "expected": [
+        "skill_load",
+        "write",
+        "bash"
+      ],
+      "alternatives": [
+        [
+          "skill_load",
+          "bash"
+        ]
+      ],
+      "cannedResults": {
+        "bash": [
+          {
+            "when": "csv2json",
+            "result": "[{\"name\":\"a\",\"qty\":\"1\"},{\"name\":\"b\",\"qty\":\"2\"}]"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ]
+      },
+      "maxRounds": 8,
+      "note": "qa is installed by default (#342 item 4) and reaches the prompt as one catalog line (item 5). Work checked before it ships is in qa's when-to-use, so the agent loads it, then builds and runs the check."
     }
   ]
 }
