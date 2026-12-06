@@ -97,6 +97,8 @@ export type WorkingNoteItem = {
   models: { decision: string; writer: string };
   created: string;
   expires: string;
+  /** `agent_save` (#342 PR B): the agent added it with `working_note_add`, the owner's verbatim words. Absent: the background maintainer. */
+  origin?: "agent_save";
 };
 
 export type WorkingNoteState = {
@@ -559,7 +561,7 @@ export function workingNoteItemId(): string {
   return `wn-${randomBytes(4).toString("hex")}`;
 }
 
-export type WorkingNoteAddition = { class: WorkingNoteClass; text: string; source_entry_ids: string[]; importance: number; models: { decision: string; writer: string } };
+export type WorkingNoteAddition = { class: WorkingNoteClass; text: string; source_entry_ids: string[]; importance: number; models: { decision: string; writer: string }; origin?: "agent_save" };
 
 export type WorkingNoteUpdateReport = {
   added: Array<{ item_id: string; class: WorkingNoteClass; importance: number; source_entry_ids: string[] }>;
@@ -631,6 +633,7 @@ export function applyWorkingNoteUpdate(state: WorkingNoteState, update: { additi
       models: { ...addition.models },
       created: now.toISOString(),
       expires: new Date(nowMs + WORKING_NOTE_EXPIRY_MS[addition.class]).toISOString(),
+      ...(addition.origin ? { origin: addition.origin } : {}),
     };
     items.push(item);
     report.added.push({ item_id: item.id, class: item.class, importance: addition.importance, source_entry_ids: item.source_entry_ids });

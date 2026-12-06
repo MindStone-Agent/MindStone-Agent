@@ -519,6 +519,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Implicit learning (#317): the background decisions, opt-in and off when absent. Off is free; turning it on
   // needs the permission (it sends the owner's turns to the decision model in the background).
   { pattern: "memory.implicitLearning.enabled", value: optInOffOrUnchanged },
+  // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
+  // or the key removed) needs the permission, like the working note.
+  { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

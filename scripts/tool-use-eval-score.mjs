@@ -16,6 +16,8 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "bash",
   "edit",
   "write",
+  "memory_save",
+  "working_note_add",
 ]);
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
