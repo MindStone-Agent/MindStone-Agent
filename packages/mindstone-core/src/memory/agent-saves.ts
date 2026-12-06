@@ -9,8 +9,8 @@
  *   quoted at all. The saved text IS the quote: the model never writes the memory's words, so text that reached
  *   the model from anywhere else (a tool result, a file, a web page, an email, an earlier reply, another person)
  *   can't be saved unless the owner typed it in this message.
- * - A quote starts and ends at a clause boundary, so a fragment can't reverse what the owner said ("It is
- *   unsafe to deploy" never yields "safe to deploy"); it holds no invisible or direction characters.
+ * - A quote must be a whole sentence or clause (it starts and ends at a sentence boundary); a whole sentence can
+ *   still mislead out of context. It holds no invisible or direction characters.
  * - A quote that looks like a secret (a token shape, a card, SSN or IBAN, a labelled password, PIN or secret) is
  *   refused whole, never partly masked.
  * - Where it goes: a lasting fact, preference, correction or standing rule is a learned memory
@@ -144,13 +144,17 @@ function normalizeOwnerText(text: string): { text: string; breaks: Set<number> }
 /** One pair of quote marks a model may put around its quote (straight, curly or guillemets). */
 const OUTER_QUOTES = /^(["'“‘«])([\s\S]*)(["'”’»])$/;
 /**
- * What ends a sentence or clause: . ! ? or ; followed by whitespace or the message end. Not a colon (a quote keeps
- * its label: "Don't: share my calendar" never yields "share my calendar"), and not a dot inside a word or number
- * ("prod.example.com", "$1.500").
+ * What ends a sentence or clause: . ! ? or ; followed by whitespace or the message end, and for a dot, a next word
+ * that doesn't start lowercase (so "e.g.", "i.e." and "vs." don't split a sentence; "Dr. Smith" still does). Not a
+ * colon (a quote keeps its label: "Don't: share my calendar" never yields "share my calendar"), and not a dot inside
+ * a word or number ("prod.example.com", "$1.500").
  */
 const CLAUSE_END = /[.!?;]/;
 const OPENERS = /["'\u201c\u2018\u00ab(\[]/;
 const CLOSERS = /["'\u201d\u2019\u00bb)\]]/;
+
+/** A lowercase letter: after a dot and a space it means the dot was an abbreviation's. */
+const LOWERCASE = /\p{Ll}/u;
 
 /** Whether position `k` is the end of the text or a space (normalised whitespace). */
 function spaceOrEnd(text: string, k: number): boolean {
@@ -162,7 +166,9 @@ function endsAt(text: string, k: number): boolean {
   if (!CLAUSE_END.test(text[k] ?? "")) return false;
   let j = k + 1;
   while (j < text.length && CLOSERS.test(text[j]!)) j += 1;
-  return spaceOrEnd(text, j);
+  if (!spaceOrEnd(text, j)) return false;
+  // A dot before a lowercase word is an abbreviation ("e.g. skip the tests", "i.e.", "vs."), not a sentence end.
+  return text[k] !== "." || !LOWERCASE.test(text[j + 1] ?? "");
 }
 
 function startsClause(text: string, breaks: Set<number>, at: number): boolean {
@@ -236,7 +242,7 @@ export function checkOwnerQuote(quote: unknown, ownerText: string, maxChars: num
  * nothing after it to fail on.
  */
 const SECRET_LABEL = "(?:password|passwd|passcode|passphrase|pass code|pass|pwd|pw|pin(?: code| number)?|code|secret(?: key| access key)?|security answer|security code|ssn|ss#|social security(?: number)?|cvv|cvc|api key|access key|private key|recovery code|backup code|wi-?fi key)";
-const LABELLED_SECRET = new RegExp(`(?<![A-Za-z])${SECRET_LABEL}(?:\\s{1,3}[^\\s:=]{1,24}){0,4}\\s{0,3}(?:is|was|=|:|->|-)\\s{0,3}["'\`]?[^\\s"'\`]{3,}`, "i");
+const LABELLED_SECRET = new RegExp(`(?<![A-Za-z])${SECRET_LABEL}(?![A-Za-z])(?:\\s{1,3}[^\\s:=]{1,24}){0,4}(?:\\s{1,3}(?:is|was)(?![A-Za-z])|\\s{0,3}[=:]|\\s{1,3}(?:->|-))\\s{0,3}["'\`]?[^\\s"'\`]{3,}`, "i");
 /** A PIN, passcode or SSN said without a separator ("my PIN 4821"): the label then a run of at least four digits. */
 const LABELLED_NUMBER = /(?<![A-Za-z])(?:pin|passcode|password|ssn|cvv)\s{1,3}(?:number\s{1,3}|code\s{1,3})?[0-9](?:[ -]?[0-9]){3}/i;
 /** ddd-dd-dddd anywhere, as an SSN (the classification detector leaves out ranges never issued; a memory need not). */

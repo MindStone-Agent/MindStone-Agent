@@ -36,7 +36,7 @@ build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.lo
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
 echo "unmutated copy: smoke passes"
 
-# name | file | text to find (exactly once; \n is a line break; no "|" in any field) | replacement
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 quote check removed (any quote is accepted)|packages/mindstone-core/src/memory/agent-saves.ts|  if (found === "absent") return { ok: false, reason: "quote_not_in_message" };|  if (found === "absent") return { ok: true, quote: wanted };
@@ -46,9 +46,14 @@ attached-file text not taken out|packages/mindstone-core/src/memory/agent-saves.
 quoted excerpts not taken out|packages/mindstone-core/src/memory/agent-saves.ts|.filter((line) => !/^\s*>/.test(line))|.filter((line) => line === line)
 an unparsable file block is parsed anyway|packages/mindstone-core/src/memory/agent-saves.ts|text.indexOf(FENCE_CLOSE, close + 1) >= 0|false
 a colon starts a clause (a label is dropped)|packages/mindstone-core/src/memory/agent-saves.ts|const CLAUSE_END = /[.!?;]/;|const CLAUSE_END = /[.!?;:]/;
-a dot inside a word or number ends a clause|packages/mindstone-core/src/memory/agent-saves.ts|  return spaceOrEnd(text, j);\n}|  return true;\n}
+a dot inside a word or number ends a clause|packages/mindstone-core/src/memory/agent-saves.ts|  if (!spaceOrEnd(text, j)) return false;|  void spaceOrEnd;
 a lone CR read as a line break before quoted excerpts are removed|packages/mindstone-core/src/memory/agent-saves.ts|  let text = message.replace(|  let text = message.replace(/\r/g, String.fromCharCode(10)).replace(
 stand-in notes kept|packages/mindstone-core/src/memory/agent-saves.ts|  for (const standIn of [CONSOLE_ATTACHMENT_ONLY_TEXT, ...(options.standIns ?? [])]) {|  for (const standIn of [CONSOLE_ATTACHMENT_ONLY_TEXT, ...(options.standIns ?? [])].slice(0, 0)) {
+an abbreviation's dot before a lowercase word ends a sentence|packages/mindstone-core/src/memory/agent-saves.ts|  return text[k] !== "." {PIPE}{PIPE} !LOWERCASE.test(text[j + 1] ?? "");|  return true;
+is and was matched inside words (this, his)|packages/mindstone-core/src/memory/agent-saves.ts|(?:is{PIPE}was)(?![A-Za-z])|(?:is{PIPE}was)
+a dash separator needs no space before it (code-review)|packages/mindstone-core/src/memory/agent-saves.ts|{PIPE}\\s{1,3}(?:->{PIPE}-))|{PIPE}\\s{0,3}(?:->{PIPE}-))
+memory.agentSaves.enabled back on is free (isBool)|packages/mindstone-gateway/src/admin-api.ts|{ pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },|{ pattern: "memory.agentSaves.enabled", value: isBool },
+an image note keeps its line breaks|packages/mindstone-gateway/src/turn-images.ts|.replace(/\]/g, ")").replace(/[|.replace(/\]/g, ")").replace(/(?!)[
 owner-turn gate removed|packages/mindstone-gateway/src/agent-saves.ts|  if (!agentSaveTurnTrusted(turn)) return [];|  void agentSaveTurnTrusted;
 a bare service-token caller gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (turn.consoleOwner !== true) return false;|  void turn.consoleOwner;
 a connector turn gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (!learningSourceAllowed(owner.source)) return false;|  void learningSourceAllowed;
@@ -77,7 +82,7 @@ while IFS='|' read -r name file find replace; do
   rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys
-path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n"), sys.argv[3].replace("\\n", "\n")
+path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
 text = open(path).read()
 if text.count(find) != 1:
     sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
@@ -88,7 +93,7 @@ PY
   # The mutant is in what was built: the replacement is in the built file and the original is not.
   if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
 import sys, re
-src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n"), sys.argv[3].replace("\\n", "\n")
+src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
 built = src.replace("/src/", "/dist/").replace(".ts", ".js")
 norm = lambda value: re.sub(r"\s+", " ", value).strip()
 text = norm(open(built).read())
