@@ -58,7 +58,62 @@ Both endpoints are admin-only, behind the same credential and role as the rest o
   - `error`.
 - `POST /admin/updates/check` checks now and answers the same, and it is audited (`updates_checked`). With `check` false it answers `409`, and that refusal is audited.
 
+## Updating from the Console (host updater)
+
+An admin can install a newer release from the Console's MindStone settings > Updates, once the install has the host updater. Install it with the stack installer:
+
+```bash
+install-stack.sh --with-updater
+```
+
+It installs a small script, `<dir>/updater/mindstone-updater.sh`, that runs every minute as your user:
+- **macOS:** a launchd agent (`~/Library/LaunchAgents/com.mindstone.mindstone-updater-<project>.plist`).
+- **Linux:** a systemd user timer (`mindstone-updater-<project>.timer`). To keep it running while you are logged out, run `loginctl enable-linger $USER`.
+
+It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without-updater` (or `--uninstall`) removes it. Windows (`install-stack.ps1`) has no updater yet.
+
+### What an update does
+
+1. **The admin asks.** `POST /admin/updates/apply` with the version records a request in the gateway's own data folder (`<dataDir>/admin/update-request.json`) and audits it (`update_requested`). The request is refused unless all of these hold:
+   - the advanced-settings permission is on;
+   - an updater has checked in within 10 minutes;
+   - the version is exactly the newer release the last check found;
+   - no update is already waiting or under way.
+
+   A waiting request can be withdrawn (`DELETE /admin/updates/request`).
+2. **The updater picks it up.** It reads the request with the host's docker and removes it at once, so it never runs twice. It takes only exactly `{version, requestedBy, at}` with a release version, and rejects anything else.
+3. **It refuses during the cooldown.** No new attempt runs within `COOLDOWN_MINUTES` (30) of the last one. Only one update runs at a time.
+   **It installs only a newer version.** It never downgrades, and never reinstalls the same version, whatever the request says. It reads the installed version from the host's own state, not from the gateway: the commit `.env` pins (`MINDSTONE_REF`), whose root `package.json` in `MindStone-Agent/MindStone-Agent` gives the version. It then compares the two by semantic version, pre-releases included (`0.2.0` is newer than `0.2.0-beta`, and `0.2.0-alpha` is older). Anything not strictly newer ends `refused` ("… is not newer than the installed …"). If the installed version can't be read (`.env` pins a branch rather than a commit, or that commit has no `package.json` with a semantic version), the request is refused too, never guessed; update that install with `install-stack.sh`. The rollback in step 7 is the updater's own step, so it isn't subject to this check.
+4. **It resolves the release by commit.** It uses only `MindStone-Agent/MindStone-Agent` and `MindStone-Agent/mindstone-console`, the repositories `install-stack.sh` builds from, never anything from the request. It checks two releases:
+   - `v<version>` must be a published release, not a draft, and is resolved to its commit;
+   - the MindStone Console release its notes name is checked and resolved the same way.
+
+   The install then uses those two commits, so a tag moved later can't change what was installed.
+5. **It backs up first.** Into `<dir>/backups/<time>/` (mode 700) it copies `.env`, `gateway.env`, `console.env`, `search.env`, `compose.yml`, `compose.override.yml`, `librechat.yaml` and `updater.conf`, plus the gateway's data volumes (`gateway-runtime`, `pi-agent`) as tar files.
+6. **It installs and checks health.** It runs that release's own `install-stack.sh` with both commits, then waits up to `HEALTH_TIMEOUT_SECONDS` (600) for the gateway's `/health` and the Console's login page.
+7. **It rolls back on failure.** If the install fails or the health check doesn't pass, it runs the previous version's installer with the previous refs (from `.env`) and checks again.
+
+   The rollback reinstalls the previous version's code. It doesn't restore the backed-up files or volumes. If the new version changed the gateway's data in a way the old one can't read, the rollback can end `rollback_failed`; restore the backup by hand then (the status names its folder).
+
+It writes its status to `<dir>/data/update-status/status.json`. The states are `running`, `succeeded`, `rolling_back`, `rolled_back`, `rollback_failed`, `failed`, `refused` and `rejected`.
+- **Backup and log:** a status from an update that started (`running` onwards) names the backup folder and the log. `failed`, `refused` and `rejected` before that carry only the reason.
+- **Interruptions:** a run that died (a reboot, a kill) leaves `running`. The next run marks it `failed`, so the Console can ask again.
+- **History:** every outcome is appended to `history.jsonl` in the same folder.
+
+An install built from local checkouts (`--source`, `--console-source`) isn't updated by the updater (`failed`, with the reason). Update it with `install-stack.sh`.
+
+That folder is mounted read-only into the gateway, so the gateway can show the status and can't write it. `GET /admin/updates` includes it as `updater`: `installed`, `lastSeen`, `status` (known fields only) and `pending`.
+
+The rollback goes back to the refs in `.env`. If the install was made with a branch (`--ref main`), that is the branch's current commit, not necessarily the one that was running. Updates made by the updater pin commits, so after the first one a rollback is exact.
+
+The updater's settings (`<dir>/updater/updater.conf`, `KEY=VALUE`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `COOLDOWN_MINUTES` | `30` | Minutes after an attempt before another is taken. |
+| `HEALTH_TIMEOUT_SECONDS` | `600` | How long the new version has to come up (at most 3600). |
+
 ## Not yet
 
-- **Console notice:** an "Update available" notice for admins in the Console.
-- **One-click update:** an admin-only update by an opt-in host updater, with a backup, a health check and rollback.
+- **Console button:** an Update button in the Console's Updates card (a separate mindstone-console change). Until then, the request is `POST /admin/updates/apply`.
+- **Windows:** a scheduled task for `install-stack.ps1`.
