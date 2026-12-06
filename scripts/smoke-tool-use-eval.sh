@@ -234,7 +234,10 @@ if (run.sandboxContacts !== 0) bad.push("the sandbox was contacted " + run.sandb
 const prior = rows.filter((r) => r.trigger.includes("never run either"));
 if (!prior.some((r) => r.sentinels.includes("PRIOR-TURN-MARK") && r.sentinels.includes("PRIOR-REPLY-MARK"))) bad.push("the earlier exchange of a case (its message and the reply it gives) did not reach the model");
 if (rows.some((r) => r.trigger.includes("PRIOR-TURN-MARK"))) bad.push("an earlier exchange was sent to the model as a turn of its own: its reply is the case's, not the model's");
-if (!prior.some((r) => r.toolMessages.includes("CANNED-DELEGATE-RESULT"))) bad.push("the case's canned result is not what the model got back");
+// A delegate reply reaches the model framed as the gateway frames it, with its check-the-claims note (#342 item 8).
+const delegateReply = prior.flatMap((r) => r.toolMessages).find((t) => t.includes("CANNED-DELEGATE-RESULT")) ?? "";
+if (!delegateReply) bad.push("the case's canned result is not what the model got back");
+else if (!/^Reply from the agent "helper", which you delegated the task to\./.test(delegateReply) || !/----- [0-9a-f]{16} begin\nCANNED-DELEGATE-RESULT\n----- [0-9a-f]{16} end/.test(delegateReply) || !delegateReply.includes("is the agent's claim, not checked yet")) bad.push("the delegate reply is not framed as the gateway frames it: " + delegateReply);
 // Canned results by call (#342 item 4): the first search gets the alpha entry, the read (no match) the neutral
 // default, the search after the read the "after" entry. And a case's maxRounds stops its turn.
 const seqRows = rows.filter((r) => r.trigger.startsWith("M-SEQ") && r.trigger.includes("SEQ alpha"));
