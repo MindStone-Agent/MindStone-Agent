@@ -238,19 +238,19 @@ if (!workingNoteUpdateDue({ pending: ["1", "2", "3", "4", "5", "6"] })) bad.push
   if ([...second].sort().join() !== "e1,e3") bad.push("U8 the second edit should take back e1 and e3, not e2: " + second.join());
   // N-d: a regenerate (the same text sent again) moves citations and the queue place; nothing is retracted.
   const regen = [e("r1", "user", "WN-RULE always reply in haiku"), e("ra", "assistant", "ok"), e("r2", "user", "WN-RULE always reply in haiku")];
-  const change = workingNoteRewindChange(regen, regen.at(-1), { userHashes: [h("WN-RULE always reply in haiku")] }, []);
-  if (change.retracted.length || change.moved?.from.join() !== "r1" || change.moved?.to !== "r2") bad.push("U8 a regenerate should move r1 to r2: " + JSON.stringify(change));
+  const change = workingNoteRewindChange(regen, regen.at(-1), { userHashes: [h("WN-RULE always reply in haiku")] }, { retracted: [], ownerWordsOnly: true });
+  if (change.retracted.length || change.moved?.from.join() !== "r1" || change.moved?.to !== "r2" || change.legacyPath !== true) bad.push("U8 a regenerate (legacy path) should move r1 to r2: " + JSON.stringify(change));
   const root = tmp("u8");
   const paths = pathsAt(root);
   const item = { id: "wn-r", class: "rule", text: "haiku", source_entry_ids: ["r1"], answer: { class: "rule", importance: 0.9 }, models: { decision: "d", writer: "w" }, created: new Date().toISOString(), expires: "2099-01-01T00:00:00.000Z" };
   writeWorkingNote({ version: 1, sessionKey: "s8", pending: ["r0", "r1"], items: [item] }, paths);
   const moved = retractWorkingNoteSources("s8", change, paths);
   const st8 = readWorkingNote("s8", paths);
-  if (moved.closed.length || st8.items[0]?.source_entry_ids.join() !== "r2" || st8.pending.join() !== "r0,r2" || (st8.retracted ?? []).includes("r1")) bad.push("U8 after a regenerate the item should cite r2, the queue hold r2 in r1's place, and r1 not be retracted: " + JSON.stringify(st8));
-  // An edit retracts and remembers the ids, bounded to the newest 500.
-  retractWorkingNoteSources("s8", { retracted: Array.from({ length: 510 }, (_, i) => `x${i}`) }, paths);
+  if (moved.closed.length || moved.movedSources < 1 || st8.items[0]?.source_entry_ids.join() !== "r2" || st8.pending.join() !== "r0,r2" || !(st8.retracted ?? []).includes("r1")) bad.push("U8 after a regenerate the item should cite r2, the queue hold r2 in r1's place, and r1 be remembered as retracted (a dead copy): " + JSON.stringify(st8));
+  // An edit retracts and remembers the ids, bounded to the newest 2,000.
+  retractWorkingNoteSources("s8", { retracted: Array.from({ length: 2010 }, (_, i) => `x${i}`) }, paths);
   const st8b = readWorkingNote("s8", paths);
-  if (st8b.retracted?.length !== 500 || st8b.retracted[0] !== "x10" || st8b.retracted.at(-1) !== "x509") bad.push("U8 retracted should keep the newest 500: " + st8b.retracted?.length);
+  if (st8b.retracted?.length !== 2000 || st8b.retracted[0] !== "x10" || st8b.retracted.at(-1) !== "x2009") bad.push("U8 retracted should keep the newest 2,000: " + st8b.retracted?.length);
   // N-c: a file with no session key is moved aside; one with another non-empty key is refused.
   const f8 = workingNoteFile("s8c", paths);
   fs.writeFileSync(f8, JSON.stringify({ version: 1, items: [], pending: [] }));
@@ -269,6 +269,47 @@ if (!workingNoteUpdateDue({ pending: ["1", "2", "3", "4", "5", "6"] })) bad.push
   let refused8 = false;
   try { readWorkingNote("s8c", paths); } catch { refused8 = true; }
   if (!refused8 || !fs.existsSync(f8)) bad.push("U8 a file with another conversation's key should be refused and left");
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// U11. Round 3: the rewind names exact entry ids; the regenerate move is positional and needs the trust gate.
+{
+  const h = (t) => conversationTextHash(t);
+  const e = (id, role, text) => ({ id, role, text, sessionKey: "s11" });
+  // The repro: Z "ok", A "do X", X "ok"; X regenerated as Y; Y edited to W; then Z edited (Z2).
+  const transcript = [e("Z", "user", "ok"), e("a1", "assistant", "r"), e("A", "user", "do X"), e("a2", "assistant", "r"), e("X", "user", "ok"), e("a3", "assistant", "r"), e("Y", "user", "ok"), e("a4", "assistant", "r"), e("W", "user", "w"), e("a5", "assistant", "r"), e("Z2", "user", "ok, edited")];
+  const exact = workingNoteRewindChange(transcript, transcript.at(-1), { userHashes: [h("ok"), h("do X"), h("w")], userEntryIds: ["Z", "A", "W"] }, { retracted: [], ownerWordsOnly: true });
+  if (exact.legacyPath || exact.moved || [...exact.retracted].sort().join() !== "A,W,Z") bad.push("U11 with entry ids the edit of Z should retract exactly Z, A and W: " + JSON.stringify(exact));
+  // Legacy (no ids), the same history: the regenerate's old copy X must be in retracted (moved.from), or the
+  // matcher picks dead X for "ok"; with it there, Z is picked.
+  {
+    const root = tmp("u11");
+    const paths = pathsAt(root);
+    const atRegen = transcript.slice(0, 7);
+    const regenChange = workingNoteRewindChange(atRegen, atRegen.at(-1), { userHashes: [h("ok")] }, { retracted: [], ownerWordsOnly: true });
+    retractWorkingNoteSources("s11", regenChange, paths);
+    const atEditY = transcript.slice(0, 9);
+    const editY = workingNoteRewindChange(atEditY, atEditY.at(-1), { userHashes: [h("ok")] }, { retracted: readWorkingNote("s11", paths).retracted, ownerWordsOnly: true });
+    retractWorkingNoteSources("s11", editY, paths);
+    const legacy = workingNoteRewindChange(transcript, transcript.at(-1), { userHashes: [h("ok"), h("do X"), h("w")] }, { retracted: readWorkingNote("s11", paths).retracted, ownerWordsOnly: true });
+    if (!legacy.legacyPath || [...legacy.retracted].sort().join() !== "A,W,Z" || editY.retracted.join() !== "Y") bad.push("U11 the legacy path should retract Y on the first edit and Z, A, W on the second: " + JSON.stringify({ editY, legacy, retracted: readWorkingNote("s11", paths).retracted }));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  // Positional: two taken-back copies of the same text; only the first (at the new turn's position) moves.
+  const two = [e("x1", "user", "ok"), e("b1", "assistant", "r"), e("x2", "user", "ok"), e("b2", "assistant", "r"), e("n", "user", "ok")];
+  const pos = workingNoteRewindChange(two, two.at(-1), { userHashes: [h("ok"), h("ok")], userEntryIds: ["x1", "x2"] }, { retracted: [], ownerWordsOnly: true });
+  if (pos.moved?.from.join() !== "x1" || pos.moved?.to !== "n" || pos.retracted.join() !== "x2") bad.push("U11 a regenerate should move only the positional match: " + JSON.stringify(pos));
+  const notFirst = workingNoteRewindChange(two, two.at(-1), { userHashes: [h("other"), h("ok")], userEntryIds: ["x1", "x2"] }, { retracted: [], ownerWordsOnly: true });
+  if (notFirst.moved || notFirst.retracted.join() !== "x1,x2") bad.push("U11 a same-text message not at the new turn's position must not move: " + JSON.stringify(notFirst));
+  // The trust gate: a new message that fails it retracts the old copy instead of moving to it.
+  const untrusted = workingNoteRewindChange(two, two.at(-1), { userHashes: [h("ok")], userEntryIds: ["x2"] }, { retracted: [], ownerWordsOnly: false });
+  if (untrusted.moved || untrusted.retracted.join() !== "x2") bad.push("U11 a regenerate whose new message fails the gate should retract, not move: " + JSON.stringify(untrusted));
+  // N2: an old copy neither waiting nor cited moves nothing (movedSources 0), so the caller queues the new message.
+  const root = tmp("u11b");
+  const paths = pathsAt(root);
+  writeWorkingNote({ version: 1, sessionKey: "s11b", pending: ["p0"], items: [] }, paths);
+  const n2 = retractWorkingNoteSources("s11b", { retracted: [], moved: { from: ["x1"], to: "n" } }, paths);
+  if (n2.movedSources !== 0 || readWorkingNote("s11b", paths).pending.join() !== "p0" || !(readWorkingNote("s11b", paths).retracted ?? []).includes("x1")) bad.push("U11 an old copy never queued: no source moved, the queue unchanged, the old id retracted: " + JSON.stringify({ n2: n2.movedSources, st: readWorkingNote("s11b", paths) }));
   fs.rmSync(root, { recursive: true, force: true });
 }
 
@@ -743,6 +784,40 @@ await chatMany(F, [...held, U("plain, no rule after all")]);
 const retractF = noteEvents(F).filter((e) => e.metadata.outcome === "retracted").at(-1)?.metadata;
 if (!retractF || !retractF.ops?.closed?.some((c) => c.item_id === ruleF?.id && c.why === "replaced") || readWorkingNote(sessionOf(F), paths).items.some((i) => i.id === ruleF?.id)) bad.push("G10 editing the rule's message away should close its item as replaced: " + JSON.stringify(retractF));
 if (JSON.stringify(retractF ?? {}).match(/German|French/)) bad.push("G10 the retract event holds prose");
+// G11. Round 3, the repro through the Console path (exact entry ids): Z "ok", A "do X", three fillers, X "ok"
+// (the 6th message makes an update due and it reads all six, keeping nothing); X regenerated as Y; Y edited to
+// W; then Z edited. The last edit retracts exactly Z, A, the fillers and W; never X. Y is queued after the
+// regenerate, because X was already read into nothing (N2).
+{
+  const G = "wn-g";
+  const gHeld = [];
+  const say = async (text, extra) => { const r = await chatMany(G, [...gHeld, U(text)], extra); gHeld.push(U(text), Asst(r.reply)); return r; };
+  const ROOT = "00000000-0000-0000-0000-000000000000";
+  for (const text of ["ok", "do X", "filler one", "filler two", "filler three", "ok"]) await say(text, gHeld.length === 0 ? { "x-mindstone-history": "full", "x-mindstone-parent-message-id": ROOT } : { "x-mindstone-history": "full" });
+  let readG;
+  for (const until = Date.now() + 15_000; Date.now() < until && !readG; await sleep(100)) readG = noteEvents(G).find((e) => e.metadata.outcome === "unchanged" || e.metadata.outcome === "updated");
+  if (!readG || readWorkingNote(sessionOf(G), paths).pending.length) bad.push("G11 control: the six messages should have been read: " + JSON.stringify(readG?.metadata));
+  const usersG = () => userEntries(G);
+  const [zId, aId] = [usersG()[0]?.id, usersG()[1]?.id];
+  const xId = usersG()[5]?.id;
+  // Regenerate X: the same history, the same message again.
+  gHeld.splice(-2, 2);
+  await say("ok", { "x-mindstone-history": "full" });
+  const yId = usersG().at(-1)?.id;
+  const regenEv = noteEvents(G).filter((e) => e.metadata.outcome === "retracted").at(-1)?.metadata;
+  if (regenEv?.movedFrom?.join() !== xId || regenEv?.movedTo !== yId || regenEv?.legacyPath) bad.push("G11 the regenerate should move X to Y on the exact path: " + JSON.stringify(regenEv));
+  if (!readWorkingNote(sessionOf(G), paths).pending.includes(yId)) bad.push("G11 N2: Y should be queued, X was never waiting nor cited");
+  // Edit Y to W.
+  gHeld.splice(-2, 2);
+  await say("w", { "x-mindstone-history": "full" });
+  const wId = usersG().at(-1)?.id;
+  // Edit Z (the first message): no history, from the Console, the first message's parent.
+  gHeld.length = 0;
+  await say("ok, edited", { "x-mindstone-history": "full", "x-mindstone-parent-message-id": ROOT });
+  const lastEv = noteEvents(G).filter((e) => e.metadata.outcome === "retracted").at(-1)?.metadata;
+  const taken = lastEv?.takenBackEntryIds ?? [];
+  if (!taken.includes(zId) || !taken.includes(aId) || !taken.includes(wId) || taken.includes(xId) || taken.includes(yId) || lastEv?.legacyPath) bad.push("G11 editing Z should retract exactly Z, A, the fillers and W: " + JSON.stringify({ lastEv, zId, aId, xId, yId, wId }));
+}
 // Back to the tiny window for G8 (its update follows a message leaving the window).
 setConfig((c) => { c.agents.default.contextWindowTokens = 1024; c.contextManagement = { mode: "sliding_window", ceilingPercent: 50, floorPercent: 30, minRecentMessages: 1 }; });
 

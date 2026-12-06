@@ -39,7 +39,7 @@ import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
@@ -2868,17 +2868,19 @@ async function runConfiguredRouteUncounted(input: {
       // The working note (#201): the same gate decides which owner messages it may read. Fails open.
       if (workingNoteSettings(input.config).on) {
         try {
-          // An edit or a regenerate that settled: the taken-back owner messages leave the note's queue, and an
-          // item made only from them closes. A regenerate (the same text sent again) moves their citations to
-          // this turn's entry instead. The edited message itself is read like any other (learning still skips it).
+          // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
+          // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
+          // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
+          // The edited message itself is read like any other (learning still skips it).
           let movedToThisTurn = false;
           if (signals.rewound && userEntry) {
-            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], readWorkingNote(input.sessionKey).retracted);
+            const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
             const droppedIds = change.retracted;
-            movedToThisTurn = Boolean(change.moved);
             if (droppedIds.length || change.moved) {
               const retracted = retractWorkingNoteSources(input.sessionKey, change);
-              if (retracted.removedPending || retracted.closed.length || retracted.movedSources) {
+              // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
+              movedToThisTurn = retracted.movedSources > 0;
+              if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
                 appendTranscriptEntry({
                   sessionKey: input.sessionKey,
                   agentId: input.agentId,
@@ -2886,13 +2888,13 @@ async function runConfiguredRouteUncounted(input: {
                   text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
                   runId: run.id,
                   source,
-                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
                 });
               }
             }
           }
           let noteState: ReturnType<typeof readWorkingNote>;
-          // A regenerate's message took its earlier copy's place (queued or already read): not queued again.
+          // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
           if (ownerWordsOnly && userEntry && !movedToThisTurn) {
             const added = addWorkingNotePending(input.sessionKey, userEntry.id);
             noteState = added.state;
@@ -7956,7 +7958,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
+    const storedPath = conversationPaths ? readConversationPath(conversationPaths, sessionKey) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(storedPath, pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.
@@ -7968,6 +7971,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           },
           keptUserHashes: takenBack.kept,
           userHashes: takenBack.dropped,
+          ...(takenBack.droppedEntryIds ? { userEntryIds: takenBack.droppedEntryIds } : {}),
           onRewound: (droppedUserTurns) => {
             console.info(`[mindstone] [chat] conversation taken back ${droppedUserTurns} turn(s) before this one (a regenerated reply or an edited message)`);
             try {
@@ -7997,7 +8001,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (!conversationPaths || !pathHistory || !pathNewTurn) return;
       if (takenBack && !turnInSession) return;
       try {
-        writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
+        // The new turn's user messages carry the transcript ids just stored (#201), so a later rewind names them exactly.
+        const newTurnUserIds = messages.slice(newTurnStart).flatMap((message, offset) => {
+          const role = (records[newTurnStart + offset] ?? {}).role;
+          if (role === "system" || role === "developer") return [];
+          return role === "user" || role === undefined ? [turnEntries[offset]?.id] : [];
+        });
+        writeConversationPath(conversationPaths, sessionKey, [...pathWithEntryIds(storedPath, pathHistory, pathNewTurn, newTurnUserIds), { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {
         console.warn(`[mindstone] [chat] the conversation's path could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
       }

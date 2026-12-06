@@ -851,6 +851,8 @@ export const PI_SESSION_REWIND_METADATA_KEY = "__mindstoneRewind";
 export type PiSessionRewindRequest = {
   keptUserHashes: string[];
   userHashes: string[];
+  /** The taken-back messages' gateway transcript entry ids, same order as userHashes, when the path knew them all (#201). Not used by the session. */
+  userEntryIds?: string[];
   onRewound?: (droppedUserTurns: number) => void;
   onTurnInSession?: () => void;
 };

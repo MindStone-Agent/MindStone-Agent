@@ -50,7 +50,7 @@ export const WORKING_NOTE_MESSAGE_MAX_CHARS = 2000;
  */
 export const WORKING_NOTE_PENDING_CEILING = 200;
 /** How many taken-back entry ids the note remembers (the newest). */
-export const WORKING_NOTE_RETRACTED_MAX = 500;
+export const WORKING_NOTE_RETRACTED_MAX = 2000;
 /** The most items one update adds (each costs one writer call), and closes. */
 export const WORKING_NOTE_ADD_MAX = 4;
 export const WORKING_NOTE_CLOSE_MAX = WORKING_NOTE_MAX_ITEMS;
@@ -100,8 +100,11 @@ export type WorkingNoteState = {
   /** Unread owner messages dropped past WORKING_NOTE_PENDING_CEILING since the last update's event. */
   droppedUnread?: number;
   /**
-   * Owner message ids that edits and regenerates took back, the newest WORKING_NOTE_RETRACTED_MAX. An update
-   * that read one before it was taken back never cites it, and a later rewind never matches it again.
+   * Owner message ids that edits and regenerates took back (a regenerate's old copy included), the newest
+   * WORKING_NOTE_RETRACTED_MAX. An update that read one before it was taken back drops it at apply. For a
+   * conversation path written before entry ids were recorded, the legacy hash matcher skips these, so it
+   * can't pick one of them again while it is among the newest WORKING_NOTE_RETRACTED_MAX and the note was on
+   * when it was taken back; paths with ids name the taken-back entries exactly and need no matching.
    */
   retracted?: string[];
   updatedAt?: string;
@@ -247,8 +250,10 @@ export function workingNoteUpdateDue(input: { pending: readonly string[]; pruned
  * An edit or a regenerate took owner messages back.
  * - `retracted`: they leave the queue, an item whose sources were all taken back closes ("replaced"), and
  *   their ids are remembered in `retracted` (the newest WORKING_NOTE_RETRACTED_MAX).
- * - `moved` (a regenerate: the taken-back message is the same text as the new one): items cite the new
- *   entry instead, and it takes the old one's place in the queue; the old id is not retracted.
+ * - `moved` (a regenerate: the taken-back message at the new one's position, the same text): items cite
+ *   the new entry instead, and it takes the old one's place in the queue; nothing closes for it, and the old
+ *   id is remembered in `retracted` too (it is a dead copy now). `movedSources` > 0 means the old id was
+ *   waiting or cited by an item.
  * Writes only when something changed.
  */
 export function retractWorkingNoteSources(
@@ -272,7 +277,7 @@ export function retractWorkingNoteSources(
   const removedPending = state.pending.filter((id) => dropped.has(id)).length;
   const items = state.items.map((item) => ({ ...item, source_entry_ids: swap(item.source_entry_ids) }));
   const closed = items.filter((item) => item.source_entry_ids.every((id) => dropped.has(id))).map((item) => ({ item_id: item.id, why: "replaced" as const }));
-  const retractedNew = change.retracted.filter((id) => !(state.retracted ?? []).includes(id));
+  const retractedNew = [...new Set([...change.retracted, ...(change.moved?.from ?? [])])].filter((id) => !(state.retracted ?? []).includes(id));
   if (!removedPending && !closed.length && !movedSources && !retractedNew.length) return { state, removedPending, movedSources, closed };
   const closedIds = new Set(closed.map((c) => c.item_id));
   const retracted = [...(state.retracted ?? []), ...retractedNew].slice(-WORKING_NOTE_RETRACTED_MAX);
