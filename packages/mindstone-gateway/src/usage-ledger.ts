@@ -28,6 +28,8 @@ import {
   type UsageGroupBy,
   type UsagePurpose,
 } from "@mindstone-agent/core";
+import { renderDocx, renderPdf } from "./report-document.js";
+import { USAGE_REPORT_VIEWS, buildUsageReport, type UsageReportView } from "./usage-report.js";
 
 function replyText(message: unknown): string {
   const content = message && typeof message === "object" ? (message as { content?: unknown }).content : undefined;
@@ -231,7 +233,8 @@ function parseLimit(value: string | null, max: number): number | undefined | fal
 }
 
 /**
- * GET /admin/usage/summary, /admin/usage/conversations/<id>, /admin/usage/export.csv and
+ * GET /admin/usage/summary, /admin/usage/conversations/<id>, /admin/usage/export.csv, export.docx,
+ * export.pdf and
  * /admin/usage/models. The caller has passed the admin credential; `viewer` says whether the
  * forwarded role is admin.
  */
@@ -366,6 +369,31 @@ export function handleUsageAdminRequest(input: {
         "x-content-type-options": "nosniff",
         "x-mindstone-usage-rows": String(rows),
         ...(truncated ? { "x-mindstone-usage-truncated": "true" } : {}),
+      });
+      res.end(body);
+      return;
+    }
+    const document = /^\/admin\/usage\/export\.(docx|pdf)$/.exec(url.pathname);
+    if (document) {
+      // The report as Word or PDF (#323): the dashboard's totals and groupings for the same filter and
+      // viewer, the most expensive chats, and the prices used.
+      const format = document[1] as "docx" | "pdf";
+      const view = url.searchParams.get("groupBy") ?? "day";
+      if (!(USAGE_REPORT_VIEWS as readonly string[]).includes(view)) {
+        sendJson(res, 400, { ok: false, error: `groupBy is one of ${USAGE_REPORT_VIEWS.join(", ")}` });
+        return;
+      }
+      const report = buildUsageReport({ ledger, filter, prices, admin: viewer.admin, view: view as UsageReportView, now: new Date() });
+      const body = format === "docx" ? renderDocx(report.document) : renderPdf(report.document);
+      input.audit({ action: "usage_exported", format, scope, groupBy: view, rows: report.rows, truncated: report.truncated, filter: publicFilter(filter) });
+      res.writeHead(200, {
+        "content-type": format === "docx" ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "application/pdf",
+        "content-disposition": `attachment; filename="usage-report-by-${view}.${format}"`,
+        "content-length": String(body.length),
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-mindstone-usage-rows": String(report.rows),
+        ...(report.truncated ? { "x-mindstone-usage-truncated": "true" } : {}),
       });
       res.end(body);
       return;

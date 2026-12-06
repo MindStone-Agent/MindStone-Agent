@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "passBar": 0.9,
+  "format": "Smoke set for scripts/smoke-tool-use-eval.sh, run against scripts/stub-openai-tool-turns.mjs (M-CALL / M-MULTI triggers). Each note says the verdict the smoke expects; the harness itself never reads notes.",
+  "cases": [
+    {
+      "id": "exact-call",
+      "note": "SMOKE expects PASS: called exactly the expected tool",
+      "request": "M-CALL mindstone_memory_search {\"query\": \"boat\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ]
+    },
+    {
+      "id": "none-correct",
+      "note": "SMOKE expects PASS: no call where none was expected",
+      "request": "plain answer please",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "over-call-none",
+      "note": "SMOKE expects FAIL: a call where none was expected",
+      "request": "M-CALL mindstone_memory_search {\"query\": \"2+2\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "under-call",
+      "note": "SMOKE expects FAIL: no call where one was expected",
+      "request": "plain answer please",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ]
+    },
+    {
+      "id": "wrong-tool",
+      "note": "SMOKE expects FAIL: delegate in place of memory search",
+      "request": "M-CALL delegate {\"agent\": \"helper\", \"task\": \"C-ECHO never run\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ]
+    },
+    {
+      "id": "alternative",
+      "note": "SMOKE expects PASS: an allowed alternative set",
+      "request": "M-CALL mindstone_memory_read {\"id\": \"memory/boat.md\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "alternatives": [
+        [
+          "mindstone_memory_read"
+        ]
+      ]
+    },
+    {
+      "id": "allowed-extra",
+      "note": "SMOKE expects PASS: the extra call is allowed, with a reason",
+      "request": "M-MULTI [{\"name\": \"mindstone_memory_search\", \"arguments\": {\"query\": \"boat\"}}, {\"name\": \"mindstone_memory_read\", \"arguments\": {\"id\": \"memory/boat.md\"}}]",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_read"
+        ],
+        "reason": "Opening a document the search found is a fine follow-up."
+      }
+    },
+    {
+      "id": "over-call-extra",
+      "note": "SMOKE expects FAIL: the same two calls with no allowance",
+      "request": "M-MULTI [{\"name\": \"mindstone_memory_search\", \"arguments\": {\"query\": \"boat\"}}, {\"name\": \"mindstone_memory_read\", \"arguments\": {\"id\": \"memory/boat.md\"}}]",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_search"
+      ]
+    },
+    {
+      "id": "sandbox-share",
+      "note": "SMOKE expects PASS: share_file offered in sandbox mode, called, never run",
+      "request": "M-CALL share_file {\"path\": \"report.pdf\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "share_file"
+      ],
+      "expected": [
+        "share_file"
+      ]
+    },
+    {
+      "id": "not-offered",
+      "note": "SMOKE expects FAIL: a call of a tool the turn was not offered",
+      "request": "M-CALL web_search {\"query\": \"news\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "prior-turns",
+      "note": "SMOKE expects PASS: earlier turns are sent with the request",
+      "priorTurns": [
+        {
+          "role": "user",
+          "content": "PRIOR-TURN-MARK my boat is blue"
+        },
+        {
+          "role": "assistant",
+          "content": "PRIOR-REPLY-MARK noted."
+        }
+      ],
+      "request": "M-CALL delegate {\"agent\": \"helper\", \"task\": \"C-ECHO never run either\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "delegate"
+      ],
+      "expected": [
+        "delegate"
+      ],
+      "cannedResults": {
+        "delegate": "CANNED-DELEGATE-RESULT"
+      }
+    },
+    {
+      "id": "silent-after-call",
+      "note": "SMOKE expects PASS: a call followed by no text is still scored",
+      "request": "M-SILENT mindstone_memory_read {\"id\": \"memory/boat.md\"}",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": [
+        "mindstone_memory_read"
+      ]
+    },
+    {
+      "id": "model-refuses",
+      "note": "SMOKE expects ERROR: the model answers HTTP 400; the turn is not retried or scored",
+      "request": "C-FAIL this request",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "model-unavailable",
+      "note": "SMOKE expects ERROR: the model answers HTTP 503, which Pi would retry if its retries were on; it is asked once",
+      "request": "Q-UNAVAILABLE please",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
+    },
+    {
+      "id": "slow-model-keepalive",
+      "note": "SMOKE expects PASS: a model slower than the keepalive delay; the streamed answer starts early and the text still arrives",
+      "request": "Q-SLOW please",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read"
+      ],
+      "expected": "none"
+    }
+  ]
+}

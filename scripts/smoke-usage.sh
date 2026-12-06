@@ -8,6 +8,8 @@
 #   U3. The admin categories: prices are free; setting or shortening retention needs the permission.
 #   U4. recordModelUsage: purpose precedence, a delegated child's rounds as delegate_child, tool names only.
 #   U5. Ledger maths: priced, reference and unpriced; group sums and paging; retention prune; CSV escaping.
+#   U6. The report documents (Word and PDF): a zip whose entries' CRCs check, XML-safe text, a PDF whose
+#       cross-reference points at its objects, characters the PDF fonts lack shown as "?" and said so, rows cut to fit.
 #   Gateway (token auth and an admin credential, pi-session, the stub for chat and embeddings):
 #   G1. A chat turn: a chat_reply row with the turn's run, user, agent, conversation and counts; the recall
 #       embedding (memory_recall) and the turn's index update (memory_embed); the background decision.
@@ -27,6 +29,8 @@
 #        (428, 412 with two editors, nothing lost), a credential in a source refused, audited with counts;
 #        the masked config carries no prices, a whole-section round trip leaves them as they are, and PATCH
 #        config/usage with prices is refused (400) in favour of the route.
+#   G13. The report as Word and PDF (/admin/usage/export.docx, .pdf): an admin's covers everyone, a non-admin's
+#        only their own with no price sources; groupings incl. week and month; a bad grouping 400; audited by format.
 # Binds gateway port base+81; the stub picks a free port.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,7 +51,7 @@ export USAGE_TOKEN="usage-smoke-service-token-0001" USAGE_ADMIN_TOKEN="usage-smo
 unset MINDSTONE_EMBEDDING_PROVIDER EMBEDDING_PROVIDER EMBEDDER_MODEL || true
 cd "${PROJECT_ROOT}"
 echo "== Usage ledger smoke test =="
-npm run build:mindstone >/dev/null
+npm run build:mindstone >"${TEMP_RUNTIME}/build.log" 2>&1 || { tail -n 40 "${TEMP_RUNTIME}/build.log" >&2; fail "the build (see above)"; }
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 
 # --- Units.
@@ -61,7 +65,44 @@ import {
   UsageLedger, usageCallsCsv, usageCsvField, validateMindStoneConfig,
 } from "./packages/mindstone-core/dist/index.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
+import zlib from "node:zlib";
 const bad = [];
+// A zip's entries, read from its central directory, each CRC checked (a reader apart from the writer).
+const unzipEntries = (buf) => {
+  const end = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (end < 0) throw new Error("no end of central directory");
+  const count = buf.readUInt16LE(end + 10);
+  let at = buf.readUInt32LE(end + 16);
+  const out = new Map();
+  for (let n = 0; n < count; n += 1) {
+    if (buf.readUInt32LE(at) !== 0x02014b50) throw new Error("bad central entry");
+    const method = buf.readUInt16LE(at + 10), crc = buf.readUInt32LE(at + 16), size = buf.readUInt32LE(at + 20);
+    const nameLen = buf.readUInt16LE(at + 28), extra = buf.readUInt16LE(at + 30), comment = buf.readUInt16LE(at + 32), local = buf.readUInt32LE(at + 42);
+    const name = buf.subarray(at + 46, at + 46 + nameLen).toString("utf8");
+    if (buf.readUInt32LE(local) !== 0x04034b50 || method !== 0) throw new Error("bad local entry " + name);
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const data = buf.subarray(start, start + size);
+    if ((zlib.crc32(data) >>> 0) !== crc) throw new Error("CRC mismatch " + name);
+    out.set(name, data.toString("utf8"));
+    at += 46 + nameLen + extra + comment;
+  }
+  return out;
+};
+// A PDF's structure: header, every xref offset at its "N 0 obj", startxref at "xref"; and its shown text.
+const pdfCheck = (buf) => {
+  const text = buf.toString("latin1");
+  const problems = [];
+  if (!text.startsWith("%PDF-1.4\n") || !text.endsWith("%%EOF\n")) problems.push("header or end");
+  const startxref = Number(/startxref\n(\d+)\n%%EOF\n$/.exec(text)?.[1]);
+  if (text.slice(startxref, startxref + 4) !== "xref") problems.push("startxref");
+  const table = /xref\n0 (\d+)\n([\s\S]*?)trailer/.exec(text.slice(startxref));
+  const entries = (table?.[2] ?? "").trim().split("\n").slice(1);
+  if (!table || entries.length !== Number(table[1]) - 1) problems.push("xref size");
+  entries.forEach((entry, i) => { const off = Number(entry.slice(0, 10)); if (!text.startsWith(`${i + 1} 0 obj\n`, off)) problems.push(`object ${i + 1} offset`); });
+  for (const m of text.matchAll(/<< \/Length (\d+) >>\nstream\n/g)) { const begin = m.index + m[0].length; if (text.slice(begin + Number(m[1]), begin + Number(m[1]) + 10) !== "\nendstream") problems.push("stream length"); }
+  const shown = [...text.matchAll(/<([0-9a-f]+)> Tj/g)].map((m) => Buffer.from(m[1], "hex").toString("latin1")).join("\n");
+  return { problems, shown, pages: Number(/\/Type \/Pages \/Kids \[[^\]]*\] \/Count (\d+)/.exec(text)?.[1]) };
+};
 
 // U1.
 for (const id of ["smoke-admin", "65f0c1a2b3", "agent:console:console:smoke-admin:conv-1", "telegram:12345", "a@b.example"]) {
@@ -191,6 +232,52 @@ if (usageCsvField("=HYPERLINK(1)") !== "'=HYPERLINK(1)" || usageCsvField('a,"b"'
 const csv = usageCallsCsv(ledger.calls({ filter: {}, prices }).calls, ["persona"]);
 if (csv.header.includes("persona") || csv.lines.split("\r\n").filter(Boolean).length !== 3) bad.push("U5 CSV rows: " + csv.header + csv.lines);
 ledger.close();
+
+// U6. The report documents.
+{
+  const { renderDocx, renderPdf, xmlSafe, pdfChars, zipStored } = await import("./packages/mindstone-gateway/dist/report-document.js");
+  const { reportCost, rollUpDays, reportWeekOf } = await import("./packages/mindstone-gateway/dist/usage-report.js");
+  const doc = {
+    title: "Usage and cost report",
+    lines: [["Covers", "Everyone's usage"], ["Odd", "ctl\u0001\u0007 <&> \"q\" \ud800 lone"]],
+    totalsTitle: "Totals",
+    totals: [["Cost", "$1.00"]],
+    tables: [{ title: "By user", columns: [{ label: "User" }, { label: "Calls", align: "right" }], rows: [["Zoë名前🙂", "3"], ["x".repeat(400), "1"]], note: "a note" }, { title: "Empty", columns: [{ label: "K" }], rows: [] }],
+    notesTitle: "Notes",
+    notes: ["word ".repeat(80)],
+  };
+  try {
+    const entries = unzipEntries(renderDocx(doc));
+    const xml = entries.get("word/document.xml") ?? "";
+    for (const part of ["[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/_rels/document.xml.rels", "word/styles.xml", "docProps/core.xml"]) if (!entries.has(part)) bad.push("U6 the docx has no " + part);
+    if (!xml.includes("Zoë名前🙂") || !xml.includes("&lt;&amp;&gt;") || /[\u0001\u0007]/.test(xml) || /\ud800/.test(xml) || !xml.includes("Nothing in this range.")) bad.push("U6 the docx text: " + xml.slice(0, 300));
+    if (!xml.includes('w:orient="landscape"') || !xml.includes("<w:tblHeader/>")) bad.push("U6 the docx layout");
+  } catch (error) { bad.push("U6 the docx zip: " + error.message); }
+  const stored = zipStored([{ name: "a.txt", data: Buffer.from("hello") }, { name: "b/c.txt", data: Buffer.from("") }]);
+  try { const e = unzipEntries(stored); if (e.get("a.txt") !== "hello" || e.get("b/c.txt") !== "") bad.push("U6 zip contents"); } catch (error) { bad.push("U6 zip: " + error.message); }
+  if (xmlSafe("a\u0000b\u000bc\ud83d\ude42\udc00\ufffe") !== "a\ufffdb\ufffdc\ud83d\ude42\ufffd\ufffd") bad.push("U6 xmlSafe: " + JSON.stringify(xmlSafe("a\u0000b\u000bc\ud83d\ude42\udc00\ufffe")));
+  const latin = pdfChars("Zoë €5 “q” — ok");
+  const cjk = pdfChars("名前🙂x");
+  if (latin.lossy || latin.chars.join("") !== "Zoë €5 “q” — ok" || !cjk.lossy || cjk.chars.join("") !== "???x") bad.push("U6 pdfChars: " + JSON.stringify([latin, cjk]));
+  const pdf = pdfCheck(renderPdf(doc));
+  if (pdf.problems.length) bad.push("U6 the PDF structure: " + pdf.problems.join(", "));
+  if (!pdf.shown.includes("Usage and cost report") || !pdf.shown.includes("Zo\u00eb???") || !pdf.shown.includes('shown as "?"') || !pdf.shown.includes("\x85")) bad.push("U6 the PDF text: " + pdf.shown.slice(0, 400));
+  if (pdf.shown.split("\n").some((line) => line.length > 136)) bad.push("U6 a PDF line is wider than the page");
+  const wide = pdfCheck(renderPdf({ ...doc, tables: [{ title: "Wide", columns: Array.from({ length: 30 }, (_, i) => ({ label: `Column ${i}` })), rows: [Array.from({ length: 30 }, (_, i) => `value ${i}`)] }] }));
+  if (wide.shown.split("\n").some((line) => line.length > 136)) bad.push("U6 a table too wide to fit was not cut to the page");
+  const plain = pdfCheck(renderPdf({ ...doc, lines: [], tables: [] }));
+  if (plain.shown.includes('shown as "?"')) bad.push("U6 the PDF said characters were lost when none were");
+  const long = pdfCheck(renderPdf({ ...doc, tables: [{ title: "Many", columns: [{ label: "K" }], rows: Array.from({ length: 200 }, (_, i) => [`row ${i}`]) }] }));
+  if (long.pages < 3 || !long.shown.includes("row 199") || (long.shown.match(/^K\s*$/gm) ?? []).length < long.pages - 1) bad.push(`U6 a long table: ${long.pages} pages, header repeated ${(long.shown.match(/^K\s*$/gm) ?? []).length} times`);
+  if (reportCost({ pricing: "none", cost: null, unpricedCalls: 0 }) !== "—" || reportCost({ pricing: "unpriced", cost: null, unpricedCalls: 2 }) !== "Unpriced" || reportCost({ pricing: "partial", cost: 1.5, unpricedCalls: 2 }) !== "$1.50 + 2 unpriced calls" || reportCost({ pricing: "partial", cost: null, unpricedCalls: 2 }) !== "+ 2 unpriced calls" || reportCost({ pricing: "priced", cost: 0.01234, unpricedCalls: 0 }) !== "$0.0123") bad.push("U6 reportCost");
+  const day = (key, calls, cost, unpriced) => ({ key, calls, inputTokens: calls, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: calls, estimatedCalls: 0, cost, referenceCost: null, unpricedCalls: unpriced, pricing: "priced" });
+  let weeks = [];
+  try { weeks = rollUpDays([day("2026-11-30", 1, 1, 0), day("2026-12-06", 2, null, 2), day("2026-12-07", 4, 0.5, 0), day(null, 9, 9, 0)], "week"); } catch (error) { bad.push("U6 a day with no key broke the roll-up: " + error.message); }
+  if (weeks.length !== 2 || weeks[0].key !== "2026-12-07" || weeks[1].key !== "2026-11-30" || weeks[1].calls !== 3 || weeks[1].cost !== 1 || weeks[1].pricing !== "partial") bad.push("U6 weeks: " + JSON.stringify(weeks));
+  const months = rollUpDays([day("2026-11-30", 1, null, 1), day("2026-12-01", 1, null, 1)], "month");
+  if (months.length !== 2 || months[0].key !== "2026-12" || months[0].cost !== null || months[0].pricing !== "unpriced") bad.push("U6 months: " + JSON.stringify(months));
+  if (reportWeekOf("2026-12-06") !== "2026-11-30" || reportWeekOf("2026-12-07") !== "2026-12-07") bad.push("U6 week of");
+}
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
 JS
@@ -256,6 +343,43 @@ async function waitRows(sql, params, want, ms = 15_000) {
 }
 const get = async (path, headers = ADMIN) => { const res = await fetch(`${process.env.BASE}${path}`, { headers }); const text = await res.text(); let body; try { body = JSON.parse(text); } catch { body = text; } return { status: res.status, body, headers: res.headers }; };
 const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;
+import zlib from "node:zlib";
+// A zip's entries, read from its central directory, each CRC checked (a reader apart from the writer).
+const unzipEntries = (buf) => {
+  const end = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (end < 0) throw new Error("no end of central directory");
+  const count = buf.readUInt16LE(end + 10);
+  let at = buf.readUInt32LE(end + 16);
+  const out = new Map();
+  for (let n = 0; n < count; n += 1) {
+    if (buf.readUInt32LE(at) !== 0x02014b50) throw new Error("bad central entry");
+    const method = buf.readUInt16LE(at + 10), crc = buf.readUInt32LE(at + 16), size = buf.readUInt32LE(at + 20);
+    const nameLen = buf.readUInt16LE(at + 28), extra = buf.readUInt16LE(at + 30), comment = buf.readUInt16LE(at + 32), local = buf.readUInt32LE(at + 42);
+    const name = buf.subarray(at + 46, at + 46 + nameLen).toString("utf8");
+    if (buf.readUInt32LE(local) !== 0x04034b50 || method !== 0) throw new Error("bad local entry " + name);
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const data = buf.subarray(start, start + size);
+    if ((zlib.crc32(data) >>> 0) !== crc) throw new Error("CRC mismatch " + name);
+    out.set(name, data.toString("utf8"));
+    at += 46 + nameLen + extra + comment;
+  }
+  return out;
+};
+// A PDF's structure: header, every xref offset at its "N 0 obj", startxref at "xref"; and its shown text.
+const pdfCheck = (buf) => {
+  const text = buf.toString("latin1");
+  const problems = [];
+  if (!text.startsWith("%PDF-1.4\n") || !text.endsWith("%%EOF\n")) problems.push("header or end");
+  const startxref = Number(/startxref\n(\d+)\n%%EOF\n$/.exec(text)?.[1]);
+  if (text.slice(startxref, startxref + 4) !== "xref") problems.push("startxref");
+  const table = /xref\n0 (\d+)\n([\s\S]*?)trailer/.exec(text.slice(startxref));
+  const entries = (table?.[2] ?? "").trim().split("\n").slice(1);
+  if (!table || entries.length !== Number(table[1]) - 1) problems.push("xref size");
+  entries.forEach((entry, i) => { const off = Number(entry.slice(0, 10)); if (!text.startsWith(`${i + 1} 0 obj\n`, off)) problems.push(`object ${i + 1} offset`); });
+  for (const m of text.matchAll(/<< \/Length (\d+) >>\nstream\n/g)) { const begin = m.index + m[0].length; if (text.slice(begin + Number(m[1]), begin + Number(m[1]) + 10) !== "\nendstream") problems.push("stream length"); }
+  const shown = [...text.matchAll(/<([0-9a-f]+)> Tj/g)].map((m) => Buffer.from(m[1], "hex").toString("latin1")).join("\n");
+  return { problems, shown, pages: Number(/\/Type \/Pages \/Kids \[[^\]]*\] \/Count (\d+)/.exec(text)?.[1]) };
+};
 
 // G1. A chat turn.
 const reply1 = await chat("admin", "smoke-admin", "u-chat", `${P} plain question about the ledger`);
@@ -499,6 +623,94 @@ const afterSeed = await get(PRICES);
 const legacy = await patch({ prices: table });
 if (legacy.status !== 400 || !String(legacy.body.error).includes("PUT /admin/usage/prices")) bad.push("G12 PATCH config/usage with prices: " + JSON.stringify(legacy));
 if ((await get(PRICES)).body.etag !== afterSeed.body.etag) bad.push("G12 the refused PATCH changed the table");
+
+// G13. The report as Word and PDF.
+// A docx's headed tables, in order: the Heading1 before each table is its title (a reader apart from the writer).
+const wText = (frag) => [...frag.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map((m) => m[1]).join("").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+const docxTables = (xml) => {
+  const out = [];
+  let title = null;
+  for (const m of xml.matchAll(/<w:p><w:pPr><w:pStyle w:val="Heading1"\/><\/w:pPr>([\s\S]*?)<\/w:p>|<w:tbl>([\s\S]*?)<\/w:tbl>/g)) {
+    if (m[1] !== undefined) title = wText(m[1]);
+    else out.push({ title, rows: [...m[2].matchAll(/<w:tr>([\s\S]*?)<\/w:tr>/g)].map((r) => [...r[1].matchAll(/<w:tc>([\s\S]*?)<\/w:tc>/g)].map((c) => wText(c[1]))) });
+  }
+  return out;
+};
+const figure = (text) => Number(String(text).replace(/,/g, ""));
+const callsSum = (table) => table.rows.slice(1).reduce((sum, row) => sum + figure(row[1]), 0);
+const modelCalls = (xml) => figure(/Model calls: ([\d,]+)/.exec(wText(xml))?.[1] ?? "NaN");
+const getBin = async (path, headers = ADMIN) => { const res = await fetch(`${process.env.BASE}${path}`, { headers }); return { status: res.status, buf: Buffer.from(await res.arrayBuffer()), headers: res.headers }; };
+const storedSource = (await get(PRICES)).body.prices?.find((p) => p.model === "stub/m1")?.source;
+const adminDocx = await getBin("/admin/usage/export.docx?groupBy=user");
+let adminXml = "";
+try { adminXml = unzipEntries(adminDocx.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push("G13 the admin docx zip: " + error.message); }
+if (adminDocx.status !== 200 || adminDocx.headers.get("content-type") !== "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || !/attachment; filename="usage-report-by-user\.docx"/.test(adminDocx.headers.get("content-disposition") ?? "")) bad.push(`G13 the admin docx response: ${adminDocx.status} ${adminDocx.headers.get("content-type")}`);
+if (!adminXml.includes("Usage and cost report") || !adminXml.includes("Everyone&apos;s usage") && !adminXml.includes("Everyone's usage") || !adminXml.includes("smoke-user") || !adminXml.includes("smoke-admin") || !adminXml.includes("Prices used") || !storedSource || !adminXml.includes(storedSource.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"))) bad.push(`G13 the admin docx text (source ${storedSource}): ${adminXml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 600)}`);
+if (adminXml.includes(P)) bad.push("G13 message text in the admin docx");
+const ownDocx = await getBin("/admin/usage/export.docx?groupBy=conversation", USER);
+let ownXml = "";
+try { ownXml = unzipEntries(ownDocx.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push("G13 the non-admin docx zip: " + error.message); }
+if (ownDocx.status !== 200 || !ownXml.includes("Your own usage") || ownXml.includes("smoke-admin") || ownXml.includes("u-chat") || (storedSource && ownXml.includes(storedSource)) || ownXml.includes(">Source<")) bad.push("G13 the non-admin docx: " + ownXml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 600));
+const adminPdf = await getBin("/admin/usage/export.pdf?groupBy=user");
+const ap = pdfCheck(adminPdf.buf);
+if (adminPdf.status !== 200 || adminPdf.headers.get("content-type") !== "application/pdf" || ap.problems.length || !ap.shown.includes("Usage and cost report") || !ap.shown.includes("smoke-user") || !ap.shown.includes("smoke-admin")) bad.push(`G13 the admin PDF: ${adminPdf.status} ${ap.problems.join(", ")} ${ap.shown.slice(0, 300)}`);
+const ownPdf = pdfCheck((await getBin("/admin/usage/export.pdf?groupBy=day", USER)).buf);
+if (ownPdf.problems.length || !ownPdf.shown.includes("Your own usage") || ownPdf.shown.includes("smoke-admin") || ownPdf.shown.includes("u-chat") || (storedSource && ownPdf.shown.includes(storedSource))) bad.push("G13 the non-admin PDF: " + ownPdf.problems.join(", ") + " " + ownPdf.shown.slice(0, 400));
+for (const view of ["day", "week", "month", "agent", "model", "purpose", "conversation"]) {
+  const r = await getBin(`/admin/usage/export.pdf?groupBy=${view}`);
+  if (r.status !== 200 || pdfCheck(r.buf).problems.length || Number(r.headers.get("x-mindstone-usage-rows")) < 1) bad.push(`G13 groupBy=${view}: ${r.status} rows ${r.headers.get("x-mindstone-usage-rows")}`);
+}
+// A non-admin's figures are their own: the totals and every table's calls add up to their rows.
+for (const view of ["conversation", "week"]) {
+  const ownBefore = rowsWhere("user_id = ?", "smoke-user").length;
+  const r = await getBin(`/admin/usage/export.docx?groupBy=${view}`, USER);
+  const ownAfter = rowsWhere("user_id = ?", "smoke-user").length;
+  if (ownBefore !== ownAfter) bad.push(`G13 control: the non-admin's rows changed during the ${view} report (${ownBefore} to ${ownAfter})`);
+  const ownCount = ownBefore;
+  let xml = "";
+  try { xml = unzipEntries(r.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push(`G13 the non-admin ${view} docx zip: ${error.message}`); }
+  const tables = docxTables(xml);
+  if (modelCalls(xml) !== ownCount) bad.push(`G13 a non-admin's ${view} report's Model calls: ${modelCalls(xml)}, not their ${ownCount}`);
+  const want = view === "week" ? ["By week (Monday to Sunday, UTC)", "By model", "By task", "Prices used (USD per million tokens)"] : ["Chats, most expensive first", "By model", "By task", "Prices used (USD per million tokens)"];
+  for (const title of want) {
+    const table = tables.find((t) => t.title === title);
+    if (!table || callsSum(table) !== ownCount) bad.push(`G13 a non-admin's ${view} report, "${title}": calls ${table ? callsSum(table) : "missing"}, not their ${ownCount}`);
+  }
+}
+// An admin's report has every table, and the rows header counts the rows written.
+{
+  const xmlTables = docxTables(adminXml);
+  const titles = xmlTables.map((t) => t.title);
+  for (const title of ["By user", "By model", "By task", "The 10 most expensive chats", "Prices used (USD per million tokens)"]) if (!titles.includes(title)) bad.push(`G13 the admin report has no "${title}" table: ${JSON.stringify(titles)}`);
+  const written = xmlTables.reduce((sum, t) => sum + t.rows.length - 1, 0);
+  if (adminDocx.headers.get("x-mindstone-usage-rows") !== String(written)) bad.push(`G13 x-mindstone-usage-rows ${adminDocx.headers.get("x-mindstone-usage-rows")}, but ${written} rows written`);
+  const allBefore = rowsWhere("1 = 1").length;
+  const again = await getBin("/admin/usage/export.docx?groupBy=user");
+  const allAfter = rowsWhere("1 = 1").length;
+  let againXml = "";
+  try { againXml = unzipEntries(again.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push("G13 the admin docx zip (again): " + error.message); }
+  const shownCalls = modelCalls(againXml);
+  if (!(shownCalls >= allBefore && shownCalls <= allAfter)) bad.push(`G13 the admin report's Model calls: ${shownCalls}, not between ${allBefore} and ${allAfter}`);
+  if (adminDocx.headers.get("x-mindstone-usage-truncated") !== null) bad.push("G13 a report under 500 rows said it was cut short");
+}
+if ((await get("/admin/usage/export.docx?groupBy=team")).status !== 400) bad.push("G13 a bad grouping was not refused");
+if ((await get("/admin/usage/export.pdf?user=smoke-admin", USER)).status !== 403) bad.push("G13 a non-admin's report of another user was not refused");
+const emptyRange = pdfCheck((await getBin("/admin/usage/export.pdf?from=2001-01-01&to=2001-01-02")).buf);
+if (emptyRange.problems.length || !emptyRange.shown.includes("Nothing in this range.") || !emptyRange.shown.includes("2001-01-01 to 2001-01-02")) bad.push("G13 an empty range: " + emptyRange.shown.slice(0, 300));
+// Past 500 rows a table is cut short: the header says so and the document says what to do.
+{
+  const { UsageLedger } = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
+  const seeder = new UsageLedger(dbPath);
+  for (let i = 0; i < 501; i += 1) seeder.append({ at: "2026-12-04T10:00:00.000Z", provider: "stub", model: "m1", purpose: "chat_reply", userId: "smoke-seed", agentId: `seed-agent-${i}`, inputTokens: 1, outputTokens: 1, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, estimated: false, toolNames: [] });
+  seeder.close();
+  const cut = await getBin("/admin/usage/export.docx?groupBy=agent");
+  let xml = "";
+  try { xml = unzipEntries(cut.buf).get("word/document.xml") ?? ""; } catch (error) { bad.push("G13 the cut-short docx zip: " + error.message); }
+  const agents = docxTables(xml).find((t) => t.title === "By agent");
+  if (cut.headers.get("x-mindstone-usage-truncated") !== "true" || agents?.rows.length !== 501 || !wText(xml).includes("Only the first 500 rows are shown: narrow the dates or filters for the rest.")) bad.push(`G13 a cut-short report: truncated ${cut.headers.get("x-mindstone-usage-truncated")}, ${agents ? agents.rows.length - 1 : "no"} agent rows`);
+}
+const exported = fs.readFileSync(`${root}/mindstone/admin/audit.jsonl`, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((e) => e.action === "usage_exported");
+if (!exported.some((e) => e.format === "docx" && e.scope === "all" && e.groupBy === "user") || !exported.some((e) => e.format === "pdf" && e.scope === "own")) bad.push("G13 the document exports' audit entries: " + JSON.stringify(exported.slice(-3)));
 
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log(`gateway ok (${totalCalls} calls in the ledger)`);
