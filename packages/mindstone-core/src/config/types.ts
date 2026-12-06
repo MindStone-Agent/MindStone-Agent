@@ -86,9 +86,10 @@ export type MindStoneMemoryConfig = {
     /** On only when true. */
     enabled?: boolean;
     /**
-     * How the question is put (each its own Definition): "direct" (the default) asks whether the memory is about
-     * what the message is about; "useful" whether it could help the reply at all, even indirectly; "two_question"
-     * asks both and drops only when both are a certain no. The last two are candidates under measurement.
+     * How the question is put (each its own Definition): "useful" (the default, the safest measured) asks whether the
+     * memory could help the reply at all, even indirectly; "direct" whether it is about what the message is about;
+     * "two_question" asks both and drops only when both are a certain no. None has passed the probe set's zero-miss
+     * line on tev1.
      */
     framing?: "direct" | "useful" | "two_question";
   };

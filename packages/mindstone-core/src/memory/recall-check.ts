@@ -62,14 +62,17 @@ const USEFUL_CRITERIA = {
 /**
  * The framings of the question (`memory.recallCheck.framing`), each its own Definition with its own name, version and
  * hash. Every question is asked in the per-candidate group, so a candidate is always one request whatever the
- * framing. "direct" is the default until another passes the probe set live; "useful" and "two_question" are
- * candidates under measurement.
+ * framing. "useful" is the default (the safest measured); none has passed the probe set's zero-miss line on tev1.
  */
 export const RECALL_CHECK_FRAMINGS = ["direct", "useful", "two_question"] as const;
 export type RecallCheckFraming = (typeof RECALL_CHECK_FRAMINGS)[number];
-export const RECALL_CHECK_DEFAULT_FRAMING: RecallCheckFraming = "direct";
+/**
+ * The default framing: "useful", the safest measured on both models (2c52655: 1 of 88 relevant memories wrongly
+ * dropped on tev1 and on nimble, against 4 of 88 for "direct"). The check itself stays opt-in and off.
+ */
+export const RECALL_CHECK_DEFAULT_FRAMING: RecallCheckFraming = "useful";
 
-/** direct (the default): is the note about what the message is about. */
+/** direct (the first framing; dropped implied-relevant memories live): is the note about what the message is about. */
 export const RECALL_RELEVANCE_DEFINITION: DecisionDefinition = defineDecision({
   name: "recall_relevance",
   version: 2,
@@ -252,7 +255,7 @@ export type MemoryRecallCheck = (input: { query: string; candidates: ReadonlyArr
  */
 export type RecallCheckDecide = (input: { state: Record<string, unknown>; startBy: number; deadline: number; onSend: () => void }) => Promise<Pick<DecisionRun, "answers" | "requests">>;
 
-export function emptyRecallCheckSummary(outcome: RecallCheckSummary["outcome"], candidates: number, extra: Partial<RecallCheckSummary> = {}, definition: DecisionDefinition = RECALL_RELEVANCE_DEFINITION): RecallCheckSummary {
+export function emptyRecallCheckSummary(outcome: RecallCheckSummary["outcome"], candidates: number, extra: Partial<RecallCheckSummary> = {}, definition: DecisionDefinition = RECALL_RELEVANCE_DEFINITIONS[RECALL_CHECK_DEFAULT_FRAMING]): RecallCheckSummary {
   return {
     outcome,
     candidates,
@@ -280,7 +283,7 @@ export function emptyRecallCheckSummary(outcome: RecallCheckSummary["outcome"], 
  * certain no (two_question: both); relevant when any is a certain yes; otherwise uncertain, which keeps it (fail
  * open). A missing or malformed answer is an error, which keeps it too.
  */
-export function readRecallRelevance(run: Pick<DecisionRun, "answers">, definition: DecisionDefinition = RECALL_RELEVANCE_DEFINITION): RecallCheckAnswer {
+export function readRecallRelevance(run: Pick<DecisionRun, "answers">, definition: DecisionDefinition = RECALL_RELEVANCE_DEFINITIONS[RECALL_CHECK_DEFAULT_FRAMING]): RecallCheckAnswer {
   const answers = definition.questions.map((q) => run.answers[q.id]);
   if (answers.some((a) => !a || a.type !== "noul" || typeof a.value !== "boolean")) return "error";
   if (answers.every((a) => a!.certain && a!.value === false)) return "not_relevant";
@@ -309,14 +312,14 @@ export async function checkRecallRelevance(input: {
   candidates: ReadonlyArray<RecallCheckCandidate>;
   decide: RecallCheckDecide;
   model: string;
-  /** The framing's Definition (RECALL_RELEVANCE_DEFINITIONS); the default framing when absent. */
+  /** The framing's Definition (RECALL_RELEVANCE_DEFINITIONS); the default framing (useful) when absent. */
   definition?: DecisionDefinition;
   budgetMs?: number;
   concurrency?: number;
   now?: () => number;
 }): Promise<{ drop: Set<string>; summary: RecallCheckSummary; answers: RecallCheckAnswer[] }> {
   const now = input.now ?? Date.now;
-  const definition = input.definition ?? RECALL_RELEVANCE_DEFINITION;
+  const definition = input.definition ?? RECALL_RELEVANCE_DEFINITIONS[RECALL_CHECK_DEFAULT_FRAMING];
   const budgetMs = input.budgetMs ?? RECALL_CHECK_BUDGET_MS;
   const started = now();
   const deadline = started + budgetMs;
