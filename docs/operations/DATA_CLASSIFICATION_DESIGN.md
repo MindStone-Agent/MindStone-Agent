@@ -161,9 +161,10 @@ behaviour. That keeps every PR in §9 shippable on its own.
   and each change is audited through `appendAdminAudit` (index.ts).
   **Built (pulled forward from C1's gateway half):** `classification` is an editable section of
   `PATCH /admin/config/<section>`, with `GET /admin/config/classification` for the block, whether it
-  is on and valid, its errors and warnings, fail-open, the levels and the doctor's lines. A patch whose
-  result doesn't validate is refused with `422` and not written, on or off, so an invalid
-  `enabled: true` is never stored. The detector named `credential` is shown and edited like any
+  is on and valid, its errors and warnings, fail-open, the levels and the doctor's lines. Every change needs
+  the advanced-settings permission, checked first. A block that doesn't validate can't be turned on
+  (`422`, not written), so an invalid `enabled: true` is never stored from the API; an invalid block
+  that is off is stored with its problems as warnings, so a broken block can always be turned off. The detector named `credential` is shown and edited like any
   setting (the admin API's secret masking would otherwise hide it). Not yet: refusing the removal or
   reordering of a level that labelled content exists at (it needs the label counts the Console shows,
   C1), and the Console screen itself (C1).

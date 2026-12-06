@@ -78,7 +78,9 @@ a stopped reply is labelled at its turn's level|packages/mindstone-gateway/src/i
 the invalid-config notice tells the user an admin must fix the settings|packages/mindstone-core/src/classification/ledger.ts|no message is sent to any model until an admin fixes the classification settings|no message is sent to any model for now
 a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
 classification is an editable config section|packages/mindstone-gateway/src/admin-api.ts|  "classification",\n  "contextManagement",|  "contextManagement",
-a classification block that doesn't validate is refused at write|packages/mindstone-gateway/src/index.ts|        if (!resolved.ok) {\n          refuse(422, { error: "the classification settings don't validate"|        if (!resolved.ok && (false as boolean)) {\n          refuse(422, { error: "the classification settings don't validate"
+a classification block that doesn't validate can't be turned on|packages/mindstone-gateway/src/index.ts|        if (!resolved.ok && turnsOn) {|        if (!resolved.ok && turnsOn && (false as boolean)) {
+classification's permission is checked before validation|packages/mindstone-gateway/src/index.ts|        if (!readAdminPermissions(paths.dataDir).advancedSettings) {\n          refuse(403, {\n            error: "these settings need the advanced-settings permission",\n            errors: changed.map(|        if ((false as boolean) && !readAdminPermissions(paths.dataDir).advancedSettings) {\n          refuse(403, {\n            error: "these settings need the advanced-settings permission",\n            errors: changed.map(
+classification problems are masked|packages/mindstone-gateway/src/index.ts|      errors: resolved.errors.map((issue) => maskInlineSecrets(issue)),|      errors: resolved.errors,
 the credential detector isn't masked as a secret|packages/mindstone-gateway/src/admin-api.ts|  if (isDetectorSettings(key, value)) return false;|  void isDetectorSettings;
 the credential detector can be written|packages/mindstone-gateway/src/admin-api.ts|  const secretSlot = !detectorSlot && (|  const secretSlot = (detectorSlot \|\| true) && (
 classification warnings are returned|packages/mindstone-gateway/src/index.ts|        classificationWarnings = resolved.warnings;|        void resolved.warnings;
@@ -118,7 +120,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 34 ]]; then echo "only ${total} mutants were read; expected 34"; exit 1; fi
+if [[ "${total}" -lt 36 ]]; then echo "only ${total} mutants were read; expected 36"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"

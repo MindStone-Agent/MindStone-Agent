@@ -76,6 +76,8 @@ const on = {
 };
 r = await patch(on);
 same([r.status, stored()], [403, undefined], "without advanced settings: 403, nothing written");
+same([(await patch({ enabled: true, defaultLevel: "nope" })).status, stored()], [403, undefined], "without the permission an invalid block gets 403, not the validator's answer");
+same((await patch(on, "user")).status, 403, "a non-admin role can't PATCH");
 check(audit().some((line) => line.action === "refused" && line.section === "classification" && line.reason === "advanced"), "the refusal is audited");
 same((await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" })).status, 200, "advanced settings granted");
 
@@ -84,8 +86,10 @@ r = await patch({ enabled: true, defaultLevel: "nope" });
 same([r.status, stored()], [422, undefined], "an invalid enabled block: 422, not stored");
 check(r.body.errors.some((issue) => issue.error.includes("classification.defaultLevel must name a level")), `the 422 names the problem: ${JSON.stringify(r.body.errors)}`);
 check(audit().some((line) => line.action === "refused" && line.section === "classification" && line.reason === "invalid"), "the invalid write is audited");
-same((await patch({ enabled: false, levels: [{ id: "only", name: "Only" }] })).status, 422, "an invalid block that is off is refused too (one level)");
-same(stored(), undefined, "still nothing stored");
+r = await patch({ enabled: false, levels: [{ id: "only", name: "Only" }] });
+check(r.status === 200 && r.body.warnings?.some((warning) => warning.startsWith("not valid (classification is off")), `an invalid block that is off is stored, its problems as warnings: ${JSON.stringify(r.body)}`);
+same((await patch({ enabled: true })).status, 422, "and it can't be turned on while it doesn't validate");
+same((await patch({ levels: null, enabled: null })).status, 200, "removed again");
 
 // A valid block: written, audited, applied on the next turn.
 r = await patch(on);
@@ -123,11 +127,29 @@ r = await patch({ someTypo: true });
 check(r.status === 200 && r.body.warnings?.some((warning) => warning.includes("classification.someTypo")), `an unknown key is stored with a warning: ${JSON.stringify(r.body)}`);
 r = await patch({ someTypo: null });
 same([r.status, "someTypo" in stored()], [200, false], "null removes a key");
+same((await call("POST", "/admin/permissions/advanced", { enabled: false })).status, 200, "advanced settings revoked for a moment");
+same([(await patch({ enabled: false })).status, stored().enabled], [403, true], "turning it off needs the permission too");
+same([(await patch({ detectors: null })).status, "detectors" in stored()], [403, true], "so does removing a key");
+same((await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" })).status, 200, "granted again");
 r = await patch({ enabled: false });
 same([r.status, stored().enabled], [200, false], "turned off");
 check(!("classification" in (await chat(`hi again ${TOKEN}`))), "off: turns carry no classification field");
 same((await call("POST", "/admin/permissions/advanced", { enabled: false })).status, 200, "advanced settings revoked");
 same((await patch({ enabled: true })).status, 403, "turning it back on needs the permission again");
+// A block edited on the host that is invalid and on (every turn refused) can be turned off through the API,
+// and GET's problems mask what they quote.
+const hostEdit = JSON.parse(fs.readFileSync(configFile, "utf8"));
+hostEdit.classification = { enabled: true, levels: [{ id: "DB_PASSWORD=supersecretvalue123", name: "x" }, { id: "b", name: "B" }] };
+fs.writeFileSync(configFile, JSON.stringify(hostEdit, null, 2));
+same((await chat("hello")).classification?.outcome, "refuse", "control: an invalid enabled block on disk refuses every turn");
+same((await call("POST", "/admin/permissions/advanced", { enabled: true, confirm: "enable advanced settings" })).status, 200, "granted again");
+r = await call("GET", "/admin/config/classification");
+check(r.body.valid === false && r.body.errors.length > 0 && !JSON.stringify(r.body).includes("supersecretvalue123"), `GET masks what an error quotes: ${JSON.stringify(r.body.errors)}`);
+check(r.body.doctor.some((line) => line.id === "classification.config" && line.severity === "fail"), "the doctor line fails");
+r = await patch({ enabled: false });
+same([r.status, stored().enabled], [200, false], "an invalid enabled block can be turned off");
+check(!JSON.stringify(r.body).includes("supersecretvalue123"), "the answer masks what it quotes");
+check(!("classification" in (await chat("hello again"))), "and turns run as before");
 console.log(`classification config assertions passed (${count})`);
 JS
 echo "Classification config section smoke test passed."

@@ -3788,10 +3788,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       classification: raw === undefined ? null : maskConfig(raw, "classification"),
       enabled: resolved.ok ? resolved.policy.enabled : (typeof raw === "object" && raw !== null && (raw as { enabled?: unknown }).enabled === true),
       valid: resolved.ok,
-      errors: resolved.errors,
-      warnings: resolved.warnings,
+      // Problems quote config values: masked like any other text that could hold a credential.
+      errors: resolved.errors.map((issue) => maskInlineSecrets(issue)),
+      warnings: resolved.warnings.map((issue) => maskInlineSecrets(issue)),
       ...(resolved.ok ? { failsOpen: classificationFailsOpen(resolved.policy), levels: resolved.policy.order.levels.map((level) => ({ id: level.id, name: level.name })) } : {}),
-      doctor: classificationDoctorChecks({ raw }),
+      doctor: classificationDoctorChecks({
+        raw,
+        agentModels: Object.fromEntries(Object.keys(gateConfig.config?.agents ?? {}).map((id) => [id, resolveAgentModelId({ config: gateConfig.config, agentId: id })])),
+      }).map((check) => ({ ...check, ...(check.detail ? { detail: maskInlineSecrets(check.detail) } : {}) })),
     });
     return;
   }
@@ -6147,17 +6151,27 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }, { section, reason: "host_only", paths: hostOnly });
         return;
       }
-      // Data classification (#324): the block is checked as the gateway will read it. A block that
-      // doesn't validate is refused here, on or off, so an invalid `enabled: true` is never stored
-      // (stored, it would refuse every chat turn until fixed).
+      // Data classification (#324): every change needs the advanced-settings permission, checked
+      // first so the validator below answers only those who may write. The block is then checked as
+      // the gateway will read it: one that doesn't validate is refused while it would be on, so an
+      // invalid `enabled: true` (which refuses every chat turn) is never stored. An invalid block that
+      // is off is stored with its problems as warnings, so a broken block can always be turned off.
       let classificationWarnings: string[] = [];
       if (section === "classification") {
-        const resolved = resolveClassificationPolicy(merged);
-        if (!resolved.ok) {
-          refuse(422, { error: "the classification settings don't validate", errors: resolved.errors.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
+        if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+          refuse(403, {
+            error: "these settings need the advanced-settings permission",
+            errors: changed.map((path) => ({ path, error: "needs the advanced-settings permission" })),
+          }, { section, reason: "advanced", advanced: changed });
           return;
         }
-        classificationWarnings = resolved.warnings;
+        const resolved = resolveClassificationPolicy(merged);
+        const turnsOn = typeof merged === "object" && merged !== null && (merged as { enabled?: unknown }).enabled === true;
+        if (!resolved.ok && turnsOn) {
+          refuse(422, { error: "the classification settings don't validate, so they can't be turned on", errors: resolved.errors.map((issue) => ({ error: maskInlineSecrets(issue) })) }, { section, reason: "invalid" });
+          return;
+        }
+        classificationWarnings = [...(resolved.ok ? [] : resolved.errors.map((issue) => `not valid (classification is off, so nothing is refused): ${issue}`)), ...resolved.warnings].map((issue) => maskInlineSecrets(issue));
       }
       let issues: string[];
       try {
