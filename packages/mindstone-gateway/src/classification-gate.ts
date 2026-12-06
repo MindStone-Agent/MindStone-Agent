@@ -1,4 +1,18 @@
 import {
+  buildTurnLedger,
+  detectClassified,
+  labelEntry,
+  lookupContentLevel,
+  maskDetectorHits,
+  policyDetectorOptions,
+  preflightTurn,
+  readConversationSidecar,
+  readTranscriptEntries,
+  sidecarLevel,
+  type ClassificationCallScope,
+  type ClassificationLabel,
+  type LoadedClassificationPolicy,
+  type PreflightOutcome,
   estimatePromptTokens,
   maxLevel,
   readSidecarByConversation,
@@ -9,6 +23,7 @@ import {
   type TranscriptEntry,
 } from "@mindstone-agent/core";
 import { PiMindStoneProvider } from "./pi-provider.js";
+import { conversationTextHash } from "./console-conversation-path.js";
 
 /**
  * The gateway's side of data classification PR 2 (#324, DATA_CLASSIFICATION_DESIGN.md §3.2, §3.3):
@@ -96,4 +111,63 @@ export function resetClassificationSession(policy: ClassificationPolicy, convers
   const rotated = rotateConnectorSession(sidecar.rotationBase);
   const previousLevel = maxLevel(policy.order, sidecar.raises.map((raise) => raise.level), policy.defaultLevel);
   return { ok: true, conversation, generation: rotated.generation, previousLevel };
+}
+
+/**
+ * A conversation title or summary (#324 PR 3, §3.4 M6, M7): answered before any turn or ledger exists,
+ * from messages the client supplies. Its level is the highest of: the conversation's stored level
+ * (sidecar) and its transcript labels, when the request names a conversation; the level any supplied
+ * message was stored at (the per-user content index, so a fresh session key for an old conversation
+ * doesn't lower it); the detectors over the text; and with no conversation named, the top level.
+ * Undefined with classification off.
+ */
+export async function classifyBrief(input: {
+  loaded: LoadedClassificationPolicy;
+  config: MindStoneConfig | undefined;
+  sessionKey: string;
+  conversationNamed: boolean;
+  userKey: string;
+  sourceText: string;
+  messageTexts: readonly string[];
+  model: string;
+  purpose: "title" | "summary";
+  audience: "owner" | "non_owner" | "tenant";
+}): Promise<{ outcome: PreflightOutcome; scope: ClassificationCallScope } | undefined> {
+  const { loaded } = input;
+  if (!loaded.enabled) return undefined;
+  const policy = loaded.policy;
+  const labels: ClassificationLabel[] = [];
+  const detected = labelEntry(policy, { text: input.sourceText });
+  if (detected) labels.push(detected);
+  if (input.conversationNamed && !loaded.invalid) {
+    const stored = sidecarLevel(policy, readConversationSidecar(input.sessionKey));
+    if (stored) labels.push({ level: stored.level, by: "inherited", ...(stored.reasons.length ? { reasons: stored.reasons } : {}) });
+    labels.push(...buildTurnLedger({ policy, history: "transcript", entries: readTranscriptEntries(input.sessionKey) }).labels);
+  } else {
+    labels.push({ level: policy.order.top, by: "default" });
+  }
+  const indexed = lookupContentLevel(policy, input.userKey, input.messageTexts.filter((text) => text.trim()).map((text) => conversationTextHash(text)));
+  if (indexed) labels.push({ level: indexed, by: "inherited" });
+  const level = maxLevel(policy.order, labels.map((label) => label.level), policy.defaultLevel);
+  const reasons = [...new Set(labels.flatMap((label) => label.reasons ?? []))];
+  const outcome = await preflightTurn({
+    loaded,
+    ledger: { level, labels, reasons, added: { level, reasons } },
+    model: input.model,
+    actor: { audience: input.audience, agentId: "default", sessionKey: input.sessionKey, delegateChild: false },
+    purpose: input.purpose,
+    fits: (candidate) => routeTargetFits({ config: input.config, model: candidate, entries: [], reservedTokens: 0 }),
+  });
+  return {
+    outcome,
+    scope: { loaded, ...(outcome.outcome !== "refuse" ? { ticket: outcome.ticket } : {}), level: () => level, reasons, purpose: input.purpose, sessionKey: input.sessionKey },
+  };
+}
+
+/** A title written without a model (§3.4 M6): the first words of the text, every detector span masked. */
+export function titleWithoutModel(policy: ClassificationPolicy, source: string): string {
+  const firstLine = source.split(/\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
+  const masked = maskDetectorHits(firstLine, detectClassified(firstLine, policyDetectorOptions(policy)));
+  const words = masked.replace(/^(user|assistant|system):\s*/i, "").split(/\s+/).filter(Boolean).slice(0, 6).join(" ");
+  return words.length > 60 ? `${words.slice(0, 59)}…` : words || "Conversation";
 }

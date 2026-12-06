@@ -7,7 +7,8 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
-import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
+import { guardModelRuntime } from "./classification-runtime.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
@@ -352,13 +353,23 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
  * tool results and tool-call arguments. The session's stored messages are not changed. Not used
  * for compact: Pi's summarization request doesn't call onPayload, and it sends text only.
  */
+function piModelId(model: unknown): string {
+  const record = model as { provider?: unknown; id?: unknown } | undefined;
+  return record && typeof record.provider === "string" && typeof record.id === "string" ? `${record.provider}/${record.id}` : "unknown/unknown";
+}
+
 export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike }): void {
   const agent = session.agent;
   if (!agent) return;
   const prior = agent.onPayload;
   agent.onPayload = async (payload, model) => {
     const next = prior ? await prior(payload, model) : undefined;
-    return neutralizeProviderPayload(next === undefined ? payload : next);
+    const outgoing = neutralizeProviderPayload(next === undefined ? payload : next);
+    // Data classification's backstop (#324 PR 3, §3.4 M3): detectors over the whole request, with the
+    // turn's level, against the model actually called. Off (no scope), nothing is read.
+    const refused = checkClassifiedPayload(piModelId(model), outgoing);
+    if (refused) throw new Error(CLASSIFICATION_REFUSAL_MARKER);
+    return outgoing;
   };
 }
 
@@ -1342,11 +1353,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     // The agent dir's own auth.json and models.json, no catalog fetches at run
     // time; sessions get this same runtime, so the model a turn resolved is the
     // one it runs with (#127).
-    const runtime = await modules.ModelRuntime.create({
+    // Every model call (the turn, Pi's compaction, a fallback, cache warming) checked against data
+    // classification's scope (#324 PR 3); off, unchanged.
+    const runtime = guardModelRuntime(await modules.ModelRuntime.create({
       authPath: join(this.#agentDir, "auth.json"),
       modelsPath: join(this.#agentDir, "models.json"),
       allowModelNetwork: false,
-    });
+    }));
     const registry = new modules.ModelRegistry(runtime);
     this.#modules = modules;
     this.#registry = registry;
@@ -1622,6 +1635,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
+        // Data classification stopped the last call (a payload, a fallback, a compaction): the turn ends
+        // as refused, whatever text earlier rounds wrote, so the gateway says why and records it (#324 PR 3).
+        const stoppedByClassification = piSessionFinalModelError(capture);
+        if (stoppedByClassification?.includes(CLASSIFICATION_REFUSAL_MARKER)) throw new PiSessionModelCallFailedError(stoppedByClassification);
         // No text, and the last model call ended in an error (the provider refused, was down, named a
         // model that is gone): the turn failed. It is said as a failure, not handed back as an empty
         // reply that would be stored and shown as if the model had answered with nothing (#147).

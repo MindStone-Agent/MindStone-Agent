@@ -14,6 +14,8 @@
  *   nothing and keeps everything.
  */
 import {
+  ClassificationCallRefusedError,
+  currentClassificationScope,
   RECALL_RELEVANCE_DEFINITIONS,
   checkRecallRelevance,
   recallCheckFraming,
@@ -80,7 +82,17 @@ export function recallCheckForTurn(
       definition,
       ...(deps.budgetMs !== undefined ? { budgetMs: deps.budgetMs } : {}),
       ...(deps.now ? { now: deps.now } : {}),
-      decide: ({ state, startBy, deadline, onSend }) => withUsagePurpose("recall_relevance", () => deps.gate.decide({ target, definition, state, startBy, deadline, onSend })),
+      decide: ({ state, startBy, deadline, onSend }) =>
+        withUsagePurpose("recall_relevance", () => deps.gate.decide({ target, definition, state, startBy, deadline, onSend })).catch((error: unknown) => {
+          // Data classification (#324 PR 3): the decision model isn't cleared for this turn's data. The check
+          // fails open (that memory is kept), and the refusal is cleared from the turn's scope so the turn's
+          // own reply isn't reported as refused because of it (as turn-images does for the vision model).
+          if (error instanceof ClassificationCallRefusedError) {
+            const scope = currentClassificationScope();
+            if (scope && scope.refused === error.refusal) scope.refused = undefined;
+          }
+          throw error;
+        }),
     });
     return { drop: result.drop, summary: { ...result.summary, model: target.name } };
   };

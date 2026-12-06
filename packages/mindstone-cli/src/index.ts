@@ -9,6 +9,8 @@ import { piLoginInteraction, type PiLoginInteraction } from "./pi-login.js";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import {
+  classificationPiResourceOverrides,
+  classificationPolicyFor,
   ApprovalStore,
   approveProposedAction,
   checkApprovable,
@@ -546,6 +548,8 @@ function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["con
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       builtinTools: config?.routing?.pi?.builtinTools,
       trustProjectResources: config?.routing?.pi?.trustProjectResources,
     });
@@ -581,6 +585,8 @@ function resolveChatRunner(config: ReturnType<typeof loadMindStoneConfig>["confi
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
+    // Data classification on (#324 PR 3): no discovered extensions or context files.
+    ...classificationPiResourceOverrides(classificationPolicyFor(config)),
     builtinTools: config?.routing?.pi?.builtinTools,
     trustProjectResources: config?.routing?.pi?.trustProjectResources,
   });

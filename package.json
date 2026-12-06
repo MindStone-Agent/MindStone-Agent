@@ -68,6 +68,8 @@
     "smoke:classification-mutation": "./scripts/smoke-classification-mutation.sh",
     "smoke:classification-config": "./scripts/smoke-classification-config.sh",
     "smoke:handoff-session": "./scripts/smoke-handoff-session.sh",
+    "smoke:classification-ticketed": "./scripts/smoke-classification-ticketed.sh",
+    "smoke:classification-inventory": "./scripts/smoke-classification-inventory.sh",
     "smoke:skill": "./scripts/smoke-skill.sh",
     "smoke:kb": "./scripts/smoke-kb.sh",
     "smoke:packs": "./scripts/smoke-packs.sh",

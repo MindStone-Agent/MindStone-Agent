@@ -15,6 +15,7 @@
  * Every note starts with "[An image was attached here" and holds no other bracket, so a message
  * compares the same whatever its note says (IMAGE_NOTE_PATTERN).
  */
+import { ClassificationCallRefusedError, currentClassificationScope } from "@mindstone-agent/core";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { IMAGE_ATTACHED_NOTE } from "./console-conversation-path.js";
 import { recordPiModelCall } from "./usage-ledger.js";
@@ -303,6 +304,13 @@ export function visionModelDescriber(input: {
         .join("\n");
     } catch (error) {
       if (error instanceof VisionDescribeError) throw error;
+      // Data classification (#324 PR 3, M9): the vision model isn't cleared for the message's level. The
+      // image gets the usual "can't be seen" note with this reason; the turn itself goes on.
+      if (error instanceof ClassificationCallRefusedError) {
+        const scope = currentClassificationScope();
+        if (scope && scope.refused === error.refusal) scope.refused = undefined;
+        throw new VisionDescribeError("it isn't cleared for this conversation's data");
+      }
       throw new VisionDescribeError(controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : "the call failed");
     } finally {
       clearTimeout(timer);

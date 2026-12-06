@@ -10,6 +10,7 @@
  *   and model; the protocol reports no tokens, so none are recorded (never an estimate).
  * - Nothing here chats: the writer stays on the chat path (PiMindStoneProvider.completeExact).
  */
+import { checkClassifiedModelCall } from "@mindstone-agent/core";
 import {
   DecisionError,
   probeDecisionModel,
@@ -163,6 +164,9 @@ export class DecisionModelGate {
 
   /** Validates the model (once, until a failure), then runs the Definition. Usage is counted per request under the caller's purpose. */
   decide: DecisionCall = async (input) => {
+    // Data classification (#324 PR 3): the decision model reads the owner's messages, so it is checked
+    // like any model call against the scope the job runs in (the probe below sends fixed text only).
+    checkClassifiedModelCall(input.target.name);
     if (input.deadline !== undefined) {
       // On the reply path: never wait for a probe (up to 120 s cold). A held refusal is still a refusal.
       const held = this.refusal(input.target);
