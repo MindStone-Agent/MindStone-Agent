@@ -81,40 +81,44 @@ function nameWords(name: string): string[] {
     .filter(Boolean);
 }
 
-/** A credential's letters with an optional word break between each, so `pass|word` is still password. */
-function spelled(credential: string): string {
-  return credential.split("").join("\\|?");
-}
-/** A plural `s` that ends its word, digits after it allowed (`tokens`, `tokens|per`, `tokens2`). */
-const PLURAL = "\\|?s\\d*(?:\\||$)";
-/**
- * A name judged as its words written together, with the word breaks marked by "|" (`api|key|v2`), so a
- * name written as one run (`accesstoken`, `apikeyv2`, `pwdhash`) is judged as it would be if split, and a
- * credential split oddly (`pass_word`) still is. Refused: a credential word, a key after a key prefix, or
- * sessionid, anywhere, whatever follows; or a word that starts with secret, password or passphrase.
- * Allowed after the credential, and only these: a plural `s` that ends its word (`maxtokens`,
- * `tokens_per_minute`, `tokens2`, but not `tokensig` or `pwdsalt`); after token, -ize, -ise and the like
- * (`tokenizer`); after a prefixed key, word or note (`user_keyword`); after sessionid, le (`session_idle`).
- */
-const CREDENTIAL_RUN = new RegExp(
-  [
-    `(?:${CREDENTIAL_WORDS.filter((word) => word !== "token").map(spelled).join("|")})(?!${PLURAL})`,
-    `${spelled("token")}(?!${PLURAL}|\\|?i[sz](?:e|ation|ing))`,
-    `(?:${KEY_PREFIXES.map((prefix) => spelled(`${prefix}key`)).join("|")})(?!${PLURAL}|\\|?(?:word|note))`,
-    `${spelled("sessionid")}(?!${PLURAL}|\\|?le)`,
-    "(?:^|\\|)(?:secret|password|passwd|passphrase)",
-  ].join("|"),
-);
+/** Token counts a price page names (`tokens`, `max_tokens`, `outputtokens1m`) and tokenizers. */
+const TOKEN_COUNT_WORD =
+  /^(?:(?:max|min|input|output|total|cached|prompt|completion|reasoning|context|per)?tokens\d*[km]?|tokeni[sz](?:e|er|ers|ation|ing))$/;
+/** Words that only look like part of a credential, set aside before a name is judged. */
+const LOOKALIKE_WORD = /^(?:keywords?|keynotes?|idle)$/;
+/** What makes a name a credential anywhere in it, however it is split or cased. */
+const CREDENTIALS_IN_NAME = [
+  ...CREDENTIAL_WORDS,
+  ...KEY_PREFIXES.flatMap((prefix) => [`${prefix}key`, `${prefix}token`]),
+  "sessionid",
+];
 
+/**
+ * A parameter name is a credential when it is one by its whole name (`key`, `sig`, `PHPSESSID`), or when
+ * its words written together hold a credential word, a key or token after a key prefix, or sessionid,
+ * anywhere and whatever follows (`apikeyv2`, `pass_words_hash`, `SessionIdLegacy`, `access_tokens`).
+ * Two exceptions, both whole words: `keyword`, `keynote` and `idle` are set aside first (`user_keyword`,
+ * `session_idle`); and a credential found entirely inside a token count or tokenizer word (`max_tokens`,
+ * `tokens2`, `tokenizer`) does not count, though one that reaches into it from the word before does.
+ */
 function isCredentialName(name: string): boolean {
   const words = nameWords(name);
   if (words.length === 0) return false;
-  const joined = words.join("");
-  if (CREDENTIAL_NAMES.has(joined)) return true;
-  if (words.some((word) => CREDENTIAL_WORDS.includes(word))) return true;
-  if (words.some((word, index) => word === "key" && index > 0 && KEY_PREFIXES.includes(words[index - 1]!))) return true;
-  // Names written as one run (`accesskey`, `sessiontoken`), or partly so (`oauth_consumerkey`, `pass_word`).
-  return CREDENTIAL_RUN.test(words.join("|"));
+  if (CREDENTIAL_NAMES.has(words.join(""))) return true;
+  let joined = "";
+  const tokenCounts: Array<[number, number]> = [];
+  for (const word of words) {
+    if (LOOKALIKE_WORD.test(word)) continue;
+    if (TOKEN_COUNT_WORD.test(word)) tokenCounts.push([joined.length, joined.length + word.length]);
+    joined += word;
+  }
+  for (const credential of CREDENTIALS_IN_NAME) {
+    for (let at = joined.indexOf(credential); at !== -1; at = joined.indexOf(credential, at + 1)) {
+      const end = at + credential.length;
+      if (!tokenCounts.some(([start, stop]) => at >= start && end <= stop)) return true;
+    }
+  }
+  return false;
 }
 export const PRICE_SOURCE_CREDENTIAL = "a price source is a citation; remove the credential";
 /** What the price table route shows instead of a stored source that holds a credential. */
