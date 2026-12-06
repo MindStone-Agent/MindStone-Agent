@@ -81,6 +81,8 @@ whole-suite number.
 
 **In the gateway, smoke-tested, Console page not built yet:** a usage and cost ledger (#323): one row per model call (tokens by user, agent, model, purpose and conversation, never message text), an admin-edited price table with no built-in prices, and the admin API's usage report and CSV export, where an admin sees everyone's usage and anyone else only their own (`smoke:usage`).
 
+**Data classification (in progress, #324):** the policy core is in and off by default; nothing enforces it yet. Design: `docs/operations/DATA_CLASSIFICATION_DESIGN.md`.
+
 **Known limits on main** (#317): nothing writes journals yet. Facts, preferences and lessons are learned from the owner's Console and API chats only once a background decision model is set (`routing.backgroundDecisionModel`); connector chats are not learned from. Memory search and auto-recall search the whole index (full-text plus vectors), with no row window. **Roadmap:** the rest of the learning loop (#317: working note, nightly journal, weighting), several agents in one Console (#203), Microsoft Teams (#32), usage and cost reporting (#323), data classification and protection (#324), releases with admin-only updates (#322).
 
 **Smoke-tested (non-live), through the 2026-07-01 full-suite pass:**
