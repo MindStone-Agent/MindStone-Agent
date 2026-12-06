@@ -447,6 +447,8 @@ const onlyOff: Check = (value) => value === false;
  */
 const autoRecallOffOrUnchanged: Check = (value, previous) =>
   value === false || ((value === true || value === undefined) && previous !== false);
+/** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
+const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
 /** Only removing the setting is free (a model that would receive the owner's turns). */
 const onlyCleared: Check = (value) => value === undefined;
 /** usage.retentionDays: clearing it (keep everything) or making it longer is free; setting or shortening it deletes history. */
@@ -529,6 +531,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // The working note (#201), the same way: off is free, a change that leaves it on is free, back on
   // from false needs the permission (it sends the owner's messages to the background models).
   { pattern: "memory.workingNote.enabled", value: autoRecallOffOrUnchanged },
+  // Implicit learning (#317): the background decisions, opt-in and off when absent. Off is free; turning it on
+  // needs the permission (it sends the owner's turns to the decision model in the background).
+  { pattern: "memory.implicitLearning.enabled", value: optInOffOrUnchanged },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },
