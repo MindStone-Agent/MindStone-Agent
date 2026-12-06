@@ -117,6 +117,8 @@ function bounded(text: string, max = LEARNING_MESSAGE_MAX_CHARS): string {
 /**
  * The learning decision as typed questions for a decision model (#317 phase 2, decision models). The old
  * structured-output fields map as follows (docs/refactor/MEMORY_STRATEGY.md, "Decision models"):
+ * Version 2: keep, kind, importance and this_conversation_only read the owner's message alone (group `owner`):
+ * the live check showed a reply ("standing rule ... in force from here") flipping the kind to correction.
  * - keep none or not: `keep` (yes/no). The kind: `kind` (a choice of the six).
  * - importance: `importance` (a score of three levels, read as MEMORY_IMPORTANCE_BY_LEVEL).
  * - source_message_ids: `from_owner` (yes/no, asked on its own): the only source a kept memory may have is the
@@ -126,22 +128,24 @@ function bounded(text: string, max = LEARNING_MESSAGE_MAX_CHARS): string {
  */
 export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
   name: "memory_decision",
-  version: 1,
+  version: 2,
   questions: [
     {
       id: "keep",
       type: "noul",
-      instructions: "Does this chat turn between the owner and their assistant hold something worth remembering in later conversations: a lasting fact about the owner, their work, people or world; how the owner likes things done; a choice the owner made; a correction; a lesson for the assistant; or something left open to follow up? Small talk, a one-off request, something that matters only in this chat, and any password, key, token or other secret are not worth remembering.",
+      instructions: "Does this owner message hold something worth remembering in later conversations: a lasting fact about the owner, their work, people or world; how the owner likes things done; a choice the owner made; a correction; a lesson for the assistant; or something left open to follow up? Small talk, a one-off request, something that matters only in this chat, and any password, key, token or other secret are not worth remembering.",
       criteria: { true: "it holds something worth remembering in later conversations", false: "nothing worth remembering: small talk, a one-off request, or something that matters only in this chat" },
-      needs: ["owner_message", "assistant_reply"],
+      needs: ["owner_message"],
+      group: "owner",
       abstainBelow: 0.7,
     },
     {
       id: "kind",
       type: "choice",
-      instructions: "What kind of thing worth remembering does this chat turn hold?",
+      instructions: "What kind of thing worth remembering does this owner message hold?",
       criteria: LEARNED_MEMORY_KINDS.map((kind) => ({ option: kind, description: KIND_GUIDANCE[kind] })),
-      needs: ["owner_message", "assistant_reply"],
+      needs: ["owner_message"],
+      group: "owner",
       abstainBelow: 0.6,
     },
     {
@@ -150,7 +154,17 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
       instructions: "How much would later conversations lose without what the owner's message says?",
       criteria: ["minor: unlikely to matter again", "useful: likely to help in a later conversation", "important: later work should not go without it"],
       needs: ["owner_message"],
+      group: "owner",
       abstainBelow: 0.6,
+    },
+    {
+      id: "this_conversation_only",
+      type: "noul",
+      instructions: "Does the owner give an instruction meant only for the current conversation (for example 'for this whole conversation', 'from now on in this chat'), rather than one lasting across conversations?",
+      criteria: { true: "the owner gives an instruction meant only for the current conversation", false: "no instruction meant only for the current conversation" },
+      needs: ["owner_message"],
+      group: "owner",
+      abstainBelow: 0.7,
     },
     {
       id: "from_owner",
@@ -163,6 +177,9 @@ export const MEMORY_DECISION_DEFINITION: DecisionDefinition = defineDecision({
     },
   ],
 });
+
+/** The kinds a conversation-only instruction can't be kept as: they are instructions, the working note's job. */
+export const LEARNED_INSTRUCTION_KINDS: readonly LearnedMemoryKind[] = ["correction", "lesson", "preference"];
 
 /** A score level as a memory's importance (0 to 1). An uncertain importance is 0.5, PR 1's value for a missing one. */
 export const MEMORY_IMPORTANCE_BY_LEVEL: readonly number[] = [0.2, 0.5, 0.8];
@@ -192,7 +209,9 @@ export type MemoryDecisionOutcome =
   /** An answer the outcome rests on was below its band: nothing is kept (fail closed). */
   | { outcome: "uncertain"; uncertain: string[] }
   /** Only the reply states it: nothing is kept (every kind needs the owner's message). */
-  | { outcome: "not_owner" };
+  | { outcome: "not_owner" }
+  /** An instruction meant only for this conversation, as a correction, lesson or preference: the working note's job. */
+  | { outcome: "conversation_only"; kind: LearnedMemoryKind };
 
 /**
  * The answers as a decision, in code: keep nothing unless `keep` is a certain yes, `from_owner` a certain yes
@@ -212,6 +231,10 @@ export function memoryDecisionFromRun(run: DecisionRun, turn: { ownerMessageId: 
   if (uncertain.length) return { outcome: "uncertain", uncertain };
   if (fromOwner!.value !== true) return { outcome: "not_owner" };
   if (typeof kind!.value !== "string" || !(LEARNED_MEMORY_KINDS as readonly string[]).includes(kind!.value)) return { outcome: "uncertain", uncertain: ["kind"] };
+  // An instruction meant only for this conversation is not kept as a correction, lesson or preference (the working
+  // note keeps it); a fact, decision or open thread from the same message still is. An uncertain answer changes nothing.
+  const conversationOnly = run.answers.this_conversation_only;
+  if (conversationOnly?.certain && conversationOnly.value === true && LEARNED_INSTRUCTION_KINDS.includes(kind!.value as LearnedMemoryKind)) return { outcome: "conversation_only", kind: kind!.value as LearnedMemoryKind };
   return { outcome: "kept", decision: { keep: kind!.value as LearnedMemoryKind, importance, source_message_ids: [turn.ownerMessageId], used_memory_ids: [], helped: null } };
 }
 
@@ -219,8 +242,18 @@ export function memoryDecisionFromRun(run: DecisionRun, turn: { ownerMessageId: 
 /** The most characters a learned memory's text keeps. */
 export const LEARNED_MEMORY_MAX_CHARS = 600;
 
-/** A kept fact is the fact only: a standing instruction for the conversation is the working note's job, not lasting memory's. */
-export const LEARNED_FACT_WRITER_SCOPE = "Record only the lasting fact: leave out any standing instruction or rule for this conversation the message also holds (the working note keeps those).";
+/**
+ * What each kind's note records and leaves out: only the part of the owner's message that is this kind, and never
+ * an instruction meant only for this conversation (the working note keeps those).
+ */
+export const LEARNED_WRITER_SCOPE: Readonly<Record<LearnedMemoryKind, string>> = {
+  fact: "Record only the lasting fact: no instructions or rules for the assistant, and never an instruction meant only for this conversation (the working note keeps those).",
+  preference: "Record only how the owner likes things done across conversations: no facts, and never an instruction meant only for this conversation (the working note keeps those).",
+  decision: "Record only the decision: no facts or instructions it also holds, and never an instruction meant only for this conversation (the working note keeps those).",
+  correction: "Record only the correction and what is right instead: no facts, and never an instruction meant only for this conversation (the working note keeps those).",
+  lesson: "Record only what the assistant should do differently: no facts, and never an instruction meant only for this conversation (the working note keeps those).",
+  open_thread: "Record only what is left open: no facts or instructions, and never an instruction meant only for this conversation (the working note keeps those).",
+};
 
 export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
   return [
@@ -229,7 +262,7 @@ export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
     LEARNED_LESSON_KINDS.includes(kind)
       ? 'Write it in the first person as the assistant ("I should ...").'
       : 'Write it in neutral third person about "the owner".',
-    ...(kind === "fact" ? [LEARNED_FACT_WRITER_SCOPE] : []),
+    LEARNED_WRITER_SCOPE[kind],
     "One to three plain sentences, under 400 characters. Only what the owner's message says; nothing invented.",
     "If the owner's message alone does not state it, answer with exactly NONE.",
     "No passwords, keys, tokens or other secrets. No headings, lists, code, quotes of the whole turn, or front matter.",

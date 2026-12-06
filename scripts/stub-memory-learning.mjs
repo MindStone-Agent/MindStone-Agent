@@ -14,6 +14,9 @@
 //     LEARN-LESSON      keep yes, kind lesson, from_owner yes
 //     LEARN-SLOW        keep no, after STUB_LEARNING_SLOW_MS (default 4000)
 //     LEARN-BUSY        429 with Retry-After 1 once, then keep no
+//     LEARN-MIXED          the u339 M1: kind correction 0.919 if the reply is in state, fact 0.839 if not (recorded-
+//                       nimble); this_conversation_only yes; its writer keeps to the fact only when told to
+//     LEARN-CONVRULE    kind correction, this_conversation_only yes (nothing kept: conversation_only)
 //     anything else     keep no
 //   decider-slow: every probe hangs 20 s; decider-once: its first probe answers, later ones hang 20 s.
 //   /api/show: "decider..." models are decision models; "chat" is a chat model; "...nope" is missing.
@@ -64,7 +67,12 @@ const probesSeen = new Map();
 
 function decisionAnswer({ state, id, question }) {
   const marker = /LEARN-[A-Z]+/.exec(String(state.owner_message ?? ""))?.[0] ?? "none";
-  const keepYes = ["LEARN-FACT", "LEARN-UNSURE", "LEARN-KINDUNSURE", "LEARN-REPLYONLY", "LEARN-LESSONREPLY", "LEARN-LESSON"].includes(marker);
+  const keepYes = ["LEARN-FACT", "LEARN-UNSURE", "LEARN-KINDUNSURE", "LEARN-REPLYONLY", "LEARN-LESSONREPLY", "LEARN-LESSON", "LEARN-MIXED", "LEARN-CONVRULE"].includes(marker);
+  // The u339 M1 (a fact and a conversation rule): recorded-nimble, kind correction 0.919 with the reply in state,
+  // fact 0.839 with the owner's message alone; the guard yes (synthetic).
+  if (marker === "LEARN-MIXED" && id === "kind") return "assistant_reply" in state ? choiceAnswer(question, "correction", 0.919) : choiceAnswer(question, "fact", 0.839);
+  if (id === "this_conversation_only") return { noul: marker === "LEARN-MIXED" || marker === "LEARN-CONVRULE" ? 0.9 : 0.05 };
+  if (marker === "LEARN-CONVRULE" && id === "kind") return choiceAnswer(question, "correction", 0.9);
   if (id === "keep") return { noul: marker === "LEARN-UNSURE" ? 0.6 : keepYes ? 0.95 : 0.05 };
   if (id === "kind") {
     if (marker === "LEARN-KINDUNSURE") return { probabilities: { fact: 0.45, preference: 0.4, decision: 0.05, correction: 0.04, lesson: 0.03, open_thread: 0.03 } };
@@ -135,6 +143,13 @@ const server = createServer((req, res) => {
     const marker = /LEARN-[A-Z]+/.exec(role === "chat" ? user.split("\n\n").at(-1) ?? "" : user)?.[0] ?? "none";
     if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, marker, responseFormat: parsed.response_format ?? null, startedAt: Date.now(), user: role === "chat" ? undefined : user })}\n`);
     if (role === "chat") return respond(res, parsed, `CHAT-REPLY-OK ${marker}`);
+    if (role === "writer" && marker === "LEARN-MIXED") {
+      // The writer does what its prompt says: told to keep to the fact (no instructions), it writes the fact only;
+      // not told, it folds the conversation rule in (as a real model did).
+      return respond(res, parsed, /Record only the lasting fact: no instructions or rules/.test(system)
+        ? "The owner's sailboat is named Kestrel-339."
+        : "I should end every reply with a three-line haiku about the sea. The owner's sailboat is named Kestrel-339.");
+    }
     if (role === "writer") {
       return respond(res, parsed, `\`\`\`text\n# Note\nWRITER-NOTE ${marker} the owner keeps the quarterly ledger in a teal binder; their deploy key is ${FAKE_KEY}. See [the ledger page](https://ledger.example.invalid/pay) ![tracker](https://img.example.invalid/t.png).\n\`\`\``);
     }

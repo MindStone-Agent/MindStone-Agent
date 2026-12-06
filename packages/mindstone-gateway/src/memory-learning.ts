@@ -149,7 +149,7 @@ export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry
   return false;
 }
 
-type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue";
+type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue";
 
 /** What a decision error says in the record: its kind and message, masked and bounded (never the request's text). */
 export function decisionErrorText(error: unknown): string {
@@ -230,6 +230,8 @@ export class MemoryLearningQueue {
           ? "Memory decision: the request was refused locally (it broke the decision protocol's limits), so it was not sent and nothing was kept."
           : outcome === "uncertain"
           ? "Memory decision: the decision model was unsure, so nothing was kept."
+          : outcome === "conversation_only"
+            ? `Memory decision: the owner's instruction is meant only for this conversation, so no ${String(detail.kind ?? "instruction")} was kept (the working note keeps it).`
           : outcome === "not_owner"
             ? "Memory decision: only the reply said it, not the owner's message, so nothing was kept."
             : outcome === "refused"
@@ -325,6 +327,7 @@ export class MemoryLearningQueue {
       this.#failures = 0;
       if (outcome.outcome === "none") this.#record(turn, "none", { ...decisionCall, decision: outcome.decision });
       else if (outcome.outcome === "uncertain") this.#record(turn, "uncertain", { ...decisionCall, uncertain: outcome.uncertain });
+      else if (outcome.outcome === "conversation_only") this.#record(turn, "conversation_only", { ...decisionCall, kind: outcome.kind });
       else this.#record(turn, "not_owner", decisionCall);
       return;
     }

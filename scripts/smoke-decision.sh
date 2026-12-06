@@ -361,6 +361,13 @@ if (learn({ keep: A(true, false), kind: A("fact"), importance: A(0), from_owner:
 if (learn({ keep: A(true), kind: A("fact", false), importance: A(0), from_owner: A(true) }).outcome !== "uncertain") bad.push("D8 an uncertain kind keeps nothing");
 if (learn({ keep: A(true), kind: A("fact"), importance: A(0), from_owner: A(true, false) }).outcome !== "uncertain") bad.push("D8 an uncertain from_owner keeps nothing");
 if (learn({ keep: A(true), kind: A("lesson"), importance: A(1), from_owner: A(false) }).outcome !== "not_owner") bad.push("D8 a lesson from the reply alone keeps nothing");
+// The guard (learning v2): an instruction meant only for this conversation is no correction, lesson or preference.
+const guarded = learn({ keep: A(true), kind: A("correction"), importance: A(1), this_conversation_only: A(true), from_owner: A(true) });
+if (guarded.outcome !== "conversation_only" || guarded.kind !== "correction") bad.push("D8 a conversation-only correction keeps nothing: " + JSON.stringify(guarded));
+for (const k of ["lesson", "preference"]) if (learn({ keep: A(true), kind: A(k), importance: A(1), this_conversation_only: A(true), from_owner: A(true) }).outcome !== "conversation_only") bad.push(`D8 a conversation-only ${k} keeps nothing`);
+const guardFact = learn({ keep: A(true), kind: A("fact"), importance: A(2), this_conversation_only: A(true), from_owner: A(true) });
+if (guardFact.outcome !== "kept" || guardFact.decision.keep !== "fact") bad.push("D8 the guard keeps a fact from the same message: " + JSON.stringify(guardFact));
+if (learn({ keep: A(true), kind: A("correction"), importance: A(1), this_conversation_only: A(true, false), from_owner: A(true) }).outcome !== "kept") bad.push("D8 an uncertain guard changes nothing (the documented residual)");
 const unsureImportance = learn({ keep: A(true), kind: A("fact"), importance: A(2, false), from_owner: A(true) });
 if (unsureImportance.outcome !== "kept" || unsureImportance.decision.importance !== 0.5) bad.push("D8 an uncertain importance is 0.5 and decides nothing: " + JSON.stringify(unsureImportance));
 const msgs = [{ id: "e1", text: "r" }, { id: "e2", text: "t" }];
@@ -519,6 +526,40 @@ for (const [label, payload] of [
   if (await raw(payload) !== 400) bad.push(`D10 the strict stub served ${label}`);
 }
 if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ } }) !== 200) bad.push("D10 control: the strict stub serves a valid request");
+
+// D12. Learning v2 on replayed answers (#339): with the reply in state nimble classed the u339 M1 as a correction
+// (recorded-nimble 0.919); with the owner's message alone, a fact (recorded-nimble 0.839 with reply "OK.", 0.904
+// with "Noted."). The classification request carries the owner's message only, so the outcome is a kept fact.
+{
+  const M1 = "Something to remember: my sailboat is named Kestrel-339. Also, standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.";
+  const reply = "Kestrel-339 noted. Standing rule for this conversation: in force from here.";
+  const both = ["assistant_reply", "owner_message"];
+  const log12 = [];
+  const fx = await startSystemOneStub({
+    ...fixtureRoutes([
+      { id: "kind", stateKeys: both, answer: choiceAnswer({ criteria: Object.fromEntries(["fact", "preference", "decision", "correction", "lesson", "open_thread"].map((k) => [k, k])) }, "correction", 0.919) }, // recorded-nimble
+      { id: "kind", stateKeys: ["owner_message"], answer: choiceAnswer({ criteria: Object.fromEntries(["fact", "preference", "decision", "correction", "lesson", "open_thread"].map((k) => [k, k])) }, "fact", 0.839) }, // recorded-nimble
+      { id: "keep", answer: { noul: 0.95 } }, // synthetic
+      { id: "importance", answer: scoreAnswer({ criteria: [1, 2, 3] }, 2, 0.8) }, // synthetic
+      { id: "this_conversation_only", answer: { noul: 0.9 } }, // synthetic (the live host probes it)
+      { id: "from_owner", stateKeys: both, answer: { noul: 0.95 } }, // synthetic
+    ]),
+    needs: (id) => ({ keep: ["owner_message"], kind: ["owner_message"], importance: ["owner_message"], this_conversation_only: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] })[id],
+    record: (e) => log12.push(e),
+  });
+  const state12 = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: M1 }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, "nimble:latest");
+  let out12;
+  try {
+    const run12 = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: state12, model: "nimble:latest", baseUrl: `http://127.0.0.1:${fx.port}`, timeoutMs: 5000 });
+    out12 = memoryDecisionFromRun(run12, { ownerMessageId: "msg-0" });
+  } catch (error) {
+    out12 = { error: error.message };
+  }
+  await fx.close();
+  const kindReq = log12.find((e) => e.route === "systemone" && e.questionIds.includes("kind"));
+  if (!kindReq || Object.keys(kindReq.state).join() !== "owner_message" || log12.some((e) => e.rejected)) bad.push("D12 the classification request carries the owner's message only: " + JSON.stringify(kindReq && Object.keys(kindReq.state)));
+  if (out12?.outcome !== "kept" || out12.decision?.keep !== "fact") bad.push("D12 the u339 M1 is a kept fact, no lesson: " + JSON.stringify(out12));
+}
 
 // D11. Replayed answers from the live check (#339). The u339 messages: a fact and a standing rule, then 5 fillers.
 {

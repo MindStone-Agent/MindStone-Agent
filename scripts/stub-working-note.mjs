@@ -62,6 +62,7 @@ const markerOf = (text) => /WN-[A-Z]+/.exec(String(text ?? ""))?.[0];
 const quoted = (text) => /From now on|WN-QUOTED/.test(String(text ?? ""));
 
 function noteAnswer({ state, id, question }) {
+  if (id === "this_conversation_only") return { noul: /standing rule for this whole conversation/.test(String(state.owner_message ?? "")) ? 0.9 : 0.05 };
   if (["keep", "kind", "importance", "from_owner"].includes(id)) {
     const mixed = /WN-MIXED/.test(String(state.owner_message ?? ""));
     return id === "keep" || id === "from_owner" ? { noul: mixed ? 0.95 : 0.05 } : question.type === "choice" ? choiceAnswer(question, "fact") : scoreAnswer(question, mixed ? 2 : 0);
@@ -98,7 +99,7 @@ const decisionOptions = {
   },
   record: (entry) => {
     if (!RECORD) return;
-    const learning = (entry.questionIds ?? []).some((id) => ["keep", "from_owner"].includes(id));
+    const learning = (entry.questionIds ?? []).some((id) => ["keep", "from_owner", "this_conversation_only"].includes(id));
     const role = entry.route === "systemone" ? (entry.state?.probe === true ? "probe" : learning ? "learning" : "decision") : entry.route;
     appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, user: entry.state ? JSON.stringify(entry.state) : "", questionIds: entry.questionIds, ...(entry.rejected ? { rejected: entry.rejected } : {}), startedAt: Date.now() })}\n`);
   },
@@ -139,7 +140,7 @@ const server = createServer((req, res) => {
     // it writes that part only; not told, it folds the rule into the fact line (as a real model did), so a missing
     // scope instruction shows up as a line that holds both.
     if (role === "learning" && /WN-MIXED/.test(user)) {
-      return respond(res, parsed, /leave out any standing instruction or rule for this conversation/.test(system)
+      return respond(res, parsed, /Record only the lasting fact: no instructions or rules/.test(system)
         ? "The owner's sailboat is named Kestrel-339."
         : "The owner's sailboat is named Kestrel-339, and the owner requires every reply to end with a haiku about the sea.");
     }
