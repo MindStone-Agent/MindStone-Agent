@@ -100,6 +100,8 @@
     "smoke:memory-index": "./scripts/smoke-memory-index.sh",
     "smoke:memory-learning": "./scripts/smoke-memory-learning.sh",
     "smoke:working-note": "./scripts/smoke-working-note.sh",
+    "smoke:agent-saves": "./scripts/smoke-agent-saves.sh",
+    "smoke:agent-saves-mutation": "./scripts/smoke-agent-saves-mutation.sh",
     "smoke:usage": "./scripts/smoke-usage.sh",
     "smoke:embedding-memory": "./scripts/smoke-embedding-memory.sh",
     "smoke:scri-recall": "./scripts/smoke-scri-recall.sh",

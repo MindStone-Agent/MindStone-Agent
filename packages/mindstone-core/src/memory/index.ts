@@ -11,4 +11,5 @@ export * from "./search-tool.js";
 export * from "./record-date.js";
 export * from "./learning.js";
 export * from "./working-note.js";
+export * from "./agent-saves.js";
 export { redactSecrets, REDACTED_SECRET, findSecretSpans } from "./redact.js";

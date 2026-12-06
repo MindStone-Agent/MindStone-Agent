@@ -327,6 +327,8 @@ This is the current functional backlog for making MindStone-Agent feel like Mind
 - [ ] Polish sliding-window config UX and diagnostics.
 - [x] Real decision models for the learning decision and the working note (#317 phase 2): typed Definitions over Ollama's `/v1/systemone` (tev1, nimble), refusals, "not calibrated" everywhere, tev1 as the setup default (`npm run smoke:decision`).
   - **Note:** A decision model is only "on" when its provider is an Ollama entry in Pi's models.json (id or name says Ollama), so unit configs need `routing.pi.agentDir` pointing at a dir with such an entry; smokes register their stub provider with `name: "Ollama stub"`. Stubs answer `/v1/systemone`, `/api/show` and `/api/tags` through `scripts/stub-systemone.mjs`; the gateway probes a model once before its first decision, so expect one `probe` request per model.
+- [x] The agent saves what it's told (#342 PR B, #317 PR B): `memory_save` and `working_note_add` on the owner's own trusted turn, their when-to-use lines and the memory proposal path in the tools statement (#345's mechanism), gates in code (`npm run smoke:agent-saves`, `npm run smoke:agent-saves-mutation`, eval set `scripts/eval-sets/agent-saves.json` in #345's format, stub self-check only, not yet run live).
+  - **Note:** The saved text IS the owner's verbatim quote (the model never writes it), which is what makes the injection guard real; Pi validates tool args against the schema before `execute`, so anything that must be audited (the kind) is checked in code, not by `enum`. Mutation builds need `tsc -b --force`: rsync restores sources with their old mtime and an incremental build keeps the previous mutant's output.
 
 ### Sessions and transcripts
 

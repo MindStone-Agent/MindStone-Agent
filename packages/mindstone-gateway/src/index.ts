@@ -33,6 +33,7 @@ import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
+import { agentSaveToolsForTurn } from "./agent-saves.js";
 import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
 import { WorkingNoteMaintainer } from "./working-note.js";
 import { DecisionModelGate } from "./decision-model.js";
@@ -2808,6 +2809,23 @@ async function runConfiguredRouteUncounted(input: {
     const turnTools = [
       ...(delegateTool ? [delegateTool] : []),
       ...memoryToolsForTurn({ config: input.config, audience: input.audience, scope: input.scope, agentId: input.agentId }),
+      // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
+      ...agentSaveToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        entries,
+        rewindRequested: rewindRequest !== undefined,
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        indexWritten: (config) => indexMemoryNow(config),
+      }),
     ];
     const { route, streamEvents } = await runGatewayRunner({
       runner,
