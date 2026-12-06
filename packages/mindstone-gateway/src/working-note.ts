@@ -4,11 +4,14 @@
  *
  * - Which messages: only owner messages the caller recorded as pending, and the caller records only a
  *   turn that passes PR 1's gate (memoryLearningEligible, learningSourceAllowed, not
- *   learningTurnHasOutsideText, not rewound). The maintainer never sees an assistant reply or a tool's
- *   output.
- * - When: off the reply path, after the turn that made an update due (workingNoteUpdateDue: an unread
- *   owner message just left the sliding window, or 6 owner turns with no such event). One update at a
- *   time; a conversation already waiting is not queued twice.
+ *   learningTurnHasOutsideText). An edited or regenerated message is read too (PR 1's learning skips it);
+ *   the messages it took back leave the queue and are remembered as `retracted`. The maintainer never
+ *   sees an assistant reply or a tool's output.
+ * - When: off the reply path, after the turn that made an update due (workingNoteUpdateDue: 6 trusted
+ *   owner messages wait unread, or an unread one left the context window this turn), in every context
+ *   policy. One update at a time; a conversation already waiting is not queued twice; nothing is queued
+ *   during a pause. Each update checks the live config first: a note or learning turned off since makes
+ *   no call.
  * - The decision: one structured call to `routing.backgroundDecisionModel` (core's
  *   WORKING_NOTE_OPS_SCHEMA), parsed by parseWorkingNoteOps. The writer (`routing.backgroundWriterModel`,
  *   else the turn's chat model, else the decision model) writes one line per added item from the cited
@@ -69,6 +72,8 @@ export type WorkingNoteDeps = {
   /** The conversation's transcript, to read the pending owner messages' text. */
   readEntries: (sessionKey: string) => TranscriptEntry[];
   paths?: () => MindStoneRuntimePaths | undefined;
+  /** The config as it is when the update runs (the gateway's loader); absent: the job's. */
+  liveConfig?: () => MindStoneConfig | undefined;
   now?: () => number;
 };
 
@@ -131,7 +136,11 @@ export class WorkingNoteMaintainer {
       .then(async () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         this.#queued.delete(job.sessionKey);
-        await this.#update(job, settings.decisionModel!, settings.writerModel);
+        // Settings as they are now, not when the turn queued this: turned off since means no call.
+        const config = this.#deps.liveConfig ? this.#deps.liveConfig() : job.config;
+        const live = workingNoteSettings(config);
+        if (!live.on || !live.decisionModel) return;
+        await this.#update({ ...job, config }, live.decisionModel, live.writerModel);
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the working note update failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -268,11 +277,36 @@ export class WorkingNoteMaintainer {
     }
     this.#failures = 0;
     let report: ReturnType<typeof applyWorkingNoteUpdate>["report"];
+    let rulesRefusedLate = 0;
     let itemIds: string[];
     try {
-      // Read again: a turn may have recorded another pending message while the models answered.
+      // Read again: a turn may have recorded another pending message while the models answered, or an edit may
+      // have taken back a message this update read. A source taken back since (in `retracted`, or no longer
+      // waiting) is dropped, an addition left with no source is dropped, and either is a repair: no rule from
+      // this answer.
       const fresh = readWorkingNote(job.sessionKey, paths);
-      const applied = applyWorkingNoteUpdate(fresh, { additions, close: parsed.ops.close, readEntryIds: readIds, now: new Date(this.#now()) });
+      const gone = new Set([...(fresh.retracted ?? []), ...readIds.filter((id) => !fresh.pending.includes(id))]);
+      let goneSources = 0;
+      let goneAdds = 0;
+      const kept: WorkingNoteAddition[] = [];
+      for (const addition of additions) {
+        const sources = addition.source_entry_ids.filter((id) => !gone.has(id));
+        goneSources += addition.source_entry_ids.length - sources.length;
+        if (sources.length === 0) {
+          goneAdds += 1;
+          continue;
+        }
+        kept.push({ ...addition, source_entry_ids: sources });
+      }
+      if (goneSources) {
+        const repairs = [...((decisionCall.repairs as string[] | undefined) ?? []), `dropped ${goneSources} source id(s) taken back while the models answered${goneAdds ? `, and ${goneAdds} add(s) left with none` : ""}`];
+        rulesRefusedLate = kept.filter((addition) => addition.class === "rule").length;
+        if (rulesRefusedLate) repairs.push(`refused ${rulesRefusedLate} rule(s): a rule is added only from an answer that needed no repair`);
+        decisionCall.repairs = repairs;
+        console.warn(`[mindstone] the working note's update dropped ${goneSources} source id(s) taken back while the models answered`);
+      }
+      const applyAdditions = goneSources ? kept.filter((addition) => addition.class !== "rule") : kept;
+      const applied = applyWorkingNoteUpdate(fresh, { additions: applyAdditions, close: parsed.ops.close, readEntryIds: readIds, now: new Date(this.#now()) });
       writeWorkingNote(applied.state, paths);
       report = applied.report;
       itemIds = applied.state.items.map((item) => item.id);
@@ -287,7 +321,7 @@ export class WorkingNoteMaintainer {
     this.#record(job, changed ? "updated" : "unchanged", {
       ...decisionCall,
       writers,
-      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused },
+      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused + rulesRefusedLate },
       itemIds,
       sliceEntryIds: readIds,
       models: { decision: answer.model, writer: writers.length ? writers[0]!.model : undefined },

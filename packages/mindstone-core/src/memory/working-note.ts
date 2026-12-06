@@ -44,12 +44,13 @@ export const WORKING_NOTE_TURNS_PER_UPDATE = 6;
 export const WORKING_NOTE_SLICE_MAX = 12;
 export const WORKING_NOTE_MESSAGE_MAX_CHARS = 2000;
 /**
- * Waiting owner messages are never dropped silently. At WORKING_NOTE_PENDING_MAX an update is due at once
- * (already true from WORKING_NOTE_TURNS_PER_UPDATE on). Only past WORKING_NOTE_PENDING_CEILING (a long
- * backoff) are the oldest dropped, and the count is kept as `droppedUnread` for the next update's event.
+ * Waiting owner messages are never dropped silently (an update is due from WORKING_NOTE_TURNS_PER_UPDATE on).
+ * Only past WORKING_NOTE_PENDING_CEILING (a long backoff) are the oldest dropped, and the count is kept as
+ * `droppedUnread` for the next update's event.
  */
-export const WORKING_NOTE_PENDING_MAX = 48;
 export const WORKING_NOTE_PENDING_CEILING = 200;
+/** How many taken-back entry ids the note remembers (the newest). */
+export const WORKING_NOTE_RETRACTED_MAX = 500;
 /** The most items one update adds (each costs one writer call), and closes. */
 export const WORKING_NOTE_ADD_MAX = 4;
 export const WORKING_NOTE_CLOSE_MAX = WORKING_NOTE_MAX_ITEMS;
@@ -98,6 +99,11 @@ export type WorkingNoteState = {
   pending: string[];
   /** Unread owner messages dropped past WORKING_NOTE_PENDING_CEILING since the last update's event. */
   droppedUnread?: number;
+  /**
+   * Owner message ids that edits and regenerates took back, the newest WORKING_NOTE_RETRACTED_MAX. An update
+   * that read one before it was taken back never cites it, and a later rewind never matches it again.
+   */
+  retracted?: string[];
   updatedAt?: string;
 };
 
@@ -138,35 +144,64 @@ export function liveWorkingNoteItems<T extends Pick<WorkingNoteItem, "expires">>
   });
 }
 
+type NoteFileRead = { kind: "missing" } | { kind: "ok"; state: WorkingNoteState } | { kind: "corrupt" };
+
 /**
- * The conversation's note; an empty one when there is none. A file that doesn't parse is moved aside as
- * `<name>.corrupt-<time>` (kept for a look, logged) and a fresh note starts.
+ * Reads the note file without changing anything. `corrupt`: it doesn't parse as an object, or holds no
+ * session key (missing, empty or not a string). Throws for a file under another conversation's non-empty key
+ * (a hash collision, a copied file), or a path that isn't a plain file.
  */
-export function readWorkingNote(sessionKey: string, paths?: MindStoneRuntimePaths): WorkingNoteState {
-  const file = workingNoteFile(sessionKey, paths);
-  if (!existsSync(file)) return emptyWorkingNote(sessionKey);
+function readNoteFile(sessionKey: string, file: string): NoteFileRead {
+  if (!existsSync(file)) return { kind: "missing" };
   if (!lstatSync(file).isFile()) throw new Error("the working note is not a plain file");
   let raw: Partial<WorkingNoteState>;
   try {
     const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a JSON object");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "corrupt" };
     raw = parsed as Partial<WorkingNoteState>;
   } catch {
+    return { kind: "corrupt" };
+  }
+  if (typeof raw.sessionKey !== "string" || raw.sessionKey === "") return { kind: "corrupt" };
+  if (raw.sessionKey !== sessionKey) throw new Error("the working note file belongs to another conversation");
+  const strings = (value: unknown) => (Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []);
+  const retracted = strings(raw.retracted).slice(-WORKING_NOTE_RETRACTED_MAX);
+  return {
+    kind: "ok",
+    state: {
+      version: 1,
+      sessionKey,
+      items: Array.isArray(raw.items) ? raw.items.filter(isItem) : [],
+      pending: strings(raw.pending),
+      ...(typeof raw.droppedUnread === "number" && raw.droppedUnread > 0 ? { droppedUnread: Math.floor(raw.droppedUnread) } : {}),
+      ...(retracted.length ? { retracted } : {}),
+      ...(typeof raw.updatedAt === "string" ? { updatedAt: raw.updatedAt } : {}),
+    },
+  };
+}
+
+/**
+ * The conversation's note, for the turn and maintainer paths; an empty one when there is none. A corrupt
+ * file (see readNoteFile) is moved aside as `<name>.corrupt-<time>` (kept for a look, logged) and a fresh
+ * note starts.
+ */
+export function readWorkingNote(sessionKey: string, paths?: MindStoneRuntimePaths): WorkingNoteState {
+  const file = workingNoteFile(sessionKey, paths);
+  const read = readNoteFile(sessionKey, file);
+  if (read.kind === "ok") return read.state;
+  if (read.kind === "corrupt") {
     const aside = `${file}.corrupt-${new Date().toISOString().replace(/[-:.]/g, "")}`;
     renameSync(file, aside);
-    console.warn(`[mindstone] a working note file did not parse; it was moved aside to ${aside} and a fresh note started`);
-    return emptyWorkingNote(sessionKey);
+    console.warn(`[mindstone] a working note file did not parse or named no conversation; it was moved aside to ${aside} and a fresh note started`);
   }
-  // A file under another conversation's name (a hash collision, a copied file) is not this one's.
-  if (raw.sessionKey !== sessionKey) throw new Error("the working note file belongs to another conversation");
-  return {
-    version: 1,
-    sessionKey,
-    items: Array.isArray(raw.items) ? raw.items.filter(isItem) : [],
-    pending: Array.isArray(raw.pending) ? raw.pending.filter((id): id is string => typeof id === "string") : [],
-    ...(typeof raw.droppedUnread === "number" && raw.droppedUnread > 0 ? { droppedUnread: Math.floor(raw.droppedUnread) } : {}),
-    ...(typeof raw.updatedAt === "string" ? { updatedAt: raw.updatedAt } : {}),
-  };
+  return emptyWorkingNote(sessionKey);
+}
+
+/** The note for a reader that must change nothing (the admin API): a corrupt file is reported, not moved. */
+export function peekWorkingNote(sessionKey: string, paths?: MindStoneRuntimePaths): { exists: boolean; corrupt: boolean; state: WorkingNoteState } {
+  const read = readNoteFile(sessionKey, workingNoteFile(sessionKey, paths));
+  if (read.kind === "ok") return { exists: true, corrupt: false, state: read.state };
+  return { exists: read.kind === "corrupt", corrupt: read.kind === "corrupt", state: emptyWorkingNote(sessionKey) };
 }
 
 /** Written whole then renamed into place, 0600 in a 0700 folder. */
@@ -199,7 +234,7 @@ export function addWorkingNotePending(sessionKey: string, entryId: string, paths
 /**
  * Whether an update is due after a turn, in every context policy: an unread owner message left the window
  * this turn (the turn's `context_window_pruned` record names it), or WORKING_NOTE_TURNS_PER_UPDATE trusted
- * owner messages wait unread (so from WORKING_NOTE_PENDING_MAX on it is due too).
+ * owner messages wait unread.
  */
 export function workingNoteUpdateDue(input: { pending: readonly string[]; prunedEntryIds?: readonly string[] }): boolean {
   if (input.pending.length === 0) return false;
@@ -209,20 +244,41 @@ export function workingNoteUpdateDue(input: { pending: readonly string[]; pruned
 }
 
 /**
- * An edit or a regenerate took owner messages back: they leave the queue, and an item whose sources were
- * all taken back closes ("replaced"). Writes only when something changed.
+ * An edit or a regenerate took owner messages back.
+ * - `retracted`: they leave the queue, an item whose sources were all taken back closes ("replaced"), and
+ *   their ids are remembered in `retracted` (the newest WORKING_NOTE_RETRACTED_MAX).
+ * - `moved` (a regenerate: the taken-back message is the same text as the new one): items cite the new
+ *   entry instead, and it takes the old one's place in the queue; the old id is not retracted.
+ * Writes only when something changed.
  */
-export function retractWorkingNoteSources(sessionKey: string, droppedEntryIds: readonly string[], paths?: MindStoneRuntimePaths, now: Date = new Date()): { state: WorkingNoteState; removedPending: number; closed: Array<{ item_id: string; why: "replaced" }> } {
+export function retractWorkingNoteSources(
+  sessionKey: string,
+  change: { retracted: readonly string[]; moved?: { from: readonly string[]; to: string } },
+  paths?: MindStoneRuntimePaths,
+  now: Date = new Date(),
+): { state: WorkingNoteState; removedPending: number; movedSources: number; closed: Array<{ item_id: string; why: "replaced" }> } {
   const state = readWorkingNote(sessionKey, paths);
-  const dropped = new Set(droppedEntryIds);
-  const pending = state.pending.filter((id) => !dropped.has(id));
-  const closed = state.items.filter((item) => item.source_entry_ids.every((id) => dropped.has(id))).map((item) => ({ item_id: item.id, why: "replaced" as const }));
-  const removedPending = state.pending.length - pending.length;
-  if (!removedPending && !closed.length) return { state, removedPending, closed };
+  const dropped = new Set(change.retracted);
+  const from = new Set(change.moved?.from ?? []);
+  const to = change.moved?.to;
+  let movedSources = 0;
+  const swap = (ids: readonly string[]) => {
+    if (!to || !ids.some((id) => from.has(id))) return [...ids];
+    movedSources += 1;
+    return [...new Set(ids.map((id) => (from.has(id) ? to : id)))];
+  };
+  const pendingMoved = swap(state.pending);
+  const pending = pendingMoved.filter((id) => !dropped.has(id));
+  const removedPending = state.pending.filter((id) => dropped.has(id)).length;
+  const items = state.items.map((item) => ({ ...item, source_entry_ids: swap(item.source_entry_ids) }));
+  const closed = items.filter((item) => item.source_entry_ids.every((id) => dropped.has(id))).map((item) => ({ item_id: item.id, why: "replaced" as const }));
+  const retractedNew = change.retracted.filter((id) => !(state.retracted ?? []).includes(id));
+  if (!removedPending && !closed.length && !movedSources && !retractedNew.length) return { state, removedPending, movedSources, closed };
   const closedIds = new Set(closed.map((c) => c.item_id));
-  const next: WorkingNoteState = { ...state, pending, items: state.items.filter((item) => !closedIds.has(item.id)), updatedAt: now.toISOString() };
+  const retracted = [...(state.retracted ?? []), ...retractedNew].slice(-WORKING_NOTE_RETRACTED_MAX);
+  const next: WorkingNoteState = { ...state, pending, items: items.filter((item) => !closedIds.has(item.id)), ...(retracted.length ? { retracted } : {}), updatedAt: now.toISOString() };
   writeWorkingNote(next, paths);
-  return { state: next, removedPending, closed };
+  return { state: next, removedPending, movedSources, closed };
 }
 
 // --- The decision.
@@ -579,7 +635,7 @@ export function applyWorkingNoteUpdate(state: WorkingNoteState, update: { additi
   report.added = report.added.filter((added) => !report.aged.includes(added.item_id));
   const read = new Set(update.readEntryIds);
   return {
-    state: { version: 1, sessionKey: state.sessionKey, items, pending: state.pending.filter((id) => !read.has(id)), updatedAt: now.toISOString() },
+    state: { version: 1, sessionKey: state.sessionKey, items, pending: state.pending.filter((id) => !read.has(id)), ...(state.retracted?.length ? { retracted: state.retracted } : {}), updatedAt: now.toISOString() },
     report,
   };
 }

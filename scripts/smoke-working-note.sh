@@ -70,10 +70,12 @@ import path from "node:path";
 import {
   parseWorkingNoteOps, applyWorkingNoteUpdate, renderWorkingNote, emptyWorkingNote, workingNoteUpdateDue, workingNoteSettings,
   readWorkingNote, writeWorkingNote, addWorkingNotePending, workingNoteFile, cleanWorkingNoteLine, runtimePathsFromEnv,
-  retractWorkingNoteSources, workingNoteDecisionPrompt, WORKING_NOTE_DECISION_SYSTEM_PROMPT, WORKING_NOTE_PENDING_CEILING,
+  retractWorkingNoteSources, peekWorkingNote, workingNoteDecisionPrompt, WORKING_NOTE_DECISION_SYSTEM_PROMPT, WORKING_NOTE_PENDING_CEILING,
   WORKING_NOTE_MAX_ITEMS, WORKING_NOTE_MAX_CHARS, WORKING_NOTE_EXPIRY_MS, WORKING_NOTE_ITEM_MAX_CHARS,
 } from "./packages/mindstone-core/dist/index.js";
 import { WorkingNoteMaintainer } from "./packages/mindstone-gateway/dist/working-note.js";
+import { takenBackEntryIds, workingNoteRewindChange } from "./packages/mindstone-gateway/dist/working-note-rewind.js";
+import { conversationTextHash } from "./packages/mindstone-gateway/dist/console-conversation-path.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
 const bad = [];
 const tmp = (label) => fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), `mswn-${label}-`));
@@ -187,7 +189,6 @@ if (!workingNoteUpdateDue({ pending: ["u2", "u3"], prunedEntryIds: ["u1", "a1", 
 if (workingNoteUpdateDue({ pending: [], prunedEntryIds: ["u1"] })) bad.push("U3 nothing pending, yet due");
 if (workingNoteUpdateDue({ pending: ["1", "2", "3", "4", "5"] })) bad.push("U3 5 unread with nothing pruned, yet due");
 if (!workingNoteUpdateDue({ pending: ["1", "2", "3", "4", "5", "6"] })) bad.push("U3 6 unread with nothing pruned, yet not due");
-if (!workingNoteUpdateDue({ pending: Array.from({ length: 48 }, (_, i) => `p${i}`), prunedEntryIds: [] })) bad.push("U3 48 unread, yet not due");
 // No silent drop: unread ids stay up to the ceiling; past it the oldest go, counted, and the next update reports it.
 {
   const root = tmp("u3");
@@ -222,6 +223,116 @@ if (!workingNoteUpdateDue({ pending: Array.from({ length: 48 }, (_, i) => `p${i}
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+// U8. Round 2. A dead branch: the same text on two branches; the matcher skips ids an earlier rewind took back.
+{
+  const h = (t) => conversationTextHash(t);
+  const e = (id, role, text) => ({ id, role, text, sessionKey: "s8" });
+  const base = [e("e1", "user", "yes, ship it"), e("a1", "assistant", "ok"), e("e2", "user", "yes, ship it"), e("a2", "assistant", "ok")];
+  // e2 edited to "zz" (e3): e2 is taken back.
+  const step1 = [...base, e("e3", "user", "zz")];
+  const first = takenBackEntryIds(step1, step1.at(-1), [h("yes, ship it")], []);
+  if (first.join() !== "e2") bad.push("U8 the first edit should take back e2: " + first.join());
+  // Then e1 is edited (e4): the path held e1 and e3. e2 is already retracted, so e1 matches, not e2.
+  const step2 = [...step1, e("a3", "assistant", "ok"), e("e4", "user", "no, hold it")];
+  const second = takenBackEntryIds(step2, step2.at(-1), [h("yes, ship it"), h("zz")], ["e2"]);
+  if ([...second].sort().join() !== "e1,e3") bad.push("U8 the second edit should take back e1 and e3, not e2: " + second.join());
+  // N-d: a regenerate (the same text sent again) moves citations and the queue place; nothing is retracted.
+  const regen = [e("r1", "user", "WN-RULE always reply in haiku"), e("ra", "assistant", "ok"), e("r2", "user", "WN-RULE always reply in haiku")];
+  const change = workingNoteRewindChange(regen, regen.at(-1), { userHashes: [h("WN-RULE always reply in haiku")] }, []);
+  if (change.retracted.length || change.moved?.from.join() !== "r1" || change.moved?.to !== "r2") bad.push("U8 a regenerate should move r1 to r2: " + JSON.stringify(change));
+  const root = tmp("u8");
+  const paths = pathsAt(root);
+  const item = { id: "wn-r", class: "rule", text: "haiku", source_entry_ids: ["r1"], answer: { class: "rule", importance: 0.9 }, models: { decision: "d", writer: "w" }, created: new Date().toISOString(), expires: "2099-01-01T00:00:00.000Z" };
+  writeWorkingNote({ version: 1, sessionKey: "s8", pending: ["r0", "r1"], items: [item] }, paths);
+  const moved = retractWorkingNoteSources("s8", change, paths);
+  const st8 = readWorkingNote("s8", paths);
+  if (moved.closed.length || st8.items[0]?.source_entry_ids.join() !== "r2" || st8.pending.join() !== "r0,r2" || (st8.retracted ?? []).includes("r1")) bad.push("U8 after a regenerate the item should cite r2, the queue hold r2 in r1's place, and r1 not be retracted: " + JSON.stringify(st8));
+  // An edit retracts and remembers the ids, bounded to the newest 500.
+  retractWorkingNoteSources("s8", { retracted: Array.from({ length: 510 }, (_, i) => `x${i}`) }, paths);
+  const st8b = readWorkingNote("s8", paths);
+  if (st8b.retracted?.length !== 500 || st8b.retracted[0] !== "x10" || st8b.retracted.at(-1) !== "x509") bad.push("U8 retracted should keep the newest 500: " + st8b.retracted?.length);
+  // N-c: a file with no session key is moved aside; one with another non-empty key is refused.
+  const f8 = workingNoteFile("s8c", paths);
+  fs.writeFileSync(f8, JSON.stringify({ version: 1, items: [], pending: [] }));
+  // N-b: the read-only peek reports it and moves nothing.
+  let peek;
+  try { peek = peekWorkingNote("s8c", paths); } catch (error) { peek = { threw: error.message }; }
+  if (!peek.corrupt || !fs.existsSync(f8)) bad.push("U8 peek should report a corrupt file and leave it: " + JSON.stringify(peek));
+  let fresh8;
+  try { fresh8 = readWorkingNote("s8c", paths); } catch (error) { fresh8 = { threw: error.message, items: [] }; }
+  if (fresh8.threw || fs.existsSync(f8) || fresh8.items.length || !fs.readdirSync(path.dirname(f8)).some((n) => n.startsWith(path.basename(f8) + ".corrupt-"))) bad.push("U8 a file with no session key should be moved aside");
+  fs.rmSync(f8, { force: true });
+  fs.writeFileSync(f8, JSON.stringify({ version: 1, sessionKey: "", items: [], pending: [] }));
+  try { readWorkingNote("s8c", paths); } catch { /* reported below */ }
+  if (fs.existsSync(f8)) bad.push("U8 a file with an empty session key should be moved aside");
+  fs.writeFileSync(f8, JSON.stringify({ version: 1, sessionKey: "someone-else", items: [], pending: [] }));
+  let refused8 = false;
+  try { readWorkingNote("s8c", paths); } catch { refused8 = true; }
+  if (!refused8 || !fs.existsSync(f8)) bad.push("U8 a file with another conversation's key should be refused and left");
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// U9. S2-1: an edit takes back a message while its update waits on the model; the update cites it nowhere.
+{
+  const root = tmp("u9");
+  const paths = pathsAt(root);
+  const sessionKey = "s9";
+  const entries = [{ id: "u1", role: "user", sessionKey, text: "WN-RULE always answer in French" }, { id: "u2", role: "user", sessionKey, text: "WN-FACT the venue is Room 4" }];
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let decisionStarted = false;
+  const events9 = [];
+  const m9 = new WorkingNoteMaintainer({
+    call: async (req) => {
+      if (req.jsonSchema) {
+        decisionStarted = true;
+        await held;
+        return { text: JSON.stringify({ add: [{ class: "rule", source_entry_ids: ["u1", "u2"], importance: 0.9 }, { class: "fact", source_entry_ids: ["u1", "u2"], importance: 0.3 }, { class: "task", source_entry_ids: ["u1"], importance: 0.5 }], close: [] }), model: req.model, structured: true };
+      }
+      return { text: `A line for ${/records (a standing rule|a decision|an open task|a fact)/.exec(req.system)?.[1]}`, model: req.model };
+    },
+    appendEvent: (ev) => events9.push(ev.metadata),
+    readEntries: () => entries,
+    paths: () => paths,
+  });
+  for (const id of ["u1", "u2"]) addWorkingNotePending(sessionKey, id, paths);
+  m9.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d" } }, sessionKey, agentId: "default", runId: "r9" });
+  for (let i = 0; i < 100 && !decisionStarted; i += 1) await new Promise((r) => setTimeout(r, 10));
+  if (!decisionStarted) bad.push("U9 control: the decision call never started");
+  retractWorkingNoteSources(sessionKey, { retracted: ["u1"] }, paths);
+  release();
+  await m9.idle();
+  const st9 = readWorkingNote(sessionKey, paths);
+  if (st9.items.some((i) => i.source_entry_ids.includes("u1")) || st9.items.some((i) => i.class === "rule")) bad.push("U9 an item cites the retracted message, or a rule came of that answer: " + JSON.stringify(st9.items));
+  if (!st9.items.some((i) => i.class === "fact" && i.source_entry_ids.join() === "u2")) bad.push("U9 control: the fact should stay, citing u2 only: " + JSON.stringify(st9.items));
+  const ev9 = events9.at(-1);
+  if (st9.items.some((i) => i.class === "task")) bad.push("U9 the task citing only the retracted message should be dropped: " + JSON.stringify(st9.items));
+  if (!(ev9?.repairs ?? []).some((r) => /taken back while the models answered/.test(r)) || !(ev9?.ops?.rulesRefused >= 1)) bad.push("U9 the event should name the repair and the refused rule: " + JSON.stringify(ev9));
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// U10. N-e: the update checks the live config; turned off since the turn queued it, it makes no call.
+{
+  const root = tmp("u10");
+  const paths = pathsAt(root);
+  let live = { routing: { backgroundDecisionModel: "stub/d" }, memory: { learning: { enabled: false } } };
+  const calls10 = [];
+  const m10 = new WorkingNoteMaintainer({
+    call: async (req) => { calls10.push(req); return { text: JSON.stringify({ add: [], close: [] }), model: req.model, structured: true }; },
+    appendEvent: () => {}, readEntries: () => [{ id: "u1", role: "user", sessionKey: "s10", text: "hi" }], paths: () => paths, liveConfig: () => live,
+  });
+  addWorkingNotePending("s10", "u1", paths);
+  const job10 = { config: { routing: { backgroundDecisionModel: "stub/d" } }, sessionKey: "s10", agentId: "default", runId: "r" };
+  m10.enqueue(job10); await m10.idle();
+  live = { routing: { backgroundDecisionModel: "stub/d" }, memory: { workingNote: { enabled: false } } };
+  m10.enqueue(job10); await m10.idle();
+  if (calls10.length) bad.push("U10 an update ran although learning or the note was off in the live config");
+  live = { routing: { backgroundDecisionModel: "stub/d" } };
+  m10.enqueue(job10); await m10.idle();
+  if (calls10.length !== 1) bad.push("U10 control: with the live config on, the update should call once: " + calls10.length);
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
 // U7. S2 edits: taken-back messages leave the queue; an item made only from them closes as replaced.
 {
   const root = tmp("u7");
@@ -231,8 +342,9 @@ if (!workingNoteUpdateDue({ pending: Array.from({ length: 48 }, (_, i) => `p${i}
     { id: "wn-a", class: "rule", text: "French", source_entry_ids: ["u2"], answer: { class: "rule", importance: 0.9 }, models: { decision: "d", writer: "w" }, created: now7.toISOString(), expires: "2099-01-01T00:00:00.000Z" },
     { id: "wn-b", class: "fact", text: "mixed", source_entry_ids: ["u2", "u0"], answer: { class: "fact", importance: 0.3 }, models: { decision: "d", writer: "w" }, created: now7.toISOString(), expires: "2099-01-01T00:00:00.000Z" },
   ] }, paths);
-  const r7 = retractWorkingNoteSources("s7", ["u2", "u3"], paths);
+  const r7 = retractWorkingNoteSources("s7", { retracted: ["u2", "u3"] }, paths);
   const st7 = readWorkingNote("s7", paths);
+  if (!(st7.retracted ?? []).includes("u2") || !(st7.retracted ?? []).includes("u3")) bad.push("U7 the taken-back ids should be remembered as retracted: " + JSON.stringify(st7.retracted));
   if (r7.removedPending !== 2 || st7.pending.join() !== "u1" || r7.closed.length !== 1 || r7.closed[0].item_id !== "wn-a" || r7.closed[0].why !== "replaced" || st7.items.map((i) => i.id).join() !== "wn-b") bad.push("U7 retract: " + JSON.stringify({ r7: { removedPending: r7.removedPending, closed: r7.closed }, st7 }));
   fs.rmSync(root, { recursive: true, force: true });
 }
@@ -548,6 +660,12 @@ if (note.status !== 200 || note.body.sessionKey !== sessionA || note.body.items?
 if ((await getNote(sessionA, { ...admin, "x-mindstone-user-role": "user" })).status !== 403) bad.push("G5 a non-admin read the working note");
 if ((await getNote(sessionA, auth)).status === 200) bad.push("G5 the service token alone read the working note");
 for (const key of ["", "a\nb", "x".repeat(600)]) if ((await getNote(key)).status !== 400) bad.push(`G5 the session key ${JSON.stringify(key.slice(0, 10))} was not refused`);
+// N-b: the admin read changes nothing: a corrupt file is reported and left where it is.
+const corruptKey = "agent:console:console:smoke-admin:corrupt-x";
+fs.mkdirSync(path.dirname(workingNoteFile(corruptKey, paths)), { recursive: true });
+fs.writeFileSync(workingNoteFile(corruptKey, paths), "{ broken");
+const corrupt = await getNote(corruptKey);
+if (corrupt.status !== 200 || corrupt.body.corrupt !== true || corrupt.body.items?.length !== 0 || fs.readFileSync(workingNoteFile(corruptKey, paths), "utf8") !== "{ broken") bad.push("G5 a corrupt file should be reported and left: " + JSON.stringify(corrupt));
 const none = await getNote("agent:console:console:admin:never-seen");
 if (none.status !== 200 || none.body.exists !== false || none.body.items?.length !== 0) bad.push("G5 an unknown conversation: " + JSON.stringify(none));
 
