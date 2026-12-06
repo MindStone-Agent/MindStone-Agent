@@ -172,6 +172,7 @@ upsertIsolatedProvider(`${runtime}/pi-agent`, "lmstudio", { name: "LM Studio (lo
 const path = `${runtime}/mindstone/config.json`;
 const config = JSON.parse(readFileSync(path, "utf8"));
 if (process.env.DECISION) config.routing.backgroundDecisionModel = process.env.DECISION; else delete config.routing.backgroundDecisionModel;
+config.memory = { ...(config.memory ?? {}), implicitLearning: { enabled: process.env.IMPLICIT !== "off" } };
 writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
 NODE
 }
@@ -180,6 +181,11 @@ set_decision ""
 line="$(learning_line)"; printf '%s\n' "$line"
 grep -q "Learning from conversations is off" <<<"$line"
 grep -q "ollama/tev1:latest (a decision model, not calibrated) is on your Ollama" <<<"$line"
+# Implicit learning off (the default): doctor says so, whatever the decision model.
+IMPLICIT=off set_decision "ollama/tev1:latest"
+line="$(learning_line)"; printf '%s\n' "$line"
+grep -q "Learning from conversations is off" <<<"$line"
+grep -q "implicit learning off (opt-in; unmeasured)" <<<"$line"
 set_decision "ollama/tev1:latest"
 line="$(learning_line)"; printf '%s\n' "$line"
 grep -Eq "decision model ollama/tev1:latest answers on /v1/systemone \([0-9]+ ms\), not calibrated" <<<"$line"

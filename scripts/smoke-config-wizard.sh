@@ -49,7 +49,7 @@ const selects = [
   "keep",
   "keep",
 ];
-const confirms = [true, false, true, true];
+const confirms = [true, false, true, false, true];
 
 const prompter: MindStonePrompter = {
   note: async () => undefined,
@@ -90,6 +90,7 @@ if (config.routing?.defaultModel !== "mindstone/mock") throw new Error("Mock def
 if (config.contextManagement?.mode !== "sliding_window") throw new Error("Context mode was not written");
 if (config.contextManagement?.ceilingPercent !== 91) throw new Error("Context ceiling was not written");
 if (config.memory?.autoRecall !== true) throw new Error("Memory autoRecall was not written");
+if (config.memory?.implicitLearning?.enabled !== false) throw new Error("Implicit learning should be asked with a decision model and stay off when declined");
 if (config.memory?.embeddingProvider !== "ollama:nomic-embed-text") throw new Error("Embedding provider was not written");
 if (config.routing?.backgroundDecisionModel !== "ollama/tev1:latest") throw new Error("The decision model chosen in the memory section was not written: " + config.routing?.backgroundDecisionModel);
 if (config.agents?.default?.identityPath !== "agents/default/IDENTITY.md") throw new Error("Identity path was not written");

@@ -1522,7 +1522,14 @@ async function configureMemory(config: MindStoneConfig, prompter: MindStonePromp
   const routing = { ...config.routing };
   if (backgroundDecisionModel) routing.backgroundDecisionModel = backgroundDecisionModel;
   else delete routing.backgroundDecisionModel;
-  return { ...config, routing, memory: { ...memory, autoRecall, vectorStore, embeddingProvider } };
+  // Implicit learning (#317): the background decisions are opt-in and unmeasured, asked only with a decision model.
+  const implicitLearning = backgroundDecisionModel
+    ? await prompter.confirm({
+        message: "Turn on implicit learning? The decision model then reads each of your turns in the background to keep memories and the working note (opt-in; unmeasured until it passes the labelled probe set).",
+        initialValue: memory.implicitLearning?.enabled === true,
+      })
+    : false;
+  return { ...config, routing, memory: { ...memory, autoRecall, vectorStore, embeddingProvider, implicitLearning: { ...memory.implicitLearning, enabled: implicitLearning } } };
 }
 
 async function configureIdentity(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {

@@ -330,7 +330,7 @@ const run9 = async (retract) => {
     paths: () => paths,
   });
   for (const id of ["u1", "u2"]) addWorkingNotePending(sessionKey, id, paths);
-  m9.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi } }, sessionKey, agentId: "default", runId: "r9" });
+  m9.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey, agentId: "default", runId: "r9" });
   for (let i = 0; i < 100 && !decisionStarted; i += 1) await new Promise((r) => setTimeout(r, 10));
   if (!decisionStarted) bad.push("U9 control: the decision call never started");
   retractWorkingNoteSources(sessionKey, { retracted: [retract] }, paths);
@@ -355,7 +355,7 @@ const run9 = async (retract) => {
 {
   const root = tmp("u10");
   const paths = pathsAt(root);
-  let live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { learning: { enabled: false } } };
+  let live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, learning: { enabled: false } } };
   const calls10 = [];
   const m10 = new WorkingNoteMaintainer({
     decide: async (req) => { calls10.push(req); return fakeRun(req.state); },
@@ -363,14 +363,14 @@ const run9 = async (retract) => {
     appendEvent: () => {}, readEntries: () => [{ id: "u1", role: "user", sessionKey: "s10", text: "hi" }], paths: () => paths, liveConfig: () => live,
   });
   addWorkingNotePending("s10", "u1", paths);
-  const job10 = { config: { routing: { backgroundDecisionModel: "stub/d", pi } }, sessionKey: "s10", agentId: "default", runId: "r" };
+  const job10 = { config: { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s10", agentId: "default", runId: "r" };
   m10.enqueue(job10); await m10.idle();
-  live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { workingNote: { enabled: false } } };
+  live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, workingNote: { enabled: false } } };
   m10.enqueue(job10); await m10.idle();
-  live = { routing: { backgroundDecisionModel: "stub/tev1:cloud", pi } };
+  live = { routing: { backgroundDecisionModel: "stub/tev1:cloud", pi }, memory: { implicitLearning: { enabled: true } } };
   m10.enqueue(job10); await m10.idle();
   if (calls10.length) bad.push("U10 an update ran although learning or the note was off (or the model refused) in the live config");
-  live = { routing: { backgroundDecisionModel: "stub/d", pi } };
+  live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } };
   m10.enqueue(job10); await m10.idle();
   if (calls10.length !== 1) bad.push("U10 control: with the live config on, the update should call once: " + calls10.length);
   fs.rmSync(root, { recursive: true, force: true });
@@ -394,10 +394,10 @@ const run9 = async (retract) => {
 
 // U4.
 if (workingNoteSettings({}).on) bad.push("U4 no decision model, yet on");
-if (workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { workingNote: { enabled: false } } }).on) bad.push("U4 the switch off, yet on");
-if (workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { learning: { enabled: false } } }).on) bad.push("U4 learning off should turn the note off too");
-if (!workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { learning: { enabled: true } } }).on) bad.push("U4 control: learning on, the note on");
-if (workingNoteSettings({ routing: { backgroundDecisionModel: "elsewhere/d", pi } }).on) bad.push("U4 a decision model on a provider that isn't set up, yet on");
+if (workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, workingNote: { enabled: false } } }).on) bad.push("U4 the switch off, yet on");
+if (workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, learning: { enabled: false } } }).on) bad.push("U4 learning off should turn the note off too");
+if (!workingNoteSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, learning: { enabled: true } } }).on) bad.push("U4 control: learning on, the note on");
+if (workingNoteSettings({ routing: { backgroundDecisionModel: "elsewhere/d", pi }, memory: { implicitLearning: { enabled: true } } }).on) bad.push("U4 a decision model on a provider that isn't set up, yet on");
 if (isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { enabled: false } } }, { memory: {} })) bad.push("U4 turning the note off should be free");
 if (!isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { enabled: true } } }, { memory: { workingNote: { enabled: false } } })) bad.push("U4 turning the note back on should need the permission");
 
@@ -435,7 +435,7 @@ if (!isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { e
     paths: () => paths,
     now: () => clock,
   });
-  const config = { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi } };
+  const config = { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } };
   const job = { config, sessionKey, agentId: "default", runId: "r1" };
   // A writer failure: nothing applied, no rule, the messages stay pending.
   for (const id of ["u1", "u2", "u3"]) addWorkingNotePending(sessionKey, id, paths);
@@ -488,7 +488,7 @@ if (!isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { e
   // Off: no call.
   const offCalls = calls.length;
   m.enqueue({ ...job, config: { ...config, memory: { workingNote: { enabled: false } } } });
-  m.enqueue({ ...job, config: { routing: { pi } } });
+  m.enqueue({ ...job, config: { routing: { pi }, memory: { implicitLearning: { enabled: true } } } });
   await m.idle();
   if (calls.length !== offCalls) bad.push("U5 off made a call");
   // Storage: 0600 in a 0700 folder, under the session key's hash, refusing another conversation's file.
@@ -528,7 +528,7 @@ if (!isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { e
     appendEvent: (e) => events.push({ ...e.metadata, text: e.text }), readEntries: () => entries, paths: () => paths,
   });
   for (const e of entries) addWorkingNotePending(sessionKey, e.id, paths);
-  const job = { config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi } }, sessionKey, agentId: "default", runId: "r12" };
+  const job = { config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey, agentId: "default", runId: "r12" };
   m12.enqueue(job); await m12.idle();
   const ev = events.at(-1);
   if (decided.length !== 1 || decided[0].problem || !(decided[0].n >= 1) || !["updated", "unchanged"].includes(ev?.outcome) || events.some((e) => e.outcome === "failed")) bad.push("U12 12 CJK messages should get an update within the limits: " + JSON.stringify({ decided, outcomes: events.map((e) => e.outcome) }));
@@ -547,7 +547,7 @@ if (!isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { e
   m12.enqueue(job); await m12.idle();
   if (decided.length !== before + 1 || events.at(-1)?.outcome === "skipped_backoff") bad.push("U12 nothing paused after an invalid slice: " + JSON.stringify(events.at(-1)));
   // No writer known: adds dropped, read messages leave the queue, and every event says not calibrated.
-  const noWriter = { config: { routing: { backgroundDecisionModel: "stub/d", pi } }, sessionKey, agentId: "default", runId: "r12b" };
+  const noWriter = { config: { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey, agentId: "default", runId: "r12b" };
   addWorkingNotePending(sessionKey, "c1", paths);
   m12.enqueue(noWriter); await m12.idle();
   const evNW = events.at(-1);
@@ -663,6 +663,31 @@ async function waitEvents(conv, count, ms = 15_000) {
 }
 const blockOf = (system) => /<working-note>[\s\S]*?<\/working-note>/.exec(system)?.[0];
 const gatewayLog = () => fs.readFileSync(`${root}/gateway.log`, "utf8");
+
+// G0. Implicit learning is off by default (#317 PR A): with a decision model set and memory.implicitLearning
+// absent, owner turns send no decision request for the note (or learning), queue nothing, and leave no ledger
+// row. Then the smoke opts in for the rest.
+{
+  const Z = "wn-z";
+  const before0 = records().length;
+  await chat(Z, "WN-RULE off by default one");
+  await chat(Z, "WN-TASK off by default two");
+  await chat(Z, "off by default three");
+  await sleep(1500);
+  const sent0 = records().slice(before0).filter((r) => r.role !== "chat");
+  if (sent0.length) bad.push("G0 implicit learning off: a background request was sent: " + JSON.stringify(sent0.map((r) => [r.role, r.questionIds])));
+  if (noteEvents(Z).length || entriesOf(ofConv(Z)).some((e) => e.metadata?.event === "memory_decision")) bad.push("G0 implicit learning off: a decision event was written");
+  if (fs.existsSync(workingNoteFile(sessionOf(Z), paths)) && readWorkingNote(sessionOf(Z), paths).pending.length) bad.push("G0 implicit learning off: owner messages were queued for the note");
+  const { DatabaseSync } = await import("node:sqlite");
+  const dbPath0 = `${root}/mindstone/usage/usage.sqlite`;
+  if (fs.existsSync(dbPath0)) {
+    const db0 = new DatabaseSync(dbPath0, { readOnly: true });
+    const rows0 = db0.prepare("SELECT purpose, COUNT(*) AS n FROM usage_calls WHERE purpose IN ('memory_decision', 'working_note_decision', 'provider_test') GROUP BY purpose").all();
+    db0.close();
+    if (rows0.length) bad.push("G0 implicit learning off: ledger rows for decisions: " + JSON.stringify(rows0));
+  }
+}
+setConfig((c) => { c.memory.implicitLearning = { enabled: true }; });
 
 // G1. A standing rule reaches a later turn's prompt.
 const A = "wn-a";
@@ -829,7 +854,9 @@ if (p6.status !== 200 || readConfig().memory.workingNote?.enabled !== false) bad
 p6 = await patch("memory", { workingNote: { enabled: true } });
 if (p6.status !== 403 || readConfig().memory.workingNote?.enabled !== false) bad.push("G6 turning the note back on without the permission: " + JSON.stringify(p6));
 
-// G7. Off: no call and no block (the note in A still exists on disk).
+// G7. Off: no background call. The note switched off (memory.workingNote.enabled false) is not placed; with no
+// decision model, learning off or implicit learning off, the background maintainer stops but a note that exists is
+// still placed (placement is independent of the decision model, for a note the agent writes itself).
 const decisionsBefore7 = decisions().length;
 const off1 = await chat(A, "WN-RULE off by the switch");
 await chat(A, "WN-TASK off by the switch two");
@@ -839,13 +866,13 @@ setConfig((c) => { delete c.memory.workingNote; delete c.routing.backgroundDecis
 const off2 = await chat(A, "WN-RULE off with no decision model");
 await chat(A, "WN-TASK off with no decision model two");
 await sleep(1500);
-if (blockOf(off2.system)) bad.push("G7 the block was placed with no decision model");
+if (!blockOf(off2.system)) bad.push("G7 with no decision model the existing note should still be placed");
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; c.memory.learning = { enabled: false }; });
-// Learning off turns the note off too (consent: the owner stopped background sends).
+// Learning off stops the background maintainer too (consent: the owner stopped background sends).
 const off3 = await chat(A, "WN-RULE off by learning off");
 await chat(A, "WN-TASK off by learning off two");
 await sleep(1500);
-if (blockOf(off3.system)) bad.push("G7 the block was placed with learning off");
+if (!blockOf(off3.system)) bad.push("G7 with learning off the existing note should still be placed");
 if (decisions().length !== decisionsBefore7) bad.push("G7 a decision ran with the note or learning off: " + (decisions().length - decisionsBefore7));
 const noteOffState = readWorkingNote(sessionOf(A), paths);
 if (noteOffState.pending.some((id) => entriesOf((e) => e.id === id && /off by|off with/.test(e.text ?? "")).length)) bad.push("G7 a turn with the note off was queued for it");

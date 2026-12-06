@@ -7,6 +7,11 @@
 //   node scripts/probe-decision.mjs --base http://127.0.0.1:11434 --model tev1:latest \
 //        --definition working-note --messages messages.json [--items items.json] [--per-message]
 //   node scripts/probe-decision.mjs --base ... --model ... --definition learning --owner "..." --reply "..."
+//   node scripts/probe-decision.mjs --base ... --model ... --set scripts/probe-sets/learning.json [--reply-for <id>=<text>]
+//
+// --set runs a labelled probe set (the learning decision): per case the answers, the kinds kept, pass or fail
+// (strict: every expected kind kept and nothing outside expect and allowExtra; scripts/probe-score.mjs) and the
+// kinds over and under, then the pass bar. --reply-for replaces one case's reply.
 //
 // messages.json: a JSON array of owner message strings (oldest first). items.json: [{"class":"rule","text":"..."}].
 import { readFileSync } from "node:fs";
@@ -28,6 +33,37 @@ const base = arg("base", "http://127.0.0.1:11434");
 const model = arg("model");
 const which = arg("definition", "working-note");
 if (!model) throw new Error("--model is required");
+
+if (arg("set")) {
+  const { scoreCase, passBar } = await import("./probe-score.mjs");
+  const set = JSON.parse(readFileSync(arg("set"), "utf8"));
+  const replyFor = new Map(args.flatMap((a, i) => (a === "--reply-for" && args[i + 1] ? [args[i + 1].split(/=(.*)/s).slice(0, 2)] : [])));
+  const results = [];
+  for (const c of set.cases) {
+    const reply = replyFor.get(c.id) ?? c.reply;
+    const st = memoryDecisionStateWithinLimits({ user: { id: "msg-0", text: c.owner }, reply: { id: "reply-0", text: reply }, recalledMemoryIds: [] }, model);
+    let out;
+    let answers = {};
+    try {
+      const r = await runDecision({ definition: MEMORY_DECISION_DEFINITION, state: st, model, baseUrl: base, timeoutMs: 120_000 });
+      answers = r.answers;
+      out = memoryDecisionFromRun(r, { ownerMessageId: "msg-0" });
+    } catch (error) {
+      out = { outcome: "error", error: error.message };
+    }
+    // One kept kind (this learning Definition) or several (a later one that keeps one memory per kind).
+    const kept = out.outcome !== "kept" ? [] : out.decisions ? out.decisions.map((d) => d.keep) : [out.decision.keep];
+    const score = scoreCase(c, kept, answers);
+    results.push({ c, kept, ...score });
+    const show = Object.entries(answers).map(([id, a]) => `${id}=${JSON.stringify(a.value)}${a.certain ? "" : "?"}(${a.probability.toFixed(2)})`).join(" ");
+    console.log(`${score.pass ? "PASS" : "FAIL"} ${c.id} [${c.group}] outcome ${out.outcome}; kept [${kept.join(", ")}]; expected [${c.expect.join(", ")}]${c.allowExtra?.length ? ` (extra allowed: ${c.allowExtra.join(", ")})` : ""}; over [${score.over.join(", ")}] under [${score.under.join(", ")}]${score.guard === undefined ? "" : `; guard ${score.guard ? "as expected" : "NOT as expected"}`}\n  ${show}`);
+  }
+  const bar = passBar(results);
+  console.log(`\nsummary (${model}, ${MEMORY_DECISION_DEFINITION.name} v${MEMORY_DECISION_DEFINITION.version} ${MEMORY_DECISION_DEFINITION.hash.slice(0, 12)}): ${results.filter((r) => r.pass).length}/${results.length} cases pass`);
+  for (const r of results) if (r.over.length || r.under.length) console.log(`  ${r.c.id}: over [${r.over.join(", ")}] under [${r.under.join(", ")}]`);
+  for (const b of bar) console.log(`  ${b.ok ? "PASS" : "FAIL"} ${b.label} (${b.n})`);
+  process.exit(bar.every((b) => b.ok) ? 0 : 1);
+}
 
 const exchanges = [];
 const fetchImpl = async (url, init) => {

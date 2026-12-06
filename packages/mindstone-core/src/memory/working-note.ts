@@ -17,7 +17,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { join } from "node:path";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
-import { cleanLearnedMemoryText, decisionModelSettings, MEMORY_IMPORTANCE_BY_LEVEL, MEMORY_IMPORTANCE_UNSURE } from "./learning.js";
+import { cleanLearnedMemoryText, decisionModelSettings, implicitLearningOn, IMPLICIT_LEARNING_OFF_REASON, MEMORY_IMPORTANCE_BY_LEVEL, MEMORY_IMPORTANCE_UNSURE } from "./learning.js";
 import { defineDecision, type DecisionDefinition, type DecisionQuestion } from "../decision/definition.js";
 import type { DecisionModelTarget } from "../decision/model.js";
 import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
@@ -65,7 +65,8 @@ function modelSetting(value: unknown): string | undefined {
 }
 
 /**
- * Whether the working note runs: `memory.learning.enabled` is not false (learning off turns the note off
+ * Whether the working note's background maintainer runs: implicit learning is on (memory.implicitLearning.enabled
+ * true; opt-in), `memory.learning.enabled` is not false (learning off turns the note off
  * too: an owner who stopped background sends stopped all of them), `memory.workingNote.enabled` is not
  * false, and `routing.backgroundDecisionModel` is set (the same opt-in as learning) and names a decision model
  * on a local Ollama provider (anything else is refused, as for learning). Off means no call and no note in the
@@ -76,6 +77,7 @@ export function workingNoteSettings(config: MindStoneConfig | undefined, paths?:
   const writerModel = modelSetting(config?.routing?.backgroundWriterModel);
   const base = { ...(decisionModel ? { decisionModel } : {}), ...(writerModel ? { writerModel } : {}) };
   if (config?.memory?.learning?.enabled === false) return { on: false, reason: "memory.learning.enabled is false (learning off turns the working note off too)", ...base };
+  if (!implicitLearningOn(config)) return { on: false, reason: IMPLICIT_LEARNING_OFF_REASON, ...base };
   if (config?.memory?.workingNote?.enabled === false) return { on: false, reason: "memory.workingNote.enabled is false", ...base };
   if (!decisionModel) return { on: false, reason: "no background decision model is set (routing.backgroundDecisionModel)", ...base };
   const decision = decisionModelSettings(config, paths);

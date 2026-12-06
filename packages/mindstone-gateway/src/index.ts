@@ -215,6 +215,7 @@ import {
   retractWorkingNoteSources,
   workingNoteSettings,
   memoryLearningSettings,
+  implicitLearningOn,
   workingNoteFile,
   DECISION_NOT_CALIBRATED,
   workingNoteUpdateDue,
@@ -1635,7 +1636,7 @@ function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boo
 /** Conversations whose working-note queue already logged passing its ceiling in this process (logged once each). */
 const workingNoteCeilingLogged = new Set<string>();
 
-/** Whether the working note may ask its decision model and be placed in the prompt: on, and the model not refused (by config or the gate). */
+/** Whether the working note's background maintainer may ask its decision model: on (implicit learning included), and the model not refused (by config or the gate). */
 function workingNoteOn(config: MindStoneConfig | undefined): boolean {
   const settings = workingNoteSettings(config);
   return settings.on && !decisionGate.refusal(settings.decision);
@@ -1649,7 +1650,16 @@ function workingNoteOn(config: MindStoneConfig | undefined): boolean {
  */
 function workingNoteConfiguredOn(config: MindStoneConfig | undefined): boolean {
   const decisionModel = config?.routing?.backgroundDecisionModel;
-  return config?.memory?.learning?.enabled !== false && config?.memory?.workingNote?.enabled !== false && typeof decisionModel === "string" && decisionModel.trim() !== "";
+  return implicitLearningOn(config) && config?.memory?.learning?.enabled !== false && config?.memory?.workingNote?.enabled !== false && typeof decisionModel === "string" && decisionModel.trim() !== "";
+}
+
+/**
+ * Whether a conversation's note is placed in its turns' prompts: whenever one exists and the note isn't switched
+ * off (memory.workingNote.enabled false). Independent of implicit learning and the decision model, so a note
+ * written another way (the agent's own tool, PR B) works with the background maintainer off.
+ */
+function workingNotePlacementOn(config: MindStoneConfig | undefined): boolean {
+  return config?.memory?.workingNote?.enabled !== false;
 }
 
 /**
@@ -1694,7 +1704,7 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
  * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
  */
 function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
-  if (!eligible || !workingNoteOn(config)) return undefined;
+  if (!eligible || !workingNotePlacementOn(config)) return undefined;
   try {
     const text = renderWorkingNote(readWorkingNote(sessionKey));
     return text ? { promptText: text } : undefined;
@@ -3542,7 +3552,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sessionKey,
       exists: peek.exists,
       ...(peek.corrupt ? { corrupt: true } : {}),
-      enabled: workingNoteOn(gateConfig.config),
+      enabled: workingNotePlacementOn(gateConfig.config),
+      backgroundUpdates: workingNoteOn(gateConfig.config),
+      implicitLearning: implicitLearningOn(gateConfig.config),
       decisionModel: decisionModelStatus(gateConfig.config),
       items: state.items,
       pending: state.pending.length,

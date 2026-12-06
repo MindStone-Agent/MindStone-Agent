@@ -399,11 +399,21 @@ A source's stored date is kept as an ISO instant, normalized in JS (and by the d
 
 ## Learning from conversations (#317 phase 2, PR 1)
 
+### The design split (#317 PR A)
+
+Memory is built three ways, and only one of them guesses:
+
+- **The agent saves what it is told** (PR B): tools in the turn, so "remember that ..." or "for this conversation, ..." is saved by the agent that heard it, as a memory or a working-note item.
+- **The decision model scores** what code asks it: recall relevance (PR C), whether a recalled memory helped and its weight (PR 5), and validation of what the agent saves.
+- **Implicit learning is opt-in** (`memory.implicitLearning.enabled`, default false): the background decision model reading every owner turn to keep memories and the working note. It runs only when the owner turns it on (with the advanced-settings permission) and a decision model is set; `memory.learning.enabled` and `memory.workingNote.enabled` false still turn each part off. With it off nothing is queued, no decision request is sent and no ledger row is written. It is unmeasured until it passes the labelled probe set (`scripts/probe-sets/learning.json`, run with `probe-decision.mjs --set`), and it cannot default on before it does. The working note's storage, its placement in the prompt, retraction and the admin route stay on regardless, so a note the agent writes (PR B) works with implicit learning off; only the note's background maintainer needs the flag.
+
+Measured so far: the working note's decisions passed live on tev1 and nimble. Learning has not passed the probe set. A version 3 learning Definition (a yes/no per category on the owner's message, and a guard asking whether the owner explicitly limits an instruction to this conversation) was measured and parked: tev1 passed 9 of 12 cases (lasting cases kept 2 of 5), and nimble over-kept extra kinds, including a conversation rule leaking through `decision`. Any conversation-only guard that comes back must cover every instruction-like kind, decision included, not only preference, correction and lesson.
+
 Memory files and full append-only transcripts stay the permanent record and the database an index of them. Phase 2 adds what the agent learns on its own. PR 1 is the gateway half: the after-turn decision, the writer, the files, and the API the Console's "What I learned" list needs. Weighting (used and helped counters feeding ranking) and the session review that proposes behaviour changes are later PRs.
 
 ### The approval line
 
-Facts, preferences, decisions, corrections, lessons and open threads are saved automatically and shown on the Memory page's "What I learned" list, each with undo. Anything that would change behaviour (a skill, a persona, a workflow, a rule marked critical or an invariant) is never written by this path: no decision question has an answer for one, and the frontmatter written here never carries `critical`, `invariant` or `type`. Those go to Approvals in a later PR.
+With implicit learning opted into, facts, preferences, decisions, corrections, lessons and open threads are saved in the background and shown on the Memory page's "What I learned" list, each with undo. Anything that would change behaviour (a skill, a persona, a workflow, a rule marked critical or an invariant) is never written by this path: no decision question has an answer for one, and the frontmatter written here never carries `critical`, `invariant` or `type`. Those go to Approvals in a later PR.
 
 ### Two models
 
@@ -506,6 +516,8 @@ Message level: a message whose `own` answer is a certain no (quoted, pasted or f
 
 The trust gate and citations, the 12-item and 1,500-character caps, expiry and dedupe are code, unchanged; over 4 adds, rules are kept first. Retraction is code too, and runs whenever the note is on in the config (learning and the note not turned off, a decision model set) or a note file exists: a refused decision model, by config or held by the gate, never skips it. The refusal applies only to asking the decision model and to placing the note in the prompt. With no chat model known to write, an update's adds are dropped (a repair) and its read messages leave the queue, so a later turn doesn't ask about them again.
 
+**The learning probe set.** `scripts/probe-sets/learning.json` is a labelled set of owner messages with replies and the exact kinds each should keep (`expect`, with `allowExtra` only where a `why` justifies it): conversation-only instructions, lasting preferences, facts, the full u339 M1 with its real reply (the regression case for the reply-sways-kind defect), nothing cases and a correction. `node scripts/probe-decision.mjs --set scripts/probe-sets/learning.json --base <ollama> --model <tag>` prints each case's answers, the kinds kept, pass or fail (strict: every expected kind kept, nothing outside `expect` and `allowExtra`), the kinds over and under, and the pass bar: nothing kept from a conversation-only case, at least 4 of the 5 lasting cases passing, nothing kept from a nothing case. It is the acceptance check for decision-model wording, and the gate implicit learning must pass before it can default on; later PRs reuse it. It is not calibration: it sets no band and writes no sidecar.
+
 **Getting tev1 and nimble.** See `docs/operations/LOCAL_MODELS.md`, "Decision models".
 
 ## Working note (#317 phase 2, PR 2; #201)
@@ -571,7 +583,7 @@ Each item records `id` (`wn-` and 8 hex digits), `class`, `text` (one line, at m
 
 #200 compares `sliding_window` against `auto_compact` with a handoff, with the same model, tools, persona, memory snapshot and recall settings, a small context budget (for example 32k) so the window slides many times, a scripted long session with planted facts and an answer key, and probes at fixed points just after each slide (fact recall, decision consistency, rule adherence, in-flight work, re-asking, honesty). The working note adds a third arm, run the same way:
 
-- **The arm:** `contextManagement.mode: sliding_window`, automatic recall on, and the working note on (`routing.backgroundDecisionModel` set, `memory.workingNote.enabled` not false), with learning on (the note runs only when it is) and learned memories set aside for the arm, for example by undoing what it learned between runs or starting each run from the same memory snapshot, so the arm measures the note and not learned memories. The other two arms set `memory.workingNote.enabled: false`.
+- **The arm:** `contextManagement.mode: sliding_window`, automatic recall on, and the working note on (`memory.implicitLearning.enabled` true, `routing.backgroundDecisionModel` set, `memory.workingNote.enabled` not false), with learning on (the note runs only when it is) and learned memories set aside for the arm, for example by undoing what it learned between runs or starting each run from the same memory snapshot, so the arm measures the note and not learned memories. The other two arms set `memory.workingNote.enabled: false`.
 - **Same script and probes:** the same replayed session, timing and answer key as the other two arms, sent through the Console or the gateway's chat APIs (the only sources the note reads). Rule adherence and in-flight work are the probes this arm should win; fact recall and decision consistency show whether the note adds to recall or only repeats it.
 - **The maintainer's cost per turn:** summed from the `working_note_update` events (each decision's `durationMs` and `requests`, each writer call's `usage` and `durationMs`; the decision protocol reports no tokens), divided by the arm's owner turns, reported beside the arm's own tokens per turn. The events' outcomes give how often an update ran, and how often it failed, was uncertain or was repaired.
 - **The cache:** the arm's cache hit rate against plain `sliding_window`, since the note sits after the stable prefix and changes only on an update or an expiry.

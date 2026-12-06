@@ -340,7 +340,13 @@ if (suggestedDecisionTag(["llama3", "tev1:4b", "tev1:latest"]) !== "tev1:latest"
 const agentDir = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, "agent-d7");
 fs.mkdirSync(agentDir, { recursive: true });
 for (const [id, entry] of Object.entries(models.providers)) upsertIsolatedProvider(agentDir, id, entry);
-const cfg = (name) => ({ routing: { backgroundDecisionModel: name, pi: { agentDir } } });
+const cfg = (name) => ({ routing: { backgroundDecisionModel: name, pi: { agentDir } }, memory: { implicitLearning: { enabled: true } } });
+// Implicit learning is opt-in (#317 PR A): absent or false, both background decisions are off, whatever the model.
+for (const memory of [{}, { implicitLearning: { enabled: false } }, { implicitLearning: {} }]) {
+  const c0 = { routing: { backgroundDecisionModel: "ollama/tev1:latest", pi: { agentDir } }, memory };
+  const s0 = memoryLearningSettings(c0);
+  if (s0.on || !/implicit learning off \(opt-in; unmeasured\)/.test(s0.reason ?? "") || workingNoteSettings(c0).on) bad.push("D7 implicit learning not opted into, yet on: " + JSON.stringify({ memory, s0 }));
+}
 if (memoryLearningSettings({ routing: { pi: { agentDir } } }).on || workingNoteSettings({ routing: { pi: { agentDir } } }).on) bad.push("D7 no decision model set, yet on");
 const onS = memoryLearningSettings(cfg("ollama/tev1:latest"));
 if (!onS.on || onS.decision?.baseUrl !== base || !workingNoteSettings(cfg("ollama/tev1:latest")).on) bad.push("D7 an Ollama decision model turns learning and the note on: " + JSON.stringify(onS));
@@ -611,6 +617,37 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const r11b = await replay(0.959);
   const adds11b = r11b.ops.ops.add.map((a) => `${a.class}:${a.source_entry_ids}`).sort().join();
   if (adds11b !== "fact:msg-0,rule:msg-0") bad.push("D11 (iii) a fact and a rule from one message: " + JSON.stringify(r11b.ops));
+}
+
+// D13. The probe-set runner (#317 PR A): strict scoring, and the runner end to end against a stub.
+{
+  const { scoreCase, passBar } = await import("./scripts/probe-score.mjs");
+  const set13 = JSON.parse(fs.readFileSync("scripts/probe-sets/learning.json", "utf8"));
+  const byId = Object.fromEntries(set13.cases.map((c) => [c.id, c]));
+  const over13 = scoreCase(byId["pref-clint"], ["preference", "decision"]);
+  if (over13.pass || over13.over.join() !== "decision" || over13.under.length) bad.push("D13 over-keeping [preference, decision] on pref-clint must fail, with decision over: " + JSON.stringify(over13));
+  if (!scoreCase(byId["pref-clint"], ["preference"]).pass) bad.push("D13 control: pref-clint keeping [preference] passes");
+  if (scoreCase(byId["pref-clint"], []).under.join() !== "preference") bad.push("D13 pref-clint keeping nothing is under by preference");
+  if (!scoreCase(byId["correction-lark"], ["correction", "fact"]).pass || scoreCase(byId["correction-lark"], ["correction", "lesson"]).pass) bad.push("D13 allowExtra tolerates only the listed extra kinds");
+  if (scoreCase(byId["conv-french"], ["decision"]).pass) bad.push("D13 a conversation-only case keeping a decision fails (nimble's leak)");
+  if (scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: true, certain: true } }).guard !== true || scoreCase(byId["conv-haiku"], [], { this_conversation_only: { value: false, certain: true } }).guard !== false) bad.push("D13 the guard's expected answer is checked separately");
+  if (set13.cases.some((c) => !Array.isArray(c.expect) || (c.allowExtra?.length && !c.why))) bad.push("D13 every case has expect, and every allowExtra a why");
+  const strictBar = passBar(set13.cases.map((c) => ({ c, ...scoreCase(c, c.id === "pref-clint" ? ["preference", "fact", "decision"] : c.expect) })));
+  if (strictBar.map((b) => b.ok).join() !== "true,true,true") bad.push("D13 the pass bar applies to the strict per-case results: " + JSON.stringify(strictBar));
+  // End to end: the runner against a decision stub in its own process (every yes/no answered yes, every choice its
+  // first option), which keeps a fact for every case: pref-clint must fail.
+  const { spawn } = await import("node:child_process");
+  const stubProc = spawn("node", ["scripts/stub-systemone.mjs"], { stdio: ["ignore", "pipe", "inherit"] });
+  const port13 = await new Promise((resolve) => stubProc.stdout.once("data", (d) => resolve(JSON.parse(String(d)).port)));
+  const runOut = await new Promise((resolve) => {
+    const p = spawn("node", ["scripts/probe-decision.mjs", "--base", `http://127.0.0.1:${port13}`, "--model", "tev1:latest", "--set", "scripts/probe-sets/learning.json"], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => { out += d; });
+    p.stderr.on("data", (d) => { out += d; });
+    p.on("close", (code) => resolve({ code, out }));
+  });
+  stubProc.kill();
+  if (runOut.code !== 1 || !/FAIL pref-clint \[preference\] outcome kept; kept \[fact\]; expected \[preference\]; over \[fact\] under \[preference\]/.test(runOut.out) || !/summary \(tev1:latest, memory_decision v2 [0-9a-f]{12}\): \d+\/12 cases pass/.test(runOut.out) || !/FAIL at least 4 of 5 lasting/.test(runOut.out)) bad.push("D13 the runner end to end: " + runOut.out.slice(-800));
 }
 
 await stub.close();

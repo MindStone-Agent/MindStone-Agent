@@ -125,12 +125,13 @@ if (!linked || !linked.includes("the portal") || /example\.invalid|pixel|\]\(/.t
 
 // U3.
 if (memoryLearningSettings({}).on) bad.push("U3 no decision model, yet on");
-if (memoryLearningSettings({ routing: { backgroundDecisionModel: "  ", pi } }).on) bad.push("U3 a blank decision model, yet on");
-if (memoryLearningSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { learning: { enabled: false } } }).on) bad.push("U3 the switch off, yet on");
-if (memoryLearningSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { files: { enabled: false } } }).on) bad.push("U3 memory files off, yet on");
-const plain3 = memoryLearningSettings({ routing: { backgroundDecisionModel: "plain/d", pi } });
+if (memoryLearningSettings({ routing: { backgroundDecisionModel: "stub/d", pi } }).on) bad.push("U3 implicit learning not opted into, yet on");
+if (memoryLearningSettings({ routing: { backgroundDecisionModel: "  ", pi }, memory: { implicitLearning: { enabled: true } } }).on) bad.push("U3 a blank decision model, yet on");
+if (memoryLearningSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, learning: { enabled: false } } }).on) bad.push("U3 the switch off, yet on");
+if (memoryLearningSettings({ routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, files: { enabled: false } } }).on) bad.push("U3 memory files off, yet on");
+const plain3 = memoryLearningSettings({ routing: { backgroundDecisionModel: "plain/d", pi }, memory: { implicitLearning: { enabled: true } } });
 if (plain3.on || !/isn't an Ollama provider/.test(plain3.reason ?? "")) bad.push("U3 a non-Ollama provider, yet on: " + JSON.stringify(plain3));
-const on3 = memoryLearningSettings({ routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "s/w", pi } });
+const on3 = memoryLearningSettings({ routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "s/w", pi }, memory: { implicitLearning: { enabled: true } } });
 if (!on3.on || on3.decisionModel !== "stub/d" || on3.writerModel !== "s/w" || on3.decision?.baseUrl !== "http://127.0.0.1:9") bad.push("U3 set, yet " + JSON.stringify(on3));
 
 // U4.
@@ -284,7 +285,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
       appendEvent: (e) => events.push(e.metadata),
       indexWritten: () => {},
     });
-    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi } }, sessionKey: "s", agentId: "default", runId: "r", userEntry: { id: "u9", role: "user", text: wTurn.user.text }, assistantEntry: { id: "a9", role: "assistant", text: wTurn.reply.text }, recalledMemoryIds: [] });
+    q.enqueue({ config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r", userEntry: { id: "u9", role: "user", text: wTurn.user.text }, assistantEntry: { id: "a9", role: "assistant", text: wTurn.reply.text }, recalledMemoryIds: [] });
     await q.idle();
     const w = prompts.find((p) => p.model === "stub/w");
     if (!w || w.user.includes("REPLY-ONLY-TEXT") || !w.user.includes("Denver") || events.at(-1)?.outcome !== "kept") bad.push(`U11 a ${keep}'s writer must see the owner's words only: ` + JSON.stringify({ w, last: events.at(-1)?.outcome }));
@@ -304,7 +305,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
     call: async () => { throw new Error("no writer expected"); },
     appendEvent: () => {}, indexWritten: () => {}, now: () => clock,
   });
-  const turn = (n) => ({ config: { routing: { backgroundDecisionModel: "stub/d", pi } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "hi" }, assistantEntry: { id: "a" + n, role: "assistant", text: "hello" }, recalledMemoryIds: [] });
+  const turn = (n) => ({ config: { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "hi" }, assistantEntry: { id: "a" + n, role: "assistant", text: "hello" }, recalledMemoryIds: [] });
   q.enqueue(turn(1)); await q.idle();
   clock += 60_000; q.enqueue(turn(2)); await q.idle();
   clock += 5 * 60_000; q.enqueue(turn(3)); await q.idle();
@@ -320,21 +321,21 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
   const root = tmp("u13");
   const prevRuntime = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
   process.env.MINDSTONE_AGENT_RUNTIME_DIR = root;
-  let live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { learning: { enabled: false } } };
+  let live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true }, learning: { enabled: false } } };
   const calls13 = [];
   const q = new MemoryLearningQueue({
     decide: async (req) => { calls13.push(req); return fakeRun(false); },
     call: async () => { throw new Error("no writer expected"); },
     appendEvent: () => {}, indexWritten: () => {}, liveConfig: () => live,
   });
-  const turn13 = { config: { routing: { backgroundDecisionModel: "stub/d", pi } }, sessionKey: "s", agentId: "default", runId: "r13", userEntry: { id: "u13", role: "user", text: "hi" }, assistantEntry: { id: "a13", role: "assistant", text: "hello" }, recalledMemoryIds: [] };
+  const turn13 = { config: { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r13", userEntry: { id: "u13", role: "user", text: "hi" }, assistantEntry: { id: "a13", role: "assistant", text: "hello" }, recalledMemoryIds: [] };
   q.enqueue(turn13); await q.idle();
   if (calls13.length) bad.push("U13 a decision ran although learning was off in the live config");
-  live = { routing: { backgroundDecisionModel: "stub/d", pi } };
+  live = { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } };
   q.enqueue(turn13); await q.idle();
   if (calls13.length !== 1) bad.push("U13 control: with learning on in the live config, one decision call: " + calls13.length);
   // A cloud tag in the live config: off, no call (refused in every mode).
-  live = { routing: { backgroundDecisionModel: "stub/tev1:cloud", pi } };
+  live = { routing: { backgroundDecisionModel: "stub/tev1:cloud", pi }, memory: { implicitLearning: { enabled: true } } };
   q.enqueue(turn13); await q.idle();
   if (calls13.length !== 1) bad.push("U13 a cloud decision model made a call");
   if (prevRuntime === undefined) delete process.env.MINDSTONE_AGENT_RUNTIME_DIR; else process.env.MINDSTONE_AGENT_RUNTIME_DIR = prevRuntime;
@@ -358,7 +359,7 @@ for (const note of ["Nothing about the owner's flight is known yet, but they fly
     call: async (req) => { writes.push(req.model); return { text: "The owner likes tea.", model: req.model }; },
     appendEvent: (e) => events.push({ ...e.metadata, text: e.text }), indexWritten: () => {},
   });
-  const turn = (n, extra = {}) => ({ config: { routing: { backgroundDecisionModel: "stub/d", pi } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "I like tea" }, assistantEntry: { id: "a" + n, role: "assistant", text: "ok" }, recalledMemoryIds: [], ...extra });
+  const turn = (n, extra = {}) => ({ config: { routing: { backgroundDecisionModel: "stub/d", pi }, memory: { implicitLearning: { enabled: true } } }, sessionKey: "s", agentId: "default", runId: "r" + n, userEntry: { id: "u" + n, role: "user", text: "I like tea" }, assistantEntry: { id: "a" + n, role: "assistant", text: "ok" }, recalledMemoryIds: [], ...extra });
   q.enqueue(turn(1)); q.enqueue(turn(2)); await q.idle();
   if (events.length !== 1 || events[0].outcome !== "refused" || !/chat model/.test(events[0].error) || !/tev1/.test(events[0].fix ?? "") || "pausedForMs" in events[0]) bad.push("U14 a refusal is recorded once, with the fix, and no pause: " + JSON.stringify(events));
   mode = "ok";
@@ -472,6 +473,33 @@ const learnedFiles = () => {
 };
 const sqlite = () => new SqliteMemoryRecallProvider({ databasePath: sqliteMemoryDatabasePath(paths) });
 const gatewayLog = () => fs.readFileSync(`${root}/gateway.log`, "utf8");
+
+// G0. Implicit learning is off by default (#317 PR A): with a decision model set and memory.implicitLearning
+// absent, an owner turn sends no decision request and writes no event or ledger row; doctor says so; turning it
+// on needs the advanced permission (off is free). Then the smoke opts in for the rest.
+{
+  const before0 = records().length;
+  const g0 = await chat("LEARN-FACT implicit learning is off by default");
+  await sleep(1500);
+  const sent0 = records().slice(before0).filter((r) => r.role !== "chat");
+  if (sent0.length || decisionEvents(g0.conv).length) bad.push("G0 implicit learning off: a background request or event: " + JSON.stringify(sent0.map((r) => r.role)));
+  const dbPath0 = `${root}/mindstone/usage/usage.sqlite`;
+  if (fs.existsSync(dbPath0)) {
+    const db0 = new DatabaseSync(dbPath0, { readOnly: true });
+    const rows0 = db0.prepare("SELECT purpose, COUNT(*) AS n FROM usage_calls WHERE purpose IN ('memory_decision', 'working_note_decision', 'provider_test') GROUP BY purpose").all();
+    db0.close();
+    if (rows0.length) bad.push("G0 implicit learning off: ledger rows for decisions: " + JSON.stringify(rows0));
+  }
+  let out0 = "";
+  try { out0 = execFileSync("./scripts/mindstone", ["doctor"], { encoding: "utf8", env: process.env }); } catch (error) { out0 = String(error.stdout ?? ""); }
+  if (!/Learning from conversations is off[^|]*implicit learning off \(opt-in; unmeasured\)/.test(out0.replace(/\n\s+/g, " "))) bad.push("G0 doctor should report implicit learning off: " + out0.split("\n").filter((l) => l.includes("earning")).join(" | "));
+  const patch0 = (body) => fetch(`${process.env.BASE}/admin/config/memory`, { method: "PATCH", headers: admin, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
+  const on0 = await patch0({ implicitLearning: { enabled: true } });
+  if (on0.status !== 403 || readConfig().memory.implicitLearning?.enabled === true) bad.push("G0 turning implicit learning on without the permission should be refused: " + JSON.stringify(on0));
+  const offFree = await patch0({ implicitLearning: { enabled: false } });
+  if (offFree.status !== 200 || readConfig().memory.implicitLearning?.enabled !== false) bad.push("G0 turning implicit learning off should be free: " + JSON.stringify(offFree));
+}
+setConfig((c) => { c.memory.implicitLearning = { enabled: true }; });
 
 // G1.
 const g1 = await chat(`LEARN-FACT I keep the quarterly ledger in a teal binder; my key is ${OWNER_KEY}`);

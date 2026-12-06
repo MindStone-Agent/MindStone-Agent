@@ -184,7 +184,7 @@ c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "USAGE_TOKE
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/m1", backgroundDecisionModel: "stub/tev1:latest", pi: { agentDir: root + "/pi-agent", gatewayBuiltinTools: ["read"], noSkills: true, noContextFiles: true } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? {}), id: "default", defaultModel: "stub/m1" }, helper: { id: "helper", defaultModel: "stub/m1", description: "Answers delegated questions" } };
 c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
-c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", embeddingProvider: "openai-compatible:stub-embed", autoRecall: true };
+c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", embeddingProvider: "openai-compatible:stub-embed", autoRecall: true, implicitLearning: { enabled: true } };
 c.workspace = { root: root + "/work" };
 c.usage = { prices: [{ model: "stub/m1", input: 2, output: 8, cached: 0.5, source: "smoke price sheet", asOf: "2026-12-01" }] };
 fs.writeFileSync(p, JSON.stringify(c, null, 2));'

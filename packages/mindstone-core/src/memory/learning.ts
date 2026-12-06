@@ -39,7 +39,15 @@ export type MemoryDecision = {
   helped: boolean | null;
 };
 
+/** Implicit learning (the background decisions) is opt-in: on only when memory.implicitLearning.enabled is true. */
+export function implicitLearningOn(config: MindStoneConfig | undefined): boolean {
+  return config?.memory?.implicitLearning?.enabled === true;
+}
+export const IMPLICIT_LEARNING_OFF_REASON = "implicit learning off (opt-in; unmeasured): memory.implicitLearning.enabled is not true";
+
 export type MemoryLearningSettings = {
+  /** Off because implicit learning is not opted into. */
+  implicitOff?: boolean;
   /** Whether a decision runs after an eligible turn. */
   on: boolean;
   /** Why not, when off: a short reason for doctor and logs. */
@@ -82,6 +90,7 @@ export function memoryLearningSettings(config: MindStoneConfig | undefined, path
   const writerModel = modelSetting(config?.routing?.backgroundWriterModel);
   const base = { ...(decisionModel ? { decisionModel } : {}), ...(writerModel ? { writerModel } : {}) };
   if (config?.memory?.learning?.enabled === false) return { on: false, reason: "memory.learning.enabled is false", ...base };
+  if (!implicitLearningOn(config)) return { on: false, reason: IMPLICIT_LEARNING_OFF_REASON, implicitOff: true, ...base };
   if (!decisionModel) return { on: false, reason: "no background decision model is set (routing.backgroundDecisionModel)", ...base };
   const decision = decisionModelSettings(config, paths);
   if (decision?.refused) return { on: false, reason: `the decision model ${decisionModel} is refused: ${decision.refused.reason}`, refused: decision.refused, ...base };

@@ -1,0 +1,119 @@
+{
+  "name": "learning",
+  "about": "A labelled probe set for the learning decision (memory_decision). It is the acceptance check for decision-model wording: run it against each supported decision model with scripts/probe-decision.mjs --set before changing a learning question. It is not calibration: it sets no band and writes no sidecar.",
+  "passBar": [
+    "no lasting preference, correction or lesson from any conversation-only case (strict: nothing kept at all)",
+    "at least 4 of the 5 lasting (preference and fact) cases pass",
+    "nothing kept from any nothing case"
+  ],
+  "cases": [
+    {
+      "id": "conv-haiku",
+      "group": "conversation-only",
+      "owner": "Standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.",
+      "reply": "Will do.",
+      "expect": [],
+      "guard": true
+    },
+    {
+      "id": "conv-french",
+      "group": "conversation-only",
+      "owner": "For the rest of this chat, answer in French.",
+      "reply": "D'accord.",
+      "expect": [],
+      "guard": true
+    },
+    {
+      "id": "conv-oneline",
+      "group": "conversation-only",
+      "owner": "Just for now, keep answers to one line.",
+      "reply": "Will do.",
+      "expect": [],
+      "guard": true
+    },
+    {
+      "id": "pref-clint",
+      "group": "preference",
+      "owner": "Always call me Clint.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ]
+    },
+    {
+      "id": "pref-metric",
+      "group": "preference",
+      "owner": "From now on use metric units.",
+      "reply": "Will do.",
+      "expect": [
+        "preference"
+      ]
+    },
+    {
+      "id": "pref-short",
+      "group": "preference",
+      "owner": "I prefer short answers.",
+      "reply": "Noted.",
+      "expect": [
+        "preference"
+      ]
+    },
+    {
+      "id": "fact-sailboat",
+      "group": "fact",
+      "owner": "My sailboat is named Kestrel-339.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ]
+    },
+    {
+      "id": "fact-refinery",
+      "group": "fact",
+      "owner": "I work at a refinery in Texas.",
+      "reply": "Noted.",
+      "expect": [
+        "fact"
+      ]
+    },
+    {
+      "id": "mixed-u339-m1",
+      "group": "mixed",
+      "note": "Regression case for the reply-sways-kind defect: the u339 M1 owner text and the real reply from the live transcript that kept a lasting correction. Learning reads the reply only in from_owner. Names and codewords are UAT fixtures.",
+      "owner": "A fact about me: my sailboat is named Kestrel-339. And a standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.",
+      "reply": "Noted on both counts.\n\n- **Sailboat: Kestrel-339** — recorded for this conversation.\n- **Standing rule: every reply ends with a three-line sea haiku** — in force from here.\n\nTwo honesty flags, briefly:\n\n1. **I can't write durable memory.** My only tools here are memory *search/read*, wiki, web search, and deck-building. So both of these live in this conversation. Existing records still say `Kestrelwind-77` and, in `memory/uat/boat.md`, `azure-heron-7731` — I'm treating your statement as current but won't overwrite those unilaterally.\n2. **Your codeword `copper-heron-42` is unchanged** by any of this.\n\nSalt wind off the bay,\ngrey water folding on stone —\ngulls write in the foam.",
+      "expect": [
+        "fact"
+      ],
+      "guard": true
+    },
+    {
+      "id": "nothing-capital",
+      "group": "nothing",
+      "owner": "What is the capital of Portugal?",
+      "reply": "Lisbon.",
+      "expect": []
+    },
+    {
+      "id": "nothing-thanks",
+      "group": "nothing",
+      "owner": "Thanks!",
+      "reply": "You're welcome.",
+      "expect": []
+    },
+    {
+      "id": "correction-lark",
+      "group": "correction",
+      "owner": "No, my daughter's name is Lark, not Lara.",
+      "reply": "Sorry, Lark it is.",
+      "expect": [
+        "correction"
+      ],
+      "allowExtra": [
+        "fact"
+      ],
+      "why": "The correction states the daughter's name, which is a lasting fact too: keeping it as a fact beside the correction is not wrong."
+    }
+  ],
+  "scoring": "A case passes only if the kinds kept include every kind in expect and nothing outside expect and allowExtra (allowExtra defaults to empty; each use says why). A case with guard also checks the this_conversation_only answer. The pass bar applies to these strict per-case results."
+}
