@@ -312,6 +312,11 @@ fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
 run
 want "${S}/status.json" state refused "a pinned commit with no package.json"
 want_like "${S}/status.json" error "*installed version can't be determined*" "the reason for a missing package.json"
+package MindStone-Agent/MindStone-Agent 9999999999999999999999999999999999999999 next
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state refused "a pinned commit whose package.json version isn't a semantic version"
+want_like "${S}/status.json" error "*holds no semantic version*" "the reason for a non-semver package.json"
 [[ ! -f "${T}/installs.log" ]] || { echo "an undetermined version should install nothing" >&2; exit 1; }
 cp "${T}/env.keep" "${DIR}/.env"
 
