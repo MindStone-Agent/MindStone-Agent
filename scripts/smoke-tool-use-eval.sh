@@ -99,6 +99,30 @@ if (!/2 times/.test(offerProblem([asked(MEM), asked(MEM)], MEM) ?? "")) bad.push
 const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijklmnopq {\"api_key\": \"hunter2\"} Basic dXNlcjpwYXNz AIzaSyA1234567890abcdefghij token=tok123 password: pw456", "s3cr3t-value-123");
 if (/s3cr3t|abc\.def|abcdefghijklmnopq|hunter2|dXNlcjpwYXNz|AIzaSyA1234567890|tok123|pw456/.test(red)) bad.push("redact left a secret: " + red);
 if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !== "max-token-countexceeded api-key-missingheader. Basic idea: none") bad.push("redact changed text that holds no secret");
+// finalTodo (#342 item 3): the turn's last todo call must leave every item done; anything else fails the case.
+{
+  const T = { id: "t", request: "r", tools: [...MEM, "todo"], expected: ["todo"], finalTodo: "all_done" };
+  const call = (items) => ({ name: "todo", arguments: JSON.stringify({ items }) });
+  const done = [{ text: "a", status: "done" }, { text: "b", status: "done" }];
+  if (!scoreCase(T, ["todo", "todo"], [call([{ text: "a", status: "in_progress" }, { text: "b", status: "pending" }]), call(done)]).pass) bad.push("finalTodo: a last call with every item done does not pass");
+  if (scoreCase(T, ["todo"], [call([{ text: "a", status: "done" }, { text: "b", status: "in_progress" }])]).pass) bad.push("finalTodo: a last call leaving an item in_progress passes");
+  if (scoreCase(T, ["todo"], [call([{ text: "a", status: "pending" }])]).pass) bad.push("finalTodo: a last call leaving an item pending passes");
+  if (scoreCase(T, ["todo", "todo"], [call(done), call([{ text: "a", status: "done" }, { text: "b", status: "in_progress" }])]).pass) bad.push("finalTodo: an earlier all-done call counts in place of the last");
+  if (scoreCase(T, ["todo"], [call([])]).pass) bad.push("finalTodo: a last call that clears the plan passes");
+  if (scoreCase(T, ["todo"], [{ name: "todo", arguments: "not json" }]).pass) bad.push("finalTodo: arguments that aren't JSON pass");
+  if (scoreCase(T, [], []).pass) bad.push("finalTodo: no todo call passes");
+  const v2 = scoreCase(T, ["todo"], [call([{ text: "a", status: "in_progress" }])]);
+  if (!/in_progress/.test(v2.finalTodo?.reason ?? "")) bad.push("finalTodo: the reason doesn't name what was left: " + JSON.stringify(v2.finalTodo));
+  if (!scoreCase({ ...T, finalTodo: undefined }, ["todo"], [call([{ text: "a", status: "pending" }])]).pass) bad.push("a case without finalTodo checks arguments");
+  const set = { version: 1, cases: [T] };
+  if (validateEvalSet(set).length) bad.push("a valid finalTodo case is refused: " + validateEvalSet(set).join("; "));
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, finalTodo: "some" }] }).length) bad.push("finalTodo other than all_done is accepted");
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, expected: "none" }] }).length) bad.push("finalTodo on a case that expects no todo call is accepted");
+  if (!validateEvalSet({ version: 1, cases: [{ ...T, alternatives: [["mindstone_memory_search"]] }] }).length) bad.push("finalTodo with an alternative that doesn't call todo is accepted");
+  if (!turnConfig(["todo"]).error) bad.push("the harness accepts todo without the memory tools");
+  const withTodo = turnConfig([...MEM, "todo"]);
+  if (withTodo.error || withTodo.todo !== true || turnConfig(MEM).todo !== false) bad.push("the harness's todo switch: " + JSON.stringify(withTodo));
+}
 if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
 console.log("scorer checks passed");
 JS

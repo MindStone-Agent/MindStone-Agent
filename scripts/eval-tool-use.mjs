@@ -70,6 +70,7 @@ export const DEFAULT_CANNED_RESULTS = Object.freeze({
   web_fetch: "The page is empty.",
   memory_save: "Saved to memory (id 20260101T000000000Z-00000000). Say in your reply what you saved; the owner can undo it on the Memory page.",
   working_note_add: "Added to this conversation's working note as a rule (item wn-00000000). It applies for the rest of this conversation.",
+  todo: "Plan saved.",
 });
 
 function usage(message) {
@@ -149,7 +150,9 @@ export function turnConfig(tools) {
   // only with a search provider, so web_search alone can't be offered.
   if (set.has("web_search") && !set.has("web_fetch")) return { error: "the gateway offers web_search only with web_fetch: list both" };
   if (set.has("web_fetch") && !memory) return { error: "the gateway offers the web tools only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
-  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves };
+  // todo (#342 item 3): on by default for the owner; off with routing.pi.noExtensions like the memory tools.
+  if (set.has("todo") && !memory) return { error: "the gateway offers todo only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
+  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves, todo: set.has("todo") };
 }
 
 function freePort() {
@@ -426,7 +429,7 @@ function writeConfig(runtime, model, tools) {
   config.sandbox = { enabled: turn.sandbox };
   // The web tools are on by default for the owner: switched on only for the cases that list them. The
   // recorder answers every call, so the search provider is never asked (an address nothing listens on).
-  config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) } };
+  config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) }, todo: { enabled: turn.todo === true } };
   config.agents = { default: config.agents.default };
   if (turn.delegate) config.agents.helper = { id: "helper", defaultModel: `${PROVIDER}/${model}`, description: "A general helper that works on a task alone and reports back." };
   // Whole or not at all: the gateway reads the config on every request.
@@ -596,11 +599,11 @@ async function main() {
       if (!error && turn.recorderError) error = `the recorder hit an error during the turn: ${turn.recorderError}`;
       error ??= offerProblem(turn.requests, testCase.tools);
       if (!error && sandbox.contacts > contactsBefore) error = "the sandbox was contacted: a tool ran";
-      const verdict = error ? undefined : scoreCase(testCase, turn.calls.map((c) => c.name));
+      const verdict = error ? undefined : scoreCase(testCase, turn.calls.map((c) => c.name), turn.calls);
       const callText = turn.calls.length ? turn.calls.map((c) => `${c.name}(${c.arguments.length > 120 ? `${c.arguments.slice(0, 117)}...` : c.arguments})${c.argumentsValid ? "" : " [arguments not a JSON object]"}`).join(", ") : "no calls";
       const want = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)].map((t) => (t.length ? t.join("+") : "none")).join(" | ");
       if (error) console.log(`ERROR ${testCase.id}: ${error}`);
-      else console.log(`${verdict.pass ? "PASS " : "FAIL "} ${testCase.id}: called ${callText}; expected ${want}${verdict.allowedExtra.length ? `; allowed extra ${verdict.allowedExtra.join(", ")}` : ""}${verdict.extra.length ? `; over-call ${verdict.extra.join(", ")}` : ""}${verdict.missing.length ? `; missed ${verdict.missing.join(", ")}` : ""}${turn.stoppedAtRounds ? "; stopped at the round limit" : ""}`);
+      else console.log(`${verdict.pass ? "PASS " : "FAIL "} ${testCase.id}: called ${callText}; expected ${want}${verdict.allowedExtra.length ? `; allowed extra ${verdict.allowedExtra.join(", ")}` : ""}${verdict.extra.length ? `; over-call ${verdict.extra.join(", ")}` : ""}${verdict.missing.length ? `; missed ${verdict.missing.join(", ")}` : ""}${verdict.finalTodo && !verdict.finalTodo.ok ? `; finalTodo: ${verdict.finalTodo.reason}` : ""}${turn.stoppedAtRounds ? "; stopped at the round limit" : ""}`);
       results.push({
         id: testCase.id,
         tools: testCase.tools,

@@ -20,6 +20,7 @@ export const EVAL_KNOWN_TOOLS = Object.freeze([
   "web_fetch",
   "memory_save",
   "working_note_add",
+  "todo",
 ]);
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -50,7 +51,7 @@ export function validateEvalSet(set) {
   set.cases.forEach((c, index) => {
     const at = `case ${typeof c?.id === "string" ? c.id : `#${index + 1}`}`;
     if (!c || typeof c !== "object") return errors.push(`${at}: not an object`);
-    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "note"]);
+    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "finalTodo", "note"]);
     for (const key of Object.keys(c)) if (!known.has(key)) errors.push(`${at}: unknown field ${key}`);
     if (typeof c.id !== "string" || !CASE_ID.test(c.id)) errors.push(`${at}: id must be lower-case letters, digits and dashes`);
     else if (ids.has(c.id)) errors.push(`${at}: duplicate id`);
@@ -102,6 +103,11 @@ export function validateEvalSet(set) {
         if (typeof text !== "string") errors.push(`${at}: cannedResults.${name} must be text`);
       }
     }
+    // finalTodo (#342 item 3): a check on the arguments of the turn's last todo call, not only which tools were called.
+    if (c.finalTodo !== undefined) {
+      if (c.finalTodo !== "all_done") errors.push(`${at}: finalTodo must be "all_done"`);
+      else if (!targets.length || targets.some((t) => !t.includes("todo"))) errors.push(`${at}: finalTodo needs every expected set to call todo`);
+    }
     if (c.note !== undefined && typeof c.note !== "string") errors.push(`${at}: note must be text`);
   });
   return errors;
@@ -112,8 +118,9 @@ export function validateEvalSet(set) {
  * `target` is the expected set the precision and recall count against: the one that matched, or else
  * the closest (fewest differences; the primary expected set on a tie).
  */
-export function scoreCase(testCase, calledNames) {
+export function scoreCase(testCase, calledNames, calls = []) {
   const called = toolSet(calledNames);
+  const finalTodo = testCase.finalTodo === "all_done" ? finalTodoVerdict(calls) : undefined;
   const allowed = toolSet(testCase.allowExtra?.tools ?? []);
   const effective = called.filter((name) => !allowed.includes(name));
   const targets = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)];
@@ -125,13 +132,34 @@ export function scoreCase(testCase, calledNames) {
     for (const candidate of targets.slice(1)) if (distance(candidate) < distance(target)) target = candidate;
   }
   return {
-    pass: matched !== undefined,
+    pass: matched !== undefined && (finalTodo === undefined || finalTodo.ok),
+    ...(finalTodo ? { finalTodo } : {}),
     called,
     target,
     extra: effective.filter((name) => !target.includes(name)),
     missing: target.filter((name) => !effective.includes(name)),
     allowedExtra: called.filter((name) => allowed.includes(name)),
   };
+}
+
+/**
+ * finalTodo "all_done": the turn's last todo call (in call order) leaves a non-empty plan with every item
+ * done. `calls` are {name, arguments} with arguments as the model sent them (JSON text).
+ */
+export function finalTodoVerdict(calls) {
+  const last = [...calls].reverse().find((call) => call?.name === "todo");
+  if (!last) return { ok: false, reason: "no todo call" };
+  let args;
+  try {
+    args = typeof last.arguments === "string" ? JSON.parse(last.arguments) : last.arguments;
+  } catch {
+    return { ok: false, reason: "the last todo call's arguments are not JSON" };
+  }
+  const items = Array.isArray(args?.items) ? args.items : undefined;
+  if (!items || items.length === 0) return { ok: false, reason: "the last todo call leaves no plan" };
+  const open = items.filter((item) => item?.status !== "done");
+  if (open.length) return { ok: false, reason: `the last todo call leaves ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
+  return { ok: true };
 }
 
 function ratio(numerator, denominator) {
