@@ -3721,7 +3721,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
 
   if (req.method === "POST" && url.pathname === "/admin/updates/check") {
     // "Check now" (#322). Off with updates.check false: no request is made.
-    if (!updatesSettings(gateConfig.config).check) {
+    if (!gateConfig.config || gateConfig.error || !updatesSettings(gateConfig.config).check) {
       refuse(409, { error: "update checks are off (updates.check is false in the gateway config)" }, { reason: "updates_check_off" });
       return;
     }

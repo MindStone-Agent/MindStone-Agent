@@ -29,11 +29,13 @@ The gateway checks whether a newer MindStone-Agent release is published:
 
 The check only reads. It downloads and installs nothing, and it sends nothing but the request itself (its user agent names the gateway's version).
 
+The release notes are passed on as the releases API gave them: Markdown, up to 20,000 characters. A client that shows them must treat them as untrusted text. Only a release link to a `https://github.com/` page is passed on.
+
 Settings (`updates` in the gateway config):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `check` | `true` | `false` turns checks off completely: no timer and no request, and "Check now" is refused. Use it for air-gapped installs. |
+| `check` | `true` | `false` turns checks off completely: no request is made, and "Check now" is refused. Use it for air-gapped installs. Anything set but `true` (such as `"false"`) counts as off. The gateway still re-reads its config at each interval, so turning checks on needs no restart. A config that can't be read counts as off. |
 | `intervalHours` | `24` | Hours between checks, from 1 to 168. |
 | `repo` | `MindStone-Agent/MindStone-Agent` | The repository whose releases are checked (`owner/name`). |
 

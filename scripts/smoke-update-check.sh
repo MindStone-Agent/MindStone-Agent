@@ -13,7 +13,9 @@
 #   - an older or equal release is no update
 #   - admin only: a regular user is refused
 #   - the timer checks on its own, and with updates.check false nothing is ever
-#     requested: not by the timer, not by Check now (409)
+#     requested: not by the timer, not by Check now (409); the same with
+#     "check": "false" (a string) and with a config that can't be read
+#   - a configured repo is the one asked
 # Binds gateway port base+69 and a releases API stub on base+70; serialize per
 # smoke protocol. Synthetic secrets only.
 set -euo pipefail
@@ -73,6 +75,13 @@ if (d.check !== true || d.intervalHours !== 24 || d.repo !== "MindStone-Agent/Mi
 const c = updatesSettings({ updates: { check: false, intervalHours: 0.1, repo: "../../etc" } });
 if (c.check !== false || c.intervalHours !== 1 || c.repo !== "MindStone-Agent/MindStone-Agent") fail("bounds and a malformed repo: " + JSON.stringify(c));
 if (updatesSettings({ updates: { intervalHours: 1000 } }).intervalHours !== 168) fail("the interval is at most a week");
+if (updatesSettings({ updates: { check: "false" } }).check !== false) fail("a string false should be off");
+if (updatesSettings({ updates: { repo: "../.." } }).repo !== "MindStone-Agent/MindStone-Agent" || updatesSettings({ updates: { repo: "a/.." } }).repo !== "MindStone-Agent/MindStone-Agent") fail("dot segments are not a repo");
+if (updatesSettings({ updates: { repo: "acme/fork.agent" } }).repo !== "acme/fork.agent") fail("control: a dotted repo name is kept");
+if (parseVersion("1.0.0-01") !== null) fail("a numeric identifier with a leading zero is not semver");
+if (consoleVersionFromNotes("MindStone Console 0.3.0-rc-1.") !== "0.3.0-rc-1") fail("a hyphen in the pre-release should be kept");
+const linked = newestRelease([{ tag_name: "v1.0.0", html_url: "https://evil.example/x", body: "" }]);
+if (!linked || linked.url !== "") fail("a non-GitHub link should not be passed on: " + JSON.stringify(linked));
 ' || exit 1
 
 # The releases API stub: one line per request (path and user agent) in its log;
@@ -103,15 +112,17 @@ stub_pid=$!
 for _ in $(seq 1 20); do curl -s -o /dev/null "http://127.0.0.1:${STUB_PORT}/ready" && break; sleep 0.25; done
 stub_requests() { grep -c '^request ' "${TEMP_RUNTIME}/stub.log" || true; }
 
-configure() { # configure <check true|false>
-  CHECK="$1" python3 - <<'PY'
+configure() { # configure <check: true|false|string-false> [repo]
+  CHECK="$1" REPO="${2:-}" python3 - <<'PY'
 import json, os, pathlib
 p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "UPD_TOKEN"}
 c["gateway"]["admin"] = {"tokenEnv": "UPD_ADMIN_TOKEN"}
 c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock"}
-c["updates"] = {"check": os.environ["CHECK"] == "true", "intervalHours": 24}
+check = {"true": True, "false": False, "string-false": "false"}[os.environ["CHECK"]]
+c["updates"] = {"check": check, "intervalHours": 24}
+if os.environ["REPO"]: c["updates"]["repo"] = os.environ["REPO"]
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 }
@@ -129,8 +140,8 @@ expect() { local got="$1" want="$2" label="$3"; [[ "${got}" == "${want}" ]] || {
 field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); let v=b; for (const k of process.argv[2].split(".")) v=v?.[k]; console.log(typeof v==="object"&&v!==null?JSON.stringify(v):String(v))' "${BODY}" "$1"; }
 want() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "$3: ${1} is ${got}, expected $2: $(cat "${BODY}")" >&2; exit 1; }; }
 
-# --- 1. Checks on, with the timer's first check two seconds after start.
-configure true
+# --- 1. Checks on, with the timer's first check two seconds after start, and a configured repo.
+configure true acme/fork-agent
 export MINDSTONE_UPDATES_FIRST_CHECK_MS=2000
 start_gateway
 expect "$(get /admin/updates)" 200 "updates before any check"
@@ -139,16 +150,19 @@ want checkedAt null "no check yet"
 want latest null "no release yet"
 want updateAvailable false "no update before a check"
 want check.check true "checks are on"
+want check.repo acme/fork-agent "the configured repo"
 # The timer's own check.
 for _ in $(seq 1 20); do [[ "$(stub_requests)" -ge 1 ]] && break; sleep 0.5; done
 [[ "$(stub_requests)" -ge 1 ]] || { echo "the timer should check on its own" >&2; exit 1; }
-grep -q "^request GET /repos/MindStone-Agent/MindStone-Agent/releases?per_page=30 ua=MindStone-Agent/${VERSION}$" "${TEMP_RUNTIME}/stub.log" || { echo "the request should name the repo and this version: $(cat "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
+grep -q "^request GET /repos/acme/fork-agent/releases?per_page=30 ua=MindStone-Agent/${VERSION}$" "${TEMP_RUNTIME}/stub.log" || { echo "the request should name the repo and this version: $(cat "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
 
 # --- 2. Check now: the newest release, its notes and Console version.
 expect "$(post /admin/updates/check)" 200 "check now"
 want latest.version 0.3.0-beta "the newest non-draft release"
 want latest.consoleVersion 0.2.0-beta "the Console version from the notes"
 want latest.prerelease true "a beta is a pre-release"
+want latest.notes "Beta, source-available under BSL 1.1. Tested with MindStone Console 0.2.0-beta." "the release notes"
+want latest.url "https://github.com/MindStone-Agent/MindStone-Agent/releases/tag/v0.3.0-beta" "the release link"
 want updateAvailable true "a newer release is an update"
 want error null "a good check has no error"
 grep -q '"action":"updates_checked".*"latest":"0.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "check now should be audited" >&2; exit 1; }
@@ -164,6 +178,11 @@ echo older > "${TEMP_RUNTIME}/mode.txt"
 expect "$(post /admin/updates/check)" 200 "older release"
 want latest.version 0.1.0-beta "the older release is reported"
 want updateAvailable false "an older release is no update"
+node -e 'const v=require("./package.json").version; require("fs").writeFileSync(process.argv[1], JSON.stringify([{ tag_name: "v"+v, html_url: "https://github.com/x/y", body: "same" }]))' "${TEMP_RUNTIME}/releases-equal.json"
+echo equal > "${TEMP_RUNTIME}/mode.txt"
+expect "$(post /admin/updates/check)" 200 "equal release"
+want latest.version "${VERSION}" "the equal release is reported"
+want updateAvailable false "the same version is no update"
 
 # --- 5. Admin only.
 code="$(curl -s -o "${BODY}" -w '%{http_code}' -H "Authorization: Bearer ${UPD_TOKEN}" -H "x-mindstone-admin-token: ${UPD_ADMIN_TOKEN}" -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' "${BASE}/admin/updates")"
@@ -184,6 +203,27 @@ sleep 4  # past the timer's first check
 [[ "$(stub_requests)" == "${before}" ]] || { echo "with checks off nothing should be requested: $(tail -3 "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
 want_last_audit() { tail -1 "${DATA}/admin/audit.jsonl" | grep -q "$1" || { echo "$2: $(tail -1 "${DATA}/admin/audit.jsonl")" >&2; exit 1; }; }
 want_last_audit '"reason":"updates_check_off"' "the refused check should be audited"
+stop_gateway
+
+# --- 7. "check": "false" (a string) is off too, and a config that can't be read
+# fails closed. The broken case starts on a good config (checks on) and breaks
+# the file before the timer's first check, as an edit gone wrong would.
+configure string-false
+before="$(stub_requests)"
+start_gateway
+sleep 4  # past the timer's first check
+[[ "$(stub_requests)" == "${before}" ]] || { echo "string false: nothing should be requested: $(tail -2 "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
+stop_gateway
+configure true
+export MINDSTONE_UPDATES_FIRST_CHECK_MS=6000
+before="$(stub_requests)"
+start_gateway
+CFG="${MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json"
+python3 -c 'import sys; p=sys.argv[1]; t=open(p).read(); open(p,"w").write(t[:-3])' "${CFG}"
+python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "${CFG}" 2>/dev/null && { echo "the smoke should have broken the config" >&2; exit 1; }
+sleep 8  # past the timer's first check
+curl -sf "${BASE}/health" >/dev/null || { echo "the gateway should still be running with a broken config" >&2; exit 1; }
+[[ "$(stub_requests)" == "${before}" ]] || { echo "a config that can't be read should make no request: $(tail -2 "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
 stop_gateway
 
 echo "Update check smoke test passed."

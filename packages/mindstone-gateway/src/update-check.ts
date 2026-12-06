@@ -6,7 +6,9 @@
  * - Read-only: it never downloads, installs or changes anything. Installing an
  *   update is the host updater's job, and only on an admin's request.
  * - `updates.check: false` turns it off completely (air-gapped installs): no
- *   timer is started and no request is made, even from "Check now".
+ *   request is made, by the timer or by "Check now". The timer still re-reads
+ *   the config at each interval (so turning checks on needs no restart), and a
+ *   config that can't be read counts as off: it fails closed.
  * - Drafts are ignored; pre-releases count, since every release so far is a beta.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -24,6 +26,12 @@ const FIRST_CHECK_DELAY_MS = 2 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const NOTES_LIMIT = 20_000;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** The most of an API answer read: a page of releases is far smaller. */
+const BODY_LIMIT = 2 * 1024 * 1024;
+
+function validRepo(repo: unknown): repo is string {
+  return typeof repo === "string" && REPO_PATTERN.test(repo) && !repo.split("/").some((part) => /^\.+$/.test(part));
+}
 
 export type UpdatesSettings = { check: boolean; intervalHours: number; repo: string };
 
@@ -50,9 +58,10 @@ export type UpdateState = {
 export function updatesSettings(config: MindStoneConfig | undefined): UpdatesSettings {
   const section = (config as { updates?: { check?: unknown; intervalHours?: unknown; repo?: unknown } } | undefined)?.updates;
   const hours = typeof section?.intervalHours === "number" && Number.isFinite(section.intervalHours) ? section.intervalHours : DEFAULT_INTERVAL_HOURS;
-  const repo = typeof section?.repo === "string" && REPO_PATTERN.test(section.repo) ? section.repo : DEFAULT_UPDATES_REPO;
+  const repo = validRepo(section?.repo) ? section.repo : DEFAULT_UPDATES_REPO;
   return {
-    check: section?.check !== false,
+    // On unless set; anything set but true (false, "false", 0) is off.
+    check: section?.check === undefined ? true : section.check === true,
     intervalHours: Math.min(MAX_INTERVAL_HOURS, Math.max(MIN_INTERVAL_HOURS, hours)),
     repo,
   };
@@ -75,12 +84,15 @@ export function gatewayVersion(): string | null {
 }
 
 type ParsedVersion = { core: [number, number, number]; pre: string[] };
-const VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_PATTERN = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
 export function parseVersion(text: string): ParsedVersion | null {
   const match = VERSION_PATTERN.exec(text.trim());
-  if (!match) return null;
-  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] ? match[4].split(".") : [] };
+  if (!match || text.length > 100) return null;
+  const pre = match[4] ? match[4].split(".") : [];
+  // Semver: no empty identifier, and no leading zero in a numeric one.
+  if (pre.some((part) => part === "" || /^0\d+$/.test(part))) return null;
+  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre };
 }
 
 /** Semantic-version order: negative when a is older than b. Unparseable versions sort first. */
@@ -108,8 +120,10 @@ export function compareVersions(a: string, b: string): number {
 
 /** The Console version a release's notes name: "MindStone Console 0.1.0-beta" or "MindStone Console v0.1.0-beta". */
 export function consoleVersionFromNotes(notes: string): string | null {
-  const match = /MindStone Console\W{0,4}v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)/.exec(notes);
-  return match ? match[1].replace(/\.$/, "") : null;
+  const match = /MindStone Console\W{0,4}v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(notes);
+  if (!match) return null;
+  const version = match[1].replace(/[.-]+$/, "");
+  return parseVersion(version) ? version : null;
 }
 
 type GitHubRelease = { tag_name?: unknown; html_url?: unknown; published_at?: unknown; prerelease?: unknown; draft?: unknown; body?: unknown };
@@ -127,8 +141,9 @@ export function newestRelease(releases: unknown): ReleaseInfo | null {
     best = {
       version,
       tag: raw.tag_name,
-      url: typeof raw.html_url === "string" && raw.html_url.startsWith("https://") ? raw.html_url : "",
-      publishedAt: typeof raw.published_at === "string" ? raw.published_at : null,
+      // Only a link to a GitHub page is passed on.
+      url: typeof raw.html_url === "string" && raw.html_url.startsWith("https://github.com/") && raw.html_url.length <= 500 ? raw.html_url : "",
+      publishedAt: typeof raw.published_at === "string" && raw.published_at.length <= 40 ? raw.published_at : null,
       prerelease: raw.prerelease === true,
       notes,
       consoleVersion: consoleVersionFromNotes(notes),
@@ -180,7 +195,9 @@ export async function checkForUpdates(input: { config: MindStoneConfig | undefin
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!response.ok) throw new Error(`the releases API answered ${response.status}`);
-    state = { checkedAt, latest: newestRelease(await response.json()), error: null };
+    const text = await response.text();
+    if (text.length > BODY_LIMIT) throw new Error("the releases API answer is too large");
+    state = { checkedAt, latest: newestRelease(JSON.parse(text)), error: null };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     state = { checkedAt, latest: previous.latest, error: message.slice(0, 300) };
@@ -221,10 +238,13 @@ export function startUpdateChecks(input: { load: () => { config?: MindStoneConfi
     timer.unref();
   };
   const tick = async () => {
+    // A config that can't be read counts as checks off: an air-gapped install
+    // with a typo in its config must still make no request.
     let config: MindStoneConfig | undefined;
-    try { config = input.load().config; } catch { config = undefined; }
+    let readable = false;
+    try { const loaded = input.load() as { config?: MindStoneConfig; error?: unknown }; config = loaded.config; readable = Boolean(loaded.config) && !loaded.error; } catch { readable = false; }
     const settings = updatesSettings(config);
-    if (settings.check) {
+    if (readable && settings.check) {
       const state = await checkForUpdates({ config, dataDir: input.dataDir }).catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }) as Partial<UpdateState>);
       if (state.error) log(`[mindstone] update check failed: ${state.error}`);
     }
