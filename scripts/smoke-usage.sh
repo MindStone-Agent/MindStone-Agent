@@ -122,6 +122,12 @@ if (rows[3].parentRunId !== "r1" || rows[3].runId !== "r2" || rows[3].userId !==
 if (rows[6].userId !== "system" || rows[6].runId) bad.push("U4 a replaced attribution kept the turn's: " + JSON.stringify(rows[6]));
 if (rows[0].userId || rows[0].runId) bad.push("U4 a call outside any attribution got one: " + JSON.stringify(rows[0]));
 
+// U4b. A tool name the turn didn't offer is not kept (it is text the model wrote).
+const { toolNamesOfAssistantMessage } = await import(`${process.cwd()}/packages/mindstone-gateway/dist/usage-ledger.js`);
+const msg = { content: [{ type: "toolCall", name: "read" }, { type: "toolCall", name: "ssn_123456789" }, { type: "text", text: "x" }] };
+if (toolNamesOfAssistantMessage(msg, new Set(["read"])).join() !== "read,unknown_tool") bad.push("U4b known tools: " + toolNamesOfAssistantMessage(msg, new Set(["read"])));
+if (toolNamesOfAssistantMessage(msg).join() !== "unknown_tool,unknown_tool") bad.push("U4b no tools offered: " + toolNamesOfAssistantMessage(msg));
+
 // U5.
 const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "usage-unit-"));
 const ledger = new UsageLedger(path.join(dir, "usage.sqlite"));
@@ -357,8 +363,9 @@ if (!audit.includes('"action":"usage_exported"')) bad.push("G9 the export was no
 // G10. No message text anywhere in the ledger's files.
 const ownerUser = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ model: "mindstone/default", user: `${P} words in the user field`, messages: [{ role: "user", content: "hello from the owner" }] }) });
 if (ownerUser.status !== 200) bad.push("G10 the owner request: " + ownerUser.status);
-const hashedUser = await waitRows("user_id LIKE 'h:%'", [], 1);
-if (!hashedUser.length) bad.push("G10 a client's words in the user field were not hashed");
+await waitRows("user_id = 'owner' AND purpose = 'chat_reply'", [], 1);
+if (rowsWhere("user_id LIKE 'h:%' OR user_id LIKE '%words%'").length) bad.push("G10 the body's user field was used as the user");
+if (!rowsWhere("user_id = 'owner' AND purpose = 'chat_reply'").length) bad.push("G10 an owner request with no forwarded user is not counted as the owner's");
 await sleep(1000);
 const files = fs.readdirSync(`${root}/mindstone/usage`).map((name) => `${root}/mindstone/usage/${name}`);
 const bytes = Buffer.concat(files.map((file) => fs.readFileSync(file))).toString("latin1");

@@ -1871,10 +1871,18 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   return { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
 }
 
+/**
+ * The conversation a turn with no conversation id is counted under (#323): the owner's session key, or for
+ * anyone else a hash of it, since a non-admin's report never shows a session key.
+ */
+function usageConversationOfSession(sessionKey: string, audience: RouteAudience): string {
+  return audience === "owner" ? sessionKey : `session:${createHash("sha256").update(sessionKey).digest("hex").slice(0, 24)}`;
+}
+
 /** Who a Console-facing request's model calls count against (#323): the forwarded user, else the owner. */
-function consoleUsageAttribution(caller: { forwarded: ReturnType<typeof forwardedUser>; audience: RouteAudience; agentId: string }, input: Record<string, unknown>): UsageAttribution {
-  const named = typeof input.user === "string" && input.user.trim() ? input.user.trim() : undefined;
-  return { userId: caller.forwarded.userId ?? named ?? "owner", audience: caller.audience, agentId: caller.agentId };
+function consoleUsageAttribution(caller: { forwarded: ReturnType<typeof forwardedUser>; audience: RouteAudience; agentId: string }): UsageAttribution {
+  // Never the body's `user`: a caller could name any Console user, whose report would then show these calls.
+  return { userId: caller.forwarded.userId ?? "owner", audience: caller.audience, agentId: caller.agentId };
 }
 
 /**
@@ -2319,8 +2327,8 @@ async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUnc
     const child = isDelegateChildRun(input.metadata);
     const conversationId = typeof input.metadata?.conversationId === "string" ? input.metadata.conversationId : undefined;
     const attribution: UsageAttribution = child
-      ? { userId: inherited.userId, audience: input.audience, conversationId: inherited.conversationId ?? input.sessionKey, parentRunId: inherited.parentRunId, agentId: input.agentId, sessionKey: input.sessionKey }
-      : { userId: inherited.userId, audience: input.audience, conversationId: conversationId ?? inherited.conversationId ?? input.sessionKey, agentId: input.agentId, sessionKey: input.sessionKey };
+      ? { userId: inherited.userId, audience: input.audience, conversationId: inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), parentRunId: inherited.parentRunId, agentId: input.agentId, sessionKey: input.sessionKey }
+      : { userId: inherited.userId, audience: input.audience, conversationId: conversationId ?? inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), agentId: input.agentId, sessionKey: input.sessionKey };
     return await withUsageAttribution(attribution, () => runConfiguredRouteUncounted(input), { replace: true });
   } finally {
     turnsInFlight.delete(turn);
@@ -7575,7 +7583,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
-    updateUsageAttribution(consoleUsageAttribution(caller, input));
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // A Console user's input is their own words only: assistant, system and
     // tool items would be stored as if the agent or runtime had said them
@@ -7709,7 +7717,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
-    updateUsageAttribution(consoleUsageAttribution(caller, input));
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
 
     // A conversation title (#205): answered here, before anything is stored or run.

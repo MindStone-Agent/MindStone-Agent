@@ -1554,7 +1554,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
-      const usageClock = { roundStartedAt: Date.now() };
+      // The tools this session offers: only their names are recorded; a call to any other name (a model's
+      // invention, which can carry text) is recorded as unknown_tool (#323 review).
+      const usageClock = { roundStartedAt: Date.now(), knownTools: new Set(((session as { getAllTools?(): PiToolInfoLike[] }).getAllTools?.() ?? []).map((tool) => tool.name)) };
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
         // The usage ledger (#323): each model call the session makes (a reply, a tool round, a compaction).

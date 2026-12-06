@@ -34,14 +34,21 @@ function replyText(message: unknown): string {
   return content.map((part) => ((part as { type?: unknown } | null)?.type === "text" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "")).join("");
 }
 
-/** The names of the tools an assistant message called (names only, never arguments). */
-export function toolNamesOfAssistantMessage(message: unknown): string[] {
+/** A tool call to a name the turn doesn't offer: the name is the model's own text, so it isn't kept. */
+export const UNKNOWN_TOOL_NAME = "unknown_tool";
+
+/**
+ * The names of the tools an assistant message called (names only, never arguments). A name not in
+ * `knownTools` (the tools the turn offered) is recorded as unknown_tool: a model can call any name,
+ * and a made-up one is text it wrote. No set given: the turn offered no tools.
+ */
+export function toolNamesOfAssistantMessage(message: unknown, knownTools?: ReadonlySet<string>): string[] {
   const content = message && typeof message === "object" ? (message as { content?: unknown }).content : undefined;
   if (!Array.isArray(content)) return [];
   return content
     .filter((block) => (block as { type?: unknown } | null)?.type === "toolCall")
     .map((block) => (block as { name?: unknown }).name)
-    .filter((name): name is string => typeof name === "string");
+    .map((name) => (typeof name === "string" && knownTools?.has(name) ? name : UNKNOWN_TOOL_NAME));
 }
 
 /**
@@ -53,33 +60,41 @@ export function recordPiModelCall(
   model: { provider: string; id: string; api?: string },
   assistant: unknown,
   purpose: UsagePurpose,
-  input: { sent?: string[]; startedAt?: number } = {},
+  input: { sent?: string[]; startedAt?: number; knownTools?: ReadonlySet<string> } = {},
 ): void {
   const stopReason = (assistant as { stopReason?: unknown } | undefined)?.stopReason;
   const counts = usageFromPiMessage(assistant);
   const brokeOff = stopReason === "error" || stopReason === "aborted";
+  // A call that broke off with no counts (Pi's stand-in message for a request that failed, often before
+  // it reached the provider) is not a billed call: nothing is recorded (#323 review).
+  if (brokeOff && !counts) return;
   recordModelUsage({
     provider: model.provider,
     model: model.id,
     deployment: piModelDeployment(model),
     ...(counts ?? (brokeOff ? {} : { inputTokens: estimateUsageTokens(...(input.sent ?? [])), outputTokens: estimateUsageTokens(replyText(assistant)) })),
     estimated: !counts && !brokeOff,
-    toolNames: toolNamesOfAssistantMessage(assistant),
+    toolNames: toolNamesOfAssistantMessage(assistant, input.knownTools),
     stopReason: typeof stopReason === "string" ? stopReason : undefined,
     durationMs: input.startedAt === undefined ? undefined : Date.now() - input.startedAt,
   }, purpose);
 }
 
 let ledger: UsageLedger | undefined;
+let ledgerFailedAt = 0;
 let lastPruneAt = 0;
 const PRUNE_EVERY_MS = 60 * 60 * 1000;
 
 /** The gateway's open ledger (opened on first use), or undefined when it can't be opened. */
 export function gatewayUsageLedger(): UsageLedger | undefined {
   if (ledger) return ledger;
+  // After a failure, tried again a minute later, not on every model call.
+  if (ledgerFailedAt && Date.now() - ledgerFailedAt < 60_000) return undefined;
   try {
     ledger = new UsageLedger(usageLedgerPath(runtimePathsFromEnv()));
+    ledgerFailedAt = 0;
   } catch (error) {
+    ledgerFailedAt = Date.now();
     console.warn(`[mindstone] the usage ledger could not be opened; model calls are not counted: ${error instanceof Error ? error.message : String(error)}`);
     ledger = undefined;
   }
@@ -125,7 +140,7 @@ export function recordPiCompactionUsage(result: unknown, model: { provider: stri
 export function recordPiSessionUsageEvent(
   event: { type?: string; message?: unknown; result?: unknown; aborted?: boolean },
   sessionModel: { provider: string; id: string; api?: string },
-  clock: { roundStartedAt: number },
+  clock: { roundStartedAt: number; knownTools?: ReadonlySet<string> },
 ): void {
   try {
     const message = event.message as { role?: unknown; provider?: unknown; model?: unknown; api?: unknown } | undefined;
@@ -138,7 +153,7 @@ export function recordPiSessionUsageEvent(
       const model = typeof message.provider === "string" && typeof message.model === "string"
         ? { provider: message.provider, id: message.model, api: typeof message.api === "string" ? message.api : sessionModel.api }
         : sessionModel;
-      recordPiModelCall(model, message, toolNamesOfAssistantMessage(message).length > 0 ? "tool_round" : "chat_reply", { startedAt: clock.roundStartedAt });
+      recordPiModelCall(model, message, toolNamesOfAssistantMessage(message).length > 0 ? "tool_round" : "chat_reply", { startedAt: clock.roundStartedAt, knownTools: clock.knownTools });
       clock.roundStartedAt = Date.now();
       return;
     }
