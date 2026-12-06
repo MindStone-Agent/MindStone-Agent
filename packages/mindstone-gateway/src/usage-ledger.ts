@@ -12,6 +12,7 @@ import {
   usageConversationDetail,
   usageGroupsCsv,
   usagePriceTable,
+  priceTableForDisplay,
   estimateUsageTokens,
   piModelDeployment,
   recordModelUsage,
@@ -370,7 +371,19 @@ export function handleUsageAdminRequest(input: {
       return;
     }
     if (url.pathname === "/admin/usage/models") {
-      sendJson(res, 200, { ok: true, scope, currency: "USD", models: ledger.models(filter, prices) });
+      // A model's price, as the report uses it: a source holding a credential (stored before the check)
+      // is hidden as on the price table route, and a non-admin gets no source at all (the price table is
+      // an admin's; My usage shows costs, not where prices came from).
+      const models = ledger.models(filter, prices).map((model) => {
+        if (!model.price) return model;
+        const shown = priceTableForDisplay([model.price])[0] as Record<string, unknown>;
+        if (!viewer.admin) {
+          const { source: _source, asOf: _asOf, ...numbers } = shown;
+          return { ...model, price: numbers };
+        }
+        return { ...model, price: shown };
+      });
+      sendJson(res, 200, { ok: true, scope, currency: "USD", models });
       return;
     }
   } catch (error) {

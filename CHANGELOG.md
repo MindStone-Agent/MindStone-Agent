@@ -47,6 +47,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   With the block present, `mindstone doctor` validates it: invalid settings fail when classification is on and only warn when it is off. When it is on, the doctor also warns that enforcement isn't wired yet, warns `classification.fail_open` while no clearance rule is below the top level (listing the safety caps that will apply whatever the model table says, as their PRs land), and lists each agent's model with its clearance. New smoke: `scripts/smoke-classification.sh` (`npm run smoke:classification`). Design: `docs/operations/DATA_CLASSIFICATION_DESIGN.md`.
 
 ### Fixed
+- **The price table has its own admin route** (#323): `GET`/`PUT /admin/usage/prices` read and save it whole, unmasked, with a strong `If-Match` etag (a second editor gets `412`) and an audit entry. A save that adds or changes a source holding a credential is refused, and one stored before is shown hidden. The masked `GET /admin/config` no longer carries `usage.prices`, and `PATCH /admin/config/usage` refuses a `prices` key, so saving one price can't write masked text over other entries' sources.
 - **The host updater says `running` as soon as it takes a request** (#322), before it resolves the release, so the gateway refuses a second request for the whole run. Until now there were a few seconds in which a second request was accepted and later overwrote the first run's result.
 
 ## [0.2.0-beta] - 2026-12-06
