@@ -183,7 +183,7 @@ dc() {
   # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env only.
   for name in $(compgen -e); do
     case "${name}" in
-      COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | \
+      COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | \
         MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
     esac
   done

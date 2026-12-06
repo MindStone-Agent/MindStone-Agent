@@ -423,7 +423,7 @@ What differs from the bash installer:
 - Don't run `install-stack.sh --ref <a ref from before #180>` on a folder `install-stack.ps1` made: that older `compose.yml` doesn't know the volume and would start MongoDB on an empty `data/mongo`.
 - Before starting, it also checks that Docker Desktop runs Linux containers and that Windows hasn't reserved either port (`netsh interface ipv4 show excludedportrange protocol=tcp`).
 - The Console's clone (`console-src`) is made with no user or system git config (so Git for Windows' `core.autocrlf` doesn't change its line endings) and with long paths allowed. Its commit is printed and kept in `.env` as `CONSOLE_COMMIT`, as with the bash installer.
-- No host updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): the Console's Updates card shows when a newer release is out, with the bash command; on Windows, run this installer again with `-Ref <tag> -ConsoleRef <tag>`.
+- No host updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): the Console's Updates card shows when a newer release is out, with the PowerShell command that installs it: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/<tag>/install-stack.ps1))) -Ref <tag> -ConsoleRef <tag>`.
 
 **Check** (in PowerShell; they count and compare, and never show a value):
 
