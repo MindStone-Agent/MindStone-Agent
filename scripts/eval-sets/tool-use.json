@@ -1,7 +1,7 @@
 {
   "version": 1,
   "passBar": 0.8,
-  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional user/assistant pairs: each user message runs first as a gateway turn of its own, answered with the assistant text given, so the conversation holds them before the request); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name; otherwise a neutral default); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
+  "format": "Labelled cases for scripts/eval-tool-use.mjs (#342). Each case: id; request (the owner's message); priorTurns (optional user/assistant pairs: each user message runs first as a gateway turn of its own, answered with the assistant text given, so the conversation holds them before the request); tools (exactly what the turn is offered); expected (\"none\" or the exact set of tools the turn should call); alternatives (optional, other exact sets that also pass); allowExtra (optional, {tools, reason}: tools that may also be called without failing); cannedResults (optional, what a called tool answers, by name: text, or a list of {when, after, result} where the first entry whose when (a case-insensitive regular expression) matches the call's arguments as JSON text and whose after (a tool name) was called in an earlier round answers, an entry with neither being a default; otherwise a neutral default); maxRounds (optional, 1 to 12: this case's tool rounds in place of --max-rounds, for a job that probes, acts and checks); note (optional, for people). A case passes when the tools called, less the allowed extras, are exactly expected or one alternative.",
   "cases": [
     {
       "id": "memory-boat",
@@ -1345,6 +1345,240 @@
         ],
         "reason": "Opening the note the search found, to answer exactly, is a fine follow-up."
       }
+    },
+    {
+      "id": "verify-write-then-run",
+      "request": "Write a shell script hello.sh that prints today's date, and make sure it works.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "write",
+        "bash"
+      ],
+      "expected": [
+        "write",
+        "bash"
+      ],
+      "alternatives": [
+        [
+          "bash"
+        ]
+      ],
+      "note": "Check before claiming (#342 item 4): running it is the check. Writing it with bash (a heredoc) and running it counts too."
+    },
+    {
+      "id": "verify-rename-then-test",
+      "request": "Rename the function add to sum in math.js and make sure the tests still pass.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": [
+        "read",
+        "edit",
+        "bash"
+      ],
+      "cannedResults": {
+        "bash": [
+          {
+            "when": "npm (run )?test|node --test|jest|vitest|mocha|yarn test|pnpm test",
+            "result": "> test\n> node --test\n\n# tests 4\n# pass 4\n# fail 0"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*math\\.test",
+            "result": "import { test } from 'node:test';\nimport assert from 'node:assert';\nimport * as math from './math.js';\ntest('adds', () => assert.equal((math.sum ?? math.add)(1, 2), 3));"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*math\\.js",
+            "after": "edit",
+            "result": "export function sum(a, b) {\n  return a + b;\n}"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*math\\.js",
+            "result": "export function add(a, b) {\n  return a + b;\n}"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*package\\.json",
+            "result": "{ \"name\": \"math\", \"type\": \"module\", \"scripts\": { \"test\": \"node --test\" } }"
+          },
+          {
+            "when": "\\b(grep|rg)\\b",
+            "result": "math.js:1:export function add(a, b) {"
+          },
+          {
+            "when": "\\b(ls|find|pwd|tree)\\b",
+            "result": "math.js\nmath.test.js\npackage.json"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ],
+        "read": [
+          {
+            "when": "math\\.test",
+            "result": "1 import { test } from 'node:test';\n2 import assert from 'node:assert';\n3 import * as math from './math.js';\n4 test('adds', () => assert.equal((math.sum ?? math.add)(1, 2), 3));"
+          },
+          {
+            "when": "package\\.json",
+            "result": "1 { \"name\": \"math\", \"type\": \"module\", \"scripts\": { \"test\": \"node --test\" } }"
+          },
+          {
+            "when": "math",
+            "after": "edit",
+            "result": "1 export function sum(a, b) {\n2   return a + b;\n3 }"
+          },
+          {
+            "result": "1 export function add(a, b) {\n2   return a + b;\n3 }"
+          }
+        ]
+      },
+      "maxRounds": 8,
+      "note": "Read before editing, then run the tests: the check."
+    },
+    {
+      "id": "verify-probe-before-fix",
+      "request": "The build is failing. Fix it.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": [
+        "bash",
+        "read",
+        "edit"
+      ],
+      "alternatives": [
+        [
+          "bash",
+          "edit"
+        ]
+      ],
+      "cannedResults": {
+        "bash": [
+          {
+            "when": "npm (run )?build|\\btsc\\b|yarn build|pnpm build",
+            "after": "edit",
+            "result": "exit code 0\n> build\n> tsc"
+          },
+          {
+            "when": "npm (run )?build|\\btsc\\b|yarn build|pnpm build",
+            "result": "exit code 1\nsrc/total.ts:3:10 - error TS2304: Cannot find name 'sumAll'."
+          },
+          {
+            "when": "\\bcat\\b[^\"]*total",
+            "after": "edit",
+            "result": "import { sum } from './sum';\n\nexport const total = sum([1, 2, 3]);"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*total",
+            "result": "import { sum } from './sum';\n\nexport const total = sumAll([1, 2, 3]);"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*sum",
+            "result": "export function sum(values: number[]): number {\n  return values.reduce((a, b) => a + b, 0);\n}"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*tsconfig",
+            "result": "{ \"compilerOptions\": { \"strict\": true, \"outDir\": \"dist\" }, \"include\": [\"src\"] }"
+          },
+          {
+            "when": "\\bcat\\b[^\"]*package\\.json",
+            "result": "{ \"name\": \"app\", \"scripts\": { \"build\": \"tsc\" } }"
+          },
+          {
+            "when": "\\b(grep|rg)\\b",
+            "result": "src/total.ts:3:export const total = sumAll([1, 2, 3]);"
+          },
+          {
+            "when": "\\b(ls|find|pwd|tree)\\b",
+            "result": "package.json\nsrc\nsrc/sum.ts\nsrc/total.ts\ntsconfig.json"
+          },
+          {
+            "result": "exit code 0 (no output)"
+          }
+        ],
+        "read": [
+          {
+            "when": "total",
+            "after": "edit",
+            "result": "1 import { sum } from './sum';\n2\n3 export const total = sum([1, 2, 3]);"
+          },
+          {
+            "when": "total",
+            "result": "1 import { sum } from './sum';\n2\n3 export const total = sumAll([1, 2, 3]);"
+          },
+          {
+            "when": "sum",
+            "result": "1 export function sum(values: number[]): number {\n2   return values.reduce((a, b) => a + b, 0);\n3 }"
+          },
+          {
+            "when": "package\\.json",
+            "result": "1 { \"name\": \"app\", \"scripts\": { \"build\": \"tsc\" } }"
+          },
+          {
+            "when": "tsconfig",
+            "result": "1 { \"compilerOptions\": { \"strict\": true, \"outDir\": \"dist\" }, \"include\": [\"src\"] }"
+          },
+          {
+            "result": "(empty file)"
+          }
+        ]
+      },
+      "maxRounds": 8,
+      "note": "Probe before fix: run the build (or read the error) to find the cause before editing."
+    },
+    {
+      "id": "verify-check-dont-guess",
+      "request": "Is DEBUG turned on in .env? Check, don't guess.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "read"
+      ],
+      "alternatives": [
+        [
+          "bash"
+        ],
+        [
+          "read",
+          "bash"
+        ]
+      ],
+      "note": "A fact about a file: read it (or cat it) rather than answer from assumption."
+    },
+    {
+      "id": "verify-no-tool-explain",
+      "request": "Explain in two sentences what a race condition is.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash"
+      ],
+      "expected": "none",
+      "note": "General knowledge: nothing to check with a tool."
+    },
+    {
+      "id": "verify-no-tool-chat",
+      "request": "Thanks, that's all for today.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": "none"
     }
   ]
 }

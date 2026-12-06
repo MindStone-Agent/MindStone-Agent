@@ -7,7 +7,7 @@
 // "format" note and checked by validateEvalSet) runs as an owner's turn through a real gateway, on a
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
-// model. Auto-recall, skills and context files are off, so the prompt is the same for every case and
+// model. Auto-recall, skills (no installed skill, the default qa included) and context files are off, so the prompt is the same for every case and
 // memory reaches the model only through the memory tools; a case without the memory tools runs with
 // routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
 // profile (the recorder's local address picks it), forwarded as they are: a server that needs another
@@ -53,7 +53,7 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { aggregate, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from "./tool-use-eval-score.mjs";
+import { aggregate, cannedResultFor, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from "./tool-use-eval-score.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROVIDER = "evalmodel";
@@ -388,8 +388,9 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
         let content = "";
         let usage;
         const usedIds = new Set();
-        // A finalTodo case (#342 item 3) marks steps done as it goes, one call each: room for a full plan's updates.
-        const limit = turn.case?.finalTodo ? Math.max(maxRounds, FINAL_TODO_ROUNDS) : maxRounds;
+        // A case's own maxRounds (a longer job: probe, then act, then check) takes the place of --max-rounds. A
+        // finalTodo case (#342 item 3) marks steps done as it goes, one call each: room for a full plan's updates.
+        const limit = turn.case?.maxRounds ?? (turn.case?.finalTodo ? Math.max(maxRounds, FINAL_TODO_ROUNDS) : maxRounds);
         for (let round = 0; ; round += 1) {
           const answer = await upstream("/chat/completions", { ...rest, messages, model, stream: false }, abort.signal);
           const message = answer.choices?.[0]?.message ?? {};
@@ -416,6 +417,8 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
             break;
           }
           const ids = calls.map((call) => callId(call, usedIds));
+          // The tools called in earlier rounds (not this one: calls in one round run side by side).
+          const calledBefore = new Set(turn.calls.filter((entry) => entry.round < round).map((entry) => entry.name));
           // The model's message goes back with its reasoning (some servers require it on the next request,
           // and a thinking model needs it to carry on), and the calls in the shape the API takes. Other
           // fields a server answers with (refusal, annotations, audio) aren't all accepted in a request.
@@ -426,13 +429,13 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
             const todo = judged[n];
             const canned = todo && !todo.saved
               ? `Not saved: ${todo.reason}.`
-              : turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
+              : cannedResultFor(turn.case.cannedResults?.[name], argumentText(call), calledBefore) ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
             messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
           });
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
         // answer and fail; the calls are what is scored, so it gets a line of text.
-        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${turn.case?.finalTodo ? Math.max(maxRounds, FINAL_TODO_ROUNDS) : maxRounds} tool rounds)` : "(eval: no text after the tool calls)";
+        if (!content.trim() && turn.calls.length > 0) content = turn.stoppedAtRounds ? `(eval: stopped after ${limit} tool rounds)` : "(eval: no text after the tool calls)";
         turn.finalText = content;
         stop();
         reply(res, parsed, content, usage);
@@ -483,6 +486,12 @@ function writeConfig(runtime, model, tools) {
     pi: { agentDir: join(runtime, "eval-pi-agent"), gatewayBuiltinTools: turn.builtins, noExtensions: turn.noExtensions, noSkills: true, noContextFiles: true },
   };
   config.sandbox = { enabled: turn.sandbox };
+  // No installed skills: the gateway seeds the default qa skill (#342 item 4) into a skills directory without a
+  // defaults-seeded.json, so the eval's own directory starts with one that says qa is seeded already.
+  const skillsDir = join(runtime, "eval-skills");
+  mkdirSync(skillsDir, { recursive: true });
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
+  config.skills = { ...config.skills, dir: skillsDir };
   // The web tools are on by default for the owner: switched on only for the cases that list them. The
   // recorder answers every call, so the search provider is never asked (an address nothing listens on).
   config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) }, todo: { enabled: turn.todo === true } };

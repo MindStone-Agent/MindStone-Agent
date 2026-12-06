@@ -410,6 +410,7 @@ import {
   buildMindStoneSkillsPrompt,
   skillDraftsDir,
   skillsDirFromConfig,
+  seedDefaultMindStoneSkills,
   uninstallMindStoneSkill,
   readDisabledMindStoneSkills,
   setMindStoneSkillDisabled,
@@ -8241,6 +8242,53 @@ function writeFileAtomic(path: string, content: string, mode: number): void {
   }
 }
 
+/** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */
+function skillUninstalledBefore(dataDir: string, id: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(`${dataDir}/admin/audit.jsonl`, "utf8");
+  } catch {
+    return false;
+  }
+  return text.split("\n").some((line) => {
+    if (!line.includes("skill_uninstalled")) return false;
+    try {
+      const event = JSON.parse(line) as { action?: unknown; skill?: unknown };
+      return event.action === "skill_uninstalled" && event.skill === id;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Skills every install starts with (#342 item 4: qa), each installed once; see SKILLS.md "Default skills". Under the
+ * admin write lock, like any skill install, and audited as the system's. A config that doesn't load seeds nothing:
+ * the skills directory can't be known, and a later start tries again.
+ */
+async function seedDefaultSkillsAtStart(): Promise<void> {
+  const paths = runtimePathsFromEnv();
+  const loaded = loadGatewayConfig();
+  if (loaded.error) {
+    console.warn("[mindstone] the default skills were not checked: the config file doesn't load");
+    return;
+  }
+  await withAdminWriteLock(() => {
+    try {
+      const result = seedDefaultMindStoneSkills(skillsDirFromConfig(loaded.config, paths), {
+        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+      });
+      for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill" });
+      if (result.installed.length > 0) console.log(`[mindstone] installed the default skill(s): ${result.installed.join(", ")}`);
+      for (const skip of result.skipped) {
+        console.warn(`[mindstone] the default skill "${skip.id}" was not installed: it would push an installed skill out of the skills prompt budget`);
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the default skills were not installed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+}
+
 /** Append-only audit of admin writes and refusals, with the deciding user id. Never holds secret values. */
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
@@ -10038,6 +10086,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  await seedDefaultSkillsAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;

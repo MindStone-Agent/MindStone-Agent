@@ -143,6 +143,17 @@ export const SAVE_TOOLS_WHEN_TO_USE: readonly string[] = [
 ];
 
 /**
+ * Verify before claiming, probe before fixing (#342 item 4): on turns with a tool that can do work or check it
+ * (VERIFY_TOOLS), not on a memory-only or web-only turn. A tool's result or a delegated agent's report is a claim
+ * until checked.
+ */
+export const VERIFY_LINE =
+  "- check before you claim: before you say something is done, fixed or true, check it with a tool when you can (read the file back, run the command or test again) and say what you checked; a tool's or another agent's report is a claim until then. When something is broken, find the cause first (read the error, inspect the state) before changing anything.";
+
+/** The tools that do work or can check it: a turn with one of them gets VERIFY_LINE. */
+export const VERIFY_TOOLS: readonly string[] = ["bash", "read", "write", "edit", "delegate", "share_file"];
+
+/**
  * Eval probes only (scripts/eval-tool-use.mjs --tool-line / --drop-tool-line): with MINDSTONE_EVAL=1, MINDSTONE_EVAL_TOOL_LINES, a JSON
  * object of tool name to a replacement line, or null to drop that tool's line. Unset in every install; anything
  * that isn't such an object is ignored.
@@ -173,7 +184,7 @@ export function whenToUse(names: readonly string[]): string[] {
   if (names.includes("memory_save") || names.includes("working_note_add")) lines.push(...SAVE_TOOLS_WHEN_TO_USE);
   if (names.includes("memory_save") && names.includes("working_note_add")) lines.push(SAVE_TOOLS_WHICH_TOOL);
   if (lines.length === 0) return [];
-  return ["When to use them. Call a tool only when the request needs it; answer small talk and general-knowledge questions directly.", ...lines];
+  return ["When to use them. Call a tool only when the request needs it; answer small talk and general-knowledge questions directly.", ...lines, ...(names.some((name) => VERIFY_TOOLS.includes(name)) ? [VERIFY_LINE] : [])];
 }
 
 /**

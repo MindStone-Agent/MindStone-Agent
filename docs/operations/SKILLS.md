@@ -8,9 +8,11 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Two skills ship with MindStone. Neither is in the agent's prompt until an admin
-makes a draft from it and installs it (installing needs advanced settings turned
-on): on the Console's Skills page (build one from a built-in skill), or `mindstone skill build --from-builtin <id>` then
+Two skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
+"Default skills" below. `integration-builder`
+is in the agent's prompt only after an admin makes a draft from it and installs it
+(installing needs advanced settings turned on): on the Console's Skills page (build one
+from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 `mindstone skill install <id>`.
 
 | Id | What it is for | Size in the prompt |
@@ -31,6 +33,28 @@ These are instructions to the model, not something the gateway enforces. Its
 installed under one of them stays as it is and shadows the built-in;
 `skill build --from-builtin` then needs `--force`. A persona proposal can't
 bring a new skill under a built-in's id.
+
+## Default skills
+
+The gateway installs the built-in `qa` skill the first time it starts on an install, once,
+and remembers that in `<skills dir>/defaults-seeded.json`. It needs no advanced-settings
+permission, and the admin audit log records it as `skill_installed` by user `system`.
+
+- **Uninstalling or disabling it afterwards sticks**: a restart doesn't bring it back.
+  On an install from before this file existed, an uninstall the admin audit log records
+  counts too. Deleting `defaults-seeded.json` (with no such audit entry) installs it again
+  at the next start.
+- **A skill already installed under the id `qa`** (a custom one) is never replaced.
+- **It never pushes another skill out of the prompt budget.** If installing it would
+  leave an installed skill over the budget (or skills are over it already), the gateway
+  skips it, logs a warning, and tries again at each start until there is room. Disabled
+  skills aren't counted, so enabling one later can still go over.
+- **A config file that doesn't load** installs nothing; the next start tries again.
+- **Who gets it:** like any installed skill, every turn that gets skills, which includes
+  the turns of channel senders allowed tools, not only the owner's own.
+- **Editing it:** it is installed, so building a draft from the built-in `qa` is refused
+  (`409`, "already installed") without force: `skill build --from-builtin qa --force`,
+  or uninstall it first.
 
 ## The prompt budget
 
