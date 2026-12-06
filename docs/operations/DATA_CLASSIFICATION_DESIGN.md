@@ -52,7 +52,9 @@ PR 2 settles these:
 - **CLI chat's handoff session check applies only with classification on**, so an install without
   the block is unchanged; the gateway has always checked.
 - **One turn at a time per conversation** decides and records its level (an in-process lock in the
-  gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise.
+  gateway, and in CLI chat), so a concurrent turn never reads a level that is about to rise. The lock
+  doesn't span processes (CLI chat and the gateway on one session key); the last check below covers
+  that on `pi-session`.
 - **The last check before a turn is sent.** The Pi providers call a check with the model they
   actually resolved (Pi answers an id it doesn't know on its default model), inside the Pi session's
   file lock on `pi-session`, after any rewind: the turn's level and the conversation's level as it is

@@ -190,8 +190,9 @@ export function buildTurnLedger(input: {
     const latestText = [...content].reverse().find(hasText);
     if (latestUser) picked.add(latestUser);
     if (latestText) picked.add(latestText);
-    // This turn's messages: everything after the last reply, or after the last refusal (whose messages never went in).
-    const anchor = input.entries.reduce((at, entry, index) => (entry.role === "assistant" || (entry.role === "event" && entry.metadata?.event === "classification_decision") ? index : at), -1);
+    // This turn's messages: everything after the last reply, or after the last refusal (whose messages never
+    // went in). A refusal is the gateway's: labelled, which no client-written entry can be.
+    const anchor = input.entries.reduce((at, entry, index) => (entry.role === "assistant" || (entry.role === "event" && entry.metadata?.event === "classification_decision" && entry.classification !== undefined) ? index : at), -1);
     for (const entry of input.entries.slice(anchor + 1)) if (entry.role !== "event") picked.add(entry);
     for (const entry of content) if (entry.role === "system") picked.add(entry);
     for (const entry of picked) labels.push(ledgerEntryLabel(policy, entry));
