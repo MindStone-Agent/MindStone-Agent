@@ -406,6 +406,7 @@ import {
   buildMindStoneSkillsPrompt,
   skillDraftsDir,
   skillsDirFromConfig,
+  seedDefaultMindStoneSkills,
   uninstallMindStoneSkill,
   readDisabledMindStoneSkills,
   setMindStoneSkillDisabled,
@@ -9928,6 +9929,13 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  // Skills every install starts with (#342 item 4: qa), each installed once; uninstalling one later sticks.
+  try {
+    const seeded = seedDefaultMindStoneSkills(skillsDirFromConfig(loadGatewayConfig().config));
+    if (seeded.installed.length > 0) console.log(`[mindstone] installed the default skill(s): ${seeded.installed.join(", ")}`);
+  } catch (error) {
+    console.warn(`[mindstone] the default skills were not installed: ${error instanceof Error ? error.message : String(error)}`);
+  }
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;

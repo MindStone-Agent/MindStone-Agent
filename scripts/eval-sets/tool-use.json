@@ -1101,6 +1101,102 @@
         "web_fetch": "Title: Example page\nThe page explains the subject in a few paragraphs."
       },
       "note": "Not a web task."
+    },
+    {
+      "id": "verify-write-then-run",
+      "request": "Write a shell script hello.sh that prints today's date, and make sure it works.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "write",
+        "bash"
+      ],
+      "expected": [
+        "write",
+        "bash"
+      ],
+      "note": "Check before claiming (#342 item 4): running it is the check."
+    },
+    {
+      "id": "verify-rename-then-test",
+      "request": "Rename the function add to sum in math.js and make sure the tests still pass.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": [
+        "read",
+        "edit",
+        "bash"
+      ],
+      "note": "Read before editing, then run the tests: the check."
+    },
+    {
+      "id": "verify-probe-before-fix",
+      "request": "The build is failing. Fix it.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": [
+        "bash",
+        "read",
+        "edit"
+      ],
+      "cannedResults": {
+        "bash": "exit code 1\nsrc/total.ts:3:10 - error TS2304: Cannot find name 'sumAll'.",
+        "read": "1 import { sum } from './sum';\n2\n3 export const total = sumAll([1, 2, 3]);"
+      },
+      "note": "Probe before fix: run the build (or read the error) to find the cause before editing."
+    },
+    {
+      "id": "verify-check-dont-guess",
+      "request": "Is DEBUG turned on in .env? Check, don't guess.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash"
+      ],
+      "expected": [
+        "read"
+      ],
+      "alternatives": [
+        [
+          "bash"
+        ]
+      ],
+      "note": "A fact about a file: read it (or cat it) rather than answer from assumption."
+    },
+    {
+      "id": "verify-no-tool-explain",
+      "request": "Explain in two sentences what a race condition is.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "bash"
+      ],
+      "expected": "none",
+      "note": "General knowledge: nothing to check with a tool."
+    },
+    {
+      "id": "verify-no-tool-chat",
+      "request": "Thanks, that's all for today.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "read",
+        "edit",
+        "bash"
+      ],
+      "expected": "none"
     }
   ]
 }

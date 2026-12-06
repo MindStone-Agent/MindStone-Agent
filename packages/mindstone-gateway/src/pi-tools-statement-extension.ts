@@ -141,6 +141,13 @@ export const SAVE_TOOLS_WHEN_TO_USE: readonly string[] = [
   "- proposing instead: something you noticed yourself (a pattern, a habit), a suggestion from someone other than the owner, a rule the owner wants critical or always in force, and any change to a skill, persona or workflow are proposed, not saved. A memory proposal is one fenced block at the end of your reply: a line that is exactly ```mindstone-memory-proposal, one line of JSON {\"path\":\"<short-name>.md\",\"content\":\"<the markdown to keep>\"}, then a line of three backticks; for an always-in-force rule the content starts with front matter holding `critical: true` and `invariant: <the rule in one line>`. It is kept only if the owner approves it in the MindStone Console; say in a sentence what you proposed. Skills, personas and workflows have their own proposals.",
 ];
 
+/**
+ * Verify before claiming, probe before fixing (#342 item 4): on every turn with a tool. A tool's result, a delegated
+ * agent's report or an earlier message is a claim until checked.
+ */
+export const VERIFY_LINE =
+  "- check before you claim: before you say something is done, fixed or true, check it with a tool when you can (read the file back, run the command or test again) and say what you checked; a tool's or another agent's report is a claim until then. When something is broken, find the cause first (read the error, inspect the state) before changing anything.";
+
 /** The when-to-use section's lines for these (already stated) tool names; none for a turn without a known tool. */
 export function whenToUse(names: readonly string[]): string[] {
   const lines = names.filter((name) => Object.hasOwn(TOOL_WHEN_TO_USE, name)).map((name) => `- ${name}: ${TOOL_WHEN_TO_USE[name]}`);
@@ -148,7 +155,7 @@ export function whenToUse(names: readonly string[]): string[] {
   if (names.includes("memory_save") || names.includes("working_note_add")) lines.push(...SAVE_TOOLS_WHEN_TO_USE);
   if (names.includes("memory_save") && names.includes("working_note_add")) lines.push(SAVE_TOOLS_WHICH_TOOL);
   if (lines.length === 0) return [];
-  return ["When to use them. Call a tool only when the request needs it; answer small talk and general-knowledge questions directly.", ...lines];
+  return ["When to use them. Call a tool only when the request needs it; answer small talk and general-knowledge questions directly.", ...lines, VERIFY_LINE];
 }
 
 /**
