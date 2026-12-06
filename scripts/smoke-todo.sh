@@ -30,7 +30,7 @@
 #       turn, and afterwards that is the plan, with a todo_update event "rewound". An edit does the same.
 #   G6. Classification on: a card number in a step (a detector hit secret redaction leaves) is masked in the
 #       file and the route.
-#   G7. Off: no tool, no <plan> in the prompt though a plan file exists, and the route answers 404.
+#   G7. Off: no tool, no <plan> in the prompt though a plan file exists, and GET answers 404; Clear still clears.
 #   G8. Caps: a 21-item plan and the 11th call of a turn are refused; nothing past the cap is written.
 # Binds gateway port base+87; the model stub picks a free port.
 set -euo pipefail
@@ -418,7 +418,9 @@ const offRecord = records().slice(offBefore).find((r) => r.trigger.includes("jus
 if (offRecord?.tools?.includes("todo") || offRecord?.plans?.length) bad.push("G7 off: offered todo or placed a plan: " + JSON.stringify({ tools: offRecord?.tools, plans: offRecord?.plans }));
 if (!fs.existsSync(todoFile(keyOf(R), paths))) bad.push("G7 control: the plan file should still exist");
 if ((await plan(R)).status !== 404) bad.push("G7 off: the route still shows the plan");
-if ((await plan(R, "DELETE")).status !== 404 || !fs.existsSync(todoFile(keyOf(R), paths))) bad.push("G7 off: a DELETE answered differently from GET, or removed the file");
+// Clear while off still clears: it never looks done while the plan stays.
+if ((await plan(R, "DELETE")).status !== 200 || fs.existsSync(todoFile(keyOf(R), paths))) bad.push("G7 off: a DELETE didn't clear the plan");
+if ((await plan(R, "DELETE")).status !== 404) bad.push("G7 a second DELETE (nothing left) isn't the 404");
 setConfig((c) => { delete c.tools.todo; });
 
 // G8. Caps.

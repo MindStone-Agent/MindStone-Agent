@@ -56,6 +56,40 @@ import { aggregate, EVAL_KNOWN_TOOLS, scoreCase, toolSet, validateEvalSet } from
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PROVIDER = "evalmodel";
 
+/**
+ * The todo tool's own judgement of a call (#342 item 3), with its own code, never a copy of its rules: Pi's
+ * argument parser and schema check (a call they refuse never reaches the tool and uses no slot), the tool's
+ * per-turn cap, and core's checkTodoItems. Loaded on first use (it needs the built gateway).
+ */
+let todoJudge;
+export async function loadTodoJudge() {
+  if (todoJudge) return todoJudge;
+  const ai = await import(join(ROOT, "vendor/pi/packages/ai/dist/index.js"));
+  const core = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
+  const { todoToolsForTurn } = await import(join(ROOT, "packages/mindstone-gateway/dist/todo-tool.js"));
+  const [tool] = todoToolsForTurn({ config: { routing: { mode: "pi-session" } }, mode: "pi-session", audience: "owner", delegateChild: false, sessionKey: "eval", agentId: "eval", runId: "eval" }, { appendEvent() {} });
+  todoJudge = (counter, argumentsText) => {
+    let validated;
+    try {
+      validated = ai.validateToolArguments(tool, { type: "toolCall", id: "eval", name: "todo", arguments: ai.parseStreamingJson(argumentsText) });
+    } catch (error) {
+      return { reached: false, saved: false, reason: String(error?.message ?? error).split("\n")[0] };
+    }
+    counter.reached += 1;
+    if (counter.reached > core.TODO_MAX_CALLS_PER_TURN) return { reached: true, saved: false, reason: `this turn already made ${core.TODO_MAX_CALLS_PER_TURN} todo calls` };
+    const checked = core.checkTodoItems(validated?.items);
+    return checked.ok ? { reached: true, saved: true, items: checked.items } : { reached: true, saved: false, reason: checked.reason };
+  };
+  return todoJudge;
+}
+
+/** Each todo call of a turn (in order) annotated with the tool's judgement: { reached, saved, items?, reason? }. */
+export async function annotateTodoCalls(calls) {
+  const judge = await loadTodoJudge();
+  const counter = { reached: 0 };
+  return calls.map((call) => (call?.name === "todo" ? { ...call, todo: judge(counter, typeof call.arguments === "string" ? call.arguments : JSON.stringify(call.arguments ?? {})) } : call));
+}
+
 /** The tool rounds a finalTodo case may take at least (#342 item 3): a plan of up to 20 steps, updated as it goes. */
 export const FINAL_TODO_ROUNDS = 12;
 
@@ -352,10 +386,15 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           const message = answer.choices?.[0]?.message ?? {};
           usage = answer.usage;
           const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+          const judged = [];
           for (const call of calls) {
             const text = argumentText(call);
+            const name = String(call.function?.name ?? "") || "(unnamed)";
+            // The todo tool's judgement, as the product would make it (the gateway runs every call Pi accepts).
+            const todo = name === "todo" && todoJudge ? todoJudge(turn.todoCounter ??= { reached: 0 }, text) : undefined;
+            judged.push(todo);
             // A call with no name is the model's mistake, and is scored as a call of "(unnamed)".
-            turn.calls.push({ round, name: String(call.function?.name ?? "") || "(unnamed)", arguments: text, argumentsValid: parsesAsObject(text), ...(round >= limit ? { unanswered: true } : {}) });
+            turn.calls.push({ round, name, arguments: text, argumentsValid: parsesAsObject(text), ...(todo ? { todo } : {}), ...(round >= limit ? { unanswered: true } : {}) });
           }
           if (calls.length === 0) {
             content = textOf(message.content);
@@ -375,7 +414,10 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           messages.push({ role: "assistant", content: textOf(message.content) || null, ...reasoning, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
           calls.forEach((call, n) => {
             const name = String(call.function?.name ?? "");
-            const canned = turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
+            const todo = judged[n];
+            const canned = todo && !todo.saved
+              ? `Not saved: ${todo.reason}.`
+              : turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
             messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
           });
         }
@@ -534,6 +576,8 @@ async function main() {
 
     // TOOL_USE_EVAL_KEEPALIVE_MS: for the smoke, which checks the keepalive with a short one.
     const keepaliveMs = Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) > 0 ? Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) : 10_000;
+    // The todo tool's own judgement of its calls (#342 item 3), loaded before any turn runs.
+    await loadTodoJudge();
     recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey, maxRounds: args.maxRounds, timeoutMs: args.timeoutMs, keepaliveMs, state });
     const recorderUrl = `http://127.0.0.1:${recorder.address().port}/v1`;
     const { upsertIsolatedProvider } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));

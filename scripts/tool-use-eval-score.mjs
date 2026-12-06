@@ -143,32 +143,21 @@ export function scoreCase(testCase, calledNames, calls = []) {
 }
 
 /**
- * finalTodo "all_done": the turn's last todo call (in call order) leaves a non-empty plan with every item
- * done. `calls` are {name, arguments} with arguments as the model sent them (JSON text).
+ * finalTodo "all_done": the plan the turn leaves (its last write the todo tool saved) is non-empty with every
+ * step done. Each todo call carries the tool's own judgement (`todo`: { reached, saved, items, reason }), made by
+ * scripts/eval-tool-use.mjs with the tool's code (Pi's parser and schema check, its per-turn cap, core's
+ * checkTodoItems); this file copies none of those rules. A call with no judgement counts as not saved.
  */
 export function finalTodoVerdict(calls) {
-  // The tool refuses every call past its tenth in a turn (TODO_MAX_CALLS_PER_TURN), whatever the harness answered:
-  // the last call that counts is the last of the first ten.
-  const counted = calls.filter((call) => call?.name === "todo").slice(0, 10);
-  const last = counted.at(-1);
-  if (!last) return { ok: false, reason: "no todo call" };
-  let args;
-  try {
-    args = typeof last.arguments === "string" ? JSON.parse(last.arguments) : last.arguments;
-  } catch {
-    return { ok: false, reason: "the last todo call's arguments are not JSON" };
-  }
-  const items = Array.isArray(args?.items) ? args.items : undefined;
-  if (!items || items.length === 0) return { ok: false, reason: "the last todo call leaves no plan" };
-  // The tool's own rules (core's checkTodoItems): a call it would refuse saves nothing, whatever the harness answered.
-  if (items.length > 20) return { ok: false, reason: "the last todo call has more than 20 items, which the tool refuses" };
-  // Cleaned as core's cleanTodoText does (line breaks and control characters out, whitespace collapsed, trimmed),
-  // then measured; its secret redaction can't be mirrored here.
-  const clean = (text) => text.replace(/[\r\n\u0085\u2028\u2029]+/g, " ").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/\s+/g, " ").trim();
-  if (items.some((item) => typeof item?.text !== "string" || !clean(item.text) || clean(item.text).length > 200)) return { ok: false, reason: "the last todo call has an item with no text or over 200 characters, which the tool refuses" };
-  if (items.some((item) => !["pending", "in_progress", "done"].includes(item?.status))) return { ok: false, reason: "the last todo call has an item with a status the tool refuses" };
+  const todoCalls = calls.filter((call) => call?.name === "todo");
+  if (todoCalls.length === 0) return { ok: false, reason: "no todo call" };
+  const saved = todoCalls.filter((call) => call.todo?.saved === true);
+  const last = saved.at(-1);
+  if (!last) return { ok: false, reason: `no todo call was saved by the tool (${todoCalls.map((call) => call.todo?.reason ?? "not judged").join("; ")})` };
+  const items = Array.isArray(last.todo.items) ? last.todo.items : [];
+  if (items.length === 0) return { ok: false, reason: "the plan the turn leaves is empty" };
   const open = items.filter((item) => item?.status !== "done");
-  if (open.length) return { ok: false, reason: `the last todo call leaves ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
+  if (open.length) return { ok: false, reason: `the plan the turn leaves has ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
   return { ok: true };
 }
 

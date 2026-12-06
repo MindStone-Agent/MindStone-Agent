@@ -3920,10 +3920,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       if (req.method === "DELETE") {
-        // The same answers as GET: a plan that isn't shown (off, empty or none) is a 404, though an empty file is still removed.
-        if (!todoSettings(gateConfig.config).enabled) return notFound();
-        const shown = todoForConsole(gateConfig.config, sessionKey, paths);
-        if (!clearTodo(sessionKey, paths) || shown.items.length === 0) return notFound();
+        // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
+        // Nothing to clear (no file) is the same 404 as GET's.
+        if (!clearTodo(sessionKey, paths)) return notFound();
         sendJson(res, 200, { ok: true, cleared: true });
         return;
       }
