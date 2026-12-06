@@ -61,7 +61,7 @@ const isOneLine = (value: unknown, max: number): value is string => typeof value
  */
 const URL_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]*@/i;
 /** Words that make a parameter a credential wherever they appear in its name. */
-const CREDENTIAL_WORDS = ["token", "secret", "password", "passwd", "pwd", "signature", "credential", "credentials", "jwt"];
+const CREDENTIAL_WORDS = ["token", "secret", "password", "passwd", "passphrase", "pwd", "signature", "credential", "credentials", "jwt"];
 /** Words after which "key" names a credential (`api_key`, `x-api-key`, `secret_key`), but not `sortKey`. */
 const KEY_PREFIXES = [
   "api", "secret", "client", "app", "application", "access", "private", "subscription", "signing", "master",
@@ -81,15 +81,21 @@ function nameWords(name: string): string[] {
     .filter(Boolean);
 }
 
+/** What may follow a credential inside one run and leave it a credential: `tokenvalue`, `accesskeyid`, `token2`. */
+const RUN_SUFFIX = "(?:id|value|str|string|pem|\\d+)?";
 /**
- * One run of letters with no separator in it (`accesstoken`, `clientsecret`, `secretkey`), judged the way
- * the words would be if it were split: it ends in a credential word, starts with secret or password, or
- * ends in "key" after a key prefix. A plural is not a credential word, so `maxtokens` stays allowed.
+ * One run with no separator in it (`accesstoken`, `clientsecret`, `secretkey`, `accesskeyid`), judged the
+ * way its words would be if it were split: a credential word or a key after a key prefix ends the run, or
+ * is followed only by an id, value, string, pem or number; or the run starts with secret or password.
+ * A plural is not a credential word, so `maxtokens` stays allowed, and so does `tokenizer`.
  */
+const CREDENTIAL_RUN = new RegExp(
+  `(?:${[...CREDENTIAL_WORDS, ...KEY_PREFIXES.map((prefix) => `${prefix}key`), "sessionid"].join("|")})${RUN_SUFFIX}$` +
+    "|^(?:secret|password|passwd|passphrase|credential)",
+);
+
 function isCredentialRun(run: string): boolean {
-  if (CREDENTIAL_WORDS.some((word) => run.endsWith(word))) return true;
-  if (["secret", "password", "passwd", "credential"].some((word) => run.startsWith(word))) return true;
-  return KEY_PREFIXES.some((prefix) => run.endsWith(`${prefix}key`));
+  return CREDENTIAL_RUN.test(run);
 }
 
 function isCredentialName(name: string): boolean {
