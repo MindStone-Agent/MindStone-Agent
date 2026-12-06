@@ -1,0 +1,159 @@
+/**
+ * The gateway's decision model (#317 phase 2, decision models): one gate both background decisions (learning
+ * and the working note) go through.
+ *
+ * - Before a model's first decision, and again after any failure, it is validated: refused in every mode when
+ *   it is cloud or remote, a chat model, or on a server without /v1/systemone (core's probeDecisionModel); a
+ *   refusal is kept for DECISION_REFUSAL_HOLD_MS, so a refused model is not asked again turn after turn.
+ * - Each decision is a Definition run over /v1/systemone (core's runDecision). Every HTTP request is counted
+ *   in the usage ledger under the caller's purpose (memory_decision, working_note_decision) with its latency
+ *   and model; the protocol reports no tokens, so none are recorded (never an estimate).
+ * - Nothing here chats: the writer stays on the chat path (PiMindStoneProvider.completeExact).
+ */
+import {
+  DecisionError,
+  probeDecisionModel,
+  recordModelUsage,
+  runDecision,
+  withUsagePurpose,
+  DECISION_PROBE_TIMEOUT_MS,
+  type DecisionDefinition,
+  type DecisionModelTarget,
+  type DecisionProbe,
+  type DecisionRun,
+  type SystemOneAttempt,
+} from "@mindstone-agent/core";
+
+export const DECISION_REFUSAL_HOLD_MS = 30 * 60_000;
+
+/** A decision model that will not answer as configured: learning and the working note's background updates stay off. */
+export class DecisionModelRefusedError extends Error {
+  readonly fix: string | undefined;
+  constructor(message: string, fix?: string) {
+    super(message);
+    this.name = "DecisionModelRefusedError";
+    this.fix = fix;
+  }
+}
+
+export type DecideInput = {
+  target: DecisionModelTarget;
+  definition: DecisionDefinition;
+  state: Record<string, unknown>;
+  timeoutMs: number;
+};
+
+export type DecideResult = DecisionRun & { model: string };
+
+/** What the queues call for a decision. Throws DecisionModelRefusedError, DecisionError or another error. */
+export type DecisionCall = (input: DecideInput) => Promise<DecideResult>;
+
+type GateOptions = { fetchImpl?: typeof fetch; now?: () => number; probeTimeoutMs?: number };
+
+export class DecisionModelGate {
+  readonly #options: GateOptions;
+  readonly #validated = new Set<string>();
+  /** A validation in flight, per model: concurrent first decisions share one probe. */
+  readonly #validating = new Map<string, Promise<void>>();
+  readonly #refused = new Map<string, { until: number; reason: string; fix?: string }>();
+
+  constructor(options: GateOptions = {}) {
+    this.#options = options;
+  }
+
+  #now(): number {
+    return this.#options.now?.() ?? Date.now();
+  }
+
+  #key(target: DecisionModelTarget): string {
+    return `${target.baseUrl}|${target.model}`;
+  }
+
+  /** The refusal in force for this model, if any (sync: the turn path and the admin routes read it). */
+  refusal(target: DecisionModelTarget | undefined): { reason: string; fix?: string } | undefined {
+    if (!target) return undefined;
+    const held = this.#refused.get(this.#key(target));
+    if (!held) return undefined;
+    if (this.#now() >= held.until) {
+      this.#refused.delete(this.#key(target));
+      return undefined;
+    }
+    return { reason: held.reason, ...(held.fix ? { fix: held.fix } : {}) };
+  }
+
+  /** The model must be validated again before its next decision (after any failure). */
+  invalidate(target: DecisionModelTarget): void {
+    this.#validated.delete(this.#key(target));
+  }
+
+  /** Whether this model passed the gate's probe and has not failed since. */
+  validated(target: DecisionModelTarget | undefined): boolean {
+    return Boolean(target && this.#validated.has(this.#key(target)));
+  }
+
+  /**
+   * Records one /v1/systemone request in the usage ledger. The purpose in context wins (the caller's
+   * memory_decision or working_note_decision; provider_test around the gate's probe); `fallback` is used only
+   * when none is set. Only the gate's requests are ledgered: doctor's probe is not.
+   */
+  #recordAttempt(target: DecisionModelTarget, attempt: SystemOneAttempt, fallback: "provider_test" | "memory_decision"): void {
+    recordModelUsage({ provider: target.providerId, model: target.model, durationMs: attempt.durationMs, stopReason: attempt.ok ? "stop" : "error" }, fallback);
+  }
+
+  async #validate(target: DecisionModelTarget): Promise<void> {
+    const key = this.#key(target);
+    if (this.#validated.has(key)) return;
+    const held = this.refusal(target);
+    if (held) throw new DecisionModelRefusedError(held.reason, held.fix);
+    const inFlight = this.#validating.get(key);
+    if (inFlight) return inFlight;
+    const validation = this.#probe(target, key).finally(() => this.#validating.delete(key));
+    this.#validating.set(key, validation);
+    return validation;
+  }
+
+  async #probe(target: DecisionModelTarget, key: string): Promise<void> {
+    const probe: DecisionProbe = await withUsagePurpose("provider_test", () => probeDecisionModel({
+      baseUrl: target.baseUrl,
+      model: target.model,
+      timeoutMs: this.#options.probeTimeoutMs ?? DECISION_PROBE_TIMEOUT_MS,
+      ...(this.#options.fetchImpl ? { fetchImpl: this.#options.fetchImpl } : {}),
+      ...(this.#options.now ? { now: this.#options.now } : {}),
+      onAttempt: (attempt) => this.#recordAttempt(target, attempt, "provider_test"),
+    }));
+    if (probe.ok) {
+      this.#validated.add(key);
+      return;
+    }
+    if (probe.refused) {
+      this.#refused.set(key, { until: this.#now() + DECISION_REFUSAL_HOLD_MS, reason: probe.error, ...(probe.fix ? { fix: probe.fix } : {}) });
+      throw new DecisionModelRefusedError(probe.error, probe.fix);
+    }
+    throw new Error(`the decision model ${target.name} did not answer the probe: ${probe.error}`);
+  }
+
+  /** Validates the model (once, until a failure), then runs the Definition. Usage is counted per request under the caller's purpose. */
+  decide: DecisionCall = async (input) => {
+    await this.#validate(input.target);
+    try {
+      const run = await runDecision({
+        definition: input.definition,
+        state: input.state,
+        model: input.target.model,
+        baseUrl: input.target.baseUrl,
+        timeoutMs: input.timeoutMs,
+        ...(this.#options.fetchImpl ? { fetchImpl: this.#options.fetchImpl } : {}),
+        ...(this.#options.now ? { now: this.#options.now } : {}),
+        onAttempt: (attempt) => this.#recordAttempt(input.target, attempt, "memory_decision"),
+      });
+      return { ...run, model: input.target.name };
+    } catch (error) {
+      this.invalidate(input.target);
+      if (error instanceof DecisionError && error.kind === "no_systemone") {
+        // The server has no /v1/systemone: held as refused, like the probe's verdict.
+        this.#refused.set(this.#key(input.target), { until: this.#now() + DECISION_REFUSAL_HOLD_MS, reason: error.message, fix: "upgrade the Ollama host to 0.35.0 or later, then pull a decision model" });
+      }
+      throw error;
+    }
+  };
+}

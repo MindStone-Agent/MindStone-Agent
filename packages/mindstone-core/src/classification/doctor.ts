@@ -38,8 +38,8 @@ export function classificationDoctorChecks(input: ClassificationDoctorInput): Mi
     checks.push({
       id: "classification.config",
       severity: meantOn ? "fail" : "warn",
-      title: meantOn ? "Classification config is invalid" : "Classification config is invalid (classification is off)",
-      detail: resolved.errors.join("; "),
+      title: meantOn ? "Classification config is invalid: every chat turn is refused until it is fixed" : "Classification config is invalid (classification is off)",
+      detail: `${resolved.errors.join("; ")}. Fix: correct these settings in the classification block of config.json${meantOn ? ", or set classification.enabled to false to turn classification off" : ""}, then run mindstone doctor again`,
     });
   }
   if (resolved.warnings.length > 0) {
@@ -63,8 +63,8 @@ export function classificationDoctorChecks(input: ClassificationDoctorInput): Mi
   checks.push({
     id: "classification.enforcement",
     severity: "warn",
-    title: "Classification isn't enforced by this build yet",
-    detail: "the policy, levels and detectors are in place (#324 PR 1), but no model call, read or tool checks them yet: that starts with the turn preflight (PR 2)",
+    title: "Classification is enforced only at the turn preflight in this build",
+    detail: "each turn's message, history and handoff are labelled and checked against its model before it runs, and routed or refused (#324 PR 2; an `approval` outcome refuses until approval exceptions land). Mid-turn tool rounds, conversation titles and summaries, the vision describer, background model calls, recall, embedders, reads and tool egress aren't checked yet: they land with PRs 3 to 7",
   });
 
   if (classificationFailsOpen(policy)) {

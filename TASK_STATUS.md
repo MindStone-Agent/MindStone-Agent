@@ -325,6 +325,8 @@ This is the current functional backlog for making MindStone-Agent feel like Mind
   - [ ] actual post-compact archive/backfill/embed/dream-cycle execution policy
 - [x] Implement sliding-window prompt pruning and config.
 - [ ] Polish sliding-window config UX and diagnostics.
+- [x] Real decision models for the learning decision and the working note (#317 phase 2): typed Definitions over Ollama's `/v1/systemone` (tev1, nimble), refusals, "not calibrated" everywhere, tev1 as the setup default (`npm run smoke:decision`).
+  - **Note:** A decision model is only "on" when its provider is an Ollama entry in Pi's models.json (id or name says Ollama), so unit configs need `routing.pi.agentDir` pointing at a dir with such an entry; smokes register their stub provider with `name: "Ollama stub"`. Stubs answer `/v1/systemone`, `/api/show` and `/api/tags` through `scripts/stub-systemone.mjs`; the gateway probes a model once before its first decision, so expect one `probe` request per model.
 
 ### Sessions and transcripts
 

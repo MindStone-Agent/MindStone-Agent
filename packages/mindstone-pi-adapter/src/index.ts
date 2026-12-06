@@ -1,5 +1,7 @@
 import {
   appendTranscriptEntry,
+  classificationPolicyFor,
+  labelEntry,
   createLocalMemoryRecallProvider,
   createMemoryTools,
   createMemoryEmbeddingProvider,
@@ -16,6 +18,7 @@ import {
   recallMindStoneMemory,
   resolveConfigPath,
   runMindStoneConfigWizard,
+  ollamaDecisionSetupOptions,
   runtimePathsFromEnv,
   skillsDirFromConfig,
   buildMindStoneSkillsPrompt,
@@ -423,8 +426,12 @@ function detailKeys(value: unknown): string[] | undefined {
 }
 
 function appendPiAdapterLifecycleMarker(input: { text: string; metadata: Record<string, unknown> }): void {
-  const { agentId, sessionKey } = defaultAgentAndSession();
+  const { agentId, sessionKey, config } = defaultAgentAndSession();
+  // A writer outside the gateway labels at `hostLevel` when classification is on (#324 PR 2, §2.3).
+  const policy = classificationPolicyFor(config).policy;
+  const label = labelEntry(policy, { text: input.text, floor: policy.hostLevel });
   appendTranscriptEntry({
+    ...(label ? { classification: label } : {}),
     sessionKey,
     agentId,
     role: "event",
@@ -639,7 +646,8 @@ function parseConfigWizardCommandArgs(args: string): { sections?: MindStoneConfi
 async function runConfigWizardCommand(args: string, ctx: PiCommandContext): Promise<void> {
   try {
     const parsed = parseConfigWizardCommandArgs(args);
-    const result = await runMindStoneConfigWizard(piPrompter(ctx), parsed);
+    // The decision model's default (#317 phase 2): tev1 when the local Ollama lists it.
+    const result = await runMindStoneConfigWizard(piPrompter(ctx), { ...(await ollamaDecisionSetupOptions()), ...parsed });
     ctx.ui.notify(
       [
         result.wrote ? "MindStone-Agent config updated." : "MindStone-Agent config unchanged.",
