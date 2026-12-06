@@ -42,7 +42,7 @@ The gateway reaches the internet directly (the stack's `app` network); the sandb
 Set in `tools.web.search` (advanced-settings permission):
 
 - **SearXNG**, an instance you run: `{ "provider": "searxng", "url": "http://searxng:8080" }`. Its JSON format must be enabled (`search.formats: [html, json]` in its `settings.yml`). The URL is the admin's, so it may be an internal address.
-- **Brave Search API**: store the key with `POST /admin/secrets/brave-search` (`{ "value": "<key>" }`), then `{ "provider": "brave", "secret": "brave-search" }`. The key is read when a search runs and never sits in the config.
+- **Brave Search API**: store the key with `POST /admin/secrets/brave-search` (`{ "value": "<key>" }`), then `{ "provider": "brave", "tokenFile": "secrets/brave-search" }` (the tokenFile the secrets endpoint answers with). The key is read when a search runs, only from a stored secret, and never sits in the config.
 
 Without a provider, only `web_fetch` is offered. The model provider's own server-side search isn't used: its queries would leave through the provider, where data classification can't see them.
 
@@ -69,7 +69,7 @@ With classification on (DATA_CLASSIFICATION_DESIGN.md §3.4, row T6):
       "audiences": ["owner"],
       "fetchAllow": ["example.com", "*.example.org"],
       "maxLevel": "public",
-      "search": { "provider": "brave", "secret": "brave-search" }
+      "search": { "provider": "brave", "tokenFile": "secrets/brave-search" }
     }
   }
 }

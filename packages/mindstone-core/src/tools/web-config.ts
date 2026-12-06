@@ -26,12 +26,21 @@ export type MindStoneWebToolsConfig = {
     provider?: WebSearchProvider;
     /** SearXNG: the instance's base URL (its JSON API must be enabled). Brave: left out (api.search.brave.com). */
     url?: string;
-    /** Brave: the name of a stored secret holding the API key (POST /admin/secrets/<name>). */
-    secret?: string;
+    /**
+     * Brave: the stored secret holding the API key, as `secrets/<name>` (POST /admin/secrets/<name>
+     * answers with this tokenFile). Only a stored secret: never any other file.
+     */
+    tokenFile?: string;
   };
 };
 
-const SECRET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** A stored secret as a tokenFile: `secrets/<name>`, the name as POST /admin/secrets takes it. */
+const SECRET_TOKEN_FILE = /^secrets\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** The stored secret's name in a `secrets/<name>` tokenFile, else undefined. */
+export function webSearchSecretName(tokenFile: string | undefined): string | undefined {
+  return typeof tokenFile === "string" && SECRET_TOKEN_FILE.test(tokenFile) ? tokenFile.slice("secrets/".length) : undefined;
+}
 
 /** What is wrong with the web tools' settings; empty when nothing is. Level names are checked against the policy elsewhere. */
 export function webToolsConfigIssues(tools: unknown): string[] {
@@ -60,12 +69,12 @@ export function webToolsConfigIssues(tools: unknown): string[] {
     if (!w.search || typeof w.search !== "object" || Array.isArray(w.search)) issues.push("tools.web.search must be an object");
     else {
       const search = w.search as Record<string, unknown>;
-      for (const key of Object.keys(search)) if (!["provider", "url", "secret"].includes(key)) issues.push(`tools.web.search.${key} is not a setting`);
+      for (const key of Object.keys(search)) if (!["provider", "url", "tokenFile"].includes(key)) issues.push(`tools.web.search.${key} is not a setting`);
       if (search.provider !== undefined && !(WEB_SEARCH_PROVIDERS as readonly unknown[]).includes(search.provider)) issues.push(`tools.web.search.provider must be one of ${WEB_SEARCH_PROVIDERS.join(", ")}`);
       if (search.url !== undefined && (typeof search.url !== "string" || !searchUrlShape(search.url))) issues.push("tools.web.search.url must be an http or https URL with no user name, password, query or fragment");
-      if (search.secret !== undefined && (typeof search.secret !== "string" || !SECRET_NAME.test(search.secret))) issues.push("tools.web.search.secret must be the name of a stored secret");
+      if (search.tokenFile !== undefined && (typeof search.tokenFile !== "string" || !SECRET_TOKEN_FILE.test(search.tokenFile))) issues.push("tools.web.search.tokenFile must be a stored secret, as secrets/<name>");
       if (search.provider === "searxng" && search.url === undefined) issues.push("tools.web.search.url is needed for SearXNG");
-      if (search.provider === "brave" && search.secret === undefined) issues.push("tools.web.search.secret (a stored secret holding the Brave API key) is needed for Brave");
+      if (search.provider === "brave" && search.tokenFile === undefined) issues.push("tools.web.search.tokenFile (a stored secret holding the Brave API key, as secrets/<name>) is needed for Brave");
       if (search.provider === "brave" && search.url !== undefined) issues.push("tools.web.search.url is for SearXNG; Brave's address is fixed");
     }
   }
@@ -101,6 +110,6 @@ export function webToolsSettings(config: MindStoneConfig | undefined): {
     audiences: Array.isArray(web?.audiences) ? [...web.audiences] : ["owner"],
     fetchAllow: Array.isArray(web?.fetchAllow) ? [...web.fetchAllow] : null,
     maxLevel: web?.maxLevel,
-    search: provider ? { provider, ...(web?.search?.url ? { url: web.search.url } : {}), ...(web?.search?.secret ? { secret: web.search.secret } : {}) } : null,
+    search: provider ? { provider, ...(web?.search?.url ? { url: web.search.url } : {}), ...(webSearchSecretName(web?.search?.tokenFile) ? { secret: webSearchSecretName(web?.search?.tokenFile) } : {}) } : null,
   };
 }

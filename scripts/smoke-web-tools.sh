@@ -206,7 +206,7 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   const searched = await searchTools[0].execute("s1", { query: "pricing" });
   const listing = searched.content[0].text;
   if (!listing.includes("1. Result one\n   https://a.example.com/1\n   first & best") || !/----- [0-9a-f]{16} begin/.test(listing) || searched.details?.results !== 2) bad.push("W8 the search result: " + listing.slice(0, 400));
-  const noKey = web.webToolsForTurn({ config: { routing: { mode: "pi-session" }, tools: { web: { search: { provider: "brave", secret: "brave-key" } } } }, audience: "owner", sessionKey: "agent:default:s", surface: "smoke", readSecret: () => ({ error: "not stored" }) });
+  const noKey = web.webToolsForTurn({ config: { routing: { mode: "pi-session" }, tools: { web: { search: { provider: "brave", tokenFile: "secrets/brave-key" } } } }, audience: "owner", sessionKey: "agent:default:s", surface: "smoke", readSecret: () => ({ error: "not stored" }) });
   const noKeyResult = await noKey[0].execute("s2", { query: "x" });
   if (!/^Not searched: the search provider's key can't be read/.test(noKeyResult.content[0].text)) bad.push("W8 no key: " + noKeyResult.content[0].text);
   await close(searx);
@@ -257,21 +257,29 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
 {
   const issues = (tools) => core.webToolsConfigIssues(tools);
   is("W11 empty is fine", issues(undefined), []);
-  is("W11 a full valid block", issues({ web: { enabled: true, audiences: ["owner"], fetchAllow: ["example.com", "*.example.org"], maxLevel: "internal", search: { provider: "brave", secret: "brave-key" } } }), []);
+  is("W11 a full valid block", issues({ web: { enabled: true, audiences: ["owner"], fetchAllow: ["example.com", "*.example.org"], maxLevel: "internal", search: { provider: "brave", tokenFile: "secrets/brave-key" } } }), []);
   for (const [block, want] of [
     [{ web: { enabled: "yes" } }, "tools.web.enabled must be true or false"],
     [{ web: { audiences: ["everyone"] } }, "tools.web.audiences must be a list of owner, non_owner, tenant"],
     [{ web: { fetchAllow: ["not a host"] } }, "tools.web.fetchAllow must be a list of site names (example.com or *.example.com), at most 500"],
     [{ web: { search: { provider: "google" } } }, "tools.web.search.provider must be one of searxng, brave"],
     [{ web: { search: { provider: "searxng" } } }, "tools.web.search.url is needed for SearXNG"],
-    [{ web: { search: { provider: "brave" } } }, "tools.web.search.secret (a stored secret holding the Brave API key) is needed for Brave"],
+    [{ web: { search: { provider: "brave" } } }, "tools.web.search.tokenFile (a stored secret holding the Brave API key, as secrets/<name>) is needed for Brave"],
     [{ web: { search: { provider: "searxng", url: "http://u:p@searx.example/" } } }, "tools.web.search.url must be an http or https URL with no user name, password, query or fragment"],
-    [{ web: { search: { provider: "brave", secret: "../etc" } } }, "tools.web.search.secret must be the name of a stored secret"],
+    [{ web: { search: { provider: "brave", tokenFile: "../gateway.token" } } }, "tools.web.search.tokenFile must be a stored secret, as secrets/<name>"],
+    [{ web: { search: { provider: "brave", tokenFile: "/etc/passwd" } } }, "tools.web.search.tokenFile must be a stored secret, as secrets/<name>"],
+    [{ web: { search: { provider: "brave", tokenFile: "secrets/../gateway.token" } } }, "tools.web.search.tokenFile must be a stored secret, as secrets/<name>"],
     [{ web: { surprise: 1 } }, "tools.web.surprise is not a setting"],
   ]) if (!issues(block).includes(want)) bad.push(`W11 ${JSON.stringify(block)}: ${JSON.stringify(issues(block))}`);
   const v = core.validateMindStoneConfig({ classification: { enabled: true }, tools: { web: { maxLevel: "secret" } } });
   if (!v.some((issue) => issue.startsWith("tools.web.maxLevel must be one of the classification levels"))) bad.push("W11 an unknown level: " + JSON.stringify(v));
   const cfg = (web) => ({ tools: web === undefined ? undefined : { web } });
+  // What the Console sends must get through the admin PATCH: a stored key by tokenFile, never a key named "secret".
+  const { mergeConfigPatch } = await import("./packages/mindstone-gateway/dist/admin-api.js");
+  try { mergeConfigPatch({}, { web: { search: { provider: "brave", tokenFile: "secrets/web-search-brave", url: null } } }, "tools"); }
+  catch (error) { bad.push("W11 the Console's Brave save is refused by the admin PATCH: " + error.message); }
+  try { mergeConfigPatch({}, { web: { search: { provider: "searxng", url: "http://searxng:8080", tokenFile: null } } }, "tools"); }
+  catch (error) { bad.push("W11 the Console's SearXNG save is refused by the admin PATCH: " + error.message); }
   is("W11 turning them off is free", isAdvancedChange("tools.web.enabled", cfg({ enabled: false }), cfg(undefined)), false);
   is("W11 turning them on again needs the permission", isAdvancedChange("tools.web.enabled", cfg({ enabled: true }), cfg({ enabled: false })), true);
   is("W11 audiences need the permission", isAdvancedChange("tools.web.audiences", cfg({ audiences: ["owner", "non_owner"] }), cfg({})), true);

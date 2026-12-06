@@ -340,7 +340,7 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
         const count = Number.isInteger(params.count) && (params.count as number) >= 1 && (params.count as number) <= 10 ? (params.count as number) : 5;
         let key: string | undefined;
         if (search.provider === "brave") {
-          const secret = search.secret ? input.readSecret(search.secret) : { error: "no key is set" };
+          const secret = search.secret ? input.readSecret(search.secret) : { error: "no key is set (tools.web.search.tokenFile)" };
           if ("error" in secret) return result(`Not searched: the search provider's key can't be read (${secret.error}).`, { error: "no_key" });
           key = secret.value.trim();
         }
@@ -408,7 +408,7 @@ export async function probeWebSearch(config: MindStoneConfig | undefined, readSe
   if (!settings.enabled || !settings.search) return undefined;
   let key: string | undefined;
   if (settings.search.provider === "brave") {
-    const secret = settings.search.secret ? readSecret(settings.search.secret) : { error: "no key is set (tools.web.search.secret)" };
+    const secret = settings.search.secret ? readSecret(settings.search.secret) : { error: "no key is set (tools.web.search.tokenFile)" };
     if ("error" in secret) return { ok: false, error: `the key can't be read: ${secret.error}` };
     key = secret.value.trim();
   }
