@@ -12,7 +12,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **What it reports:** `GET /admin/updates` gives this install's version (the root `package.json`), the newest release with its notes and the Console version it was tested with, and whether it is newer. `POST /admin/updates/check` checks now and is audited.
   - **Failures:** a failed check keeps the last good answer and says why.
   - **Read-only:** it downloads and installs nothing.
-  - **Opt-out:** `updates.check: false` turns it off completely (no request at all, and Check now answers `409`), for air-gapped installs. Anything set but `true`, and a config that can't be read, count as off.
+  - **Opt-out:** `updates.check: false` turns it off completely (no request at all, and Check now answers `409`), for air-gapped installs. Anything set but `true`, an `updates` that isn't an object, and a config that is missing or can't be read, count as off.
   - Covered in `scripts/smoke-update-check.sh` (`npm run smoke:update-check`). Guide: `docs/operations/UPDATES.md`.
 
 ## [0.2.0-beta] - 2026-12-06

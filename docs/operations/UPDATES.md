@@ -35,7 +35,7 @@ Settings (`updates` in the gateway config):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `check` | `true` | `false` turns checks off completely: no request is made, and "Check now" is refused. Use it for air-gapped installs. Anything set but `true` (such as `"false"`) counts as off. The gateway still re-reads its config at each interval, so turning checks on needs no restart. A config that can't be read counts as off. |
+| `check` | `true` | `false` turns checks off completely: no request is made, and "Check now" is refused. Use it for air-gapped installs. Anything set but `true` (such as `"false"`) counts as off, and so does an `updates` that isn't an object (`"updates": false`). A missing or unreadable config file counts as off too. The gateway re-reads its config at each interval, so turning checks back on needs no restart, but takes effect at the next interval (up to `intervalHours`). |
 | `intervalHours` | `24` | Hours between checks, from 1 to 168. |
 | `repo` | `MindStone-Agent/MindStone-Agent` | The repository whose releases are checked (`owner/name`). |
 

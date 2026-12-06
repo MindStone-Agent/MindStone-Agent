@@ -76,6 +76,8 @@ const c = updatesSettings({ updates: { check: false, intervalHours: 0.1, repo: "
 if (c.check !== false || c.intervalHours !== 1 || c.repo !== "MindStone-Agent/MindStone-Agent") fail("bounds and a malformed repo: " + JSON.stringify(c));
 if (updatesSettings({ updates: { intervalHours: 1000 } }).intervalHours !== 168) fail("the interval is at most a week");
 if (updatesSettings({ updates: { check: "false" } }).check !== false) fail("a string false should be off");
+for (const off of [false, null, "off", 0, []]) if (updatesSettings({ updates: off }).check !== false) fail("an updates that is not an object should be off: " + JSON.stringify(off));
+if (updatesSettings({ updates: {} }).check !== true) fail("control: an empty updates section is on");
 if (updatesSettings({ updates: { repo: "../.." } }).repo !== "MindStone-Agent/MindStone-Agent" || updatesSettings({ updates: { repo: "a/.." } }).repo !== "MindStone-Agent/MindStone-Agent") fail("dot segments are not a repo");
 if (updatesSettings({ updates: { repo: "acme/fork.agent" } }).repo !== "acme/fork.agent") fail("control: a dotted repo name is kept");
 if (parseVersion("1.0.0-01") !== null) fail("a numeric identifier with a leading zero is not semver");

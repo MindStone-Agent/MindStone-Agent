@@ -56,7 +56,12 @@ export type UpdateState = {
 
 /** The `updates` section with its defaults; an out-of-range interval is clamped, a malformed repo falls back to the default. */
 export function updatesSettings(config: MindStoneConfig | undefined): UpdatesSettings {
-  const section = (config as { updates?: { check?: unknown; intervalHours?: unknown; repo?: unknown } } | undefined)?.updates;
+  const raw = (config as { updates?: unknown } | undefined)?.updates;
+  // A section that is set but isn't an object ("updates": false, null, "off") is off.
+  if (raw !== undefined && (raw === null || typeof raw !== "object" || Array.isArray(raw))) {
+    return { check: false, intervalHours: DEFAULT_INTERVAL_HOURS, repo: DEFAULT_UPDATES_REPO };
+  }
+  const section = raw as { check?: unknown; intervalHours?: unknown; repo?: unknown } | undefined;
   const hours = typeof section?.intervalHours === "number" && Number.isFinite(section.intervalHours) ? section.intervalHours : DEFAULT_INTERVAL_HOURS;
   const repo = validRepo(section?.repo) ? section.repo : DEFAULT_UPDATES_REPO;
   return {
