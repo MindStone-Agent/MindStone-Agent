@@ -170,6 +170,7 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   is("W4b a self-closed svg", web.htmlToText("<p>Before</p><svg class=icon /><p>Important body text</p>").text, "Before\n\nImportant body text");
   is("W4b a < in text", web.htmlToText("<p>if x < 5 then <b>stop</b></p>").text, "if x < 5 then stop");
   is("W4b an svg's labels", web.htmlToText("<p>Chart</p><svg><text>Q1 revenue</text></svg>").text, "Chart\nQ1 revenue");
+  is("W4b </scripts> doesn't close a script", web.htmlToText("<script>a</scripts>b</script><p>shown</p>").text, "shown");
   is("W4b </header> doesn't close a template", web.htmlToText("<template><p>hidden</p></header><p>still hidden</p></template><p>shown</p>").text, "shown");
   is("W4b an unclosed template drops only its tag", web.htmlToText("<template><p>after</p>").text, "after");
   is("W4b the title is the first real one, not one a script writes", web.htmlToText("<script>document.write('<title>Fake</title>')</script><title>Real</title><p>x</p>").title, "Real");
@@ -256,13 +257,13 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   const dnsStart = performance.now();
   const dnsCap = new AbortController();
   const dnsTimer = setTimeout(() => dnsCap.abort(new Error("NO-DEADLINE")), 5000);
-  try { await web.guardedFetch("http://slow-dns.example.com/", { fetchAllow: null, signal: dnsCap.signal, resolve: () => new Promise(() => {}), totalMs: 400 }); bad.push("W5 a lookup that never answers was fetched"); }
+  try { await web.guardedFetch("http://slow-dns.example.com/", { fetchAllow: null, signal: dnsCap.signal, resolve: () => new Promise((_, reject) => setTimeout(() => reject(new Error("the test resolver gave up")), 4000)), totalMs: 400 }); bad.push("W5 a lookup that never answers was fetched"); }
   catch (error) { if (dnsCap.signal.aborted || !/took too long/.test(error.message)) bad.push(`W5 a lookup that never answers: ${dnsCap.signal.aborted ? "the 400 ms deadline didn't end it" : error.message}`); }
   clearTimeout(dnsTimer);
   // Stopped by the caller (the turn ended), it says so, not that the page took too long.
   const stopper = new AbortController();
   setTimeout(() => stopper.abort(new Error("stopped")), 100);
-  try { await web.guardedFetch("http://slow-dns.example.com/", { fetchAllow: null, signal: stopper.signal, resolve: () => new Promise(() => {}) }); bad.push("W5 a stopped fetch was fetched"); }
+  try { await web.guardedFetch("http://slow-dns.example.com/", { fetchAllow: null, signal: stopper.signal, resolve: () => new Promise((_, reject) => setTimeout(() => reject(new Error("the test resolver gave up")), 4000)) }); bad.push("W5 a stopped fetch was fetched"); }
   catch (error) { if (!/was stopped/.test(error.message)) bad.push("W5 a stopped fetch: " + error.message); }
   if (performance.now() - dnsStart > 3000) bad.push(`W5 the lookup deadline took ${Math.round(performance.now() - dnsStart)} ms`);
   // A site that hangs up mid-page is a failure too.
