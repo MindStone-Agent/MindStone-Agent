@@ -13,6 +13,9 @@
  * Regenerate: the taken-back entry at the new turn's position (the first taken back) with the same text as
  * the new message is moved to the new entry, and only when the new message passes the trust gate; otherwise
  * it is retracted. A moved entry's old id is added to `retracted` too (core's retractWorkingNoteSources).
+ * On a legacy path, if the same text appears twice among the taken-back messages, `ids[0]` is the newest
+ * copy (the hash matcher gives each hash the newest unclaimed entry), so that copy moves; exact paths move
+ * the positional one.
  */
 import type { TranscriptEntry } from "@mindstone-agent/core";
 import { conversationTextHash } from "./console-conversation-path.js";
