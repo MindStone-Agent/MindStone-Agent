@@ -167,6 +167,7 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   is("W4b an unclosed script loses only its tag", web.htmlToText("<p>kept</p><script>after").text, "kept\nafter");
   is("W4b an unclosed title in an svg doesn't hide the body", web.htmlToText("<title>R</title><svg><title>icon</svg><p>Body</p>"), { title: "R", text: "icon\nBody" });
   is("W4b an unclosed style in an svg doesn't skip to a later </style>", web.htmlToText("<svg><style>.a{}</svg><p>Body</p><style>x</style><p>After</p>").text, ".a{}\nBody\n\nAfter");
+  is("W4b <title_bar> isn't a title that runs to a later </title>", web.htmlToText("<title_bar>Hi</title_bar><p>body text</p><title>T</title>"), { title: "T", text: "Hi\nbody text" });
   is("W4b <title_bar> and <script:x> are other elements", web.htmlToText("<title>R</title><title_bar>Hi</title_bar><script:x>There</script:x><p>body text</p>"), { title: "R", text: "Hi There\nbody text" });
   // Valid pages a browser shows in full: an omitted </head>, a self-closed svg, a "<" in text, an svg's text.
   is("W4b an omitted </head>", web.htmlToText("<html><head><meta charset=utf-8><title>Prices</title><body><h1>Plan</h1><p>Pro costs $20 a month.</p>"), { title: "Prices", text: "Plan\n\nPro costs $20 a month." });
