@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join } from "node:path";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import type { AgentId } from "../identity/index.js";
-import type { TranscriptEntry, TranscriptRole, TranscriptSource } from "./types.js";
+import type { TranscriptClassification, TranscriptEntry, TranscriptRole, TranscriptSource } from "./types.js";
 
 export type TranscriptStoreOptions = {
   paths?: MindStoneRuntimePaths;
@@ -20,6 +20,8 @@ export type AppendTranscriptEntryInput = {
   parentId?: string;
   metadata?: Record<string, unknown>;
   timestamp?: string;
+  /** The gateway's label (#324). Left out of the entry when absent, so an entry written with classification off is unchanged. */
+  classification?: TranscriptClassification;
 };
 
 export type TranscriptSessionSummary = {
@@ -59,6 +61,7 @@ export function createTranscriptEntry(input: AppendTranscriptEntryInput): Transc
     runId: input.runId,
     parentId: input.parentId,
     metadata: input.metadata,
+    ...(input.classification ? { classification: input.classification } : {}),
   };
 }
 
