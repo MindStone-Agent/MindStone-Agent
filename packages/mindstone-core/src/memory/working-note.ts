@@ -443,8 +443,8 @@ export type WorkingNoteOpsFromRun = { ops: WorkingNoteOps; repairs: string[]; ru
  * give a fact and a rule). Rules fail closed per item: a rule is added only when its message's rule answer is a
  * certain yes and its `own` answer is a certain yes; an uncertain answer about another message changes nothing
  * for it. At the message level, a message whose `own` is a certain no adds nothing, and a message whose rule is
- * refused adds nothing else (both named as repairs). Residual: a quoted instruction answered rule no and fact yes,
- * with `own` uncertain, can still land as a fact. Past WORKING_NOTE_ADD_MAX adds, rules are kept first, then the most important (then message order), and
+ * refused adds nothing else (both named as repairs). Residual: a quoted message whose rule answer is not a certain
+ * yes (no or uncertain), with `own` uncertain, can still add a fact, decision or task. Past WORKING_NOTE_ADD_MAX adds, rules are kept first, then the most important (then message order), and
  * the drop is named as a repair (it vetoes nothing that was kept). An uncertain importance is 0.5.
  */
 export function workingNoteOpsFromRun(run: DecisionRun, input: { messages: WorkingNoteMessage[]; items: Pick<WorkingNoteItem, "id">[] }): WorkingNoteOpsFromRun {
