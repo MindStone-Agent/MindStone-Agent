@@ -1643,10 +1643,10 @@ function workingNoteOn(config: MindStoneConfig | undefined): boolean {
 }
 
 /**
- * Whether the note is on in the config whatever the decision model's state: learning and the note not turned
- * off, and a decision model set. Bookkeeping (recording trusted owner messages, retracting taken-back ones)
- * follows this, so a refusal held for a while never skips a retraction; only asking the model and placing the
- * note in the prompt wait for the refusal to lift.
+ * Whether the note's background maintainer is on in the config whatever the decision model's state: implicit
+ * learning on, learning and the note not turned off, and a decision model set. Recording trusted owner messages
+ * follows this; retraction also runs whenever a note file exists, so a refusal held for a while never skips one;
+ * only asking the model waits for the refusal to lift. Placement in the prompt depends on neither.
  */
 function workingNoteConfiguredOn(config: MindStoneConfig | undefined): boolean {
   const decisionModel = config?.routing?.backgroundDecisionModel;

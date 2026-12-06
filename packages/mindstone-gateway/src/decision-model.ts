@@ -26,7 +26,7 @@ import {
 
 export const DECISION_REFUSAL_HOLD_MS = 30 * 60_000;
 
-/** A decision model that will not answer as configured: learning and the working note stay off. */
+/** A decision model that will not answer as configured: learning and the working note's background updates stay off. */
 export class DecisionModelRefusedError extends Error {
   readonly fix: string | undefined;
   constructor(message: string, fix?: string) {

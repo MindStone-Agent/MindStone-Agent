@@ -32,12 +32,12 @@
 #       fact memory); quoted text answered as a rule and a fact adds nothing.
 #   G5. The admin route: admin-only, a bad session key refused, the items with their citations.
 #   G6. Settings through the admin API: off is free, back on needs the permission.
-#   G7. Off: memory.workingNote.enabled false, or no decision model: no call and no block.
+#   G7. Off: memory.workingNote.enabled false means no call and no block; with no decision model, learning
+#       off or implicit learning off, an existing note is still placed and no decision request is sent.
 #   G9. The default policy numbers: with nothing pruned, 6 owner messages make an update due and a rule from
 #       message 1 is in the 7th turn's prompt; a pasted email reaches the decision with the quoted-rule wording.
 #   G10. Edits: French edited to German, German becomes the rule and French never reaches the maintainer;
 #       editing the rule's message away closes its item (replaced).
-#   G7 also: learning off turns the note off.
 #   G8. A maintainer fault (a 200 that isn't JSON from the decision model): the reply is normal, no rule is
 #       added, the note stays the last good one, and updates pause.
 # Binds gateway port base+94; the model stub picks a free port.

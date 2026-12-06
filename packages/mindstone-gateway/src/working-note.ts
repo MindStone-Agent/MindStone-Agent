@@ -189,7 +189,7 @@ export class WorkingNoteMaintainer {
     const base = outcome === "updated"
       ? `Working note updated: ${ops?.added?.length ?? 0} added, ${ops?.closed?.length ?? 0} closed.`
       : outcome === "refused"
-        ? "Working note: the decision model is refused, so the note stays off until it is fixed (see doctor)."
+        ? "Working note: the decision model is refused, so the note's background updates stay off until it is fixed (see doctor)."
         : `Working note: ${outcome.replace(/_/g, " ")}.`;
     // Every decision that ran says plainly that its bands are not calibrated.
     const dropped = ops?.noWriterDropped ? ` ${ops.noWriterDropped} add(s) dropped: no chat model is known to write them.` : "";
@@ -261,7 +261,7 @@ export class WorkingNoteMaintainer {
         const key = `${decisionModel}|${error.message}`;
         if (this.#refusalRecorded !== key) {
           this.#refusalRecorded = key;
-          console.warn(`[mindstone] the working note's decision model ${decisionModel} is refused (${redactSecrets(error.message).slice(0, 300)}); the note stays off until it is fixed`);
+          console.warn(`[mindstone] the working note's decision model ${decisionModel} is refused (${redactSecrets(error.message).slice(0, 300)}); the note's background updates stay off until it is fixed`);
           this.#record(job, "refused", { model: decisionModel, purpose: "working_note_decision", error: redactSecrets(error.message).slice(0, 300), ...(error.fix ? { fix: error.fix } : {}), sliceEntryIds: sliceIds });
         }
         return;

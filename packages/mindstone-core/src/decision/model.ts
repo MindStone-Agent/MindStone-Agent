@@ -27,7 +27,7 @@ export const DECISION_MODEL_LARGER = "nimble:latest";
 export const DECISION_PROBE_BODY_STATE = { probe: true } as const;
 
 /** The fix doctor and the events name for any refused decision model. */
-export const DECISION_MODEL_FIX = `set routing.backgroundDecisionModel to a decision model on a local Ollama provider, for example ollama/${DECISION_MODEL_SUGGESTED} (on the Ollama host: ollama pull ${DECISION_MODEL_SUGGESTED}), or clear it to leave learning and the working note off`;
+export const DECISION_MODEL_FIX = `set routing.backgroundDecisionModel to a decision model on a local Ollama provider, for example ollama/${DECISION_MODEL_SUGGESTED} (on the Ollama host: ollama pull ${DECISION_MODEL_SUGGESTED}), or clear it to leave learning and the working note's background updates off`;
 
 export type DecisionModelTarget = { name: string; providerId: string; model: string; baseUrl: string };
 export type DecisionModelResolution = ({ ok: true } & DecisionModelTarget) | { ok: false; reason: string; fix: string };
