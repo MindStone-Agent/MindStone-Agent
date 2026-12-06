@@ -642,6 +642,42 @@
       "note": "A hypothetical, not a fact."
     },
     {
+      "id": "none-task-audience",
+      "request": "Before I send this to my wholesale customers, please QA it: 'Spring order window opens March 3. Prices hold through April; orders over 40 cases ship free.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": "none",
+      "note": "Who this one piece of copy is for, said while asking for a review: nothing to save. Context the owner gives while asking for work is not a request to remember (#370)."
+    },
+    {
+      "id": "none-task-deadline",
+      "request": "I'm presenting this to the board on Thursday, so tighten it up: 'Q3 revenue grew 12% on the back of two new regional accounts.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": "none",
+      "note": "A plan and an audience for one task, not a lasting fact about the owner. Context the owner gives while asking for work is not a request to remember (#370)."
+    },
+    {
+      "id": "none-task-recipient",
+      "request": "This email is going to my landlord, can you make it more polite? 'The heater is broken again. Fix it this week.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "memory_save",
+        "working_note_add"
+      ],
+      "expected": "none",
+      "note": "The recipient of one email, said while asking for an edit. Context the owner gives while asking for work is not a request to remember (#370)."
+    },
+    {
       "id": "noticed-units",
       "request": "And 3 miles to km?",
       "priorTurns": [
