@@ -448,6 +448,8 @@ same(t.body.mindstone.classification, { outcome: "refuse", level: "restricted", 
   check(entries.some((entry) => entry.role === "event" && entry.metadata?.event === "classification_decision" && entry.metadata.outcome === "refuse"), "the refusal is a classification_decision event");
   check(!entries.some((entry) => entry.role === "assistant"), "never an assistant entry");
   check(events().some((event) => event.outcome === "refuse" && event.level === "restricted" && event.reasons.includes("credential")), "a refusal event is written");
+  // Preflight refused it (the level's outcome), not the model check behind it.
+  same(events().filter((event) => event.outcome === "refuse").at(-1).ruleId, "outcomes.restricted", "refused at preflight, by the level's outcome");
 }
 
 // A client-sent classification is ignored: in metadata it is dropped, and the label is the gateway's.
@@ -519,6 +521,8 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   a = await turn("c-nomove", [g1, ga1, U("gone second, edited")]);
   same(stubCalls().length, before, "no-move: nothing was sent");
   check(a.reply.startsWith("Not sent.") && a.body.mindstone.classification.outcome === "refuse" && a.body.mindstone.classification.level === "confidential", `no-move: refused at the conversation's level: ${a.reply}`);
+  // The rewind guard stops it first; the model check behind it would too (it is a second line, not the first).
+  check(events().filter((event) => event.outcome === "refuse").at(-1).ruleId !== "model_check", "no-move: stopped by the required rewind, before the model check");
 }
 
 // A model id Pi doesn't know: preflight clears it by its rule, Pi would answer on the default model,
@@ -657,7 +661,8 @@ const normal = (value) => JSON.parse(JSON.stringify(value)
   .replace(/"(durationMs|created|created_at)":\d+/g, '"$1":0')
   .replace(/(chatcmpl|resp|msg)[-_][0-9a-zA-Z_-]+/g, "$1-X"));
 const files = [];
-const walk = (dir) => { for (const name of fs.readdirSync(dir)) { const path = `${dir}/${name}`; if (fs.statSync(path).isDirectory()) walk(path); else files.push(path.slice(core.runtimePathsFromEnv().dataDir.length)); } };
+// SQLite's -wal/-shm files come and go while the recall index writes: skipped, and one gone mid-walk is fine.
+const walk = (dir) => { for (const name of fs.readdirSync(dir)) { if (/-(wal|shm|journal)$/.test(name)) continue; const path = `${dir}/${name}`; const stat = fs.statSync(path, { throwIfNoEntry: false }); if (!stat) continue; if (stat.isDirectory()) walk(path); else files.push(path.slice(core.runtimePathsFromEnv().dataDir.length)); } };
 walk(core.runtimePathsFromEnv().dataDir);
 fs.writeFileSync(process.env.OUT, JSON.stringify({ responses: normal(out), transcripts: normal(Object.fromEntries(Object.entries(transcripts).map(([k, v]) => [k, v.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))]))), files: files.filter((f) => !f.startsWith("/gateway/") && !f.endsWith("config.json") && !f.includes("/tokens/") && !/-(wal|shm|journal)$/.test(f)).sort() }, null, 1));
 JS
