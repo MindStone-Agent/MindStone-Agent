@@ -16,6 +16,15 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - **Read-only:** it downloads and installs nothing.
   - **Opt-out:** `updates.check: false` turns it off completely (no request at all, and Check now answers `409`), for air-gapped installs. Anything set but `true`, an `updates` that isn't an object, and a config that is missing or can't be read, count as off.
   - Covered in `scripts/smoke-update-check.sh` (`npm run smoke:update-check`). Guide: `docs/operations/UPDATES.md`.
+- **Data classification, PR 1: the policy core, levels and detectors** (#324; not enforced yet). A new core module, `packages/mindstone-core/src/classification/`, holds the pieces later PRs wire in. Nothing calls it yet, so no model call, read or tool is checked. Off (`classification.enabled: false`, the default) changes nothing, and with no `classification` block in the config `mindstone doctor` shows no new line. The module has:
+  - config types and validation for the `classification` block (levels, `defaultLevel`, the model clearance table, outcomes, zones, detectors);
+  - level ordering, where the order of `levels` is the ordering;
+  - the clearance matcher: first match wins, `*` is the only wildcard, and an unmatched model gets the top level (fail-open, D5) until an admin adds a lower rule or a catch-all;
+  - `decide()`, which returns allow, route, redact, refuse or approval. Off, it always allows;
+  - `PolicyTicket`: a branded type that a literal can't satisfy, backed by a module-private record of minted tickets that refuses forged, copied or proxied tickets, and tickets minted under another policy;
+  - `detectClassified()`: the `redactSecrets` credential patterns, plus card numbers (issuer prefix, Luhn, and a card layout when the digits are split), US social security numbers (minus ranges never issued) and IBANs (country length and mod-97). All run in linear time and are timed in `scripts/smoke-redact.sh`.
+
+  With the block present, `mindstone doctor` validates it: invalid settings fail when classification is on and only warn when it is off. When it is on, the doctor also warns that enforcement isn't wired yet, warns `classification.fail_open` while no clearance rule is below the top level (listing the safety caps that will apply whatever the model table says, as their PRs land), and lists each agent's model with its clearance. New smoke: `scripts/smoke-classification.sh` (`npm run smoke:classification`). Design: `docs/operations/DATA_CLASSIFICATION_DESIGN.md`.
 
 ## [0.2.0-beta] - 2026-12-06
 
