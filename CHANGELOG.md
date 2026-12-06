@@ -22,6 +22,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **`install-stack.ps1 -WithUpdater` / `-WithoutUpdater`** are accepted: the host updater (#322 part C) isn't available on Windows yet (#357), so `-WithUpdater` says so and the install goes on without it. The closing summary says how to update instead (`-Ref <tag> -ConsoleRef <tag>`).
 
 ### Fixed
+- **Working note: a stopped edit or regenerate that showed text now retracts** (#359): the session keeps its rewind, and the edited-away owner message leaves the note's queue as it does for a completed edit; a stop before any text still retracts nothing.
 - **Working note: an undone edit or regenerate no longer retracts note items (#355).** The retraction ran whenever the turn carried a rewind, including one the session put back after a reply with no text (for example, one that ended in a tool call). It now runs only when the session reports the rewind stood (`onRewound`), which an undone rewind never does.
 - **`install-stack.ps1`:** makes `data\update-status` (the host updater's status folder, mounted read-only into the gateway) as `install-stack.sh` does, so Docker doesn't create it; treats an empty `docker info` answer (some Docker CLIs exit 0 when Docker Desktop is stopped) as Docker not running, instead of "running  containers"; and leaves a file or folder that is already this user's and SYSTEM's only as it is on a re-run, instead of resetting it first, which failed with "Access is denied" on a folder first made from an Administrator window.
 
