@@ -197,7 +197,7 @@ export function agentSaveToolsForTurn(turn: AgentSaveTurn, deps: AgentSaveDeps):
     tools.push({
       name: AGENT_MEMORY_SAVE_TOOL_NAME,
       label: "Save to memory",
-      description: "Save to long-term memory a fact about the owner, a preference, a correction, or a rule the owner states in their current message, quoting their whole sentence. A rule is lasting unless the owner limits it to this conversation: \"Write prices in euros from now on.\" belongs here; \"Write prices in euros for this chat.\" goes to working_note_add. Save in the same turn even when the message also asks something else. Only the owner's own typed words in this message are accepted. The owner can undo it on the Memory page.",
+      description: "Save to long-term memory a fact about the owner, a preference, a correction, or a rule the owner states in their current message, quoting their whole sentence. A rule is lasting unless the owner limits it to this conversation: \"Write prices in euros from now on.\" belongs here; \"Write prices in euros for this chat.\" goes to working_note_add. Save in the same turn even when the message also asks something else. Context the owner gives to get a task done (who it's for, a deadline, where it's going) is not a fact to save. Only the owner's own typed words in this message are accepted. The owner can undo it on the Memory page.",
       promptSnippet: "Save a fact, preference, correction or lasting rule the owner states, from their own words",
       parameters: MEMORY_SAVE_PARAMETERS,
       execute: async (toolCallId, params) => {
