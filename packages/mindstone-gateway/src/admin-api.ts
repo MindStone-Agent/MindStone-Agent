@@ -525,6 +525,8 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // The recall check (#317 PR C), the same way: opt-in and off when absent. Off is free; turning it on needs the
   // permission (it sends the owner's messages and recalled memories to the decision model before each reply).
   { pattern: "memory.recallCheck.enabled", value: optInOffOrUnchanged },
+  // How the recall check asks (#317 PR C): which Definition, not whether anything is sent, so it is free.
+  { pattern: "memory.recallCheck.framing", value: oneOf("direct", "useful", "two_question") },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },

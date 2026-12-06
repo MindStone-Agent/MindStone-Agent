@@ -12,7 +12,10 @@
 //     RC-DELAY   yes at 0.95 after STUB_RC_DELAY_MS (default 400); each such request is recorded with `inflight`, how
 //                many RC-DELAY requests were open when it arrived (the smoke's concurrency check)
 //     anything else: yes at 0.95
-//   Every request is checked with the recall Definition's needs (owner_message and memory): a state key it doesn't
+//   Framings: the questions `relevant` (direct), `useful`, or `direct` and `useful` together (two_question). A memory
+//   holding D-YES or D-NO answers `direct` by it, and U-YES or U-NO answers `useful` by it (yes 0.95, no 0.97);
+//   otherwise every question follows the RC- marker above.
+//   Every request is checked with the recall Definitions' needs (owner_message and memory): a state key it doesn't
 //   need is a 400, which the smoke asserts never happened.
 //   chat: "M-CALL <tool> <json arguments>" calls that tool, then answers "M-CALL-DONE"; anything else "RC-CHAT-OK".
 // Each request is recorded to STUB_RC_RECORD as one JSON line: decision requests { role: "probe" | "check" | "show" |
@@ -35,9 +38,12 @@ function textOf(content) {
 }
 
 const decisionOptions = {
-  needs: (id) => (id === "relevant" ? ["owner_message", "memory"] : undefined),
+  needs: (id) => (["relevant", "direct", "useful"].includes(id) ? ["owner_message", "memory"] : undefined),
   answer: ({ state, id }) => {
-    if (id !== "relevant") return { noul: 0.5 };
+    if (!["relevant", "direct", "useful"].includes(id)) return { noul: 0.5 };
+    const text = String(state?.memory ?? "");
+    const own = id === "direct" ? /\bD-(YES|NO)\b/.exec(text) : id === "useful" ? /\bU-(YES|NO)\b/.exec(text) : null;
+    if (own) return { noul: own[1] === "YES" ? 0.95 : 0.03 };
     const m = marker(state);
     if (m === "RC-NO" || m === "RC-SLOW") return { noul: 0.03 };
     if (m === "RC-UNSURE") return { noul: 0.35 };

@@ -85,6 +85,12 @@ export type MindStoneMemoryConfig = {
   recallCheck?: {
     /** On only when true. */
     enabled?: boolean;
+    /**
+     * How the question is put (each its own Definition): "direct" (the default) asks whether the memory is about
+     * what the message is about; "useful" whether it could help the reply at all, even indirectly; "two_question"
+     * asks both and drops only when both are a certain no. The last two are candidates under measurement.
+     */
+    framing?: "direct" | "useful" | "two_question";
   };
   /**
    * Learning from conversations (#317 phase 2), with implicit learning on. After the owner's own unscoped pi-session turns,

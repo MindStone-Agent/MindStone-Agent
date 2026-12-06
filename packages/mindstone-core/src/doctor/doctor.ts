@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, RECALL_CHECK_BUDGET_MS } from "../memory/index.js";
+import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
@@ -499,7 +499,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   } else {
     const autoRecall = isAutoRecallEnabled(config) ? "" : "; memory.autoRecall is off, so there is nothing to check";
     const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so recall is unfiltered until it is fixed` : "";
-    check(checks, autoRecall || refusedByProbe ? "warn" : "pass", "memory.recallCheck", "The recall check is on", `decision model ${recallCheck.decisionModel}, ${calibration}; each auto-recalled memory is asked on its own, a certain no is left out, anything else is kept, within ${RECALL_CHECK_BUDGET_MS} ms a turn${autoRecall}${refusedByProbe}`);
+    check(checks, autoRecall || refusedByProbe ? "warn" : "pass", "memory.recallCheck", "The recall check is on", `decision model ${recallCheck.decisionModel}, framing ${recallCheckFraming(config)}, ${calibration}; each auto-recalled memory is asked on its own, a certain no is left out, anything else is kept, within ${RECALL_CHECK_BUDGET_MS} ms a turn${autoRecall}${refusedByProbe}`);
   }
 
   const routingMode = config?.routing?.mode ?? "placeholder";

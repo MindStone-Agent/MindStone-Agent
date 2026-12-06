@@ -62,6 +62,7 @@ import {
   RECALL_RELEVANCE_DEFINITION, RECALL_CHECK_BUDGET_MS, recallCheckOn, recallCheckSettings, checkRecallRelevance, recallRelevanceState,
   recallMindStoneMemory, createLocalMemoryRecallProvider, upsertIsolatedProvider, recallCandidateLabel, recallCheckBounded, recallCheckDrops,
   RECALL_CHECK_CUT_MARKER, CONSOLE_FILE_CONTEXT_START,
+  RECALL_RELEVANCE_DEFINITIONS, RECALL_CHECK_FRAMINGS, recallCheckFraming, readRecallRelevance, recallCheckProtected,
 } from "./packages/mindstone-core/dist/index.js";
 import { recallCheckForTurn, recallCheckOwnerText } from "./packages/mindstone-gateway/dist/recall-check.js";
 import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
@@ -74,6 +75,26 @@ const tmp = (label) => fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(
 const q = RECALL_RELEVANCE_DEFINITION.questions;
 if (RECALL_RELEVANCE_DEFINITION.name !== "recall_relevance" || RECALL_RELEVANCE_DEFINITION.version !== 2 || RECALL_RELEVANCE_DEFINITION.calibrated !== false || !/^[0-9a-f]{64}$/.test(RECALL_RELEVANCE_DEFINITION.hash)) bad.push("U1 the Definition's name, version, calibration or hash");
 if (q.length !== 1 || q[0].id !== "relevant" || q[0].type !== "noul" || q[0].group !== "candidate" || q[0].needs.join() !== "owner_message,memory" || !(q[0].abstainBelow > 0.5)) bad.push("U1 the question: " + JSON.stringify(q));
+
+// U1b. The framings: each its own Definition (name, version, hash), every question in the candidate's group.
+const defs = RECALL_RELEVANCE_DEFINITIONS;
+if (RECALL_CHECK_FRAMINGS.join() !== "direct,useful,two_question" || defs.direct !== RECALL_RELEVANCE_DEFINITION) bad.push("U1b the framings");
+if (new Set(Object.values(defs).map((d) => d.hash)).size !== 3 || new Set(Object.values(defs).map((d) => d.name)).size !== 3) bad.push("U1b each framing needs its own name and hash");
+if (defs.useful.questions.map((x) => x.id).join() !== "useful" || defs.two_question.questions.map((x) => x.id).join() !== "direct,useful") bad.push("U1b the framings' questions");
+if (Object.values(defs).some((d) => d.questions.some((x) => x.group !== "candidate" || x.needs.join() !== "owner_message,memory" || x.type !== "noul"))) bad.push("U1b every framing's questions read only the candidate's state, in its group");
+if (recallCheckFraming({}) !== "direct" || recallCheckFraming({ memory: { recallCheck: { framing: "bogus" } } }) !== "direct" || recallCheckFraming({ memory: { recallCheck: { framing: "two_question" } } }) !== "two_question") bad.push("U1b recallCheckFraming");
+// The drop rule: two_question drops only when BOTH are a certain no; any certain yes keeps as relevant.
+const ans = (direct, useful) => ({ answers: { direct, useful } });
+const A = (value, certain = true) => ({ type: "noul", value, probability: certain ? 0.95 : 0.6, certain });
+const two = defs.two_question;
+for (const [d, u, want] of [[A(false), A(false), "not_relevant"], [A(false), A(true), "relevant"], [A(true), A(false), "relevant"], [A(false), A(false, false), "uncertain"], [A(false, false), A(false), "uncertain"]]) {
+  const got = readRecallRelevance(ans(d, u), two);
+  if (got !== want) bad.push(`U1b two_question ${JSON.stringify([d.value, d.certain, u.value, u.certain])}: ${got}, want ${want}`);
+}
+if (readRecallRelevance({ answers: { useful: A(false) } }, defs.useful) !== "not_relevant" || readRecallRelevance({ answers: { useful: A(true) } }, defs.useful) !== "relevant" || readRecallRelevance({ answers: { relevant: A(false) } }, defs.useful) !== "error") bad.push("U1b the useful framing's reading");
+if (readRecallRelevance({ answers: { direct: A(false) } }, two) !== "error") bad.push("U1b a missing two_question answer should be an error");
+// Nit 1: an invariant is the rule's text.
+if (!recallCheckProtected({ invariant: "Never share the gate code." }) || !recallCheckProtected({ critical: true }) || recallCheckProtected({ invariant: "" }) || recallCheckProtected({ invariant: "false" }) || recallCheckProtected({})) bad.push("U1b recallCheckProtected");
 
 // U2.
 const agentDir = tmp("agent");
@@ -91,7 +112,8 @@ if (!onU2.on || onU2.decision?.model !== "decider" || onU2.decision?.baseUrl !==
 // U3. A fake decide: answers by the marker in the memory it was given.
 const run = (value, p, certain) => ({ answers: { relevant: { type: "noul", value, probability: p, certain } }, requests: 1 });
 const asked = [];
-const fakeDecide = async ({ state }) => {
+const fakeDecide = async ({ state, onSend }) => {
+  onSend?.();
   asked.push(state);
   const m = /RC-[A-Z]+/.exec(state.memory)?.[0];
   if (m === "RC-ERR") throw new Error("boom");
@@ -141,7 +163,7 @@ if (r3f.drop.size !== 0 || r3f.summary.outcome !== "all_no_kept" || r3f.summary.
 if (recallCheckDrops(["not_relevant", "uncertain"]).drop.join() !== "0" || !recallCheckDrops(["not_relevant", "timed_out", "error"]).floor || recallCheckDrops(["timed_out"]).floor) bad.push("U3 recallCheckDrops");
 
 // U4. The budget.
-const never = () => new Promise(() => {});
+const never = ({ onSend }) => { onSend?.(); return new Promise(() => {}); };
 const t4 = Date.now();
 const r4 = await checkRecallRelevance({ ownerMessage: "m", candidates: [{ key: "a", text: "RC-NO one" }, { key: "b", text: "RC-NO two" }, { key: "c", text: "RC-NO three" }], decide: never, model: "decider", budgetMs: 300 });
 const took4 = Date.now() - t4;
@@ -153,7 +175,7 @@ const t4c = Date.now();
 await checkRecallRelevance({ ownerMessage: "m", candidates: [{ key: "a", text: "x RC-YES" }, { key: "b", text: "y RC-YES" }, { key: "c", text: "z RC-YES" }], decide: async ({ deadline }) => { deadlines.push(deadline); return run(true, 0.95, true); }, model: "decider", budgetMs: 1000 });
 if (deadlines.length !== 3 || new Set(deadlines).size !== 1 || Math.abs(deadlines[0] - (t4c + 1000 + 250)) > 100) bad.push("U4 the absolute deadline: " + JSON.stringify(deadlines.map((d) => d - t4c)));
 // Slow answers after the budget are ignored: still kept.
-const slow = async ({ state }) => { await new Promise((r) => setTimeout(r, 500)); return run(false, 0.97, true); };
+const slow = async ({ onSend }) => { onSend?.(); await new Promise((r) => setTimeout(r, 500)); return run(false, 0.97, true); };
 const r4b = await checkRecallRelevance({ ownerMessage: "m", candidates: [{ key: "a", text: "x" }], decide: slow, model: "decider", budgetMs: 100 });
 await new Promise((r) => setTimeout(r, 600));
 if (r4b.drop.size !== 0 || r4b.summary.timedOut !== 1 || r4b.summary.requests !== 1) bad.push("U4 a late certain no still dropped, or its request not counted: " + JSON.stringify(r4b.summary));
@@ -164,6 +186,7 @@ const docs = [
   { id: "d-no", kind: "memory", title: "No", text: "The harbor cafe sells RC-NO pastries." },
   { id: "d-unsure", kind: "memory", title: "Unsure", text: "The harbor master RC-UNSURE retires soon." },
   { id: "d-critical", kind: "memory", title: "Critical", text: "The harbor gate RC-NO rule: never share it.", metadata: { critical: "true" } },
+  { id: "d-invariant", kind: "memory", title: "Invariant", text: "The harbor gate RC-NO policy holds.", metadata: { invariant: "Never open the harbor gate at night." } },
 ];
 const entries = [{ id: "u1", role: "user", text: "What is the harbor gate code?", ts: new Date().toISOString() }];
 const base5 = { agentId: "default", entries, provider: createLocalMemoryRecallProvider(docs), config: { minScore: 0.1, maxResults: 8 } };
@@ -171,7 +194,7 @@ const plain = await recallMindStoneMemory(base5);
 const strip = (r) => JSON.stringify({ ...r, check: undefined });
 const keepAll = async ({ candidates }) => ({ drop: new Set(), summary: { outcome: "checked", candidates: candidates.length } });
 const withNone = await recallMindStoneMemory({ ...base5, check: keepAll });
-if (strip(withNone) !== strip(plain) || withNone.check?.candidates !== 4) bad.push("U5 a check that drops nothing changed recall");
+if (strip(withNone) !== strip(plain) || withNone.check?.candidates !== 5) bad.push("U5 a check that drops nothing changed recall");
 const throws = await recallMindStoneMemory({ ...base5, check: async () => { throw new Error("check down"); } });
 if (JSON.stringify(throws) !== JSON.stringify(plain)) bad.push("U5 a check that throws changed recall");
 const realCheck = async ({ query, candidates }) => {
@@ -179,7 +202,7 @@ const realCheck = async ({ query, candidates }) => {
   return { drop: r.drop, summary: r.summary };
 };
 const dropped = await recallMindStoneMemory({ ...base5, check: realCheck });
-if (dropped.promptText?.includes("cafe sells RC-NO") || !dropped.promptText?.includes("RC-YES") || !dropped.promptText?.includes("RC-UNSURE") || !dropped.promptText?.includes("RC-NO rule") || dropped.hits.length !== 3) bad.push("U5 the drop (a critical memory kept): " + dropped.promptText);
+if (dropped.promptText?.includes("cafe sells RC-NO") || !dropped.promptText?.includes("RC-YES") || !dropped.promptText?.includes("RC-UNSURE") || !dropped.promptText?.includes("RC-NO rule") || !dropped.promptText?.includes("RC-NO policy") || dropped.hits.length !== 4) bad.push("U5 the drop (critical and invariant memories kept): " + dropped.promptText);
 if (JSON.stringify(dropped.check?.droppedIds) !== JSON.stringify([{ id: "d-no", chunkId: "d-no#0" }])) bad.push("U5 the dropped ids on the record: " + JSON.stringify(dropped.check?.droppedIds));
 // A check that (wrongly) returns a protected key still can't drop it.
 const rogue = await recallMindStoneMemory({ ...base5, check: async ({ candidates }) => ({ drop: new Set(candidates.map((c) => c.key)), summary: { outcome: "checked", candidates: candidates.length } }) });
@@ -229,7 +252,8 @@ if (cSkip.summary.outcome !== "skipped" || !/file_context_unparsed/.test(cSkip.s
 // U9 (nit 3): the gate with an absolute deadline: no request starts after it, and a cut-off request doesn't unvalidate the model.
 {
   const seen = [];
-  const stub = await startSystemOneStub({ needs: (id) => (id === "relevant" ? ["owner_message", "memory"] : undefined), delayMs: ({ state }) => (/RC-SLOW/.test(String(state.memory ?? "")) ? 1500 : 0), record: (e) => { if (e.route === "systemone" && !e.state?.probe) seen.push(e); } });
+  let probeDelay = 0;
+  const stub = await startSystemOneStub({ needs: (id) => (["relevant", "direct", "useful"].includes(id) ? ["owner_message", "memory"] : undefined), delayMs: ({ state }) => (state.probe === true ? probeDelay : /RC-SLOW/.test(String(state.memory ?? "")) ? 1500 : 0), respond: ({ state }) => (/RC-ERR/.test(String(state.memory ?? "")) ? { status: 500, text: JSON.stringify({ error: "down" }) } : undefined), record: (e) => { if (e.route === "systemone") seen.push({ ...e, probe: e.state?.probe === true, t: Date.now() }); } });
   const gate = new DecisionModelGate();
   const target = { name: "stub/decider", providerId: "stub", model: "decider", baseUrl: `http://127.0.0.1:${stub.port}` };
   await gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state: recallRelevanceState("q", "fine RC-YES"), timeoutMs: 5000 });
@@ -241,6 +265,38 @@ if (cSkip.summary.outcome !== "skipped" || !/file_context_unparsed/.test(cSkip.s
   let refused = false;
   try { await gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state: recallRelevanceState("q", "late RC-YES"), deadline: Date.now() - 1 }); } catch { refused = true; }
   if (!refused || seen.length !== before) bad.push("U9 a request started after the deadline");
+  // Nit 2: a real error (a server 500) with a deadline still makes the model validate again.
+  let failed = false;
+  try { await gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state: recallRelevanceState("q", "err RC-ERR"), deadline: Date.now() + 2000 }); } catch { failed = true; }
+  if (!failed || gate.validated(target)) bad.push("U9 a real error with a deadline should unvalidate the model");
+  // With a deadline, a model not validated is never probed on the reply path: the call fails at once (not validated),
+  // and the probe starts in the background.
+  probeDelay = 1500;
+  const t9 = Date.now();
+  let nv;
+  try { await gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state: recallRelevanceState("q", "x RC-YES"), deadline: Date.now() + 3000 }); } catch (error) { nv = error; }
+  if (nv?.name !== "DecisionModelNotValidatedError" || Date.now() - t9 > 200) bad.push(`U9 a not-validated model on the reply path: ${nv?.name} after ${Date.now() - t9} ms`);
+  await new Promise((r) => setTimeout(r, 1700));
+  probeDelay = 0;
+  if (!gate.validated(target)) bad.push("U9 the background probe did not validate the model");
+  gate.invalidate(target);
+  // S2-1 (round 2): a real error mid-turn, then more candidates, with the re-probe slower than the budget: the reply
+  // path never probes and waits, and no request goes out after the budget.
+  await gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state: recallRelevanceState("q", "fine RC-YES"), timeoutMs: 5000 });
+  if (!gate.validated(target)) bad.push("U9b the gate did not validate again");
+  probeDelay = 1500;
+  const startedB = Date.now();
+  const markB = seen.length;
+  const rB = await checkRecallRelevance({ ownerMessage: "q", candidates: ["first RC-ERR", "second RC-YES", "third RC-YES", "fourth RC-YES", "fifth RC-YES"].map((text, i) => ({ key: `k${i}`, text })), model: "decider", budgetMs: 600,
+    decide: ({ state, startBy, deadline, onSend }) => gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state, startBy, deadline, onSend }) });
+  const tookB = Date.now() - startedB;
+  await new Promise((r) => setTimeout(r, 2000));
+  const lateB = seen.slice(markB).filter((e) => !e.probe && e.t > startedB + 600);
+  if (lateB.length) bad.push(`U9b ${lateB.length} decision request(s) went out after the budget: at +${lateB.map((e) => e.t - startedB).join(", +")} ms`);
+  if (tookB > 900) bad.push(`U9b the check waited for the probe: ${tookB} ms`);
+  if (rB.drop.size || rB.summary.errors < 1) bad.push("U9b the summary: " + JSON.stringify(rB.summary));
+  if (!seen.slice(markB).some((e) => e.probe)) bad.push("U9b the model was not warmed in the background");
+  probeDelay = 0;
   await stub.close();
 }
 
@@ -281,7 +337,7 @@ const set = JSON.parse(fs.readFileSync("scripts/probe-sets/recall-relevance.json
 const gold = new Map(set.cases.flatMap((c) => c.candidates.map((x) => [recallCandidateMemoryText(x.text, x.title), x.relevant])));
 // "gold": the answers follow the labels. "spoil": one relevant memory (boat-haulout's first) answered a certain no.
 const { port } = await startSystemOneStub({
-  needs: (id) => (id === "relevant" ? ["owner_message", "memory"] : undefined),
+  needs: (id) => (["relevant", "direct", "useful"].includes(id) ? ["owner_message", "memory"] : undefined),
   answer: ({ model, state }) => {
     const relevant = gold.get(state.memory);
     if (relevant === undefined) return { noul: 0.5 };
@@ -295,10 +351,10 @@ JS
 gold_pid=$!
 for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/gold.json" ]] && break; sleep 0.1; done
 GOLD_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${TEMP_RUNTIME}/gold.json")"
-if ! node scripts/probe-decision.mjs --base "http://127.0.0.1:${GOLD_PORT}" --model gold --definition recall-relevance --set scripts/probe-sets/recall-relevance.json >"${TEMP_RUNTIME}/probe-gold.txt" 2>&1; then
+if ! node scripts/probe-decision.mjs --base "http://127.0.0.1:${GOLD_PORT}" --model gold --definition recall-relevance --framing all --set scripts/probe-sets/recall-relevance.json >"${TEMP_RUNTIME}/probe-gold.txt" 2>&1; then
   echo "FAIL U8 the gold stub should pass the probe set:"; tail -n 12 "${TEMP_RUNTIME}/probe-gold.txt"; probe_failed=1
 fi
-grep -q "relevant wrongly dropped 0 of" "${TEMP_RUNTIME}/probe-gold.txt" || { echo "FAIL U8 the gold summary"; tail -n 8 "${TEMP_RUNTIME}/probe-gold.txt"; probe_failed=1; }
+[[ "$(grep -c "relevant wrongly dropped 0 of" "${TEMP_RUNTIME}/probe-gold.txt")" == "3" ]] && grep -q "^side by side" "${TEMP_RUNTIME}/probe-gold.txt" && grep -q "framing two_question" "${TEMP_RUNTIME}/probe-gold.txt" || { echo "FAIL U8 the gold summary"; tail -n 8 "${TEMP_RUNTIME}/probe-gold.txt"; probe_failed=1; }
 if node scripts/probe-decision.mjs --base "http://127.0.0.1:${GOLD_PORT}" --model spoil --definition recall-relevance --set scripts/probe-sets/recall-relevance.json >"${TEMP_RUNTIME}/probe-spoil.txt" 2>&1; then
   echo "FAIL U8 a stub that drops a relevant memory should fail the probe set"; probe_failed=1
 fi
@@ -337,6 +393,7 @@ c.memory = { ...(c.memory ?? {}), autoRecall: true, vectorStore: "memory", files
     doc("lantern-no", "Lantern festival tickets sold out RC-NO."), doc("lantern-yes", "Lantern batteries are size AA RC-YES."),
     doc("quarry-one", "Quarry pond is closed for swimming RC-NO."), doc("quarry-two", "Quarry road has potholes RC-NO."),
     { ...doc("summit-critical", "Summit rule: never climb alone RC-NO."), metadata: { critical: true } }, doc("summit-no", "Summit cafe opens late RC-NO."), doc("summit-yes", "Summit trail starts behind church RC-YES."),
+    doc("falcon-nest", "Falcon nest D-NO U-YES."), doc("falcon-feeder", "Falcon feeder D-NO U-NO."), doc("falcon-perch", "Falcon perch D-YES U-NO."),
     doc("beacon-1", "Beacon one lamp RC-DELAY."), doc("beacon-2", "Beacon two mast RC-DELAY."), doc("beacon-3", "Beacon three ladder RC-DELAY."), doc("beacon-4", "Beacon four lens RC-DELAY."), doc("beacon-5", "Beacon five keeper RC-DELAY."),
   ] };
 delete c.memory.embeddingProvider;
@@ -516,11 +573,29 @@ const e8c = eventOf(g8c.conv, "memory_recall_check")?.metadata;
 if (g8c.sent.some((r) => r.role !== "chat") || e8c?.outcome !== "refused" || !recallBlock(g8c.system).includes("RC-NO")) bad.push("G8 a non-Ollama provider: " + JSON.stringify(e8c));
 setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
 
+// G10. The framings: each asks its own question(s) in the candidate's one request; two_question drops only when
+// both answers are a certain no; useful drops on its own certain no.
+setConfig((c) => { c.memory.recallCheck = { ...c.memory.recallCheck, framing: "two_question" }; });
+const g10a = await chat("Where is the falcon?");
+const e10a = eventOf(g10a.conv, "memory_recall_check")?.metadata;
+const b10a = recallBlock(g10a.system);
+if (g10a.checks.length !== 3 || g10a.checks.some((r) => r.questionIds?.join() !== "direct,useful")) bad.push("G10 two_question requests: " + JSON.stringify(g10a.checks.map((r) => r.questionIds)));
+if (b10a.includes("Falcon feeder") || !b10a.includes("Falcon nest") || !b10a.includes("Falcon perch") || e10a?.dropped !== 1 || e10a?.definition?.name !== "recall_relevance_two_question") bad.push("G10 two_question drops only on both no: " + JSON.stringify(e10a));
+setConfig((c) => { c.memory.recallCheck = { ...c.memory.recallCheck, framing: "useful" }; });
+const g10b = await chat("Where is the falcon?");
+const e10b = eventOf(g10b.conv, "memory_recall_check")?.metadata;
+const b10b = recallBlock(g10b.system);
+if (g10b.checks.length !== 3 || g10b.checks.some((r) => r.questionIds?.join() !== "useful")) bad.push("G10 useful requests: " + JSON.stringify(g10b.checks.map((r) => r.questionIds)));
+if (!b10b.includes("Falcon nest") || b10b.includes("Falcon feeder") || b10b.includes("Falcon perch") || e10b?.dropped !== 2 || e10b?.definition?.name !== "recall_relevance_useful") bad.push("G10 useful drops on its own no: " + JSON.stringify(e10b));
+setConfig((c) => { delete c.memory.recallCheck.framing; });
+const g10c = await chat("Where is the falcon?");
+if (g10c.checks.some((r) => r.questionIds?.join() !== "relevant") || eventOf(g10c.conv, "memory_recall_check")?.metadata?.definition?.name !== "recall_relevance") bad.push("G10 the default framing is direct");
+
 // G9. The admin API and doctor.
 const patch = (body) => fetch(`${process.env.BASE}/admin/config/memory`, { method: "PATCH", headers: admin, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
 const grant = (on) => fetch(`${process.env.BASE}/admin/permissions/advanced`, { method: "POST", headers: admin, body: JSON.stringify(on ? { enabled: true, confirm: "enable advanced settings" } : { enabled: false }) }).then((r) => r.status);
 const on9 = doctor().replace(/\n\s+/g, " ");
-if (!/The recall check is on[^|]*decision model stub\/decider, not calibrated/.test(on9)) bad.push("G9 doctor should say on: " + on9.split("\n").filter((l) => l.includes("recall check")).join(" | "));
+if (!/The recall check is on[^|]*decision model stub\/decider, framing direct, not calibrated/.test(on9)) bad.push("G9 doctor should say on: " + on9.split("\n").filter((l) => l.includes("recall check")).join(" | "));
 const off9 = await patch({ recallCheck: { enabled: false } });
 if (off9.status !== 200 || readConfig().memory.recallCheck?.enabled !== false) bad.push("G9 turning it off should be free: " + JSON.stringify(off9));
 const deny9 = await patch({ recallCheck: { enabled: true } });
@@ -529,6 +604,11 @@ if (await grant(true) !== 200) bad.push("G9 could not grant the permission");
 const allow9 = await patch({ recallCheck: { enabled: true } });
 if (allow9.status !== 200 || readConfig().memory.recallCheck?.enabled !== true) bad.push("G9 turning it on with the permission: " + JSON.stringify(allow9));
 await grant(false);
+// The framing is free to change (it says how to ask, not whether anything is sent); a bad value is refused.
+const fr9 = await patch({ recallCheck: { enabled: true, framing: "two_question" } });
+if (fr9.status !== 200 || readConfig().memory.recallCheck?.framing !== "two_question") bad.push("G9 the framing should be free to change: " + JSON.stringify(fr9));
+const frBad = await patch({ recallCheck: { enabled: true, framing: "loose" } });
+if (frBad.status === 200 && readConfig().memory.recallCheck?.framing === "loose") bad.push("G9 an unknown framing was accepted");
 
 const rejected = records().filter((r) => r.rejected);
 if (rejected.length) bad.push("the stub refused requests: " + JSON.stringify(rejected));

@@ -14,8 +14,9 @@
  *   nothing and keeps everything.
  */
 import {
-  RECALL_RELEVANCE_DEFINITION,
+  RECALL_RELEVANCE_DEFINITIONS,
   checkRecallRelevance,
+  recallCheckFraming,
   emptyRecallCheckSummary,
   recallCheckSettings,
   quotableOwnerText,
@@ -50,44 +51,47 @@ export function recallCheckForTurn(
 ): MemoryRecallCheck | undefined {
   if (input.audience !== "owner" || input.delegateChild) return undefined;
   const settings = recallCheckSettings(input.config);
+  // The framing's own Definition (memory.recallCheck.framing; "direct" by default).
+  const definition = RECALL_RELEVANCE_DEFINITIONS[recallCheckFraming(input.config)];
   if (settings.refused) {
     const reason = redactSecrets(`the decision model ${settings.decisionModel ?? ""} is refused: ${settings.refused.reason}`).slice(0, 300);
-    return async ({ candidates }) => ({ drop: new Set(), summary: emptyRecallCheckSummary("refused", candidates.length, { reason, ...(settings.decisionModel ? { model: settings.decisionModel } : {}) }) });
+    return async ({ candidates }) => ({ drop: new Set(), summary: emptyRecallCheckSummary("refused", candidates.length, { reason, ...(settings.decisionModel ? { model: settings.decisionModel } : {}) }, definition) });
   }
   if (!settings.on || !settings.decision) return undefined;
   const target = settings.decision;
   return async ({ query, candidates }) => {
     const held = deps.gate.refusal(target);
-    if (held) return { drop: new Set(), summary: emptyRecallCheckSummary("refused", candidates.length, { model: target.name, reason: redactSecrets(held.reason).slice(0, 300) }) };
+    if (held) return { drop: new Set(), summary: emptyRecallCheckSummary("refused", candidates.length, { model: target.name, reason: redactSecrets(held.reason).slice(0, 300) }, definition) };
     if (!deps.gate.validated(target)) {
       deps.gate.warm(target);
-      return { drop: new Set(), summary: emptyRecallCheckSummary("not_ready", candidates.length, { model: target.name, reason: "the decision model is not validated yet (its probe runs in the background); recall is unfiltered this turn" }) };
+      return { drop: new Set(), summary: emptyRecallCheckSummary("not_ready", candidates.length, { model: target.name, reason: "the decision model is not validated yet (its probe runs in the background); recall is unfiltered this turn" }, definition) };
     }
     const owner = recallCheckOwnerText(query);
     if ("skip" in owner) {
       const why = owner.skip === "file_context_unparsed"
         ? "file_context_unparsed: the attached-file block can't be told apart from the typed words; recall is unfiltered this turn"
         : "no_typed_text: the message has no typed words of the owner's own (only quotes, attachments or notes); recall is unfiltered this turn";
-      return { drop: new Set(), summary: emptyRecallCheckSummary("skipped", candidates.length, { model: target.name, reason: why }) };
+      return { drop: new Set(), summary: emptyRecallCheckSummary("skipped", candidates.length, { model: target.name, reason: why }, definition) };
     }
     const result = await checkRecallRelevance({
       ownerMessage: owner.text,
       candidates,
       model: target.model,
+      definition,
       ...(deps.budgetMs !== undefined ? { budgetMs: deps.budgetMs } : {}),
       ...(deps.now ? { now: deps.now } : {}),
-      decide: ({ state, deadline }) => withUsagePurpose("recall_relevance", () => deps.gate.decide({ target, definition: RECALL_RELEVANCE_DEFINITION, state, deadline })),
+      decide: ({ state, startBy, deadline, onSend }) => withUsagePurpose("recall_relevance", () => deps.gate.decide({ target, definition, state, startBy, deadline, onSend })),
     });
     return { drop: result.drop, summary: { ...result.summary, model: target.name } };
   };
 }
 
 /** The per-turn event's one line: counts only. */
-export function recallCheckEventText(summary: { outcome: string; candidates: number; dropped: number; keptUncertain: number; timedOut: number; errors: number; keptByFloor?: number; keptProtected?: number }): string {
+export function recallCheckEventText(summary: { outcome: string; candidates: number; dropped: number; keptUncertain: number; timedOut: number; errors: number; keptByFloor?: number; keptProtected?: number; reason?: string }): string {
   const base = summary.outcome === "all_no_kept"
     ? `Recall check: the decision model said no to every one of the ${summary.keptByFloor ?? 0} memories it answered, so none was left out (the floor).`
     : summary.outcome === "skipped"
-    ? `Recall check: skipped (no typed words of the owner's own to ask with), so all ${summary.candidates} recalled memories were kept.`
+    ? `Recall check: skipped (${/file_context_unparsed/.test(summary.reason ?? "") ? "an attached-file block that can't be told apart from the typed words" : "no typed words of the owner's own to ask with"}), so all ${summary.candidates} recalled memories were kept.`
     : summary.outcome === "checked"
     ? `Recall check: ${summary.dropped} of ${summary.candidates} recalled memories left out as not relevant${summary.keptUncertain ? `, ${summary.keptUncertain} kept as uncertain` : ""}${summary.timedOut ? `, ${summary.timedOut} kept unanswered at the time budget` : ""}${summary.errors ? `, ${summary.errors} kept after an error` : ""}${summary.keptProtected ? `, ${summary.keptProtected} critical or invariant kept unasked` : ""}.`
     : summary.outcome === "not_ready"

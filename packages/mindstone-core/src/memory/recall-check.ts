@@ -47,7 +47,29 @@ export const RECALL_CHECK_CUT_MARKER = "\n[... cut ...]\n";
 /** The most of a candidate's label (its title, description or source) a request carries. */
 export const RECALL_CHECK_LABEL_MAX_CHARS = 200;
 
-/** The one question: asked once per candidate, in a request of its own. */
+/** What every framing tells the model about its two inputs. */
+const RECALL_STATE_PREAMBLE =
+  "The owner just typed owner_message to their assistant. memory is one note from the assistant's memory that a search found for it: its first line, when it has one before a blank line, says what the note is or where it comes from, and the rest is the note (perhaps a part of a longer one).";
+
+/** The "useful" wording (#317 PR C live probe: "direct" dropped next steps and constraints the question needs). */
+const USEFUL_INSTRUCTIONS =
+  "Could this memory help answer the owner's message or make the reply more useful or personal, even indirectly (a next step, a constraint, a related detail)? Say no only when it has nothing to do with what the owner is asking about.";
+const USEFUL_CRITERIA = {
+  true: "Yes: it could help, directly or indirectly (a next step, a constraint, a related detail).",
+  false: "No: it has nothing to do with what the owner is asking about.",
+};
+
+/**
+ * The framings of the question (`memory.recallCheck.framing`), each its own Definition with its own name, version and
+ * hash. Every question is asked in the per-candidate group, so a candidate is always one request whatever the
+ * framing. "direct" is the default until another passes the probe set live; "useful" and "two_question" are
+ * candidates under measurement.
+ */
+export const RECALL_CHECK_FRAMINGS = ["direct", "useful", "two_question"] as const;
+export type RecallCheckFraming = (typeof RECALL_CHECK_FRAMINGS)[number];
+export const RECALL_CHECK_DEFAULT_FRAMING: RecallCheckFraming = "direct";
+
+/** direct (the default): is the note about what the message is about. */
 export const RECALL_RELEVANCE_DEFINITION: DecisionDefinition = defineDecision({
   name: "recall_relevance",
   version: 2,
@@ -56,7 +78,7 @@ export const RECALL_RELEVANCE_DEFINITION: DecisionDefinition = defineDecision({
       id: "relevant",
       type: "noul",
       instructions:
-        "The owner just typed owner_message to their assistant. memory is one note from the assistant's memory that a search found for it: its first line, when it has one before a blank line, says what the note is or where it comes from, and the rest is the note (perhaps a part of a longer one). Would knowing this note help the assistant answer or act on owner_message? A note about the same person, project, place or thing the message is about, or one the answer depends on, is relevant even when it uses other words. A note about something else that only shares a word or a topic is not.",
+        `${RECALL_STATE_PREAMBLE} Would knowing this note help the assistant answer or act on owner_message? A note about the same person, project, place or thing the message is about, or one the answer depends on, is relevant even when it uses other words. A note about something else that only shares a word or a topic is not.`,
       criteria: {
         true: "Relevant: the note is about what the message is about, or the answer depends on it.",
         false: "Not relevant: the note is about something else, even if it shares words or a topic with the message.",
@@ -68,6 +90,45 @@ export const RECALL_RELEVANCE_DEFINITION: DecisionDefinition = defineDecision({
     },
   ],
 });
+
+/** useful: could the note help the reply at all, even indirectly. */
+export const RECALL_RELEVANCE_USEFUL_DEFINITION: DecisionDefinition = defineDecision({
+  name: "recall_relevance_useful",
+  version: 1,
+  questions: [
+    { id: "useful", type: "noul", instructions: `${RECALL_STATE_PREAMBLE} ${USEFUL_INSTRUCTIONS}`, criteria: USEFUL_CRITERIA, needs: ["owner_message", "memory"], group: "candidate", abstainBelow: 0.8 },
+  ],
+});
+
+/** two_question: the direct question and the useful one, together in the candidate's one request; dropped only when both are a certain no. */
+export const RECALL_RELEVANCE_TWO_QUESTION_DEFINITION: DecisionDefinition = defineDecision({
+  name: "recall_relevance_two_question",
+  version: 1,
+  questions: [
+    {
+      id: "direct",
+      type: "noul",
+      instructions: `${RECALL_STATE_PREAMBLE} Is this memory about what the owner's message asks?`,
+      criteria: { true: "Yes: the note is about what the message asks.", false: "No: the note is about something else." },
+      needs: ["owner_message", "memory"],
+      group: "candidate",
+      abstainBelow: 0.8,
+    },
+    { id: "useful", type: "noul", instructions: `${RECALL_STATE_PREAMBLE} ${USEFUL_INSTRUCTIONS}`, criteria: USEFUL_CRITERIA, needs: ["owner_message", "memory"], group: "candidate", abstainBelow: 0.8 },
+  ],
+});
+
+export const RECALL_RELEVANCE_DEFINITIONS: Readonly<Record<RecallCheckFraming, DecisionDefinition>> = Object.freeze({
+  direct: RECALL_RELEVANCE_DEFINITION,
+  useful: RECALL_RELEVANCE_USEFUL_DEFINITION,
+  two_question: RECALL_RELEVANCE_TWO_QUESTION_DEFINITION,
+});
+
+/** The configured framing; anything unknown is the default. */
+export function recallCheckFraming(config: MindStoneConfig | undefined): RecallCheckFraming {
+  const value = config?.memory?.recallCheck?.framing;
+  return (RECALL_CHECK_FRAMINGS as readonly string[]).includes(value as string) ? (value as RecallCheckFraming) : RECALL_CHECK_DEFAULT_FRAMING;
+}
 
 export function recallCheckOn(config: MindStoneConfig | undefined): boolean {
   return config?.memory?.recallCheck?.enabled === true;
@@ -114,9 +175,14 @@ export function recallRelevanceState(ownerMessage: string, memoryText: string, l
 
 const truthy = (value: unknown): boolean => value === true || (typeof value === "string" && value.trim().toLowerCase() === "true");
 
-/** A memory marked critical or invariant: never asked about, never dropped. */
+/**
+ * A memory marked critical, or carrying an invariant (the rule's text, a non-empty string; `true` is read the same):
+ * never asked about, never dropped.
+ */
 export function recallCheckProtected(metadata: Record<string, unknown> | undefined): boolean {
-  return truthy(metadata?.critical) || truthy(metadata?.invariant);
+  const invariant = metadata?.invariant;
+  const hasInvariant = invariant === true || (typeof invariant === "string" && invariant.trim() !== "" && invariant.trim().toLowerCase() !== "false");
+  return truthy(metadata?.critical) || hasInvariant;
 }
 
 /**
@@ -160,7 +226,7 @@ export type RecallCheckSummary = {
   errors: number;
   /** Refused locally (over the protocol's limits even cut short): kept, never sent. */
   invalid: number;
-  /** HTTP requests sent: those answered (retries counted) and one for each still running when the budget ended. */
+  /** HTTP requests sent before the budget ended (retries counted), whether or not they answered in time. */
   requests: number;
   durationMs: number;
   budgetMs: number;
@@ -180,12 +246,13 @@ export type RecallCheckCandidate = { key: string; text: string; label?: string; 
 export type MemoryRecallCheck = (input: { query: string; candidates: ReadonlyArray<RecallCheckCandidate> }) => Promise<{ drop: ReadonlySet<string>; summary: RecallCheckSummary }>;
 
 /**
- * One candidate's decision (DecisionModelGate.decide under the recall_relevance purpose). `deadline` is absolute
- * (ms since the epoch): no request may start after it, and a request still running is cut off at it. Throws on any failure.
+ * One candidate's decision (DecisionModelGate.decide under the recall_relevance purpose). Both times are absolute (ms
+ * since the epoch): no request (or retry) may start after `startBy` (the budget's end), and a request still running is
+ * cut off at `deadline` (a little later). `onSend` is called as each request is sent. Throws on any failure.
  */
-export type RecallCheckDecide = (input: { state: Record<string, unknown>; deadline: number }) => Promise<Pick<DecisionRun, "answers" | "requests">>;
+export type RecallCheckDecide = (input: { state: Record<string, unknown>; startBy: number; deadline: number; onSend: () => void }) => Promise<Pick<DecisionRun, "answers" | "requests">>;
 
-export function emptyRecallCheckSummary(outcome: RecallCheckSummary["outcome"], candidates: number, extra: Partial<RecallCheckSummary> = {}): RecallCheckSummary {
+export function emptyRecallCheckSummary(outcome: RecallCheckSummary["outcome"], candidates: number, extra: Partial<RecallCheckSummary> = {}, definition: DecisionDefinition = RECALL_RELEVANCE_DEFINITION): RecallCheckSummary {
   return {
     outcome,
     candidates,
@@ -201,19 +268,24 @@ export function emptyRecallCheckSummary(outcome: RecallCheckSummary["outcome"], 
     requests: 0,
     durationMs: 0,
     budgetMs: RECALL_CHECK_BUDGET_MS,
-    definition: { name: RECALL_RELEVANCE_DEFINITION.name, version: RECALL_RELEVANCE_DEFINITION.version, hash: RECALL_RELEVANCE_DEFINITION.hash },
+    definition: { name: definition.name, version: definition.version, hash: definition.hash },
     calibrated: false,
     calibration: DECISION_NOT_CALIBRATED,
     ...extra,
   };
 }
 
-/** How one answer reads: only a certain no is not relevant; an uncertain answer is kept (fail open). */
-export function readRecallRelevance(run: Pick<DecisionRun, "answers">): RecallCheckAnswer {
-  const answer = run.answers.relevant;
-  if (!answer || answer.type !== "noul" || typeof answer.value !== "boolean") return "error";
-  if (!answer.certain) return "uncertain";
-  return answer.value ? "relevant" : "not_relevant";
+/**
+ * How one candidate's answers read, for any framing: not relevant only when EVERY question of the Definition is a
+ * certain no (two_question: both); relevant when any is a certain yes; otherwise uncertain, which keeps it (fail
+ * open). A missing or malformed answer is an error, which keeps it too.
+ */
+export function readRecallRelevance(run: Pick<DecisionRun, "answers">, definition: DecisionDefinition = RECALL_RELEVANCE_DEFINITION): RecallCheckAnswer {
+  const answers = definition.questions.map((q) => run.answers[q.id]);
+  if (answers.some((a) => !a || a.type !== "noul" || typeof a.value !== "boolean")) return "error";
+  if (answers.every((a) => a!.certain && a!.value === false)) return "not_relevant";
+  if (answers.some((a) => a!.certain && a!.value === true)) return "relevant";
+  return "uncertain";
 }
 
 /**
@@ -237,11 +309,14 @@ export async function checkRecallRelevance(input: {
   candidates: ReadonlyArray<RecallCheckCandidate>;
   decide: RecallCheckDecide;
   model: string;
+  /** The framing's Definition (RECALL_RELEVANCE_DEFINITIONS); the default framing when absent. */
+  definition?: DecisionDefinition;
   budgetMs?: number;
   concurrency?: number;
   now?: () => number;
 }): Promise<{ drop: Set<string>; summary: RecallCheckSummary; answers: RecallCheckAnswer[] }> {
   const now = input.now ?? Date.now;
+  const definition = input.definition ?? RECALL_RELEVANCE_DEFINITION;
   const budgetMs = input.budgetMs ?? RECALL_CHECK_BUDGET_MS;
   const started = now();
   const deadline = started + budgetMs;
@@ -256,18 +331,16 @@ export async function checkRecallRelevance(input: {
       next += 1;
       const candidate = input.candidates[index]!;
       const state = recallRelevanceState(input.ownerMessage, candidate.text, candidate.label);
-      if (decisionRunProblem(RECALL_RELEVANCE_DEFINITION, state, input.model)) {
+      if (decisionRunProblem(definition, state, input.model)) {
         answers[index] = "invalid";
         continue;
       }
-      requests += 1;
       try {
-        // A little past the budget, so a request still running when the budget ends counts as timed out (the race
-        // below), not as an error; the client cuts it off just after.
-        const run = await input.decide({ state, deadline: deadline + RECALL_CHECK_TIMEOUT_GRACE_MS });
+        // Nothing starts after the budget; a request still running when it ends counts as timed out (the race below),
+        // not as an error, and the client cuts it off a little later.
+        const run = await input.decide({ state, startBy: deadline, deadline: deadline + RECALL_CHECK_TIMEOUT_GRACE_MS, onSend: () => { if (!closed) requests += 1; } });
         if (closed) return;
-        requests += Math.max(0, run.requests - 1);
-        answers[index] = readRecallRelevance(run);
+        answers[index] = readRecallRelevance(run, definition);
       } catch {
         if (closed) return;
         answers[index] = "error";
@@ -304,6 +377,6 @@ export async function checkRecallRelevance(input: {
     durationMs: now() - started,
     budgetMs,
     model: input.model,
-  });
+  }, definition);
   return { drop, summary, answers: final };
 }

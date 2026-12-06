@@ -16,6 +16,7 @@
 //        node scripts/eval-recall-relevance.mjs report --set ... --label on
 //      per label: recalled memories injected and dropped, split into planted relevant, planted distractors and the
 //      store's own notes; planted relevant memories wrongly dropped (the key number: 0), and what the check recorded.
+//      The off report FAILS on any check event, and when a case with planted relevant memories recorded no recall.
 //
 // What it writes: the planted files (plant), and the run's chat turns, which are stored and indexed like any other:
 // their transcripts become recall candidates for later turns (the off run's replies can be recalled in the on run),
@@ -118,8 +119,12 @@ if (command === "plant") {
     if (totals.checks.events === 0) failures.push("no memory_recall_check event: the check did not run (is memory.recallCheck.enabled true, and a decision model set?)");
     else if (totals.checks.withChecked === 0) failures.push("no turn has checked > 0: nothing was asked (not ready, refused or skipped every time)");
     if (totals.checks.events !== cases) failures.push(`${totals.checks.events} check events for ${cases} cases (every case's turn must record one)`);
-  } else if (totals.checks.events > 0) {
-    failures.push(`${totals.checks.events} check events in the off run: the check was on`);
+  } else {
+    if (totals.checks.events > 0) failures.push(`${totals.checks.events} check events in the off run: the check was on`);
+    // The baseline must have recalled: every case with a planted relevant memory needs a memory_recall_injected event.
+    const injectedCases = new Set(events.filter((x) => x.e.metadata.event === "memory_recall_injected").map((x) => x.caseId));
+    const missing = set.cases.filter((c) => c.candidates.some((x) => x.relevant) && !injectedCases.has(c.id)).map((c) => c.id);
+    if (missing.length) failures.push(`nothing recorded: no memory_recall_injected event for ${missing.length} case(s) with planted relevant memories (is auto-recall on, and the planted folder indexed?): ${missing.slice(0, 8).join(", ")}${missing.length > 8 ? ", ..." : ""}`);
   }
   if (totals.wronglyDropped.length) failures.push(`planted relevant memories wrongly dropped: ${totals.wronglyDropped.length}\n    ${totals.wronglyDropped.join("\n    ")}`);
   console.log(`label ${label}: ${new Set(events.map((x) => x.caseId)).size} of ${cases} cases have recall events`);
