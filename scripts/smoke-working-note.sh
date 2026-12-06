@@ -74,6 +74,7 @@ import {
   WORKING_NOTE_MAX_ITEMS, WORKING_NOTE_MAX_CHARS, WORKING_NOTE_EXPIRY_MS, WORKING_NOTE_ITEM_MAX_CHARS,
 } from "./packages/mindstone-core/dist/index.js";
 import { WorkingNoteMaintainer } from "./packages/mindstone-gateway/dist/working-note.js";
+import { decisionRunProblem, DecisionError } from "./packages/mindstone-core/dist/index.js";
 import { takenBackEntryIds, workingNoteRewindChange } from "./packages/mindstone-gateway/dist/working-note-rewind.js";
 import { conversationTextHash } from "./packages/mindstone-gateway/dist/console-conversation-path.js";
 import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
@@ -486,6 +487,57 @@ if (!isAdvancedChange("memory.workingNote.enabled", { memory: { workingNote: { e
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+// U12. The byte budget and unsendable slices (#317 round 1): 12 owner messages of 2,000 CJK characters still get
+// an update (a shorter cut, or a smaller slice), within the limits, with no failure and no pause; a slice refused
+// locally (too_large, invalid_input) leaves the queue, recorded as invalid, and pauses nothing; with no chat model
+// known, adds are dropped and the read messages leave the queue (no re-asking every due turn).
+{
+  const root = tmp("u12");
+  const paths = pathsAt(root);
+  const sessionKey = "s12";
+  const cjk = "\u6f22".repeat(2000);
+  const entries = Array.from({ length: 12 }, (_, i) => ({ id: `c${i}`, role: "user", sessionKey, text: `${i % 2 ? "WN-TASK" : "WN-FACT"} ${cjk}` }));
+  let mode = "ok";
+  const events = [];
+  const decided = [];
+  const m12 = new WorkingNoteMaintainer({
+    decide: async (req) => {
+      decided.push({ n: Object.keys(req.state).filter((k) => /^m\d+$/.test(k)).length, problem: decisionRunProblem(req.definition, req.state, req.target.model) });
+      if (mode === "too_large") throw new DecisionError("too_large", "the server refused the request as too large", 413);
+      return fakeRun(req.state, { classes: byMarker(req.state) });
+    },
+    call: async (req) => ({ text: "A line.", model: req.model }),
+    appendEvent: (e) => events.push(e.metadata), readEntries: () => entries, paths: () => paths,
+  });
+  for (const e of entries) addWorkingNotePending(sessionKey, e.id, paths);
+  const job = { config: { routing: { backgroundDecisionModel: "stub/d", backgroundWriterModel: "stub/w", pi } }, sessionKey, agentId: "default", runId: "r12" };
+  m12.enqueue(job); await m12.idle();
+  const ev = events.at(-1);
+  if (decided.length !== 1 || decided[0].problem || !(decided[0].n >= 1) || !["updated", "unchanged"].includes(ev?.outcome) || events.some((e) => e.outcome === "failed")) bad.push("U12 12 CJK messages should get an update within the limits: " + JSON.stringify({ decided, outcomes: events.map((e) => e.outcome) }));
+  const left = readWorkingNote(sessionKey, paths).pending.length;
+  if (left !== 12 - decided[0].n) bad.push("U12 the messages left out of the slice stay pending: " + left);
+  // Too large at the server: the slice leaves the queue, no pause (the next update runs at once).
+  for (const id of ["c2", "c3"]) addWorkingNotePending(sessionKey, id, paths);
+  const pendingTL = readWorkingNote(sessionKey, paths).pending.length;
+  mode = "too_large";
+  m12.enqueue(job); await m12.idle();
+  const evTL = events.at(-1);
+  if (evTL?.outcome !== "invalid" || "pausedForMs" in evTL || !/too_large/.test(evTL.error ?? "") || readWorkingNote(sessionKey, paths).pending.length !== pendingTL - decided[1].n) bad.push("U12 a too_large slice: invalid, dropped from the queue, no pause: " + JSON.stringify(evTL));
+  mode = "ok";
+  addWorkingNotePending(sessionKey, "c0", paths);
+  const before = decided.length;
+  m12.enqueue(job); await m12.idle();
+  if (decided.length !== before + 1 || events.at(-1)?.outcome === "skipped_backoff") bad.push("U12 nothing paused after an invalid slice: " + JSON.stringify(events.at(-1)));
+  // No writer known: adds dropped, read messages leave the queue, and every event says not calibrated.
+  const noWriter = { config: { routing: { backgroundDecisionModel: "stub/d", pi } }, sessionKey, agentId: "default", runId: "r12b" };
+  addWorkingNotePending(sessionKey, "c1", paths);
+  m12.enqueue(noWriter); await m12.idle();
+  const evNW = events.at(-1);
+  if (evNW?.ops?.noWriterDropped !== 1 || readWorkingNote(sessionKey, paths).pending.includes("c1") || !(evNW.repairs ?? []).some((r) => /no chat model/.test(r))) bad.push("U12 no writer: the add dropped and the message read: " + JSON.stringify(evNW));
+  if (events.some((e) => e.calibration !== "not calibrated")) bad.push("U12 every event says not calibrated: " + JSON.stringify(events.map((e) => [e.outcome, e.calibration])));
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 console.log("units ok");
 JS
@@ -821,6 +873,50 @@ if (JSON.stringify(retractF ?? {}).match(/German|French/)) bad.push("G10 the ret
 setConfig((c) => { c.agents.default.contextWindowTokens = 1024; c.contextManagement = { mode: "sliding_window", ceilingPercent: 50, floorPercent: 30, minRecentMessages: 1 }; });
 
 // G8. Faults: an invalid answer, then a failing decision model. Replies stay normal, no rule is added.
+// G12. A refusal never skips a retraction (#317 round 1): with the decision model held as refused (a chat model
+// in the slot), editing a rule's message away still closes its item; once the refusal lifts, the rule is not in
+// the prompt.
+{
+  const H = "wn-h";
+  const U2 = (content) => ({ role: "user", content });
+  const A2 = (content) => ({ role: "assistant", content });
+  const hStart = U2("hello, a plain start");
+  const h0 = await chatMany(H, [hStart]);
+  const base = [hStart, A2(h0.reply)];
+  const hRule = U2("WN-RULE always answer in Spanish");
+  const h1 = await chatMany(H, [...base, hRule]);
+  const hHeld = [...base, hRule, A2(h1.reply)];
+  const say = async (text) => { const r = await chatMany(H, [...hHeld, U2(text)]); hHeld.push(U2(text), A2(r.reply)); };
+  await say("first filler");
+  let ruleH;
+  for (const until = Date.now() + 15_000; Date.now() < until && !ruleH; await sleep(100)) ruleH = readWorkingNote(sessionOf(H), paths).items.find((i) => i.class === "rule");
+  if (!ruleH) bad.push("G12 control: the rule should be in the note first");
+  setConfig((c) => { c.routing.backgroundDecisionModel = "stub/chat"; });
+  let refusedH;
+  for (let n = 0; n < 4 && !refusedH; n += 1) {
+    await say(`filler ${n + 2}`);
+    for (const until = Date.now() + 5_000; Date.now() < until && !refusedH; await sleep(100)) refusedH = entriesOf(ofConv(H)).find((e) => (e.metadata?.event === "working_note_update" || e.metadata?.event === "memory_decision") && e.metadata.outcome === "refused");
+  }
+  // While the gate holds the refusal, the note asks nothing and is not placed in the prompt.
+  const heldDecisions = records().length;
+  await say("filler while refused");
+  await sleep(800);
+  if (records().slice(heldDecisions).some((r) => r.role === "decision" && r.model === "chat")) bad.push("G12 the refused model was asked");
+  if (!refusedH) bad.push("G12 control: the chat model should be refused: " + JSON.stringify({ events: noteEvents(H).map((e) => [e.metadata.outcome, e.metadata.model, e.metadata.sliceEntryIds?.length]), cfg: readConfig().routing.backgroundDecisionModel, pending: readWorkingNote(sessionOf(H), paths).pending.length, pruned: entriesOf(ofConv(H)).filter((e) => e.metadata?.event === "context_window_pruned").length, recent: records().slice(-12).map((r) => [r.role, r.model]) }));
+  // Edit the rule's message away while the refusal holds.
+  const hEdit = await chatMany(H, [...base, U2("plain, no rule after all")]);
+  const retractH = noteEvents(H).filter((e) => e.metadata.outcome === "retracted").at(-1)?.metadata;
+  if (!retractH?.ops?.closed?.some((c) => c.item_id === ruleH?.id) || readWorkingNote(sessionOf(H), paths).items.some((i) => i.id === ruleH?.id)) bad.push("G12 the retraction must run while the decision model is refused: " + JSON.stringify(retractH));
+  if (retractH && retractH.calibration !== "not calibrated") bad.push("G12 the retracted event says not calibrated");
+  setConfig((c) => { c.routing.backgroundDecisionModel = "stub/decider"; });
+  const hAfter = await chatMany(H, [...base, U2("plain, no rule after all"), A2(hEdit.reply), U2("what now?")]);
+  if (/\[rule\]/.test(blockOf(hAfter.system) ?? "")) bad.push("G12 after the refusal lifts the retracted rule must not be in the prompt: " + blockOf(hAfter.system));
+}
+// The strict stub served no 400: every decision request kept to the protocol.
+const uncalNote = entriesOf((e) => e.metadata?.event === "working_note_update" && e.metadata.calibration !== "not calibrated");
+if (uncalNote.length) bad.push("G a working_note_update event doesn't say not calibrated: " + JSON.stringify(uncalNote.map((e) => e.metadata.outcome)));
+if (records().some((r) => r.rejected)) bad.push("G the stub refused a request as a protocol breach: " + JSON.stringify(records().filter((r) => r.rejected).map((r) => r.rejected)));
+
 const D = "wn-d";
 await chat(D, "WN-RULE always sign off with Cheers");
 await chat(D, "WN-FACT the venue is Room 4");

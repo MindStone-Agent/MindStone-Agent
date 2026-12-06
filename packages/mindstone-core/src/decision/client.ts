@@ -7,7 +7,9 @@
  * - Every limit is checked here before anything is sent: 1 to 64 questions, 2 to 24 options a choice, 2 to 10
  *   levels a score, no blank description, a body of at most 65,536 bytes, a state that isn't empty. A request
  *   that breaks one is refused locally and never sent.
- * - 429 and 529 are retried, honouring Retry-After, until the call's deadline; then "backend busy".
+ * - 429 and 529 are retried, waiting the longer of Retry-After and a doubling backoff (so a Retry-After of 0
+ *   can't make a tight loop), at most SYSTEMONE_MAX_BUSY_RETRIES times and within the call's deadline; then
+ *   "backend busy", including when the deadline runs out during the busy chain.
  * - Every other failure maps to one DecisionError kind. Its message never holds the request's text: only a
  *   server's own 400/422 message is kept, truncated and masked.
  */
@@ -20,6 +22,8 @@ const RESPONSE_MAX_BYTES = 1024 * 1024;
 const SERVER_MESSAGE_MAX_CHARS = 200;
 const RETRY_BASE_MS = 250;
 const RETRY_MAX_MS = 5_000;
+/** The most 429/529 retries one request gets, whatever Retry-After says. */
+export const SYSTEMONE_MAX_BUSY_RETRIES = 6;
 
 export type SystemOneWireQuestion =
   | { type: "noul"; instructions: string; criteria: { true: string; false: string } }
@@ -165,9 +169,10 @@ export async function postSystemOne(options: SystemOneCallOptions): Promise<Reco
   const sleep = options.sleep ?? defaultSleep;
   const url = `${ollamaServerRoot(options.baseUrl)}/v1/systemone`;
   const payload = JSON.stringify(options.body);
+  let busy = 0;
   for (let attempt = 0; ; attempt += 1) {
     const remaining = options.deadline - now();
-    if (remaining <= 0) throw new DecisionError("backend_error", "no answer before the deadline");
+    if (remaining <= 0) throw busy ? new DecisionError("backend_busy", "backend busy: the deadline ran out while the server was busy") : new DecisionError("backend_error", "no answer before the deadline");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remaining);
     const started = now();
@@ -179,6 +184,7 @@ export async function postSystemOne(options: SystemOneCallOptions): Promise<Reco
     } catch (error) {
       options.onAttempt?.({ ok: false, durationMs: now() - started });
       if (error instanceof DecisionError) throw error;
+      if (busy && controller.signal.aborted) throw new DecisionError("backend_busy", "backend busy: the deadline ran out while the server was busy");
       throw new DecisionError("backend_error", controller.signal.aborted ? "no answer before the deadline" : "the decision model's server could not be reached");
     } finally {
       clearTimeout(timer);
@@ -193,7 +199,10 @@ export async function postSystemOne(options: SystemOneCallOptions): Promise<Reco
       return parsed.answers as Record<string, unknown>;
     }
     if (status === 429 || status === 529) {
-      const wait = retryAfterMs(response.headers.get("retry-after"), now()) ?? Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** attempt);
+      busy += 1;
+      if (busy > SYSTEMONE_MAX_BUSY_RETRIES) throw new DecisionError("backend_busy", `backend busy: still busy after ${SYSTEMONE_MAX_BUSY_RETRIES} retries`, status);
+      const backoff = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (busy - 1));
+      const wait = Math.max(retryAfterMs(response.headers.get("retry-after"), now()) ?? 0, backoff);
       if (now() + wait >= options.deadline) throw new DecisionError("backend_busy", "backend busy: the decision model's server asked to wait past the deadline", status);
       await sleep(wait);
       continue;

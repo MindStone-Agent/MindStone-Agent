@@ -791,6 +791,11 @@ const e15b = await waitDecision(g15b.conv);
 if (e15a?.metadata?.outcome !== "writer_failed" || !(e15a.metadata.pausedForMs > 0) || !/isn't a registered model/.test(e15a.metadata.writer?.error ?? "")) bad.push("G15 the writer's failure: " + JSON.stringify(e15a?.metadata));
 if (e15b?.metadata?.outcome !== "skipped_backoff" || calls("LEARN-FACT", "decision").some((r) => (r.user ?? "").includes("the writer is missing two"))) bad.push("G15 the turn after a writer failure was not skipped: " + JSON.stringify(e15b?.metadata));
 
+// The strict stub served no 400: every decision request kept to the protocol.
+if (records().some((r) => r.rejected)) bad.push("the stub refused a request as a protocol breach: " + JSON.stringify(records().filter((r) => r.rejected).map((r) => r.rejected)));
+// Every memory_decision event says not calibrated (refused, failed and skipped ones too).
+const uncal = entriesOf((e) => e.metadata?.event === "memory_decision" && (e.metadata.calibration !== "not calibrated" || !/not calibrated/.test(e.text ?? "")));
+if (uncal.length) bad.push("a memory_decision event doesn't say not calibrated: " + JSON.stringify(uncal.map((e) => e.metadata.outcome)));
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
 JS
 [[ -z "${units_failed}" ]] || fail "unit checks (see above)"

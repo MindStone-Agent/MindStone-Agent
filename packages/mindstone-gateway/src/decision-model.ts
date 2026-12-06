@@ -53,6 +53,8 @@ type GateOptions = { fetchImpl?: typeof fetch; now?: () => number; probeTimeoutM
 export class DecisionModelGate {
   readonly #options: GateOptions;
   readonly #validated = new Set<string>();
+  /** A validation in flight, per model: concurrent first decisions share one probe. */
+  readonly #validating = new Map<string, Promise<void>>();
   readonly #refused = new Map<string, { until: number; reason: string; fix?: string }>();
 
   constructor(options: GateOptions = {}) {
@@ -84,9 +86,18 @@ export class DecisionModelGate {
     this.#validated.delete(this.#key(target));
   }
 
-  /** Records the probe's own request in the ledger as a provider test. */
-  #recordAttempt(target: DecisionModelTarget, attempt: SystemOneAttempt): void {
-    recordModelUsage({ provider: target.providerId, model: target.model, durationMs: attempt.durationMs, stopReason: attempt.ok ? "stop" : "error" }, "memory_decision");
+  /** Whether this model passed the gate's probe and has not failed since. */
+  validated(target: DecisionModelTarget | undefined): boolean {
+    return Boolean(target && this.#validated.has(this.#key(target)));
+  }
+
+  /**
+   * Records one /v1/systemone request in the usage ledger. The purpose in context wins (the caller's
+   * memory_decision or working_note_decision; provider_test around the gate's probe); `fallback` is used only
+   * when none is set. Only the gate's requests are ledgered: doctor's probe is not.
+   */
+  #recordAttempt(target: DecisionModelTarget, attempt: SystemOneAttempt, fallback: "provider_test" | "memory_decision"): void {
+    recordModelUsage({ provider: target.providerId, model: target.model, durationMs: attempt.durationMs, stopReason: attempt.ok ? "stop" : "error" }, fallback);
   }
 
   async #validate(target: DecisionModelTarget): Promise<void> {
@@ -94,13 +105,21 @@ export class DecisionModelGate {
     if (this.#validated.has(key)) return;
     const held = this.refusal(target);
     if (held) throw new DecisionModelRefusedError(held.reason, held.fix);
+    const inFlight = this.#validating.get(key);
+    if (inFlight) return inFlight;
+    const validation = this.#probe(target, key).finally(() => this.#validating.delete(key));
+    this.#validating.set(key, validation);
+    return validation;
+  }
+
+  async #probe(target: DecisionModelTarget, key: string): Promise<void> {
     const probe: DecisionProbe = await withUsagePurpose("provider_test", () => probeDecisionModel({
       baseUrl: target.baseUrl,
       model: target.model,
       timeoutMs: this.#options.probeTimeoutMs ?? DECISION_PROBE_TIMEOUT_MS,
       ...(this.#options.fetchImpl ? { fetchImpl: this.#options.fetchImpl } : {}),
       ...(this.#options.now ? { now: this.#options.now } : {}),
-      onAttempt: (attempt) => this.#recordAttempt(target, attempt),
+      onAttempt: (attempt) => this.#recordAttempt(target, attempt, "provider_test"),
     }));
     if (probe.ok) {
       this.#validated.add(key);
@@ -125,7 +144,7 @@ export class DecisionModelGate {
         timeoutMs: input.timeoutMs,
         ...(this.#options.fetchImpl ? { fetchImpl: this.#options.fetchImpl } : {}),
         ...(this.#options.now ? { now: this.#options.now } : {}),
-        onAttempt: (attempt) => this.#recordAttempt(input.target, attempt),
+        onAttempt: (attempt) => this.#recordAttempt(input.target, attempt, "memory_decision"),
       });
       return { ...run, model: input.target.name };
     } catch (error) {

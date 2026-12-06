@@ -204,6 +204,7 @@ import {
   retractWorkingNoteSources,
   workingNoteSettings,
   memoryLearningSettings,
+  workingNoteFile,
   DECISION_NOT_CALIBRATED,
   workingNoteUpdateDue,
   MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
@@ -1610,10 +1611,30 @@ function decisionModelStatus(config: MindStoneConfig | undefined): Record<string
   };
 }
 
-/** Whether the working note is on for this turn: on in the config, and its decision model not held as refused. */
+/** The gate's own state for doctor, when the doctor's probe can't finish in time. */
+function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false } {
+  const settings = memoryLearningSettings(config);
+  const held = decisionGate.refusal(settings.decision);
+  if (held) return { ok: false, refused: true, error: held.reason, ...(held.fix ? { fix: held.fix } : {}), calibrated: false };
+  if (decisionGate.validated(settings.decision)) return { ok: true, fromGateway: true, calibrated: false };
+  return { ok: false, notChecked: true, calibrated: false };
+}
+
+/** Whether the working note may ask its decision model and be placed in the prompt: on, and the model not refused (by config or the gate). */
 function workingNoteOn(config: MindStoneConfig | undefined): boolean {
   const settings = workingNoteSettings(config);
   return settings.on && !decisionGate.refusal(settings.decision);
+}
+
+/**
+ * Whether the note is on in the config whatever the decision model's state: learning and the note not turned
+ * off, and a decision model set. Bookkeeping (recording trusted owner messages, retracting taken-back ones)
+ * follows this, so a refusal held for a while never skips a retraction; only asking the model and placing the
+ * note in the prompt wait for the refusal to lift.
+ */
+function workingNoteConfiguredOn(config: MindStoneConfig | undefined): boolean {
+  const decisionModel = config?.routing?.backgroundDecisionModel;
+  return config?.memory?.learning?.enabled !== false && config?.memory?.workingNote?.enabled !== false && typeof decisionModel === "string" && decisionModel.trim() !== "";
 }
 
 /**
@@ -2936,8 +2957,11 @@ async function runConfiguredRouteUncounted(input: {
       // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
       const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
       const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
-      // The working note (#201): the same gate decides which owner messages it may read. Fails open.
-      if (workingNoteOn(input.config)) {
+      // The working note (#201): the same gate decides which owner messages it may read. Fails open. Retraction
+      // runs whenever the note is on in the config or a note file exists (a refused decision model never skips it);
+      // only asking the decision model waits for a refusal to lift.
+      const noteConfigured = workingNoteConfiguredOn(input.config);
+      if (noteConfigured || existsSync(workingNoteFile(input.sessionKey))) {
         try {
           // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
           // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
@@ -2959,14 +2983,17 @@ async function runConfiguredRouteUncounted(input: {
                   text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
                   runId: run.id,
                   source,
-                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+                  metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
                 });
               }
             }
           }
           let noteState: ReturnType<typeof readWorkingNote>;
           // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
-          if (ownerWordsOnly && userEntry && !movedToThisTurn) {
+          // Owner messages are recorded only while the note is on in the config.
+          if (!noteConfigured) {
+            noteState = readWorkingNote(input.sessionKey);
+          } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
             const added = addWorkingNotePending(input.sessionKey, userEntry.id);
             noteState = added.state;
             if (added.dropped) console.warn(`[mindstone] the working note's queue passed its ceiling: ${added.dropped} unread owner message(s) dropped (they stay recallable)`);
@@ -2977,7 +3004,7 @@ async function runConfiguredRouteUncounted(input: {
             pending: noteState.pending,
             prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
           });
-          if (due) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
+          if (due && noteConfigured && workingNoteOn(input.config)) workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id });
         } catch (error) {
           console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -3633,7 +3660,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         ? withTimeout(probeMemoryEmbeddingProvider(gateConfig.config), DOCTOR_PROBE_MS, { providerId: String(gateConfig.config.memory.embeddingProvider), model: "", baseUrl: "", error: timedOut })
         : Promise.resolve(undefined),
       // The background decision model (#317 phase 2), capped like the others.
-      withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
+      // Its probe can take up to 120 s cold, more than this answer can wait: on a timeout the report gives the
+      // gateway's own validation state (validated, or a refusal it holds), else "not checked yet".
+      withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, decisionGateDoctorState(gateConfig.config)),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults });

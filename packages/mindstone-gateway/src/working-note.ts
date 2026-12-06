@@ -35,8 +35,8 @@ import {
   liveWorkingNoteItems,
   readWorkingNote,
   redactSecrets,
-  workingNoteDecisionState,
-  workingNoteDefinition,
+  DecisionError,
+  workingNoteDecisionInput,
   workingNoteOpsFromRun,
   workingNoteSettings,
   workingNoteWriterPrompt,
@@ -86,7 +86,7 @@ export type WorkingNoteDeps = {
   now?: () => number;
 };
 
-type Outcome = "updated" | "unchanged" | "refused" | "failed" | "no_writer" | "writer_failed" | "write_failed" | "skipped_backoff" | "skipped_queue" | "nothing_to_read";
+type Outcome = "updated" | "unchanged" | "invalid" | "refused" | "failed" | "writer_failed" | "write_failed" | "skipped_backoff" | "skipped_queue" | "nothing_to_read";
 
 export class WorkingNoteMaintainer {
   readonly #deps: WorkingNoteDeps;
@@ -162,6 +162,18 @@ export class WorkingNoteMaintainer {
       });
   }
 
+  /** A slice that can't be sent (over the limits even cut short, or refused locally): it leaves the queue, recorded, no pause. */
+  #dropUnsendable(job: WorkingNoteJob, model: string, ids: string[], why: string): void {
+    try {
+      const fresh = readWorkingNote(job.sessionKey, this.#deps.paths?.());
+      writeWorkingNote({ ...fresh, pending: fresh.pending.filter((id) => !ids.includes(id)) }, this.#deps.paths?.());
+    } catch {
+      // The queue is tidied on the next update.
+    }
+    console.warn(`[mindstone] the working note's decision request could not be sent (${why}); those messages leave the queue (they stay recallable)`);
+    this.#record(job, "invalid", { model, purpose: "working_note_decision", error: why, sliceEntryIds: ids });
+  }
+
   #recordSkip(job: WorkingNoteJob, model: string): void {
     if (this.#skipRecordedFor === this.#pausedUntil) return;
     this.#skipRecordedFor = this.#pausedUntil;
@@ -176,9 +188,9 @@ export class WorkingNoteMaintainer {
         ? "Working note: the decision model is refused, so the note stays off until it is fixed (see doctor)."
         : `Working note: ${outcome.replace(/_/g, " ")}.`;
     // Every decision that ran says plainly that its bands are not calibrated.
-    const text = detail.calibration === DECISION_NOT_CALIBRATED ? `${base} The decision model is not calibrated.` : base;
+    const text = `${base} The decision model is not calibrated.`;
     try {
-      this.#deps.appendEvent({ sessionKey: job.sessionKey, agentId: job.agentId, runId: job.runId, source: job.source, text, metadata: { event: "working_note_update", outcome, ...detail } });
+      this.#deps.appendEvent({ sessionKey: job.sessionKey, agentId: job.agentId, runId: job.runId, source: job.source, text, metadata: { event: "working_note_update", outcome, calibration: DECISION_NOT_CALIBRATED, ...detail } });
     } catch (error) {
       console.warn(`[mindstone] the working note update could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -195,11 +207,11 @@ export class WorkingNoteMaintainer {
     const sliceIds = before.pending.slice(0, WORKING_NOTE_SLICE_MAX);
     // Only user messages of this conversation, by the ids the gate recorded.
     const byId = new Map(this.#deps.readEntries(job.sessionKey).filter((entry) => entry.role === "user").map((entry) => [entry.id, entry]));
-    const messages: WorkingNoteMessage[] = sliceIds.flatMap((id) => {
+    const allMessages: WorkingNoteMessage[] = sliceIds.flatMap((id) => {
       const entry = byId.get(id);
       return entry && typeof entry.text === "string" && entry.text.trim() ? [{ id, text: entry.text }] : [];
     });
-    if (messages.length === 0) {
+    if (allMessages.length === 0) {
       // Nothing readable (the messages are gone or empty): they leave the queue, the note stays.
       if (sliceIds.length) {
         const fresh = readWorkingNote(job.sessionKey, paths);
@@ -211,17 +223,30 @@ export class WorkingNoteMaintainer {
     // Only live items: an expired one is no longer in the prompt, and is dropped by this update.
     const liveItems = liveWorkingNoteItems(before.items, new Date(this.#now()));
     const itemsShown = liveItems.map((item) => ({ id: item.id, class: item.class, text: item.text }));
+    // Within the request limits (UTF-8 bytes): a shorter cut per message, then fewer messages (the rest stay pending).
+    const input = workingNoteDecisionInput({ messages: allMessages, items: itemsShown, model: target.model });
+    if (!input) {
+      this.#dropUnsendable(job, decisionModel, sliceIds, "the update's messages don't fit the decision request's limits even cut short");
+      return;
+    }
+    const messages = input.messages;
     const started = this.#now();
     let run: DecideResult;
     try {
       run = await withUsagePurpose("working_note_decision", () => this.#deps.decide({
         target,
-        definition: workingNoteDefinition(messages.length, itemsShown.length),
-        state: workingNoteDecisionState({ messages, items: itemsShown }),
+        definition: input.definition,
+        state: input.state,
         timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
       }));
     } catch (error) {
       this.#lastAnswered.delete(decisionModel);
+      if (error instanceof DecisionError && (error.kind === "invalid_input" || error.kind === "too_large")) {
+        // Not a fault of the model or its server: asking again would fail the same way. This slice leaves the
+        // queue (it stays recallable), and nothing pauses.
+        this.#dropUnsendable(job, decisionModel, messages.map((message) => message.id), decisionErrorText(error));
+        return;
+      }
       if (error instanceof DecisionModelRefusedError) {
         // Refused: no pause and no retry; the gate holds the refusal, and it is recorded once. The pending
         // messages stay; the note stays as it was.
@@ -260,11 +285,14 @@ export class WorkingNoteMaintainer {
       decisionCall.repairs = parsed.repairs;
     }
     const writer = writerModel ?? job.chatModel;
+    let noWriterDropped = 0;
     if (!writer && parsed.ops.add.length) {
-      // No chat model known to write the lines: nothing is applied, the messages stay pending.
-      this.#failures = 0;
-      this.#record(job, "no_writer", { ...decisionCall, sliceEntryIds: sliceIds });
-      return;
+      // No chat model known to write the lines: the adds are dropped (named in the repairs), the closes still
+      // apply, and the read messages leave the queue, so a later turn doesn't ask about them again.
+      noWriterDropped = parsed.ops.add.length;
+      parsed.ops.add = [];
+      decisionCall.repairs = [...((decisionCall.repairs as string[] | undefined) ?? []), `dropped ${noWriterDropped} add(s): no chat model is known to write them`];
+      console.warn(`[mindstone] the working note dropped ${noWriterDropped} add(s): no chat model is known to write them`);
     }
     // The writer: one line per added item, from the cited owner messages only (set whenever there is an add).
     const writerId = writer ?? "";
@@ -349,7 +377,7 @@ export class WorkingNoteMaintainer {
     this.#record(job, changed ? "updated" : "unchanged", {
       ...decisionCall,
       writers,
-      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused + rulesRefusedLate, uncertain: parsed.uncertain },
+      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused + rulesRefusedLate, uncertain: parsed.uncertain, noWriterDropped },
       itemIds,
       sliceEntryIds: readIds,
       models: { decision: run.model, writer: writers.length ? writers[0]!.model : undefined },

@@ -2362,7 +2362,13 @@ export async function runMindStoneOnboardingWizard(
     const defaulted = withDefaultOnboardingConfig(
       applyOnboardingIdentity(applyOnboardingPreferences(applySelectedProfile(before, selectedProfile), selectedPreferences), selectedIdentity),
     );
-    const after = await configureOnboardingModel(defaulted, prompter, options);
+    let after = await configureOnboardingModel(defaulted, prompter, options);
+    // The decision model (#317 phase 2): offered when the local Ollama lists a tev1 tag (tev1 is the default);
+    // otherwise left for `mindstone config --section memory`, so learning stays off.
+    if (suggestedDecisionTag(options.ollamaTags ?? []) && !after.routing?.backgroundDecisionModel) {
+      const backgroundDecisionModel = await chooseDecisionModel(prompter, undefined, options);
+      if (backgroundDecisionModel) after = { ...after, routing: { ...after.routing, backgroundDecisionModel } };
+    }
     await prompter.note(formatConfigSummary(after), loaded.exists ? "QuickStart existing/defaulted config" : "QuickStart config");
     const issues = validateMindStoneConfig(after);
     if (issues.length > 0) {

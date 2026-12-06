@@ -11,10 +11,13 @@
  *   remote (`remote_host` or `remote_model` in /api/show or /api/tags), and a chat model (its /api/show
  *   capabilities list "completion" and not "decision"). A model the probe can't get an answer from is not a
  *   decision model either.
+ * - Residual risk: when both /api/show and /api/tags fail to answer, only the probe decides, so a remote or
+ *   chat model whose server still answers /v1/systemone would pass. Both are asked first for that reason.
  * - The probe: one yes/no question on /v1/systemone with a 120 s timeout (a cold load can take about 34 s).
  *   A decision model has no chat, so /api/chat is never a health check.
  */
-import type { IsolatedModelsConfig, IsolatedProviderConfig } from "../provider/local-models.js";
+import { ollamaBaseUrl, readIsolatedModelsConfig, type IsolatedModelsConfig, type IsolatedProviderConfig } from "../provider/local-models.js";
+import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { DecisionError, ollamaServerRoot, postSystemOne, type SystemOneAttempt } from "./client.js";
 
 export const DECISION_PROBE_TIMEOUT_MS = 120_000;
@@ -103,6 +106,13 @@ async function getJson(fetchImpl: typeof fetch, url: string, init: RequestInit, 
   return { status: response.status, body };
 }
 
+/** An Ollama tag as Ollama resolves it: a name without a tag means `:latest` (tev1 is tev1:latest). */
+export function normalizeOllamaTag(tag: string): string {
+  const trimmed = tag.trim().toLowerCase();
+  const slash = trimmed.lastIndexOf("/");
+  return trimmed.indexOf(":", slash + 1) >= 0 ? trimmed : `${trimmed}:latest`;
+}
+
 /** Whether Ollama marks a model description (from /api/show or an /api/tags entry) as served remotely. */
 export function ollamaMarksRemote(entry: unknown): boolean {
   if (!entry || typeof entry !== "object") return false;
@@ -148,7 +158,8 @@ export async function probeDecisionModel(options: ProbeOptions): Promise<Decisio
     try {
       const tags = await getJson(fetchImpl, `${root}/api/tags`, { method: "GET" }, controller.signal);
       const listed = tags.status === 200 && Array.isArray((tags.body as { models?: unknown } | undefined)?.models) ? (tags.body as { models: unknown[] }).models : [];
-      const entry = listed.find((m) => m && typeof m === "object" && ((m as { name?: unknown }).name === options.model || (m as { model?: unknown }).model === options.model));
+      const wanted = normalizeOllamaTag(options.model);
+      const entry = listed.find((m) => m && typeof m === "object" && [(m as { name?: unknown }).name, (m as { model?: unknown }).model].some((tag) => typeof tag === "string" && normalizeOllamaTag(tag) === wanted));
       if (entry && ollamaMarksRemote(entry)) return refused(`Ollama serves ${options.model} remotely; decision models run locally only`);
     } catch {
       // No listing: the probe below decides.
@@ -218,4 +229,19 @@ export function firstOllamaProvider(models: IsolatedModelsConfig): { providerId:
     return { providerId, baseUrl };
   }
   return undefined;
+}
+
+/**
+ * What setup needs for the decision-model default (#317 phase 2): the tags the local Ollama lists (/api/tags) at
+ * the first Ollama provider in Pi's models.json, else OLLAMA_BASE_URL, and that provider's id. A short timeout;
+ * no tags when it can't ask. For `mindstone onboard`, `mindstone config` and the Pi adapter's config command.
+ */
+export async function ollamaDecisionSetupOptions(agentDir: string = runtimePathsFromEnv().piAgentDir, fetchImpl?: typeof fetch): Promise<{ ollamaTags: string[]; ollamaProviderId?: string }> {
+  try {
+    const ollama = firstOllamaProvider(readIsolatedModelsConfig(agentDir).config);
+    const ollamaTags = await ollamaTagNames({ baseUrl: ollama?.baseUrl ?? ollamaBaseUrl(), timeoutMs: 3_000, ...(fetchImpl ? { fetchImpl } : {}) });
+    return { ollamaTags, ...(ollama ? { ollamaProviderId: ollama.providerId } : {}) };
+  } catch {
+    return { ollamaTags: [] };
+  }
 }

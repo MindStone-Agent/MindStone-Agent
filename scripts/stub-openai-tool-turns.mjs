@@ -33,7 +33,7 @@
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { handleOllamaDecisionRoutes, defaultAnswer } from "./stub-systemone.mjs";
+import { handleOllamaDecisionRoutes, defaultAnswer, learningNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_OPENAI_RECORD;
 // Comma-separated strings; the record says which ones each request carried anywhere.
@@ -132,7 +132,7 @@ const server = createServer((req, res) => {
     body += chunk;
   });
   req.on("end", () => {
-    if (handleOllamaDecisionRoutes(req, body, res, { answer: (ctx) => (ctx.question.type === "noul" ? { noul: 0.05 } : defaultAnswer(ctx)) })) return;
+    if (handleOllamaDecisionRoutes(req, body, res, { needs: learningNeeds, answer: (ctx) => (ctx.question.type === "noul" ? { noul: 0.05 } : defaultAnswer(ctx)) })) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));

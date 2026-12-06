@@ -18,11 +18,64 @@
 //   missing(model)         -> whether the model is not on this server (404 with a JSON body). Default: names
 //                             containing "nope".
 //   tags                   -> the /api/tags model list.
-//   record(entry)          -> called for every request: { route, model, state, questionIds, questions, body }.
+//   needs(id, state)       -> the state keys question `id` reads (the wire carries no `needs`, so a stub that
+//                             knows its Definitions says so); with it, a state key no asked question needs is
+//                             refused with 400.
+//   record(entry)          -> called for every request: { route, model, state, questionIds, questions, body,
+//                             rejected? } (rejected: why the stub answered 400).
+// Every /v1/systemone request is checked against the protocol's limits first (a JSON body of at most 65,536
+// bytes, a model, a state that isn't empty, 1 to 64 questions, known types, 2 to 24 options, 2 to 10 levels,
+// no blank instructions or description) and answered 400 when it breaks one: the smokes assert none was.
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
 export const DECISION_MODEL_NAME = /^(?:tev1|nimble|decider|decision)/i;
+
+const blank = (value) => typeof value !== "string" || value.trim() === "";
+
+/** Why a /v1/systemone request breaks the protocol, or undefined. */
+export function systemOneViolation(body, parsed, needs) {
+  if (Buffer.byteLength(body ?? "", "utf-8") > 65_536) return "the body is over 65,536 bytes";
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "the body is not a JSON object";
+  if (blank(parsed.model)) return "no model";
+  const state = parsed.state;
+  if (!state || typeof state !== "object" || Array.isArray(state) || Object.keys(state).length === 0) return "an empty state";
+  const questions = parsed.questions && typeof parsed.questions === "object" && !Array.isArray(parsed.questions) ? Object.entries(parsed.questions) : [];
+  if (questions.length < 1 || questions.length > 64) return "1 to 64 questions";
+  for (const [id, q] of questions) {
+    if (!q || blank(q.instructions)) return `question ${id}: blank instructions`;
+    if (q.type === "noul") {
+      if (blank(q.criteria?.true) || blank(q.criteria?.false)) return `question ${id}: a blank yes/no description`;
+    } else if (q.type === "choice") {
+      const options = q.criteria && typeof q.criteria === "object" && !Array.isArray(q.criteria) ? Object.entries(q.criteria) : [];
+      if (options.length < 2 || options.length > 24) return `question ${id}: 2 to 24 options`;
+      if (options.some(([o, d]) => blank(o) || blank(d))) return `question ${id}: a blank option`;
+    } else if (q.type === "score") {
+      if (!Array.isArray(q.criteria) || q.criteria.length < 2 || q.criteria.length > 10) return `question ${id}: 2 to 10 levels`;
+      if (q.criteria.some(blank)) return `question ${id}: a blank level`;
+    } else {
+      return `question ${id}: unknown type`;
+    }
+  }
+  if (needs) {
+    const needed = new Set(questions.flatMap(([id]) => needs(id) ?? []));
+    const extra = Object.keys(state).filter((key) => !needed.has(key));
+    if (extra.length) return `state keys no question needs: ${extra.join(", ")}`;
+  }
+  return undefined;
+}
+
+/** The learning Definition's needs (MEMORY_DECISION_DEFINITION). */
+export const learningNeeds = (id) => ({ keep: ["owner_message", "assistant_reply"], kind: ["owner_message", "assistant_reply"], importance: ["owner_message"], from_owner: ["owner_message", "assistant_reply"] })[id];
+
+/** The working-note Definition's needs (workingNoteDefinition): a message's questions read it; a close reads its item and every message. */
+export function workingNoteNeeds(id, state) {
+  const m = /^(m\d+)_(class|importance|own)$/.exec(id);
+  if (m) return [m[1]];
+  const i = /^(i\d+)_close$/.exec(id);
+  if (i) return [i[1], ...Object.keys(state).filter((key) => /^m\d+$/.test(key))];
+  return learningNeeds(id);
+}
 
 export function defaultAnswer({ question }) {
   if (question.type === "noul") return { noul: 0.95 };
@@ -77,7 +130,11 @@ export function handleOllamaDecisionRoutes(req, body, res, options = {}) {
   const model = String(parsed.model ?? "");
   const state = parsed.state ?? {};
   const questions = parsed.questions ?? {};
-  options.record?.({ route: "systemone", model, state, questionIds: Object.keys(questions), questions, body });
+  const probeNeeds = (id) => (id === "up" ? ["probe"] : undefined);
+  const needs = options.needs ? (id) => probeNeeds(id) ?? options.needs(id, state) : undefined;
+  const violation = systemOneViolation(body, parsed, needs);
+  options.record?.({ route: "systemone", model, state, questionIds: Object.keys(questions), questions, body, ...(violation ? { rejected: violation } : {}) });
+  if (violation) return send(res, 400, JSON.stringify({ error: violation })), true;
   const finish = () => {
     const override = options.respond?.({ model, state, questions });
     if (override) return send(res, override.status, override.text, override.headers ?? {});

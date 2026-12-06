@@ -33,7 +33,7 @@ import {
   firstOllamaProvider,
   memoryConversationLabel,
   memoryDecisionFromRun,
-  memoryDecisionState,
+  memoryDecisionStateWithinLimits,
   memoryLearningSettings,
   memoryWriterPrompt,
   memoryWriterSystemPrompt,
@@ -149,7 +149,7 @@ export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry
   return false;
 }
 
-type Outcome = "kept" | "none" | "uncertain" | "not_owner" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue";
+type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue";
 
 /** What a decision error says in the record: its kind and message, masked and bounded (never the request's text). */
 export function decisionErrorText(error: unknown): string {
@@ -226,7 +226,9 @@ export class MemoryLearningQueue {
       ? `Memory decision: kept a ${decision.keep} (importance ${decision.importance.toFixed(2)}).`
       : outcome === "none"
         ? "Memory decision: nothing to keep."
-        : outcome === "uncertain"
+        : outcome === "invalid"
+          ? "Memory decision: the turn could not be sent to the decision model within its limits, so nothing was kept."
+          : outcome === "uncertain"
           ? "Memory decision: the decision model was unsure, so nothing was kept."
           : outcome === "not_owner"
             ? "Memory decision: only the reply said it, not the owner's message, so nothing was kept."
@@ -240,7 +242,7 @@ export class MemoryLearningQueue {
                     ? "Memory decision: skipped; too many turns were waiting."
                     : `Memory decision: ${outcome.replace("_", " ")}, so nothing was kept.`;
     // Every decision that ran says plainly that its bands are not calibrated.
-    const text = detail.calibration === DECISION_NOT_CALIBRATED ? `${base} The decision model is not calibrated.` : base;
+    const text = `${base} The decision model is not calibrated.`;
     try {
       this.#deps.appendEvent({
         sessionKey: turn.sessionKey,
@@ -248,7 +250,7 @@ export class MemoryLearningQueue {
         runId: turn.runId,
         source: turn.source,
         text,
-        metadata: { event: "memory_decision", outcome, turnId: turn.assistantEntry.id, ...detail },
+        metadata: { event: "memory_decision", outcome, calibration: DECISION_NOT_CALIBRATED, turnId: turn.assistantEntry.id, ...detail },
       });
     } catch (error) {
       console.warn(`[mindstone] the memory decision could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
@@ -265,6 +267,12 @@ export class MemoryLearningQueue {
     const replyText = turn.assistantEntry.text ?? "";
     const recalled = [...new Set(turn.recalledMemoryIds)].slice(0, LEARNING_MAX_RECALLED_IDS);
     const learningTurn = { user: { id: turn.userEntry.id, text: userText }, reply: { id: turn.assistantEntry.id, text: replyText }, recalledMemoryIds: recalled };
+    // Within the request limits (UTF-8 bytes): a shorter cut per message when needed.
+    const state = memoryDecisionStateWithinLimits(learningTurn, target.model);
+    if (!state) {
+      this.#record(turn, "invalid", { model: decisionModel, purpose: "memory_decision", error: "the turn doesn't fit the decision request's limits even cut short" });
+      return;
+    }
     const started = this.#now();
     let run: DecideResult;
     try {
@@ -272,11 +280,17 @@ export class MemoryLearningQueue {
       run = await withUsagePurpose("memory_decision", () => this.#deps.decide({
         target,
         definition: MEMORY_DECISION_DEFINITION,
-        state: memoryDecisionState(learningTurn),
+        state,
         timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
       }));
     } catch (error) {
       this.#lastAnswered.delete(decisionModel);
+      if (error instanceof DecisionError && (error.kind === "invalid_input" || error.kind === "too_large")) {
+        // Refused locally: asking again would fail the same way, so nothing is kept and nothing pauses.
+        console.warn(`[mindstone] the memory decision request could not be sent (${decisionErrorText(error)}); nothing was kept from this turn`);
+        this.#record(turn, "invalid", { model: decisionModel, purpose: "memory_decision", error: decisionErrorText(error) });
+        return;
+      }
       if (error instanceof DecisionModelRefusedError) {
         // Refused: no pause and no retry; the gate holds the refusal, and it is recorded once.
         const key = `${decisionModel}|${error.message}`;

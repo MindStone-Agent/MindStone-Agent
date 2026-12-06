@@ -27,7 +27,7 @@
 // the working-note block the chat model was given).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { handleOllamaDecisionRoutes, choiceAnswer, scoreAnswer } from "./stub-systemone.mjs";
+import { handleOllamaDecisionRoutes, choiceAnswer, scoreAnswer, workingNoteNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_WN_RECORD;
 export const FAKE_KEY = "sk-proj-WNFAKEKEY00001111222233334444";
@@ -83,6 +83,7 @@ function noteAnswer({ state, id, question }) {
 
 const decisionOptions = {
   answer: noteAnswer,
+  needs: workingNoteNeeds,
   respond: ({ state }) => {
     const texts = Object.entries(state).filter(([key]) => /^m\d+$/.test(key)).map(([, text]) => String(text));
     if (texts.some((t) => markerOf(t) === "WN-INVALID")) return { status: 200, text: "I think the owner set a rule, so add it." };
@@ -93,7 +94,7 @@ const decisionOptions = {
     if (!RECORD) return;
     const learning = (entry.questionIds ?? []).some((id) => ["keep", "from_owner"].includes(id));
     const role = entry.route === "systemone" ? (entry.state?.probe === true ? "probe" : learning ? "learning" : "decision") : entry.route;
-    appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, user: entry.state ? JSON.stringify(entry.state) : "", questionIds: entry.questionIds, startedAt: Date.now() })}\n`);
+    appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, user: entry.state ? JSON.stringify(entry.state) : "", questionIds: entry.questionIds, ...(entry.rejected ? { rejected: entry.rejected } : {}), startedAt: Date.now() })}\n`);
   },
 };
 

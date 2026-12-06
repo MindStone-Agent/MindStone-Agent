@@ -20,7 +20,7 @@ import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtim
 import { cleanLearnedMemoryText, decisionModelSettings, MEMORY_IMPORTANCE_BY_LEVEL, MEMORY_IMPORTANCE_UNSURE } from "./learning.js";
 import { defineDecision, type DecisionDefinition, type DecisionQuestion } from "../decision/definition.js";
 import type { DecisionModelTarget } from "../decision/model.js";
-import type { DecisionRun } from "../decision/runner.js";
+import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
 import { redactSecrets } from "./redact.js";
 
 export const WORKING_NOTE_CLASSES = ["rule", "decision", "task", "fact"] as const;
@@ -296,9 +296,9 @@ export function retractWorkingNoteSources(
 
 export type WorkingNoteMessage = { id: string; text: string };
 
-function bounded(text: string): string {
+function bounded(text: string, max = WORKING_NOTE_MESSAGE_MAX_CHARS): string {
   const masked = redactSecrets(text.trim());
-  return masked.length > WORKING_NOTE_MESSAGE_MAX_CHARS ? `${masked.slice(0, WORKING_NOTE_MESSAGE_MAX_CHARS)} [cut]` : masked;
+  return masked.length > max ? `${masked.slice(0, max)} [cut]` : masked;
 }
 
 const ADD_OPTIONS: ReadonlyArray<{ option: "none" | WorkingNoteClass; description: string }> = [
@@ -384,11 +384,29 @@ export function workingNoteDefinition(messages: number, items: number): Decision
 }
 
 /** The decision's state: each owner message (masked, bounded) and each live item as "[class] text". Nothing else. */
-export function workingNoteDecisionState(input: { messages: WorkingNoteMessage[]; items: Pick<WorkingNoteItem, "id" | "class" | "text">[] }): Record<string, string> {
+export function workingNoteDecisionState(input: { messages: WorkingNoteMessage[]; items: Pick<WorkingNoteItem, "id" | "class" | "text">[]; maxChars?: number }): Record<string, string> {
   return Object.fromEntries([
-    ...input.messages.map((message, i) => [messageKey(i), bounded(message.text)]),
+    ...input.messages.map((message, i) => [messageKey(i), bounded(message.text, input.maxChars)]),
     ...input.items.map((item, j) => [itemKey(j), `[${item.class}] ${item.text}`]),
   ]);
+}
+
+/**
+ * One update's decision input within the request limits (65,536 UTF-8 bytes a request; non-ASCII text and JSON
+ * escapes take more than a byte a character): first the cut per message is halved (from 2,000 characters down to
+ * 250), then the newest messages are left for a later update, until every request body fits. `messages` is what
+ * this update reads; the rest stay pending. Undefined when not even one message fits.
+ */
+export function workingNoteDecisionInput(input: { messages: WorkingNoteMessage[]; items: Pick<WorkingNoteItem, "id" | "class" | "text">[]; model: string }): { definition: DecisionDefinition; state: Record<string, string>; messages: WorkingNoteMessage[]; maxChars: number } | undefined {
+  for (let count = Math.min(input.messages.length, WORKING_NOTE_SLICE_MAX); count >= 1; count -= 1) {
+    const messages = input.messages.slice(0, count);
+    const definition = workingNoteDefinition(messages.length, input.items.length);
+    for (let maxChars = WORKING_NOTE_MESSAGE_MAX_CHARS; maxChars >= 250; maxChars = Math.floor(maxChars / 2)) {
+      const state = workingNoteDecisionState({ messages, items: input.items, maxChars });
+      if (!decisionRunProblem(definition, state, input.model)) return { definition, state, messages, maxChars };
+    }
+  }
+  return undefined;
 }
 
 export type WorkingNoteAddOp = { class: WorkingNoteClass; source_entry_ids: string[]; importance: number };

@@ -24,7 +24,7 @@
 //   (a decision's `user` is its state as JSON).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { handleOllamaDecisionRoutes, choiceAnswer, scoreAnswer } from "./stub-systemone.mjs";
+import { handleOllamaDecisionRoutes, choiceAnswer, scoreAnswer, learningNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_LEARNING_RECORD;
 const SLOW_MS = Number(process.env.STUB_LEARNING_SLOW_MS ?? 4000);
@@ -75,6 +75,7 @@ function decisionAnswer({ state, id, question }) {
 
 const decisionOptions = {
   answer: decisionAnswer,
+  needs: learningNeeds,
   delayMs: ({ state }) => (/LEARN-SLOW/.test(String(state.owner_message ?? "")) ? SLOW_MS : 0),
   respond: ({ state }) => {
     const text = String(state.owner_message ?? "");
@@ -89,7 +90,7 @@ const decisionOptions = {
     const probe = entry.route === "systemone" && entry.state?.probe === true;
     const role = entry.route === "systemone" ? (probe ? "probe" : "decision") : entry.route;
     const marker = /LEARN-[A-Z]+/.exec(String(entry.state?.owner_message ?? ""))?.[0] ?? "none";
-    appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, marker, user: entry.state ? JSON.stringify(entry.state) : undefined, questionIds: entry.questionIds, startedAt: Date.now() })}\n`);
+    appendFileSync(RECORD, `${JSON.stringify({ role, model: entry.model, marker, user: entry.state ? JSON.stringify(entry.state) : undefined, questionIds: entry.questionIds, ...(entry.rejected ? { rejected: entry.rejected } : {}), startedAt: Date.now() })}\n`);
   },
 };
 

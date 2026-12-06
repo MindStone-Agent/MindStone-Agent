@@ -23,7 +23,7 @@ import { redactSecrets } from "./redact.js";
 import { readIsolatedModelsConfig } from "../provider/local-models.js";
 import { defineDecision, type DecisionDefinition } from "../decision/definition.js";
 import { resolveDecisionModel, type DecisionModelTarget } from "../decision/model.js";
-import type { DecisionRun } from "../decision/runner.js";
+import { decisionRunProblem, type DecisionRun } from "../decision/runner.js";
 
 export const LEARNED_MEMORY_KINDS = ["fact", "preference", "decision", "correction", "lesson", "open_thread"] as const;
 export type LearnedMemoryKind = (typeof LEARNED_MEMORY_KINDS)[number];
@@ -98,7 +98,7 @@ const KIND_GUIDANCE: Record<LearnedMemoryKind, string> = {
   open_thread: "something left unfinished to follow up, and what is still open",
 };
 
-/** How much of each message the decision and the writer are given. */
+/** The most of each message the writer is given, and the decision's first cut (memoryDecisionStateWithinLimits halves it to fit the request's byte limit). */
 export const LEARNING_MESSAGE_MAX_CHARS = 4000;
 /** How many recalled memory ids a turn records. */
 export const LEARNING_MAX_RECALLED_IDS = 20;
@@ -109,9 +109,9 @@ export type LearningTurnText = {
   recalledMemoryIds: string[];
 };
 
-function bounded(text: string): string {
+function bounded(text: string, max = LEARNING_MESSAGE_MAX_CHARS): string {
   const masked = redactSecrets(text.trim());
-  return masked.length > LEARNING_MESSAGE_MAX_CHARS ? `${masked.slice(0, LEARNING_MESSAGE_MAX_CHARS)} [cut]` : masked;
+  return masked.length > max ? `${masked.slice(0, max)} [cut]` : masked;
 }
 
 /**
@@ -169,8 +169,21 @@ export const MEMORY_IMPORTANCE_BY_LEVEL: readonly number[] = [0.2, 0.5, 0.8];
 export const MEMORY_IMPORTANCE_UNSURE = 0.5;
 
 /** The decision's state: the turn's two messages, masked and bounded. Nothing else is sent. */
-export function memoryDecisionState(turn: LearningTurnText): Record<string, string> {
-  return { owner_message: bounded(turn.user.text), assistant_reply: bounded(turn.reply.text) };
+export function memoryDecisionState(turn: LearningTurnText, maxChars = LEARNING_MESSAGE_MAX_CHARS): Record<string, string> {
+  return { owner_message: bounded(turn.user.text, maxChars), assistant_reply: bounded(turn.reply.text, maxChars) };
+}
+
+/**
+ * The decision's state within the request limits: the cut per message is halved (from 4,000 characters, down to
+ * 250) until every request body fits 65,536 UTF-8 bytes (non-ASCII text and JSON escapes take more than a byte a
+ * character). Undefined when even the smallest cut doesn't fit: the caller records it and keeps nothing.
+ */
+export function memoryDecisionStateWithinLimits(turn: LearningTurnText, model: string): Record<string, string> | undefined {
+  for (let max = LEARNING_MESSAGE_MAX_CHARS; max >= 250; max = Math.floor(max / 2)) {
+    const state = memoryDecisionState(turn, max);
+    if (!decisionRunProblem(MEMORY_DECISION_DEFINITION, state, model)) return state;
+  }
+  return undefined;
 }
 
 export type MemoryDecisionOutcome =

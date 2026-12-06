@@ -14,7 +14,7 @@
  * - A missing or malformed answer for any question asked fails the whole run (a backend error): nothing is
  *   decided from part of an answer.
  */
-import { DecisionError, postSystemOne, type SystemOneAttempt, type SystemOneRequestBody, type SystemOneWireQuestion } from "./client.js";
+import { DecisionError, postSystemOne, systemOneRequestProblem, type SystemOneAttempt, type SystemOneRequestBody, type SystemOneWireQuestion } from "./client.js";
 import { decisionQuestionProblem, type DecisionDefinition, type DecisionQuestion } from "./definition.js";
 
 export type DecisionAnswer = {
@@ -86,6 +86,23 @@ export function decisionRequestBody(group: readonly DecisionQuestion[], state: R
     questions: Object.fromEntries(group.map((q) => [q.id, wireQuestion(q)])),
     ...(keepAlive ? { keep_alive: keepAlive } : {}),
   };
+}
+
+/**
+ * Why a run of this Definition on this state can't be sent, or undefined: every request body is built and
+ * checked against the local limits (the UTF-8 size of the serialised body included), exactly as runDecision
+ * would before sending. Callers shrink their state until this passes.
+ */
+export function decisionRunProblem(definition: DecisionDefinition, state: Record<string, unknown>, model: string): string | undefined {
+  try {
+    for (const group of decisionRequestGroups(definition)) {
+      const problem = systemOneRequestProblem(decisionRequestBody(group, state, model));
+      if (problem) return problem.message;
+    }
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 const isProbability = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;

@@ -16,8 +16,11 @@
 #   D7. Refusals: cloud tags, ollama.com, a non-Ollama provider, remote models (/api/show and /api/tags), chat
 #       models; the probe passes and fails.
 #   D8. The learning and working-note mappings (uncertain means no change; a rule needs a fully certain set).
-#   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise; doctor names the
-#       decision model and "not calibrated", warns with the fix for a refused one, and suggests tev1.
+#   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise, and onboarding offers it;
+#       doctor names the decision model and "not calibrated", warns with the fix for a refused one, suggests tev1,
+#       and reports a probe it couldn't wait for as "not checked yet".
+#   D10. The byte budget: 12 messages of 2,000 CJK characters (and JSON escapes) fit under 65,536 bytes by a
+#        shorter cut or a smaller slice; the strict stub answers 400 to every protocol breach.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -35,9 +38,11 @@ import {
   DecisionError, defineDecision, runDecision, postSystemOne, readDecisionAnswer, decisionRequestGroups, retryAfterMs,
   resolveDecisionModel, probeDecisionModel, suggestedDecisionTag, isCloudDecisionModelName, ollamaServerRoot,
   MEMORY_DECISION_DEFINITION, memoryDecisionFromRun, memoryLearningSettings, workingNoteSettings, workingNoteDefinition, workingNoteOpsFromRun,
-  runMindStoneConfigWizard, getMindStoneDoctorReport, upsertIsolatedProvider, SYSTEMONE_MAX_BODY_BYTES,
+  runMindStoneConfigWizard, runMindStoneOnboardingWizard, getMindStoneDoctorReport, upsertIsolatedProvider, SYSTEMONE_MAX_BODY_BYTES, SYSTEMONE_MAX_BUSY_RETRIES,
+  workingNoteDecisionInput, memoryDecisionStateWithinLimits, decisionRunProblem, systemOneRequestProblem, decisionRequestBody,
 } from "./packages/mindstone-core/dist/index.js";
-import { startSystemOneStub, choiceAnswer, scoreAnswer } from "./scripts/stub-systemone.mjs";
+import { DecisionModelGate } from "./packages/mindstone-gateway/dist/decision-model.js";
+import { startSystemOneStub, choiceAnswer, scoreAnswer, workingNoteNeeds } from "./scripts/stub-systemone.mjs";
 
 const bad = [];
 const expectKind = async (label, fn, kind, check) => {
@@ -61,6 +66,8 @@ const stub = await startSystemOneStub({
   answer: (ctx) => (answer ?? (() => undefined))(ctx) ?? (ctx.question.type === "noul" ? { noul: 0.9 } : ctx.question.type === "choice" ? choiceAnswer(ctx.question, Object.keys(ctx.question.criteria)[0]) : scoreAnswer(ctx.question, 0)),
   delayMs: (ctx) => delayMs?.(ctx) ?? 0,
   get tags() { return tagsList; },
+  // What each test question reads (the wire carries no needs): a state key no asked question needs is a 400.
+  needs: (id, state) => ({ yes: ["a"], pick: ["a", "b"], level: ["b"], alone: ["c"] })[id] ?? workingNoteNeeds(id, state) ?? Object.keys(state),
   record: (entry) => seen.push(entry),
 });
 const base = `http://127.0.0.1:${stub.port}`;
@@ -119,6 +126,19 @@ reset();
 if (!(await postSystemOne({ baseUrl: base, body: body(many(64)), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 64 questions should be sent");
 if (!(await postSystemOne({ baseUrl: base, body: body({ c: { type: "choice", instructions: "q", criteria: opts(24) } }), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 24 options should be sent");
 if (!(await postSystemOne({ baseUrl: base, body: body({ s: { type: "score", instructions: "q", criteria: Array.from({ length: 10 }, (_, i) => `l${i}`) } }), deadline: Date.now() + 5000 }).then(() => true, () => false))) bad.push("D3 control: 10 levels should be sent");
+// Exactly 65,536 bytes is sent; 65,537 is refused locally.
+{
+  const sized = (bytes) => {
+    const b = body({ n: noul }, { a: "" });
+    const pad = bytes - Buffer.byteLength(JSON.stringify(b), "utf-8");
+    return body({ n: noul }, { a: "x".repeat(pad) });
+  };
+  const exact = sized(SYSTEMONE_MAX_BODY_BYTES);
+  const over = sized(SYSTEMONE_MAX_BODY_BYTES + 1);
+  if (Buffer.byteLength(JSON.stringify(exact)) !== 65_536 || systemOneRequestProblem(exact) || systemOneRequestProblem(over)?.kind !== "too_large") bad.push("D3 65,536 bytes accepted, 65,537 refused");
+  reset();
+  if (!(await postSystemOne({ baseUrl: base, body: exact, deadline: Date.now() + 5000 }).then(() => true, () => false)) || seen.some((e) => e.rejected)) bad.push("D3 a body of exactly 65,536 bytes should be sent and served");
+}
 reset();
 await expectKind("D3 a state key a question needs is missing", () => run({ state: { a: "A", b: "B" } }), "invalid_input");
 if (sysCalls().length) bad.push("D3 a run with a missing state key sent a request (no part of a run is sent when it can't finish)");
@@ -172,6 +192,22 @@ const slept2 = [];
 respond = () => (busy2-- > 0 ? { status: 529, text: "{}" } : undefined);
 const r529 = await run({ sleep: async (ms) => { slept2.push(ms); } });
 if (slept2.length !== 2 || !(slept2[1] > slept2[0]) || r529.answers.yes?.value !== true) bad.push("D4 529 without Retry-After backs off and retries: " + JSON.stringify(slept2));
+// Retry-After: 0 can't make a tight loop: the wait is at least the doubling backoff, and the retries are capped.
+reset();
+respond = () => ({ status: 429, text: "{}", headers: { "retry-after": "0" } });
+const slept0 = [];
+await expectKind("D4 Retry-After 0 forever", () => run({ timeoutMs: 600_000, sleep: async (ms) => { slept0.push(ms); } }), "backend_busy", (error) => /after 6 retries/.test(error.message));
+if (slept0.length !== SYSTEMONE_MAX_BUSY_RETRIES || slept0[0] < 250 || slept0.some((ms, i) => i > 0 && ms <= slept0[i - 1] && ms < 5000) || sysCalls().length !== SYSTEMONE_MAX_BUSY_RETRIES + 1) bad.push("D4 Retry-After 0: backoff waits, at most 6 retries: " + JSON.stringify({ slept0, sent: sysCalls().length }));
+// The deadline running out during a busy chain is "backend busy", not a backend error.
+reset();
+let clock = 0;
+respond = () => ({ status: 529, text: "{}" });
+await expectKind("D4 the deadline during a busy chain", () => run({ timeoutMs: 400, now: () => clock, sleep: async (ms) => { clock += 1000; } }), "backend_busy");
+reset();
+let busy3 = 1;
+delayMs = () => (busy3 > 0 ? 0 : 1500);
+respond = () => (busy3-- > 0 ? { status: 429, text: "{}", headers: { "retry-after": "0" } } : undefined);
+await expectKind("D4 the deadline running out on the retry after a 429", () => run({ timeoutMs: 800 }), "backend_busy");
 if (retryAfterMs("1.5", 0) !== 1500 || retryAfterMs(new Date(10_000).toUTCString(), 4_000) !== 6_000 || retryAfterMs("soon", 0) !== undefined) bad.push("D4 Retry-After parsing");
 
 // D5. Reading answers.
@@ -257,6 +293,10 @@ reset();
 tagsList = [{ name: "tev1:mirror", model: "tev1:mirror", remote_host: "https://ollama.com:443" }];
 const remoteTag = await probeDecisionModel({ baseUrl: base, model: "tev1:mirror" });
 if (remoteTag.ok || !remoteTag.refused || !/remotely/.test(remoteTag.error)) bad.push("D7 a model /api/tags marks remote is refused: " + JSON.stringify(remoteTag));
+reset();
+tagsList = [{ name: "tev1:latest", model: "tev1:latest", remote_model: "tev1:latest" }];
+const remoteBare = await probeDecisionModel({ baseUrl: base, model: "tev1" });
+if (remoteBare.ok || !remoteBare.refused || !/remotely/.test(remoteBare.error)) bad.push("D7 a bare tev1 matches the tev1:latest /api/tags entry: " + JSON.stringify(remoteBare));
 reset();
 const cloud = await probeDecisionModel({ baseUrl: base, model: "tev1:cloud" });
 if (cloud.ok || !cloud.refused || seen.length) bad.push("D7 a cloud tag is refused with no request: " + JSON.stringify(cloud));
@@ -352,11 +392,91 @@ if (dOk?.severity !== "pass" || !/decision model ollama\/tev1:latest answers on 
 const dRefused = doctorFor(cfg("openai/gpt-4o"));
 if (dRefused?.severity !== "warn" || !/isn't an Ollama provider/.test(dRefused.detail) || !/Fix: .*ollama\/tev1:latest/.test(dRefused.detail)) bad.push("D9 doctor warns for a non-Ollama decision model with the fix: " + JSON.stringify(dRefused));
 const dChat = doctorFor(cfg("ollama/llama3"), { ok: false, refused: true, error: "llama3 is a chat model, not a decision model", fix: "set routing.backgroundDecisionModel to ollama/tev1:latest", calibrated: false });
-if (dChat?.severity !== "warn" || !/is refused: llama3 is a chat model/.test(dChat.detail) || !/stay off/.test(dChat.detail) || !/Fix: /.test(dChat.detail)) bad.push("D9 doctor warns for a chat model in the decision slot: " + JSON.stringify(dChat));
+if (dChat?.severity !== "warn" || !/is refused \(not calibrated\): llama3 is a chat model/.test(dChat.detail) || !/stay off/.test(dChat.detail) || !/Fix: /.test(dChat.detail)) bad.push("D9 doctor warns for a chat model in the decision slot: " + JSON.stringify(dChat));
 const dSuggest = doctorFor({ routing: { pi: { agentDir } } }, { ok: false, suggestion: "ollama/tev1:latest" });
 if (dSuggest?.severity !== "info" || !/ollama\/tev1:latest .*is on your Ollama/.test(dSuggest.detail) || !/not calibrated/.test(dSuggest.detail)) bad.push("D9 doctor suggests tev1 when Ollama lists it: " + JSON.stringify(dSuggest));
 const dDown = doctorFor(cfg("ollama/tev1:latest"), { ok: false, error: "no answer", calibrated: false });
 if (dDown?.severity !== "warn" || !/is not reachable/.test(dDown.detail) || !/not calibrated/.test(dDown.detail)) bad.push("D9 doctor: not reachable: " + JSON.stringify(dDown));
+
+// Onboarding (quickstart) offers the decision model when Ollama lists tev1, tev1 the default; not otherwise.
+const onboard = async (tags) => {
+  const asked = [];
+  const cfgPath = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR, `onboard-${Math.random().toString(16).slice(2)}.json`);
+  fs.writeFileSync(cfgPath, "{}");
+  const prompter = {
+    intro: async () => undefined, outro: async () => undefined, note: async () => undefined,
+    confirm: async ({ message }) => /risky/.test(message),
+    text: async () => "",
+    select: async ({ message, options, initialValue }) => {
+      asked.push(message);
+      if (/Background decision model/.test(message)) return initialValue;
+      const skip = options.find((o) => /skip|later|mock|defer/i.test(o.value));
+      if (/model|provider|answer mode/i.test(message) && skip) return skip.value;
+      return initialValue ?? options[0].value;
+    },
+  };
+  const result = await runMindStoneOnboardingWizard(prompter, { configPath: cfgPath, dryRun: true, showHeader: false, onboardingMode: "quickstart", ...(tags ? { ollamaTags: tags } : {}) });
+  return { asked: asked.some((m) => /Background decision model/.test(m)), model: result.config.routing?.backgroundDecisionModel };
+};
+const onTev1 = await onboard(["tev1:latest"]);
+if (!onTev1.asked || onTev1.model !== "ollama/tev1:latest") bad.push("D9 onboarding with tev1 listed offers it as the default: " + JSON.stringify(onTev1));
+const onNone = await onboard(["llama3"]);
+if (onNone.asked || onNone.model !== undefined) bad.push("D9 onboarding without tev1 listed leaves it off and doesn't ask: " + JSON.stringify(onNone));
+// The Console's doctor when its probe can't finish in time: not checked yet, never "not reachable".
+const dPending = doctorFor(cfg("ollama/tev1:latest"), { ok: false, notChecked: true, calibrated: false });
+if (dPending?.severity !== "info" || !/not checked yet/.test(dPending.detail) || /not reachable/.test(dPending.detail) || !/not calibrated/.test(dPending.detail)) bad.push("D9 doctor, a probe it couldn't wait for: " + JSON.stringify(dPending));
+const dGate = doctorFor(cfg("ollama/tev1:latest"), { ok: true, fromGateway: true, calibrated: false });
+if (dGate?.severity !== "pass" || !/passed the gateway's probe/.test(dGate.detail)) bad.push("D9 doctor, the gateway's own validation: " + JSON.stringify(dGate));
+if (!/^Learning from conversations and the working note are off/.test(dChat?.title ?? "") || !/^Learning from conversations and the working note are off/.test(dRefused?.title ?? "")) bad.push("D9 a refused decision model's doctor title says off: " + JSON.stringify([dChat?.title, dRefused?.title]));
+
+// D10. The byte budget.
+const CJK = "\u6f22".repeat(2000);
+const twelve = Array.from({ length: 12 }, (_, i) => ({ id: `e${i}`, text: CJK }));
+const itemsMax = Array.from({ length: 12 }, (_, j) => ({ id: `wn-${j}`, class: "task", text: "\u6f22".repeat(200) }));
+const naive = decisionRunProblem(workingNoteDefinition(12, 12), Object.fromEntries([...twelve.map((m, i) => [`m${i}`, m.text]), ...itemsMax.map((it, j) => [`i${j}`, `[task] ${it.text}`])]), "tev1:latest");
+if (!naive) bad.push("D10 control: 12 x 2,000 CJK characters should be over the byte limit uncut");
+for (const [label, text] of [["CJK", CJK], ["quotes", '"'.repeat(2000)], ["control characters", "\u0001".repeat(2000)], ["accents", "\u00e9".repeat(2000)]]) {
+  const messages = Array.from({ length: 12 }, (_, i) => ({ id: `e${i}`, text }));
+  const fit = workingNoteDecisionInput({ messages, items: itemsMax, model: "tev1:latest" });
+  if (!fit || decisionRunProblem(fit.definition, fit.state, "tev1:latest") || fit.messages.length < 1) { bad.push(`D10 ${label}: no input within the limits`); continue; }
+  reset();
+  await runDecision({ definition: fit.definition, state: fit.state, model: "tev1:latest", baseUrl: base, timeoutMs: 5000 });
+  if (seen.some((e) => e.rejected) || sysCalls().some((c) => Buffer.byteLength(c.body) > 65_536)) bad.push(`D10 ${label}: a request over the limit or refused by the stub: ` + JSON.stringify(seen.filter((e) => e.rejected).map((e) => e.rejected)));
+}
+const asciiFit = workingNoteDecisionInput({ messages: twelve.map((m) => ({ ...m, text: "a".repeat(2000) })), items: itemsMax, model: "tev1:latest" });
+if (asciiFit?.maxChars !== 2000 || asciiFit.messages.length !== 12) bad.push("D10 control: ASCII text keeps its full cut and slice: " + JSON.stringify({ maxChars: asciiFit?.maxChars, n: asciiFit?.messages.length }));
+const learnState = memoryDecisionStateWithinLimits({ user: { id: "u", text: "\u0001".repeat(4000) }, reply: { id: "a", text: "\u0001".repeat(4000) }, recalledMemoryIds: [] }, "tev1:latest");
+if (!learnState || decisionRunProblem(MEMORY_DECISION_DEFINITION, learnState, "tev1:latest")) bad.push("D10 the learning state fits too");
+
+// The gate: concurrent first decisions share one probe.
+reset();
+const gate = new DecisionModelGate();
+const target = { name: "ollama/tev1:latest", providerId: "ollama", model: "tev1:latest", baseUrl: base };
+await Promise.all([1, 2, 3].map(() => gate.decide({ target, definition: def, state: { a: "A", b: "B", c: "C" }, timeoutMs: 5000 })));
+if (sysCalls().filter((c) => c.state?.probe === true).length !== 1 || !gate.validated(target)) bad.push("D10 concurrent first decisions should probe once: " + sysCalls().filter((c) => c.state?.probe === true).length);
+
+// The strict stub: every protocol breach is a 400, recorded.
+const raw = async (payload) => {
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const r = await fetch(`${base}/v1/systemone`, { method: "POST", headers: { "content-type": "application/json" }, body: text });
+  return r.status;
+};
+const goodQ = { type: "noul", instructions: "q", criteria: { true: "t", false: "f" } };
+for (const [label, payload] of [
+  ["an empty state", { model: "tev1:latest", state: {}, questions: { yes: goodQ } }],
+  ["no questions", { model: "tev1:latest", state: { a: 1 }, questions: {} }],
+  ["65 questions", { model: "tev1:latest", state: { a: 1 }, questions: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`q${i}`, goodQ])) }],
+  ["1 option", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "choice", instructions: "q", criteria: { x: "y" } } } }],
+  ["25 options", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "choice", instructions: "q", criteria: Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`o${i}`, "d"])) } } }],
+  ["11 levels", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "score", instructions: "q", criteria: Array.from({ length: 11 }, () => "l") } } }],
+  ["a blank description", { model: "tev1:latest", state: { a: 1 }, questions: { q: { ...goodQ, criteria: { true: "t", false: "" } } } }],
+  ["an unknown type", { model: "tev1:latest", state: { a: 1 }, questions: { q: { type: "rank", instructions: "q", criteria: [] } } }],
+  ["a body over 65,536 bytes", { model: "tev1:latest", state: { a: "x".repeat(70_000) }, questions: { q: goodQ } }],
+  ["a state key no question needs", { model: "tev1:latest", state: { a: 1, extra: 2 }, questions: { yes: goodQ } }],
+]) {
+  if (await raw(payload) !== 400) bad.push(`D10 the strict stub served ${label}`);
+}
+if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ } }) !== 200) bad.push("D10 control: the strict stub serves a valid request");
 
 await stub.close();
 if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
