@@ -435,10 +435,16 @@ BIG_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${GATEWAY_URL}/api
 test "${BIG_STATUS}" = "413" || { echo "oversized body: expected 413, got ${BIG_STATUS}" >&2; exit 1; }
 rm -f "${LOG_DIR}/big.json"
 refuse 403 "serviceUrl not allowlisted" "$(activity "${DM_CONV}" personal "x" "${ALLOWED_AAD}" "${EVIL_URL_EXTRA}")"
-# The gateway fetched the signing keys once at start; ten unknown key ids later it still has (rate limit).
+# The serviceUrl refusal (the latest so far) records its reason.
+wait_for_status '"lastRejectReason": "activity serviceUrl is not allowlisted"'
+# Ten forged key ids in a row don't refetch the signing keys (rate limit): the count is unchanged.
+stub_jwks_fetches() {
+  curl -s "${STUB_URL}/_test/stats" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).jwksFetches))'
+}
+JWKS_BEFORE="$(stub_jwks_fetches)"
 for i in $(seq 1 10); do refuse 401 "unknown key id ${i}" "${GOOD}" "{\"kid\":\"forged-${i}\"}"; done
-JWKS_FETCHES="$(curl -s "${STUB_URL}/_test/stats" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).jwksFetches))')"
-test "${JWKS_FETCHES}" = "1" || { echo "unknown key ids refetched the signing keys: ${JWKS_FETCHES} fetches" >&2; exit 1; }
+JWKS_AFTER="$(stub_jwks_fetches)"
+test "${JWKS_AFTER}" = "${JWKS_BEFORE}" || { echo "unknown key ids refetched the signing keys: ${JWKS_BEFORE} -> ${JWKS_AFTER} fetches" >&2; exit 1; }
 wait_for_status "\"rejectedCount\": ${REJECTED},"
 wait_for_status '"lastRejectReason": "token signing key unknown"'
 # Refused traffic never lands in lastError, so it can't hide a real error.

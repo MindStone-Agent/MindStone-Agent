@@ -217,7 +217,7 @@ MVP path is staged so each stage's claim is honest:
 | D0 (this doc) | Design + catalog entry | decisions ↔ ticket | pending |
 | I1 | `connectors/teams.ts` on the #16 framework: `/api/messages` route, JWT validation, activity⇄inbound mapping, serviceUrl outbound, conversation-reference cache | build + unit (mapping fns exported, per pattern) | implemented |
 | I2 | `scripts/stub-teams-server.mjs`: a mini Bot-Connector — issues real JWTs from a test JWKS, POSTs activities to the connector endpoint, receives serviceUrl replies. Exact live path with the authority/JWKS/serviceUrl URLs swapped | reply loop, fail-closed denial (sender + tenant + bad-JWT), trigger gating, retry→delivery, source metadata, bad-token visibility, token-leak check | smoke-tested |
-| ~~I3~~ **dropped** | **Microsoft 365 Agents Playground** leg (`agentsplayground -e http://localhost:<port>/api/messages`) — Microsoft's own protocol client against our endpoint, still **no tenant, no tunnel, no registration** | protocol conformance against Microsoft-authored client | smoke-tested (stronger) |
+| ~~I3~~ **dropped** | **Microsoft 365 Agents Playground** leg (`agentsplayground -e http://localhost:<port>/api/messages`) — Microsoft's own protocol client against our endpoint, still **no tenant, no tunnel, no registration** | protocol conformance against Microsoft-authored client | n/a (dropped) |
 | L1 | Live leg in `LIVE_UAT_RUNBOOK.md`: real Entra app + Azure Bot + tenant upload + public endpoint (the maintainer runs it) | the whole §2 story end-to-end | live-validated |
 
 The stub-first pattern (I2) is the proven Telegram/Slack/Discord recipe.
