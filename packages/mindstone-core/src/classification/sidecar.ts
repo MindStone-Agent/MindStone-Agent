@@ -254,3 +254,62 @@ export function listConversationSidecars(options: Options = {}): ConversationSid
     .map((name) => parseSidecar(readFileSync(join(dir, name), "utf8")))
     .filter((sidecar): sidecar is ConversationSidecar => Boolean(sidecar));
 }
+
+type ContentIndex = { schema: 1; levels: Record<string, string> };
+
+const CONTENT_INDEX_MAX = 5000;
+
+function contentIndexPath(userKey: string, options: Options): string {
+  return join(classificationDir(options), "content", `${createHmac("sha256", installKey(options)).update(`user:${userKey}`, "utf8").digest("hex").slice(0, 32)}.json`);
+}
+
+function readContentIndex(path: string): ContentIndex {
+  if (!existsSync(path)) return { schema: 1, levels: {} };
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<ContentIndex>;
+    if (parsed.schema === 1 && parsed.levels && typeof parsed.levels === "object") return { schema: 1, levels: parsed.levels as Record<string, string> };
+  } catch {
+    // Falls through.
+  }
+  // A damaged index answers "the top level" for everything (lookupContentLevel), never a lower one.
+  throw new Error("the classification content index is damaged");
+}
+
+/**
+ * Remembers the level of labelled text above `defaultLevel`, by its hash, per user (§3.4 M6/M7): a
+ * client that sends an old conversation's messages under a fresh session key (a title, a summary)
+ * still gets them judged at the level they were stored at. Hashes and level ids only, never text;
+ * the newest 5,000 per user are kept.
+ */
+export function recordContentLevels(policy: ClassificationPolicy, userKey: string, items: readonly { hash: string; level: string }[], options: Options = {}): void {
+  const above = items.filter((item) => /^[0-9a-f]{16,128}$/.test(item.hash) && levelRank(policy.order, item.level) > levelRank(policy.order, policy.defaultLevel));
+  if (above.length === 0) return;
+  const path = contentIndexPath(userKey, options);
+  let index: ContentIndex;
+  try {
+    index = readContentIndex(path);
+  } catch {
+    index = { schema: 1, levels: {} };
+  }
+  for (const item of above) {
+    const previous = index.levels[item.hash];
+    delete index.levels[item.hash];
+    index.levels[item.hash] = previous && levelRank(policy.order, previous) > levelRank(policy.order, item.level) ? previous : item.level;
+  }
+  const keys = Object.keys(index.levels);
+  if (keys.length > CONTENT_INDEX_MAX) for (const key of keys.slice(0, keys.length - CONTENT_INDEX_MAX)) delete index.levels[key];
+  ensureDir(join(classificationDir(options), "content"));
+  writePrivate(path, `${JSON.stringify(index)}\n`);
+}
+
+/** The highest level stored for any of these hashes, or undefined; a damaged index counts as the top level. */
+export function lookupContentLevel(policy: ClassificationPolicy, userKey: string, hashes: readonly string[], options: Options = {}): string | undefined {
+  let index: ContentIndex;
+  try {
+    index = readContentIndex(contentIndexPath(userKey, options));
+  } catch {
+    return policy.order.top;
+  }
+  const found = hashes.map((hash) => index.levels[hash]).filter((level): level is string => typeof level === "string");
+  return found.length ? maxLevel(policy.order, found, policy.defaultLevel) : undefined;
+}

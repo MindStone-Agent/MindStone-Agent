@@ -1,4 +1,5 @@
 import type { MindStoneConfig } from "../config/types.js";
+import { CLASSIFICATION_ROUTE_NOTE_START } from "../channels/gateway-notes.js";
 import type { TranscriptClassification, TranscriptEntry } from "../transcript/types.js";
 import { resolveClassificationPolicy, type ClassificationPolicy } from "./config.js";
 import { detectClassified, detectedLevel, policyDetectorOptions } from "./detectors.js";
@@ -336,7 +337,7 @@ export function classificationNoticeText(policy: ClassificationPolicy, outcome: 
   if (outcome.outcome === "allow") return undefined;
   const name = levelName(policy.order, outcome.level);
   if (outcome.outcome === "route") {
-    return `(This conversation holds ${name} data, which ${outcome.requestedModel} isn't cleared for, so ${outcome.model} answered.)`;
+    return `${CLASSIFICATION_ROUTE_NOTE_START}${name} data, which ${outcome.requestedModel} isn't cleared for, so ${outcome.model} answered.)`;
   }
   const holds = reasonPhrase(outcome.reasons);
   const what = holds ? `This contains ${holds} (${name})` : `This conversation holds ${name} data`;

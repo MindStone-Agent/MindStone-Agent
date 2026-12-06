@@ -23,7 +23,8 @@
  *   how long each call took and its purpose (and the usage ledger, #323, counts each request). It never
  *   holds the models' prose.
  */
-import type { MindStoneConfig, TranscriptEntry } from "@mindstone-agent/core";
+import type { ClassificationCallScope, MindStoneConfig, TranscriptEntry } from "@mindstone-agent/core";
+import { withClassificationScope } from "@mindstone-agent/core";
 import {
   DECISION_NOT_CALIBRATED,
   DecisionError,
@@ -92,6 +93,12 @@ export type LearningTurn = {
   /** The model the turn actually ran on (the route result's), when known: the writer when no background writer is set. */
   chatModel?: string;
   source?: TranscriptEntry["source"];
+  /**
+   * Data classification (#324 PR 3, §3.4 M8): `skip` when the turn's level is above memory.maxLevel or
+   * above what the decision model or the writer is cleared for (nothing is sent); otherwise the scope
+   * the writer's model call runs in. Absent with classification off.
+   */
+  classification?: { skip?: string; scope?: ClassificationCallScope };
 };
 
 export type LearningDeps = {
@@ -149,7 +156,7 @@ export function learningTurnHasOutsideText(entries: TranscriptEntry[], userEntry
   return false;
 }
 
-type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue";
+type Outcome = "kept" | "none" | "invalid" | "uncertain" | "not_owner" | "conversation_only" | "refused" | "failed" | "no_writer" | "writer_failed" | "writer_empty" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification";
 
 /** What a decision error says in the record: its kind and message, masked and bounded (never the request's text). */
 export function decisionErrorText(error: unknown): string {
@@ -185,6 +192,11 @@ export class MemoryLearningQueue {
   enqueue(turn: LearningTurn): void {
     const settings = memoryLearningSettings(turn.config);
     if (!settings.on || !settings.decisionModel || !settings.decision) return;
+    // Data classification: a turn the decision model, the writer or memory isn't cleared for is never sent.
+    if (turn.classification?.skip) {
+      this.#record(turn, "skipped_classification", { model: settings.decisionModel, reason: turn.classification.skip });
+      return;
+    }
     if (this.#waiting >= LEARNING_QUEUE_MAX) {
       this.#record(turn, "skipped_queue", { model: settings.decisionModel, error: `${LEARNING_QUEUE_MAX} turns already wait for a decision` });
       return;
@@ -197,7 +209,9 @@ export class MemoryLearningQueue {
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : turn.config;
         const live = memoryLearningSettings(config);
         if (!live.on || !live.decisionModel || !live.decision) return;
-        await this.#learn({ ...turn, config }, live.decision, live.writerModel);
+        // The writer's call runs in the turn's classification scope (not the turn's own, which has closed).
+        const scope = turn.classification?.scope;
+        await (scope ? withClassificationScope(scope, () => this.#learn({ ...turn, config }, live.decision!, live.writerModel)) : this.#learn({ ...turn, config }, live.decision, live.writerModel));
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] learning from a turn failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -242,6 +256,8 @@ export class MemoryLearningQueue {
                   ? "Memory decision: skipped; the decision model failed recently and is paused."
                   : outcome === "skipped_queue"
                     ? "Memory decision: skipped; too many turns were waiting."
+                    : outcome === "skipped_classification"
+                    ? `Memory decision: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
                     : `Memory decision: ${outcome.replace("_", " ")}, so nothing was kept.`;
     // Every decision that ran says plainly that its bands are not calibrated.
     const text = `${base} The decision model is not calibrated.`;

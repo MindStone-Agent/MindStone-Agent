@@ -1,14 +1,19 @@
 # Data classification, model-per-classification, data zones and leak monitoring: implementation design (#324)
 
-Status: **DESIGN; PRs 1 AND 2 BUILT; ENFORCED AT THE TURN PREFLIGHT ONLY.** PR 1 (§9: the policy
-core in `packages/mindstone-core/src/classification/`, with its doctor checks and
-`scripts/smoke-classification.sh`) and PR 2 (the turn ledger, preflight, notices, the conversation
-level and the stub event writer: `ledger.ts`, `sidecar.ts`, `events.ts`, `turn.ts`, the gateway's
-`classification-gate.ts`, and `scripts/smoke-classification-preflight.sh`) are built. With
-classification on, each turn's required content is labelled and routed or refused before its first
-model call; mid-turn tool rounds, background calls, recall, embedders, reads and egress are not
-checked yet (PRs 3 to 7). An `approval` outcome refuses until PR 10, and its notice says so. With the
-`classification` block absent, or off, nothing changes. PRs 3 onwards are not built. Every statement
+Status: **DESIGN; PRs 1, 2 AND 3 BUILT; EVERY MODEL CALL CHECKED, READS AND EGRESS NOT YET.** PR 1
+(§9: the policy core in `packages/mindstone-core/src/classification/`, with its doctor checks and
+`scripts/smoke-classification.sh`), PR 2 (the turn ledger, preflight, notices, the conversation level
+and the stub event writer: `ledger.ts`, `sidecar.ts`, `events.ts`, `turn.ts`, the gateway's
+`classification-gate.ts`, and `scripts/smoke-classification-preflight.sh`) and PR 3 (the call scope
+and the guarded Pi runtime, the payload backstop, titles, summaries, the vision describer and the
+background jobs: `scope.ts`, the gateway's `classification-runtime.ts`, and
+`scripts/smoke-classification-ticketed.sh` and `scripts/smoke-classification-inventory.sh`) are built.
+With classification on, each turn's required content is labelled and routed or refused before its
+first model call, and every Pi model call (tool rounds, Pi's compaction, a fallback, cache warming,
+titles, summaries, the vision describer, learning and the working note) is checked against the model
+it actually reaches. Recall, embedders, reads and egress are not checked yet (PRs 4 to 7). An
+`approval` outcome refuses until PR 10, and its notice says so. With the `classification` block
+absent, or off, nothing changes. PRs 4 onwards are not built. Every statement
 about how the gateway behaves today names the file and function it comes from; everything else is
 proposed. Not for the Monday evaluation: this is roadmap work.
 
@@ -74,15 +79,54 @@ PR 2 settles these:
   - **A refused or edited-away message pins the conversation's level on the `pi` route** (the
     transcript-built window still holds it). Owner: **PR 5**, which can leave refused entries out of
     the window and give the `pi` route its own rewind of labels.
-  - **No context-window check when CLI chat routes** (and no Pi-registry check of the target; the
-    providers' last check still refuses a fallback to an uncleared model). Owner: **PR 3**, with the
-    ticketed entry points that CLI chat shares.
+  - ~~No context-window check when CLI chat routes.~~ Done in PR 3: a CLI route target must be one
+    the provider lists, and its window must take the conversation.
   - **CLI chat's handoff session check applies only with classification on.** Owner: a small follow-up
     PR right after this one makes it always on, with its own byte-for-byte note and test.
-- **Known gaps until PR 3:** conversation titles and summaries (M6, M7), the vision describer (M9),
-  memory learning and the working note (M8) still call models without a check, and on the `pi` route
-  the route note stays in the stored reply the model reads back next turn. A delegated child's task
-  is labelled by detectors only; the parent's level as its floor is PR 7's.
+- ~~Known gaps until PR 3~~ (titles, summaries, the vision describer, learning and the working note,
+  the route note read back on the `pi` route): closed by PR 3, below. A delegated child's task is
+  labelled by detectors only; the parent's level as its floor is PR 7's.
+
+PR 3 settles these:
+- **The ticket travels in the call scope, not in `MindStoneChatRequest`.** Each turn and background
+  job runs in an `AsyncLocalStorage` scope (`withClassificationScope`, core `scope.ts`) holding the
+  policy, the ticket preflight minted and the content's level, read again on each call. Both Pi
+  providers' runtimes are wrapped (`guardModelRuntime`), so `completeSimple` and `streamSimple` check
+  the model they are actually handed against that scope before sending: a forged or other-policy
+  ticket, a call outside any scope (once the gateway's config source says classification is on), a
+  call after the turn's scope closed (a cache-warming timer), and a model not cleared for the level
+  are all refused. A refused `streamSimple` ends at once with an error message, the way Pi's own
+  setup failures do; a refused `completeSimple` rejects. Threading the ticket through every
+  request type would add a type check but no runtime protection the scope doesn't already give.
+- **The backstop** (M3) runs in the Pi session's `onPayload`: detectors over the whole request (the
+  system prompt, history, tool results, tool-call arguments), with the turn's level, against the model
+  actually called. A hit the model isn't cleared for stops the request, raises the conversation to
+  what it carried (with no message hash: no rewind lowers it), and the turn ends with the usual
+  refusal notice. Until PR 7 masks detector hits in tool output, a credential in a tool's output on a
+  model cleared below it ends that turn and raises the conversation (D1's false-positive cost).
+- **Pi's compaction and fallback** (M4, the first call's fallback) are the runtime wrapper's: the
+  model Pi actually calls is checked. The gateway-requested compaction (M5) runs inside the turn's
+  scope; refused, it fails and is skipped (the handoff is still written).
+- **Titles and summaries** (M6, M7) are judged at the highest of the conversation's stored level and
+  transcript labels (when the request names a conversation), the level any supplied message was
+  stored at (a per-user hash index under `<dataDir>/classification/content/`, hashes and level ids
+  only, newest 5,000 per user), the detectors, and the top level when no conversation is named. A
+  title no model is cleared for is made without one (its first words, detector spans masked); a
+  summary is refused (`409 classification_refused`, with the notice).
+- **The vision describer** (M9): a vision model not cleared for the turn's level isn't sent the
+  image; the image gets the usual "can't be seen" note with the reason, and the turn goes on.
+- **Memory learning and the working note** (M8, M11) are skipped (`skipped_classification`, nothing
+  sent) when the conversation's level is above `memory.maxLevel` or above what the decision model or
+  the writer is cleared for; otherwise their calls run in a scope at that level. The decision model's
+  own wire call (`/v1/systemone`) is checked like any model call.
+- **Pi resources:** with classification on, every turn gets `noDiscoveredExtensions` and
+  `noContextFiles` (no configured extension paths either); MindStone's own extension factories still
+  load. No setting turns them back on, so there is no `classification.pi_resources` doctor line.
+- **The route note is a gateway note** (`CLASSIFICATION_ROUTE_NOTE_START`): taken out of stored replies
+  before a model reads them, like the approvals note.
+- **The inventory** is `scripts/smoke-classification-inventory.sh` (the repo has no unit test runner):
+  every low-level model call in every package, counted per file, with a self-test that an unguarded
+  call and an unwrapped runtime fail. Embedders are listed and checked from PR 4.
 - **Known gap until PR 5:** a refused or routed message is still indexed for recall after the turn,
   as every message is today, so recall could later bring it into a turn on a less-cleared model.
 

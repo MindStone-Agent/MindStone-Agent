@@ -59,6 +59,13 @@ const COUNT_TEMPLATES = [extraPersonaBlocksNote, extraSkillBlocksNote, extraNetw
   return { start: before, pattern: new RegExp(`^${escapeRegExp(before)}\\d+${escapeRegExp(after)}$`) };
 });
 
+/**
+ * The start of data classification's route note (#324): "(This conversation holds <Level> data, which
+ * <model> isn't cleared for, so <model> answered.)". The runtime's, after the reply; never the model's,
+ * so a model that reads earlier replies (the `pi` route's window, recall) doesn't see it or repeat it.
+ */
+export const CLASSIFICATION_ROUTE_NOTE_START = "(This conversation holds ";
+
 const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_APPROVALS_NOTE, PERSONA_CAPPED_NOTE, SKILL_CLASH_NOTE, SKILL_CLASH_EXTRA_NOTE];
 
 /**
@@ -70,7 +77,7 @@ const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_
  * closes the note: a paragraph that goes on past it is the model's own text,
  * and is left whole.
  */
-const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START];
+const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START, CLASSIFICATION_ROUTE_NOTE_START];
 
 /** True when the first ".)" after a reason note's start is where the text ends, or there is none yet. */
 function firstCloseAtEnd(text: string, start: string): boolean {

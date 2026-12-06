@@ -25,7 +25,8 @@
  *   the answers (values and probabilities), the Definition's name, version and hash, and "not calibrated";
  *   no prose.
  */
-import type { MindStoneConfig, MindStoneRuntimePaths, TranscriptEntry } from "@mindstone-agent/core";
+import type { ClassificationCallScope, MindStoneConfig, MindStoneRuntimePaths, TranscriptEntry } from "@mindstone-agent/core";
+import { withClassificationScope } from "@mindstone-agent/core";
 import {
   DECISION_NOT_CALIBRATED,
   WORKING_NOTE_SLICE_MAX,
@@ -71,6 +72,12 @@ export type WorkingNoteJob = {
   source?: TranscriptEntry["source"];
   /** The model the turn actually ran on: the writer when no background writer is set. */
   chatModel?: string;
+  /**
+   * Data classification (#324 PR 3, §3.4 M11): `skip` when the conversation's level is above
+   * memory.maxLevel or above what the decision model or the writer is cleared for (nothing is sent);
+   * otherwise the scope the writer's call runs in. Absent with classification off.
+   */
+  classification?: { skip?: string; scope?: ClassificationCallScope };
 };
 
 export type WorkingNoteDeps = {
@@ -90,7 +97,7 @@ export type WorkingNoteDeps = {
 /** How much the update's deadline grows for each request after its first (the decision is one request per group). */
 export const WORKING_NOTE_DECISION_PER_REQUEST_MS = 5_000;
 
-type Outcome = "updated" | "unchanged" | "invalid" | "refused" | "failed" | "writer_failed" | "write_failed" | "skipped_backoff" | "skipped_queue" | "nothing_to_read";
+type Outcome = "updated" | "unchanged" | "invalid" | "refused" | "failed" | "writer_failed" | "write_failed" | "skipped_backoff" | "skipped_queue" | "skipped_classification" | "nothing_to_read";
 
 export class WorkingNoteMaintainer {
   readonly #deps: WorkingNoteDeps;
@@ -134,6 +141,11 @@ export class WorkingNoteMaintainer {
   enqueue(job: WorkingNoteJob): void {
     const settings = workingNoteSettings(job.config, this.#deps.paths?.());
     if (!settings.on || !settings.decisionModel || !settings.decision) return;
+    // Data classification: a conversation the decision model, the writer or memory isn't cleared for is never sent.
+    if (job.classification?.skip) {
+      this.#record(job, "skipped_classification", { model: settings.decisionModel, reason: job.classification.skip });
+      return;
+    }
     // In a pause nothing is queued, and the pause is recorded once, not on every turn.
     if (this.#now() < this.#pausedUntil) {
       this.#recordSkip(job, settings.decisionModel);
@@ -155,7 +167,9 @@ export class WorkingNoteMaintainer {
         const config = this.#deps.liveConfig ? this.#deps.liveConfig() : job.config;
         const live = workingNoteSettings(config, this.#deps.paths?.());
         if (!live.on || !live.decisionModel || !live.decision) return;
-        await this.#update({ ...job, config }, live.decision, live.writerModel);
+        // The writer's call runs in the conversation's classification scope (not the turn's own, which has closed).
+        const scope = job.classification?.scope;
+        await (scope ? withClassificationScope(scope, () => this.#update({ ...job, config }, live.decision!, live.writerModel)) : this.#update({ ...job, config }, live.decision, live.writerModel));
       })
       .catch((error: unknown) => {
         console.warn(`[mindstone] the working note update failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -190,6 +204,8 @@ export class WorkingNoteMaintainer {
       ? `Working note updated: ${ops?.added?.length ?? 0} added, ${ops?.closed?.length ?? 0} closed.`
       : outcome === "refused"
         ? "Working note: the decision model is refused, so the note's background updates stay off until it is fixed (see doctor)."
+        : outcome === "skipped_classification"
+          ? `Working note: skipped by data classification (${String(detail.reason ?? "not cleared")}); nothing was sent.`
         : `Working note: ${outcome.replace(/_/g, " ")}.`;
     // Every decision that ran says plainly that its bands are not calibrated.
     const dropped = ops?.noWriterDropped ? ` ${ops.noWriterDropped} add(s) dropped: no chat model is known to write them.` : "";

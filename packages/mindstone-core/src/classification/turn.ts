@@ -1,7 +1,8 @@
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import type { TranscriptEntry } from "../transcript/types.js";
 import { appendClassificationEvent, type ClassificationEvent } from "./events.js";
-import { levelRank, maxLevel } from "./levels.js";
+import { levelName, levelRank, maxLevel } from "./levels.js";
+import type { ClassificationCallScope } from "./scope.js";
 import { destinationClearance } from "./policy.js";
 import {
   buildTurnLedger,
@@ -246,4 +247,34 @@ export function classificationModelCheck(input: {
       throw new ClassificationModelCheckError(level, model);
     }
   };
+}
+
+/**
+ * A background job that reads a classified turn (memory learning, the working note: §3.4 M8, M11):
+ * skipped when the turn's level is above `memory.maxLevel` (memory doesn't take it) or above what a
+ * model the job would call is cleared for (the decision model, the writer); otherwise the scope its
+ * model calls run in. Off, neither: the job runs as before.
+ */
+export function backgroundClassification(input: {
+  classified?: TurnClassification;
+  models: readonly (string | undefined)[];
+  purpose: string;
+  sessionKey: string;
+  memoryCap: boolean;
+}): { skip?: string; scope?: ClassificationCallScope } {
+  const { classified } = input;
+  if (!classified) return {};
+  const policy = classified.loaded.policy;
+  const level = maxLevel(policy.order, [classified.fullLedger.level, classified.ledger.level], policy.defaultLevel);
+  const name = levelName(policy.order, level);
+  if (input.memoryCap && levelRank(policy.order, level) > levelRank(policy.order, policy.memoryMaxLevel)) {
+    return { skip: `the turn holds ${name} data, above what memory keeps (${levelName(policy.order, policy.memoryMaxLevel)}, classification.memory.maxLevel)` };
+  }
+  for (const model of input.models) {
+    if (!model) continue;
+    if (levelRank(policy.order, level) > levelRank(policy.order, destinationClearance(policy, { kind: "model", id: model }).level)) {
+      return { skip: `${model} isn't cleared for ${name} data` };
+    }
+  }
+  return { scope: { loaded: classified.loaded, level: () => level, reasons: [...classified.ledger.reasons], purpose: input.purpose, sessionKey: input.sessionKey } };
 }
