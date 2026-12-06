@@ -51,6 +51,8 @@ function mappedIPv4(address) {
 
 /** Whether an address is one the proxy never connects to. */
 export function addressBlocked(address) {
+  // A scoped address (fe80::1%eth0, ::ffff:127.0.0.1%1) is local by nature; a DNS answer never has one.
+  if (typeof address !== "string" || address.includes("%")) return true;
   const family = isIP(address);
   if (family === 4) return BLOCKED_V4.check(address, "ipv4");
   if (family === 6) {

@@ -46,6 +46,8 @@ export const WEB_FETCH_MAX_CHARS = 40_000;
 /** At most this many redirects are followed. */
 export const WEB_FETCH_MAX_REDIRECTS = 5;
 const WEB_TIMEOUT_MS = 15_000;
+/** The whole of one fetch, every redirect included. */
+export const WEB_FETCH_TOTAL_MS = 30_000;
 const USER_AGENT = "MindStone-Agent web_fetch (+https://github.com/MindStone-Agent/MindStone-Agent)";
 
 type Guard = {
@@ -83,9 +85,14 @@ export async function guardedFetch(rawUrl: string, options: {
    * local stub server), so the smoke can follow a real request after the guard judged the real one.
    */
   connectTo?: (checkedAddress: string, host: string) => string | { address: string; port: number };
+  /** Tests only, never reachable from config: a shorter deadline than WEB_FETCH_TOTAL_MS. */
+  totalMs?: number;
 }): Promise<WebFetchResult> {
   const guard = await egressGuard();
   const allow = options.fetchAllow ? guard.parseAllowList(options.fetchAllow) : null;
+  // The whole fetch, every hop, within one deadline: a site that drips a byte now and then can't hold it open.
+  const deadline = AbortSignal.timeout(options.totalMs ?? WEB_FETCH_TOTAL_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const resolve = options.resolve ?? guard.resolveAddresses;
   let current = rawUrl;
   for (let hop = 0; hop <= WEB_FETCH_MAX_REDIRECTS; hop += 1) {
@@ -111,7 +118,7 @@ export async function guardedFetch(rawUrl: string, options: {
     const picked = guard.judgeAddresses(target.host, addresses);
     if ("refused" in picked) throw new WebFetchRefused(hop ? `a redirect was refused: ${picked.refused}` : picked.refused);
     const to = options.connectTo ? options.connectTo(picked.address, target.host) : picked.address;
-    const response = await requestPinned(url, typeof to === "string" ? to : to.address, options.signal, options.maxBytes ?? WEB_FETCH_MAX_BYTES, typeof to === "string" ? undefined : to.port);
+    const response = await requestPinned(url, typeof to === "string" ? to : to.address, signal, options.maxBytes ?? WEB_FETCH_MAX_BYTES, typeof to === "string" ? undefined : to.port);
     if (response.status >= 300 && response.status < 400 && response.location) {
       current = new URL(response.location, url).href;
       continue;
@@ -164,30 +171,93 @@ function requestPinned(url: URL, address: string, signal: AbortSignal | undefine
         const location = res.headers.location;
         resolvePromise({ status: res.statusCode ?? 0, contentType: String(res.headers["content-type"] ?? ""), ...(typeof location === "string" ? { location } : {}), body: Buffer.concat(chunks), truncated });
       };
-      res.on("end", finish);
-      res.on("close", finish);
-      res.on("error", (error) => (done ? undefined : reject(error)));
+      // A page that ends, or that we cut at the cap, is the page; a connection that closes before either
+      // (the deadline, the site hanging up) is a failure, never a shorter page passed off as whole.
+      let ended = false;
+      res.on("end", () => {
+        ended = true;
+        finish();
+      });
+      res.on("close", () => {
+        if (ended || truncated) return finish();
+        if (done) return;
+        done = true;
+        reject(new Error(signal?.aborted ? "the page took too long to read" : "the site closed the connection before the page ended"));
+      });
+      res.on("error", (error) => {
+        if (done) return;
+        done = true;
+        reject(signal?.aborted ? new Error("the page took too long to read") : error);
+      });
     });
     req.on("timeout", () => req.destroy(new Error("the site took too long to answer")));
-    req.on("error", reject);
+    req.on("error", (error) => reject(signal?.aborted ? new Error("the page took too long to read") : error));
     req.end();
   });
 }
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", mdash: "—", ndash: "–", hellip: "…", copy: "©", reg: "®", trade: "™", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“" };
 
-/** A page's readable text: scripts, styles and markup gone, blocks on their own lines, entities decoded. */
+/** Elements whose content isn't text to read: skipped to their closing tag (or the end, if it never comes). */
+const SKIPPED_ELEMENTS = new Set(["script", "style", "noscript", "svg", "template", "head", "iframe", "canvas", "title"]);
+/** Elements that start a new line. */
+const BLOCK_ELEMENTS = new Set(["br", "hr", "p", "div", "section", "article", "header", "footer", "main", "nav", "aside", "li", "ul", "ol", "tr", "table", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "dd", "dt", "dl", "figure", "figcaption"]);
+
+/** ASCII lower case, the same length as the text (String#toLowerCase can change the length). */
+function asciiLower(text: string): string {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/**
+ * A page's readable text: scripts, styles and markup gone, blocks on their own lines, entities decoded.
+ * One pass, in time linear in the page (a page is the web's to write: an unclosed comment or tag must
+ * not cost more than reading it once); a tag, comment or skipped element that never closes ends the text.
+ */
 export function htmlToText(html: string): { title: string; text: string } {
-  const title = decodeEntities((/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? "").replace(/\s+/g, " ").trim());
-  const body = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|svg|template|head|iframe|canvas)\b[\s\S]*?<\/\1\s*>/gi, " ")
-    .replace(/<(br|hr)\b[^>]*>/gi, "\n")
-    .replace(/<\/?(p|div|section|article|header|footer|main|nav|aside|li|ul|ol|tr|table|h[1-6]|pre|blockquote|dd|dt|dl|figure|figcaption)\b[^>]*>/gi, "\n")
-    .replace(/<[^>]*>/g, " ");
-  const text = decodeEntities(body)
+  const lower = asciiLower(html);
+  let title = "";
+  const titleOpen = lower.indexOf("<title");
+  if (titleOpen >= 0) {
+    const start = lower.indexOf(">", titleOpen);
+    const end = start >= 0 ? lower.indexOf("</title", start) : -1;
+    if (start >= 0 && end >= 0) title = decodeEntities(html.slice(start + 1, end)).replace(/\s+/g, " ").trim();
+  }
+  const parts: string[] = [];
+  let i = 0;
+  const n = html.length;
+  while (i < n) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) {
+      parts.push(html.slice(i));
+      break;
+    }
+    if (lt > i) parts.push(html.slice(i, lt));
+    if (html.startsWith("<!--", lt)) {
+      const close = html.indexOf("-->", lt + 4);
+      parts.push(" ");
+      if (close < 0) break;
+      i = close + 3;
+      continue;
+    }
+    const gt = html.indexOf(">", lt + 1);
+    if (gt < 0) break;
+    const name = /^\/?([a-z][a-z0-9]*)/.exec(lower.slice(lt + 1, Math.min(gt, lt + 40)))?.[1] ?? "";
+    const closing = lower[lt + 1] === "/";
+    if (!closing && SKIPPED_ELEMENTS.has(name)) {
+      const end = lower.indexOf(`</${name}`, gt + 1);
+      if (end < 0) break;
+      const after = html.indexOf(">", end);
+      parts.push(" ");
+      if (after < 0) break;
+      i = after + 1;
+      continue;
+    }
+    parts.push(BLOCK_ELEMENTS.has(name) ? "\n" : " ");
+    i = gt + 1;
+  }
+  const text = decodeEntities(parts.join(""))
     .split("\n")
-    .map((line) => line.replace(/[ \t\f\v\r ]+/g, " ").trim())
+    .map((line) => line.replace(/[ \t\f\v\r\u00a0]+/g, " ").trim())
     .filter((line, index, lines) => line !== "" || (index > 0 && lines[index - 1] !== ""))
     .join("\n")
     .trim();
@@ -195,7 +265,7 @@ export function htmlToText(html: string): { title: string; text: string } {
 }
 
 function decodeEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name: string) => {
+  return text.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{1,10});/gi, (whole, name: string) => {
     if (name[0] === "#") {
       const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : " ";
@@ -261,6 +331,8 @@ export type WebToolsInput = {
   readSecret: (name: string) => { value: string } | { error: string };
   /** For tests: the DNS resolver web_fetch uses. */
   resolve?: (name: string) => Promise<string[]>;
+  /** A delegated child's turn: with classification on, it gets no web tools (its level doesn't carry the parent's yet). */
+  delegateChild?: boolean;
   /** For tests only (never set by the gateway): see guardedFetch's connectTo. */
   connectTo?: (checkedAddress: string, host: string) => string | { address: string; port: number };
 };
@@ -290,6 +362,9 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
   if (!settings.enabled || input.config?.routing?.mode !== "pi-session" || input.config?.routing?.pi?.noExtensions) return [];
   if (!settings.audiences.includes(input.audience) || input.scope !== undefined) return [];
   const policy = input.classified?.loaded.policy;
+  // A delegated child's level is its task's alone until the parent's level carries over (classification
+  // PR 7): a Confidential parent could otherwise hand the content to a child that sends it to the web.
+  if (policy && input.delegateChild) return [];
   const ceiling = policy ? ceilingOf(policy, settings.maxLevel) : undefined;
   if (policy && input.classified && levelRank(policy.order, liveLevel(input.classified, input.sessionKey)) > levelRank(policy.order, ceiling!)) return [];
 
@@ -381,7 +456,9 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
       const type = page.contentType.split(";")[0]!.trim().toLowerCase();
       const isHtml = type === "text/html" || type === "application/xhtml+xml";
       if (!isHtml && !type.startsWith("text/") && type !== "application/json" && type !== "") {
-        return result(`Not read: ${page.url} is ${type}, not a text page.`, { error: "not_text", status: page.status });
+        // The type is the site's to write: named only when it is a plain type/subtype.
+        const named = /^[a-z0-9][a-z0-9.+-]{0,40}\/[a-z0-9][a-z0-9.+-]{0,60}$/.test(type) ? type : "not a type that can be read";
+        return result(`Not read: ${seenOutsideText(url, 2000)} is ${named}, not a text page.`, { error: "not_text", status: page.status });
       }
       const raw = page.body.toString("utf8");
       const { title, text: pageText } = isHtml ? htmlToText(raw) : { title: "", text: raw };
@@ -392,8 +469,10 @@ export function webToolsForTurn(input: WebToolsInput): Array<{ name: string; lab
         ...(page.truncated ? [`(only the first ${WEB_FETCH_MAX_BYTES} bytes of the page were read)`] : []),
         ...(cut ? [`(the page's text had ${pageText.length} characters; only its first ${WEB_FETCH_MAX_CHARS} are shown)`] : []),
       ];
-      const head = `${page.status >= 400 ? `The site answered ${page.status}. ` : ""}${title ? `Title: ${seenOutsideText(title, 300)}\n` : ""}`;
-      return result(frameWebResult("web_fetch", page.url, `${head}${text}`, notes.join("\n") || undefined), { url: page.url, status: page.status, chars: Math.min(pageText.length, WEB_FETCH_MAX_CHARS) });
+      // The header names the URL the model asked for; where it landed (a redirect's choice), the status and the
+      // title are the web's: inside the frame, and masked like the text.
+      const head = masked(`URL: ${seenOutsideText(page.url, 2000)}\n${page.status >= 400 ? `The site answered ${page.status}.\n` : ""}${title ? `Title: ${seenOutsideText(title, 300)}\n` : ""}`);
+      return result(frameWebResult("web_fetch", seenOutsideText(url, 2000), `${head}${text}`, notes.join("\n") || undefined), { url: page.url, status: page.status, chars: Math.min(pageText.length, WEB_FETCH_MAX_CHARS) });
     },
   });
   return tools;

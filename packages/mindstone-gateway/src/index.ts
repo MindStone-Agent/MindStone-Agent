@@ -2818,6 +2818,7 @@ async function runConfiguredRouteUncounted(input: {
         sessionKey: input.sessionKey,
         surface: classificationSurface,
         runId: run.id,
+        delegateChild,
         readSecret: (name) => {
           // Read at call time with the same guards as a provider key: the config may have changed since.
           const paths = runtimePathsFromEnv();
