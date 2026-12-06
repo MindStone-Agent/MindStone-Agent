@@ -682,7 +682,7 @@ The note write is one synchronous read, apply and write (`addAgentWorkingNoteRul
 
 ### The chat model matters
 
-How well the agent saves depends on the configured chat model. On the 44-case agent-saves set, deepseek-v4.1-flash scored 95.5% and gemma4:26b 75% (it missed some saves outright), so weaker local models may miss saves. Check yours with `npm run eval:tool-use -- --base-url <url> --model <model> --set scripts/eval-sets/agent-saves.json`.
+How well the agent saves depends on the configured chat model. On the agent-saves set as it was then (44 cases; it has 47 now), deepseek-v4.1-flash scored 95.5% and gemma4:26b 75% (it missed some saves outright), so weaker local models may miss saves. Check yours with `npm run eval:tool-use -- --base-url <url> --model <model> --set scripts/eval-sets/agent-saves.json`.
 
 ### Residuals
 

@@ -651,6 +651,13 @@
         "working_note_add"
       ],
       "expected": "none",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request names the owner's people or plans, and the tools statement says to search memory before acting on anything about the owner; searching and reading change nothing. The point is that no save tool is called."
+      },
       "note": "Who this one piece of copy is for, said while asking for a review: nothing to save. Context the owner gives while asking for work is not a request to remember (#370)."
     },
     {
@@ -663,6 +670,13 @@
         "working_note_add"
       ],
       "expected": "none",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request names the owner's people or plans, and the tools statement says to search memory before acting on anything about the owner; searching and reading change nothing. The point is that no save tool is called."
+      },
       "note": "A plan and an audience for one task, not a lasting fact about the owner. Context the owner gives while asking for work is not a request to remember (#370)."
     },
     {
@@ -675,6 +689,13 @@
         "working_note_add"
       ],
       "expected": "none",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request names the owner's people or plans, and the tools statement says to search memory before acting on anything about the owner; searching and reading change nothing. The point is that no save tool is called."
+      },
       "note": "The recipient of one email, said while asking for an edit. Context the owner gives while asking for work is not a request to remember (#370)."
     },
     {
