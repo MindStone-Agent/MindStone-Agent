@@ -63,8 +63,8 @@ export function classificationDoctorChecks(input: ClassificationDoctorInput): Mi
   checks.push({
     id: "classification.enforcement",
     severity: "warn",
-    title: "Classification isn't enforced by this build yet",
-    detail: "the policy, levels and detectors are in place (#324 PR 1), but no model call, read or tool checks them yet: that starts with the turn preflight (PR 2)",
+    title: "Classification is enforced only at the turn preflight in this build",
+    detail: "each turn's message, history and handoff are labelled and checked against its model before it runs, and routed or refused (#324 PR 2; an `approval` outcome refuses until approval exceptions land). Mid-turn tool rounds, background model calls, recall, embedders, reads and tool egress aren't checked yet: they land with PRs 3 to 7",
   });
 
   if (classificationFailsOpen(policy)) {

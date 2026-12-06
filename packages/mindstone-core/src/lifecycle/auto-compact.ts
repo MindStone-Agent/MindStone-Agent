@@ -12,6 +12,11 @@ export type AutoCompactHandoffInput = {
   source?: TranscriptSource;
   runId?: string;
   timestamp?: string;
+  /**
+   * The session's classification level when classification is on (#324 PR 2): recorded in the
+   * handoff so a replay counts it as required content. Absent, the handoff is written as before.
+   */
+  classificationLevel?: string;
 };
 
 export type AutoCompactHandoffResult = {
@@ -53,7 +58,7 @@ function formatEntry(entry: TranscriptEntry): string {
 }
 
 function renderHandoff(input: AutoCompactHandoffInput, recentEntries: TranscriptEntry[], timestamp: string): string {
-  return `# MindStone-Agent Auto-Compact Handoff\n\nGenerated: ${timestamp}\n\n## Trigger\n\n- Event: ${input.event.event}\n- Action: ${input.event.action}\n- Session: ${input.sessionKey}\n- Agent: ${input.agentId}\n- Run: ${input.runId ?? "n/a"}\n- Source: ${input.source ? JSON.stringify(input.source) : "n/a"}\n\n## Prompt window\n\n- Tokens: ${input.event.tokens}\n- Context window tokens: ${input.event.contextWindowTokens}\n- Utilization: ${input.event.utilizationPercent.toFixed(1)}%\n- Warning threshold: ${input.event.checkpointWarningPercent}%\n- Compact target: ${input.event.compactTargetPercent}%\n- Keep recent tokens: ${input.event.keepRecentTokens}\n- Reserve tokens: ${input.event.reserveTokens}\n- Emergency auto handoff: ${input.event.emergencyAutoHandoff ? "true" : "false"}\n\n## Continuity instructions\n\n- Treat this as an emergency local handoff generated because auto-compact reached the required threshold.\n- Preserve the full transcript as the source of truth. This handoff is a compact survival artifact, not a replacement for transcript memory.\n- Resume from the recent transcript tail below, then use memory/vector recall for older context as needed.\n- Do not claim substrate compaction was performed merely because this file exists.\n\n## Recent transcript tail\n\n${recentEntries.map(formatEntry).join("\n\n---\n\n")}\n`;
+  return `# MindStone-Agent Auto-Compact Handoff\n\nGenerated: ${timestamp}\n\n## Trigger\n\n- Event: ${input.event.event}\n- Action: ${input.event.action}\n- Session: ${input.sessionKey}\n${input.classificationLevel ? `- Classification: ${input.classificationLevel}\n` : ""}- Agent: ${input.agentId}\n- Run: ${input.runId ?? "n/a"}\n- Source: ${input.source ? JSON.stringify(input.source) : "n/a"}\n\n## Prompt window\n\n- Tokens: ${input.event.tokens}\n- Context window tokens: ${input.event.contextWindowTokens}\n- Utilization: ${input.event.utilizationPercent.toFixed(1)}%\n- Warning threshold: ${input.event.checkpointWarningPercent}%\n- Compact target: ${input.event.compactTargetPercent}%\n- Keep recent tokens: ${input.event.keepRecentTokens}\n- Reserve tokens: ${input.event.reserveTokens}\n- Emergency auto handoff: ${input.event.emergencyAutoHandoff ? "true" : "false"}\n\n## Continuity instructions\n\n- Treat this as an emergency local handoff generated because auto-compact reached the required threshold.\n- Preserve the full transcript as the source of truth. This handoff is a compact survival artifact, not a replacement for transcript memory.\n- Resume from the recent transcript tail below, then use memory/vector recall for older context as needed.\n- Do not claim substrate compaction was performed merely because this file exists.\n\n## Recent transcript tail\n\n${recentEntries.map(formatEntry).join("\n\n---\n\n")}\n`;
 }
 
 export function writeAutoCompactHandoff(

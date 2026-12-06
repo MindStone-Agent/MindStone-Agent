@@ -856,7 +856,21 @@ export type PiSessionRewindRequest = {
   userEntryIds?: string[];
   onRewound?: (droppedUserTurns: number) => void;
   onTurnInSession?: () => void;
+  /**
+   * Data classification (#324 PR 2): the turn was cleared for its model only on the conversation as
+   * it is once these messages are taken back. If the session doesn't move, nothing is sent
+   * (PiSessionRewindRequiredError) rather than asking on top of what the model isn't cleared for.
+   */
+  mustRewind?: boolean;
 };
+
+/** A rewind the turn's classification decision depended on did not happen: the turn was not sent (#324 PR 2). */
+export class PiSessionRewindRequiredError extends Error {
+  constructor() {
+    super("the conversation could not be taken back to before the edited message, so the turn was not sent");
+    this.name = "PiSessionRewindRequiredError";
+  }
+}
 
 /** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
 export function piSessionUserTextHash(text: string): string {
@@ -1508,6 +1522,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // Turns the client took back (a regenerated reply, an edited message) are left behind first,
       // on the session as it is on disk, before the resume cap shortens what is loaded.
       const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
+      // Nothing has been read or sent yet: a rewind the classification decision needed, and didn't get, ends the turn here.
+      if ((request.metadata?.[PI_SESSION_REWIND_METADATA_KEY] as { mustRewind?: unknown } | undefined)?.mustRewind === true && !rewind.rewound) throw new PiSessionRewindRequiredError();
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });

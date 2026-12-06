@@ -12,7 +12,16 @@ import {
 } from "../memory/index.js";
 import { createKnowledgebaseRecallProvider, knowledgebasesDirFromConfig, unknownKnowledgebaseIds } from "../knowledgebase/index.js";
 import { providerDiagnosticsFromChatResult, type MindStoneModelInfo, type MindStoneModelProvider } from "../provider/index.js";
-import { readCurrentHandoff } from "../lifecycle/index.js";
+import { handoffSessionKey, readCurrentHandoff } from "../lifecycle/index.js";
+import {
+  classificationNoticeText,
+  classificationPolicyFor,
+  classificationResponseField,
+  classifyTurn,
+  labelEntry,
+  noticeSurfaceOf,
+  recordTurnClassification,
+} from "../classification/index.js";
 import { runMindStoneRoute } from "../routing/run.js";
 import {
   loadRoutePersonaContextById,
@@ -122,6 +131,11 @@ export type MindStoneChatTurnResult = {
     eventCount: number;
     persistedEventCount: number;
   };
+  /**
+   * Data classification's decision for the turn (#324 PR 2), only when classification is on. On a
+   * refusal no model was asked, and `assistantEntry` is the gateway-written refusal event.
+   */
+  classification?: ReturnType<typeof classificationResponseField>;
 };
 
 function numberFromMetadata(metadata: Record<string, unknown> | undefined, key: string): number | undefined {
@@ -445,6 +459,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   if (!message) throw new Error("chat message is required");
 
   const runId = `run_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+  // Data classification (#324): one policy for this loaded config. Off, nothing below changes.
+  const classification = classificationPolicyFor(input.config);
+  // A writer outside the gateway labels at `hostLevel`, raised by detectors (§2.3).
+  const userLabel = labelEntry(classification.policy, { text: message, floor: classification.policy.hostLevel });
   const userEntry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
@@ -458,6 +476,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       ...(input.scope ? { scope: input.scope } : {}),
       ...input.metadata,
     },
+    ...(userLabel ? { classification: userLabel } : {}),
   });
 
   const entries = readTranscriptEntries(input.sessionKey);
@@ -472,7 +491,11 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : undefined;
   const currentHandoff = readCurrentHandoff();
-  const handoffReplay = ownerContext && currentHandoff && !hasReplayedHandoff(entries, currentHandoff.sha256)
+  // With classification on, a handoff is replayed only into the session that wrote it, as the gateway
+  // does (#38): another session's tail could hold data this turn's model isn't cleared for (§2.3).
+  const handoffReplay = ownerContext && currentHandoff
+    && (!classification.enabled || handoffSessionKey(currentHandoff.text) === input.sessionKey)
+    && !hasReplayedHandoff(entries, currentHandoff.sha256)
     ? {
         path: currentHandoff.path,
         sha256: currentHandoff.sha256,
@@ -481,6 +504,62 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         tokenEstimate: currentHandoff.tokenEstimate,
       }
     : undefined;
+
+  // Preflight (§3.2, §3.5): the same ledger and decision as the gateway's route. A refusal asks no
+  // model; a route runs this turn on the cleared model and leaves the agent's setting alone.
+  const historyMode = input.runner?.id === "pi-session" || input.provider.id === "pi-session" ? "session" : "transcript";
+  const classified = await classifyTurn({
+    loaded: classification,
+    sessionKey: input.sessionKey,
+    history: historyMode,
+    entries,
+    handoffText: handoffReplay?.text,
+    model: input.model.id,
+    actor: { audience: ownerContext ? "owner" : "tenant", agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: false },
+    purpose: "chat_reply",
+  });
+  const noticeSurface = noticeSurfaceOf(input.source?.substrate ?? "mindstone-chat");
+  if (classified) {
+    if (classified.outcome.outcome === "refuse") {
+      recordTurnClassification({ classified, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+      const refusal = appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: classificationNoticeText(classification.policy, classified.outcome, noticeSurface),
+        source: input.source,
+        runId,
+        metadata: { event: "classification_decision", ...classificationResponseField(classified.outcome), why: classified.outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
+        classification: { level: classified.outcome.level, by: "inherited", ...(classified.outcome.reasons.length ? { reasons: [...classified.outcome.reasons] } : {}) },
+      });
+      const now = new Date().toISOString();
+      const window = planMindStonePromptWindow({ entries, model: input.model, config: input.config, reservedTokens: reservedPromptTokens(input.metadata) });
+      return {
+        ok: true,
+        runId,
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        provider: input.provider.id,
+        model: input.model.id,
+        userEntry,
+        assistantEntry: refusal,
+        events: [refusal],
+        promptWindow: {
+          mode: window.policy.mode,
+          pruned: window.pruned,
+          tokensBefore: window.tokensBefore,
+          tokensAfter: window.tokensAfter,
+          promptEntries: window.promptEntries.length,
+          prunedEntries: window.prunedEntries.length,
+        },
+        runner: { id: "classification", mode: "refused", startedAt: now, completedAt: now, durationMs: 0, runId, surface: input.source?.substrate ?? "mindstone-chat" },
+        classification: classificationResponseField(classified.outcome),
+      };
+    }
+    // The level is recorded before the model is asked: a turn that fails half-way may still be in the session.
+    recordTurnClassification({ classified, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+  }
+  const turnModel: MindStoneModelInfo = classified?.outcome.outcome === "route" ? { ...input.model, id: classified.outcome.model } : input.model;
 
   const workflowOutcome = runMindStoneWorkflow({
     config: input.config,
@@ -536,7 +615,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       agentId: input.agentId,
       sessionKey: input.sessionKey,
       entries,
-      model: input.model,
+      model: turnModel,
       provider: input.provider,
       identityContext: ((context) => (ownerContext || !context ? context : { ...context, userMarkdown: undefined, userPath: undefined }))(
         loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
@@ -758,18 +837,20 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   });
   events.push(...extracted.events);
 
+  const routeNotice = classified ? classificationNoticeText(classification.policy, classified.outcome, noticeSurface) : undefined;
   const assistantEntry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     role: "assistant",
-    text: extracted.text,
+    // The route note is the runtime's, after the reply, like the approvals note (§4.3).
+    text: routeNotice ? (extracted.text ? `${extracted.text}\n\n${routeNotice}` : routeNotice) : extracted.text,
     content: extracted.content,
     source: input.source,
     runId,
     metadata: {
       event: "assistant_response",
       provider: input.provider.id,
-      model: input.model.id,
+      model: turnModel.id,
       usage: route.result.usage,
       runner: route.runner,
       providerDiagnostics: providerDiagnosticsFromChatResult(route.result),
@@ -788,6 +869,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         : {}),
       ...(input.scope ? { scope: input.scope } : {}),
     },
+    // A reply written from the turn's context is at the turn's level (§2.3), with the model it ran on.
+    ...(classified
+      ? { classification: { level: classified.ledger.level, by: "inherited" as const, ...(classified.ledger.reasons.length ? { reasons: [...classified.ledger.reasons] } : {}), model: turnModel.id, ...(classified.outcome.outcome === "route" ? { requestedModel: classified.outcome.requestedModel } : {}) } }
+      : {}),
   });
 
   return {
@@ -796,7 +881,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     provider: input.provider.id,
-    model: input.model.id,
+    model: turnModel.id,
     userEntry,
     assistantEntry,
     events,
@@ -832,6 +917,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         }
       : undefined,
     runner: route.runner,
+    ...(classified ? { classification: classificationResponseField(classified.outcome) } : {}),
     runnerStream: streamOptions.persistTranscriptEvents
       ? {
           eventCount: streamEvents.length,

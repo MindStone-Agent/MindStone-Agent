@@ -38,7 +38,7 @@ import { WorkingNoteMaintainer } from "./working-note.js";
 import { workingNoteRewindChange } from "./working-note-rewind.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
-import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { checkForUpdates, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
@@ -50,6 +50,21 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
+import {
+  classificationNoticeText,
+  classificationPolicyFor,
+  classificationResponseField,
+  classifyTurn,
+  labelEntry,
+  levelName,
+  lowerConversationLevelForRewind,
+  noticeSurfaceOf,
+  recordTurnClassification,
+  rotatedSessionKey,
+  type PreflightOutcome,
+  type TurnClassification,
+} from "@mindstone-agent/core";
+import { pickedLevel, resetClassificationSession, rewindHashes, routeTargetFits, withoutClientClassification } from "./classification-gate.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
@@ -191,6 +206,7 @@ import {
   runMindStoneWorkflow,
   resolveAgentModelId,
   appendTranscriptEntry,
+  handoffSessionKey as coreHandoffSessionKey,
   buildPromptWindow,
   createSqliteMemoryRecallProvider,
   selectMemoryRecallProvider,
@@ -459,7 +475,9 @@ export type ReplyStreamEvent =
   | { type: "text"; text: string }
   | { type: "break"; failed: boolean }
   /** The agent started running a tool, or the tool finished (`failed`: it ended in an error). */
-  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean; label?: string };
+  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean; label?: string }
+  /** A gateway line about the turn, said before the reply starts (a classification route, #324 PR 2). Not part of the reply. */
+  | { type: "status"; text: string };
 
 /**
  * The line a client is shown when the model calls a tool. It says what is
@@ -663,6 +681,8 @@ async function runDelegateChild(input: {
 }): Promise<DelegateChildOutcome> {
   const { parent } = input;
   const childSessionKey = delegateChildSessionKey(parent.sessionKey, input.agentId);
+  // The task is written by the parent model: labelled like any message (the parent's floor is PR 7's).
+  const taskLabel = labelEntry(classificationPolicyFor(parent.config).policy, { text: input.task });
   appendTranscriptEntry({
     sessionKey: childSessionKey,
     agentId: input.agentId,
@@ -671,6 +691,7 @@ async function runDelegateChild(input: {
     // The asking turn's source, so persona rules read the child as they read its parent.
     source: parent.source ?? gatewayTranscriptSource({ substrate: "delegate", channel: "delegate", chatType: "internal", senderId: parent.agentId }),
     metadata: { delegatedBy: parent.agentId, parentRunId: parent.runId, ownerTurn: parent.audience === "owner", ...(parent.scope ? { scope: parent.scope } : {}) },
+    ...(taskLabel ? { classification: taskLabel } : {}),
   });
   let childRunId: string | undefined;
   const abort = (): void => {
@@ -699,9 +720,14 @@ async function runDelegateChild(input: {
         if (input.signal.aborted) runManager.abort(id);
       },
     }));
-    const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown };
+    const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown; classification?: { outcome?: unknown; level?: unknown } };
     const text = typeof body.entry?.text === "string" ? body.entry.text : "";
     if (!routed.routed) outcome = { ok: false, reason: "no model route is set up" };
+    // Refused by data classification: the entry is the gateway's notice, never the child's answer (§5.5).
+    else if (classificationRefused(routed.body)) {
+      const policy = classificationPolicyFor(parent.config).policy;
+      outcome = { ok: false, reason: `its model isn't cleared for ${levelName(policy.order, typeof body.classification?.level === "string" ? body.classification.level : policy.order.top)} data` };
+    }
     // A child whose model finished and wrote nothing is a failed turn since #302 (reason no_text): said plainly.
     else if (routed.status !== 200 && modelReturnedNoText(routed.body)) outcome = { ok: false, reason: "it gave no answer" };
     else if (routed.status !== 200) outcome = { ok: false, reason: parent.audience === "owner" ? `its turn failed${modelCallFailed(routed.body) ? ` (${routingFailureMessage(routed.body, "owner").slice(0, 300)})` : ""}` : "its turn failed" };
@@ -1192,6 +1218,8 @@ async function appendAutoCompactTranscriptEvent(input: {
   runner?: AgentRunner;
   model?: MindStoneModelInfo;
   signal?: AbortSignal;
+  /** The session's classification level, recorded in the handoff when classification is on (#324 PR 2). */
+  classificationLevel?: string;
 }): Promise<TranscriptEntry> {
   const metadata: Record<string, unknown> = { ...input.event };
   let text = input.event.event === "auto_compact_required"
@@ -1207,6 +1235,7 @@ async function appendAutoCompactTranscriptEvent(input: {
         entries: input.entries,
         source: input.source,
         runId: input.runId,
+        ...(input.classificationLevel ? { classificationLevel: input.classificationLevel } : {}),
       });
       const compaction = resolveRoutingMode(input.config) === "pi-session" && input.runner?.compact && input.model
         ? await input.runner.compact({
@@ -1899,7 +1928,7 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const forwarded = forwardedUser(req);
   const roleHeaderSent = req.headers["x-mindstone-user-role"] !== undefined;
   const audience: RouteAudience = requestAudience(req);
-  const requestMetadata = requestBodyMetadata(input.metadata) ?? {};
+  const requestMetadata = withoutClientClassification(requestBodyMetadata(input.metadata), classificationPolicyFor(config).enabled) ?? {};
   const metadata0 = audience === "owner"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
@@ -2074,9 +2103,9 @@ export function consoleConversationSessionKey(userId: string, conversationId: st
   return ["agent", "console", "console", user, part(conversationId)].join(":");
 }
 
-/** The session a handoff was written from (its "- Session: …" line), if any. */
+/** The session a handoff was written from (its "- Session: …" line), if any (core's, #324 PR 2: CLI chat checks it too). */
 export function handoffSessionKey(text: string): string | undefined {
-  return /^- Session: (.+)$/m.exec(text)?.[1]?.trim();
+  return coreHandoffSessionKey(text);
 }
 
 /**
@@ -2365,6 +2394,48 @@ function releaseIdentityFormation(agentId: string): void {
 }
 
 /**
+ * A turn data classification refused at preflight (#324 PR 2, §3.2, §4.3): no model is asked and
+ * nothing reaches the Pi session. The gateway writes the reply itself: a transcript event (never an
+ * assistant entry, so no model reads its own refusal), returned as the turn's entry so every surface
+ * shows its text; and one leak-monitoring event.
+ */
+function refuseClassifiedTurn(params: {
+  input: { sessionKey: string; agentId: string; scope?: Record<string, string>; rotationBase?: string };
+  classified: TurnClassification;
+  outcome: Extract<PreflightOutcome, { outcome: "refuse" }>;
+  entries: TranscriptEntry[];
+  source: TranscriptEntry["source"];
+  provider: string;
+  surface: string;
+  runId?: string;
+}): { routed: true; status: number; body: unknown } {
+  const { input, classified, outcome } = params;
+  recordTurnClassification({ classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}) });
+  const field = classificationResponseField(outcome);
+  const entry = appendTranscriptEntry({
+    sessionKey: input.sessionKey,
+    agentId: input.agentId,
+    role: "event",
+    text: classificationNoticeText(classified.loaded.policy, outcome, noticeSurfaceOf(params.source?.substrate)),
+    source: params.source,
+    ...(params.runId ? { runId: params.runId } : {}),
+    metadata: { event: "classification_decision", ...field, why: outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
+    classification: { level: outcome.level, by: "inherited", ...(outcome.reasons.length ? { reasons: [...outcome.reasons] } : {}) },
+  });
+  return {
+    routed: true,
+    status: 200,
+    body: { ok: true, ...(params.runId ? { runId: params.runId } : {}), provider: params.provider, model: outcome.requestedModel, classification: field, entry },
+  };
+}
+
+/** True for a route result that data classification refused (the entry is the gateway's notice, not a reply). */
+function classificationRefused(body: unknown): boolean {
+  const field = (body as { classification?: { outcome?: unknown } } | undefined)?.classification;
+  return field?.outcome === "refuse";
+}
+
+/**
  * When each turn being answered now started: a background KB re-embed waits
  * while any runs (#156 review), unless it has run so long it may never end (#158).
  */
@@ -2443,6 +2514,11 @@ async function runConfiguredRouteUncounted(input: {
    * as they are. Set only by the gateway, for a child.
    */
   componentBounds?: MindStoneTurnComponents;
+  /**
+   * A connector conversation's session key before a classification level reset rotated it (#324 PR 2):
+   * recorded with the conversation's level, so a reset knows which conversation to move.
+   */
+  rotationBase?: string;
 }): Promise<{
   routed: boolean;
   status: number;
@@ -2451,7 +2527,7 @@ async function runConfiguredRouteUncounted(input: {
   const provider = resolveProvider(input.config);
   if (!provider) return { routed: false, status: 501, body: undefined };
 
-  const model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
+  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
   const entries = readTranscriptEntries(input.sessionKey);
   const currentHandoff = readCurrentHandoff();
   // The handoff is the verbatim tail of an owner session: never replayed into
@@ -2471,6 +2547,35 @@ async function runConfiguredRouteUncounted(input: {
       }
     : undefined;
   const source = [...entries].reverse().find((entry) => entry.source)?.source;
+
+  // Data classification preflight (#324 PR 2, §3.2): the turn's required content against the model it
+  // would run on, before anything is asked. Off (no `classification` block, or `enabled: false`), this
+  // is skipped and the turn runs exactly as before.
+  const classification = classificationPolicyFor(input.config);
+  const delegateChildTurn = isDelegateChildRun(input.metadata);
+  const rewindRequest = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
+  const classified: TurnClassification | undefined = await classifyTurn({
+    loaded: classification,
+    sessionKey: input.sessionKey,
+    history: resolveRoutingMode(input.config) === "pi-session" ? "session" : "transcript",
+    entries,
+    handoffText: handoffReplay?.text,
+    connectorContext: input.connectorContext,
+    model: model.id,
+    actor: { audience: input.audience, ...(currentUsageAttribution().userId ? { userId: currentUsageAttribution().userId } : {}), agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: delegateChildTurn },
+    purpose: "chat_reply",
+    fits: (candidate) => routeTargetFits({ config: input.config, model: candidate, entries, reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience) }),
+    rewind: resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined,
+  });
+  const classificationSurface = source?.substrate ?? "gateway";
+  if (classified?.outcome.outcome === "refuse") {
+    return refuseClassifiedTurn({ input, classified, outcome: classified.outcome, entries, source, provider: provider.id, surface: classificationSurface });
+  }
+  // A route runs this turn on the cleared model; the agent's model setting is left as it is (§3.2).
+  const requestedModelId = model.id;
+  if (classified?.outcome.outcome === "route") model = { ...model, id: classified.outcome.model };
+  const routeNotice = classified ? classificationNoticeText(classification.policy, classified.outcome, noticeSurfaceOf(source?.substrate)) : undefined;
+
   const run = runManager.start({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
@@ -2502,7 +2607,45 @@ async function runConfiguredRouteUncounted(input: {
     });
   }
 
+  // The rewind this turn carries, with classification's part added (§3.3): a rewind that settles drops
+  // the taken-back messages' raises; one the decision needed and didn't get stops the turn unsent.
+  let turnMetadata = input.metadata;
   try {
+    if (classified) {
+      const latestUser = [...entries].reverse().find((entry) => entry.role === "user");
+      // Recorded before the model is asked: a turn that fails part-way may already be in the session.
+      // A level that can't be recorded fails the turn (the catch below), so no turn goes out unrecorded.
+      recordTurnClassification({
+        classified,
+        entries,
+        sessionKey: input.sessionKey,
+        ...(latestUser?.text ? { userTextHash: piSessionUserTextHash(latestUser.text) } : {}),
+        runId: run.id,
+        surface: classificationSurface,
+        ...(source?.senderId ? { senderId: source.senderId } : {}),
+        ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}),
+      });
+      const hashes = resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined;
+      if (hashes && typeof rewindRequest === "object" && rewindRequest !== null) {
+        const asked = rewindRequest as PiSessionRewindRequest;
+        const wrapped: PiSessionRewindRequest = {
+          ...asked,
+          ...(classified.rewindRequired ? { mustRewind: true } : {}),
+          onRewound: (droppedUserTurns) => {
+            try {
+              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: run.id });
+            } catch (error) {
+              // Not lowered: the conversation stays at the higher level, which is safe.
+              console.warn(`[mindstone] the conversation's classification level was not lowered after a rewind: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            asked.onRewound?.(droppedUserTurns);
+          },
+        };
+        turnMetadata = { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: wrapped };
+      }
+      // A route is said before the reply starts, beside it, as a tool line is (§4.3).
+      if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
+    }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
     if ((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) {
@@ -2636,7 +2779,7 @@ async function runConfiguredRouteUncounted(input: {
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
         signal: run.abortController.signal,
         // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
-        metadata: turnTools.length > 0 ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : input.metadata,
+        metadata: turnTools.length > 0 ? { ...turnMetadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : turnMetadata,
         runContext: {
           runId: run.id,
           surface: source?.substrate ?? "gateway",
@@ -2739,6 +2882,7 @@ async function runConfiguredRouteUncounted(input: {
         runner,
         model,
         signal: run.abortController.signal,
+        ...(classified ? { classificationLevel: classified.ledger.level } : {}),
       });
     }
 
@@ -2867,14 +3011,21 @@ async function runConfiguredRouteUncounted(input: {
             : undefined,
         )
       : undefined;
+    // The route note is the gateway's own, after the reply, like the approvals note (§4.3). A delegated
+    // child's reply goes to its parent model, not to a person: no note there.
+    const replyNote = classified?.outcome.outcome === "route" && routeNotice && !delegateChild ? routeNotice : undefined;
     const assistantEntry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,
       role: "assistant",
-      text: proposalDiscipline.text,
+      text: replyNote ? (proposalDiscipline.text ? `${proposalDiscipline.text}\n\n${replyNote}` : replyNote) : proposalDiscipline.text,
       content: proposalDiscipline.content,
       source,
       runId: run.id,
+      // A reply written from the turn's context is at the turn's level, with the model it ran on (§2.3, §3.2).
+      ...(classified
+        ? { classification: { level: classified.ledger.level, by: "inherited" as const, ...(classified.ledger.reasons.length ? { reasons: [...classified.ledger.reasons] } : {}), model: model.id, ...(classified.outcome.outcome === "route" ? { requestedModel: requestedModelId } : {}) } }
+        : {}),
       metadata: {
         event: "assistant_response",
         // How many proposal blocks the reply carried: a connector tells a
@@ -2984,6 +3135,7 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
+        ...(classified ? { classification: classificationResponseField(classified.outcome) } : {}),
         ...(delegateChild && "dropped" in proposalDiscipline && proposalDiscipline.dropped ? { delegateProposalsDropped: true } : {}),
         // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
         identityContext: input.audience === "owner" ? route.identityContext : withoutHostPaths(route.identityContext),
@@ -3027,6 +3179,12 @@ async function runConfiguredRouteUncounted(input: {
     };
   } catch (error) {
     runManager.fail(run.id);
+    // The turn was cleared only on the conversation as an edit would leave it, and the session didn't
+    // move: nothing was sent, and the user is told as for any refusal (#324 PR 2, §3.3).
+    if (classified && error instanceof PiSessionRewindRequiredError) {
+      const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: requestedModelId, why: "uncleared", level: classified.fullLedger.level, reasons: classified.fullLedger.reasons, ruleId: classified.outcome.ruleId };
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+    }
     // A model that never answered (#147): the provider's words are kept with credentials masked, then cut.
     const modelFailed = error instanceof PiSessionModelCallFailedError;
     const text = modelFailed ? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
@@ -3091,6 +3249,8 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
+    // An injected entry is at `injectLevel`, raised by detectors (§2.3).
+    const injectedLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: labelMessage(params.label, message), floor: classificationPolicyFor(loadedConfig.config).policy.injectLevel });
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -3098,6 +3258,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       text: labelMessage(params.label, message),
       source,
       metadata: { source: "gateway-rpc", method: "chat.inject", threadId: stringParam(params.threadId) },
+      ...(injectedLabel ? { classification: injectedLabel } : {}),
     });
     return { status: 200, body: rpcSuccess(id, { ok: true, entry }) };
   }
@@ -3111,6 +3272,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
+    const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -3118,6 +3280,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       text: message,
       source,
       metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
+      ...(userLabel ? { classification: userLabel } : {}),
     });
     const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path });
     if (routed.routed) {
@@ -3914,6 +4077,31 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     appendAdminAudit(paths.dataDir, { userId, action: "refused", status, ...audit });
     sendJson(res, status, { ok: false, ...body });
   };
+
+  // Reset a connector conversation's classification level (#324 PR 2, §3.3): advanced settings, audited.
+  // The conversation moves to a fresh session, so its history isn't sent again; nothing is relabelled.
+  const classificationResetMatch = /^\/admin\/classification\/sessions\/([0-9a-f]{32})\/reset$/.exec(url.pathname);
+  if (req.method === "POST" && classificationResetMatch) {
+    const loaded = classificationPolicyFor(gateConfig.config);
+    if (!loaded.enabled) {
+      refuse(409, { error: "data classification is off", code: "classification_off" }, { reason: "classification_off", action: "classification_session_reset" });
+      return;
+    }
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "resetting a conversation's classification level needs the advanced-settings permission" }, { reason: "advanced", action: "classification_session_reset", conversation: classificationResetMatch[1] });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      const reset = resetClassificationSession(loaded.policy, classificationResetMatch[1]!);
+      if (!reset.ok) {
+        refuse(reset.status, { error: reset.error, code: reset.code }, { reason: reset.code, action: "classification_session_reset", conversation: classificationResetMatch[1] });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "classification_session_reset", conversation: reset.conversation, previousLevel: reset.previousLevel, generation: reset.generation });
+      sendJson(res, 200, { ok: true, conversation: reset.conversation, previousLevel: reset.previousLevel, generation: reset.generation });
+    });
+    return;
+  }
 
   if (req.method === "POST" && url.pathname === "/admin/updates/check") {
     // "Check now" (#322). Off with updates.check false: no request is made.
@@ -7518,8 +7706,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const config = memoryScope === "none" && isAutoRecallEnabled(loadedConfig.config)
       ? { ...loadedConfig.config, memory: { ...loadedConfig.config?.memory, autoRecall: false } }
       : loadedConfig.config;
-    const metadata = requestBodyMetadata(input.metadata);
+    const appClassification = classificationPolicyFor(config);
+    const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), appClassification.enabled);
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    const appUserLabel = labelEntry(appClassification.policy, { text });
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -7527,6 +7717,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text,
       source,
       metadata: { ...(metadata ?? {}), event: "user_message", appEngine: true, memoryScope, scope },
+      ...(appUserLabel ? { classification: appUserLabel } : {}),
     });
     const personaId = stringParam(input.personaId);
     const workflowId = stringParam(input.workflowId);
@@ -7584,7 +7775,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, { ok: false, error: "text is required" });
       return;
     }
-    const metadata = requestBodyMetadata(input.metadata);
+    const restClassification = classificationPolicyFor(loadedConfig.config);
+    // The user's level pick (§2.2 step 5): its own request field, a floor, never the label.
+    const restPick = restClassification.enabled ? pickedLevel(restClassification.policy, input.classification) : undefined;
+    if (restPick === false) {
+      sendJson(res, 400, { ok: false, error: "classification must name a level", code: "invalid_classification" });
+      return;
+    }
+    const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), restClassification.enabled);
+    const restLabel = labelEntry(restClassification.policy, { text, ...(restPick ? { floor: restPick, by: "user" as const } : {}) });
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -7592,6 +7791,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text,
       source,
       metadata: { ...(metadata ?? {}), threadId: stringParam(input.threadId) },
+      ...(restLabel ? { classification: restLabel } : {}),
     });
     const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
     if (routed.routed) {
@@ -7683,14 +7883,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, { ok: false, error: "valid role is required" });
       return;
     }
+    // Any role, caller-chosen: at `injectLevel`, raised by detectors over its text (§2.3).
+    const injectClassification = classificationPolicyFor(loadedConfig.config);
+    const injectText = typeof input.text === "string" ? input.text : undefined;
+    const injectLabel = labelEntry(injectClassification.policy, { text: [injectText ?? "", typeof input.content === "string" ? input.content : input.content === undefined ? "" : JSON.stringify(input.content)].join("\n"), floor: injectClassification.policy.injectLevel });
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
       role,
-      text: typeof input.text === "string" ? input.text : undefined,
+      text: injectText,
       content: input.content,
       source,
-      metadata: { ...(requestBodyMetadata(input.metadata) ?? {}), threadId: stringParam(input.threadId) },
+      metadata: { ...(withoutClientClassification(requestBodyMetadata(input.metadata), injectClassification.enabled) ?? {}), threadId: stringParam(input.threadId) },
+      ...(injectLabel ? { classification: injectLabel } : {}),
     });
     sendJson(res, 201, { ok: true, entry });
     return;
@@ -7753,26 +7958,37 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError("input must include a user message", "invalid_request_error", "invalid_input"));
       return;
     }
+    const responsesClassification = classificationPolicyFor(loadedConfig.config);
+    // The user's level pick (§2.2 step 5): `mindstone.classification`, a floor, never the label.
+    const responsesPick = responsesClassification.enabled ? pickedLevel(responsesClassification.policy, (input.mindstone as { classification?: unknown } | undefined)?.classification) : undefined;
+    if (responsesPick === false) {
+      sendJson(res, 400, openAiError("mindstone.classification must name a level", "invalid_request_error", "invalid_classification"));
+      return;
+    }
     const source = gatewayTranscriptSource({ substrate: "openai", channel: "openai-responses", chatType: "internal", senderId });
-    const persistedEntries = turnInputs.map((entry) => appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: entry.role,
-      text: entry.text,
-      content: transcriptContentWithoutAttachmentData(entry.content),
-      source,
-      metadata: {
-        source: "openai-responses",
-        model,
-        ...entry.metadata,
-        // Whose turn it was (#106), after the input's own metadata so it can't be set by the caller.
-        ownerTurn: audience === "owner",
-      },
-    }));
+    const persistedEntries = turnInputs.map((entry) => {
+      const entryLabel = labelEntry(responsesClassification.policy, { text: entry.text, ...(responsesPick && entry.role === "user" ? { floor: responsesPick, by: "user" as const } : {}) });
+      return appendTranscriptEntry({
+        sessionKey,
+        agentId,
+        role: entry.role,
+        text: entry.text,
+        content: transcriptContentWithoutAttachmentData(entry.content),
+        source,
+        metadata: {
+          source: "openai-responses",
+          model,
+          ...withoutClientClassification(entry.metadata, responsesClassification.enabled),
+          // Whose turn it was (#106), after the input's own metadata so it can't be set by the caller.
+          ownerTurn: audience === "owner",
+        },
+        ...(entryLabel ? { classification: entryLabel } : {}),
+      });
+    });
 
     const routed = await runConfiguredRoute({ sessionKey, agentId, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model } });
     if (routed.routed && routed.status === 200) {
-      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string };
+      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       const outputText = routedBody.entry?.text ?? "";
       sendJson(res, 200, {
         id: `resp_${routedBody.runId ?? Date.now().toString(36)}`,
@@ -7795,6 +8011,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           identityContext: routedBody.identityContext,
           promptWindow: routedBody.promptWindow,
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
+          // What data classification decided (§4.3), only when it is on.
+          ...(routedBody.classification ? { classification: routedBody.classification } : {}),
         },
       });
       return;
@@ -7964,6 +8182,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
+    const chatClassification = classificationPolicyFor(loadedConfig.config);
+    // The user's level pick (§2.2 step 5): `mindstone.classification`, a floor, never the label.
+    const chatPick = chatClassification.enabled ? pickedLevel(chatClassification.policy, (input.mindstone as { classification?: unknown } | undefined)?.classification) : undefined;
+    if (chatPick === false) {
+      sendJson(res, 400, openAiError("mindstone.classification must name a level", "invalid_request_error", "invalid_classification"));
+      return;
+    }
     const source = gatewayTranscriptSource({ substrate: "openai", channel: "openai-chat-completions", chatType: "internal", senderId });
     // The gateway already holds the conversation (#38): clients such as LibreChat
     // resend the whole history every turn, so only the new turn is stored: the
@@ -7999,7 +8224,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         const promptHash = createHash("sha256").update(text).digest("hex").slice(0, 16);
         if (!keepClientSystem && ignored.has(promptHash)) continue;
         if (keepClientSystem) {
-          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" } }));
+          const systemLabel = labelEntry(chatClassification.policy, { text });
+          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" }, ...(systemLabel ? { classification: systemLabel } : {}) }));
           stored.add(text);
         } else {
           appendTranscriptEntry({
@@ -8018,11 +8244,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const turnEntries = messages.slice(newTurnStart).map((message, offset) => {
       const index = newTurnStart + offset;
       const record = records[index]!;
+      const role = openAiRoleToTranscriptRole(record.role);
+      const text = transcriptTextFromOpenAiContent(record.content);
+      // Detectors over the message, including text the Console added from a file, raised to the user's pick (§2.2 step 5).
+      const messageLabel = labelEntry(chatClassification.policy, { text, ...(chatPick && role === "user" ? { floor: chatPick, by: "user" as const } : {}) });
       return appendTranscriptEntry({
         sessionKey,
         agentId,
-        role: openAiRoleToTranscriptRole(record.role),
-        text: transcriptTextFromOpenAiContent(record.content),
+        role,
+        text,
         content: transcriptContentWithoutAttachmentData(record.content),
         source,
         metadata: {
@@ -8031,6 +8261,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           originalRole: record.role,
           ...(offset === 0 && resentSkipped > 0 ? { resentMessagesSkipped: resentSkipped } : {}),
         },
+        ...(messageLabel ? { classification: messageLabel } : {}),
       });
     });
     const persistedEntries = [...keptSystemEntries, ...turnEntries];
@@ -8182,6 +8413,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                 if (event.type === "tool") {
                   // Said beside the reply, not in it: what is stored and what is compared stay the reply alone.
                   live.note(toolUseNote(event.name, event.phase, event.failed, event.label));
+                } else if (event.type === "status") {
+                  live.note(event.text);
                 } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
                   endedOnFailure = event.failed;
@@ -8209,7 +8442,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       throw error;
     }
     res.off("close", onClientClose);
-    if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
+    if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
     // (A route that came back whole stored its own reply: nothing is kept on top of it.)
     if (stoppedShown() && !(routed.routed && routed.status === 200)) {
       keepStoppedReply();
@@ -8237,7 +8471,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed && routed.status === 200) {
-      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string };
+      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       sendJson(res, 200, {
         id: `chatcmpl-${routedBody.runId ?? Date.now().toString(36)}`,
         object: "chat.completion",
@@ -8256,6 +8490,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           identityContext: routedBody.identityContext,
           promptWindow: routedBody.promptWindow,
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
+          // What data classification decided (§4.3), only when it is on.
+          ...(routedBody.classification ? { classification: routedBody.classification } : {}),
         },
       });
       return;
@@ -8572,7 +8808,11 @@ async function handleConnectorInbound(params: {
 
   const trigger = shouldTriggerConnectorReply(connectorTriggerPolicyFromChannelConfig(channelConfig), message);
   const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
-  const sessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
+  const connectorClassification = classificationPolicyFor(ctx.config);
+  const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
+  // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
+  // classification is on: off, the key is the connector's own, as before.
+  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;
   const source = connectorTranscriptSource({ connectorId, message });
   // One decision for the transcript's ownerTurn and the run's audience: the
   // owner's DM, or the owner's turn in an ownerChannels channel. The session
@@ -8613,16 +8853,18 @@ async function handleConnectorInbound(params: {
     });
   }
 
+  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: trigger.text || message.text });
   appendTranscriptEntry({
     sessionKey,
     agentId,
     role: "user",
     text: trigger.text || message.text,
     source,
+    ...(connectorUserLabel ? { classification: connectorUserLabel } : {}),
     metadata: {
       // connector-native metadata first (e.g. email subject, sensitiveSource
       // marker) so pipeline fields below always win on collision
-      ...(message.metadata ?? {}),
+      ...(withoutClientClassification(message.metadata, connectorClassification.enabled) ?? {}),
       event: "user_message",
       connector: connectorId,
       messageId: message.messageId,
@@ -8663,6 +8905,7 @@ async function handleConnectorInbound(params: {
     connectorContext: contextBlock,
     config: loadedConfig.config,
     configPath: loadedConfig.path,
+    ...(connectorClassification.enabled ? { rotationBase: baseSessionKey } : {}),
     // A connector that answers every trigger posts the turn's final text
     // only; every other connector keeps the last non-empty assistant text.
     metadata: { connector: connectorId, ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}) },
