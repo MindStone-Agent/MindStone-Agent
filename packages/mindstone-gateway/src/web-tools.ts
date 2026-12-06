@@ -270,14 +270,24 @@ export function htmlToText(html: string): { title: string; text: string } {
   const n = html.length;
   const noCloseAfter = new Map<string, number>();
   /** Where `</name` (whole name) is at or after `from`, or -1. */
+  /** The last close found per name, and the position its search started from (searches only move forward). */
+  const lastFound = new Map<string, { from: number; at: number }>();
   const closeAt = (name: string, from: number): number => {
     const known = noCloseAfter.get(name);
     if (known !== undefined && from >= known) return -1;
+    const found = lastFound.get(name);
+    if (found && from >= found.from && from <= found.at) return found.at;
     const needle = `</${name}`;
     let at = lower.indexOf(needle, from);
     while (at >= 0 && !endsName(lower, at + needle.length)) at = lower.indexOf(needle, at + 1);
     if (at < 0) noCloseAfter.set(name, from);
+    else lastFound.set(name, { from, at });
     return at;
+  };
+  /** Where the foreign content we're in ends (the nearer of </svg and </math), or -1. */
+  const foreignEnd = (from: number): number => {
+    const ends = [closeAt("svg", from), closeAt("math", from)].filter((at) => at >= 0);
+    return ends.length ? Math.min(...ends) : -1;
   };
   let title: string | undefined;
   /** Inside inline svg or MathML (foreign content), where <title> names a shape and "/>" closes any element. */
@@ -315,7 +325,19 @@ export function htmlToText(html: string): { title: string; text: string } {
       if (closing) foreignDepth = Math.max(0, foreignDepth - 1);
       else if (!selfClosed) foreignDepth += 1;
     }
-    // In svg or MathML nothing is raw text: their tags just go.
+    // In svg or MathML a script or style is skipped to its own close, never past the svg's end; their
+    // other tags (a title, "/>") just go.
+    if (!closing && foreignDepth > 0 && !selfClosed && (name === "script" || name === "style")) {
+      const end = closeAt(name, gt + 1);
+      const limit = foreignEnd(gt + 1);
+      if (end >= 0 && (limit < 0 || end < limit)) {
+        const after = html.indexOf(">", end);
+        parts.push(" ");
+        if (after < 0) break;
+        i = after + 1;
+        continue;
+      }
+    }
     if (!closing && RAW_TEXT_ELEMENTS.has(name) && foreignDepth === 0) {
       const end = closeAt(name, gt + 1);
       if (end < 0) {

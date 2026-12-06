@@ -150,7 +150,7 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   // this smoke forever), so a worker that doesn't answer in time is the named failure.
   const { Worker } = await import("node:worker_threads");
   const webUrl = new URL("./packages/mindstone-gateway/dist/web-tools.js", `file://${process.cwd()}/`).href;
-  const cases = [["<!--", fill("<!--")], ["<script", fill("<script")], ["<", fill("<")], ["<title", fill("<title")], ["&a", fill("&a")], ["&#", fill("&#1")], ["<a>", fill("<a>")], ["<p x='>", fill("<p x='")], ["</", fill("</")], ["<script></scrip", "<script>" + fill("</scrip")], ["<script>", fill("<script>")], ["<style>x", fill("<style>x")], ["<title>x", "<title>" + fill("x<")]];
+  const cases = [["<svg> + many <style>x</style>", "<svg>" + fill("<style>x</style>") + "</svg>"], ["<svg> + many unclosed <style>", "<svg>" + fill("<style>") + "</svg>"], ["<!--", fill("<!--")], ["<script", fill("<script")], ["<", fill("<")], ["<title", fill("<title")], ["&a", fill("&a")], ["&#", fill("&#1")], ["<a>", fill("<a>")], ["<p x='>", fill("<p x='")], ["</", fill("</")], ["<script></scrip", "<script>" + fill("</scrip")], ["<script>", fill("<script>")], ["<style>x", fill("<style>x")], ["<title>x", "<title>" + fill("x<")]];
   for (const [label, html] of cases) {
     const worker = new Worker(`import { parentPort, workerData } from "node:worker_threads"; const web = await import(workerData.webUrl); const t = performance.now(); web.htmlToText(workerData.html); parentPort.postMessage(performance.now() - t);`, { eval: true, workerData: { webUrl, html } });
     const took = await new Promise((done) => {
@@ -167,6 +167,8 @@ if (!("refused" in proxy.judgeTarget("example.com", 443, "connect", proxy.parseA
   is("W4b an unclosed script loses only its tag", web.htmlToText("<p>kept</p><script>after").text, "kept\nafter");
   is("W4b an unclosed title in an svg doesn't hide the body", web.htmlToText("<svg><title>icon</svg><p>Body</p><title>T</title>"), { title: "T", text: "icon\nBody" });
   is("W4b an unclosed style in an svg doesn't skip to a later </style>", web.htmlToText("<svg><style>.a{}</svg><p>Body</p><style>x</style><p>After</p>").text, ".a{}\nBody\n\nAfter");
+  is("W4b an svg's style and script aren't text", web.htmlToText("<p>a</p><svg><style>.a{fill:red}</style><script>alert(1)</script><path/></svg><p>after</p>").text, "a\n\nafter");
+  is("W4b a MathML style isn't text", web.htmlToText("<math><style>x{}</style></math>after").text, "after");
   is("W4b <title_bar> isn't a title that runs to a later </title>", web.htmlToText("<title_bar>Hi</title_bar><p>body text</p><title>T</title>"), { title: "T", text: "Hi\nbody text" });
   is("W4b <title_bar> and <script:x> are other elements", web.htmlToText("<title>R</title><title_bar>Hi</title_bar><script:x>There</script:x><p>body text</p>"), { title: "R", text: "Hi There\nbody text" });
   // Valid pages a browser shows in full: an omitted </head>, a self-closed svg, a "<" in text, an svg's text.
