@@ -96,7 +96,7 @@ function Install-MindStoneStack {
     $CreatedFiles = @('compose.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'search.env', 'admin-password', '.admin-created', $Marker)
     # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env
     # only: the installer's own docker compose commands run without them.
-    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID)$'
+    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_INSTALLER|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID)$'
     $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     $PathComparison = [StringComparison]::Ordinal
@@ -1309,6 +1309,8 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
         Write-EnvValue $S.EnvFile 'COMPOSE_PROJECT_NAME' $S.Project
         Write-EnvValue $S.EnvFile 'MINDSTONE_REF' $agentGitRef
+        # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
+        Write-EnvValue $S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'
         # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
         if (-not $consoleClone) { Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef }
         Write-EnvValue $S.EnvFile 'CONSOLE_PORT' $consolePort

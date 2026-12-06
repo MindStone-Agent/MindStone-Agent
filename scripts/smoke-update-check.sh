@@ -16,6 +16,8 @@
 #     requested: not by the timer, not by Check now (409); the same with
 #     "check": "false" (a string) and with a config that can't be read
 #   - a configured repo is the one asked
+#   - which installer made the install (#357): MINDSTONE_INSTALLER ps1 or sh is reported as `installer`, anything
+#     else or unset is not; both installers write it to .env and compose passes it in
 # Binds gateway port base+69 and a releases API stub on base+70; serialize per
 # smoke protocol. Synthetic secrets only.
 set -euo pipefail
@@ -90,7 +92,7 @@ if (!linked || linked.url !== "") fail("a non-GitHub link should not be passed o
 # the answer is the file named by mode.txt.
 cat >"${TEMP_RUNTIME}/releases-newer.json" <<'JSON'
 [
-  { "tag_name": "v0.3.0-beta", "html_url": "https://github.com/MindStone-Agent/MindStone-Agent/releases/tag/v0.3.0-beta", "published_at": "2026-12-20T00:00:00Z", "prerelease": true, "body": "Beta, source-available under BSL 1.1. Tested with MindStone Console 0.2.0-beta." },
+  { "tag_name": "v9.3.0-beta", "html_url": "https://github.com/MindStone-Agent/MindStone-Agent/releases/tag/v9.3.0-beta", "published_at": "2026-12-20T00:00:00Z", "prerelease": true, "body": "Beta, source-available under BSL 1.1. Tested with MindStone Console 0.2.0-beta." },
   { "tag_name": "v9.9.9", "draft": true, "body": "a draft" }
 ]
 JSON
@@ -143,6 +145,8 @@ field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1]
 want() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "$3: ${1} is ${got}, expected $2: $(cat "${BODY}")" >&2; exit 1; }; }
 
 # --- 1. Checks on, with the timer's first check two seconds after start, and a configured repo.
+# Started without MINDSTONE_INSTALLER (a stack not made by an installer): the installer is unknown (#357).
+unset MINDSTONE_INSTALLER
 configure true acme/fork-agent
 export MINDSTONE_UPDATES_FIRST_CHECK_MS=2000
 start_gateway
@@ -153,6 +157,7 @@ want latest null "no release yet"
 want updateAvailable false "no update before a check"
 want check.check true "checks are on"
 want check.repo acme/fork-agent "the configured repo"
+want installer undefined "no installer named: none reported"
 # The timer's own check.
 for _ in $(seq 1 20); do [[ "$(stub_requests)" -ge 1 ]] && break; sleep 0.5; done
 [[ "$(stub_requests)" -ge 1 ]] || { echo "the timer should check on its own" >&2; exit 1; }
@@ -160,20 +165,20 @@ grep -q "^request GET /repos/acme/fork-agent/releases?per_page=30 ua=MindStone-A
 
 # --- 2. Check now: the newest release, its notes and Console version.
 expect "$(post /admin/updates/check)" 200 "check now"
-want latest.version 0.3.0-beta "the newest non-draft release"
+want latest.version 9.3.0-beta "the newest non-draft release"
 want latest.consoleVersion 0.2.0-beta "the Console version from the notes"
 want latest.prerelease true "a beta is a pre-release"
 want latest.notes "Beta, source-available under BSL 1.1. Tested with MindStone Console 0.2.0-beta." "the release notes"
-want latest.url "https://github.com/MindStone-Agent/MindStone-Agent/releases/tag/v0.3.0-beta" "the release link"
+want latest.url "https://github.com/MindStone-Agent/MindStone-Agent/releases/tag/v9.3.0-beta" "the release link"
 want updateAvailable true "a newer release is an update"
 want error null "a good check has no error"
-grep -q '"action":"updates_checked".*"latest":"0.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "check now should be audited" >&2; exit 1; }
+grep -q '"action":"updates_checked".*"latest":"9.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "check now should be audited" >&2; exit 1; }
 
 # --- 3. A failed check keeps the last good answer.
 echo fail > "${TEMP_RUNTIME}/mode.txt"
 expect "$(post /admin/updates/check)" 200 "a failing check"
 want error "the releases API answered 500" "the failure is said"
-want latest.version 0.3.0-beta "the last good answer is kept"
+want latest.version 9.3.0-beta "the last good answer is kept"
 
 # --- 4. An older release is no update.
 echo older > "${TEMP_RUNTIME}/mode.txt"
@@ -249,26 +254,26 @@ heartbeat() { node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringi
 expect "$(post /admin/updates/check)" 200 "check before apply"
 want updateAvailable true "a newer release is there to apply"
 want updater.installed false "no heartbeat: no updater"
-expect "$(apply '{"version":"0.3.0-beta"}')" 403 "apply without the advanced permission"
+expect "$(apply '{"version":"9.3.0-beta"}')" 403 "apply without the advanced permission"
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "grant advanced"
-expect "$(apply '{"version":"0.3.0-beta"}')" 409 "apply with no updater"
+expect "$(apply '{"version":"9.3.0-beta"}')" 409 "apply with no updater"
 want error "no host updater is running for this install; run install-stack.sh --with-updater on the host, or update with install-stack.sh" "no updater"
 heartbeat 30
-expect "$(apply '{"version":"0.3.0-beta"}')" 409 "apply with a stale heartbeat"
+expect "$(apply '{"version":"9.3.0-beta"}')" 409 "apply with a stale heartbeat"
 heartbeat 1
 expect "$(get /admin/updates)" 200 "updates with a fresh heartbeat"
 want updater.installed true "a fresh heartbeat is a running updater"
-for bad in '{"version":"v0.3.0-beta"}' '{"version":"0.3"}' '{"version":7}' '{}'; do
+for bad in '{"version":"v9.3.0-beta"}' '{"version":"0.3"}' '{"version":7}' '{}'; do
   expect "$(apply "${bad}")" 400 "apply ${bad}"
 done
 expect "$(apply '{"version":"0.2.9"}')" 409 "apply a version that isn't the newer release"
 [[ ! -f "${REQ_FILE}" ]] || { echo "a refused apply should write no request" >&2; exit 1; }
-expect "$(apply '{"version":"0.3.0-beta"}')" 202 "apply"
-want updater.pending.version 0.3.0-beta "the request is pending"
-node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const k=Object.keys(d).sort().join(","); if (k!=="at,requestedBy,version"||d.version!=="0.3.0-beta"||d.requestedBy!=="smoke-admin") { console.error("the request should be exactly version, requestedBy, at: "+JSON.stringify(d)); process.exit(1); }' "${REQ_FILE}"
+expect "$(apply '{"version":"9.3.0-beta"}')" 202 "apply"
+want updater.pending.version 9.3.0-beta "the request is pending"
+node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const k=Object.keys(d).sort().join(","); if (k!=="at,requestedBy,version"||d.version!=="9.3.0-beta"||d.requestedBy!=="smoke-admin") { console.error("the request should be exactly version, requestedBy, at: "+JSON.stringify(d)); process.exit(1); }' "${REQ_FILE}"
 [[ "$(stat -f '%Lp' "${REQ_FILE}" 2>/dev/null || stat -c '%a' "${REQ_FILE}")" == 600 ]] || { echo "the request should be mode 600" >&2; exit 1; }
-grep -q '"action":"update_requested","version":"0.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "apply should be audited" >&2; exit 1; }
-expect "$(apply '{"version":"0.3.0-beta"}')" 409 "a second apply while one waits"
+grep -q '"action":"update_requested","version":"9.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "apply should be audited" >&2; exit 1; }
+expect "$(apply '{"version":"9.3.0-beta"}')" 409 "a second apply while one waits"
 code="$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/updates/request")"
 expect "${code}" 200 "withdraw"
 [[ ! -f "${REQ_FILE}" ]] || { echo "withdrawing should remove the request" >&2; exit 1; }
@@ -276,16 +281,32 @@ grep -q '"action":"update_request_withdrawn"' "${DATA}/admin/audit.jsonl" || { e
 code="$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}/admin/updates/request")"
 expect "${code}" 404 "withdraw with nothing waiting"
 # The updater's status: known fields only, as text.
-printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x/backups/1","secret":"leak","error":"e"}' > "${STATUS}/status.json"
+printf '%s' '{"state":"running","version":"9.3.0-beta","backup":"/x/backups/1","secret":"leak","error":"e"}' > "${STATUS}/status.json"
 expect "$(get /admin/updates)" 200 "updates with a status"
 want updater.status.state running "the updater's state"
 want updater.status.backup /x/backups/1 "the backup's path"
 want updater.status.secret undefined "an unknown field is not passed on"
-expect "$(apply '{"version":"0.3.0-beta"}')" 409 "apply while an update is under way"
+expect "$(apply '{"version":"9.3.0-beta"}')" 409 "apply while an update is under way"
 printf '%s' '{"state":"pwned","version":"x"}' > "${STATUS}/status.json"
 expect "$(get /admin/updates)" 200 "updates with an unknown state"
 want updater.status null "a status of an unknown state is not shown"
 stop_gateway
 unset MINDSTONE_UPDATE_STATUS_DIR
+
+# Which installer made the install (#357): install-stack.ps1 writes ps1 to .env, compose passes it in, and the
+# Updates view reports it, so the Console shows the PowerShell command; anything else is unknown.
+for kind in ps1 sh windows; do
+  configure true
+  MINDSTONE_INSTALLER="${kind}" start_gateway
+  expect "$(get /admin/updates)" 200 "updates with MINDSTONE_INSTALLER=${kind}"
+  case "${kind}" in
+    ps1|sh) want installer "${kind}" "the installer that made the install" ;;
+    *) want installer undefined "an unknown installer name is not reported" ;;
+  esac
+  stop_gateway
+done
+grep -qF 'MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}' deploy/docker/compose.yml || { echo "compose must pass MINDSTONE_INSTALLER to the gateway" >&2; exit 1; }
+grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'" install-stack.ps1 || { echo "install-stack.ps1 must write MINDSTONE_INSTALLER=ps1 to .env" >&2; exit 1; }
+grep -qF 'env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"' install-stack.sh || { echo "install-stack.sh must write MINDSTONE_INSTALLER=sh to .env" >&2; exit 1; }
 
 echo "Update check smoke test passed."

@@ -224,7 +224,18 @@ export function updatesView(config: MindStoneConfig | undefined, dataDir: string
     latest: state.latest,
     updateAvailable,
     error: state.error,
+    ...(installerKind() ? { installer: installerKind() } : {}),
   };
+}
+
+/**
+ * Which installer made this install (#357): `sh` (install-stack.sh, macOS and Linux) or `ps1` (install-stack.ps1,
+ * Windows), from MINDSTONE_INSTALLER, which each writes to the stack's .env and compose passes in. Anything else, or
+ * unset (a stack started another way), is unknown: the Console then points at the README instead of a command.
+ */
+export function installerKind(env: NodeJS.ProcessEnv = process.env): "sh" | "ps1" | undefined {
+  const value = env.MINDSTONE_INSTALLER?.trim();
+  return value === "sh" || value === "ps1" ? value : undefined;
 }
 
 export type UpdateChecks = { stop: () => void };
