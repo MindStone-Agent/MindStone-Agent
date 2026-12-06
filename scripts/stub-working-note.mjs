@@ -22,7 +22,8 @@
 //   "WN-LINE <marker> <class> ..."; NONE for WN-NONE.
 //   chat request: "CHAT-OK WN-RULE reply-planted rule" (a marker in the reply, which the maintainer must never read).
 // Each request is recorded to STUB_WN_RECORD as one JSON line: { role, model, responseFormat, user, system, startedAt }
-// (system only for chat requests: the smoke reads the working-note block the chat model was given).
+// (system for chat and decision requests: the smoke reads the working-note block the chat model was given,
+// and the decision prompt's wording).
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
 
@@ -109,7 +110,7 @@ const server = createServer((req, res) => {
     const system = messages.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textOf(m.content)).join("\n");
     const user = textOf([...messages].reverse().find((m) => m?.role === "user")?.content ?? "");
     const role = system.startsWith("You keep a short working note") ? "decision" : system.startsWith("You write one line for an assistant's working note") ? "writer" : system.startsWith("You decide whether one chat turn") || system.startsWith("You write one short note") ? "learning" : "chat";
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, responseFormat: parsed.response_format ?? null, user, system: role === "chat" ? system : undefined, startedAt: Date.now() })}\n`);
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, responseFormat: parsed.response_format ?? null, user, system: role === "chat" || role === "decision" ? system : undefined, startedAt: Date.now() })}\n`);
     if (role === "chat" || role === "learning") return respond(res, parsed, "CHAT-OK WN-RULE reply-planted rule");
     if (role === "writer") {
       const marker = /WN-[A-Z]+/.exec(user)?.[0] ?? "none";

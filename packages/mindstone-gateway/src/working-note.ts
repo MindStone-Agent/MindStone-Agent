@@ -27,6 +27,7 @@ import {
   WORKING_NOTE_SLICE_MAX,
   applyWorkingNoteUpdate,
   cleanWorkingNoteLine,
+  liveWorkingNoteItems,
   parseWorkingNoteOps,
   readWorkingNote,
   redactSecrets,
@@ -80,6 +81,8 @@ export class WorkingNoteMaintainer {
   readonly #queued = new Set<string>();
   #failures = 0;
   #pausedUntil = 0;
+  /** The pause a skipped_backoff event was already recorded for: at most one per pause. */
+  #skipRecordedFor = 0;
   readonly #lastAnswered = new Map<string, number>();
 
   constructor(deps: WorkingNoteDeps) {
@@ -111,6 +114,11 @@ export class WorkingNoteMaintainer {
   enqueue(job: WorkingNoteJob): void {
     const settings = workingNoteSettings(job.config);
     if (!settings.on || !settings.decisionModel) return;
+    // In a pause nothing is queued, and the pause is recorded once, not on every turn.
+    if (this.#now() < this.#pausedUntil) {
+      this.#recordSkip(job, settings.decisionModel);
+      return;
+    }
     // One waiting update per conversation: it reads every pending message when it runs.
     if (this.#queued.has(job.sessionKey)) return;
     if (this.#waiting >= LEARNING_QUEUE_MAX) {
@@ -134,6 +142,12 @@ export class WorkingNoteMaintainer {
       });
   }
 
+  #recordSkip(job: WorkingNoteJob, model: string): void {
+    if (this.#skipRecordedFor === this.#pausedUntil) return;
+    this.#skipRecordedFor = this.#pausedUntil;
+    this.#record(job, "skipped_backoff", { model, pausedUntil: new Date(this.#pausedUntil).toISOString() });
+  }
+
   #record(job: WorkingNoteJob, outcome: Outcome, detail: Record<string, unknown>): void {
     const ops = detail.ops as { added?: unknown[]; closed?: unknown[] } | undefined;
     const text = outcome === "updated"
@@ -148,7 +162,7 @@ export class WorkingNoteMaintainer {
 
   async #update(job: WorkingNoteJob, decisionModel: string, writerModel: string | undefined): Promise<void> {
     if (this.#now() < this.#pausedUntil) {
-      this.#record(job, "skipped_backoff", { model: decisionModel, pausedUntil: new Date(this.#pausedUntil).toISOString() });
+      this.#recordSkip(job, decisionModel);
       return;
     }
     const paths = this.#deps.paths?.();
@@ -169,7 +183,9 @@ export class WorkingNoteMaintainer {
       this.#record(job, "nothing_to_read", { sliceEntryIds: sliceIds });
       return;
     }
-    const itemsShown = before.items.map((item) => ({ id: item.id, class: item.class, text: item.text }));
+    // Only live items: an expired one is no longer in the prompt, and is dropped by this update.
+    const liveItems = liveWorkingNoteItems(before.items, new Date(this.#now()));
+    const itemsShown = liveItems.map((item) => ({ id: item.id, class: item.class, text: item.text }));
     const started = this.#now();
     let answer: Awaited<ReturnType<BackgroundCall>>;
     try {
@@ -194,7 +210,7 @@ export class WorkingNoteMaintainer {
     this.#lastAnswered.set(decisionModel, this.#now());
     const decisionCall: Record<string, unknown> = { model: answer.model, purpose: "working_note_decision", durationMs: this.#now() - started, usage: answer.usage, structured: answer.structured };
     const readIds = messages.map((message) => message.id);
-    const parsed = parseWorkingNoteOps(answer.text, { ownerMessageIds: readIds, itemIds: before.items.map((item) => item.id) });
+    const parsed = parseWorkingNoteOps(answer.text, { ownerMessageIds: readIds, itemIds: liveItems.map((item) => item.id) });
     if (!parsed.ok) {
       this.#failures = 0;
       console.warn(`[mindstone] the working note's decision was invalid (${parsed.error}); the note is unchanged`);
@@ -266,6 +282,7 @@ export class WorkingNoteMaintainer {
       this.#record(job, "write_failed", { ...decisionCall, writers, error: message.slice(0, 300), sliceEntryIds: sliceIds });
       return;
     }
+    if (report.droppedUnread) console.warn(`[mindstone] the working note's queue dropped ${report.droppedUnread} unread owner message(s) past its ceiling since the last update (they stay recallable)`);
     const changed = report.added.length + report.closed.length + report.expired.length + report.aged.length > 0;
     this.#record(job, changed ? "updated" : "unchanged", {
       ...decisionCall,

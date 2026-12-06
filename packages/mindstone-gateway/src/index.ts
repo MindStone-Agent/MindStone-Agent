@@ -195,7 +195,7 @@ import {
   isWorkingNoteSessionKey,
   readWorkingNote,
   renderWorkingNote,
-  resolveContextManagementPolicy,
+  retractWorkingNoteSources,
   workingNoteFile,
   workingNoteSettings,
   workingNoteUpdateDue,
@@ -1611,6 +1611,29 @@ const workingNoteMaintainer = new WorkingNoteMaintainer({
 });
 
 /**
+ * The transcript ids of the owner messages a settled rewind took back (#201): for each dropped message's
+ * hash (the rewind request's `userHashes`, made with conversationTextHash), the newest user entry before
+ * this turn's message with that hash, not already taken.
+ */
+function takenBackEntryIds(entries: readonly TranscriptEntry[], current: TranscriptEntry, request: unknown): string[] {
+  const hashes = (request as PiSessionRewindRequest | undefined)?.userHashes;
+  if (!Array.isArray(hashes) || hashes.length === 0) return [];
+  const at = entries.findIndex((entry) => entry.id === current.id);
+  const earlier = entries.slice(0, at < 0 ? entries.length : at).filter((entry) => entry.role === "user" && typeof entry.text === "string");
+  const taken = new Set<string>();
+  for (const hash of hashes) {
+    for (let i = earlier.length - 1; i >= 0; i -= 1) {
+      const entry = earlier[i]!;
+      if (!taken.has(entry.id) && conversationTextHash(entry.text ?? "") === hash) {
+        taken.add(entry.id);
+        break;
+      }
+    }
+  }
+  return [...taken];
+}
+
+/**
  * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
  * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
  */
@@ -2858,13 +2881,39 @@ async function runConfiguredRouteUncounted(input: {
       const signals = learningTurnSignals(route.result.raw);
       // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
       // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
-      const trustedOwnerMessage = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !signals.rewound && !learningTurnHasOutsideText(entries, userEntry));
+      const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
+      const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
       // The working note (#201): the same gate decides which owner messages it may read. Fails open.
       if (workingNoteSettings(input.config).on) {
         try {
-          const noteState = trustedOwnerMessage && userEntry ? addWorkingNotePending(input.sessionKey, userEntry.id) : readWorkingNote(input.sessionKey);
+          // An edit or a regenerate that settled: the taken-back owner messages leave the note's queue, and an
+          // item made only from them closes. The edited message itself is read like any other (learning still skips it).
+          if (signals.rewound && userEntry) {
+            const droppedIds = takenBackEntryIds(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY]);
+            if (droppedIds.length) {
+              const retracted = retractWorkingNoteSources(input.sessionKey, droppedIds);
+              if (retracted.removedPending || retracted.closed.length) {
+                appendTranscriptEntry({
+                  sessionKey: input.sessionKey,
+                  agentId: input.agentId,
+                  role: "event",
+                  text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
+                  runId: run.id,
+                  source,
+                  metadata: { event: "working_note_update", outcome: "retracted", ops: { closed: retracted.closed, removedPending: retracted.removedPending }, takenBackEntryIds: droppedIds, itemIds: retracted.state.items.map((item) => item.id) },
+                });
+              }
+            }
+          }
+          let noteState: ReturnType<typeof readWorkingNote>;
+          if (ownerWordsOnly && userEntry) {
+            const added = addWorkingNotePending(input.sessionKey, userEntry.id);
+            noteState = added.state;
+            if (added.dropped) console.warn(`[mindstone] the working note's queue passed its ceiling: ${added.dropped} unread owner message(s) dropped (they stay recallable)`);
+          } else {
+            noteState = readWorkingNote(input.sessionKey);
+          }
           const due = workingNoteUpdateDue({
-            policyMode: resolveContextManagementPolicy(input.config?.contextManagement).mode,
             pending: noteState.pending,
             prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
           });
