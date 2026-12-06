@@ -43,9 +43,12 @@ COMPOSE_PROJECT_NAME=updsmoke
 MINDSTONE_REF=1111111111111111111111111111111111111111
 CONSOLE_REF=main
 CONSOLE_COMMIT=2222222222222222222222222222222222222222
+CONSOLE_BUILD_CONTEXT=@DIR@/console-src
 MINDSTONE_GATEWAY_PORT=${GW_PORT}
 CONSOLE_PORT=${CON_PORT}
 ENV
+# As every standard install has it: the installer's own Console clone.
+sed -i.bak "s|@DIR@|${DIR}|" "${DIR}/.env" && rm -f "${DIR}/.env.bak"
 echo "secret=gateway" > "${DIR}/gateway.env"
 echo "secret=console" > "${DIR}/console.env"
 echo "services: {}" > "${DIR}/compose.yml"

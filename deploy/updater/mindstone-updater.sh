@@ -66,7 +66,8 @@ RAW_BASE="$(conf RAW_BASE https://raw.githubusercontent.com)"
 # A test setting: makes every health check fail, to prove the rollback.
 FORCE_HEALTH_FAIL="$(conf FORCE_HEALTH_FAIL 0)"
 [[ "${COOLDOWN_MINUTES}" =~ ^[0-9]{1,5}$ && "${HEALTH_TIMEOUT_SECONDS}" =~ ^[0-9]{1,5}$ ]] || die "COOLDOWN_MINUTES and HEALTH_TIMEOUT_SECONDS must be whole numbers"
-# At most an hour: a run stays well inside the six hours after which its lock counts as stale.
+# At most an hour per health wait. The lock is also touched between stages, so a run that is still
+# working never looks stale (six hours untouched).
 (( HEALTH_TIMEOUT_SECONDS <= 3600 )) || HEALTH_TIMEOUT_SECONDS=3600
 [[ "${API_BASE}" =~ ^https?://[^[:space:]]+$ && "${RAW_BASE}" =~ ^https?://[^[:space:]]+$ ]] || die "API_BASE and RAW_BASE must be http(s) URLs"
 
@@ -211,7 +212,15 @@ fi
 
 # An install built from local checkouts (--source, --console-source) is updated from those, not by
 # this updater: installing a release there would build the checkout and report the release.
-if [[ -n "$(envval MINDSTONE_BUILD_CONTEXT)" || -n "$(envval CONSOLE_BUILD_CONTEXT)" ]]; then
+# (The installer's own Console clone, <dir>/console-src, is not a checkout of yours: that is how
+# every standard install builds the Console.)
+console_context="$(envval CONSOLE_BUILD_CONTEXT)"
+if [[ -n "${console_context}" ]]; then
+  # Compared as physical paths, as DIR is.
+  console_physical="$(cd -P "${console_context}" 2>/dev/null && pwd || printf '%s' "${console_context}")"
+  [[ "${console_physical}" != "${DIR}/console-src" ]] || console_context=""
+fi
+if [[ -n "$(envval MINDSTONE_BUILD_CONTEXT)" || -n "${console_context}" ]]; then
   status "state=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "error=this install builds from local checkouts (--source or --console-source); update it with install-stack.sh"
   record "outcome=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=source install"
   log "refused ${VERSION}: the install builds from local checkouts"
@@ -285,6 +294,7 @@ running running
 log "updating to v${VERSION} (${TARGET_SHA}), Console v${CONSOLE_VERSION} (${TARGET_CONSOLE_SHA}); backup ${BK}"
 
 # --- 6. Backup: config and secrets, then the gateway's data volumes.
+touch "${LOCK}" 2>/dev/null || true
 mkdir -p "${BK}/files"
 for f in .env gateway.env console.env search.env compose.yml compose.override.yml librechat.yaml updater/updater.conf; do
   [[ -f "${DIR}/${f}" ]] && cp -p "${DIR}/${f}" "${BK}/files/$(printf '%s' "${f}" | tr '/' '_')"
@@ -307,6 +317,7 @@ fetch_installer "${TARGET_SHA}" "${BK}/install-stack.sh" || fail_early "the v${V
 fetch_installer "${FROM_REF}" "${BK}/install-stack.previous.sh" || fail_early "the current version's installer could not be downloaded, so a rollback would not be possible; nothing was changed"
 
 healthy() {
+  touch "${LOCK}" 2>/dev/null || true
   [[ "${FORCE_HEALTH_FAIL}" == "1" ]] && { echo "health check forced to fail (FORCE_HEALTH_FAIL=1)" >&3; return 1; }
   local deadline=$(( $(date +%s) + HEALTH_TIMEOUT_SECONDS ))
   while (( $(date +%s) < deadline )); do
@@ -319,6 +330,7 @@ healthy() {
   return 1
 }
 install_refs() { # install_refs INSTALLER REF CONSOLE_REF
+  touch "${LOCK}" 2>/dev/null || true
   echo "== $(now) install-stack.sh --ref $2 --console-ref $3" >&3
   # MINDSTONE_UPDATER_RUNNING: the installer leaves the updater's own launchd/systemd job alone
   # (re-loading it would stop this run, which is that job).

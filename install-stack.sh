@@ -525,7 +525,7 @@ remove_updater_agent() {
 
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
-  local arg_source="" arg_console_source="" from_github=0 updater_mode=""
+  local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -541,8 +541,8 @@ main() {
       --with-ollama) ollama_mode="stack"; shift ;;
       --without-ollama) ollama_mode="host"; shift ;;
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
-      --with-updater) updater_mode="on"; shift ;;
-      --without-updater) updater_mode="off"; shift ;;
+      --with-updater) updater_mode="on"; updater_flag=1; shift ;;
+      --without-updater) updater_mode="off"; updater_flag=1; shift ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
@@ -922,7 +922,8 @@ MSG
   # runs this installer (MINDSTONE_UPDATER_RUNNING), its job is left as it is: re-loading it would
   # stop the running update.
   env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"${updater_mode}"
-  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" ]]; then
+  # An explicit --with-updater or --without-updater always wins over the variable.
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
     log "Run by the host updater: its job is left as it is."
   elif [[ "${updater_mode}" == "on" ]]; then
     install_updater_agent
