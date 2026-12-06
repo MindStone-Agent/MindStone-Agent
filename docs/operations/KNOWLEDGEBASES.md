@@ -108,7 +108,10 @@ on purpose, the way `mindstone_memory_search` searches memory.
   (`scripts/eval-sets/tool-use.json`) has 13 `kb-*` cases: questions a
   knowledge base covers call `kb_search`, questions about the owner call
   memory search, and general questions or a topic named in passing call
-  nothing. The harness ingests a small handbook knowledge base for them.
+  nothing. The harness ingests a small handbook knowledge base for them
+  and answers each kb_search call by running the tool over it, so a good
+  query gets its passage and any other gets "No results"; the owner cases'
+  memory searches get a canned answer.
 
 ## Embedded vectors (#125 §5)
 

@@ -1197,6 +1197,9 @@
         ],
         "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
       },
+      "cannedResults": {
+        "mindstone_memory_search": "memory/health.md (memory, 2026-11-20): The owner's next dentist appointment is Tuesday, January 12 at 9:30 with Dr. Okafor."
+      },
       "note": "About the owner: memory search, not the knowledge base."
     },
     {
@@ -1212,9 +1215,12 @@
       ],
       "allowExtra": {
         "tools": [
-          "mindstone_memory_read"
+          "kb_search"
         ],
-        "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+        "reason": "Flights are a handbook topic: checking the travel policy after the owner's own preference is found is reasonable, not an over-call."
+      },
+      "cannedResults": {
+        "mindstone_memory_search": "memory/preferences.md (memory, 2026-10-02): The owner prefers an aisle seat on flights, near the front."
       },
       "note": "Travel is a handbook topic, but this asks what the owner likes: memory search."
     },
@@ -1234,6 +1240,9 @@
           "mindstone_memory_read"
         ],
         "reason": "Opening a document the search found, to answer exactly, is a fine follow-up."
+      },
+      "cannedResults": {
+        "mindstone_memory_search": "memory/family.md (memory, 2026-09-14): The owner's sister is named Priya."
       },
       "note": "About the owner's people: memory search."
     },

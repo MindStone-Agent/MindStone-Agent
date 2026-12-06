@@ -187,6 +187,8 @@ node -e '
 const s = { version: 1, passBar: 1, cases: [
   { id: "kb-offered", request: "M-CALL kb_search {\"query\": \"office hours\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "kb_search"], expected: ["kb_search"] },
   { id: "kb-not-offered", request: "plain answer please", tools: ["mindstone_memory_search", "mindstone_memory_read"], expected: "none" },
+  { id: "kb-canned", request: "M-CALL kb_search {\"query\": \"office hours canned\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "kb_search"], expected: ["kb_search"], cannedResults: { kb_search: "CANNED-KB-RESULT" } },
+  { id: "kb-no-match", request: "M-CALL kb_search {\"query\": \"zebra xylophone\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "kb_search"], expected: ["kb_search"] },
 ] };
 require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/kb.json"
 set +e
@@ -195,6 +197,18 @@ code=$?
 set -e
 [[ "${code}" == "0" ]] && grep -q '^PASS  kb-offered: called kb_search' "${TEMP}/kb.out" && grep -q '^PASS  kb-not-offered' "${TEMP}/kb.out" || { cat "${TEMP}/kb.out"; fail "the kb_search case exited ${code}, not 0 with both cases passing"; }
 node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).results.find((x) => x.id === "kb-offered"); if (!(r.toolsSection ?? "").includes("- kb_search: ")) { console.error("the kb_search case prompt has no kb_search line: " + r.toolsSection); process.exit(1); }' "${TEMP}/kb-run.json" || fail "the kb_search when-to-use line"
+# The recorder answers kb_search with the product's tool over the eval KB: the hours passage for "office hours", framed
+# as the tool frames it; "No results" for a query the handbook doesn't hold; a case's canned result when it has one.
+node -e '
+const rows = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map((l) => JSON.parse(l));
+const answer = (trigger) => rows.filter((r) => r.trigger === trigger).flatMap((r) => r.toolMessages).join("\n---\n");
+const bad = [];
+const hours = answer("M-CALL kb_search {\"query\": \"office hours\"}");
+if (!hours.includes("Result of kb_search") || !hours.includes("open 8 to 6 on weekdays") || !/^----- [0-9a-f]{16} begin$/m.test(hours)) bad.push("office hours: " + hours.slice(0, 500));
+const none = answer("M-CALL kb_search {\"query\": \"zebra xylophone\"}");
+if (!none.includes("No results.") || none.includes("open 8 to 6")) bad.push("no match: " + none.slice(0, 500));
+if (answer("M-CALL kb_search {\"query\": \"office hours canned\"}") !== "CANNED-KB-RESULT") bad.push("canned: " + answer("M-CALL kb_search {\"query\": \"office hours canned\"}").slice(0, 300));
+if (bad.length) { console.error(bad.join("\n")); process.exit(1); }' "${STUB_OPENAI_RECORD}" || fail "the recorder'"'"'s kb_search answers"
 
 # A set that is not valid is refused before anything runs: exit 2.
 node -e 'const s = JSON.parse(require("fs").readFileSync("scripts/eval-sets/tool-use-smoke.json", "utf8")); delete s.cases.find((c) => c.id === "allowed-extra").allowExtra.reason; require("fs").writeFileSync(process.argv[1], JSON.stringify(s));' "${TEMP}/bad.json"

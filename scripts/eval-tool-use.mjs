@@ -371,11 +371,14 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           // fields a server answers with (refusal, annotations, audio) aren't all accepted in a request.
           const reasoning = Object.fromEntries(["reasoning_content", "reasoning", "reasoning_text", "reasoning_details"].filter((key) => message[key] !== undefined && message[key] !== null).map((key) => [key, message[key]]));
           messages.push({ role: "assistant", content: textOf(message.content) || null, ...reasoning, tool_calls: calls.map((call, n) => ({ id: ids[n], type: "function", function: { name: String(call.function?.name ?? ""), arguments: argumentText(call) } })) });
-          calls.forEach((call, n) => {
+          for (const [n, call] of calls.entries()) {
             const name = String(call.function?.name ?? "");
-            const canned = turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
+            // kb_search (#342 item 7) is answered by the product's own tool over the eval knowledge base, unless the
+            // case gives a canned result: a query the handbook answers gets its passage, any other "No results".
+            const searched = name === "kb_search" && turn.case.cannedResults?.[name] === undefined && evalKbSearch ? await evalKbSearch(argumentText(call)) : undefined;
+            const canned = searched ?? turn.case.cannedResults?.[name] ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
             messages.push({ role: "tool", tool_call_id: ids[n], content: canned });
-          });
+          }
         }
         // Pi never sees the calls, so a turn that called tools and then said nothing would read as no
         // answer and fail; the calls are what is scored, so it gets a line of text.
@@ -447,7 +450,7 @@ function writeConfig(runtime, model, tools) {
 /**
  * The eval's knowledge base (#342 item 7): a small office handbook of a made-up company, ingested as `mindstone kb
  * ingest` would, so the gateway offers kb_search to the cases that list it. Its id, name and description are what the
- * tool's description names; the recorder answers every call, so its text never reaches the model.
+ * tool's description names. The recorder answers kb_search calls by running the product's tool over it (kbSearchOver).
  */
 export const EVAL_KB = Object.freeze({
   id: "handbook",
@@ -470,6 +473,28 @@ async function writeEvalKnowledgebase(runtime) {
   const { ingestMindStoneKnowledgebase } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
   const ingested = await ingestMindStoneKnowledgebase(dir, EVAL_KB.id, {});
   if (!ingested.ok) throw Object.assign(new Error(`could not ingest the eval knowledge base: ${ingested.error}`), { exitCode: 2 });
+  evalKbSearch = await kbSearchOver(dir);
+}
+
+/**
+ * The recorder's answer to a kb_search call: the product's kb_search (kb-search-tool.ts) run over the eval knowledge
+ * base, as an owner's turn with no persona would run it (words only, no embedder), so the model sees what it would
+ * see. Arguments that aren't a JSON object are searched as an empty query, which the tool refuses.
+ */
+let evalKbSearch;
+export async function kbSearchOver(dir, root = ROOT) {
+  const { kbSearchToolsForTurn } = await import(join(root, "packages/mindstone-gateway/dist/kb-search-tool.js"));
+  const [tool] = kbSearchToolsForTurn({ config: { routing: { mode: "pi-session" }, knowledgebases: { dir } }, audience: "owner", components: {}, embedder: () => undefined });
+  if (!tool) throw Object.assign(new Error("the eval knowledge base offers no kb_search"), { exitCode: 2 });
+  return async (argumentsText) => {
+    let params = {};
+    try {
+      const parsed = JSON.parse(argumentsText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) params = parsed;
+    } catch {}
+    const result = await tool.execute("eval", params);
+    return result.content.map((part) => part.text).join("\n");
+  };
 }
 
 /** Pi's settings for the eval's sessions: no retries (a retried turn's calls would mix with the first try's), and the turn's deadline as the idle timeout. */
