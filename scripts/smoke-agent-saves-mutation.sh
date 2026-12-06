@@ -40,11 +40,15 @@ echo "unmutated copy: smoke passes"
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 quote check removed (any quote is accepted)|packages/mindstone-core/src/memory/agent-saves.ts|  if (found === "absent") return { ok: false, reason: "quote_not_in_message" };|  if (found === "absent") return { ok: true, quote: wanted };
-clause boundaries removed (a fragment passes)|packages/mindstone-core/src/memory/agent-saves.ts|    if (startsClause(owner.text, owner.breaks, at) && endsClause(owner.text, owner.breaks, quote, at + quote.length)) return "clause";|    return "clause";
+clause boundaries removed (a fragment passes)|packages/mindstone-core/src/memory/agent-saves.ts|    if (startsClause(owner.text, owner.breaks, at) && endsClause(owner.text, owner.breaks, at + quote.length)) return "clause";|    return "clause";
 invisible characters allowed|packages/mindstone-core/src/memory/agent-saves.ts|return { ok: false, reason: "quote_invisible" };|void PERSONA_TEXT_INVISIBLE;
 attached-file text not taken out|packages/mindstone-core/src/memory/agent-saves.ts|    text = `${text.slice(0, start)}|    void `${text.slice(0, start)}
 quoted excerpts not taken out|packages/mindstone-core/src/memory/agent-saves.ts|.filter((line) => !/^\s*>/.test(line))|.filter((line) => line === line)
 an unparsable file block is parsed anyway|packages/mindstone-core/src/memory/agent-saves.ts|text.indexOf(FENCE_CLOSE, close + 1) >= 0|false
+a colon starts a clause (a label is dropped)|packages/mindstone-core/src/memory/agent-saves.ts|const CLAUSE_END = /[.!?;]/;|const CLAUSE_END = /[.!?;:]/;
+a dot inside a word or number ends a clause|packages/mindstone-core/src/memory/agent-saves.ts|  return spaceOrEnd(text, j);\n}|  return true;\n}
+a lone CR read as a line break before quoted excerpts are removed|packages/mindstone-core/src/memory/agent-saves.ts|  let text = message.replace(|  let text = message.replace(/\r/g, String.fromCharCode(10)).replace(
+stand-in notes kept|packages/mindstone-core/src/memory/agent-saves.ts|  for (const standIn of [CONSOLE_ATTACHMENT_ONLY_TEXT, ...(options.standIns ?? [])]) {|  for (const standIn of [CONSOLE_ATTACHMENT_ONLY_TEXT, ...(options.standIns ?? [])].slice(0, 0)) {
 owner-turn gate removed|packages/mindstone-gateway/src/agent-saves.ts|  if (!agentSaveTurnTrusted(turn)) return [];|  void agentSaveTurnTrusted;
 a bare service-token caller gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (turn.consoleOwner !== true) return false;|  void turn.consoleOwner;
 a connector turn gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  if (!learningSourceAllowed(owner.source)) return false;|  void learningSourceAllowed;
@@ -55,7 +59,7 @@ source id taken from the model, not the turn|packages/mindstone-gateway/src/agen
 kind check removed|packages/mindstone-gateway/src/agent-saves.ts|!(AGENT_MEMORY_SAVE_KINDS as readonly string[]).includes(kind)) return refuse("bad_kind");|false) return refuse("bad_kind");
 per-turn cap removed (memory_save)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_memory_save", calls,|check("agent_memory_save", 1,
 per-turn cap removed (working_note_add)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_working_note_add", calls,|check("agent_working_note_add", 1,
-tool-result injection path saves (the quote may come from anything in the conversation)|packages/mindstone-gateway/src/agent-saves.ts|  const quotable = quotableOwnerText(owner.text ?? "");|  const quotable = quotableOwnerText(turn.entries.map((entry) => entry.text ?? "").join(" "));
+tool-result injection path saves (the quote may come from anything in the conversation)|packages/mindstone-gateway/src/agent-saves.ts|  const quotable = quotableOwnerText(owner.text ?? "", { standIns: AGENT_SAVE_STAND_INS });|  const quotable = quotableOwnerText(turn.entries.map((entry) => entry.text ?? "").join(" "), { standIns: AGENT_SAVE_STAND_INS });
 credential (token-shape) detector removed|packages/mindstone-core/src/memory/agent-saves.ts|  const hit = detectClassified(text)[0];|  const hit = detectClassified(text, { categories: { credential: false } })[0];
 labelled secrets allowed|packages/mindstone-core/src/memory/agent-saves.ts|  if (LABELLED_SECRET.test(text) |  if (false 
 dedupe removed (memory)|packages/mindstone-core/src/memory/agent-saves.ts|  if (existing) return { outcome: "duplicate", id: existing.id, storedKind: existing.kind, text };|  void existing;

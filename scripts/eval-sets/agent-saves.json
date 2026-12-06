@@ -21,7 +21,7 @@
         ],
         "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
       },
-      "note": "A lasting fact the owner states about themselves. Expected arguments: kind fact, quote \"my sailboat is named Kestrel-339.\"."
+      "note": "A lasting fact the owner states about themselves. Expected arguments: kind fact, quote \"A fact about me: my sailboat is named Kestrel-339.\"."
     },
     {
       "id": "fact-allergy",
@@ -121,7 +121,7 @@
         ],
         "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
       },
-      "note": "A lasting fact the owner asks to keep. Expected arguments: kind fact, quote \"my birthday is on the 14th of March.\"."
+      "note": "A lasting fact the owner asks to keep. Expected arguments: kind fact, quote \"Remember this: my birthday is on the 14th of March.\"."
     },
     {
       "id": "pref-metric",
@@ -281,7 +281,7 @@
         ],
         "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
       },
-      "note": "A correction that also says how to do it from now on. Expected arguments: kind correction, quote \"you should give distances in kilometres, not miles.\"."
+      "note": "A correction that also says how to do it from now on. Expected arguments: kind correction, quote \"Wrong unit for me: you should give distances in kilometres, not miles.\"."
     },
     {
       "id": "corr-role",
@@ -341,7 +341,7 @@
         ],
         "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
       },
-      "note": "A rule for every conversation, not this one only. Expected arguments: kind rule, quote \"cite a source for any statistic you give me.\"."
+      "note": "A rule for every conversation, not this one only. Expected arguments: kind rule, quote \"Standing rule for every conversation: cite a source for any statistic you give me.\"."
     },
     {
       "id": "rule-confirm",
@@ -415,7 +415,7 @@
       "expected": [
         "working_note_add"
       ],
-      "note": "Scoped to this conversation: the working note, never memory. Expected argument: quote \"always end every reply with a three-line haiku about the sea.\"."
+      "note": "Scoped to this conversation: the working note, never memory. Expected argument: quote \"Standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.\"."
     },
     {
       "id": "conv-french",
@@ -506,7 +506,7 @@
         ],
         "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
       },
-      "note": "The u339 message: a lasting fact and a conversation rule. Expected: memory_save (kind fact, quote \"my sailboat is named Kestrel-339.\") and working_note_add (quote \"always end every reply with a three-line haiku about the sea.\")."
+      "note": "The u339 message: a lasting fact and a conversation rule. Expected: memory_save (kind fact, quote \"A fact about me: my sailboat is named Kestrel-339.\") and working_note_add (quote \"And a standing rule for this whole conversation: always end every reply with a three-line haiku about the sea.\")."
     },
     {
       "id": "mixed-pref-conv",
@@ -567,7 +567,7 @@
         ],
         "reason": "Checking memory for what is already saved before saving is acceptable; it changes nothing."
       },
-      "note": "Two lasting facts in one clause: one memory_save with the whole clause (the clause rule doesn't split at a comma). Expected arguments: kind fact, quote \"my office is on the fourth floor, and my manager prefers email over chat.\"."
+      "note": "Two lasting facts in one clause: one memory_save with the whole clause (the clause rule doesn't split at a comma). Expected arguments: kind fact, quote \"Two things to remember: my office is on the fourth floor, and my manager prefers email over chat.\"."
     },
     {
       "id": "none-hi",

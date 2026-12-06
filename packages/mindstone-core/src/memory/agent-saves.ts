@@ -81,15 +81,23 @@ export type AgentQuoteRefusal =
 export const CONSOLE_FILE_CONTEXT_START = "Attached document(s):\n```md";
 const FENCE_CLOSE = "\n```";
 
+/** The Console's stand-in for a turn with attachments and no typed text (files/context.ts ATTACHMENT_ONLY_TEXT). */
+export const CONSOLE_ATTACHMENT_ONLY_TEXT = "Please refer to the attached file(s).";
+
 /**
- * The part of an owner's message that is their own typed words: the message with the Console's file-context
- * block and every blockquote line taken out. Taking text out only ever makes less quotable, so a blockquote the
- * owner typed themselves goes too. `file_context_unparsed`: the message has the file-context start but not
- * exactly one block with exactly one closing fence after it (a file whose text holds a fence, a typed code block
- * after it, two blocks): which part is the owner's can't be told with certainty, so nothing in it is quotable.
+ * The part of an owner's message that is their own typed words: the message with every blockquote line, the
+ * Console's file-context block and the stand-in notes taken out. Taking text out only ever makes less quotable, so
+ * a blockquote the owner typed themselves goes too.
+ * - Blockquote lines first, on the raw split at "\n" (only "\r\n" read as a line break): the Console prefixes
+ *   every line of a quoted excerpt it splits at "\n", so a lone "\r" inside one is part of that line.
+ * - The file block: `file_context_unparsed` when the message has its start but not exactly one block with exactly
+ *   one closing fence after it (a file whose text holds a fence, a typed code block after it, two blocks): which
+ *   part is the owner's can't be told with certainty, so nothing in it is quotable.
+ * - `standIns`: text the gateway or the Console puts in place of an attachment (an image note, which may hold a
+ *   vision model's description; a file not read), each a string or a pattern, replaced by a line break.
  */
-export function quotableOwnerText(message: string): { ok: true; text: string; fileContext: boolean } | { ok: false; reason: "file_context_unparsed" } {
-  let text = message.replace(/\r\n?/g, "\n");
+export function quotableOwnerText(message: string, options: { standIns?: ReadonlyArray<string | RegExp> } = {}): { ok: true; text: string; fileContext: boolean } | { ok: false; reason: "file_context_unparsed" } {
+  let text = message.replace(/\r\n/g, "\n").split("\n").filter((line) => !/^\s*>/.test(line)).join("\n");
   const start = text.indexOf(CONSOLE_FILE_CONTEXT_START);
   let fileContext = false;
   if (start >= 0) {
@@ -100,21 +108,25 @@ export function quotableOwnerText(message: string): { ok: true; text: string; fi
     text = `${text.slice(0, start)}\n${text.slice(close + FENCE_CLOSE.length)}`;
     fileContext = true;
   }
-  text = text.split("\n").filter((line) => !/^\s*>/.test(line)).join("\n");
+  for (const standIn of [CONSOLE_ATTACHMENT_ONLY_TEXT, ...(options.standIns ?? [])]) {
+    text = typeof standIn === "string" ? text.split(standIn).join("\n") : text.replace(new RegExp(standIn.source, standIn.flags.includes("g") ? standIn.flags : `${standIn.flags}g`), "\n");
+  }
   return { ok: true, text, fileContext };
 }
 
 /** Zero-width characters an editor or a paste can leave in the owner's text: taken out before matching, so they never cause a refusal. */
-const ZERO_WIDTH = /[​‌‍⁠﻿]/g;
+const ZERO_WIDTH = /[\u200b\u200c\u200d\u2060\ufeff]/g;
+/** Variation selectors (U+FE0F after an emoji, and the rest): taken out of the owner's text and the quote alike, so an emoji clause can be saved. */
+const VARIATION_SELECTORS = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu;
 
-/** Text as quotes are compared: NFC, zero-width characters out, every run of whitespace one space, trimmed. */
+/** Text as quotes are compared: NFC, zero-width characters and variation selectors out, every run of whitespace one space, trimmed. */
 export function normalizeQuoteText(text: string): string {
-  return text.normalize("NFC").replace(ZERO_WIDTH, "").replace(/\s+/g, " ").trim();
+  return text.normalize("NFC").replace(ZERO_WIDTH, "").replace(VARIATION_SELECTORS, "").replace(/\s+/g, " ").trim();
 }
 
 /** The owner's text normalised as quotes are, with the positions of the spaces that stand for a line break. */
 function normalizeOwnerText(text: string): { text: string; breaks: Set<number> } {
-  const source = text.normalize("NFC").replace(ZERO_WIDTH, "").trim();
+  const source = text.normalize("NFC").replace(ZERO_WIDTH, "").replace(VARIATION_SELECTORS, "").trim();
   let out = "";
   const breaks = new Set<number>();
   for (const run of source.split(/(\s+)/)) {
@@ -131,27 +143,47 @@ function normalizeOwnerText(text: string): { text: string; breaks: Set<number> }
 
 /** One pair of quote marks a model may put around its quote (straight, curly or guillemets). */
 const OUTER_QUOTES = /^(["'“‘«])([\s\S]*)(["'”’»])$/;
-/** What ends a clause: the quote starts after one of these (or a line break, or the message start) and ends at one. */
-const CLAUSE_END = /[.!?;:]/;
-const OPENERS = /["'“‘«(\[]/;
-const CLOSERS = /["'”’»)\]]/;
+/**
+ * What ends a sentence or clause: . ! ? or ; followed by whitespace or the message end. Not a colon (a quote keeps
+ * its label: "Don't: share my calendar" never yields "share my calendar"), and not a dot inside a word or number
+ * ("prod.example.com", "$1.500").
+ */
+const CLAUSE_END = /[.!?;]/;
+const OPENERS = /["'\u201c\u2018\u00ab(\[]/;
+const CLOSERS = /["'\u201d\u2019\u00bb)\]]/;
+
+/** Whether position `k` is the end of the text or a space (normalised whitespace). */
+function spaceOrEnd(text: string, k: number): boolean {
+  return k >= text.length || text[k] === " ";
+}
+
+/** Whether the punctuation at `k` ends a clause: . ! ? or ;, then (after any closing marks) a space or the end. */
+function endsAt(text: string, k: number): boolean {
+  if (!CLAUSE_END.test(text[k] ?? "")) return false;
+  let j = k + 1;
+  while (j < text.length && CLOSERS.test(text[j]!)) j += 1;
+  return spaceOrEnd(text, j);
+}
 
 function startsClause(text: string, breaks: Set<number>, at: number): boolean {
   let i = at;
   while (i > 0 && OPENERS.test(text[i - 1]!)) i -= 1;
   if (i === 0) return true;
-  const before = text[i - 1]!;
-  if (CLAUSE_END.test(before)) return true;
-  if (before !== " ") return false;
-  return breaks.has(i - 1) || i - 1 === 0 || CLAUSE_END.test(text[i - 2]!);
+  if (text[i - 1] !== " ") return false;
+  if (breaks.has(i - 1)) return true;
+  // The clause end just before the space: walk back over closing marks to the punctuation.
+  let k = i - 2;
+  while (k >= 0 && CLOSERS.test(text[k]!)) k -= 1;
+  return k >= 0 && endsAt(text, k);
 }
 
-function endsClause(text: string, breaks: Set<number>, quote: string, end: number): boolean {
-  if (CLAUSE_END.test(quote.at(-1)!)) return true;
+function endsClause(text: string, breaks: Set<number>, end: number): boolean {
+  // The quote's own last character ends the clause only when a space or the end follows it.
+  if (endsAt(text, end - 1)) return true;
   let j = end;
   while (j < text.length && CLOSERS.test(text[j]!)) j += 1;
   if (j === text.length) return true;
-  if (CLAUSE_END.test(text[j]!)) return true;
+  if (endsAt(text, j)) return true;
   return text[j] === " " && breaks.has(j);
 }
 
@@ -160,7 +192,7 @@ function quoteIsClause(owner: { text: string; breaks: Set<number> }, quote: stri
   let found = false;
   for (let at = owner.text.indexOf(quote); at >= 0; at = owner.text.indexOf(quote, at + 1)) {
     found = true;
-    if (startsClause(owner.text, owner.breaks, at) && endsClause(owner.text, owner.breaks, quote, at + quote.length)) return "clause";
+    if (startsClause(owner.text, owner.breaks, at) && endsClause(owner.text, owner.breaks, at + quote.length)) return "clause";
   }
   return found ? "fragment" : "absent";
 }
@@ -171,8 +203,9 @@ function visibleLength(text: string): number {
 
 /**
  * Whether `quote` is a whole clause of the owner's quotable text (quotableOwnerText): after whitespace is
- * normalised, a verbatim span that starts at the message start or after . ! ? ; : or a line break (an opening
- * quote mark or bracket allowed between) and ends at one of those, a closing mark, or the message end. Case and
+ * normalised, a verbatim span that starts at the message start, a line break, or after . ! ? or ; and a space (an
+ * opening quote mark or bracket allowed between), and ends at a line break, the message end, or . ! ? or ; that a
+ * space or the end follows (a closing mark allowed between). A colon is not a boundary. Case and
  * punctuation must match; one pair of quote marks around the whole quote is dropped. At least
  * AGENT_SAVE_QUOTE_MIN_CHARS visible characters and at most `maxChars`; no invisible, control, direction or tag
  * characters. The span returned is the owner's own text.
@@ -180,7 +213,9 @@ function visibleLength(text: string): number {
 export function checkOwnerQuote(quote: unknown, ownerText: string, maxChars: number): { ok: true; quote: string } | { ok: false; reason: AgentQuoteRefusal } {
   if (typeof quote !== "string" || !quote.trim()) return { ok: false, reason: "quote_missing" };
   // Checked on the quote as sent (zero-width characters included): they can hide text from whoever reads the memory.
-  if (PERSONA_TEXT_INVISIBLE.test(quote.replace(/[\n\t\r]/g, " ")) || PROPOSAL_UNSAFE_TEXT.test(quote.replace(/[\n\t\r]/g, " "))) return { ok: false, reason: "quote_invisible" };
+  // Variation selectors are the one exception, taken out on both sides (an emoji's U+FE0F).
+  const sent = quote.replace(VARIATION_SELECTORS, "").replace(/[\n\t\r]/g, " ");
+  if (PERSONA_TEXT_INVISIBLE.test(sent) || PROPOSAL_UNSAFE_TEXT.test(sent)) return { ok: false, reason: "quote_invisible" };
   let wanted = normalizeQuoteText(quote);
   const outer = OUTER_QUOTES.exec(wanted);
   if (outer) wanted = normalizeQuoteText(outer[2]!);
@@ -195,12 +230,17 @@ export function checkOwnerQuote(quote: unknown, ownerText: string, maxChars: num
 // --- Secrets.
 
 /**
- * A labelled secret: a word that names one, then (after "is", ":", "=" or "-") a value. Linear: each part is a
- * bounded run that can start only where the character before is not part of it.
+ * A labelled secret: a word that names one, up to four words more ("password for the router"), then "is", "was",
+ * ":", "=", "-" or "->" and a value. Best-effort: a word list, so other phrasings get through, and a label word used
+ * plainly ("The password is changed every 90 days.") is refused too. Linear: every part is bounded, or a run with
+ * nothing after it to fail on.
  */
-const LABELLED_SECRET = /(?<![A-Za-z])(?:password|passwd|passcode|passphrase|pass code|pin(?: code| number)?|secret(?: key| access key)?|ssn|social security number|security code|cvv|cvc|api key|access key|private key|recovery code|backup code|wi-?fi key)\s{0,3}(?:is|was|=|:|-)\s{0,3}["'`]?[^\s"'`]{3,}/i;
-/** A PIN, passcode or SSN said without a separator ("my PIN 4321"): the label then a run of at least four digits. */
+const SECRET_LABEL = "(?:password|passwd|passcode|passphrase|pass code|pass|pwd|pw|pin(?: code| number)?|code|secret(?: key| access key)?|security answer|security code|ssn|ss#|social security(?: number)?|cvv|cvc|api key|access key|private key|recovery code|backup code|wi-?fi key)";
+const LABELLED_SECRET = new RegExp(`(?<![A-Za-z])${SECRET_LABEL}(?:\\s{1,3}[^\\s:=]{1,24}){0,4}\\s{0,3}(?:is|was|=|:|->|-)\\s{0,3}["'\`]?[^\\s"'\`]{3,}`, "i");
+/** A PIN, passcode or SSN said without a separator ("my PIN 4821"): the label then a run of at least four digits. */
 const LABELLED_NUMBER = /(?<![A-Za-z])(?:pin|passcode|password|ssn|cvv)\s{1,3}(?:number\s{1,3}|code\s{1,3})?[0-9](?:[ -]?[0-9]){3}/i;
+/** ddd-dd-dddd anywhere, as an SSN (the classification detector leaves out ranges never issued; a memory need not). */
+const BARE_SSN = /(?<![0-9])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9])/;
 /** An AWS-style secret key (40 characters of base64 with upper, lower and digits): it has no prefix of its own. */
 const BARE_SECRET_KEY = /(?<![A-Za-z0-9/+=])(?=[A-Za-z0-9/+]{0,39}[0-9])(?=[A-Za-z0-9/+]{0,39}[a-z])(?=[A-Za-z0-9/+]{0,39}[A-Z])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])/;
 
@@ -214,6 +254,7 @@ export function agentQuoteSecret(text: string): string | undefined {
   const hit = detectClassified(text)[0];
   if (hit) return hit.category;
   if (LABELLED_SECRET.test(text) || LABELLED_NUMBER.test(text)) return "labelled_secret";
+  if (BARE_SSN.test(text)) return "us_ssn";
   if (BARE_SECRET_KEY.test(text)) return "secret_key";
   return undefined;
 }
