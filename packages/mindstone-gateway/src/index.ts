@@ -3883,7 +3883,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       doctor: classificationDoctorChecks({
         raw,
         agentModels: Object.fromEntries(Object.keys(gateConfig.config?.agents ?? {}).map((id) => [id, resolveAgentModelId({ config: gateConfig.config, agentId: id })])),
-      }).map((check) => ({ ...check, ...(check.detail ? { detail: check.detail.split("; ").map((part) => classificationIssueText(part)).join("; ") } : {}) })),
+      }).map((check) => {
+        if (!check.detail) return check;
+        // The invalid-config line is rebuilt from the problems themselves, each without its value; the fix text kept.
+        if (check.id === "classification.config" && !resolved.ok) {
+          const fix = check.detail.lastIndexOf(". Fix: ");
+          return { ...check, detail: `${resolved.errors.map((issue) => classificationIssueText(issue)).join("; ")}${fix >= 0 ? check.detail.slice(fix) : ""}` };
+        }
+        return { ...check, detail: maskInlineSecrets(check.detail) };
+      }),
     });
     return;
   }

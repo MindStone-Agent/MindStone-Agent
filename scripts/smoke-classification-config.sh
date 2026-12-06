@@ -137,6 +137,13 @@ same([r.status, stored().enabled], [200, false], "turned off");
 check(!("classification" in (await chat(`hi again ${TOKEN}`))), "off: turns carry no classification field");
 same((await call("POST", "/admin/permissions/advanced", { enabled: false })).status, 200, "advanced settings revoked");
 same((await patch({ enabled: true })).status, 403, "turning it back on needs the permission again");
+// A bare value under a masked key (a valid level set, so the detector's own check runs): no answer quotes it.
+const bare = JSON.parse(fs.readFileSync(configFile, "utf8"));
+bare.classification = { enabled: false, detectors: { credential: { level: "x; hunter2barevalue", note: "n" } } };
+fs.writeFileSync(configFile, JSON.stringify(bare, null, 2));
+r = await call("GET", "/admin/config/classification");
+check(r.body.valid === false && r.body.errors.some((issue) => issue.includes("detectors.credential.level")) && !JSON.stringify(r.body).includes("hunter2barevalue"), `a bare masked value is quoted nowhere (errors, doctor): ${JSON.stringify(r.body.errors)} ${JSON.stringify(r.body.doctor)}`);
+check(r.body.doctor.some((line) => line.id === "classification.config" && line.detail.includes("Fix:")), "the doctor line keeps its fix text");
 // A block edited on the host that is invalid and on (every turn refused) can be turned off through the API,
 // and GET's problems mask what they quote.
 const hostEdit = JSON.parse(fs.readFileSync(configFile, "utf8"));
