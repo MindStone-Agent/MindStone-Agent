@@ -166,7 +166,8 @@ export function recordTurnClassification(input: {
       },
       conversation: conversationHmac(input.sessionKey, options),
       ...(input.runId ? { runId: input.runId } : {}),
-      ruleId: outcome.outcome === "refuse" && outcome.why === "approval_pending" ? `${outcome.ruleId}.approval (refused until approval exceptions land)` : outcome.ruleId,
+      // An approval outcome refuses until approval exceptions land (PR 10): the rule id says it was the approval rule.
+      ruleId: outcome.outcome === "refuse" && outcome.why === "approval_pending" ? `${outcome.ruleId}.approval` : outcome.ruleId,
     }, options);
     return { event };
   } catch (error) {

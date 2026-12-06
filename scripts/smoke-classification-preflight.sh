@@ -363,6 +363,11 @@ require("http").createServer((req, res) => {
     if (ctl.status) { res.writeHead(ctl.status, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "the stub was told to fail", type: "server_error" } })); return; }
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
     res.writeHead(200, { "content-type": "text/event-stream" });
+    if (ctl.dribble) {
+      res.write(chunk({ role: "assistant", content: "part one of a reply from " + body.model }, null));
+      setTimeout(() => { if (res.destroyed) return; res.write(chunk({ content: " and the rest" }, null)); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); }, 4000);
+      return;
+    }
     res.write(chunk({ role: "assistant", content: "reply " + n + " from " + body.model }, null));
     res.write(chunk({}, "stop"));
     res.end("data: [DONE]\n\n");
@@ -448,6 +453,24 @@ check(t.reply.includes("so stub/m2 answered."), "and says so");
   const firstNote = deltas.findIndex((delta) => typeof delta.reasoning_content === "string" && delta.reasoning_content.includes("so stub/m2 answered"));
   const firstText = deltas.findIndex((delta) => typeof delta.content === "string" && delta.content.length > 0);
   check(firstNote !== -1 && firstText !== -1 && firstNote < firstText, "streamed: the route note comes before the first token");
+}
+
+// A streamed reply the user stops is kept, labelled at its turn's level with the model it ran on.
+{
+  ctl({ dribble: true });
+  const gone = new AbortController();
+  const headers = { ...auth, "content-type": "application/json", "x-mindstone-user-id": "smoke-user", "x-mindstone-user-role": "admin", "x-mindstone-conversation-id": "c-stopped" };
+  const response = await fetch(process.env.URL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "mindstone/default", messages: [U(`stop me ${CARD}`)], stream: true }), signal: gone.signal });
+  const reader = response.body.getReader();
+  let seen = "";
+  while (!seen.includes("part one")) { const { value, done } = await reader.read(); if (done) break; seen += new TextDecoder().decode(value); }
+  gone.abort();
+  ctl({});
+  let stopped;
+  for (let i = 0; i < 80 && !stopped; i += 1) { await new Promise((resolve) => setTimeout(resolve, 100)); stopped = transcript(sessionOf("c-stopped")).find((entry) => entry.role === "assistant" && entry.metadata?.stopped); }
+  check(Boolean(stopped), "stopped: the shown part of the reply is kept");
+  same([stopped.classification.level, stopped.classification.by, stopped.classification.model, stopped.classification.requestedModel], ["confidential", "inherited", "stub/m2", "stub/m1"], "stopped: labelled at its turn's level, with the model it ran on");
+  await new Promise((resolve) => setTimeout(resolve, 500));
 }
 
 // Refused: a credential is Restricted, and no model here is cleared for it but m2/m3 (not the agent's), with refuse.

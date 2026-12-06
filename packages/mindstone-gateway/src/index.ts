@@ -2525,6 +2525,8 @@ async function runConfiguredRouteUncounted(input: {
    * recorded with the conversation's level, so a reset knows which conversation to move.
    */
   rotationBase?: string;
+  /** Told the turn's classification level and the model it runs on, once preflight allows it (#324 PR 2): a stopped reply's label. */
+  onClassified?: (decided: { level: string; reasons: readonly string[]; model: string; requestedModel: string }) => void;
 }): Promise<{
   routed: boolean;
   status: number;
@@ -2604,6 +2606,7 @@ async function runConfiguredRouteUncounted(input: {
   const requestedModelId = model.id;
   if (classified?.outcome.outcome === "route") model = { ...model, id: classified.outcome.model };
   const routeNotice = classified ? classificationNoticeText(classification.policy, classified.outcome, noticeSurfaceOf(source?.substrate)) : undefined;
+  if (classified) input.onClassified?.({ level: classified.ledger.level, reasons: classified.ledger.reasons, model: model.id, requestedModel: requestedModelId });
 
   const run = runManager.start({
     sessionKey: input.sessionKey,
@@ -4108,12 +4111,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   // Reset a connector conversation's classification level (#324 PR 2, §3.3): advanced settings, audited.
   // The conversation moves to a fresh session, so its history isn't sent again; nothing is relabelled.
   const classificationResetMatch = /^\/admin\/classification\/sessions\/([0-9a-f]{32})\/reset$/.exec(url.pathname);
-  if (req.method === "POST" && classificationResetMatch) {
+  // Off, the route doesn't exist (as before this PR): it falls through to "not found".
+  if (req.method === "POST" && classificationResetMatch && classificationPolicyFor(gateConfig.config).enabled) {
     const loaded = classificationPolicyFor(gateConfig.config);
-    if (!loaded.enabled) {
-      refuse(409, { error: "data classification is off", code: "classification_off" }, { reason: "classification_off", action: "classification_session_reset" });
-      return;
-    }
     if (!readAdminPermissions(paths.dataDir).advancedSettings) {
       refuse(403, { error: "resetting a conversation's classification level needs the advanced-settings permission" }, { reason: "advanced", action: "classification_session_reset", conversation: classificationResetMatch[1] });
       return;
@@ -8392,6 +8392,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // surface's run on the same session is left alone. Stopping it frees the session for the
     // conversation's next message, which would otherwise wait for a reply nobody reads.
     let runId: string | undefined;
+    // The turn's level, once preflight allowed it: what a stopped reply is labelled at (§2.3).
+    let decidedTurn: { level: string; reasons: readonly string[]; model: string; requestedModel: string } | undefined;
     let clientGone = false;
     const onClientClose = (): void => {
       if (res.writableEnded || clientGone) return;
@@ -8409,7 +8411,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (!text) return;
       recordConversationPath(text);
       try {
-        const stoppedLabel = labelEntry(chatClassification.policy, { text });
+        // A reply is at its turn's level, raised by detectors, with the model it ran on.
+        const detected = labelEntry(chatClassification.policy, { text, ...(decidedTurn ? { floor: decidedTurn.level, by: "inherited" as const, reasons: decidedTurn.reasons } : {}) });
+        const stoppedLabel = detected && decidedTurn ? { ...detected, model: decidedTurn.model, ...(decidedTurn.model !== decidedTurn.requestedModel ? { requestedModel: decidedTurn.requestedModel } : {}) } : detected;
         appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true }, ...(stoppedLabel ? { classification: stoppedLabel } : {}) });
       } catch {
         // The transcript line is for whoever reads it later; the stop goes on without it.
@@ -8431,6 +8435,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
         },
         identityFormation,
+        onClassified: (decided) => {
+          decidedTurn = decided;
+        },
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
         onRunStarted: (id) => {
           runId = id;
