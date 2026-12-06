@@ -192,6 +192,17 @@ export function lowerConversationLevelForRewind(
   return removed;
 }
 
+/** Drops the raise a turn made when the turn was then not sent after all (refused by the last check). */
+export function dropConversationRaise(input: { sessionKey: string; runId: string }, options: Options = {}): number {
+  const read = readConversationSidecar(input.sessionKey, options);
+  if (!read.sidecar) return 0;
+  const raises = read.sidecar.raises.filter((raise) => raise.runId !== input.runId);
+  const removed = read.sidecar.raises.length - raises.length;
+  if (removed === 0) return 0;
+  writePrivate(sidecarPath(read.sidecar.conversation, options), `${JSON.stringify({ ...read.sidecar, raises, updatedAt: new Date().toISOString() }, null, 2)}\n`);
+  return removed;
+}
+
 type Rotations = { schema: 1; sessions: Record<string, number> };
 
 function rotationsPath(options: Options): string {

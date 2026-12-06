@@ -24,6 +24,7 @@ import {
   withConversationClassificationLock,
   classificationModelCheck,
   ClassificationModelCheckError,
+  dropConversationRaise,
   CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
   type PreflightOutcome,
 } from "../classification/index.js";
@@ -690,7 +691,15 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   } catch (error) {
     // The model the turn would really reach isn't cleared: nothing was sent, and the user is told.
     if (classified && error instanceof ClassificationModelCheckError) {
-      return refusedTurn({ outcome: "refuse", requestedModel: error.model, why: "uncleared", level: error.level, reasons: classified.ledger.reasons, ruleId: "model_check" });
+      const refusal: Extract<PreflightOutcome, { outcome: "refuse" }> = { outcome: "refuse", requestedModel: error.model, why: "uncleared", level: error.level, reasons: classified.ledger.reasons, ruleId: "model_check" };
+      // Nothing was sent: this turn's raise goes, and the refusal is recorded like any other.
+      try {
+        dropConversationRaise({ sessionKey: input.sessionKey, runId });
+      } catch {
+        // The raise stays: the conversation is held at the higher level, which is safe.
+      }
+      recordTurnClassification({ classified: { ...classified, outcome: refusal }, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+      return refusedTurn(refusal);
     }
     throw error;
   }

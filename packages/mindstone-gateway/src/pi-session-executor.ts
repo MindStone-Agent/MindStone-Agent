@@ -1527,16 +1527,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       if ((request.metadata?.[PI_SESSION_REWIND_METADATA_KEY] as { mustRewind?: unknown } | undefined)?.mustRewind === true && !rewind.rewound) throw new PiSessionRewindRequiredError();
       // Data classification's last check (#324 PR 2): the model Pi resolved (an unknown id falls back to
       // the default) against the conversation's level now, which a concurrent turn may have raised. A
-      // refusal puts back a rewind it moved: nothing was sent.
+      // refusal sends nothing; a rewind's move is in this session manager's memory only, and it is dropped.
       const classificationCheck = request.metadata?.[CLASSIFICATION_MODEL_CHECK_METADATA_KEY];
-      if (typeof classificationCheck === "function") {
-        try {
-          (classificationCheck as ClassificationModelCheck)({ model: `${model.provider}/${model.id}`, rewound: rewind.rewound });
-        } catch (error) {
-          if (rewind.rewound) rewind.undo();
-          throw error;
-        }
-      }
+      if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${model.provider}/${model.id}`, rewound: rewind.rewound });
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });

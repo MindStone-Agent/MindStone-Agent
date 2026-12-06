@@ -64,6 +64,7 @@ import {
   withConversationClassificationLock,
   classificationModelCheck,
   ClassificationModelCheckError,
+  dropConversationRaise,
   CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
   type PreflightOutcome,
   type TurnClassification,
@@ -3200,6 +3201,12 @@ async function runConfiguredRouteUncounted(input: {
     if (classified && (error instanceof PiSessionRewindRequiredError || error instanceof ClassificationModelCheckError)) {
       // The model check names the model the turn would actually have reached and the level it found.
       const checked = error instanceof ClassificationModelCheckError ? error : undefined;
+      // Nothing was sent: the raise this turn recorded before the run goes too.
+      try {
+        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken });
+      } catch (dropError) {
+        console.warn(`[mindstone] a refused turn's classification raise could not be removed: ${dropError instanceof Error ? dropError.message : String(dropError)}`);
+      }
       const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: checked?.model ?? requestedModelId, why: "uncleared", level: checked?.level ?? classified.fullLedger.level, reasons: classified.fullLedger.reasons, ruleId: checked ? "model_check" : classified.outcome.ruleId };
       return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
     }
@@ -8467,7 +8474,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       keepStoppedReply();
       return;
     }
-    recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
+    // A turn data classification refused never reached the session: the path isn't moved on, so it
+    // keeps agreeing with the session (an edit afterwards then matches what the session holds).
+    if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && (endedOnFailure || modelReturnedNoText(routed.body))) {
       // The route finished, or failed because its model never answered (#147), and its last model call

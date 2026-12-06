@@ -174,7 +174,7 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   for (const text of [routeText, consoleText]) ok(!text.includes(TOKEN) && !text.includes("4111"), "a notice never quotes the content");
   eq(classifyTurn !== undefined, true, "classifyTurn exported");
   eq(classificationResponseField(route), { outcome: "route", level: "confidential", model: "local/small", requestedModel: "openai/gpt-5", reasons: ["payment_card"] }, "the API field");
-  eq([noticeSurfaceOf("openai"), noticeSurfaceOf("connector:slack"), noticeSurfaceOf("gateway-rest"), noticeSurfaceOf("gateway-rpc"), noticeSurfaceOf("mindstone-cli")], ["console", "connector", "rest", "rest", "rest"], "surfaces");
+  eq([noticeSurfaceOf("openai"), noticeSurfaceOf("connector:slack"), noticeSurfaceOf("gateway-rest"), noticeSurfaceOf("gateway-rpc"), noticeSurfaceOf("mindstone-cli")], ["console", "connector", "rest", "rest", "cli"], "surfaces");
   eq(classificationNoticeText(policy, allow, "console"), undefined, "allow: no notice");
 }
 
@@ -291,6 +291,13 @@ const entry = (role, text, classification) => ({ id: Math.random().toString(36),
   const routed = await turn("agent:default:cli-route", `card ${CARD}`, onCfg);
   eq([routed.classification.outcome, calls.at(-1).model.id, routed.model], ["route", "local/small", "local/small"], "a routed CLI turn runs on the target");
   ok(routed.assistantEntry.text.endsWith("so local/small answered.)"), "with the route note after the reply");
+  // The provider's last check (Pi falling back to another model): refused, recorded as an event, raise dropped.
+  const eventsBefore = fs.existsSync(classificationEventsPath()) ? fs.readFileSync(classificationEventsPath(), "utf8").trim().split("\n").length : 0;
+  const fallback = { id: "fake", async completeChat(request) { request.metadata[core.CLASSIFICATION_MODEL_CHECK_METADATA_KEY]({ model: "openai/gpt-5", rewound: false }); return { role: "assistant", text: "never", model: request.model }; } };
+  const checked = await runMindStoneChatTurn({ agentId: "default", sessionKey: "agent:default:cli-check", message: `card ${CARD}`, config: onCfg, provider: fallback, model: { id: "openai/gpt-5", provider: "fake", contextWindowTokens: 128000 } });
+  eq([checked.classification.outcome, checked.assistantEntry.metadata.event], ["refuse", "classification_decision"], "CLI: a fallback to an uncleared model is refused");
+  const lastEvent = JSON.parse(fs.readFileSync(classificationEventsPath(), "utf8").trim().split("\n").at(-1));
+  eq([fs.readFileSync(classificationEventsPath(), "utf8").trim().split("\n").length, lastEvent.outcome, lastEvent.ruleId], [eventsBefore + 2, "refuse", "model_check"], "CLI: the model-check refusal writes its event (after the route event preflight wrote)");
 }
 console.log(`classification preflight unit assertions passed (${count})`);
 NODE
@@ -491,6 +498,32 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   a = await turn("c-edit", [e1, ea1, e2edit, A(a.reply), U("and after the edit?")]);
   same(stubCalls().at(-1).model, "m1", "after the edit the conversation is no longer Confidential");
 }
+// An edit allowed on a model cleared for the old level still lowers the conversation once it settles.
+{
+  const m2 = { body: { model: "stub/m2" } };
+  const p1 = U("cleared first"), p2 = U(`cleared second ${CARD}`);
+  let a = await turn("c-cleared-edit", [p1], m2);
+  const pa1 = A(a.reply);
+  a = await turn("c-cleared-edit", [p1, pa1, p2], m2);
+  same(stubCalls().at(-1).model, "m2", "cleared edit: the card turn runs on the cleared model it asked for");
+  a = await turn("c-cleared-edit", [p1, pa1, U("cleared second, edited")], m2);
+  same(core.readConversationSidecar(sessionOf("c-cleared-edit")).sidecar.raises, [], "cleared edit: the settled rewind lowered the conversation (the edit didn't re-record the old level)");
+  a = await turn("c-cleared-edit", [p1, pa1, U("cleared second, edited"), A(a.reply), U("now on the default model")]);
+  same(stubCalls().at(-1).model, "m1", "cleared edit: the next turn runs on the agent's model");
+}
+// A refused turn doesn't move the conversation's path, so editing an earlier message still works.
+{
+  const q0 = U("refedit zero"), q1 = U(`refedit one ${CARD}`);
+  let a = await turn("c-refedit", [q0]);
+  const qa0 = A(a.reply);
+  a = await turn("c-refedit", [q0, qa0, q1]);
+  const qa1 = A(a.reply);
+  a = await turn("c-refedit", [q0, qa0, q1, qa1, U(`refedit two ${TOKEN}`)]);
+  check(a.reply.startsWith("Not sent."), "refedit: the credential turn is refused");
+  a = await turn("c-refedit", [q0, qa0, U("refedit one, edited")]);
+  same(stubCalls().at(-1).model, "m1", "refedit: the edit of the card message is sent, on the agent's model");
+  check(!a.reply.startsWith("Not sent."), `refedit: not refused: ${a.reply}`);
+}
 // An edit whose model call fails is undone: the conversation keeps its level.
 {
   const d1 = U("undo first"), d2 = U(`undo second ${CARD}`);
@@ -531,6 +564,7 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   const before = stubCalls().length;
   const a = await turn("c-unknown", [U(`with ${TOKEN}`)], { body: { model: "stub/m9" } });
   same(stubCalls().length, before, "unknown model: nothing was sent to the default model");
+  same((core.readConversationSidecar(sessionOf("c-unknown")).sidecar?.raises ?? []).length, 0, "unknown model: the raise made before the run is dropped (nothing was sent)");
   check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1 isn't cleared for Restricted"), `unknown model: refused naming the model it would have reached: ${a.reply}`);
 }
 
@@ -599,6 +633,24 @@ same([stubCalls().at(-1).model, transcript(sessionOf("c-pick")).find((entry) => 
   const erinReset = await reset(erinEvent.conversation);
   same([erinReset.status, (await erinReset.json()).generation], [200, 1], "a refused-only connector conversation can be reset");
 }
+// The stateless `pi` route makes the same last check: switch the config (read per request) and back.
+{
+  const file = `${paths.dataDir}/config.json`;
+  const original = fs.readFileSync(file, "utf8");
+  const config = JSON.parse(original);
+  config.routing.mode = "pi";
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  try {
+    const before = stubCalls().length;
+    let a = await turn("c-pi-route", [U("plain on the pi route")]);
+    same(stubCalls().at(-1)?.model, "m1", "pi route: a plain turn is allowed");
+    a = await turn("c-pi-unknown", [U(`pi route ${TOKEN}`)], { body: { model: "stub/m9" } });
+    same(stubCalls().length, before + 1, "pi route: an unknown model's fallback to the default gets nothing");
+    check(a.reply.startsWith("Not sent.") && a.reply.includes("stub/m1"), `pi route: refused naming the model it would have reached: ${a.reply}`);
+  } finally {
+    fs.writeFileSync(file, original);
+  }
+}
 console.log(`classification preflight gateway assertions passed (${count})`);
 JS
 kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid
@@ -633,7 +685,9 @@ PY
 stop_mock_gateway() { kill "${mock_pid}" >/dev/null 2>&1 || true; wait "${mock_pid}" >/dev/null 2>&1 || true; unset mock_pid; }
 
 # The same scripted turns, normalised (ids, times, run ids), for each config.
-SCRIPTED_TURNS="$(cat <<'JS'
+# (read, not $(cat <<JS): bash 3.2 misparses a quote inside a heredoc in a command substitution.)
+SCRIPTED_TURNS=""
+IFS= read -r -d '' SCRIPTED_TURNS <<'JS' || true
 import fs from "node:fs";
 import path from "node:path";
 const core = await import(`${process.env.MINDSTONE_ROOT}/packages/mindstone-core/dist/index.js`);
@@ -666,7 +720,6 @@ const walk = (dir) => { for (const name of fs.readdirSync(dir)) { if (/-(wal|shm
 walk(core.runtimePathsFromEnv().dataDir);
 fs.writeFileSync(process.env.OUT, JSON.stringify({ responses: normal(out), transcripts: normal(Object.fromEntries(Object.entries(transcripts).map(([k, v]) => [k, v.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))]))), files: files.filter((f) => !f.startsWith("/gateway/") && !f.endsWith("config.json") && !f.includes("/tokens/") && !/-(wal|shm|journal)$/.test(f)).sort() }, null, 1));
 JS
-)"
 for variant in none off offrules; do
   case "${variant}" in
     none) block="none" ;;

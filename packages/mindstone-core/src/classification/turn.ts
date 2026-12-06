@@ -76,6 +76,10 @@ export async function classifyTurn(input: {
     const after = ledgerAt(input.rewind);
     if (levelRank(policy.order, after.level) < levelRank(policy.order, ledger.level)) {
       const afterOutcome = await preflightTurn({ ...base, ledger: after });
+      // The same model either way (a route to the same target): no need to depend on the rewind.
+      if (outcome.outcome === "route" && afterOutcome.outcome !== "refuse" && afterOutcome.model === outcome.model) {
+        return { loaded, ledger, fullLedger: ledger, outcome, history: input.history, actor: input.actor, rewindRequired: false };
+      }
       return { loaded, ledger: after, fullLedger: ledger, outcome: afterOutcome, history: input.history, actor: input.actor, rewindRequired: afterOutcome.outcome !== "refuse" };
     }
   }
@@ -115,10 +119,13 @@ export function recordTurnClassification(input: {
   const outcome = classified.outcome;
   const options = { paths: input.paths };
   if (outcome.outcome !== "refuse") {
+    // History stored before classification was on: recorded with no message hash, so no rewind lowers it.
+    if (classified.ledger.legacy) raiseConversationLevel(policy, { sessionKey: input.sessionKey, level: classified.ledger.legacy.level, reasons: classified.ledger.legacy.reasons, surface: input.surface, rotationBase: input.rotationBase }, options);
+    // What this turn adds, under its message's hash. The level it inherits stays with the raises it came from.
     raiseConversationLevel(policy, {
       sessionKey: input.sessionKey,
-      level: classified.ledger.level,
-      reasons: classified.ledger.reasons,
+      level: classified.ledger.added.level,
+      reasons: classified.ledger.added.reasons,
       userTextHash: input.userTextHash,
       runId: input.raiseToken ?? input.runId,
       surface: input.surface,

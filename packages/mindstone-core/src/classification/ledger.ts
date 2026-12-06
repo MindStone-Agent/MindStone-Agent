@@ -120,6 +120,14 @@ export type TurnLedger = {
   readonly level: string;
   readonly labels: readonly ClassificationLabel[];
   readonly reasons: readonly string[];
+  /**
+   * What this turn adds to the conversation, without the level it inherits from the conversation's
+   * stored level: what its raise records, so a rewind that takes an earlier message back isn't undone
+   * by a later turn re-recording that message's level under its own hash.
+   */
+  readonly added: { readonly level: string; readonly reasons: readonly string[] };
+  /** `pi-session`: the level of history stored before classification was on (no raise holds it, and no rewind may lower it). */
+  readonly legacy?: { readonly level: string; readonly reasons: readonly string[] };
 };
 
 /**
@@ -148,7 +156,10 @@ export function buildTurnLedger(input: {
   connectorContext?: string;
 }): TurnLedger {
   const { policy } = input;
+  // What the turn adds, the history stored before classification (pi-session), and the conversation's stored level.
   const labels: ClassificationLabel[] = [];
+  const legacyLabels: ClassificationLabel[] = [];
+  const inherited: ClassificationLabel[] = [];
   const content = input.entries.filter((entry) => entry.role !== "event");
   if (input.history === "transcript") {
     for (const entry of content) labels.push(ledgerEntryLabel(policy, entry));
@@ -163,9 +174,10 @@ export function buildTurnLedger(input: {
     // This turn's messages: everything after the last reply, or after the last refusal (whose messages never went in).
     const anchor = input.entries.reduce((at, entry, index) => (entry.role === "assistant" || (entry.role === "event" && entry.metadata?.event === "classification_decision") ? index : at), -1);
     for (const entry of input.entries.slice(anchor + 1)) if (entry.role !== "event") picked.add(entry);
-    for (const entry of content) if (entry.role === "system" || entry.classification === undefined) picked.add(entry);
+    for (const entry of content) if (entry.role === "system") picked.add(entry);
     for (const entry of picked) labels.push(ledgerEntryLabel(policy, entry));
-    if (input.sessionLevel) labels.push({ level: input.sessionLevel.level, by: "inherited", ...(input.sessionLevel.reasons?.length ? { reasons: [...input.sessionLevel.reasons] } : {}) });
+    for (const entry of content) if (entry.classification === undefined && !picked.has(entry)) legacyLabels.push(ledgerEntryLabel(policy, entry));
+    if (input.sessionLevel) inherited.push({ level: input.sessionLevel.level, by: "inherited", ...(input.sessionLevel.reasons?.length ? { reasons: [...input.sessionLevel.reasons] } : {}) });
   }
   if (input.handoffText !== undefined) {
     const recorded = handoffClassificationLevel(input.handoffText) ?? policy.legacyLevel;
@@ -176,8 +188,16 @@ export function buildTurnLedger(input: {
     const label = labelEntry(policy, { text: input.connectorContext });
     if (label) labels.push(label);
   }
-  const level = maxLevel(policy.order, labels.map((label) => label.level), policy.defaultLevel);
-  return { level, labels, reasons: uniq(labels.flatMap((label) => label.reasons ?? [])) };
+  const all = [...labels, ...legacyLabels, ...inherited];
+  const level = maxLevel(policy.order, all.map((label) => label.level), policy.defaultLevel);
+  const summary = (list: ClassificationLabel[]) => ({ level: maxLevel(policy.order, list.map((label) => label.level), policy.defaultLevel), reasons: uniq(list.flatMap((label) => label.reasons ?? [])) });
+  return {
+    level,
+    labels: all,
+    reasons: uniq(all.flatMap((label) => label.reasons ?? [])),
+    added: summary(labels),
+    ...(legacyLabels.length ? { legacy: summary(legacyLabels) } : {}),
+  };
 }
 
 /** Why a turn was refused at preflight. */
@@ -275,7 +295,7 @@ export type ClassificationNoticeSurface = "console" | "connector" | "rest" | "cl
 export function noticeSurfaceOf(substrate: string | undefined): ClassificationNoticeSurface {
   if (substrate === "openai") return "console";
   if (substrate?.startsWith("connector:")) return "connector";
-  if (substrate === "mindstone-chat" || substrate === "mindstone-tui" || substrate === "cli") return "cli";
+  if (substrate === "mindstone-chat" || substrate === "mindstone-cli" || substrate === "mindstone-tui" || substrate === "cli") return "cli";
   return "rest";
 }
 

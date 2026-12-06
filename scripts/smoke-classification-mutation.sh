@@ -32,7 +32,9 @@ for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg
 
 run_smoke() {
   (cd "${WORK}/tree" && npm run build:mindstone >"${WORK}/build.log" 2>&1) || { echo "build failed:"; tail -20 "${WORK}/build.log"; return 2; }
-  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-classification-preflight.sh >"${WORK}/smoke.log" 2>&1)
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-classification-preflight.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^Classification preflight smoke test passed.$" "${WORK}/smoke.log"
 }
 
 # The unmutated copy passes first, or nothing below means anything.
@@ -60,8 +62,12 @@ a route target must fit the conversation|packages/mindstone-core/src/classificat
 a reset needs advanced settings|packages/mindstone-gateway/src/index.ts|    if (!readAdminPermissions(paths.dataDir).advancedSettings) {\n      refuse(403, { error: "resetting a conversation's classification level|    if ((false as boolean) && !readAdminPermissions(paths.dataDir).advancedSettings) {\n      refuse(403, { error: "resetting a conversation's classification level
 concurrent turns on a conversation decide one at a time|packages/mindstone-core/src/classification/turn.ts|  await previous;\n  try {|  void previous;\n  try {
 a route target Pi's registry doesn't list never fits|packages/mindstone-gateway/src/classification-gate.ts|  if (!listed) return false;|  if (!listed) return true;
-the last check on the model Pi resolved (pi-session)|packages/mindstone-gateway/src/pi-session-executor.ts|      if (typeof classificationCheck === "function") {|      if (typeof classificationCheck === "function" && (false as boolean)) {
+the last check on the model Pi resolved (pi-session)|packages/mindstone-gateway/src/pi-session-executor.ts|      if (typeof classificationCheck === "function") (classificationCheck|      if (typeof classificationCheck === "function" && (false as boolean)) (classificationCheck
 the last check counts a level risen since preflight|packages/mindstone-core/src/classification/turn.ts|      if (now) levels.push(now.level);|      void now;
+a turn records only what it adds|packages/mindstone-core/src/classification/turn.ts|      level: classified.ledger.added.level,|      level: classified.ledger.level,
+a late refusal drops the turn's raise|packages/mindstone-gateway/src/index.ts|        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken });|        void raiseToken;
+a refused turn doesn't move the conversation path|packages/mindstone-gateway/src/index.ts|    if (!classificationRefused(routed.body)) recordConversationPath(|    if (true as boolean) recordConversationPath(
+the last check on the model Pi resolved (pi route)|packages/mindstone-gateway/src/pi-provider.ts|    if (typeof classificationCheck === "function") (classificationCheck|    if (typeof classificationCheck === "function" && (false as boolean)) (classificationCheck
 a reset connector conversation uses its fresh session|packages/mindstone-gateway/src/index.ts|  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;|  const sessionKey = baseSessionKey;
 EOF
 
@@ -99,7 +105,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 20 ]]; then echo "only ${total} mutants were read; expected 20"; exit 1; fi
+if [[ "${total}" -lt 24 ]]; then echo "only ${total} mutants were read; expected 24"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"
