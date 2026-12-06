@@ -118,6 +118,11 @@ export type MindStoneRouteInput = {
     skillsDir?: string;
     /** The active persona's skills (#125); absent: every installed skill. */
     only?: string[];
+    /**
+     * The catalog form (#342 item 5): one line per skill, loaded with skill_load. Only for a turn that is
+     * offered skill_load (the gateway's pi-session turns); absent or false: every skill's full text.
+     */
+    loadOnDemand?: boolean;
   };
   signal?: AbortSignal;
   metadata?: Record<string, unknown>;
@@ -221,7 +226,7 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     : buildMemoryIndexPromptFromDocuments(input.memoryIndex.documents, {
         maxPromptTokens: input.memoryIndex.maxPromptTokens ?? defaultMemoryIndexBudgetTokens(contextWindowTokens),
       });
-  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only }) : undefined;
+  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, loadOnDemand: input.skills.loadOnDemand === true }) : undefined;
   const workingNoteText = input.workingNote?.promptText?.trim() ? input.workingNote.promptText.trim() : undefined;
   const todoPlanText = input.todoPlan?.promptText?.trim() ? input.todoPlan.promptText.trim() : undefined;
   const promptWindow = buildPromptWindow({
@@ -310,6 +315,7 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
           used: skills.used,
           budget: skills.budget,
           installed: skills.installed,
+          mode: skills.mode,
           inPrompt: skills.inPrompt,
           listedOnly: skills.listedOnly,
           ...(skills.only ? { only: skills.only } : {}),

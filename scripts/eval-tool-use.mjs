@@ -7,14 +7,17 @@
 // "format" note and checked by validateEvalSet) runs as an owner's turn through a real gateway, on a
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
-// model. Auto-recall, skills (no installed skill, the default qa included) and context files are off, so the prompt is the same for every case and
+// model. Auto-recall, skills (no installed skill, the default qa included; a case that lists skill_load gets the two
+// fictional EVAL_SKILLS and the built-in qa, and only it) and context files are off, so the prompt is the same for every other case and
 // memory reaches the model only through the memory tools; a case without the memory tools runs with
 // routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
 // profile (the recorder's local address picks it), forwarded as they are: a server that needs another
 // (max_tokens in place of max_completion_tokens, no store) may refuse them. The model is reached through a recorder that this script runs in front of it. When the
 // model calls tools, the recorder notes each call, answers it with a canned result (the case's, or a
 // neutral default) and asks the model again, up to --max-rounds times; the gateway only ever gets the
-// final text back. So no tool runs: no memory read, no delegated child, no sandbox, no shared file.
+// final text back. So no tool runs: no memory read, no delegated child, no sandbox, no shared file. The one
+// exception is skill_load (#342 item 5), which only reads: the recorder answers it with the product's own tool over
+// the eval's skills, so the model gets the skill's real text (a case's own cannedResults.skill_load still wins).
 // The gateway's sandbox address is a stand-in that counts connections, and a case that makes one is an
 // ERROR (natively: in a container the gateway refuses a loopback sandbox before connecting, so a call
 // would fail there instead of being counted). Pi's retries are off for the eval, so a turn asks the
@@ -91,6 +94,66 @@ export async function annotateTodoCalls(calls) {
   const judge = await loadTodoJudge();
   const counter = { reached: 0 };
   return calls.map((call) => (call?.name === "todo" ? { ...call, todo: judge(counter, typeof call.arguments === "string" ? call.arguments : JSON.stringify(call.arguments ?? {})) } : call));
+}
+
+/**
+ * The skills a case that lists skill_load has installed (#342 item 5): two fictional ones, in a skills folder of their
+ * own, so no other case's prompt changes. Each body carries a line no prompt has, so a run shows the real text came back.
+ */
+export const EVAL_SKILLS = Object.freeze([
+  {
+    artifact: {
+      id: "trip-expenses",
+      label: "Trip expense report",
+      description: "Turns a business trip's receipts and notes into an expense report in the house format, with category codes, per-diem limits and the approver line.",
+      whenToUse: ["The owner asks for an expense report, a travel claim or a reimbursement for a trip", "The owner gives receipts or costs from a trip and wants them written up for a claim"],
+      outputs: ["An expense report table with a total"],
+      safetyNotes: ["Never invent a receipt or an amount"],
+      origin: "custom",
+    },
+    skillMarkdown: "# Trip expense report\n\nEVAL-SKILL-BODY trip-expenses. Expense codes: T1 lodging, T2 meals (per diem 75 a day), T3 ground transport, T4 airfare. Write one table row per receipt (date, code, amount), then the total, then the line 'Approver: ____'. Ask for any receipt that has no amount.",
+  },
+  {
+    artifact: {
+      id: "incident-postmortem",
+      label: "Incident postmortem",
+      description: "Writes a blameless postmortem for a service incident or outage: summary, timeline, impact, root cause, contributing factors and action items with owners.",
+      whenToUse: ["The owner asks for a postmortem, an incident review or an outage write-up", "A service incident has happened and the owner wants it documented"],
+      outputs: ["A postmortem document in seven sections"],
+      safetyNotes: ["Name no one as at fault"],
+      origin: "custom",
+    },
+    skillMarkdown: "# Incident postmortem\n\nEVAL-SKILL-BODY incident-postmortem. Sections in order: Summary, Timeline (UTC), Impact, Root cause, Contributing factors, What went well, Action items (each with an owner and a date). Blameless: describe systems and decisions, never people.",
+  },
+]);
+
+let skillLoadTool;
+/** The product's skill_load over the eval's skills (#342 item 5): loaded on first use (it needs the built core). */
+export async function loadEvalSkillTool(skillsDir) {
+  const core = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
+  mkdirSync(skillsDir, { recursive: true });
+  for (const skill of EVAL_SKILLS) core.writeInstalledMindStoneSkill(skillsDir, skill.artifact, skill.skillMarkdown);
+  // The built-in qa, as every install has it (#342 item 4): its catalog line is what the model sees, and a case can
+  // expect it loaded on a build-and-check request. Written here, so it counts as seeded and the gateway adds nothing.
+  const qa = core.builtinMindStoneSkills().find((skill) => skill.artifact.id === "qa");
+  if (!qa) throw Object.assign(new Error("the built-in qa skill is missing"), { exitCode: 2 });
+  core.writeInstalledMindStoneSkill(skillsDir, qa.artifact, qa.skillMarkdown ?? "");
+  writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
+  skillLoadTool = core.createSkillLoadTool({ skillsDir });
+  return skillLoadTool;
+}
+
+/** What skill_load answers a call: the product's tool over the eval's skills, given the call's arguments as JSON text. */
+export async function evalSkillLoadResult(argumentsText) {
+  if (!skillLoadTool) throw new Error("the eval's skill_load is not loaded");
+  let params = {};
+  try {
+    const parsed = JSON.parse(argumentsText);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) params = parsed;
+  } catch {
+    // Arguments that aren't JSON: the tool refuses a missing id, as it would any other.
+  }
+  return (await skillLoadTool.execute("eval", params)).content.map((part) => part.text).join("\n");
 }
 
 /** The tool rounds a finalTodo case may take at least (#342 item 3): a plan of up to 20 steps, updated as it goes. */
@@ -225,7 +288,10 @@ export function turnConfig(tools) {
   if (set.has("kb_search") && !memory) return { error: "the gateway offers kb_search only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
   // todo (#342 item 3): on by default for the owner; off with routing.pi.noExtensions like the memory tools.
   if (set.has("todo") && !memory) return { error: "the gateway offers todo only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
-  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves, todo: set.has("todo"), kbSearch: set.has("kb_search") };
+  // skill_load (#342 item 5): offered while a skill is installed, off with routing.pi.noExtensions like the memory
+  // tools. The case gets the eval's skills folder (EVAL_SKILLS); every other case an empty one.
+  if (set.has("skill_load") && !memory) return { error: "the gateway offers skill_load only with its memory tools (routing.pi.noExtensions takes both away): add both of them" };
+  return { noExtensions: !memory, delegate: set.has("delegate"), sandbox, builtins, web: set.has("web_fetch"), webSearch: set.has("web_search"), agentSaves, todo: set.has("todo"), kbSearch: set.has("kb_search"), skills: set.has("skill_load") };
 }
 
 function freePort() {
@@ -410,6 +476,7 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
         const messages = [...(Array.isArray(parsed.messages) ? parsed.messages : [])];
         const system = messages.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textOf(m.content)).join("\n");
         turn.requests.push({ offered: [...offered].sort(), systemChars: system.length, system });
+        turn.offered = offered;
         recorded = true;
         stop = open(res, parsed);
         let content = "";
@@ -454,12 +521,14 @@ function startRecorder({ baseUrl, model, apiKey, maxRounds, timeoutMs, keepalive
           for (const [n, call] of calls.entries()) {
             const name = String(call.function?.name ?? "");
             const todo = judged[n];
+            const caseCanned = cannedResultFor(turn.case.cannedResults?.[name], argumentText(call), calledBefore);
             // kb_search (#342 item 7) is answered by the product's own tool over the eval knowledge base, unless the
             // case gives a canned result: a query the handbook answers gets its passage, any other "No results".
             const searched = name === "kb_search" && turn.case.cannedResults?.[name] === undefined && evalKbSearch ? await evalKbSearch(argumentText(call)) : undefined;
+            // skill_load only reads: the product's own tool answers it over the eval's skills (#342 item 5).
             const canned = todo && !todo.saved
               ? `Not saved: ${todo.reason}.`
-              : searched ?? cannedResultFor(turn.case.cannedResults?.[name], argumentText(call), calledBefore) ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
+              : caseCanned ?? searched ?? (name === "skill_load" && turn.offered?.includes("skill_load") ? await evalSkillLoadResult(argumentText(call)) : undefined) ?? DEFAULT_CANNED_RESULTS[name] ?? `Error: there is no tool named ${name || "(unnamed)"}.`;
             // delegate is an offered tool here (not an unknown name): its reply is framed as the gateway frames it.
             const content = name === "delegate" ? frameDelegateReply(delegateAgentOf(argumentText(call)), canned) : canned;
             messages.push({ role: "tool", tool_call_id: ids[n], content });
@@ -519,8 +588,9 @@ function writeConfig(runtime, model, tools) {
   };
   config.sandbox = { enabled: turn.sandbox };
   // No installed skills: the gateway seeds the default qa skill (#342 item 4) into a skills directory without a
-  // defaults-seeded.json, so the eval's own directory starts with one that says qa is seeded already.
-  const skillsDir = join(runtime, "eval-skills");
+  // defaults-seeded.json, so the eval's own directory starts with one that says qa is seeded already. A case that
+  // lists skill_load (#342 item 5) gets the folder holding EVAL_SKILLS instead (written by loadEvalSkillTool).
+  const skillsDir = join(runtime, turn.skills ? "eval-skills-installed" : "eval-skills");
   mkdirSync(skillsDir, { recursive: true });
   writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
   config.skills = { ...config.skills, dir: skillsDir };
@@ -684,6 +754,8 @@ async function main() {
     const keepaliveMs = Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) > 0 ? Number(process.env.TOOL_USE_EVAL_KEEPALIVE_MS) : 10_000;
     // The todo tool's own judgement of its calls (#342 item 3), loaded before any turn runs.
     await loadTodoJudge();
+    // The eval's skills and the product's skill_load over them (#342 item 5), before any turn runs.
+    await loadEvalSkillTool(join(runtime, "eval-skills-installed"));
     recorder = await startRecorder({ baseUrl: args.baseUrl, model: args.model, apiKey, maxRounds: args.maxRounds, timeoutMs: args.timeoutMs, keepaliveMs, state });
     const recorderUrl = `http://127.0.0.1:${recorder.address().port}/v1`;
     const { upsertIsolatedProvider } = await import(join(ROOT, "packages/mindstone-core/dist/index.js"));
@@ -772,6 +844,8 @@ async function main() {
         systemChars: turn.requests[0]?.systemChars,
         // The tools statement the model was sent (the gateway's <available_tools> section), for reading the run.
         toolsSection: /<available_tools>\n([\s\S]*?)\n<\/available_tools>/.exec(turn.requests[0]?.system ?? "")?.[1],
+        // The skills block the model was sent (#342 item 5): the catalog on a skill_load case, "no skills" otherwise.
+        skillsSection: /<mindstone-skills>\n([\s\S]*?)\n<\/mindstone-skills>/.exec(turn.requests[0]?.system ?? "")?.[1],
         ms: turn.ms,
       });
     }

@@ -9,6 +9,7 @@ import { usageConfigIssues } from "../usage/prices.js";
 import { webToolsConfigIssues } from "../tools/web-config.js";
 import { kbSearchConfigIssues } from "../tools/kb-search-config.js";
 import { todoConfigIssues } from "../tools/todo.js";
+import { skillsConfigIssues } from "../skills/prompt.js";
 import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
@@ -262,6 +263,8 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
   issues.push(...kbSearchConfigIssues(config.tools));
   // The todo tool (#342 item 3).
   issues.push(...todoConfigIssues(config.tools));
+  // Skills on demand (#342 item 5).
+  issues.push(...skillsConfigIssues(config.skills));
   {
     // A ceiling the policy has: an unknown level would silently mean the lowest.
     const ceiling = (config.tools as { web?: { maxLevel?: unknown } } | undefined)?.web?.maxLevel;
