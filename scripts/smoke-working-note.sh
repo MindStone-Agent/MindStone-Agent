@@ -933,6 +933,33 @@ for (const until = Date.now() + 15_000; Date.now() < until && !updF; await sleep
 const ruleF = readWorkingNote(sessionOf(F), paths).items.find((i) => i.class === "rule");
 if (!updF || ruleF?.source_entry_ids.join() !== de?.id) bad.push("G10 the German message should become the rule: " + JSON.stringify({ updF, ruleF }));
 if (records().some((r) => (r.role === "decision" || r.role === "writer") && /answer in French/.test(r.user ?? ""))) bad.push("G10 the edited-away French message reached the maintainer");
+// G10b. An edit whose reply comes back empty fails (no text): the session puts the conversation back, so nothing
+// is taken back. The edited-away message stays queued and no retraction is recorded; the same edit answered
+// normally retracts it.
+// G10c. #355's own case: an edit whose reply is only a tool call (no text after the tool result). The turn returns
+// normally and the session undoes the rewind; the message must stay queued with no retraction.
+{
+  const K = "wn-k";
+  const kStart = U("hello again, a plain start");
+  const k1 = await chatMany(K, [kStart]);
+  const kHeld = [kStart, Asst(k1.reply)];
+  await chatMany(K, [...kHeld, U("WN-RULE keep every answer brief")]);
+  const brief = userEntries(K).find((e) => /keep every answer brief/.test(e.text ?? ""));
+  if (!readWorkingNote(sessionOf(K), paths).pending.includes(brief?.id)) bad.push("G10b control: the rule message should be queued before the edit");
+  await chatMany(K, [...kHeld, U("CHAT-EMPTY an edit whose reply comes back empty")]).catch(() => undefined);
+  const stK = readWorkingNote(sessionOf(K), paths);
+  if (!stK.pending.includes(brief?.id)) bad.push("G10b an undone edit (empty reply) must leave the edited-away message queued: " + JSON.stringify(stK.pending));
+  if (noteEvents(K).some((e) => e.metadata.outcome === "retracted")) bad.push("G10b an undone edit must record no retraction");
+  {
+    await chatMany(K, [...kHeld, U("CHAT-TOOLONLY an edit whose reply is only a tool call")]);
+    const stT = readWorkingNote(sessionOf(K), paths);
+    if (!stT.pending.includes(brief?.id)) bad.push("G10c an undone edit (tool-only reply) must leave the edited-away message queued: " + JSON.stringify(stT.pending));
+    if (noteEvents(K).some((e) => e.metadata.outcome === "retracted")) bad.push("G10c an undone tool-only edit must record no retraction");
+  }
+  // Control: the same edit answered normally does retract (the rewind settled).
+  await chatMany(K, [...kHeld, U("an edit answered normally")]);
+  if (readWorkingNote(sessionOf(K), paths).pending.includes(brief?.id)) bad.push("G10b control: a settled edit should take the message out of the queue");
+}
 // Editing the German message away closes its item (why "replaced"), recorded in the event.
 await chatMany(F, [...held, U("plain, no rule after all")]);
 const retractF = noteEvents(F).filter((e) => e.metadata.outcome === "retracted").at(-1)?.metadata;

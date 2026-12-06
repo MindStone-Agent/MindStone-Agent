@@ -9,6 +9,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ### Added
 - **The plan: a `todo` tool, and the Console shows it** (#342 item 3). On work it will do itself in three or more steps, the agent calls `todo` first with the plan, then searches or acts, and marks each step done; each call replaces the whole list (at most 20 steps of 200 characters, 10 calls a turn), secrets redacted, and with data classification on, detector hits masked when written and again when read. The plan is placed in the conversation's next turns as the agent's own working plan, not instructions, with "before you say the work is done, mark each item done". On by default for the owner's own unscoped pi-session turns (never a delegated child's); `tools.todo.audiences` adds others (advanced permission), `tools.todo.enabled` turns it off (free either way). Each write is a version naming its turn's user message, so an edit or a regenerate takes the plan back. One file per conversation under `<dataDir>/todos/`. `GET`/`DELETE /admin/conversations/<id>/plan` give each Console user their own conversation's plan only (one 404 for someone else's, a missing one or one with no plan). Doctor shows it. The tool-use eval gains `todo`, a `finalTodo: "all_done"` check on the last call's arguments, and 20 cases. `npm run smoke:todo`. See docs/operations/TODO_TOOL.md.
 
+### Fixed
+- **Working note: an undone edit or regenerate no longer retracts note items (#355).** The retraction ran whenever the turn carried a rewind, including one the session put back after a reply with no text (for example, one that ended in a tool call). It now runs only when the session reports the rewind stood (`onRewound`), which an undone rewind never does.
+
 ## [0.3.0-beta] - 2026-12-06
 
 Tested with **MindStone Console 0.2.0-beta**.
