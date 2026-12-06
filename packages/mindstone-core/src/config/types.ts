@@ -408,4 +408,13 @@ export type MindStoneConfig = {
   contextManagement?: ContextManagementPolicy;
   routing?: MindStoneRoutingConfig;
   observability?: MindStoneObservabilityConfig;
+  /** Release checks (#322). */
+  updates?: {
+    /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (air-gapped installs). */
+    check?: boolean;
+    /** Hours between checks. Default 24, from 1 to 168. */
+    intervalHours?: number;
+    /** The repository whose releases are checked, owner/name. Default MindStone-Agent/MindStone-Agent. */
+    repo?: string;
+  };
 };

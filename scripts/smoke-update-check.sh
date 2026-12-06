@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Release checks (#322): the gateway asks the releases API for a newer release
+# and the admin API reports it; nothing is downloaded or installed.
+#   - units: version order (pre-releases, numeric parts), the newest release
+#     (drafts and non-version tags skipped), the Console version from the notes,
+#     the settings' defaults and bounds
+#   - GET /admin/updates: this install's version (the root package.json), and
+#     no release before a check
+#   - POST /admin/updates/check: the newest release, its notes and tested Console
+#     version, updateAvailable, an audit line; the request names the configured
+#     repo and the gateway's version
+#   - a failed check keeps the last good answer and says why
+#   - an older or equal release is no update
+#   - admin only: a regular user is refused
+#   - the timer checks on its own, and with updates.check false nothing is ever
+#     requested: not by the timer, not by Check now (409)
+# Binds gateway port base+69 and a releases API stub on base+70; serialize per
+# smoke protocol. Synthetic secrets only.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-update-check-smoke.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 69))"
+STUB_PORT="$((SMOKE_PORT_BASE + 70))"
+cleanup() {
+  if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; fi
+  if [[ -n "${stub_pid:-}" ]]; then kill "${stub_pid}" >/dev/null 2>&1 || true; wait "${stub_pid}" >/dev/null 2>&1 || true; fi
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+export UPD_TOKEN="update-check-smoke-service-token"
+export UPD_ADMIN_TOKEN="update-check-smoke-admin-token"
+export MINDSTONE_UPDATES_API_BASE="http://127.0.0.1:${STUB_PORT}"
+cd "${PROJECT_ROOT}"
+echo "== Update check smoke test =="
+npm run build:mindstone
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+DATA="${TEMP_RUNTIME}/mindstone"
+BASE="http://127.0.0.1:${GATEWAY_PORT}"
+BODY="${TEMP_RUNTIME}/body.json"
+VERSION="$(node -p 'require("./package.json").version')"
+
+# --- 0. Units.
+npx tsx -e '
+import { compareVersions, newestRelease, consoleVersionFromNotes, updatesSettings, parseVersion } from "./packages/mindstone-gateway/src/update-check.ts";
+const fail = (message) => { console.error(message); process.exit(1); };
+const older = [["0.2.0-beta", "0.2.0"], ["0.2.0-beta", "0.3.0-beta"], ["0.9.0", "0.10.0"], ["0.2.0-beta.1", "0.2.0-beta.2"], ["0.2.0-alpha", "0.2.0-beta"], ["0.2.0-beta", "0.2.0-beta.1"], ["v0.1.0-beta", "0.2.0-beta"], ["0.2.0-beta.9", "0.2.0-beta.10"]];
+for (const [a, b] of older) {
+  if (!(compareVersions(a, b) < 0)) fail(`${a} should be older than ${b}`);
+  if (!(compareVersions(b, a) > 0)) fail(`${b} should be newer than ${a}`);
+}
+if (compareVersions("0.2.0-beta", "v0.2.0-beta") !== 0) fail("a v prefix should not change the version");
+if (parseVersion("latest") !== null || parseVersion("0.2") !== null) fail("non-versions should not parse");
+const releases = [
+  { tag_name: "v0.3.0-beta", html_url: "https://example.test/r/3", published_at: "2026-12-20T00:00:00Z", prerelease: true, body: "Tested with **MindStone Console 0.2.0-beta**." },
+  { tag_name: "v9.9.9", draft: true, body: "a draft" },
+  { tag_name: "nightly", body: "not a version" },
+  { tag_name: "v0.2.0-beta", html_url: "https://example.test/r/2", body: "MindStone Console v0.1.0-beta" },
+];
+const best = newestRelease(releases);
+if (!best || best.version !== "0.3.0-beta" || best.tag !== "v0.3.0-beta" || best.consoleVersion !== "0.2.0-beta" || best.prerelease !== true) fail("the newest non-draft version release should be picked: " + JSON.stringify(best));
+if (newestRelease([]) !== null) fail("no releases should give null");
+let threw = false; try { newestRelease({ message: "Not Found" }); } catch { threw = true; }
+if (!threw) fail("a non-list answer should be an error");
+if (consoleVersionFromNotes("Tested with MindStone Console v0.1.0-beta (the stack journey).") !== "0.1.0-beta") fail("the Console version should be read from the notes");
+if (consoleVersionFromNotes("no console here") !== null) fail("notes without a Console version should give null");
+const d = updatesSettings(undefined);
+if (d.check !== true || d.intervalHours !== 24 || d.repo !== "MindStone-Agent/MindStone-Agent") fail("defaults: " + JSON.stringify(d));
+const c = updatesSettings({ updates: { check: false, intervalHours: 0.1, repo: "../../etc" } });
+if (c.check !== false || c.intervalHours !== 1 || c.repo !== "MindStone-Agent/MindStone-Agent") fail("bounds and a malformed repo: " + JSON.stringify(c));
+if (updatesSettings({ updates: { intervalHours: 1000 } }).intervalHours !== 168) fail("the interval is at most a week");
+' || exit 1
+
+# The releases API stub: one line per request (path and user agent) in its log;
+# the answer is the file named by mode.txt.
+cat >"${TEMP_RUNTIME}/releases-newer.json" <<'JSON'
+[
+  { "tag_name": "v0.3.0-beta", "html_url": "https://github.com/MindStone-Agent/MindStone-Agent/releases/tag/v0.3.0-beta", "published_at": "2026-12-20T00:00:00Z", "prerelease": true, "body": "Beta, source-available under BSL 1.1. Tested with MindStone Console 0.2.0-beta." },
+  { "tag_name": "v9.9.9", "draft": true, "body": "a draft" }
+]
+JSON
+cat >"${TEMP_RUNTIME}/releases-older.json" <<'JSON'
+[ { "tag_name": "v0.1.0-beta", "html_url": "https://example.test/old", "body": "old" } ]
+JSON
+echo newer > "${TEMP_RUNTIME}/mode.txt"
+STUB_PORT="${STUB_PORT}" STUB_DIR="${TEMP_RUNTIME}" node <<'NODE' >>"${TEMP_RUNTIME}/stub.log" 2>&1 &
+const { createServer } = require("node:http");
+const { readFileSync } = require("node:fs");
+createServer((req, res) => {
+  if (req.url === "/ready") { res.end("ok"); return; }
+  console.log(`request ${req.method} ${req.url} ua=${req.headers["user-agent"]}`);
+  const mode = readFileSync(`${process.env.STUB_DIR}/mode.txt`, "utf8").trim();
+  if (mode === "fail") { res.writeHead(500); res.end("{}"); return; }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(readFileSync(`${process.env.STUB_DIR}/releases-${mode}.json`));
+}).listen(Number(process.env.STUB_PORT), "127.0.0.1");
+NODE
+stub_pid=$!
+for _ in $(seq 1 20); do curl -s -o /dev/null "http://127.0.0.1:${STUB_PORT}/ready" && break; sleep 0.25; done
+stub_requests() { grep -c '^request ' "${TEMP_RUNTIME}/stub.log" || true; }
+
+configure() { # configure <check true|false>
+  CHECK="$1" python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c.setdefault("gateway", {})["auth"] = {"mode": "token", "tokenEnv": "UPD_TOKEN"}
+c["gateway"]["admin"] = {"tokenEnv": "UPD_ADMIN_TOKEN"}
+c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock"}
+c["updates"] = {"check": os.environ["CHECK"] == "true", "intervalHours": 24}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+}
+start_gateway() {
+  ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 30); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+}
+stop_gateway() { kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; gateway_pid=""; }
+
+ADMIN=(-H "Authorization: Bearer ${UPD_TOKEN}" -H "x-mindstone-admin-token: ${UPD_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
+get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
+post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d '{}' "${BASE}$1"; }
+expect() { local got="$1" want="$2" label="$3"; [[ "${got}" == "${want}" ]] || { echo "${label}: expected ${want}, got ${got}: $(cat "${BODY}")" >&2; exit 1; }; }
+field() { node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); let v=b; for (const k of process.argv[2].split(".")) v=v?.[k]; console.log(typeof v==="object"&&v!==null?JSON.stringify(v):String(v))' "${BODY}" "$1"; }
+want() { local got; got="$(field "$1")"; [[ "${got}" == "$2" ]] || { echo "$3: ${1} is ${got}, expected $2: $(cat "${BODY}")" >&2; exit 1; }; }
+
+# --- 1. Checks on, with the timer's first check two seconds after start.
+configure true
+export MINDSTONE_UPDATES_FIRST_CHECK_MS=2000
+start_gateway
+expect "$(get /admin/updates)" 200 "updates before any check"
+want current.version "${VERSION}" "this install's version"
+want checkedAt null "no check yet"
+want latest null "no release yet"
+want updateAvailable false "no update before a check"
+want check.check true "checks are on"
+# The timer's own check.
+for _ in $(seq 1 20); do [[ "$(stub_requests)" -ge 1 ]] && break; sleep 0.5; done
+[[ "$(stub_requests)" -ge 1 ]] || { echo "the timer should check on its own" >&2; exit 1; }
+grep -q "^request GET /repos/MindStone-Agent/MindStone-Agent/releases?per_page=30 ua=MindStone-Agent/${VERSION}$" "${TEMP_RUNTIME}/stub.log" || { echo "the request should name the repo and this version: $(cat "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
+
+# --- 2. Check now: the newest release, its notes and Console version.
+expect "$(post /admin/updates/check)" 200 "check now"
+want latest.version 0.3.0-beta "the newest non-draft release"
+want latest.consoleVersion 0.2.0-beta "the Console version from the notes"
+want latest.prerelease true "a beta is a pre-release"
+want updateAvailable true "a newer release is an update"
+want error null "a good check has no error"
+grep -q '"action":"updates_checked".*"latest":"0.3.0-beta"' "${DATA}/admin/audit.jsonl" || { echo "check now should be audited" >&2; exit 1; }
+
+# --- 3. A failed check keeps the last good answer.
+echo fail > "${TEMP_RUNTIME}/mode.txt"
+expect "$(post /admin/updates/check)" 200 "a failing check"
+want error "the releases API answered 500" "the failure is said"
+want latest.version 0.3.0-beta "the last good answer is kept"
+
+# --- 4. An older release is no update.
+echo older > "${TEMP_RUNTIME}/mode.txt"
+expect "$(post /admin/updates/check)" 200 "older release"
+want latest.version 0.1.0-beta "the older release is reported"
+want updateAvailable false "an older release is no update"
+
+# --- 5. Admin only.
+code="$(curl -s -o "${BODY}" -w '%{http_code}' -H "Authorization: Bearer ${UPD_TOKEN}" -H "x-mindstone-admin-token: ${UPD_ADMIN_TOKEN}" -H 'x-mindstone-user-role: user' -H 'x-mindstone-user-id: smoke-user' "${BASE}/admin/updates")"
+expect "${code}" 403 "a regular user"
+code="$(curl -s -o "${BODY}" -w '%{http_code}' -H "Authorization: Bearer ${UPD_TOKEN}" -H 'x-mindstone-user-role: admin' "${BASE}/admin/updates")"
+expect "${code}" 401 "no admin credential"
+stop_gateway
+
+# --- 6. Checks off: nothing is ever requested.
+configure false
+echo newer > "${TEMP_RUNTIME}/mode.txt"
+before="$(stub_requests)"
+start_gateway
+expect "$(get /admin/updates)" 200 "updates with checks off"
+want check.check false "checks are off"
+expect "$(post /admin/updates/check)" 409 "check now with checks off"
+sleep 4  # past the timer's first check
+[[ "$(stub_requests)" == "${before}" ]] || { echo "with checks off nothing should be requested: $(tail -3 "${TEMP_RUNTIME}/stub.log")" >&2; exit 1; }
+want_last_audit() { tail -1 "${DATA}/admin/audit.jsonl" | grep -q "$1" || { echo "$2: $(tail -1 "${DATA}/admin/audit.jsonl")" >&2; exit 1; }; }
+want_last_audit '"reason":"updates_check_off"' "the refused check should be audited"
+stop_gateway
+
+echo "Update check smoke test passed."
