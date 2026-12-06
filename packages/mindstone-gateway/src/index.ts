@@ -2745,7 +2745,22 @@ async function runConfiguredRouteUncounted(input: {
   // is skipped and the turn runs exactly as before.
   const classification = classificationPolicyFor(input.config);
   const delegateChildTurn = isDelegateChildRun(input.metadata);
-  const rewindRequest = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
+  // Set when the session settles this turn's rewind (an edit or a regenerate that stood). A rewind the
+  // session undoes (an empty or failed reply) never calls onRewound, so nothing taken back is retracted (#355).
+  // If the undo itself fails, the session stays on the new branch but onRewound is still not called: the note
+  // keeps those items (a kept item, never a wrongful retraction).
+  let rewindSettled = false;
+  const askedRewind = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
+  const rewindRequest: unknown =
+    typeof askedRewind === "object" && askedRewind !== null
+      ? {
+          ...(askedRewind as PiSessionRewindRequest),
+          onRewound: (droppedUserTurns: number) => {
+            rewindSettled = true;
+            (askedRewind as PiSessionRewindRequest).onRewound?.(droppedUserTurns);
+          },
+        }
+      : askedRewind;
   const classificationSurface = source?.substrate ?? "gateway";
   // What this turn's raise is marked with: a rewind that settles in this turn keeps it.
   const raiseToken = randomUUID();
@@ -2846,7 +2861,7 @@ async function runConfiguredRouteUncounted(input: {
   const inCallScope = <T,>(fn: () => T): T => (callScope ? withClassificationScope(callScope, fn) : fn());
   // The rewind this turn carries, with classification's part added (§3.3): a rewind that settles drops
   // the taken-back messages' raises; one the decision needed and didn't get stops the turn unsent.
-  let turnMetadata = input.metadata;
+  let turnMetadata = rewindRequest !== askedRewind ? { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: rewindRequest } : input.metadata;
   try {
     if (classified) {
       const hashes = resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined;
@@ -3358,7 +3373,7 @@ async function runConfiguredRouteUncounted(input: {
           // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
           // The edited message itself is read like any other (learning still skips it).
           let movedToThisTurn = false;
-          if (signals.rewound && userEntry) {
+          if (rewindSettled && userEntry) {
             const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
             const droppedIds = change.retracted;
             if (droppedIds.length || change.moved) {
