@@ -7,6 +7,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Added
+- **The usage report as Word and PDF** (#323): `GET /admin/usage/export.docx` and `export.pdf` give the dashboard's totals, the chosen grouping (weeks and months too), by model and by task, the most expensive chats and the prices used, for the same filter and viewer as the summary. Written by the gateway with no new dependency.
 - **An admin can update the stack from the Console, through a host updater** (#322 part C).
   - **The host updater:** `install-stack.sh --with-updater` installs `<dir>/updater/mindstone-updater.sh`, run every minute by launchd (macOS) or a systemd user timer (Linux). Each run it checks for an admin's request (`POST /admin/updates/apply`, which needs the advanced-settings permission, a running updater and the newer release the last check found, and is audited).
   - **What it does with one:**
