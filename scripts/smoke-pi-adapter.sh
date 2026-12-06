@@ -11,6 +11,8 @@ cleanup() {
 trap cleanup EXIT
 
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+# The runtime's own config only: a host MINDSTONE_AGENT_CONFIG would change what the channels check sees.
+unset MINDSTONE_AGENT_CONFIG
 
 cd "${PROJECT_ROOT}"
 
@@ -219,7 +221,7 @@ if ! grep -q 'MindStone Gateway status' <<<"${OUTPUT}" || ! grep -q 'Live probe:
 fi
 # Honest status: a channel with a connector reads as available (Telegram, since its connector landed in
 # b19fe01, #17), and one that is only planned (Signal) still reads as not implemented.
-if ! grep -q 'MindStone channel/surface status' <<<"${OUTPUT}" || ! grep -q -- '- Telegram: available; configured=false' <<<"${OUTPUT}" || ! grep -q -- '- Signal: not implemented/validated yet; configured=false' <<<"${OUTPUT}" || ! grep -q 'diagnostic only' <<<"${OUTPUT}"; then
+if ! grep -q 'MindStone channel/surface status' <<<"${OUTPUT}" || ! grep -q -- '- Telegram: available; configured=false' <<<"${OUTPUT}" || ! grep -q -- '- Signal: not implemented/validated yet; configured=false' <<<"${OUTPUT}" || ! grep -q 'This catalog is diagnostic only' <<<"${OUTPUT}"; then
   echo "Pi adapter channels command did not report honest channel status" >&2
   exit 1
 fi
