@@ -219,6 +219,9 @@ export function memoryDecisionFromRun(run: DecisionRun, turn: { ownerMessageId: 
 /** The most characters a learned memory's text keeps. */
 export const LEARNED_MEMORY_MAX_CHARS = 600;
 
+/** A kept fact is the fact only: a standing instruction for the conversation is the working note's job, not lasting memory's. */
+export const LEARNED_FACT_WRITER_SCOPE = "Record only the lasting fact: leave out any standing instruction or rule for this conversation the message also holds (the working note keeps those).";
+
 export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
   return [
     "You write one short note for an assistant's long-term memory, from the owner's own message in one chat turn.",
@@ -226,6 +229,7 @@ export function memoryWriterSystemPrompt(kind: LearnedMemoryKind): string {
     LEARNED_LESSON_KINDS.includes(kind)
       ? 'Write it in the first person as the assistant ("I should ...").'
       : 'Write it in neutral third person about "the owner".',
+    ...(kind === "fact" ? [LEARNED_FACT_WRITER_SCOPE] : []),
     "One to three plain sentences, under 400 characters. Only what the owner's message says; nothing invented.",
     "If the owner's message alone does not state it, answer with exactly NONE.",
     "No passwords, keys, tokens or other secrets. No headings, lists, code, quotes of the whole turn, or front matter.",

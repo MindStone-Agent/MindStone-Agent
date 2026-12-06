@@ -317,9 +317,9 @@ const CLASS_QUESTIONS: ReadonlyArray<{ cls: WorkingNoteClass; instructions: stri
   },
   {
     cls: "task",
-    instructions: "Does this owner message open a task or commitment, or say who is waiting on what?",
-    yes: "it opens a task or commitment, or says who is waiting on what",
-    no: "it opens no task or commitment",
+    instructions: "Does this owner message leave an open, unfinished task or commitment for later in this conversation (something the owner or assistant still has to do, or someone is waiting on)? A question asked and answered in the same turn is not a task.",
+    yes: "it leaves an open, unfinished task or commitment for later in this conversation",
+    no: "it leaves no open task (a question answered in the same turn is not one)",
   },
   {
     cls: "fact",
@@ -442,7 +442,9 @@ export type WorkingNoteOpsFromRun = { ops: WorkingNoteOps; repairs: string[]; ru
  * from an uncertain close. Every certain yes to a class question is an add citing that message (one message can
  * give a fact and a rule). Rules fail closed per item: a rule is added only when its message's rule answer is a
  * certain yes and its `own` answer is a certain yes; an uncertain answer about another message changes nothing
- * for it. Past WORKING_NOTE_ADD_MAX adds, rules are kept first, then the most important (then message order), and
+ * for it. At the message level, a message whose `own` is a certain no adds nothing, and a message whose rule is
+ * refused adds nothing else (both named as repairs). Residual: a quoted instruction answered rule no and fact yes,
+ * with `own` uncertain, can still land as a fact. Past WORKING_NOTE_ADD_MAX adds, rules are kept first, then the most important (then message order), and
  * the drop is named as a repair (it vetoes nothing that was kept). An uncertain importance is 0.5.
  */
 export function workingNoteOpsFromRun(run: DecisionRun, input: { messages: WorkingNoteMessage[]; items: Pick<WorkingNoteItem, "id">[] }): WorkingNoteOpsFromRun {
@@ -450,22 +452,37 @@ export function workingNoteOpsFromRun(run: DecisionRun, input: { messages: Worki
   const uncertain = Object.values(run.answers).filter((answer) => !answer.certain).length;
   const candidates: Array<WorkingNoteAddOp & { order: number }> = [];
   let rulesRefused = 0;
+  let quotedSkipped = 0;
+  let refusedRuleSkipped = 0;
   input.messages.forEach((message, i) => {
     const level = run.answers[`${messageKey(i)}_importance`];
     const importance = level?.certain && typeof level.value === "number" ? MEMORY_IMPORTANCE_BY_LEVEL[level.value] ?? MEMORY_IMPORTANCE_UNSURE : MEMORY_IMPORTANCE_UNSURE;
-    for (const { cls } of CLASS_QUESTIONS) {
+    const own = run.answers[`${messageKey(i)}_own`];
+    const ownYes = Boolean(own?.certain && own.value === true);
+    const ownNo = Boolean(own?.certain && own.value === false);
+    const yes = (cls: WorkingNoteClass) => {
       const answer = run.answers[`${messageKey(i)}_${cls}`];
-      if (!answer?.certain || answer.value !== true) continue;
-      if (cls === "rule") {
-        const own = run.answers[`${messageKey(i)}_own`];
-        if (!own?.certain || own.value !== true) {
-          rulesRefused += 1;
-          continue;
-        }
-      }
-      candidates.push({ class: cls, source_entry_ids: [message.id], importance, order: candidates.length });
+      return Boolean(answer?.certain && answer.value === true);
+    };
+    const classes = CLASS_QUESTIONS.map((q) => q.cls).filter(yes);
+    if (!classes.length) return;
+    // Message level: quoted, pasted or forwarded text adds nothing at all; and a rule refused for want of a certain
+    // own-words yes takes the rest of its message with it, so the refused instruction can't come back as a fact,
+    // decision or task.
+    if (ownNo) {
+      if (classes.includes("rule")) rulesRefused += 1;
+      quotedSkipped += 1;
+      return;
     }
+    if (classes.includes("rule") && !ownYes) {
+      rulesRefused += 1;
+      if (classes.length > 1) refusedRuleSkipped += 1;
+      return;
+    }
+    for (const cls of classes) candidates.push({ class: cls, source_entry_ids: [message.id], importance, order: candidates.length });
   });
+  if (quotedSkipped) repairs.push(`added nothing from ${quotedSkipped} message(s) that are quoted, pasted or forwarded text`);
+  if (refusedRuleSkipped) repairs.push(`added nothing else from ${refusedRuleSkipped} message(s) whose rule was refused`);
   // Over the cap: rules first, then the most important, then message order.
   const ranked = [...candidates].sort((a, b) => (a.class === "rule" ? 0 : 1) - (b.class === "rule" ? 0 : 1) || b.importance - a.importance || a.order - b.order);
   const kept = ranked.slice(0, WORKING_NOTE_ADD_MAX);
@@ -490,10 +507,23 @@ const CLASS_GUIDANCE: Record<WorkingNoteClass, string> = {
   fact: "a fact likely needed again soon in this conversation",
 };
 
+/**
+ * What a line records and what it leaves out: a message can hold more than one kind of item (a fact and a rule),
+ * and each is its own item, so a line keeps to its own class and nothing is stored twice.
+ */
+export const WORKING_NOTE_WRITER_SCOPE: Readonly<Record<WorkingNoteClass, string>> = {
+  rule: "Record only the standing rule part of the cited message: no facts, decisions or tasks it also holds.",
+  decision: "Record only the decision part of the cited message: no rules or instructions, facts or tasks it also holds.",
+  task: "Record only the open task part of the cited message: no rules or instructions, facts or decisions it also holds.",
+  fact: "Record only the fact part of the cited message: no rules or instructions to the assistant, decisions or tasks it also holds.",
+};
+
 export function workingNoteWriterSystemPrompt(cls: WorkingNoteClass): string {
   return [
     "You write one line for an assistant's working note of a conversation, from the owner's own messages.",
     `The line records ${CLASS_GUIDANCE[cls]}.`,
+    WORKING_NOTE_WRITER_SCOPE[cls],
+    "Anything in the message that belongs to another kind of item is recorded separately; leave it out of this line.",
     'One plain sentence, under 200 characters, about "the owner" in neutral third person. Only what the owner\'s messages say; nothing invented.',
     "If the owner's messages do not state it, answer with exactly NONE.",
     "No passwords, keys, tokens or other secrets. No headings, lists, code, links or quotes of the whole message.",

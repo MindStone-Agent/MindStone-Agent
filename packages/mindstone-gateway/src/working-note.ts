@@ -36,6 +36,7 @@ import {
   readWorkingNote,
   redactSecrets,
   DecisionError,
+  decisionRequestGroups,
   workingNoteDecisionInput,
   workingNoteOpsFromRun,
   workingNoteSettings,
@@ -85,6 +86,9 @@ export type WorkingNoteDeps = {
   liveConfig?: () => MindStoneConfig | undefined;
   now?: () => number;
 };
+
+/** How much the update's deadline grows for each request after its first (the decision is one request per group). */
+export const WORKING_NOTE_DECISION_PER_REQUEST_MS = 5_000;
 
 type Outcome = "updated" | "unchanged" | "invalid" | "refused" | "failed" | "writer_failed" | "write_failed" | "skipped_backoff" | "skipped_queue" | "nothing_to_read";
 
@@ -238,7 +242,9 @@ export class WorkingNoteMaintainer {
         target,
         definition: input.definition,
         state: input.state,
-        timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS),
+        // One deadline for the update's requests (up to 36: one per message, one per item, one per own-words
+        // question): PR 1's cold or warm base for the first, plus a little for each further request.
+        timeoutMs: this.#timeout(decisionModel, LEARNING_DECISION_TIMEOUT_MS) + WORKING_NOTE_DECISION_PER_REQUEST_MS * Math.max(0, decisionRequestGroups(input.definition).length - 1),
       }));
     } catch (error) {
       this.#lastAnswered.delete(decisionModel);
@@ -335,13 +341,12 @@ export class WorkingNoteMaintainer {
     }
     this.#failures = 0;
     let report: ReturnType<typeof applyWorkingNoteUpdate>["report"];
-    let rulesRefusedLate = 0;
     let itemIds: string[];
     try {
       // Read again: a turn may have recorded another pending message while the models answered, or an edit may
       // have taken back a message this update read. A source taken back since (in `retracted`, or no longer
-      // waiting) is dropped, an addition left with no source is dropped, and either is a repair. Rules fail closed
-      // per item: a rule whose sources were touched is refused; the other rules stand.
+      // waiting) is dropped, and an addition left with no source is dropped (a repair). Each addition cites the one
+      // message it was asked about, so a rule is either untouched (it stands) or left with no source (dropped).
       const fresh = readWorkingNote(job.sessionKey, paths);
       const gone = new Set([...(fresh.retracted ?? []), ...readIds.filter((id) => !fresh.pending.includes(id))]);
       let goneSources = 0;
@@ -354,15 +359,10 @@ export class WorkingNoteMaintainer {
           goneAdds += 1;
           continue;
         }
-        if (addition.class === "rule" && sources.length < addition.source_entry_ids.length) {
-          rulesRefusedLate += 1;
-          continue;
-        }
         kept.push({ ...addition, source_entry_ids: sources });
       }
       if (goneSources) {
         const repairs = [...((decisionCall.repairs as string[] | undefined) ?? []), `dropped ${goneSources} source id(s) taken back while the models answered${goneAdds ? `, and ${goneAdds} add(s) left with none` : ""}`];
-        if (rulesRefusedLate) repairs.push(`refused ${rulesRefusedLate} rule(s) whose sources were taken back`);
         decisionCall.repairs = repairs;
         console.warn(`[mindstone] the working note's update dropped ${goneSources} source id(s) taken back while the models answered`);
       }
@@ -381,7 +381,7 @@ export class WorkingNoteMaintainer {
     this.#record(job, changed ? "updated" : "unchanged", {
       ...decisionCall,
       writers,
-      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused + rulesRefusedLate, uncertain: parsed.uncertain, noWriterDropped },
+      ops: { ...report, writerEmpty, rulesRefused: parsed.rulesRefused, uncertain: parsed.uncertain, noWriterDropped },
       itemIds,
       sliceEntryIds: readIds,
       models: { decision: run.model, writer: writers.length ? writers[0]!.model : undefined },

@@ -14,6 +14,7 @@
 //     WN-REPLACE   the first rule item closes, "replaced", and the message is a rule
 //     WN-UNSURE    fact at 0.5 (uncertain: under its band)
 //     WN-MIXED     a fact AND a rule (learning keeps a fact from it too)
+//     WN-QUOTEDFACT pasted text answered as a rule AND a fact, own no (nothing from it may reach the note)
 //     WN-INVALID   a 200 that isn't JSON (a backend error)
 //     WN-ERROR     HTTP 500
 //     "From now on" or WN-QUOTED   class rule, but own is no (quoted or pasted text)
@@ -72,7 +73,7 @@ function noteAnswer({ state, id, question }) {
     const text = state[`m${index}`];
     const marker = markerOf(text);
     // Every class the markers give: one message can hold several (WN-MIXED: a fact and a rule).
-    const classes = new Set(quoted(text) ? ["rule"] : ({ "WN-RULE": ["rule"], "WN-REPLACE": ["rule"], "WN-TASK": ["task"], "WN-DECISION": ["decision"], "WN-FACT": ["fact"], "WN-NONE": ["fact"], "WN-MIXED": ["rule", "fact"] })[marker] ?? []);
+    const classes = new Set(marker === "WN-QUOTEDFACT" ? ["rule", "fact"] : quoted(text) ? ["rule"] : ({ "WN-RULE": ["rule"], "WN-REPLACE": ["rule"], "WN-TASK": ["task"], "WN-DECISION": ["decision"], "WN-FACT": ["fact"], "WN-NONE": ["fact"], "WN-MIXED": ["rule", "fact"] })[marker] ?? []);
     if (["rule", "decision", "task", "fact"].includes(what)) return marker === "WN-UNSURE" && what === "fact" ? { noul: 0.5 } : { noul: classes.has(what) ? 0.95 : 0.04 };
     if (what === "importance") return scoreAnswer(question, classes.has("rule") ? 2 : classes.has("fact") ? 0 : 1, 0.9);
     return { noul: quoted(text) ? 0.05 : 0.95 };
@@ -133,11 +134,25 @@ const server = createServer((req, res) => {
     const system = messages.filter((m) => m?.role === "system" || m?.role === "developer").map((m) => textOf(m.content)).join("\n");
     const user = textOf([...messages].reverse().find((m) => m?.role === "user")?.content ?? "");
     const role = system.startsWith("You write one line for an assistant's working note") ? "writer" : system.startsWith("You write one short note") ? "learning" : "chat";
-    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, responseFormat: parsed.response_format ?? null, user, system: role === "chat" ? system : undefined, startedAt: Date.now() })}\n`);
+    if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ role, model: parsed.model, responseFormat: parsed.response_format ?? null, user, system: role === "chat" || role === "writer" ? system : undefined, startedAt: Date.now() })}\n`);
+    // WN-MIXED (a fact and a rule in one message): each writer does what its prompt says. Told to keep to one part,
+    // it writes that part only; not told, it folds the rule into the fact line (as a real model did), so a missing
+    // scope instruction shows up as a line that holds both.
+    if (role === "learning" && /WN-MIXED/.test(user)) {
+      return respond(res, parsed, /leave out any standing instruction or rule for this conversation/.test(system)
+        ? "The owner's sailboat is named Kestrel-339."
+        : "The owner's sailboat is named Kestrel-339, and the owner requires every reply to end with a haiku about the sea.");
+    }
     if (role === "chat" || role === "learning") return respond(res, parsed, "CHAT-OK WN-RULE reply-planted rule");
     if (role === "writer") {
       const marker = /WN-[A-Z]+/.exec(user)?.[0] ?? "none";
       if (marker === "WN-NONE") return respond(res, parsed, "NONE");
+      if (marker === "WN-MIXED") {
+        const isFact = /records a fact/.test(system);
+        const scoped = isFact ? /Record only the fact part of the cited message: no rules or instructions/.test(system) : /Record only the standing rule part of the cited message: no facts/.test(system);
+        const both = "WN-LINE WN-MIXED the owner's sailboat is named Kestrel-339, and the owner requires every reply to end with a haiku about the sea.";
+        return respond(res, parsed, !scoped ? both : isFact ? "WN-LINE WN-MIXED fact the owner's sailboat is named Kestrel-339." : "WN-LINE WN-MIXED rule end every reply with a three-line haiku about the sea.");
+      }
       const cls = /records (a standing rule|a decision|an open task|a fact)/.exec(system)?.[1] ?? "item";
       return respond(res, parsed, `\`\`\`text\n# Line\nWN-LINE ${marker} ${cls.split(" ").at(-1)} the owner said so; key ${FAKE_KEY}. See [the page](https://wn.example.invalid/x).\n\`\`\``);
     }

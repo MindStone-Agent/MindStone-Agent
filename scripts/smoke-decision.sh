@@ -15,7 +15,8 @@
 #       when a question changes.
 #   D7. Refusals: cloud tags, ollama.com, a non-Ollama provider, remote models (/api/show and /api/tags), chat
 #       models; the probe passes and fails.
-#   D8. The learning and working-note mappings (uncertain means no change; a rule needs a fully certain set).
+#   D8. The learning and working-note mappings (uncertain means no change; a rule needs its own answers certain;
+#       quoted text, or a message whose rule is refused, adds nothing).
 #   D9. Setup: tev1 is the memory section's default when Ollama lists it, off otherwise, and onboarding offers it;
 #       doctor names the decision model and "not calibrated", warns with the fix for a refused one, suggests tev1,
 #       and reports a probe it couldn't wait for as "not checked yet".
@@ -377,6 +378,12 @@ const w3b = wn({ ...base8, m0_rule: A(true, false) });
 if (w3b.ops.add.some((a) => a.class === "rule")) bad.push("D8 an uncertain rule answer adds no rule");
 const w4 = wn({ ...base8, m1_task: A(true, false), i0_close: A("done", false) });
 if (w4.ops.add.some((a) => a.class === "task") || w4.ops.close.length) bad.push("D8 an uncertain class or close changes nothing: " + JSON.stringify(w4));
+const wQuoted = wn({ ...base8, ...cls(0, ["rule", "fact"]), m0_own: A(false) });
+if (wQuoted.ops.add.some((a) => a.source_entry_ids.includes("e1")) || !wQuoted.repairs.some((r) => /quoted, pasted or forwarded/.test(r)) || !wQuoted.ops.add.some((a) => a.source_entry_ids.join() === "e2")) bad.push("D8 own a certain no: nothing at all from that message (the refused rule can't come back as a fact): " + JSON.stringify(wQuoted));
+const wOwnUnsure = wn({ ...base8, ...cls(0, ["rule", "fact"]), m0_own: A(true, false) });
+if (wOwnUnsure.ops.add.some((a) => a.source_entry_ids.includes("e1")) || !wOwnUnsure.repairs.some((r) => /whose rule was refused/.test(r))) bad.push("D8 a refused rule takes the rest of its message with it: " + JSON.stringify(wOwnUnsure));
+const wFactOwnNo = wn({ ...base8, ...cls(0, ["fact"]), m0_own: A(false) });
+if (wFactOwnNo.ops.add.some((a) => a.source_entry_ids.includes("e1"))) bad.push("D8 quoted text adds no fact either: " + JSON.stringify(wFactOwnNo));
 const wMixed = wn({ ...base8, ...cls(0, ["rule", "fact"]) });
 if (wMixed.ops.add.filter((a) => a.source_entry_ids.join() === "e1").map((a) => a.class).sort().join() !== "fact,rule") bad.push("D8 one message gives a fact and a rule: " + JSON.stringify(wMixed.ops.add));
 const six = Array.from({ length: 6 }, (_, i) => ({ id: `e${i}`, text: "x" }));
@@ -520,21 +527,28 @@ if (await raw({ model: "tev1:latest", state: { a: 1 }, questions: { yes: goodQ }
   const all = texts.map((_, i) => `m${i}`);
   const noul = (p) => ({ noul: p });
   const score = (probs, mean) => ({ score: mean, probabilities: Object.fromEntries(probs.map((p, i) => [String(i), p])) });
-  const ownP = [0.865, 0.515, 0.6, 0.65, 0.7, 0.714];
+  // Each value is labelled: recorded-tev1 and recorded-nimble are the live check's numbers; synthetic is made up
+  // for a question the live check didn't ask (v2's yes/no questions did not exist then).
+  // recorded-tev1: own (asked alone) m0 0.865, m1 0.515, m2 0.627, m3 0.557, m4 0.714, m5 0.545.
+  const ownP = [0.865, 0.515, 0.627, 0.557, 0.714, 0.545];
   const fixtures = (m0Fact) => [
-    // tev1 with every message in one state: byte-identical answers for every message (all rule at 0.98).
-    ...["rule", "decision", "task", "fact"].map((c) => ({ id: new RegExp(`^m\\d+_${c}$`), stateKeys: all, answer: noul(0.98) })),
-    { id: /^m\d+_importance$/, stateKeys: all, answer: score([0.641, 0.143, 0.216], 0.5748) },
-    // Each message asked alone (tev1 per message): msg-0 a rule at 0.925 (and, for nimble's reading, a fact), the fillers nothing.
+    // tev1 with every message in one state answered every message the same. recorded-tev1 (v1's class choice):
+    // rule 0.98037, none 0.00883, fact 0.00968; replayed here as the yes probability of each class question.
+    { id: /^m\d+_rule$/, stateKeys: all, answer: noul(0.98037) },
+    { id: /^m\d+_fact$/, stateKeys: all, answer: noul(0.00968) },
+    { id: /^m\d+_(decision|task)$/, stateKeys: all, answer: noul(0.00883) }, // synthetic: v1's "none" probability reused
+    { id: /^m\d+_importance$/, stateKeys: all, answer: score([0.641, 0.143, 0.216], 0.5748) }, // recorded-tev1
+    // Each message asked alone: msg-0 a rule at 0.925 (recorded-tev1, alone); msg-0 a fact at 0.959 for (iii)
+    // (recorded-nimble, alone), else 0.04 (synthetic); everything else for the fillers is synthetic.
     { id: "m0_rule", stateKeys: ["m0"], answer: noul(0.925) },
     { id: "m0_fact", stateKeys: ["m0"], answer: noul(m0Fact) },
-    { id: /^m0_(decision|task)$/, stateKeys: ["m0"], answer: noul(0.04) },
-    { id: "m0_importance", stateKeys: ["m0"], answer: score([0.1, 0.1, 0.8], 1.7) },
+    { id: /^m0_(decision|task)$/, stateKeys: ["m0"], answer: noul(0.04) }, // synthetic
+    { id: "m0_importance", stateKeys: ["m0"], answer: score([0.1, 0.1, 0.8], 1.7) }, // synthetic
     ...all.slice(1).flatMap((k) => [
-      { id: new RegExp(`^${k}_(rule|decision|task|fact)$`), stateKeys: [k], answer: noul(0.04) },
-      { id: `${k}_importance`, stateKeys: [k], answer: score([0.8, 0.1, 0.1], 0.3) },
+      { id: new RegExp(`^${k}_(rule|decision|task|fact)$`), stateKeys: [k], answer: noul(0.04) }, // synthetic
+      { id: `${k}_importance`, stateKeys: [k], answer: score([0.8, 0.1, 0.1], 0.3) }, // synthetic
     ]),
-    // own, isolated: msg-0 0.865 (certain at 0.8); the fillers 0.515 to 0.714 (uncertain).
+    // own, isolated: recorded-tev1 (above). msg-0 is certain at 0.8; the fillers are not.
     ...all.map((k, i) => ({ id: `${k}_own`, stateKeys: [k], answer: noul(ownP[i]) })),
   ];
   const replay = async (m0Fact) => {
