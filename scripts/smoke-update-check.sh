@@ -321,7 +321,11 @@ for flag in 1 0 true yes; do
 done
 grep -qF 'MINDSTONE_LOCAL_SOURCE: ${MINDSTONE_LOCAL_SOURCE:-}' deploy/docker/compose.yml || { echo "compose must pass MINDSTONE_LOCAL_SOURCE to the gateway" >&2; exit 1; }
 # install-stack.sh's decision is run by smoke-docker-stack.sh; install-stack.ps1's is checked here by its text.
-grep -qF "if (\$msaCheckout -or \$consoleCheckout) {" install-stack.ps1 && grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_LOCAL_SOURCE' '1'" install-stack.ps1 && grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_LOCAL_SOURCE' '0'" install-stack.ps1 || { echo "install-stack.ps1 must write MINDSTONE_LOCAL_SOURCE from its checkouts" >&2; exit 1; }
+node -e '
+const s = require("fs").readFileSync("install-stack.ps1", "utf8");
+const block = /if \(\$msaCheckout -or \$consoleCheckout\) \{\s*Write-EnvValue \$S\.EnvFile .MINDSTONE_LOCAL_SOURCE. .1.\s*\} else \{\s*Write-EnvValue \$S\.EnvFile .MINDSTONE_LOCAL_SOURCE. .0.\s*\}/;
+if (!block.test(s)) { console.error("install-stack.ps1 must write MINDSTONE_LOCAL_SOURCE 1 when either checkout is set, else 0"); process.exit(1); }
+' || exit 1
 grep -qF 'MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}' deploy/docker/compose.yml || { echo "compose must pass MINDSTONE_INSTALLER to the gateway" >&2; exit 1; }
 grep -qF "Write-EnvValue \$S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'" install-stack.ps1 || { echo "install-stack.ps1 must write MINDSTONE_INSTALLER=ps1 to .env" >&2; exit 1; }
 grep -qF 'env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"' install-stack.sh || { echo "install-stack.sh must write MINDSTONE_INSTALLER=sh to .env" >&2; exit 1; }
