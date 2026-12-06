@@ -343,6 +343,11 @@ export class WorkingNoteMaintainer {
           timeoutMs: this.#timeout(writerId, LEARNING_WRITER_TIMEOUT_MS),
         }));
       } catch (error) {
+        // Data classification refused the writer (nothing sent): a skip, not a failure that pauses updates.
+        if (isClassificationRefusal(error)) {
+          this.#record(job, "skipped_classification", { ...decisionCall, model: writerId, reason: error instanceof Error ? error.message : "refused", sliceEntryIds: sliceIds });
+          return;
+        }
         const message = redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
         this.#lastAnswered.delete(writerId);
         const pause = this.#failed();

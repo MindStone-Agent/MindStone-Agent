@@ -8565,9 +8565,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             : await conversationTitle(loadedConfig.config, agentId, titleSource);
         }
       } catch (error) {
-        console.warn(`[mindstone] no conversation title: ${error instanceof Error ? error.message : String(error)}`);
-        sendJson(res, 502, openAiError("no title could be written", "title_error", "title_error"));
-        return;
+        // The routed model was refused at call time (Pi couldn't resolve it, the level rose): a title without one.
+        if (titleClassification && isClassificationRefusal(error)) {
+          titled = { title: titleWithoutModel(classificationPolicyFor(loadedConfig.config).policy, titleSource) };
+        } else {
+          console.warn(`[mindstone] no conversation title: ${error instanceof Error ? error.message : String(error)}`);
+          sendJson(res, 502, openAiError("no title could be written", "title_error", "title_error"));
+          return;
+        }
       }
       if (!titled.title) {
         console.warn("[mindstone] no conversation title: the model's answer had no title in it");

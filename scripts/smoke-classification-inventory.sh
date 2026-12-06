@@ -58,8 +58,8 @@ REQUIRED = [
   ("packages/mindstone-gateway/src/pi-session-executor.ts", r"guardModelRuntime\(await modules\.ModelRuntime\.create\("),
   ("packages/mindstone-gateway/src/decision-model.ts", r"checkClassifiedModelCall\(input\.target\.name\);\s*\n\s*await this\.#validate"),
   ("packages/mindstone-gateway/src/pi-session-executor.ts", r"checkClassifiedPayload\("),
-  ("packages/mindstone-gateway/src/classification-runtime.ts", r'PROMISE_METHODS = new Set\(\["completeSimple", "complete"\]\)'),
-  ("packages/mindstone-gateway/src/classification-runtime.ts", r'STREAM_METHODS = new Set\(\["streamSimple", "stream", "streamDeferred", "fetchDeferred"\]\)'),
+  ("packages/mindstone-gateway/src/classification-runtime.ts", r'PROMISE_METHODS = new Set\(\["completeSimple", "complete", "fetchDeferred"\]\)'),
+  ("packages/mindstone-gateway/src/classification-runtime.ts", r'STREAM_METHODS = new Set\(\["streamSimple", "stream", "streamDeferred"\]\)'),
 ]
 counts = {}
 for package in sorted(os.listdir(os.path.join(root, "packages"))):

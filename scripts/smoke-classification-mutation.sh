@@ -94,8 +94,9 @@ no discovered extensions or context files when on|packages/mindstone-gateway/src
 learning above clearance is skipped|packages/mindstone-gateway/src/memory-learning.ts|    if (turn.classification?.skip) {|    if (turn.classification?.skip && (false as boolean)) {
 CLI chat's route target must fit|packages/mindstone-core/src/chat/run.ts|      fits: (candidate) => routeTargetFitsProvider(input.provider, candidate, entries, reservedPromptTokens(input.metadata)),|      fits: undefined,
 the decision model is checked like any model|packages/mindstone-gateway/src/decision-model.ts|    checkClassifiedModelCall(input.target.name);|    void input.target.name;
-the route note is stripped before a model reads it|packages/mindstone-core/src/channels/gateway-notes.ts|NETWORK_REFUSED_NOTE_START, CLASSIFICATION_ROUTE_NOTE_START];|NETWORK_REFUSED_NOTE_START];
-the runtime's other model methods are guarded|packages/mindstone-gateway/src/classification-runtime.ts|const PROMISE_METHODS = new Set(["completeSimple", "complete"]);|const PROMISE_METHODS = new Set(["completeSimple"]);
+the route note is stripped before a model reads it|packages/mindstone-core/src/channels/gateway-notes.ts|  if (CLASSIFICATION_ROUTE_NOTE.test(text)) return true;|  void CLASSIFICATION_ROUTE_NOTE;
+a refusal after earlier text still ends the turn as refused|packages/mindstone-gateway/src/pi-session-executor.ts|        if (stoppedByClassification?.includes(CLASSIFICATION_REFUSAL_MARKER)) throw|        if ((false as boolean) && stoppedByClassification?.includes(CLASSIFICATION_REFUSAL_MARKER)) throw
+the runtime's other model methods are guarded|packages/mindstone-gateway/src/classification-runtime.ts|const PROMISE_METHODS = new Set(["completeSimple", "complete", "fetchDeferred"]);|const PROMISE_METHODS = new Set(["completeSimple", "fetchDeferred"]);
 a turn is reported refused only when its failure is the refusal|packages/mindstone-core/src/chat/run.ts|    if (classified && callScope?.refused && isClassificationRefusal(error) &&|    if (classified && callScope?.refused &&
 a refused background call is a skip, not a failure|packages/mindstone-gateway/src/memory-learning.ts|      if (isClassificationRefusal(error)) {\n        this.#record(turn, "skipped_classification", { model: decisionModel,|      if ((false as boolean) && isClassificationRefusal(error)) {\n        this.#record(turn, "skipped_classification", { model: decisionModel,
 the provider's runtime is guarded|packages/mindstone-gateway/src/pi-provider.ts|    const runtime = guardModelRuntime(await modules.ModelRuntime.create(|    const runtime = (await modules.ModelRuntime.create(
@@ -135,7 +136,7 @@ PY
   cp "${WORK}/original" "${WORK}/tree/${file}"
 done <<<"${MUTANTS}"
 
-if [[ "${total}" -lt 50 ]]; then echo "only ${total} mutants were read; expected 50"; exit 1; fi
+if [[ "${total}" -lt 51 ]]; then echo "only ${total} mutants were read; expected 51"; exit 1; fi
 echo "${killed} of ${total} mutants killed"
 if [[ ${#survived[@]} -gt 0 ]]; then
   printf 'survived: %s\n' "${survived[@]}"

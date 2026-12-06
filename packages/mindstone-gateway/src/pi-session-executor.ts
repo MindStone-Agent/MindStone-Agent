@@ -1635,6 +1635,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
+        // Data classification stopped the last call (a payload, a fallback, a compaction): the turn ends
+        // as refused, whatever text earlier rounds wrote, so the gateway says why and records it (#324 PR 3).
+        const stoppedByClassification = piSessionFinalModelError(capture);
+        if (stoppedByClassification?.includes(CLASSIFICATION_REFUSAL_MARKER)) throw new PiSessionModelCallFailedError(stoppedByClassification);
         // No text, and the last model call ended in an error (the provider refused, was down, named a
         // model that is gone): the turn failed. It is said as a failure, not handed back as an empty
         // reply that would be stored and shown as if the model had answered with nothing (#147).

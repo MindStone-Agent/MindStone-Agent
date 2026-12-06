@@ -245,14 +245,24 @@ c["classification"] = {
 }
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
-STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" node -e '
+STUB_CTL="${TEMP_RUNTIME}/stub.ctl"
+echo '{}' >"${STUB_CTL}"
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_CTL="${STUB_CTL}" node -e '
 const fs = require("fs");
 require("http").createServer((req, res) => {
   let raw = ""; req.on("data", (c) => { raw += c; }); req.on("end", () => {
     let body = {}; try { body = JSON.parse(raw); } catch {}
     fs.appendFileSync(process.env.STUB_LOG, JSON.stringify({ model: body.model, all: JSON.stringify(body.messages || []) }) + "\n");
     const chunk = (delta, finish) => "data: " + JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }] }) + "\n\n";
+    let ctl = {}; try { ctl = JSON.parse(fs.readFileSync(process.env.STUB_CTL, "utf8")); } catch {}
     res.writeHead(200, { "content-type": "text/event-stream" });
+    // A first round that writes text holding a credential and calls a tool: the next round carries it.
+    const toolRounds = (body.messages || []).filter((m) => m.role === "tool").length;
+    if (ctl.textThenTool && toolRounds === 0) {
+      res.write(chunk({ role: "assistant", content: "Looking it up. The key is " + ctl.textThenTool }, null));
+      res.write(chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "no_such_tool", arguments: "{}" } }] }, null));
+      res.write(chunk({}, "tool_calls")); res.end("data: [DONE]\n\n"); return;
+    }
     res.write(chunk({ role: "assistant", content: "Title from " + body.model }, null)); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n");
   });
 }).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
@@ -305,6 +315,22 @@ const U = (content) => ({ role: "user", content });
   }
   const next = await turn("c-backstop", [U("hello"), { role: "assistant", content: "x" }, U("again")]);
   check(next.reply.startsWith("Not sent.") && next.body.mindstone.classification.outcome === "refuse", "the next turn is refused at preflight, with a notice (no second abort)");
+}
+
+// A refusal after the model already wrote text (round 2 carries round 1's credential): the turn ends as
+// refused, not with round 1's text as the answer.
+{
+  fs.writeFileSync(`${process.env.STUB_LOG}`.replace("stub.log", "stub.ctl"), JSON.stringify({ textThenTool: TOKEN }));
+  try {
+    const before = calls().length;
+    const t = await turn("c-midturn", [U("please look it up")]);
+    same(calls().length, before + 1, "mid-turn: only the first round reached the provider");
+    check(t.reply.startsWith("Not sent.") && !t.reply.includes("Looking it up") && !t.reply.includes("ghp_"), `mid-turn: a refusal notice, not round 1's text: ${t.reply}`);
+    check(events().some((event) => event.ruleId === "backstop.payload" && event.outcome === "refuse"), "mid-turn: the refusal is recorded");
+    check(core.readConversationSidecar(gw.consoleConversationSessionKey("smoke-user", "c-midturn")).sidecar?.raises.some((raise) => raise.level === "restricted"), "mid-turn: the conversation is raised");
+  } finally {
+    fs.writeFileSync(`${process.env.STUB_LOG}`.replace("stub.log", "stub.ctl"), "{}");
+  }
 }
 
 // Titles (M6): routed for a Confidential conversation; refused ones get a title without a model.

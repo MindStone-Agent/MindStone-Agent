@@ -45,8 +45,8 @@ function refusedStream(model: unknown): unknown {
 }
 
 /** The runtime's methods that send to a model: the promise ones reject, the stream ones end in an error. */
-const PROMISE_METHODS = new Set(["completeSimple", "complete"]);
-const STREAM_METHODS = new Set(["streamSimple", "stream", "streamDeferred", "fetchDeferred"]);
+const PROMISE_METHODS = new Set(["completeSimple", "complete", "fetchDeferred"]);
+const STREAM_METHODS = new Set(["streamSimple", "stream", "streamDeferred"]);
 
 /** The runtime with its model calls checked (§3.1): every method that sends to a model. Wrapping twice is a no-op. */
 export function guardModelRuntime<T extends object>(runtime: T): T {

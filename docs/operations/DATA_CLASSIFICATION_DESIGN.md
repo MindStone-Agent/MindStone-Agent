@@ -130,8 +130,14 @@ PR 3 settles these:
 - **Pi resources:** with classification on, every turn, the gateway's and CLI chat's and the TUI's,
   gets `noDiscoveredExtensions` and `noContextFiles` (no configured extension paths either);
   MindStone's own extension factories still load. No setting turns them back on, so there is no `classification.pi_resources` doctor line.
-- **The route note is a gateway note** (`CLASSIFICATION_ROUTE_NOTE_START`): taken out of stored replies
-  before a model reads them, like the approvals note.
+- **The route note is a gateway note:** its whole template is taken out of stored replies before a
+  model reads them, like the approvals note. The template is recognised whether or not classification
+  is on (the strip doesn't know the config), so a model reply whose own paragraph is exactly that
+  sentence ("(This conversation holds X data, which A isn't cleared for, so B answered.)") would lose
+  it; that is the only change with classification off, and no model writes it unprompted.
+- **A refusal after the model already wrote text** (round 1 wrote and called a tool, round 2 was
+  stopped) still ends the turn as refused: the executor throws on a final error carrying the marker,
+  so the notice, the event and the raise happen, and round 1's text is not stored as the answer.
 - **The inventory** is `scripts/smoke-classification-inventory.sh` (the repo has no unit test runner):
   every low-level model call in every package, counted per file, with a self-test that an unguarded
   call and an unwrapped runtime fail. Embedders are listed and checked from PR 4.
