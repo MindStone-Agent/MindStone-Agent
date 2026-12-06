@@ -23,6 +23,11 @@
 //   Q-NETWORK-WILD asks for a wildcard (never proposed); Q-NETWORK-NPM asks for registry.npmjs.org
 //   Memory tools (#120): "M-CALL <tool> <json arguments>" calls that tool with those arguments, then answers
 //   "M-CALL-DONE" (a turn without the tool gets Pi's tool error back, and answers the same)
+//   Usage (#323): Q-USAGE-CACHED answers "USAGE-CACHED-OK" with usage that has 40 cached prompt tokens and
+//   12 reasoning tokens (prompt 100, completion 30); Q-USAGE-NONE answers "USAGE-NONE-OK" with no usage
+//   at all, so the gateway estimates the counts.
+//   POST /v1/embeddings: a 16-number vector a text (a hashed bag of words), with usage prompt_tokens
+//   7 per input; each request is recorded as { embeddings: n, sentinels }.
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -102,7 +107,20 @@ function plan(messages) {
     if (toolResults === 0) return { content: "INTERMEDIATE-NF", toolCalls: [call(1)] };
     return { content: "" };
   }
+  if (userText.includes("Q-USAGE-CACHED")) return { content: "USAGE-CACHED-OK", usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130, prompt_tokens_details: { cached_tokens: 40 }, completion_tokens_details: { reasoning_tokens: 12 } } };
+  if (userText.includes("Q-USAGE-NONE")) return { content: "USAGE-NONE-OK", usage: null };
   return { content: "STUB-TOOL-TURNS-OK" };
+}
+
+function embed(text) {
+  const vector = new Array(16).fill(0);
+  for (const word of String(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+    let hash = 0;
+    for (const char of word) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+    vector[hash % 16] += 1;
+  }
+  const norm = Math.hypot(...vector) || 1;
+  return vector.map((value) => value / norm);
 }
 
 const server = createServer((req, res) => {
@@ -114,6 +132,19 @@ const server = createServer((req, res) => {
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));
+      return;
+    }
+    if (req.method === "POST" && req.url?.startsWith("/v1/embeddings")) {
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        // empty body
+      }
+      const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input ?? ""];
+      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ embeddings: inputs.length, sentinels: SENTINELS.filter((sentinel) => body.includes(sentinel)), startedAt: Date.now() })}\n`);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "list", model: parsed.model ?? "stub-embed", data: inputs.map((text, index) => ({ object: "embedding", index, embedding: embed(text) })), usage: { prompt_tokens: 7 * inputs.length, total_tokens: 7 * inputs.length } }));
       return;
     }
     if (req.method === "POST" && req.url?.startsWith("/v1/chat/completions")) {
@@ -163,7 +194,7 @@ const server = createServer((req, res) => {
       const created = Math.floor(Date.now() / 1000);
       const model = typeof parsed.model === "string" ? parsed.model : "stub-model";
       const finish = step.toolCalls ? "tool_calls" : "stop";
-      const usage = { prompt_tokens: 8, completion_tokens: 6, total_tokens: 14 };
+      const usage = step.usage === null ? undefined : step.usage ?? { prompt_tokens: 8, completion_tokens: 6, total_tokens: 14 };
       if (parsed.stream) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
         const base = { id: "chatcmpl-tools", object: "chat.completion.chunk", created, model };
@@ -176,7 +207,7 @@ const server = createServer((req, res) => {
           });
         }
         chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }] });
-        chunks.push({ ...base, choices: [], usage });
+        if (usage) chunks.push({ ...base, choices: [], usage });
         for (const chunk of chunks) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
@@ -189,7 +220,7 @@ const server = createServer((req, res) => {
         created,
         model,
         choices: [{ index: 0, message: { role: "assistant", content: step.content, ...(step.toolCalls ? { tool_calls: step.toolCalls } : {}) }, finish_reason: finish }],
-        usage,
+        ...(usage ? { usage } : {}),
       }));
       return;
     }

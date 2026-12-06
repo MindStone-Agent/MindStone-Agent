@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# Usage and cost report, gateway half (#323): one ledger row per model call, a price table, and the
+# admin API's usage routes. Non-live: a stub model server (scripts/stub-openai-tool-turns.mjs) for chat,
+# tool rounds, delegation and embeddings.
+#   Units (no gateway):
+#   U1. usageLedgerId keeps ids, and stores anything that reads like words as a hash of itself.
+#   U2. The price table's checks: a valid table, and each kind of bad entry refused; retention.
+#   U3. The admin categories: prices are free; setting or shortening retention needs the permission.
+#   U4. recordModelUsage: purpose precedence, a delegated child's rounds as delegate_child, tool names only.
+#   U5. Ledger maths: priced, reference and unpriced; group sums and paging; retention prune; CSV escaping.
+#   Gateway (token auth and an admin credential, pi-session, the stub for chat and embeddings):
+#   G1. A chat turn: a chat_reply row with the turn's run, user, agent, conversation and counts; the recall
+#       embedding (memory_recall) and the turn's index update (memory_embed); the background decision.
+#   G2. A tool round: tool_round rows naming the tool (read), then the reply, all one run.
+#   G3. A title: a title row in the conversation, with no run.
+#   G4. Cached and reasoning tokens as the provider reports them; no usage at all is estimated and marked.
+#   G5. A delegated child: delegate_child rows linked to the parent's run; the detail nests them.
+#   G6. Priced and unpriced: a priced model's cost, an unpriced one's null; a reference price shown apart.
+#   G7. Group-by sums equal the totals, for every grouping, across pages.
+#   G8. A non-admin sees only their own usage (summary, groups, detail, models, CSV), never a persona;
+#       naming another user is 403; no admin credential is 401; no user id is 400.
+#   G9. CSV export: one line per call, the header, a grouped export; audited.
+#   G10. No message text in the ledger: the prompts, replies, tool arguments and a client's words in the
+#        `user` field are nowhere in the database files.
+#   G11. The price table and retention through PATCH /admin/config/usage, with the permission rules.
+# Binds gateway port base+81; the stub picks a free port.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-usage-smoke.XXXXXX")"
+SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 81))"
+cleanup() {
+  for pid in ${gateway_pid:-} ${stub_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; wait "${pid}" >/dev/null 2>&1 || true; done
+  rm -rf "${TEMP_RUNTIME}"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; tail -n 30 "${TEMP_RUNTIME}/gateway.log" >&2 2>/dev/null || true; exit 1; }
+export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
+export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
+export USAGE_TOKEN="usage-smoke-service-token-0001" USAGE_ADMIN_TOKEN="usage-smoke-admin-token-0001"
+unset MINDSTONE_EMBEDDING_PROVIDER EMBEDDING_PROVIDER EMBEDDER_MODEL || true
+cd "${PROJECT_ROOT}"
+echo "== Usage ledger smoke test =="
+npm run build:mindstone >/dev/null
+./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+
+# --- Units.
+node --input-type=module <<'JS' || fail "unit checks (see above)"
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  usageLedgerId, usageConfigIssues, usagePriceTable, recordModelUsage, setModelUsageSink, withUsageAttribution, withUsagePurpose,
+  UsageLedger, usageCallsCsv, usageCsvField, validateMindStoneConfig,
+} from "./packages/mindstone-core/dist/index.js";
+import { isAdvancedChange } from "./packages/mindstone-gateway/dist/admin-api.js";
+const bad = [];
+
+// U1.
+for (const id of ["smoke-admin", "65f0c1a2b3", "agent:console:console:smoke-admin:conv-1", "telegram:12345", "a@b.example"]) {
+  if (usageLedgerId(id) !== id) bad.push(`U1 an id was changed: ${id} -> ${usageLedgerId(id)}`);
+}
+for (const words of ["please summarise my notes", "agent:x:openai:internal:please%20summarise", "line\nbreak", "x".repeat(129)]) {
+  const stored = usageLedgerId(words);
+  if (!/^h:[0-9a-f]{32}$/.test(stored ?? "")) bad.push(`U1 words were stored as an id: ${JSON.stringify(words)} -> ${stored}`);
+  if (usageLedgerId(words) !== stored) bad.push("U1 the same words hashed differently");
+}
+
+// U2.
+const good = { retentionDays: 90, prices: [{ model: "stub/m1", input: 2, output: 8, cached: 0.5, source: "price page", asOf: "2026-12-01" }, { model: "ollama/qwen3.5:27b", input: 0.1, output: 0.4, source: "reference", asOf: "2026-12-01", referencePrice: true }] };
+if (usageConfigIssues(good).length) bad.push("U2 a valid table was refused: " + usageConfigIssues(good));
+if (validateMindStoneConfig({ usage: good }).length) bad.push("U2 validateMindStoneConfig refused a valid table");
+for (const [label, usage] of [
+  ["no provider in the model", { prices: [{ ...good.prices[0], model: "m1" }] }],
+  ["a negative price", { prices: [{ ...good.prices[0], input: -1 }] }],
+  ["a missing output price", { prices: [{ model: "stub/m1", input: 1, source: "s", asOf: "2026-12-01" }] }],
+  ["no source", { prices: [{ ...good.prices[0], source: "" }] }],
+  ["a bad date", { prices: [{ ...good.prices[0], asOf: "2026-02-30" }] }],
+  ["a duplicate", { prices: [good.prices[0], good.prices[0]] }],
+  ["an unknown field", { prices: [{ ...good.prices[0], currency: "EUR" }] }],
+  ["reference not a boolean", { prices: [{ ...good.prices[0], referencePrice: "yes" }] }],
+  ["retention zero", { retentionDays: 0 }],
+  ["retention a fraction", { retentionDays: 1.5 }],
+  ["an unknown setting", { keepForever: true }],
+  ["prices not a list", { prices: { "stub/m1": {} } }],
+]) {
+  if (usageConfigIssues(usage).length === 0) bad.push(`U2 ${label} was accepted`);
+  if (validateMindStoneConfig({ usage }).length === 0) bad.push(`U2 validateMindStoneConfig accepted ${label}`);
+}
+if (usagePriceTable({ prices: [{ ...good.prices[0], input: -1 }, good.prices[1]] }).size !== 1) bad.push("U2 an invalid entry priced something");
+
+// U3.
+const cfg = (usage) => ({ usage });
+if (isAdvancedChange("usage.prices", cfg({ prices: good.prices }), cfg({}))) bad.push("U3 adding prices needs the permission");
+if (isAdvancedChange("usage.prices", cfg({}), cfg({ prices: good.prices }))) bad.push("U3 removing prices needs the permission");
+if (!isAdvancedChange("usage.retentionDays", cfg({ retentionDays: 30 }), cfg({}))) bad.push("U3 setting retention is free");
+if (!isAdvancedChange("usage.retentionDays", cfg({ retentionDays: 30 }), cfg({ retentionDays: 90 }))) bad.push("U3 shortening retention is free");
+if (isAdvancedChange("usage.retentionDays", cfg({ retentionDays: 365 }), cfg({ retentionDays: 90 }))) bad.push("U3 lengthening retention needs the permission");
+if (isAdvancedChange("usage.retentionDays", cfg({}), cfg({ retentionDays: 90 }))) bad.push("U3 keeping everything needs the permission");
+
+// U4.
+const rows = [];
+setModelUsageSink((row) => rows.push(row));
+recordModelUsage({ provider: "p", model: "m", inputTokens: 5, outputTokens: 2 }, "chat_reply");
+withUsageAttribution({ userId: "u1", runId: "r1" }, () => {
+  recordModelUsage({ provider: "p", model: "m", purpose: "tool_round", toolNames: ["read", "{\"path\":\"README.md\"}", "bash"] }, "chat_reply");
+  withUsagePurpose("title", () => recordModelUsage({ provider: "p", model: "m" }, "summary"));
+  withUsageAttribution({ parentRunId: "r1", runId: "r2" }, () => {
+    recordModelUsage({ provider: "p", model: "m", purpose: "tool_round" }, "chat_reply");
+    recordModelUsage({ provider: "p", model: "m" }, "chat_reply");
+    recordModelUsage({ provider: "p", model: "m", purpose: "compaction" }, "chat_reply");
+  });
+});
+withUsageAttribution({ userId: "u2", runId: "r9" }, () => withUsageAttribution({ userId: "system" }, () => recordModelUsage({ provider: "p", model: "m" }, "memory_embed"), { replace: true }));
+setModelUsageSink(undefined);
+const purposes = rows.map((r) => r.purpose).join(",");
+if (purposes !== "chat_reply,tool_round,title,delegate_child,delegate_child,compaction,memory_embed") bad.push("U4 purposes: " + purposes);
+if (rows[1].toolNames.join(",") !== "read,bash") bad.push("U4 tool names: " + JSON.stringify(rows[1].toolNames));
+if (rows[3].parentRunId !== "r1" || rows[3].runId !== "r2" || rows[3].userId !== "u1") bad.push("U4 a child row: " + JSON.stringify(rows[3]));
+if (rows[6].userId !== "system" || rows[6].runId) bad.push("U4 a replaced attribution kept the turn's: " + JSON.stringify(rows[6]));
+if (rows[0].userId || rows[0].runId) bad.push("U4 a call outside any attribution got one: " + JSON.stringify(rows[0]));
+
+// U5.
+const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "usage-unit-"));
+const ledger = new UsageLedger(path.join(dir, "usage.sqlite"));
+const prices = usagePriceTable({ prices: [{ model: "p/priced", input: 1, output: 2, cached: 0.5, source: "s", asOf: "2026-12-01" }, { model: "p/ref", input: 10, output: 10, source: "s", asOf: "2026-12-01", referencePrice: true }] });
+const add = (over) => ledger.append({ at: "2026-12-04T10:00:00.000Z", provider: "p", model: "priced", purpose: "chat_reply", inputTokens: 0, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, estimated: false, toolNames: [], ...over });
+add({ userId: "a", inputTokens: 1_000_000, outputTokens: 1_000_000, cachedTokens: 1_000_000, conversationId: "c1" });
+add({ userId: "a", model: "ref", inputTokens: 1_000_000, conversationId: "c1", at: "2026-12-05T10:00:00.000Z" });
+add({ userId: "b", model: "free", inputTokens: 500, outputTokens: 100, conversationId: "c2", estimated: true, purpose: "title" });
+add({ userId: "old", at: "2020-01-01T00:00:00.000Z", inputTokens: 1 });
+const all = ledger.summary({ filter: { from: "2026-01-01" }, prices });
+if (all.totals.calls !== 3 || all.totals.cost !== 3.5 || all.totals.referenceCost !== 10 || all.totals.unpricedCalls !== 1 || all.totals.pricing !== "partial" || all.totals.estimatedCalls !== 1) bad.push("U5 totals: " + JSON.stringify(all.totals));
+const free = ledger.summary({ filter: { model: "p/free" }, prices });
+if (free.totals.cost !== null || free.totals.pricing !== "unpriced") bad.push("U5 an unpriced model's cost: " + JSON.stringify(free.totals));
+for (const groupBy of ["day", "user", "agent", "model", "purpose", "conversation"]) {
+  const seen = [];
+  let cursor;
+  do {
+    const page = ledger.summary({ filter: { from: "2026-01-01" }, prices, groupBy, limit: 1, cursor });
+    seen.push(...page.groups);
+    cursor = page.next;
+  } while (cursor);
+  const sum = (key) => seen.reduce((total, g) => total + (g[key] ?? 0), 0);
+  if (sum("calls") !== 3 || sum("totalTokens") !== all.totals.totalTokens || Math.abs(sum("cost") - 3.5) > 1e-9) bad.push(`U5 ${groupBy} groups don't sum to the totals: ${JSON.stringify(seen)}`);
+}
+try { ledger.summary({ filter: {}, prices, groupBy: "user", cursor: "not-a-cursor!" }); bad.push("U5 a bad cursor was taken"); } catch {}
+try { ledger.summary({ filter: { from: "yesterday" }, prices }); bad.push("U5 a bad date was taken"); } catch {}
+if (ledger.prune(30, Date.parse("2026-12-05T12:00:00Z")) !== 1 || ledger.summary({ filter: {}, prices }).totals.calls !== 3) bad.push("U5 retention did not delete exactly the old row");
+if (usageCsvField("=HYPERLINK(1)") !== "'=HYPERLINK(1)" || usageCsvField('a,"b"') !== '"a,""b"""' || usageCsvField(-1) !== "-1") bad.push("U5 CSV escaping");
+const csv = usageCallsCsv(ledger.calls({ filter: {}, prices }).calls, ["persona"]);
+if (csv.header.includes("persona") || csv.lines.split("\r\n").filter(Boolean).length !== 3) bad.push("U5 CSV rows: " + csv.header + csv.lines);
+ledger.close();
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+console.log("units ok");
+JS
+
+# --- Gateway.
+export STUB_OPENAI_RECORD="${TEMP_RUNTIME}/stub.jsonl"
+: >"${STUB_OPENAI_RECORD}"
+node scripts/stub-openai-tool-turns.mjs >"${TEMP_RUNTIME}/stub.json" &
+stub_pid=$!
+for _ in $(seq 1 50); do [[ -s "${TEMP_RUNTIME}/stub.json" ]] && break; sleep 0.1; done
+export STUB_PORT="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port)' "${TEMP_RUNTIME}/stub.json")"
+export EMBEDDER_BASE_URL="http://127.0.0.1:${STUB_PORT}/v1"
+node --input-type=module -e '
+import { upsertIsolatedProvider } from "./packages/mindstone-core/dist/index.js";
+const result = upsertIsolatedProvider(process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent", "stub", { baseUrl: "http://127.0.0.1:" + process.env.STUB_PORT + "/v1", api: "openai-completions", apiKey: "stub-key", models: [{ id: "m1" }] }, { replace: true });
+if (!result.wrote) { console.error("could not register the stub provider: " + result.error); process.exit(1); }'
+mkdir -p "${TEMP_RUNTIME}/work"
+echo "README-FILE-BODY-SENTINEL" >"${TEMP_RUNTIME}/work/README.md"
+node -e '
+const fs = require("fs"); const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR; const p = root + "/mindstone/config.json";
+const c = JSON.parse(fs.readFileSync(p, "utf8"));
+c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "USAGE_TOKEN" }, admin: { tokenEnv: "USAGE_ADMIN_TOKEN" }, http: { chatCompletions: { enabled: true } } };
+c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: "stub/m1", backgroundDecisionModel: "stub/m1", pi: { agentDir: root + "/pi-agent", gatewayBuiltinTools: ["read"], noSkills: true, noContextFiles: true } };
+c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? {}), id: "default", defaultModel: "stub/m1" }, helper: { id: "helper", defaultModel: "stub/m1", description: "Answers delegated questions" } };
+c.onboarding = { ...(c.onboarding ?? {}), identity: { mode: "defer" } };
+c.memory = { ...(c.memory ?? {}), vectorStore: "sqlite-vec", embeddingProvider: "openai-compatible:stub-embed", autoRecall: true };
+c.workspace = { root: root + "/work" };
+c.usage = { prices: [{ model: "stub/m1", input: 2, output: 8, cached: 0.5, source: "smoke price sheet", asOf: "2026-12-01" }] };
+fs.writeFileSync(p, JSON.stringify(c, null, 2));'
+./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null || fail "the gateway did not start"
+
+BASE="http://127.0.0.1:${GATEWAY_PORT}" node --input-type=module <<'JS' || fail "gateway checks (see above)"
+import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+const root = process.env.MINDSTONE_AGENT_RUNTIME_DIR;
+const dbPath = `${root}/mindstone/usage/usage.sqlite`;
+const bad = [];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const auth = { authorization: `Bearer ${process.env.USAGE_TOKEN}` };
+const as = (role, user) => ({ ...auth, "x-mindstone-admin-token": process.env.USAGE_ADMIN_TOKEN, "x-mindstone-user-role": role, ...(user ? { "x-mindstone-user-id": user } : {}), "content-type": "application/json" });
+const ADMIN = as("admin", "smoke-admin");
+const USER = as("user", "smoke-user");
+const P = "PROMPT-SENTINEL-HERON";
+async function chat(role, user, conversation, text, extra = {}) {
+  const res = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json", "x-mindstone-user-role": role, "x-mindstone-user-id": user, "x-mindstone-conversation-id": conversation }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: text }], ...extra }) });
+  const raw = await res.text();
+  if (res.status !== 200) throw new Error(`chat ${conversation}: ${res.status} ${raw.slice(0, 300)}`);
+  return JSON.parse(raw).choices?.[0]?.message?.content ?? "";
+}
+const db = () => new DatabaseSync(dbPath, { readOnly: true });
+const rowsWhere = (sql, ...params) => { const d = db(); try { return d.prepare(`SELECT * FROM usage_calls WHERE ${sql} ORDER BY id`).all(...params); } finally { d.close(); } };
+async function waitRows(sql, params, want, ms = 15_000) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const found = rowsWhere(sql, ...params);
+    if (found.length >= want) return found;
+    await sleep(150);
+  }
+  return rowsWhere(sql, ...params);
+}
+const get = async (path, headers = ADMIN) => { const res = await fetch(`${process.env.BASE}${path}`, { headers }); const text = await res.text(); let body; try { body = JSON.parse(text); } catch { body = text; } return { status: res.status, body, headers: res.headers }; };
+const near = (a, b) => typeof a === "number" && Math.abs(a - b) < 1e-9;
+
+// G1. A chat turn.
+const reply1 = await chat("admin", "smoke-admin", "u-chat", `${P} plain question about the ledger`);
+if (reply1 !== "STUB-TOOL-TURNS-OK") bad.push("G1 control: the reply: " + reply1);
+const chat1 = await waitRows("conversation_id = ? AND purpose = 'chat_reply'", ["u-chat"], 1);
+const r1 = chat1[0];
+if (!r1 || r1.user_id !== "smoke-admin" || r1.audience !== "owner" || r1.agent_id !== "default" || !r1.run_id || r1.provider !== "stub" || r1.model !== "m1" || r1.input_tokens !== 8 || r1.output_tokens !== 6 || r1.estimated !== 0 || r1.stop_reason !== "stop") bad.push("G1 the chat_reply row: " + JSON.stringify(r1));
+if (!String(r1?.session_key ?? "").endsWith(":u-chat")) bad.push("G1 the session key: " + r1?.session_key);
+const embed1 = await waitRows("conversation_id = ? AND purpose = 'memory_embed'", ["u-chat"], 1);
+if (!embed1.length || embed1[0].user_id !== "smoke-admin" || embed1[0].input_tokens % 7 !== 0) bad.push("G1 the index update's embedding row: " + JSON.stringify(embed1));
+const decision1 = await waitRows("conversation_id = ? AND purpose = 'memory_decision'", ["u-chat"], 1);
+if (!decision1.length || decision1[0].run_id !== r1?.run_id || decision1[0].user_id !== "smoke-admin") bad.push("G1 the background decision row: " + JSON.stringify(decision1));
+
+// G2. A tool round.
+const reply2 = await chat("admin", "smoke-admin", "u-tool", `Q-TOOL-TURN ${P} read the readme`);
+if (reply2 !== "FINAL-ANSWER-OK") bad.push("G2 control: the reply: " + reply2);
+const rounds = rowsWhere("conversation_id = ? AND purpose IN ('tool_round', 'chat_reply')", "u-tool");
+const toolRounds = rounds.filter((r) => r.purpose === "tool_round");
+if (toolRounds.length !== 2 || !toolRounds.every((r) => r.tool_names === '["read"]' && r.stop_reason === "toolUse") || rounds.filter((r) => r.purpose === "chat_reply").length !== 1) bad.push("G2 the rounds: " + JSON.stringify(rounds));
+if (new Set(rounds.map((r) => r.run_id)).size !== 1) bad.push("G2 the rounds are not one run");
+// The recall embedding (the first turn had no index yet, so the second one's).
+const recall2 = rowsWhere("conversation_id = ? AND purpose = 'memory_recall'", "u-tool");
+if (!recall2.length || recall2[0].run_id !== rounds[0]?.run_id || recall2[0].provider !== "openai-compatible" || recall2[0].model !== "stub-embed" || recall2[0].input_tokens !== 7 || recall2[0].estimated !== 0) bad.push("G1 the recall embedding row: " + JSON.stringify(recall2));
+
+// G3. A title.
+const titleRes = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json", "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "x-mindstone-conversation-id": "u-chat" }, body: JSON.stringify({ model: "mindstone/title", messages: [{ role: "user", content: `user: ${P} planning the harbor survey` }] }) });
+if (titleRes.status !== 200) bad.push("G3 the title request: " + titleRes.status);
+const titles = rowsWhere("purpose = 'title'");
+if (titles.length !== 1 || titles[0].conversation_id !== "u-chat" || titles[0].run_id !== null || titles[0].user_id !== "smoke-admin" || titles[0].agent_id !== "default" || titles[0].input_tokens !== 8) bad.push("G3 the title row: " + JSON.stringify(titles));
+
+// G4. Cached and reasoning tokens; no usage at all.
+await chat("admin", "smoke-admin", "u-cached", `Q-USAGE-CACHED ${P}`);
+const cached = rowsWhere("conversation_id = ? AND purpose = 'chat_reply'", "u-cached")[0];
+if (!cached || cached.input_tokens !== 60 || cached.cached_tokens !== 40 || cached.reasoning_tokens !== 12 || cached.output_tokens !== 30) bad.push("G4 the cached row: " + JSON.stringify(cached));
+await chat("admin", "smoke-admin", "u-none", `Q-USAGE-NONE ${P}`);
+const none = rowsWhere("conversation_id = ? AND purpose = 'chat_reply'", "u-none")[0];
+if (!none || none.estimated !== 1 || none.output_tokens < 1) bad.push("G4 a call with no usage is not estimated: " + JSON.stringify(none));
+
+// G5. A delegated child.
+const reply5 = await chat("admin", "smoke-admin", "u-delegate", `P-ONE ${P}`);
+if (reply5 !== "P-ONE-DONE") bad.push("G5 control: the reply: " + reply5);
+const parentRounds = rowsWhere("conversation_id = ? AND parent_run_id IS NULL AND purpose IN ('tool_round', 'chat_reply')", "u-delegate");
+const childRows = rowsWhere("conversation_id = ? AND purpose = 'delegate_child'", "u-delegate");
+const parentRun = parentRounds[0]?.run_id;
+if (!parentRun || parentRounds.find((r) => r.purpose === "tool_round")?.tool_names !== '["delegate"]') bad.push("G5 the parent's rounds: " + JSON.stringify(parentRounds));
+if (childRows.length !== 1 || childRows[0].parent_run_id !== parentRun || childRows[0].run_id === parentRun || childRows[0].agent_id !== "helper" || childRows[0].user_id !== "smoke-admin") bad.push("G5 the child's rows: " + JSON.stringify(childRows));
+const detail5 = await get("/admin/usage/conversations/u-delegate");
+const turn5 = detail5.body.turns?.find((t) => t.runId === parentRun);
+if (detail5.status !== 200 || !turn5 || turn5.children?.length !== 1 || turn5.children[0].runId !== childRows[0]?.run_id || !turn5.children[0].calls.some((c) => c.purpose === "delegate_child") || turn5.calls.filter((c) => c.purpose === "tool_round").length !== 1) bad.push("G5 the detail: " + JSON.stringify(detail5.body).slice(0, 800));
+if (turn5 && turn5.totals.calls !== turn5.calls.length + turn5.children[0].calls.length) bad.push("G5 the turn's totals don't include its child");
+const detail2 = await get("/admin/usage/conversations/u-tool");
+if (detail2.body.turns?.[0]?.calls?.filter((c) => c.purpose === "tool_round").length !== 2 || detail2.body.turns[0].calls.find((c) => c.purpose === "tool_round")?.toolNames?.[0] !== "read") bad.push("G2 the detail's tool rounds: " + JSON.stringify(detail2.body).slice(0, 600));
+const detail3 = await get("/admin/usage/conversations/u-chat");
+if (!detail3.body.other?.some((c) => c.purpose === "title")) bad.push("G3 the title isn't in the conversation's other calls: " + JSON.stringify(detail3.body.other));
+
+// G8 first part: a non-admin's own turn.
+await chat("user", "smoke-user", "u-user", `${P} the non-admin's own question`);
+await waitRows("user_id = ? AND purpose = 'chat_reply'", ["smoke-user"], 1);
+// The index update and decision may still be running for earlier turns; let them settle.
+await sleep(1500);
+
+// G6. Priced and unpriced.
+const sum = await get("/admin/usage/summary");
+const t = sum.body.totals;
+if (sum.status !== 200 || sum.body.scope !== "all" || sum.body.currency !== "USD" || t.pricing !== "partial" || !(t.cost > 0) || t.unpricedCalls < 1 || t.referenceCost !== null) bad.push("G6 the totals: " + JSON.stringify(sum.body));
+const byModel = await get("/admin/usage/summary?groupBy=model");
+const priced = byModel.body.groups?.find((g) => g.key === "stub/m1");
+const unpriced = byModel.body.groups?.find((g) => g.key === "openai-compatible/stub-embed");
+const d = db();
+const m1 = d.prepare("SELECT SUM(input_tokens) i, SUM(output_tokens) o, SUM(cached_tokens) c, SUM(cache_write_tokens) w, COUNT(*) n FROM usage_calls WHERE provider = 'stub' AND model = 'm1'").get();
+const totalCalls = d.prepare("SELECT COUNT(*) n FROM usage_calls").get().n;
+d.close();
+const m1Cost = (m1.i * 2 + m1.o * 8 + m1.c * 0.5 + m1.w * 2) / 1e6;
+if (!priced || !near(priced.cost, Math.round(m1Cost * 1e8) / 1e8) || priced.pricing !== "priced" || priced.calls !== m1.n) bad.push(`G6 the priced model: ${JSON.stringify(priced)} (want ${m1Cost})`);
+if (!unpriced || unpriced.cost !== null || unpriced.pricing !== "unpriced" || unpriced.unpricedCalls !== unpriced.calls) bad.push("G6 the unpriced model: " + JSON.stringify(unpriced));
+const models = await get("/admin/usage/models");
+const embedModel = models.body.models?.find((m) => m.model === "openai-compatible/stub-embed");
+if (models.body.models?.find((m) => m.model === "stub/m1")?.price?.source !== "smoke price sheet" || embedModel?.pricing !== "unpriced" || embedModel?.price !== null) bad.push("G6 the models: " + JSON.stringify(models.body));
+
+// G7. Group sums equal the totals, across pages.
+for (const groupBy of ["day", "user", "agent", "model", "purpose", "conversation"]) {
+  const groups = [];
+  let cursor = "";
+  for (let i = 0; i < 50; i += 1) {
+    const page = await get(`/admin/usage/summary?groupBy=${groupBy}&limit=2${cursor ? `&cursor=${cursor}` : ""}`);
+    if (page.status !== 200) { bad.push(`G7 ${groupBy}: ${page.status} ${JSON.stringify(page.body)}`); break; }
+    groups.push(...page.body.groups);
+    if (!page.body.next) break;
+    cursor = page.body.next;
+  }
+  const s = (k) => groups.reduce((total, g) => total + (g[k] ?? 0), 0);
+  if (s("calls") !== t.calls || s("calls") !== totalCalls || s("inputTokens") !== t.inputTokens || s("outputTokens") !== t.outputTokens || s("cachedTokens") !== t.cachedTokens || !near(Math.round(s("cost") * 1e8) / 1e8, t.cost)) bad.push(`G7 ${groupBy} groups don't sum to the totals: ${JSON.stringify({ calls: s("calls"), totals: t })}`);
+}
+const purposeGroups = (await get("/admin/usage/summary?groupBy=purpose&limit=50")).body.groups.map((g) => g.key).sort().join(",");
+for (const want of ["chat_reply", "tool_round", "delegate_child", "title", "memory_embed", "memory_recall", "memory_decision"]) {
+  if (!purposeGroups.split(",").includes(want)) bad.push(`G7 no ${want} rows: ${purposeGroups}`);
+}
+const filtered = await get("/admin/usage/summary?purpose=tool_round");
+if (filtered.body.totals?.calls !== rowsWhere("purpose = 'tool_round'").length) bad.push("G7 the purpose filter: " + JSON.stringify(filtered.body.totals));
+for (const [query, status] of [["groupBy=team", 400], ["purpose=chat", 400], ["from=yesterday", 400], ["groupBy=user&cursor=zz!", 400], ["limit=0", 400]]) {
+  const r = await get(`/admin/usage/summary?${query}`);
+  if (r.status !== status) bad.push(`G7 ${query}: ${r.status}, not ${status}`);
+}
+
+// G8. A non-admin sees only their own.
+const own = await get("/admin/usage/summary", USER);
+const ownCount = rowsWhere("user_id = ?", "smoke-user").length;
+if (own.status !== 200 || own.body.scope !== "own" || own.body.totals.calls !== ownCount || own.body.filter?.user !== "smoke-user") bad.push(`G8 a non-admin's summary: ${JSON.stringify(own.body)} (own rows ${ownCount})`);
+const ownUsers = await get("/admin/usage/summary?groupBy=user", USER);
+if (ownUsers.body.groups?.length !== 1 || ownUsers.body.groups[0].key !== "smoke-user") bad.push("G8 a non-admin's user groups: " + JSON.stringify(ownUsers.body.groups));
+const ownConvs = await get("/admin/usage/summary?groupBy=conversation", USER);
+if (ownConvs.body.groups?.some((g) => g.key !== "u-user")) bad.push("G8 a non-admin sees another conversation: " + JSON.stringify(ownConvs.body.groups));
+if ((await get("/admin/usage/summary?user=smoke-admin", USER)).status !== 403) bad.push("G8 a non-admin naming another user was not refused");
+if ((await get("/admin/usage/summary?user=smoke-user", USER)).status !== 200) bad.push("G8 a non-admin naming themselves was refused");
+if ((await get("/admin/usage/conversations/u-chat", USER)).status !== 404) bad.push("G8 a non-admin read another user's conversation");
+const ownDetail = await get("/admin/usage/conversations/u-user", USER);
+if (ownDetail.status !== 200 || JSON.stringify(ownDetail.body).includes("personaId") || JSON.stringify(ownDetail.body).includes("sessionKey") || ownDetail.body.turns?.[0]?.userId !== "smoke-user") bad.push("G8 a non-admin's own detail: " + JSON.stringify(ownDetail.body).slice(0, 600));
+const ownModels = await get("/admin/usage/models", USER);
+if (ownModels.body.models?.reduce((n, m) => n + m.calls, 0) !== ownCount) bad.push("G8 a non-admin's models count others' calls: " + JSON.stringify(ownModels.body));
+if ((await get("/admin/usage/summary", as("user"))).status !== 400) bad.push("G8 a non-admin with no user id was not refused");
+if ((await get("/admin/usage/summary", { ...auth, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin" })).status !== 401) bad.push("G8 no admin credential was not 401");
+// The rest of the admin API still needs the admin role.
+if ((await get("/admin/status", USER)).status !== 403) bad.push("G8 a non-admin reached /admin/status");
+
+// G9. CSV export.
+const csv = await get("/admin/usage/export.csv");
+const lines = String(csv.body).split("\r\n").filter(Boolean);
+if (csv.status !== 200 || !csv.headers.get("content-type")?.startsWith("text/csv") || !lines[0].startsWith("id,at,user,audience,agent,persona,conversation,run,parent_run,provider,model") || lines.length - 1 !== totalCalls || csv.headers.get("x-mindstone-usage-rows") !== String(totalCalls)) bad.push(`G9 the CSV: ${csv.status} ${lines.length - 1} rows of ${totalCalls}: ${lines.slice(0, 2).join(" | ")}`);
+const ownCsv = await get("/admin/usage/export.csv", USER);
+const ownLines = String(ownCsv.body).split("\r\n").filter(Boolean);
+if (ownLines.length - 1 !== ownCount || ownLines[0].includes("persona") || ownLines.slice(1).some((l) => !l.split(",")[2]?.includes("smoke-user"))) bad.push("G9 a non-admin's CSV: " + ownLines.slice(0, 3).join(" | "));
+const groupedCsv = await get("/admin/usage/export.csv?groupBy=purpose");
+if (!String(groupedCsv.body).startsWith("key,calls,input_tokens") || !/\r\ntool_round,3,/.test(String(groupedCsv.body))) bad.push("G9 the grouped CSV: " + String(groupedCsv.body).slice(0, 300));
+const audit = fs.readFileSync(`${root}/mindstone/admin/audit.jsonl`, "utf8");
+if (!audit.includes('"action":"usage_exported"')) bad.push("G9 the export was not audited");
+
+// G10. No message text anywhere in the ledger's files.
+const ownerUser = await fetch(`${process.env.BASE}/v1/chat/completions`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ model: "mindstone/default", user: `${P} words in the user field`, messages: [{ role: "user", content: "hello from the owner" }] }) });
+if (ownerUser.status !== 200) bad.push("G10 the owner request: " + ownerUser.status);
+const hashedUser = await waitRows("user_id LIKE 'h:%'", [], 1);
+if (!hashedUser.length) bad.push("G10 a client's words in the user field were not hashed");
+await sleep(1000);
+const files = fs.readdirSync(`${root}/mindstone/usage`).map((name) => `${root}/mindstone/usage/${name}`);
+const bytes = Buffer.concat(files.map((file) => fs.readFileSync(file))).toString("latin1");
+for (const text of [P, "plain question", "read the readme", "harbor survey", "words in the user field", "hello from the owner", "STUB-TOOL-TURNS-OK", "FINAL-ANSWER-OK", "INTERMEDIATE-ONE", "CHILD-ANSWER-OK", "README-FILE-BODY-SENTINEL", "README.md", "USAGE-CACHED-OK", "C-ECHO please answer"]) {
+  if (bytes.includes(text)) bad.push(`G10 the ledger holds message text: ${text}`);
+}
+const columns = (() => { const x = db(); try { return x.prepare("PRAGMA table_info(usage_calls)").all().map((c) => c.name).join(","); } finally { x.close(); } })();
+if (/text|content|prompt|message|reply|args|argument|error/i.test(columns)) bad.push("G10 the table has a column for text: " + columns);
+
+// G11. The price table and retention through the admin API.
+const patch = (body, headers = ADMIN) => fetch(`${process.env.BASE}/admin/config/usage`, { method: "PATCH", headers, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
+const withRef = [{ model: "stub/m1", input: 2, output: 8, cached: 0.5, source: "smoke price sheet", asOf: "2026-12-01" }, { model: "openai-compatible/stub-embed", input: 0.02, output: 0, source: "local model, reference", asOf: "2026-12-02", referencePrice: true }];
+let p = await patch({ prices: withRef });
+if (p.status !== 200 || !p.body.changed?.includes("usage.prices")) bad.push("G11 setting prices (no permission needed): " + JSON.stringify(p));
+const sum2 = await get("/admin/usage/summary");
+if (!(sum2.body.totals.referenceCost > 0) || !(sum2.body.totals.cost >= t.cost)) bad.push("G11 a reference price is not shown apart: " + JSON.stringify(sum2.body.totals));
+const refGroup = (await get("/admin/usage/summary?groupBy=model")).body.groups.find((g) => g.key === "openai-compatible/stub-embed");
+if (!refGroup || refGroup.cost !== null || !(refGroup.referenceCost > 0) || refGroup.pricing !== "priced") bad.push("G11 the reference-priced model: " + JSON.stringify(refGroup));
+p = await patch({ prices: [{ model: "stub/m1", input: -2, output: 8, source: "x", asOf: "2026-12-01" }] });
+if (p.status !== 422) bad.push("G11 a bad price was not refused: " + JSON.stringify(p));
+p = await patch({ retentionDays: 30 });
+if (p.status !== 403) bad.push("G11 setting retention without the permission: " + JSON.stringify(p));
+p = await patch({ prices: withRef }, USER);
+if (p.status !== 403) bad.push("G11 a non-admin patched the price table: " + p.status);
+
+if (bad.length) { console.error(bad.map((b) => "FAIL " + b).join("\n")); process.exit(1); }
+console.log(`gateway ok (${totalCalls} calls in the ledger)`);
+JS
+
+echo "Usage ledger smoke test passed."

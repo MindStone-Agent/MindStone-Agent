@@ -21,7 +21,7 @@ import {
   BUILT_IN_MINDSTONE_PROFILES,
 } from "@mindstone-agent/core";
 
-export type AdminGateDecision = { allowed: true } | { allowed: false; status: number; error: string };
+export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string };
 
 function headerValue(headers: IncomingMessage["headers"], name: string): string | undefined {
   const raw = headers[name];
@@ -73,11 +73,17 @@ function matchesDigest(value: string, digest: Buffer): boolean {
  * Whether an already-authenticated request may use the admin API: gateway
  * auth must be token or password, an admin credential must be configured and
  * presented, and the forwarded role must be "admin".
+ *
+ * `anyRole` (the usage report, #323, only): the admin credential is still
+ * required (the Console server holds it, and it forwards who is asking), but
+ * any forwarded role passes; `admin` says whether it was the admin role, and
+ * the caller holds a non-admin to their own data.
  */
 export function decideAdminAccess(input: {
   config: MindStoneConfig | undefined;
   configPath: string;
   headers: IncomingMessage["headers"];
+  anyRole?: boolean;
 }): AdminGateDecision {
   const notEnabled: AdminGateDecision = { allowed: false, status: 404, error: "the admin API is not enabled on this gateway" };
   const requirement = resolveGatewayAuthRequirement({ config: input.config?.gateway?.auth, configPath: input.configPath });
@@ -92,10 +98,11 @@ export function decideAdminAccess(input: {
   if (!presented || !matchesDigest(presented, adminDigest)) {
     return { allowed: false, status: 401, error: "the admin API needs the admin credential" };
   }
-  if (headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() !== "admin") {
+  const admin = headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() === "admin";
+  if (!admin && !input.anyRole) {
     return { allowed: false, status: 403, error: "the admin API needs the admin role" };
   }
-  return { allowed: true };
+  return { allowed: true, admin };
 }
 
 /**
@@ -400,6 +407,7 @@ export const EDITABLE_SECTIONS = [
   "sandbox",
   "session",
   "skills",
+  "usage",
   "workflows",
   "workspace",
 ] as const;
@@ -426,6 +434,9 @@ const autoRecallOffOrUnchanged: Check = (value, previous) =>
   value === false || ((value === true || value === undefined) && previous !== false);
 /** Only removing the setting is free (a model that would receive the owner's turns). */
 const onlyCleared: Check = (value) => value === undefined;
+/** usage.retentionDays: clearing it (keep everything) or making it longer is free; setting or shortening it deletes history. */
+const retentionNotShortened: Check = (value, previous) =>
+  value === undefined || (typeof value === "number" && typeof previous === "number" && value >= previous);
 /** Only turning something on is free (a safety switch). */
 const onlyOn: Check = (value) => value === undefined || value === true;
 const stringList = (value: unknown): string[] | undefined =>
@@ -537,6 +548,12 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "onboarding.identity.identityDirection", value: isNote },
   { pattern: "onboarding.identity.namingNotes", value: isNote },
   { pattern: "onboarding.identity.selectedAt", value: isShortText },
+  // The usage report's price table (#323): display figures that send nothing anywhere and open the
+  // agent to no one, so an admin edits them freely (validateMindStoneConfig checks every entry).
+  // Keeping everything (no retention) is free; setting or shortening a retention period deletes
+  // usage history, so it needs the permission. Lengthening one is free.
+  { pattern: "usage.prices", value: (value) => value === undefined || Array.isArray(value) },
+  { pattern: "usage.retentionDays", value: retentionNotShortened },
 ];
 
 /** A dotted pattern: "*" is a whole segment; "*Suffix" matches a segment ending in Suffix. */

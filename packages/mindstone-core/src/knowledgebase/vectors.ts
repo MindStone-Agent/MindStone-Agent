@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, ren
 import { join } from "node:path";
 import { memoryEmbeddingSpec, type MemoryEmbeddingProvider, embeddingFailureCause } from "../memory/embedding.js";
 import type { MindStoneKbIndexEntry, MindStoneKbVectorsStatus } from "./types.js";
+import { withUsagePurpose } from "../usage/attribution.js";
 
 /**
  * Embedded vectors for a KB (#125 §5). Ingest embeds each index entry with the
@@ -260,7 +261,7 @@ export async function writeKbVectors(params: {
     const texts = batch.map((entry) => kbEntryEmbeddingText(entry));
     // The embedder drops blank inputs, which would shift every vector after one.
     if (texts.some((text) => !text)) throw new Error("blank entry");
-    const vectors = await withTimeout(embedder.embedTexts(texts), budget - (Date.now() - started - paused));
+    const vectors = await withTimeout(withUsagePurpose("kb_embed", () => embedder.embedTexts(texts)), budget - (Date.now() - started - paused));
     if (vectors.length !== batch.length) throw new Error("vector count");
     batch.forEach((entry, index) => {
       const vector = vectors[index];
