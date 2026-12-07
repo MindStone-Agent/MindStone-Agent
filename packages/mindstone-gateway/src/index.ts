@@ -60,6 +60,7 @@ import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
+import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -4257,6 +4258,100 @@ async function handlePriceTableRequest(
   });
 }
 
+/**
+ * Whether this gateway can run sandbox turns: the sandbox's token file is set in its environment and
+ * readable (the Docker stack sets MINDSTONE_SANDBOX_TOKEN_FILE). Without it, sandbox turns are refused,
+ * so "In the sandbox" isn't offered. The doctor's sandbox.token check reads the same file.
+ */
+function sandboxAvailability(): { available: boolean; reason?: string } {
+  const tokenFile = process.env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+  if (!tokenFile) return { available: false, reason: "this install has no sandbox: it comes with the Docker stack" };
+  try {
+    if (readFileSync(tokenFile, "utf8").trim().length < 32) return { available: false, reason: "the sandbox's token is too short" };
+  } catch {
+    return { available: false, reason: "the sandbox's token can't be read" };
+  }
+  return { available: true };
+}
+
+/**
+ * Shell tools for the agent (admin only, through the Console's admin proxy): GET /admin/tools/shell
+ * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? } }`.
+ * PUT /admin/tools/shell `{ mode: "off" | "sandbox" | "server" }` writes sandbox.enabled and
+ * routing.pi.gatewayBuiltinTools together (core applyShellToolsMode). Every change needs the
+ * advanced-settings permission (so does each of those settings through PATCH /admin/config), and is
+ * audited as `shell_tools_changed` with the mode before and after. "sandbox" is refused (409) when this
+ * gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
+ */
+async function handleShellToolsRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  where: { configPath: string; dataDir: string; userId: string | undefined },
+): Promise<void> {
+  const view = (config: MindStoneConfig | undefined) => ({ ok: true, ...shellToolsView(config), sandbox: sandboxAvailability() });
+  if (req.method === "GET") {
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    sendJson(res, 200, view(loaded.config));
+    return;
+  }
+  if (req.method !== "PUT") {
+    sendJson(res, 405, { ok: false, error: "shell tools are read with GET and set with PUT" });
+    return;
+  }
+  const refuse = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>) => {
+    appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "refused", status, target: "shell_tools", ...audit });
+    sendJson(res, status, { ok: false, ...body });
+  };
+  const body = await readAdminBody(req, res);
+  if (!body) return;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== "mode" || !isShellToolsMode(body.mode)) {
+    sendJson(res, 400, { ok: false, error: 'the body must be exactly { mode: "off" | "sandbox" | "server" }' });
+    return;
+  }
+  const mode = body.mode;
+  await withAdminWriteLock(() => {
+    if (!readAdminPermissions(where.dataDir).advancedSettings) {
+      refuse(403, { error: "changing shell tools needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", mode });
+      return;
+    }
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const current = (loaded.config ?? {}) as MindStoneConfig;
+    const before = shellToolsView(current).mode;
+    if (mode === "sandbox") {
+      const sandbox = sandboxAvailability();
+      if (!sandbox.available) {
+        refuse(409, { error: `shell tools can't run in the sandbox: ${sandbox.reason}` }, { reason: "no_sandbox", mode });
+        return;
+      }
+    }
+    const next = applyShellToolsMode(current, mode);
+    let issues: string[];
+    try {
+      issues = validateMindStoneConfig(next);
+    } catch {
+      issues = ["the new config has a value of the wrong type"];
+    }
+    if (issues.length > 0) {
+      sendJson(res, 422, { ok: false, error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) });
+      return;
+    }
+    const nextText = `${JSON.stringify(next, null, 2)}\n`;
+    const configTarget = realConfigPath(where.configPath);
+    writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
+    appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "shell_tools_changed", from: before, to: mode });
+    sendJson(res, 200, view(next));
+  });
+}
+
 /** The Console's admin API (#38, P2): status, masked config, section patches, secrets, the advanced permission. */
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
@@ -4348,6 +4443,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // the log (#38 review).
     if (gate.status === 403) appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "refused", status: gate.status, method: req.method, path: url.pathname });
     sendJson(res, gate.status, { ok: false, error: gate.error });
+    return;
+  }
+  if (url.pathname === "/admin/tools/shell") {
+    await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/updates") {
