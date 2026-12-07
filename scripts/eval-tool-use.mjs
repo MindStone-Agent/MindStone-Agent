@@ -136,6 +136,7 @@ export const EVAL_BUILTIN_SKILL_IDS = Object.freeze([
   "market-research",
   "proposal-writer",
   "deck-review",
+  "deck-builder",
   "email-triage",
   "calendar-help",
   "meeting-notes",

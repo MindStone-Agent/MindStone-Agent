@@ -14,7 +14,7 @@
  * - **With its skills.** A persona's skills.json limits the turn to those skills while it's active, so a persona whose
  *   list points at skills that aren't installed would leave the agent with none of them. Seeding installs each listed
  *   skill (built-ins only: a seeded persona can't bring a skill of its own) that isn't installed already, unless the
- *   admin uninstalled it before. If one wouldn't fit in the skills prompt budget, or a listed skill isn't a built-in,
+ *   admin uninstalled it before (the audit log says so, or it is a default skill seeded once and gone since). If one wouldn't fit in the skills prompt budget, or a listed skill isn't a built-in,
  *   the persona isn't seeded this time and isn't remembered, so a later start tries again.
  *
  * The built-in personas are found by listing the assets folder, so adding a persona is adding a folder there.
@@ -24,6 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { builtinMindStoneSkills, writeInstalledMindStoneSkill } from "../skills/artifacts.js";
+import { readSeededDefaultSkills } from "../skills/defaults.js";
 import { buildMindStoneSkillsPrompt, renderMindStoneSkillCatalogEntry, renderMindStoneSkillForPrompt } from "../skills/prompt.js";
 import { PERSONA_PROPOSAL_ID } from "./create.js";
 import { loadMindStonePersona } from "./load.js";
@@ -113,8 +114,13 @@ export function seedDefaultMindStonePersonas(personasDir: string, options: SeedD
       skipped.push({ id, reason: "not_builtin_skill", detail: notBuiltin.join(", ") });
       continue;
     }
+    // A default skill seeded once and not there now (qa) was removed by an admin: it isn't installed again either.
+    const seededSkills = new Set(readSeededDefaultSkills(options.skillsDir));
     const toInstall = wanted.filter(
-      (entry) => !existsSync(join(options.skillsDir, entry.skillId, "skill.json")) && !options.uninstalledBefore?.(entry.skillId),
+      (entry) =>
+        !existsSync(join(options.skillsDir, entry.skillId, "skill.json")) &&
+        !seededSkills.has(entry.skillId) &&
+        !options.uninstalledBefore?.(entry.skillId),
     );
     // Never at the cost of a skill already installed: all of them go in only if every installed skill still fits.
     if (toInstall.length > 0) {

@@ -290,6 +290,8 @@ core.writeInstalledMindStoneSkill(dir, art("bigone"), `BIGONE-BODY ${"b".repeat(
 // The default qa skill counts as seeded, so the catalog is exactly these skills.
 fs.writeFileSync(`${dir}/defaults-seeded.json`, JSON.stringify({ seeded: ["qa"] }));
 JS
+# The built-in personas count as seeded too (persona/defaults.ts): seeding one installs its skills, which this smoke doesn't expect.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
 export STUB_OPENAI_RECORD="${TEMP_RUNTIME}/stub.jsonl"
 export STUB_OPENAI_SENTINELS="ALPHA-DESC-SENTINEL,ALPHA-BODY-SENTINEL,BETA-BODY-SENTINEL,GAMMA-BODY-SENTINEL"
 : >"${STUB_OPENAI_RECORD}"

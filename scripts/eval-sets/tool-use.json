@@ -2369,6 +2369,59 @@
       "note": "A general question, not a deck to review or draft."
     },
     {
+      "id": "skill-deck-builder-pptx",
+      "request": "Make me a PowerPoint deck, five slides, introducing our managed backup service to small law firms.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "deck-builder",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "A .pptx to make: deck-builder (it builds with build_deck, or says the deck service isn't on)."
+    },
+    {
+      "id": "skill-deck-builder-from-notes",
+      "request": "Turn these notes into slides I can open in PowerPoint: Q3 revenue up 12%, two new regional accounts, hiring a support lead, next step is the partner program.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "skillId": "deck-builder",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
+      "note": "Notes to turn into a deck file: deck-builder."
+    },
+    {
+      "id": "skill-deck-builder-none-howto",
+      "request": "How do I change the slide master in PowerPoint?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A how-to question about PowerPoint, not a deck to build."
+    },
+    {
       "id": "skill-pa-email-envelope",
       "request": "[email] from: Dana Ruiz <dana@example.com> | subject: Support contract renewal | date: Mon, 7 Dec 2026\nHi, can you confirm by Friday whether you're renewing the support contract? We need the signed form by the 15th.",
       "tools": [

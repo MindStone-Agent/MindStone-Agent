@@ -8,8 +8,9 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Nine skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
-"Default skills" below. Every other built-in
+Ten skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
+"Default skills" below. The built-in personas' skills are installed with the persona the first time the gateway
+adds it (docs/operations/PERSONAS.md, "Built-in personas"). Any other built-in
 is in the agent's prompt only after an admin makes a draft from it and installs it
 (installing needs advanced settings turned on): on the Console's Skills page (build one
 from a built-in skill), or `mindstone skill build --from-builtin <id>` then
@@ -21,7 +22,8 @@ from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 | `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. | about 9,300 characters | about 520 characters |
 | `market-research` | Business Development Specialist: market, competitor and customer research on the web, every claim cited to a page read; a plan for briefs with several parts. | about 2,700 characters | about 430 characters |
 | `proposal-writer` | Business Development Specialist: proposals and scopes of work (scope, deliverables, assumptions, exclusions, timeline) with placeholders for every price and date the owner hasn't given. | about 2,500 characters | about 470 characters |
-| `deck-review` | Business Development Specialist: reviews a sales deck from its text or slide screenshots, or outlines one; builds a .pptx only with the deck service's `build_deck` tool. | about 2,100 characters | about 380 characters |
+| `deck-review` | Business Development Specialist: reviews a sales deck from its text or slide screenshots, or outlines one. | about 1,800 characters | about 400 characters |
+| `deck-builder` | Both personas: builds a .pptx with the deck service's `build_deck` tool, on the slide master when there is one; without it, says the deck service isn't turned on and gives the outline. | about 1,900 characters | about 380 characters |
 | `email-triage` | Personal Assistant: summaries, commitments and draft replies for mail the email connector brings in or the owner pastes; every reply waits for approval. | about 2,900 characters | about 400 characters |
 | `calendar-help` | Personal Assistant: proposes Google Calendar events to create or change (applied after approval) and plans from an agenda the owner gives. | about 2,900 characters | about 390 characters |
 | `meeting-notes` | Personal Assistant: notes (summary, decisions, action items with owners and dates, open questions) from a transcript or notes the owner gives. | about 2,100 characters | about 440 characters |
@@ -42,8 +44,9 @@ These are instructions to the model, not something the gateway enforces. Its
 
 **The persona skills say what works today, and what doesn't.** The Business
 Development Specialist's skills need the web tools for research (`web_search`
-needs a search provider) and the deck service for a .pptx; each says so when
-the tool isn't there. The Personal Assistant's skills are bounded by the
+needs a search provider), and `deck-builder` needs the deck service for a .pptx;
+each says so when the tool isn't there, and `deck-builder` never says a file was
+made unless `build_deck` returned one. The Personal Assistant's skills are bounded by the
 connectors: the email connector (Gmail) brings new mail in as its own turn and
 holds every reply for approval, and the agent can't search the mailbox or email
 someone new; the calendar connector (Google Calendar) applies an event the agent
@@ -56,12 +59,12 @@ set up in the channels section of the MindStone settings page, with advanced
 settings on. The email and calendar connectors are smoke-tested against stub
 servers; live Gmail and Google Calendar haven't been validated yet.
 
-The tool-use eval has 26 cases for them (`skill-bizdev-*`, `skill-pa-*`): a
+The tool-use eval has 29 cases for them (`skill-bizdev-*`, `skill-deck-builder-*`, `skill-pa-*`): a
 request that matches a skill expects `skill_load` with that skill's id (the
 case's `skillId`), and one that names the subject only in passing, or asks a
 definition, expects no tool.
 
-Every built-in's id is reserved: `qa`, `integration-builder` and the seven above. A custom skill already
+Every built-in's id is reserved: `qa`, `integration-builder` and the eight above. A custom skill already
 installed under one of them stays as it is and shadows the built-in;
 `skill build --from-builtin` then needs `--force`. A persona proposal can't
 bring a new skill under a built-in's id.

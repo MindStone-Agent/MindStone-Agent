@@ -30,6 +30,8 @@ cd "${PROJECT_ROOT}"
 echo "== Admin API smoke test =="
 npm run build:mindstone
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+# The built-in personas count as seeded (persona/defaults.ts): seeding one installs its skills, which this smoke doesn't expect.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
 CONFIG="${TEMP_RUNTIME}/mindstone/config.json"
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 

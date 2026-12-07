@@ -4,7 +4,8 @@
 #       loads, with its PERSONA.md, metadata and skills list) and every built-in skill they list, remembered; a second
 #       run adds nothing; a deleted persona stays deleted; a persona already there under a built-in's id is kept as
 #       it is and its skills aren't installed; an id the config names is never filled in; a skill the caller says was
-#       uninstalled before isn't installed (the persona still is); an installed skill is never replaced.
+#       uninstalled before isn't installed (the persona still is), nor is a default skill seeded once and gone since
+#       (qa removed by an admin); an installed skill is never replaced.
 #   P2. On test assets: a persona listing a skill that isn't a built-in is skipped and not remembered; one whose skills
 #       don't fit the prompt budget is skipped and not remembered (a later run with room adds it); an invalid one is
 #       skipped; only the known files are copied.
@@ -94,6 +95,19 @@ const listed = new Set(ids.flatMap((id) => core.loadMindStonePersona(core.builti
   if (fs.existsSync(path.join(S, "email-triage"))) bad.push("P1 a skill uninstalled before was installed again");
   if (!r.installed.includes("personal-assistant")) bad.push("P1 the persona wasn't added because one of its skills was uninstalled before");
   if (!fs.readFileSync(path.join(S, "meeting-notes", "SKILL.md"), "utf8").includes("# Mine")) bad.push("P1 an installed skill was replaced");
+}
+// P1. A default skill seeded once and gone since (qa, removed by an admin): not installed again for a persona.
+{
+  const A = tmp();
+  fs.mkdirSync(path.join(A, "with-qa"), { recursive: true });
+  fs.writeFileSync(path.join(A, "with-qa", "PERSONA.md"), "# Q\n");
+  fs.writeFileSync(path.join(A, "with-qa", "skills.json"), '["qa", "deck-builder"]');
+  const t = tmp(); const P = path.join(t, "personas"), S = path.join(t, "skills");
+  fs.mkdirSync(S, { recursive: true });
+  fs.writeFileSync(path.join(S, "defaults-seeded.json"), JSON.stringify({ seeded: ["qa"] }));
+  const r = core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true, builtinDir: A });
+  if (fs.existsSync(path.join(S, "qa"))) bad.push("P1 a qa seeded once and removed since was installed again");
+  if (!r.installed.includes("with-qa") || !fs.existsSync(path.join(S, "deck-builder", "skill.json"))) bad.push("P1 the persona or its other skill wasn't added: " + JSON.stringify(r));
 }
 // P2. Test assets.
 {

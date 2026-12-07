@@ -6,26 +6,48 @@ prompt, and the overlay explicitly states that it never overrides the core
 identity, user boundaries, or safety rules. This is the persona-package MVP from
 `docs/refactor/AGENT_PACKS.md` (Persona Packs), scoped to local artifacts.
 
-## Base personas (the setup choice)
+## Built-in personas
 
-Separate from these overlays, guided setup's persona step (and `mindstone onboard`) offers a list of base
-personas: a role the agent takes on, written into its identity (purpose, interaction bias, memory priorities,
-suggested skills and boundaries). The list is `BUILT_IN_MINDSTONE_PROFILES` in
-`packages/mindstone-core/src/profile/definitions.ts`, and `GET /admin/status` returns it as `profiles`.
+MindStone ships persona overlays of its own, in the repository at `packages/mindstone-core/assets/personas/<id>/`
+(PERSONA.md, metadata.json, skills.json and safety.md, in the layout below). The gateway adds each one to the
+install's personas folder the first time it starts with it (`persona/defaults.ts`, logged and audited as the
+system's):
 
-Two of them come with built-in skills of their own. The skills aren't installed by default: an admin installs them
-from the Skills page (build one from a built-in skill), and from then on the agent loads each with `skill_load`
-when a request matches. See docs/operations/SKILLS.md, "Built-in skills".
+- **Once, and inactive.** Each id added is remembered in `<personas dir>/defaults-seeded.json`. Deleting a built-in
+  persona sticks, an edited one is never overwritten, and nothing in the config changes: the Personas page shows it
+  as available, not active, until an admin activates it.
+- **Never over anything.** A persona already there under the same id is kept as it is, and an id the config already
+  names (an active persona, a route's, a workflow step's) is never filled in, since a folder appearing there would be
+  active at once.
+- **With its skills.** A persona's skills.json limits the turn to those skills while it's active, so adding one also
+  installs the built-in skills it lists. It installs only built-ins, and only those not already installed and not
+  removed by an admin before: the audit log records the uninstall, or it's a default skill like `qa` seeded once and
+  gone since. If the skills wouldn't fit in the skills prompt budget (measured in the form `skills.loadOnDemand`
+  asks for, on by default), the persona waits for a later start.
 
-- **Business Development Specialist** (`business_development_specialist`): market research, customer
-  intelligence, sales decks, proposals and scopes of work. Skills: `market-research`, `proposal-writer`,
-  `deck-review`.
-- **Personal Assistant** (`personal_assistant`): email triage, calendar events, meeting notes from a transcript
-  you give it, and a deliverables list it keeps. Skills: `email-triage`, `calendar-help`, `meeting-notes`,
-  `deliverable-tracker`. Email and calendar work only with the Gmail and Google Calendar connectors set up
-  (the channels section of the MindStone settings page, with advanced settings on), and every email reply and
-  calendar change waits for the owner's approval. It can't join or record a live meeting (the Teams connector
-  is a design, not live), and it has no timed reminders: they come with scheduled tasks.
+Adding a built-in persona is adding a folder there; its skills.json may list only built-in skills.
+
+| Persona | Id | Skills |
+| --- | --- | --- |
+| Business Development Specialist | `business-development` | `market-research`, `proposal-writer`, `deck-review`, `deck-builder`, `qa` |
+| Personal Assistant | `personal-assistant` | `email-triage`, `calendar-help`, `meeting-notes`, `deliverable-tracker`, `deck-builder` |
+
+**Business Development Specialist:** market research and customer briefs with every claim cited to a page read,
+proposals and scopes of work with placeholders instead of invented figures, sales deck review and outlines, and
+.pptx decks with the deck service.
+
+**Personal Assistant:** says exactly what works today. Email works through the Gmail connector: new mail reaches the
+agent as it arrives, and every reply waits for approval; the agent can't search the mailbox or email someone new.
+Calendar works through the Google Calendar connector: the agent proposes an event and it's applied when the owner
+approves it; it can't read the calendar in a chat. Both connectors are set up in the channels section of the
+MindStone settings page, with advanced settings on, and both are smoke-tested against stub servers, not yet validated
+against live Gmail and Google Calendar. Meeting notes come from a transcript or notes the owner gives: nothing joins
+or records a meeting (the Teams connector is a design, not live). There are no timed reminders until scheduled tasks
+ship. It also builds .pptx decks with the deck service.
+
+Both are also base personas in guided setup's persona step (`business_development_specialist`,
+`personal_assistant` in `packages/mindstone-core/src/profile/definitions.ts`, returned by `GET /admin/status` as
+`profiles`), which writes the role into the agent's identity; the overlay is what brings the skills.
 
 ## Artifact layout
 

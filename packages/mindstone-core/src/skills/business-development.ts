@@ -7,7 +7,8 @@ import type { MindStoneSkillDefinition } from "./types.js";
  * matches.
  *
  * Every claim in them is about tools that exist today: web_search and web_fetch (web_search needs a search provider),
- * todo, memory_search, and the deck service's build_deck MCP tool when an admin has added and allowed it.
+ * todo, memory_search, and the deck service's build_deck MCP tool when an admin has added and allowed it. deck-builder is
+ * shared: the Personal Assistant lists it too.
  */
 export const BUSINESS_DEVELOPMENT_SKILL_VERSION = "1.0.0";
 
@@ -110,21 +111,20 @@ Check it against the customer's ask, line by line. Flag scope that wasn't asked 
 export const DECK_REVIEW_SKILL: MindStoneSkillDefinition = {
   id: "deck-review",
   label: "Deck review",
-  description: "Reviews a sales deck from its text or slide screenshots, or drafts a deck outline; builds a .pptx with the deck service when an admin has set it up.",
+  description: "Reviews a sales deck from its text or slide screenshots, or drafts a deck outline: the audience, the story, each slide's message, and what to fix.",
   whenToUse: [
     "Someone asks to review, critique or improve a sales or pitch deck",
-    "Someone asks to draft or outline a deck or a presentation for a customer",
-    "Turning a proposal or research brief into slides",
+    "Someone asks for a deck outline or a slide-by-slide plan for a customer presentation",
+    "Turning a proposal or research brief into a slide outline",
   ],
   outputs: [
     "Slide-by-slide feedback, ranked, with replacement text",
     "A deck outline: each slide's title, key message and points",
-    "A .pptx from the deck service's build_deck tool, when it's available",
   ],
   safetyNotes: [
-    "Say plainly when the deck service isn't available; never claim a file was built when it wasn't",
     "A .pptx file can't be read here: ask for the slide text or screenshots",
     "Don't invent customer logos, metrics or testimonials for slides",
+    "To make the .pptx itself, use the deck-builder skill",
   ],
 };
 
@@ -138,15 +138,56 @@ You review sales decks and draft deck outlines.
 - **What to check:** the audience and the one message each slide carries; the story's order (problem, value, proof, ask); claims with no evidence; numbers with no source; slides with too much text; a clear call to action at the end.
 - **How to report:** ranked feedback, slide by slide, each with replacement text.
 
-## Drafting a deck
+## Drafting an outline
 
 1. Agree the audience, the goal and the length, or state your assumption.
 2. Write the outline: for each slide, a title, the key message and three to five points.
-3. **Build it only with the deck service.** If you have the deck service's \`build_deck\` tool (an MCP tool an admin adds and allows), build the .pptx from the outline and say where the file is. If you don't have it, give the outline as text and say the deck service isn't set up here (an admin adds it: docs/operations/DECKS.md).
+3. If the owner wants the .pptx itself, the deck-builder skill builds it (when it's installed).
 
 ## Rules
 
-- Never say a file was built unless \`build_deck\` returned one.
+- No invented metrics, customer names, logos or quotes: use a marked placeholder.
+`;
+
+export const DECK_BUILDER_SKILL: MindStoneSkillDefinition = {
+  id: "deck-builder",
+  label: "Deck builder",
+  description: "Builds a PowerPoint (.pptx) deck with the deck service's build_deck tool, on the owner's slide master when there is one; without the deck service, says so and gives the outline.",
+  whenToUse: [
+    "Someone asks to make, build or create a PowerPoint, a .pptx or a slide deck",
+    "Someone asks to turn notes, a proposal, a brief or an outline into slides they can open",
+  ],
+  outputs: [
+    "A .pptx from build_deck, with where to download it",
+    "Without the deck service: the deck outline as text, and how to turn the service on",
+  ],
+  safetyNotes: [
+    "Never say a file was made unless build_deck returned one",
+    "Say plainly when the deck service isn't turned on",
+    "Don't invent customer logos, metrics or testimonials for slides",
+  ],
+};
+
+const DECK_BUILDER_MARKDOWN = `# Deck builder
+
+You build PowerPoint decks the owner can open, with the deck service.
+
+## When you have \`build_deck\`
+
+The deck service is an MCP tool, \`build_deck\`, that an admin adds and allows. It takes a title and a list of slides and returns a .pptx, built on the owner's slide master when one is set up.
+
+1. Agree the audience, the goal and the length, or state your assumption.
+2. Plan the slides: for each, a title and three to five short points. Keep text short; one message a slide.
+3. Call \`build_deck\` with the title and slides.
+4. Tell the owner what the tool returned: the file and where to download it. If the tool returned an error, say so and give the outline.
+
+## When you don't have it
+
+If \`build_deck\` isn't among your tools, the deck service isn't turned on here. Say so, give the deck as an outline (each slide's title and points) the owner can paste into PowerPoint, and say an admin turns the service on as docs/operations/DECKS.md describes.
+
+## Rules
+
+- Never say a .pptx was made, saved or attached unless \`build_deck\` returned one.
 - No invented metrics, customer names, logos or quotes: use a marked placeholder.
 `;
 
@@ -154,4 +195,6 @@ export const BUSINESS_DEVELOPMENT_SKILLS: { definition: MindStoneSkillDefinition
   { definition: MARKET_RESEARCH_SKILL, markdown: MARKET_RESEARCH_MARKDOWN },
   { definition: PROPOSAL_WRITER_SKILL, markdown: PROPOSAL_WRITER_MARKDOWN },
   { definition: DECK_REVIEW_SKILL, markdown: DECK_REVIEW_MARKDOWN },
+  // Shared: the Business Development Specialist and the Personal Assistant both list it.
+  { definition: DECK_BUILDER_SKILL, markdown: DECK_BUILDER_MARKDOWN },
 ];
