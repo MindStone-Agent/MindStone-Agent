@@ -210,6 +210,12 @@ data, _ = deck.build({"title": "t", "slides": [{"layout": "section", "title": "S
 got = [(slide.slide_layout.name, on_master(slide)) for slide in Presentation(io.BytesIO(data)).slides]
 if got != [("Section Header", "/ppt/slideMasters/slideMaster2.xml"), ("Corp Content", "/ppt/slideMasters/slideMaster2.xml")]:
     bad.append(f"two masters: the standard name and the first layout with a title were not looked for on every master: {got}")
+# Both masters have layouts with a title and neither has a standard name: the first master's is used.
+order = Presentation(); add_master(order, [(1, "Corp B1")])
+for number, layout in enumerate(order.slide_masters[0].slide_layouts): layout.name = f"Corp {number}"
+pick = deck._layout(order, deck.Brand(), "bullets")
+if pick.name != "Corp 0" or str(pick.slide_master.part.partname) != "/ppt/slideMasters/slideMaster1.xml":
+    bad.append(f"two masters: the first layout with a title must come from the first master: {pick.name}")
 # One master: the layout chosen is the one the single-master rule always chose, for every kind, with and
 # without names, a template with other names and no titles, and one with a name on two layouts (the later one).
 def single_master_rule(prs, brand, kind):

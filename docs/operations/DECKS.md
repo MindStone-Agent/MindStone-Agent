@@ -106,8 +106,9 @@ your own slide master, put a folder named `brand` beside `compose.override.yml`,
   Content, Title Only). A kind you
   leave out uses the layout of that standard name if the master has one, and otherwise the
   master's first layout that has a title. A name the master does not have is an error when a deck
-  asks for that kind. Layouts are found on any of the master's slide masters, by name, the first
-  match winning, so a file with title layouts on one slide master and content layouts on another
+  asks for that kind. Layouts are found on every slide master in the file, in order: when two slide masters have a
+  layout of the same name, the first slide master's is used (within one slide master, the later
+  layout of a name is used, as before). So a file with title layouts on one slide master and content layouts on another
   works.
 - `font`: applied to the text the service writes. Leave it out to keep the master's fonts.
 - `keep_template_slides`: `true` keeps the slides the master file already holds, ahead of the
