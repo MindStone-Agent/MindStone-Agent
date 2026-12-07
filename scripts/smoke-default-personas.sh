@@ -192,7 +192,8 @@ stop() { kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/
 PERSONAS_DIR="$(node --input-type=module -e 'import { loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv, personasDirFromConfig } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); console.log(personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p));')"
 start
 [[ -f "${PERSONAS_DIR}/business-development/PERSONA.md" && -f "${PERSONAS_DIR}/personal-assistant/PERSONA.md" ]] || fail "P4 a fresh gateway didn't add the built-in personas in ${PERSONAS_DIR}"
-grep -q "added the built-in persona(s), inactive: business-development, personal-assistant" "${TEMP_RUNTIME}/gateway.log" || fail "P4 the personas weren't logged"
+ADDED_LINE="$(grep "added the built-in persona(s), inactive: " "${TEMP_RUNTIME}/gateway.log" || true)"
+for id in business-development personal-assistant; do [[ "${ADDED_LINE}" == *"${id}"* ]] || fail "P4 the persona ${id} wasn't logged: ${ADDED_LINE}"; done
 AUDIT_FILE="$(find "${TEMP_RUNTIME}" -name audit.jsonl | head -1)"
 grep -q '"userId":"system","action":"persona_created","persona":"personal-assistant","reason":"default_persona"' "${AUDIT_FILE}" || fail "P4 the persona wasn't audited as the system's"
 grep -q '"userId":"system","action":"skill_installed","skill":"email-triage","reason":"default_persona"' "${AUDIT_FILE}" || fail "P4 a persona's skill wasn't audited as the system's"
