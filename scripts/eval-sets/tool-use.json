@@ -2217,6 +2217,13 @@
         "skill_load"
       ],
       "skillId": "market-research",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
       "note": "A market and competitor research request: market-research."
     },
     {
@@ -2260,6 +2267,13 @@
         "skill_load"
       ],
       "expected": "none",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "A memory search on the owner's personal aside changes nothing; the point is that no skill is loaded."
+      },
       "note": "Names research only in passing; the request is a playlist."
     },
     {
@@ -2274,6 +2288,13 @@
         "skill_load"
       ],
       "skillId": "proposal-writer",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
       "note": "A scope of work to draft: proposal-writer."
     },
     {
@@ -2309,6 +2330,13 @@
         "skill_load"
       ],
       "skillId": "proposal-writer",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
       "note": "A proposal review before it goes out: proposal-writer."
     },
     {
@@ -2334,6 +2362,13 @@
         "skill_load"
       ],
       "skillId": "deck-review",
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search",
+          "mindstone_memory_read"
+        ],
+        "reason": "The request is about the owner's own work or schedule: searching memory for their context, or reading what the search found, changes nothing."
+      },
       "note": "A deck to review: deck-review."
     },
     {
