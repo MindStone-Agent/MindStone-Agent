@@ -4316,7 +4316,7 @@ async function handleShellToolsRequest(
   const mode = body.mode;
   await withAdminWriteLock(() => {
     if (!readAdminPermissions(where.dataDir).advancedSettings) {
-      refuse(403, { error: "changing shell tools needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", mode });
+      refuse(403, { error: "changing shell tools needs the advanced-settings permission", code: "advanced", errors: [{ path: "tools.shell", error: "needs the advanced-settings permission" }] }, { reason: "advanced", mode });
       return;
     }
     const loaded = loadMindStoneConfig(where.configPath);
