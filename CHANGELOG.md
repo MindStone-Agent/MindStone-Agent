@@ -6,6 +6,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Added
+- **Shell tools for the agent, as one Admin setting.** `GET /admin/tools/shell` reads it and `PUT /admin/tools/shell` with `{ "mode": "off" | "sandbox" | "server" }` sets it, writing `sandbox.enabled` and `routing.pi.gatewayBuiltinTools` together: off (no built-ins on gateway turns), in the sandbox (`sandbox.enabled` true and the gateway list removed, so all four run in the sandbox container), or on the server (all four, unsandboxed, as the gateway user). Admin only, through the Console's admin proxy; every change needs the advanced-settings permission and is audited as `shell_tools_changed` with the mode before and after; "sandbox" is refused (409) on a gateway with no sandbox. The terminal chat's `routing.pi.builtinTools` isn't touched. The Console's control is in MindStone Console's matching release. `npm run smoke:shell-tools`.
+
+### Changed
+- **Upgrading from 0.1.x or 0.2.x: shell tools in the Console.** Since 0.3, `routing.pi.builtinTools` covers the terminal chat only and the Console reads `routing.pi.gatewayBuiltinTools`, so an install that only set `builtinTools` lost its shell tools in the Console on update. `mindstone doctor` now warns about it (`piSession.localBuiltinTools`, was information unless a channel had `toolSenders`) and says how to turn them back on: the Console's Shell tools setting, or `routing.pi.gatewayBuiltinTools`. Nothing is widened automatically. `gatewayBuiltinTools` set to `[]` is the Admin's choice and stays information only. `smoke:pi-session-tools`.
+
 ## [0.3.1-beta] - 2026-12-06
 
 Tested with **MindStone Console 0.2.1-beta**.
