@@ -145,7 +145,10 @@ export function seedDefaultMindStonePersonas(personasDir: string, options: SeedD
       writeInstalledMindStoneSkill(options.skillsDir, entry.builtin!.artifact, entry.builtin!.skillMarkdown ?? "");
       skillsInstalled.push(entry.skillId);
     }
-    copyBuiltinPersona(builtinDir, id, personasDir, removed.size > 0 ? loaded.persona.skills.filter((skillId) => !removed.has(skillId)) : undefined);
+    // An empty list would mean every skill: with all of them removed, the persona keeps its list (the runtime reports
+    // the missing skills; nothing more is loaded).
+    const kept = loaded.persona.skills.filter((skillId) => !removed.has(skillId));
+    copyBuiltinPersona(builtinDir, id, personasDir, removed.size > 0 && kept.length > 0 ? kept : undefined);
     installed.push(id);
     seeded.add(id);
   }

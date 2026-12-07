@@ -130,6 +130,14 @@ const listed = new Set(ids.flatMap((id) => core.loadMindStonePersona(core.builti
   const listed = core.loadMindStonePersona(P, "business-development");
   if (!listed.ok || listed.persona.skills.includes("qa") || !listed.persona.skills.includes("deck-builder")) bad.push("P1 a removed skill stayed on the persona's list: " + JSON.stringify(listed.ok ? listed.persona.skills : listed));
 }
+// P1. Every listed skill removed before: the persona keeps its list (an empty one would mean every skill).
+{
+  const t = tmp(); const P = path.join(t, "personas"), S = path.join(t, "skills");
+  const pa = core.loadMindStonePersona(core.builtinPersonasDir(), "personal-assistant").persona.skills;
+  core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true, uninstalledBefore: (id) => pa.includes(id) });
+  const got = core.loadMindStonePersona(P, "personal-assistant");
+  if (!got.ok || got.persona.skills.length === 0) bad.push("P1 a persona whose every skill was removed got an empty list (every skill): " + JSON.stringify(got.ok ? got.persona.skills : got));
+}
 // P2. Test assets.
 {
   const A = tmp();
