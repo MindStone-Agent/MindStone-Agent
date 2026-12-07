@@ -7,22 +7,34 @@ Without it, enabling built-in tools on gateway turns (`routing.pi.gatewayBuiltin
 ## Turning it on
 
 1. Run the Docker stack from this version or later. A re-run of `install-stack.sh` (or `install-stack.ps1`) adds the `sandbox` service, its network and its two volumes.
-2. In the Console, open Settings and set this in the gateway's config. It needs the advanced-settings permission, like every `sandbox.*` and `routing.pi.*` change:
-
-   ```json
-   { "sandbox": { "enabled": true } }
-   ```
+2. In the Console, the Admin opens MindStone settings and sets **Shell tools for the agent** to **In the sandbox (recommended)**. It needs the advanced-settings permission. This writes `{ "sandbox": { "enabled": true } }` and removes `routing.pi.gatewayBuiltinTools`, so the Admin's turns get all four tools in the sandbox (the same switch is `PUT /admin/tools/shell` with `{ "mode": "sandbox" }`; see [Shell tools for the agent](#shell-tools-for-the-agent) below).
 
 3. Check it with `docker compose exec gateway ./scripts/mindstone doctor`:
    - `sandbox.token` should pass;
    - `sandbox.address` should pass: the sandbox's address is on the gateway's own network;
    - `sandbox.tools` lists the tools that run there.
 
+## Shell tools for the agent
+
+The Admin chooses where the agent's shell and file tools run, with one setting on the Console's MindStone settings page. Only an Admin sees it, and changing it needs the advanced-settings permission. Each change is recorded in the admin audit log (`shell_tools_changed`, with the setting before and after).
+
+| Setting | What the agent gets | What it writes |
+|---|---|---|
+| **Off** | No shell or file tools in the Console or on channels. | `sandbox.enabled` false, `routing.pi.gatewayBuiltinTools` `[]` |
+| **In the sandbox** (recommended) | `bash`, `read`, `write` and `edit` in the sandbox container. To let it reach a website, approve the domain on the Approvals page. Only on the Docker stack, which includes the sandbox. | `sandbox.enabled` true, `routing.pi.gatewayBuiltinTools` removed |
+| **On the server** (unsandboxed) | The same four tools, run on the gateway as the gateway user, with the server's files, network and stored secrets within reach. A channel's `toolSenders` get them too, and a message from a channel can reach them. | `sandbox.enabled` false, `routing.pi.gatewayBuiltinTools` all four |
+
+The change applies from the next message; no restart is needed. A config set by hand to a partial list (for example `["bash"]`) shows as **Custom** until the Admin picks one of the three. The terminal chat's own setting, `routing.pi.builtinTools`, isn't changed.
+
+In the sandbox, shell tools are for the Admin's chats only. On the server, a chat-app channel's `toolSenders` (if any are set) get them too. A User of the Console gets none in any setting; shell tools for each User, each with a sandbox of its own, are part of the multi-user design.
+
+**After updating from 0.1.x or 0.2.x.** Before 0.3, `routing.pi.builtinTools` also gave the Console its shell tools. Since 0.3 it covers the terminal chat only, and the Console reads `routing.pi.gatewayBuiltinTools`. An install that only ever set `builtinTools` has no shell tools in the Console after the update. `mindstone doctor` warns about it (`piSession.localBuiltinTools`) and says how to turn them back on: pick a Shell tools setting in the Console, or set `routing.pi.gatewayBuiltinTools`. Nothing is turned back on automatically.
+
 ## Who gets it, and which tools
 
-- **The owner's turns through the gateway** get the sandbox: the Console as a signed-in admin, WebChat, the OpenAI-compatible API, and owner turns on channels.
+- **The Admin's turns through the gateway** get the sandbox: the Console as a signed-in Admin, WebChat, the OpenAI-compatible API, and the Admin's turns on channels.
 - **The tools** are the names in `routing.pi.gatewayBuiltinTools`, or all four (`read`, `bash`, `edit`, `write`) when that setting is unset. Set it to `["bash"]`, for example, to offer only the shell, or to `[]` for none.
-- **Every other gateway turn** gets no built-in tools while the sandbox is on: other senders, a channel's `toolSenders` and App Engine runs. The sandbox's folders belong to the owner.
+- **Every other gateway turn** gets no built-in tools while the sandbox is on: other senders, a channel's `toolSenders` and App Engine runs. The sandbox's folders belong to the Admin.
 - **The terminal chat** (`mindstone chat`, the TUI) is not affected. It keeps `routing.pi.builtinTools`, which runs on the machine it runs on.
 
 ## What the sandbox can and can't reach

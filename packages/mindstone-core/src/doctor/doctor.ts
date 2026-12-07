@@ -30,6 +30,7 @@ import {
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
+import { shellToolsView } from "../status/shell-tools.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import type { MindStoneConfig } from "../config/types.js";
@@ -691,19 +692,26 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         `${gatewayTools.join(", ")}: they run unsandboxed as the gateway user`,
       );
     }
-    if (localTools.length > 0 && gatewayTools.length === 0) {
-      // Before #49 this one setting also gave built-ins to the Console and to channels' toolSenders.
-      // A channel with toolSenders is the install that loses tools on update: a warning, with the fix.
+    if (localTools.length > 0 && gatewayTools.length === 0 && !sandboxOn) {
+      // Before #49 this one setting also gave built-ins to the Console and to channels' toolSenders. A config
+      // from before the split never wrote gatewayBuiltinTools (carryOver): after the update the Console and
+      // the channels have no shell tools, so it's a warning with the fix. Nothing is widened automatically.
+      // gatewayBuiltinTools set to [] is the admin's own choice: information only.
+      const carryOver = shellToolsView(config).carryOver;
       const withToolSenders = externalChannels.filter((id) => connectorToolSenders(config, id).length > 0);
-      const keep = `set routing.pi.gatewayBuiltinTools to ${JSON.stringify(localTools)} to keep them on gateway turns (the Console, channels and their toolSenders)`;
+      const restore = `To turn them back on, an admin picks Shell tools in the Console's MindStone settings ("In the sandbox" on the Docker stack, or "On the server", unsandboxed), or sets routing.pi.gatewayBuiltinTools to ${JSON.stringify(localTools)} (unsandboxed, as the gateway user). To keep them off, set routing.pi.gatewayBuiltinTools to [].`;
       check(
         checks,
-        withToolSenders.length > 0 ? "warn" : "info",
+        carryOver ? "warn" : "info",
         "piSession.localBuiltinTools",
-        withToolSenders.length > 0
-          ? `toolSenders on ${withToolSenders.join(", ")} get no built-in tools: routing.pi.builtinTools is the terminal chat's only`
+        carryOver
+          ? withToolSenders.length > 0
+            ? `Shell tools are off in the Console and for toolSenders on ${withToolSenders.join(", ")}: routing.pi.builtinTools covers the terminal chat only`
+            : "Shell tools are off in the Console: routing.pi.builtinTools covers the terminal chat only"
           : "routing.pi.builtinTools applies to the terminal chat only",
-        `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools is empty. ${keep}`,
+        carryOver
+          ? `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools isn't set, so the Console and channels get no shell tools. ${restore}`
+          : `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools enables none, so the Console and channels get none.`,
       );
     }
     // Project resources: the terminal's opt-in only; gateway turns never load them (#49).

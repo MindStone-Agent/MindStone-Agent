@@ -1008,7 +1008,9 @@ Use the config/onboarding flow to choose provider → auth method → model rath
 mindstone config --section routing
 ```
 
-Pi's built-in tools (`read`, `bash`, `edit`, `write`) are off unless named, and they are set per surface (#49):
+**Shell tools for the agent.** The Admin turns the agent's shell and file tools on in the Console: MindStone settings > **Shell tools for the agent**, with three choices. **Off**. **In the sandbox** (recommended, on the Docker stack): the tools run in an isolated container, and the agent reaches a website only after the Admin approves its domain. **On the server**: the tools run unsandboxed as the gateway user. Changing it needs the advanced-settings permission, and each change is audited. In the sandbox it's for the Admin's chats only; on the server, a chat-app channel's `toolSenders` get the tools too. A User of the Console gets none. After an update from 0.1.x or 0.2.x, an install that only set `routing.pi.builtinTools` has no shell tools in the Console: `mindstone doctor` warns and says how to turn them back on. Details: [docs/operations/SANDBOX.md](docs/operations/SANDBOX.md#shell-tools-for-the-agent).
+
+Underneath, Pi's built-in tools (`read`, `bash`, `edit`, `write`) are off unless named, and they are set per surface (#49):
 
 - `routing.pi.builtinTools`: the terminal chat only (`mindstone chat`, the TUI).
 - `routing.pi.gatewayBuiltinTools`: every turn the gateway runs (the Console, WebChat, the OpenAI-compatible API, every channel). A channel message can reach these turns, and the tools run unsandboxed as the gateway user, so `mindstone doctor` warns when they are on while a channel is on.
