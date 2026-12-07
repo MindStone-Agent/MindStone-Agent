@@ -8,8 +8,8 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Two skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
-"Default skills" below. `integration-builder`
+Seven skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
+"Default skills" below. Each of the others
 is in the agent's prompt only after an admin makes a draft from it and installs it
 (installing needs advanced settings turned on): on the Console's Skills page (build one
 from a built-in skill), or `mindstone skill build --from-builtin <id>` then
@@ -19,6 +19,11 @@ from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 | --- | --- | --- | --- |
 | `integration-builder` | Briefs and checklists for APIs, webhooks, channel adapters and tools. | about 2,900 characters | about 430 characters |
 | `qa` | Independent, refute-first review of any work before it goes to someone: when review is required, verdicts and severities, how to tell whether a check can be trusted, the review loop, the briefs to hand a reviewer, and the receipt. | about 9,300 characters | about 520 characters |
+| `assessment-plan` | Scopes a security assessment as a plan: assets, methods, rules of engagement, authorization, deliverables. Suggested by the Security Assessment Analyst base persona. | about 3,300 characters | about 460 characters |
+| `findings-writeup` | Security findings from the evidence given: evidence, severity with a CVSS-style rationale (no numeric score without every input), impact, remediation. Security Assessment Analyst. | about 3,500 characters | about 450 characters |
+| `exec-summary` | A leadership summary of findings, risk themes and prioritized next steps, with a deck outline; calls the decks service's `build_deck` when the turn offers it, and says so when it doesn't. Security Assessment Analyst. | about 2,700 characters | about 450 characters |
+| `control-mapping` | Maps the organization's documents and controls to NIST CSF 2.0, ISO/IEC 27001:2022 or CIS Controls v8, using `kb_search` when offered and citing the passage behind each mapping; control ids and short titles only, no framework text. GRC / Compliance Analyst. | about 3,100 characters | about 470 characters |
+| `policy-gap-review` | Compares a policy with a framework or requirement set: each gap with the policy's own words and recommended language. GRC / Compliance Analyst. | about 2,600 characters | about 410 characters |
 
 With skills on demand (the default on the gateway, see "How skills reach the
 prompt"), the prompt carries the catalog line and the agent loads the full

@@ -8,7 +8,7 @@
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
 // model. Auto-recall, skills (no installed skill, the default qa included; a case that lists skill_load gets the two
-// fictional EVAL_SKILLS and the built-in qa, and only it) and context files are off, so the prompt is the same for every other case and
+// fictional EVAL_SKILLS, the built-in qa and the built-in skills the base personas suggest, and only it) and context files are off, so the prompt is the same for every other case and
 // memory reaches the model only through the memory tools; a case without the memory tools runs with
 // routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
 // profile (the recorder's local address picks it), forwarded as they are: a server that needs another
@@ -127,6 +127,12 @@ export const EVAL_SKILLS = Object.freeze([
   },
 ]);
 
+/** The built-in skills the base personas suggest by id: installed beside EVAL_SKILLS and qa. */
+export function evalPersonaSkills(core) {
+  const suggested = new Set(core.BUILT_IN_MINDSTONE_PROFILES.flatMap((profile) => profile.suggestedSkills));
+  return core.builtinMindStoneSkills().filter((skill) => skill.artifact.id !== "qa" && suggested.has(skill.artifact.id));
+}
+
 let skillLoadTool;
 /** The product's skill_load over the eval's skills (#342 item 5): loaded on first use (it needs the built core). */
 export async function loadEvalSkillTool(skillsDir) {
@@ -138,6 +144,9 @@ export async function loadEvalSkillTool(skillsDir) {
   const qa = core.builtinMindStoneSkills().find((skill) => skill.artifact.id === "qa");
   if (!qa) throw Object.assign(new Error("the built-in qa skill is missing"), { exitCode: 2 });
   core.writeInstalledMindStoneSkill(skillsDir, qa.artifact, qa.skillMarkdown ?? "");
+  // The built-in skills a base persona suggests (a suggestedSkills entry that is a built-in skill's id), as an install
+  // that set up those personas has them: a case can expect one loaded, and every case must tell them apart.
+  for (const skill of evalPersonaSkills(core)) core.writeInstalledMindStoneSkill(skillsDir, skill.artifact, skill.skillMarkdown ?? "");
   writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
   skillLoadTool = core.createSkillLoadTool({ skillsDir });
   return skillLoadTool;

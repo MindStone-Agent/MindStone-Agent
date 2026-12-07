@@ -1039,7 +1039,7 @@ the core agent identity — an overlay never overrides `IDENTITY.md`/`USER.md`,
 user boundaries, or safety rules.
 
 - **Personas** — role/domain overlays that reference their own skills, workflows, and knowledgebases.
-- **Skills** — a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it.
+- **Skills** — a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it, plus the analyst skills below.
 - **Knowledgebases** — curated markdown sources with a deterministic, citation-preserving, extractive index and a dedicated search path.
 - **Workflows** — a deterministic router that forces persona/skill/KB selection from conditions rather than model judgment, before inference.
 
@@ -1058,6 +1058,28 @@ mindstone kb search <kb-id> "<query>"
 ```
 
 See `docs/operations/PERSONAS.md`, `SKILLS.md`, `KNOWLEDGEBASES.md`, and `WORKFLOWS.md`.
+
+## Built-in personas and skills
+
+A base persona is picked during onboarding (`mindstone onboard`, or the Console's persona step) and seeds the agent's identity. Two of them come with built-in skills that match the role:
+
+| Base persona (id) | Built-in skills it suggests |
+| --- | --- |
+| Security Assessment Analyst (`security_assessment_analyst`) | `assessment-plan` (scope an assessment: assets, methods, rules of engagement, deliverables, as a todo plan), `findings-writeup` (each finding with evidence, a severity and its CVSS-style rationale, impact and remediation; no numeric score without the inputs), `exec-summary` (a leadership summary and deck outline; builds the deck with the decks service when the turn offers it, and says so when it doesn't) |
+| GRC / Compliance Analyst (`grc_compliance_analyst`) | `control-mapping` (map the organization's documents and controls to NIST CSF 2.0, ISO/IEC 27001:2022 or CIS Controls v8 with `kb_search`, citing the passages used; control ids and short titles only), `policy-gap-review` (gaps between a policy and a framework or requirement set, with the policy's own words and recommended language) |
+
+Their boundaries: the security persona plans and supports only testing the owner is authorized to do and gives no harmful operational guidance; the GRC persona's work is not legal advice and not a certification or audit opinion.
+
+Both also ship as persona overlays in `packages/mindstone-core/assets/personas/` (`security-assessment-analyst/`, `grc-compliance-analyst/`): `PERSONA.md`, `metadata.json`, `safety.md` with the boundaries above, and `skills.json` listing the persona's skills plus `qa`. This build doesn't copy them into an install's personas directory yet; to use one now, copy its folder into `<dataDir>/personas/` and run `mindstone persona activate <folder-name>`.
+
+Picking a persona doesn't install its skills, and none of them is installed by default (only `qa` is). An admin installs each one like any built-in, from the Console's Skills page (installing needs advanced settings turned on) or:
+
+```bash
+mindstone skill build --from-builtin control-mapping
+mindstone skill install control-mapping
+```
+
+Once installed, each is a line in the skills catalog and the agent loads its text with `skill_load` when a request matches. Checked by `smoke:skill-load` (U9) and `smoke:persona-skills-mutation`; the tool-use eval set has positive and negative cases for each skill.
 
 ## Content packs
 

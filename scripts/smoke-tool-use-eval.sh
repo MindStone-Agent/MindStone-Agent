@@ -347,11 +347,13 @@ code=$?
 set -e
 [[ "${code}" == "2" ]] && grep -q '^ERROR exact-call' "${TEMP}/dead.out" || { cat "${TEMP}/dead.out"; fail "an unreachable model exited ${code}, not 2 with the case as an ERROR"; }
 
-# skill_load (#342 item 5): a case that lists it has the eval's two skills and the built-in qa as a catalog, and the product's own tool
-# answers its call with the skill's real text; a case that doesn't list it sees no skill at all (its prompt unchanged).
+# skill_load (#342 item 5): a case that lists it has the eval's two skills, the built-in qa and the built-in skills the base personas
+# suggest as a catalog, and the product's own tool answers its call with the skill's real text (a persona's built-in skill too);
+# a case that doesn't list it sees no skill at all (its prompt unchanged).
 node -e '
 const set = { version: 1, passBar: 1, cases: [
   { id: "skill-load-call", note: "SMOKE expects PASS", request: "M-CALL skill_load {\"id\": \"trip-expenses\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "skill_load"], expected: ["skill_load"] },
+  { id: "skill-load-persona", note: "SMOKE expects PASS", request: "M-CALL skill_load {\"id\": \"control-mapping\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "skill_load"], expected: ["skill_load"] },
   { id: "skill-load-refused", note: "SMOKE expects PASS", request: "M-CALL skill_load {\"id\": \"integration-builder\"}", tools: ["mindstone_memory_search", "mindstone_memory_read", "skill_load"], expected: ["skill_load"] },
   { id: "no-skill-case", note: "SMOKE expects PASS", request: "plain answer please", tools: ["mindstone_memory_search", "mindstone_memory_read"], expected: "none" },
 ] };
@@ -364,6 +366,8 @@ set -e
 [[ "${code}" == "0" ]] || { cat "${TEMP}/skills.out"; fail "the skill_load run exited ${code}, not 0"; }
 node --input-type=module - "${TEMP}/skills-run.json" "${STUB_OPENAI_RECORD}" <<'JS' || fail "the skill_load run"
 import fs from "node:fs";
+import * as core from "./packages/mindstone-core/dist/index.js";
+import { EVAL_SKILLS, evalPersonaSkills } from "./scripts/eval-tool-use.mjs";
 const [file, record] = process.argv.slice(2);
 const run = JSON.parse(fs.readFileSync(file, "utf8"));
 const rows = fs.readFileSync(record, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.trigger !== undefined);
@@ -374,10 +378,17 @@ const catalog = result("skill-load-call").skillsSection ?? "";
 // The built-in qa is installed as on every install (#342 item 4): one catalog line, its text not in the prompt.
 if (!catalog.includes("- trip-expenses (Trip expense report): ") || !catalog.includes("- incident-postmortem (Incident postmortem): ") || !catalog.includes("- qa (QA): ") || !catalog.includes("call skill_load")) bad.push("the skill case's catalog: " + catalog);
 if (catalog.includes("EVAL-SKILL-BODY")) bad.push("a skill's text is in the skill case's prompt: " + catalog);
+// The base personas' built-in skills: each one catalog line, the five of the two analyst personas among them.
+const personaSkills = evalPersonaSkills(core).map((s) => s.artifact.id);
+for (const id of ["assessment-plan", "findings-writeup", "exec-summary", "control-mapping", "policy-gap-review"]) if (!personaSkills.includes(id)) bad.push("the eval doesn't install the persona skill " + id);
+for (const s of evalPersonaSkills(core)) if (!catalog.includes(`- ${s.artifact.id} (${s.artifact.label}): `)) bad.push("the catalog lacks the persona skill " + s.artifact.id);
+const persona = rows.filter((r) => r.trigger.includes("\"control-mapping\"")).at(-1)?.toolMessages?.[0] ?? "";
+if (!persona.includes('<skill id="control-mapping">') || !persona.includes("# Control mapping") || !persona.includes("no citation means no coverage")) bad.push("the product's skill_load did not answer a persona skill with its text: " + persona.slice(0, 300));
 const loaded = rows.filter((r) => r.trigger.includes("trip-expenses")).at(-1)?.toolMessages?.[0] ?? "";
 if (!loaded.includes("EVAL-SKILL-BODY trip-expenses") || !loaded.includes('<skill id="trip-expenses">') || loaded.includes("EVAL-SKILL-BODY incident-postmortem")) bad.push("the product's skill_load did not answer with the skill's text: " + loaded);
 const refused = rows.filter((r) => r.trigger.includes("\"integration-builder\"")).at(-1)?.toolMessages?.[0] ?? "";
-if (!refused.startsWith("Not loaded:") || !refused.includes("Skills you can load: incident-postmortem, qa, trip-expenses.")) bad.push("a skill the eval doesn't have was not refused by the product's tool: " + refused);
+const loadable = [...EVAL_SKILLS.map((s) => s.artifact.id), "qa", ...personaSkills].sort().join(", ");
+if (!refused.startsWith("Not loaded:") || !refused.includes(`Skills you can load: ${loadable}.`)) bad.push("a skill the eval doesn't have was not refused by the product's tool: " + refused);
 const plain = result("no-skill-case").skillsSection ?? "";
 if (!plain.startsWith("No skills are installed yet.") || plain.includes("trip-expenses") || plain.includes("skill_load")) bad.push("a case without skill_load saw skills: " + plain);
 if (result("no-skill-case").toolsSection?.includes("skill_load")) bad.push("a case without skill_load was told about it");

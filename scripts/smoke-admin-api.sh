@@ -221,7 +221,7 @@ let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
   if (status.onboarded !== (status.steps.memory.done && status.steps.identity.done)) { console.error(`onboarded should need memory and identity too: ${JSON.stringify(status)}`); process.exit(1); }
   if (status.onboarded) { console.error(`this config has no identity scaffold, so it is not onboarded: ${JSON.stringify(status.steps)}`); process.exit(1); }
   const ids = (status.profiles ?? []).map((p) => p.id);
-  if (!ids.includes("general_companion") || !status.profiles.every((p) => p.label && p.description)) { console.error(`status should list the base personas: ${JSON.stringify(status.profiles)}`); process.exit(1); }
+  if (!["general_companion", "security_assessment_analyst", "grc_compliance_analyst"].every((id) => ids.includes(id)) || !status.profiles.every((p) => p.label && p.description)) { console.error(`status should list the base personas: ${JSON.stringify(status.profiles)}`); process.exit(1); }
   console.log("onboarding assertions passed");
 });'
 
