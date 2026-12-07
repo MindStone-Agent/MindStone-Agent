@@ -8,7 +8,7 @@
 // throwaway runtime: the gateway builds the prompt (identity, the tools statement with its
 // when-to-use lines) and the tool definitions as it does for any owner turn, and sends them to the
 // model. Auto-recall, skills (no installed skill, the default qa included; a case that lists skill_load gets the two
-// fictional EVAL_SKILLS, the built-in qa and the built-in skills the base personas suggest, and only it) and context files are off, so the prompt is the same for every other case and
+// fictional EVAL_SKILLS, the built-in qa and the persona skills (evalPersonaSkills), and only it) and context files are off, so the prompt is the same for every other case and
 // memory reaches the model only through the memory tools; a case without the memory tools runs with
 // routing.pi.noExtensions (no MindStone extensions). The requests use Pi's standard OpenAI-compatible
 // profile (the recorder's local address picks it), forwarded as they are: a server that needs another
@@ -50,7 +50,7 @@
 //   --keep-runtime      keep the throwaway runtime and print where it is
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createServer as createNetServer } from "node:net";
@@ -127,10 +127,45 @@ export const EVAL_SKILLS = Object.freeze([
   },
 ]);
 
-/** The built-in skills the base personas suggest by id: installed beside EVAL_SKILLS and qa. */
+/**
+ * The built-in persona skills a case that lists skill_load has installed too, as an admin who installed them would
+ * (the Business Development Specialist's and the Personal Assistant's): their catalog lines are what the model sees,
+ * and the skill-bizdev-* and skill-pa-* cases expect each loaded when a request matches.
+ */
+export const EVAL_BUILTIN_SKILL_IDS = Object.freeze([
+  "market-research",
+  "proposal-writer",
+  "deck-review",
+  "deck-builder",
+  "email-triage",
+  "calendar-help",
+  "meeting-notes",
+  "deliverable-tracker",
+]);
+
+/** The built-in personas' ids, as the core finds them: each folder in its assets/personas holding a PERSONA.md. */
+export function builtinPersonaIdsForEval() {
+  const dir = join(ROOT, "packages/mindstone-core/assets/personas");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, "PERSONA.md")))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/**
+ * The built-in persona skills a case that lists skill_load has installed beside EVAL_SKILLS and qa, as an install that
+ * set up those personas has them: the built-in skills a base persona suggests by id (suggestedSkills), and the built-in
+ * personas' skills in EVAL_BUILTIN_SKILL_IDS. A case can expect one loaded, and every case must tell them apart.
+ */
 export function evalPersonaSkills(core) {
   const suggested = new Set(core.BUILT_IN_MINDSTONE_PROFILES.flatMap((profile) => profile.suggestedSkills));
-  return core.builtinMindStoneSkills().filter((skill) => skill.artifact.id !== "qa" && suggested.has(skill.artifact.id));
+  const wanted = new Set([...EVAL_BUILTIN_SKILL_IDS, ...core.builtinMindStoneSkills().filter((skill) => suggested.has(skill.artifact.id)).map((skill) => skill.artifact.id)]);
+  wanted.delete("qa");
+  for (const id of EVAL_BUILTIN_SKILL_IDS) {
+    if (!core.builtinMindStoneSkills().some((skill) => skill.artifact.id === id)) throw Object.assign(new Error(`the built-in ${id} skill is missing`), { exitCode: 2 });
+  }
+  return core.builtinMindStoneSkills().filter((skill) => wanted.has(skill.artifact.id));
 }
 
 let skillLoadTool;
@@ -608,6 +643,13 @@ function writeConfig(runtime, model, tools) {
   mkdirSync(skillsDir, { recursive: true });
   writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
   config.skills = { ...config.skills, dir: skillsDir };
+  // No built-in personas either: the gateway seeds them (persona/defaults.ts) into a personas folder without a
+  // defaults-seeded.json, and seeding one installs its skills, which would change every case's prompt. The eval's own
+  // personas folder starts with one that says every built-in persona is seeded already.
+  const personasDir = join(runtime, "eval-personas");
+  mkdirSync(personasDir, { recursive: true });
+  writeFileSync(join(personasDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: builtinPersonaIdsForEval() })}\n`);
+  config.personas = { ...config.personas, dir: personasDir };
   // The web tools are on by default for the owner: switched on only for the cases that list them. The
   // recorder answers every call, so the search provider is never asked (an address nothing listens on).
   config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) }, todo: { enabled: turn.todo === true }, kbSearch: { enabled: turn.kbSearch } };

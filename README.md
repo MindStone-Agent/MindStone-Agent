@@ -32,7 +32,11 @@ Merged to main in December 2026; each item is on main now. The agent's new tools
 - **The Windows installer catches up with the bash one.** `install-stack.ps1` builds from local checkouts (`-Source`, `-ConsoleSource`; `-FromGitHub` goes back to GitHub) and builds the Console from a clone at its ref, and the repository sets LF line endings (`.gitattributes`), so a clone made with Git for Windows builds. The host updater is still macOS and Linux only. See [A6](#a6-windows-powershell).
 - **The Updates card shows your installer's command.** When a newer release is out, the Console's Updates card shows the command that installs it with the installer you used: PowerShell on Windows, bash on macOS and Linux. With the host updater (macOS and Linux), an admin can install it from the card. For an install built from local checkouts, the card says to pull the new release into the checkout and gives that layout's own command.
 
-**Coming:** scheduled tasks (#342 item 6).
+- **Built-in personas, with their own skills.** Business Development Specialist and Personal Assistant (and Security Assessment Analyst and GRC / Compliance Analyst) are on the Personas page of every install, available (not active) until you activate one; the gateway adds each once, with the built-in skills it lists, and deleting one sticks. The agent loads each skill when a request matches it. See [docs/operations/PERSONAS.md](docs/operations/PERSONAS.md#built-in-personas).
+  - **Business Development Specialist:** market and customer research with cited sources (`market-research`), proposals and scopes of work with marked blanks instead of invented figures (`proposal-writer`), sales deck review and outlines (`deck-review`), and PowerPoint decks (`deck-builder`, with the deck service turned on).
+  - **Personal Assistant:** email triage with draft replies (`email-triage`) and calendar events (`calendar-help`), both through the Gmail and Google Calendar connectors and both waiting for your approval; meeting notes from a transcript or notes you give it (`meeting-notes`); a deliverables list it keeps (`deliverable-tracker`); and PowerPoint decks (`deck-builder`). It can't join or record a live meeting, and it has no timed reminders.
+
+**Coming:** scheduled tasks (#342 item 6), and with them reminders for the Personal Assistant.
 
 ## Why MindStone-Agent exists
 
@@ -1039,7 +1043,7 @@ the core agent identity — an overlay never overrides `IDENTITY.md`/`USER.md`,
 user boundaries, or safety rules.
 
 - **Personas** — role/domain overlays that reference their own skills, workflows, and knowledgebases.
-- **Skills** — a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it, plus the analyst skills below.
+- **Skills**: a JSON definition plus a `SKILL.md` prompt document, with a draft → install approval path; the built-in **Integration Builder** and **QA** skills ship with it, plus the built-in personas' skills below.
 - **Knowledgebases** — curated markdown sources with a deterministic, citation-preserving, extractive index and a dedicated search path.
 - **Workflows** — a deterministic router that forces persona/skill/KB selection from conditions rather than model judgment, before inference.
 

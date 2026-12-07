@@ -6,6 +6,63 @@ prompt, and the overlay explicitly states that it never overrides the core
 identity, user boundaries, or safety rules. This is the persona-package MVP from
 `docs/refactor/AGENT_PACKS.md` (Persona Packs), scoped to local artifacts.
 
+## Built-in personas
+
+MindStone ships persona overlays of its own, in the repository at `packages/mindstone-core/assets/personas/<id>/`
+(PERSONA.md, metadata.json, skills.json and safety.md, in the layout below). The gateway adds each one to the
+install's personas folder the first time it starts with it (`persona/defaults.ts`, logged and audited as the
+system's):
+
+- **Once, and inactive.** Each id added is remembered in `<personas dir>/defaults-seeded.json`. Deleting a built-in
+  persona sticks, an edited one is never overwritten, and nothing in the config changes: the Personas page shows it
+  as available, not active, until an admin activates it.
+- **Never over anything.** A persona already there under the same id is kept as it is, and an id the config already
+  names (an active persona, a route's, a workflow step's) is never filled in, since a folder appearing there would be
+  active at once.
+- **With its skills.** A persona's skills.json limits the turn to those skills while it's active, so adding one also
+  installs the built-in skills it lists. It installs only built-ins, and only those not already installed and not
+  removed by an admin before: the audit log records the uninstall, or it's a default skill like `qa` seeded once and
+  gone since. A removed skill is left off the added persona's list (unless every skill it lists was removed: an empty
+  list would mean every skill, so it keeps its list). A folder already in the skills folder under a listed id is left
+  as it is. A persona naming a skill that isn't installed gets that skill reported missing while it's active, and the
+  gateway refuses an edit that keeps it on the list until it's installed or taken off. If the skills wouldn't fit in the skills prompt budget, the persona waits for a later
+  start. The budget is measured in the form the install's gateway turns use; on a fresh install, before setup, in the
+  form `skills.loadOnDemand` asks for (guided setup's model providers turn on skills on demand; the terminal wizard's
+  mock and skip choices don't).
+
+Adding a built-in persona is adding a folder there; its skills.json may list only built-in skills.
+
+**What this changes on every install.** The built-in personas' skills are installed, so with no persona active the
+owner's turns carry their catalog lines too (about 400 characters each), as does any persona without a skills.json
+(no list means every skill). With skills on demand, the gateway's default, that's one line per skill; `mindstone chat`
+and routes without skills on demand (mock, and an install still on the placeholder route) put each skill's full text
+in the prompt, and past the 24,000-character budget some are listed by name only: on a fresh install that's `qa`, and
+`mindstone doctor` and the Skills page say so. An admin can uninstall any of them, and it stays uninstalled.
+
+| Persona | Id | Skills |
+| --- | --- | --- |
+| Business Development Specialist | `business-development` | `market-research`, `proposal-writer`, `deck-review`, `deck-builder`, `qa` |
+| Personal Assistant | `personal-assistant` | `email-triage`, `calendar-help`, `meeting-notes`, `deliverable-tracker`, `deck-builder` |
+| Security Assessment Analyst | `security-assessment-analyst` | `assessment-plan`, `findings-writeup`, `exec-summary`, `qa` |
+| GRC / Compliance Analyst | `grc-compliance-analyst` | `control-mapping`, `policy-gap-review`, `qa` |
+
+**Business Development Specialist:** market research and customer briefs with every claim cited to a page read,
+proposals and scopes of work with marked blanks instead of invented figures, sales deck review and outlines, and
+.pptx decks with the deck service.
+
+**Personal Assistant:** says exactly what works today. Email works through the Gmail connector: new mail reaches the
+agent as it arrives, and every reply waits for approval; the agent can't search the mailbox or email someone new.
+Calendar works through the Google Calendar connector: the agent proposes an event and it's applied when the owner
+approves it; it can't read the calendar in a chat. Both connectors are set up in the channels section of the
+MindStone settings page, with advanced settings on, and both are smoke-tested against stub servers, not yet validated
+against live Gmail and Google Calendar. Meeting notes come from a transcript or notes the owner gives: nothing joins
+or records a meeting (the Teams connector is a design, not live). There are no timed reminders until scheduled tasks
+ship. It also builds .pptx decks with the deck service.
+
+Both are also base personas in guided setup's persona step (`business_development_specialist`,
+`personal_assistant` in `packages/mindstone-core/src/profile/definitions.ts`, returned by `GET /admin/status` as
+`profiles`), which writes the role into the agent's identity; the overlay is what brings the skills.
+
 ## Artifact layout
 
 ```text

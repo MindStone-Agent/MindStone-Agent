@@ -129,6 +129,17 @@ if (!/2 times/.test(offerProblem([asked(MEM), asked(MEM)], MEM) ?? "")) bad.push
 const red = redact("HTTP 401: bad key s3cr3t-value-123 (Bearer abc.def) sk-abcdefghijklmnopq {\"api_key\": \"hunter2\"} Basic dXNlcjpwYXNz AIzaSyA1234567890abcdefghij token=tok123 password: pw456", "s3cr3t-value-123");
 if (/s3cr3t|abc\.def|abcdefghijklmnopq|hunter2|dXNlcjpwYXNz|AIzaSyA1234567890|tok123|pw456/.test(red)) bad.push("redact left a secret: " + red);
 if (redact("max-token-countexceeded api-key-missingheader. Basic idea: none") !== "max-token-countexceeded api-key-missingheader. Basic idea: none") bad.push("redact changed text that holds no secret");
+// skillId: a skill_load call must name the case's skill, not only call skill_load.
+{
+  const S = { id: "s", request: "r", tools: [...MEM, "skill_load"], expected: ["skill_load"], skillId: "calendar-help" };
+  const load = (args) => ({ name: "skill_load", arguments: args });
+  if (!scoreCase(S, ["skill_load"], [load('{"id":"calendar-help"}')]).pass) bad.push("skillId: loading the right skill does not pass");
+  if (scoreCase(S, ["skill_load"], [load('{"id":"email-triage"}')]).pass) bad.push("skillId: loading another skill passes");
+  if (!scoreCase(S, ["skill_load", "skill_load"], [load('{"id":"email-triage"}'), load('{"id":"calendar-help"}')]).pass) bad.push("skillId: the right skill loaded second does not pass");
+  if (scoreCase(S, ["skill_load"], [load("not json")]).pass) bad.push("skillId: arguments that aren't JSON pass");
+  if (scoreCase(S, [], []).pass) bad.push("skillId: no skill_load call passes");
+  if (!validateEvalSet({ version: 1, passBar: 0.9, cases: [{ ...S, expected: "none" }] }).some((p) => /skillId needs/.test(p))) bad.push("skillId on a case that doesn't expect skill_load is not refused");
+}
 // finalTodo (#342 item 3): the plan the turn leaves (its last write the todo tool saved, judged with the tool's own
 // code: Pi's parser and schema check, the 10-call cap, core's checkTodoItems) must have every item done.
 {
@@ -377,6 +388,8 @@ for (const r of run.results) if (r.status !== "PASS") bad.push(`${r.id}: ${r.sta
 const catalog = result("skill-load-call").skillsSection ?? "";
 // The built-in qa is installed as on every install (#342 item 4): one catalog line, its text not in the prompt.
 if (!catalog.includes("- trip-expenses (Trip expense report): ") || !catalog.includes("- incident-postmortem (Incident postmortem): ") || !catalog.includes("- qa (QA): ") || !catalog.includes("call skill_load")) bad.push("the skill case's catalog: " + catalog);
+// The persona built-ins (EVAL_BUILTIN_SKILL_IDS) are installed for skill cases too: a catalog line each.
+for (const line of ["- market-research (Market research): ", "- proposal-writer (Proposal writer): ", "- deck-review (Deck review): ", "- deck-builder (Deck builder): ", "- email-triage (Email triage): ", "- calendar-help (Calendar help): ", "- meeting-notes (Meeting notes): ", "- deliverable-tracker (Deliverable tracker): "]) if (!catalog.includes(line)) bad.push("the skill case's catalog lacks a persona skill: " + line);
 if (catalog.includes("EVAL-SKILL-BODY")) bad.push("a skill's text is in the skill case's prompt: " + catalog);
 // The base personas' built-in skills: each one catalog line, the five of the two analyst personas among them.
 const personaSkills = evalPersonaSkills(core).map((s) => s.artifact.id);

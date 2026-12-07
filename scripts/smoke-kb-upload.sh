@@ -1331,6 +1331,8 @@ export PI_CODING_AGENT_DIR="${MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent"
 export CAPTURE="${MINDSTONE_AGENT_RUNTIME_DIR}/capture.jsonl"
 mkdir -p "${MINDSTONE_AGENT_RUNTIME_DIR}"
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init-fresh.log"
+# The built-in personas count as seeded (persona/defaults.ts), so this fresh runtime starts with none.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
 DATA="${MINDSTONE_AGENT_RUNTIME_DIR}/mindstone"
 AUDIT="${DATA}/admin/audit.jsonl"
 KBS="${DATA}/knowledgebases"
@@ -1348,7 +1350,7 @@ c["memory"] = {"embeddingProvider": "ollama:kbupload-stub"}
 assert "knowledgebases" not in c and "personas" not in c, "the fresh config already sets knowledge bases or personas"
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
-[[ ! -e "${DATA}/personas" && ! -e "${KBS}" ]] || fail "the fresh runtime already holds personas or knowledge bases: $(ls -A "${DATA}")"
+[[ -z "$(find "${DATA}/personas" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" && ! -e "${KBS}" ]] || fail "the fresh runtime already holds personas or knowledge bases: $(ls -A "${DATA}")"
 stub_mode ok
 ./scripts/start-gateway.sh >"${TEMP_RUNTIME}/gateway-fresh.log" 2>&1 &
 gateway_pid=$!
@@ -1488,7 +1490,7 @@ same_gateway "before the owner's turn"
 ask conv-shared-owner "${SHARED_QUESTION}"
 for text in "${SHARED_FACT}" 'Knowledgebase "Documents" (documents)' "source: Operations Manual.txt" "- Operations Manual.txt (part 40 of 40): "; do in_prompt "${text}" || fail "(a) the owner's chat: '${text}' is missing from the prompt: $(head -c 3000 "${TEMP_RUNTIME}/prompt.txt")"; done
 in_prompt "source: doc-" && fail "the recall text names a generated file name"
-[[ ! -e "${DATA}/personas" ]] || fail "a persona appeared in the fresh runtime"
+[[ -z "$(find "${DATA}/personas" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" ]] || fail "a persona appeared in the fresh runtime"
 # (b) A regular Console user's chat is not given it.
 ask_user conv-shared-user "${SHARED_QUESTION}"
 in_prompt "${SHARED_QUESTION}" || fail "(b) control: the regular user's prompt was not captured"
