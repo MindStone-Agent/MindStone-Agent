@@ -49,6 +49,8 @@ npm run build:mindstone >/dev/null
 # This smoke installs and uninstalls the built-in qa itself: the gateway's default install of it (#342 item 4) is
 # marked done, so it starts with no installed skill.
 node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { loadMindStoneConfig, resolveConfigPath, runtimePathsFromEnv, skillsDirFromConfig } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = skillsDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: ["qa"] }) + "\n");'
+# The built-in personas count as seeded too (persona/defaults.ts): seeding one installs its skills, which this smoke doesn't expect.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
 DATA="${TEMP_RUNTIME}/mindstone"
 SKILLS="${DATA}/skills"
 LIST="${SKILLS}/disabled.json"

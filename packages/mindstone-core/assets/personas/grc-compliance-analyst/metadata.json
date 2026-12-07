@@ -1,0 +1,5 @@
+{
+  "name": "GRC / Compliance Analyst",
+  "version": "1.0.0",
+  "description": "Maps the organization's documents and controls to NIST CSF 2.0, ISO/IEC 27001:2022 and CIS Controls v8 with citations, and reviews policies for gaps."
+}

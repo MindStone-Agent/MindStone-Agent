@@ -103,7 +103,7 @@ export function validateEvalSet(set) {
   set.cases.forEach((c, index) => {
     const at = `case ${typeof c?.id === "string" ? c.id : `#${index + 1}`}`;
     if (!c || typeof c !== "object") return errors.push(`${at}: not an object`);
-    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "finalTodo", "maxRounds", "note"]);
+    const known = new Set(["id", "request", "priorTurns", "tools", "expected", "alternatives", "allowExtra", "cannedResults", "finalTodo", "skillId", "maxRounds", "note"]);
     for (const key of Object.keys(c)) if (!known.has(key)) errors.push(`${at}: unknown field ${key}`);
     if (typeof c.id !== "string" || !CASE_ID.test(c.id)) errors.push(`${at}: id must be lower-case letters, digits and dashes`);
     else if (ids.has(c.id)) errors.push(`${at}: duplicate id`);
@@ -161,6 +161,11 @@ export function validateEvalSet(set) {
       if (c.finalTodo !== "all_done") errors.push(`${at}: finalTodo must be "all_done"`);
       else if (!targets.length || targets.some((t) => !t.includes("todo"))) errors.push(`${at}: finalTodo needs every expected set to call todo`);
     }
+    // skillId: the skill a skill_load call must name, not only that skill_load was called.
+    if (c.skillId !== undefined) {
+      if (typeof c.skillId !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(c.skillId)) errors.push(`${at}: skillId must be a skill id`);
+      else if (!targets.length || targets.some((t) => !t.includes("skill_load"))) errors.push(`${at}: skillId needs every expected set to call skill_load`);
+    }
     if (c.note !== undefined && typeof c.note !== "string") errors.push(`${at}: note must be text`);
   });
   return errors;
@@ -174,6 +179,7 @@ export function validateEvalSet(set) {
 export function scoreCase(testCase, calledNames, calls = []) {
   const called = toolSet(calledNames);
   const finalTodo = testCase.finalTodo === "all_done" ? finalTodoVerdict(calls) : undefined;
+  const skill = typeof testCase.skillId === "string" ? skillIdVerdict(calls, testCase.skillId) : undefined;
   const allowed = toolSet(testCase.allowExtra?.tools ?? []);
   const effective = called.filter((name) => !allowed.includes(name));
   const targets = [toolSet(testCase.expected), ...(testCase.alternatives ?? []).map(toolSet)];
@@ -185,8 +191,9 @@ export function scoreCase(testCase, calledNames, calls = []) {
     for (const candidate of targets.slice(1)) if (distance(candidate) < distance(target)) target = candidate;
   }
   return {
-    pass: matched !== undefined && (finalTodo === undefined || finalTodo.ok),
+    pass: matched !== undefined && (finalTodo === undefined || finalTodo.ok) && (skill === undefined || skill.ok),
     ...(finalTodo ? { finalTodo } : {}),
+    ...(skill ? { skillId: skill } : {}),
     called,
     target,
     extra: effective.filter((name) => !target.includes(name)),
@@ -212,6 +219,22 @@ export function finalTodoVerdict(calls) {
   const open = items.filter((item) => item?.status !== "done");
   if (open.length) return { ok: false, reason: `the plan the turn leaves has ${open.length} item(s) not done (${[...new Set(open.map((item) => String(item?.status)))].join(", ")})` };
   return { ok: true };
+}
+
+/** skillId: some skill_load call in the turn names exactly this skill (its `id` argument). */
+export function skillIdVerdict(calls, id) {
+  const loads = calls.filter((call) => call?.name === "skill_load");
+  if (loads.length === 0) return { ok: false, reason: "no skill_load call" };
+  const named = loads.map((call) => {
+    try {
+      const parsed = JSON.parse(typeof call.arguments === "string" ? call.arguments : "");
+      return typeof parsed?.id === "string" ? parsed.id : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  if (named.includes(id)) return { ok: true };
+  return { ok: false, reason: `skill_load named ${named.map((n) => n ?? "(no id)").join(", ")}, not ${id}` };
 }
 
 function ratio(numerator, denominator) {
