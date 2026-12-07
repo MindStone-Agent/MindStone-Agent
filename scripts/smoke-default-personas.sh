@@ -138,7 +138,12 @@ const listed = new Set(ids.flatMap((id) => core.loadMindStonePersona(core.builti
   write("not-builtin", { "PERSONA.md": "# X\n", "skills.json": '["my-own-skill"]' });
   write("broken", { "PERSONA.md": "# B\n", "skills.json": "{ nope" });
   const t = tmp(); const P = path.join(t, "personas"), S = path.join(t, "skills");
-  const r = core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true, builtinDir: A });
+  let r = { installed: [], skipped: [], seeded: [] };
+  try {
+    r = core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true, builtinDir: A });
+  } catch (error) {
+    bad.push("P2 a persona listing a skill that isn't a built-in made seeding throw: " + error.message);
+  }
   if (r.installed.join() !== "ok-one") bad.push("P2 the wrong personas were added: " + JSON.stringify(r));
   if (!r.skipped.some((s) => s.id === "not-builtin" && s.reason === "not_builtin_skill")) bad.push("P2 a persona with a non-built-in skill wasn't skipped");
   if (!r.skipped.some((s) => s.id === "broken" && s.reason === "invalid")) bad.push("P2 an invalid persona wasn't skipped");
