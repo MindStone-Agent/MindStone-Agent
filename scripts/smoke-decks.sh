@@ -150,6 +150,93 @@ try: deck.build({"title": "t", "slides": [{"title": "s"}]}, deck.load_brand(fold
 except deck.DeckError as error:
     if "not in its template" not in str(error): bad.append(f"a layout the template lacks: {error!r}")
 else: bad.append("a layout the template lacks was built on something else")
+# A template with two slide masters (title layouts on one, content layouts on another, a common shape):
+# a layout is found by name on any master, the first master that has the name winning, and the two
+# fallbacks (the standard name, then the first layout with a title) look at every master too.
+import copy
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.opc.package import Part
+from pptx.opc.packuri import PackURI
+from pptx.oxml.ns import qn
+from pptx.parts.slide import SlideLayoutPart, SlideMasterPart
+def add_master(prs, layouts):
+    """Adds a slide master to prs: a copy of the first, with a theme of its own, holding one layout per
+    (index, name): a copy of the first master's layout at that index, under that name. python-pptx has
+    no call for adding a master, so the parts and the id lists are written here."""
+    pkg, first = prs.part.package, prs.slide_masters[0]
+    used = [int(e.get("id")) for e in prs.part._element.iter(qn("p:sldMasterId"))]
+    used += [int(e.get("id")) for m in prs.slide_masters for e in m._element.iter(qn("p:sldLayoutId"))]
+    next_id, n, count = max(used) + 1, len(prs.slide_masters) + 1, sum(len(m.slide_layouts) for m in prs.slide_masters)
+    master = SlideMasterPart(PackURI(f"/ppt/slideMasters/slideMaster{n}.xml"), first.part.content_type, pkg, copy.deepcopy(first.part._element))
+    theme = first.part.part_related_by(RT.THEME)
+    master.relate_to(Part(PackURI(f"/ppt/theme/theme{n}.xml"), theme.content_type, pkg, theme.blob), RT.THEME)
+    layout_ids = master._element.find(qn("p:sldLayoutIdLst"))
+    for entry in list(layout_ids): layout_ids.remove(entry)
+    for offset, (index, name) in enumerate(layouts, start=1):
+        source = first.slide_layouts[index].part
+        element = copy.deepcopy(source._element); element.find(qn("p:cSld")).set("name", name)
+        layout = SlideLayoutPart(PackURI(f"/ppt/slideLayouts/slideLayout{count + offset}.xml"), source.content_type, pkg, element)
+        layout.relate_to(master, RT.SLIDE_MASTER)
+        layout_ids.append(layout_ids.makeelement(qn("p:sldLayoutId"), {"id": str(next_id), qn("r:id"): master.relate_to(layout, RT.SLIDE_LAYOUT)})); next_id += 1
+    master_ids = prs.part._element.find(qn("p:sldMasterIdLst"))
+    master_ids.append(master_ids.makeelement(qn("p:sldMasterId"), {"id": str(next_id), qn("r:id"): prs.part.relate_to(master, RT.SLIDE_MASTER)}))
+def on_master(slide): return str(slide.slide_layout.slide_master.part.partname)
+two = Presentation(); add_master(two, [(1, "Corp Content"), (5, "Title Only")])
+if [len(m.slide_layouts) for m in two.slide_masters] != [11, 2] or len(two.slide_layouts) != 11: bad.append("the two-master fixture is not as built")
+two.save(os.path.join(folder, "two-masters.pptx"))
+json.dump({"template": "two-masters.pptx", "layouts": {"title": "Title Slide", "bullets": "Corp Content", "table": "Title Only"}}, open(os.path.join(folder, "brand.json"), "w"))
+try:
+    brand_two = deck.load_brand(folder); deck.check_brand(brand_two)
+    data, _ = deck.build({"title": "t", "slides": [{"layout": "title", "title": "Cover"}, {"title": "Points", "bullets": ["p"]}, {"layout": "table", "title": "T", "table": {"columns": ["a"], "rows": [["b"]]}}]}, brand_two)
+    slides = list(Presentation(io.BytesIO(data)).slides)
+    got = [(slide.slide_layout.name, on_master(slide)) for slide in slides]
+    if got != [("Title Slide", "/ppt/slideMasters/slideMaster1.xml"), ("Corp Content", "/ppt/slideMasters/slideMaster2.xml"), ("Title Only", "/ppt/slideMasters/slideMaster1.xml")]:
+        bad.append(f"two masters: a layout named on the second master, or a name on both (the first wins): {got}")
+    if [shape.text_frame.text for shape in slides[1].placeholders] != ["Points", "p"]: bad.append("two masters: the second master's layout was not written into")
+except deck.DeckError as error:
+    bad.append(f"two masters: a layout named on the second master was refused: {error}")
+json.dump({"template": "two-masters.pptx", "layouts": {"bullets": "No Such Layout"}}, open(os.path.join(folder, "brand.json"), "w"))
+try: deck.build({"title": "t", "slides": [{"title": "s"}]}, deck.load_brand(folder)); bad.append("two masters: a layout no master has was built on something else")
+except deck.DeckError as error:
+    if str(error) != "the brand's layout for bullets slides is not in its template": bad.append(f"two masters: a layout no master has: {error!r}")
+# The fallbacks on two masters: the first master has no standard names and no layout with a title.
+fallback = Presentation(); add_master(fallback, [(1, "Corp Content"), (2, "Section Header")])
+for number, layout in enumerate(fallback.slide_masters[0].slide_layouts):
+    layout.name = f"Corp {number}"
+    for shape in [s for s in layout.placeholders if s.placeholder_format.idx == 0]: shape._element.getparent().remove(shape._element)
+fallback.save(os.path.join(folder, "fallback.pptx"))
+json.dump({"template": "fallback.pptx"}, open(os.path.join(folder, "brand.json"), "w"))
+data, _ = deck.build({"title": "t", "slides": [{"layout": "section", "title": "S"}, {"title": "B", "bullets": ["x"]}]}, deck.load_brand(folder))
+got = [(slide.slide_layout.name, on_master(slide)) for slide in Presentation(io.BytesIO(data)).slides]
+if got != [("Section Header", "/ppt/slideMasters/slideMaster2.xml"), ("Corp Content", "/ppt/slideMasters/slideMaster2.xml")]:
+    bad.append(f"two masters: the standard name and the first layout with a title were not looked for on every master: {got}")
+# One master: the layout chosen is the one the single-master rule always chose, for every kind, with and
+# without names, a template with other names and no titles, and one with a name on two layouts (the later one).
+def single_master_rule(prs, brand, kind):
+    by_name = {layout.name: layout for layout in prs.slide_layouts}
+    wanted = (brand.layouts or {}).get(kind)
+    if wanted:
+        return by_name.get(wanted, "error")
+    if deck.PLAIN_LAYOUTS[kind] in by_name: return by_name[deck.PLAIN_LAYOUTS[kind]]
+    return next((layout for layout in prs.slide_layouts if any(s.placeholder_format.idx == 0 for s in layout.placeholders)), prs.slide_layouts[0])
+untitled = Presentation()
+for number, layout in enumerate(untitled.slide_layouts):
+    layout.name = f"Corp {number}"
+    if number < 3:
+        for shape in [s for s in layout.placeholders if s.placeholder_format.idx == 0]: shape._element.getparent().remove(shape._element)
+no_titles = Presentation()
+for layout in no_titles.slide_layouts:
+    for shape in [s for s in layout.placeholders if s.placeholder_format.idx == 0]: shape._element.getparent().remove(shape._element)
+twice = Presentation(); twice.slide_layouts[1].name = "Twice"; twice.slide_layouts[5].name = "Twice"
+names = {"title": "Title Slide", "bullets": "Twice", "section": "Corp 4", "table": "No Such Layout", "two_column": "Brand Bullets"}
+for label, prs in [("plain", Presentation()), ("brand master", Presentation(os.path.join(folder, "master.pptx"))), ("other names", untitled), ("no titles", no_titles), ("a name twice", twice)]:
+    for brand in (deck.Brand(), deck.Brand(layouts=names)):
+        for kind in deck.KINDS:
+            try: chosen = deck._layout(prs, brand, kind)
+            except deck.DeckError: chosen = "error"
+            before = single_master_rule(prs, brand, kind)
+            if getattr(chosen, "part", chosen) is not getattr(before, "part", before): bad.append(f"one master ({label}, {kind}, names {brand.layouts is not None}): a different layout than before")
+if deck._layout(twice, deck.Brand(layouts={"bullets": "Twice"}), "bullets").part is not twice.slide_layouts[5].part: bad.append("one master: a name on two layouts no longer takes the later one")
 # A template that is not a presentation stops the start, not every deck (DECKS.md, "A brand pack").
 open(os.path.join(folder, "broken.pptx"), "wb").write(b"not a zip file")
 json.dump({"template": "broken.pptx"}, open(os.path.join(folder, "brand.json"), "w"))
