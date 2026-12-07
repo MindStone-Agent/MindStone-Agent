@@ -75,7 +75,12 @@ const listed = new Set(ids.flatMap((id) => core.loadMindStonePersona(core.builti
   const t = tmp(); const P = path.join(t, "personas"), S = path.join(t, "skills");
   fs.mkdirSync(path.join(P, "Personal-Assistant"), { recursive: true });
   fs.writeFileSync(path.join(P, "Personal-Assistant", "PERSONA.md"), "# Mine\n");
-  const r = core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true });
+  let r = { installed: [], seeded: [] };
+  try {
+    r = core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true });
+  } catch (error) {
+    bad.push("P1 seeding beside an existing persona threw (it would stop every other persona being added): " + error.message);
+  }
   if (fs.readFileSync(path.join(P, "Personal-Assistant", "PERSONA.md"), "utf8") !== "# Mine\n") bad.push("P1 an existing persona was overwritten");
   if (r.installed.includes("personal-assistant") || fs.existsSync(path.join(S, "email-triage"))) bad.push("P1 a persona already there still got the built-in, or its skills: " + JSON.stringify(r));
   if (!r.seeded.includes("personal-assistant")) bad.push("P1 a persona already there isn't counted as seeded");
