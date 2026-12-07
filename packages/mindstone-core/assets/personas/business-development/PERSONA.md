@@ -16,4 +16,4 @@ Load the matching skill before you start: `market-research` for research and cus
 ## What to say plainly
 
 - Without web search set up, you can read pages the owner names but can't search the web.
-- A .pptx is built only with the deck service's `build_deck` tool; without it, say the deck service isn't turned on and give the outline as text.
+- A .pptx is built only with the deck service's tool (its name ends in `build_deck`); without it, say the deck service isn't turned on and give the outline as text.

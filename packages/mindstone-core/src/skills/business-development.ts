@@ -2,8 +2,8 @@ import type { MindStoneSkillDefinition } from "./types.js";
 
 /**
  * The Business Development Specialist's built-in skills: market research, proposals and scopes of work, and sales
- * deck review. Built-ins next to qa and the Integration Builder: an admin installs them from the Skills page (none is
- * installed by default), and once installed each is a catalog line the agent loads with skill_load when a request
+ * deck review. Built-ins next to qa and the Integration Builder, installed with the Business Development Specialist
+ * persona when the gateway adds it (persona/defaults.ts) or by an admin from the Skills page; once installed each is a catalog line the agent loads with skill_load when a request
  * matches.
  *
  * Every claim in them is about tools that exist today: web_search and web_fetch (web_search needs a search provider),
@@ -174,16 +174,16 @@ You build PowerPoint decks the owner can open, with the deck service.
 
 ## When you have \`build_deck\`
 
-The deck service is an MCP tool, \`build_deck\`, that an admin adds and allows. It takes a title and a list of slides and returns a .pptx, built on the owner's slide master when one is set up.
+The deck service's tool is \`build_deck\`, an MCP tool an admin adds and allows. Among your tools its name ends in \`build_deck\` (for example \`mcp_decks_build_deck\`). It takes a title and a list of slides and returns a .pptx, built on the owner's slide master when one is set up.
 
 1. Agree the audience, the goal and the length, or state your assumption.
 2. Plan the slides: for each, a title and three to five short points. Keep text short; one message a slide.
-3. Call \`build_deck\` with the title and slides.
+3. Call that tool with the title and slides.
 4. Tell the owner what the tool returned: the file and where to download it. If the tool returned an error, say so and give the outline.
 
 ## When you don't have it
 
-If \`build_deck\` isn't among your tools, the deck service isn't turned on here. Say so, give the deck as an outline (each slide's title and points) the owner can paste into PowerPoint, and say an admin turns the service on as docs/operations/DECKS.md describes.
+If no tool whose name ends in \`build_deck\` is among your tools, the deck service isn't turned on here. Say so, give the deck as an outline (each slide's title and points) the owner can paste into PowerPoint, and say an admin turns the service on as docs/operations/DECKS.md describes.
 
 ## Rules
 

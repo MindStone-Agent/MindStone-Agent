@@ -14,12 +14,14 @@
  * - **With its skills.** A persona's skills.json limits the turn to those skills while it's active, so a persona whose
  *   list points at skills that aren't installed would leave the agent with none of them. Seeding installs each listed
  *   skill (built-ins only: a seeded persona can't bring a skill of its own) that isn't installed already, unless the
- *   admin uninstalled it before (the audit log says so, or it is a default skill seeded once and gone since). If one wouldn't fit in the skills prompt budget, or a listed skill isn't a built-in,
+ *   admin uninstalled it before (the audit log says so, or it is a default skill seeded once and gone since); the
+ *   persona is then added without that skill on its list. A folder already in the skills folder under a listed id is
+ *   left as it is. If one wouldn't fit in the skills prompt budget, or a listed skill isn't a built-in,
  *   the persona isn't seeded this time and isn't remembered, so a later start tries again.
  *
  * The built-in personas are found by listing the assets folder, so adding a persona is adding a folder there.
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -116,12 +118,15 @@ export function seedDefaultMindStonePersonas(personasDir: string, options: SeedD
     }
     // A default skill seeded once and not there now (qa) was removed by an admin: it isn't installed again either.
     const seededSkills = new Set(readSeededDefaultSkills(options.skillsDir));
-    const toInstall = wanted.filter(
-      (entry) =>
-        !existsSync(join(options.skillsDir, entry.skillId, "skill.json")) &&
-        !seededSkills.has(entry.skillId) &&
-        !options.uninstalledBefore?.(entry.skillId),
+    // Removed before: the persona is still added, without it on its list (a list naming a skill that isn't installed
+    // would be refused when the persona is next edited).
+    const removed = new Set(
+      wanted
+        .filter((entry) => !existsSync(join(options.skillsDir, entry.skillId)) && (seededSkills.has(entry.skillId) || options.uninstalledBefore?.(entry.skillId)))
+        .map((entry) => entry.skillId),
     );
+    // Anything already in the skills folder under the id (an installed skill, or a folder an admin made) is left as it is.
+    const toInstall = wanted.filter((entry) => !existsSync(join(options.skillsDir, entry.skillId)) && !removed.has(entry.skillId));
     // Never at the cost of a skill already installed: all of them go in only if every installed skill still fits.
     if (toInstall.length > 0) {
       const current = buildMindStoneSkillsPrompt(options.skillsDir, { loadOnDemand: options.loadOnDemand === true });
@@ -135,11 +140,12 @@ export function seedDefaultMindStonePersonas(personasDir: string, options: SeedD
         continue;
       }
     }
-    copyBuiltinPersona(builtinDir, id, personasDir);
+    // Skills first: if the copy below fails, the next start finds them installed and adds the persona then.
     for (const entry of toInstall) {
       writeInstalledMindStoneSkill(options.skillsDir, entry.builtin!.artifact, entry.builtin!.skillMarkdown ?? "");
       skillsInstalled.push(entry.skillId);
     }
+    copyBuiltinPersona(builtinDir, id, personasDir, removed.size > 0 ? loaded.persona.skills.filter((skillId) => !removed.has(skillId)) : undefined);
     installed.push(id);
     seeded.add(id);
   }
@@ -153,7 +159,7 @@ export function seedDefaultMindStonePersonas(personasDir: string, options: SeedD
 }
 
 /** Copies one built-in persona's known files: staged beside the target, then moved in one rename, never over a folder. */
-function copyBuiltinPersona(builtinDir: string, id: string, personasDir: string): void {
+function copyBuiltinPersona(builtinDir: string, id: string, personasDir: string, skills?: string[]): void {
   mkdirSync(personasDir, { recursive: true });
   // The staging folder starts with a dot, which persona discovery skips.
   const staging = mkdtempSync(join(personasDir, ".staging-"));
@@ -162,9 +168,21 @@ function copyBuiltinPersona(builtinDir: string, id: string, personasDir: string)
       const from = join(builtinDir, id, file);
       if (existsSync(from)) copyFileSync(from, join(staging, file));
     }
+    if (skills) writeFileSync(join(staging, "skills.json"), `${JSON.stringify(skills)}\n`);
     // Exclusive: a folder that appeared since the check wins, and nothing is copied over it.
-    mkdirSync(join(personasDir, id));
-    renameSync(staging, join(personasDir, id));
+    const target = join(personasDir, id);
+    mkdirSync(target);
+    try {
+      renameSync(staging, target);
+    } catch (error) {
+      // The empty folder just made would block this persona for good: take it away again.
+      try {
+        rmdirSync(target);
+      } catch {
+        // Not empty, or gone: leave it.
+      }
+      throw error;
+    }
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

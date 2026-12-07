@@ -8620,21 +8620,24 @@ async function seedDefaultSkillsAtStart(): Promise<void> {
  */
 async function seedDefaultPersonasAtStart(): Promise<void> {
   const paths = runtimePathsFromEnv();
-  const loaded = loadGatewayConfig();
-  if (loaded.error) {
-    console.warn("[mindstone] the built-in personas were not checked: the config file doesn't load");
-    return;
-  }
   await withAdminWriteLock(() => {
+    // Read inside the lock, so a config write in flight can't name a built-in id after this check.
+    const loaded = loadGatewayConfig();
+    if (loaded.error) {
+      console.warn("[mindstone] the built-in personas were not checked: the config file doesn't load");
+      return;
+    }
     try {
       const result = seedDefaultMindStonePersonas(personasDirFromConfig(loaded.config, paths), {
         skillsDir: skillsDirFromConfig(loaded.config, paths),
         referencedPersonaIds: referencedPersonaIds(loaded.config, paths),
         uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
-        // Measured in the form the setting asks for (skills on demand unless skills.loadOnDemand is false), not the
-        // route's form now: on a fresh install this runs before setup, while the route is still the placeholder, and
-        // the full form would leave a persona out until some later restart.
-        loadOnDemand: loaded.config?.skills?.loadOnDemand !== false,
+        // Measured in the form this install's gateway turns use. Before setup (the placeholder route) that is the form
+        // the setting asks for, since guided setup sets pi-session: measured in the placeholder's full form, a fresh
+        // install would leave a persona out until some later restart.
+        loadOnDemand: !loaded.config?.routing?.mode || loaded.config.routing.mode === "placeholder"
+          ? loaded.config?.skills?.loadOnDemand !== false
+          : skillsLoadOnDemand(loaded.config),
       });
       for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona" });
       for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "persona_created", persona: id, reason: "default_persona" });

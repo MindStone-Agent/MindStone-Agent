@@ -5,7 +5,8 @@
 #       run adds nothing; a deleted persona stays deleted; a persona already there under a built-in's id is kept as
 #       it is and its skills aren't installed; an id the config names is never filled in; a skill the caller says was
 #       uninstalled before isn't installed (the persona still is), nor is a default skill seeded once and gone since
-#       (qa removed by an admin); an installed skill is never replaced.
+#       (qa removed by an admin), and a removed skill is left off the persona's list; an installed skill, or any folder
+#       already in the skills folder under a listed id, is never replaced.
 #   P2. On test assets: a persona listing a skill that isn't a built-in is skipped and not remembered; one whose skills
 #       don't fit the prompt budget is skipped and not remembered (a later run with room adds it); an invalid one is
 #       skipped; only the known files are copied.
@@ -108,6 +109,21 @@ const listed = new Set(ids.flatMap((id) => core.loadMindStonePersona(core.builti
   const r = core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true, builtinDir: A });
   if (fs.existsSync(path.join(S, "qa"))) bad.push("P1 a qa seeded once and removed since was installed again");
   if (!r.installed.includes("with-qa") || !fs.existsSync(path.join(S, "deck-builder", "skill.json"))) bad.push("P1 the persona or its other skill wasn't added: " + JSON.stringify(r));
+}
+// P1. A folder already in the skills folder under a listed id (no skill.json: an admin's own) is left as it is.
+{
+  const t = tmp(); const P = path.join(t, "personas"), S = path.join(t, "skills");
+  fs.mkdirSync(path.join(S, "meeting-notes"), { recursive: true });
+  fs.writeFileSync(path.join(S, "meeting-notes", "SKILL.md"), "ADMIN OWN NOTES\n");
+  core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true });
+  if (fs.readFileSync(path.join(S, "meeting-notes", "SKILL.md"), "utf8") !== "ADMIN OWN NOTES\n") bad.push("P1 a skill folder without skill.json was written over");
+}
+// P1. A skill removed before is left off the added persona's list (an edit resending the list would be refused).
+{
+  const t = tmp(); const P = path.join(t, "personas"), S = path.join(t, "skills");
+  core.seedDefaultMindStonePersonas(P, { skillsDir: S, loadOnDemand: true, uninstalledBefore: (id) => id === "qa" });
+  const listed = core.loadMindStonePersona(P, "business-development");
+  if (!listed.ok || listed.persona.skills.includes("qa") || !listed.persona.skills.includes("deck-builder")) bad.push("P1 a removed skill stayed on the persona's list: " + JSON.stringify(listed.ok ? listed.persona.skills : listed));
 }
 // P2. Test assets.
 {
