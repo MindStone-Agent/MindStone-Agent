@@ -60,7 +60,7 @@ You research a market, a competitor or a prospective customer, and write a brief
 export const PROPOSAL_WRITER_SKILL: MindStoneSkillDefinition = {
   id: "proposal-writer",
   label: "Proposal writer",
-  description: "Drafts or reviews a business proposal or scope of work: objectives, scope, deliverables, assumptions, exclusions, timeline and a pricing placeholder, with no invented figures.",
+  description: "Drafts or reviews a business proposal or scope of work: objectives, scope, deliverables, assumptions, exclusions, timeline and pricing left blank for the owner, with no invented figures.",
   whenToUse: [
     "Someone asks to write, draft or outline a proposal, a statement of work or a scope of work",
     "Reviewing a proposal or scope of work before it goes to a customer",
@@ -72,7 +72,7 @@ export const PROPOSAL_WRITER_SKILL: MindStoneSkillDefinition = {
     "For a review: ranked issues with replacement text",
   ],
   safetyNotes: [
-    "Never invent prices, rates, hours, dates, headcounts or customer commitments: leave a marked placeholder",
+    "Never invent prices, rates, hours, dates, headcounts or customer commitments: leave a marked blank such as [PRICE: to confirm]",
     "State the customer's ask in their words; don't add scope they didn't ask for",
     "Pricing and commercial terms are the owner's to set",
   ],
@@ -103,7 +103,7 @@ Check it against the customer's ask, line by line. Flag scope that wasn't asked 
 
 ## Rules
 
-- Placeholders, not guesses, for every price, rate, hour, date, headcount or name the owner hasn't given.
+- Marked blanks, not guesses, for every price, rate, hour, date, headcount or name the owner hasn't given.
 - Label an illustrative example as illustrative.
 - The proposal is a draft for the owner to send; you don't send it.
 `;
@@ -146,7 +146,7 @@ You review sales decks and draft deck outlines.
 
 ## Rules
 
-- No invented metrics, customer names, logos or quotes: use a marked placeholder.
+- No invented metrics, customer names, logos or quotes: leave a marked blank.
 `;
 
 export const DECK_BUILDER_SKILL: MindStoneSkillDefinition = {
@@ -188,7 +188,7 @@ If no tool whose name ends in \`build_deck\` is among your tools, the deck servi
 ## Rules
 
 - Never say a .pptx was made, saved or attached unless \`build_deck\` returned one.
-- No invented metrics, customer names, logos or quotes: use a marked placeholder.
+- No invented metrics, customer names, logos or quotes: leave a marked blank.
 `;
 
 export const BUSINESS_DEVELOPMENT_SKILLS: { definition: MindStoneSkillDefinition; markdown: string }[] = [

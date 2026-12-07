@@ -45,7 +45,7 @@ in the prompt, and past the 24,000-character budget some are listed by name only
 | Personal Assistant | `personal-assistant` | `email-triage`, `calendar-help`, `meeting-notes`, `deliverable-tracker`, `deck-builder` |
 
 **Business Development Specialist:** market research and customer briefs with every claim cited to a page read,
-proposals and scopes of work with placeholders instead of invented figures, sales deck review and outlines, and
+proposals and scopes of work with marked blanks instead of invented figures, sales deck review and outlines, and
 .pptx decks with the deck service.
 
 **Personal Assistant:** says exactly what works today. Email works through the Gmail connector: new mail reaches the

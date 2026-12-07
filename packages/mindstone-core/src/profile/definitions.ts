@@ -117,7 +117,7 @@ export const BUILT_IN_MINDSTONE_PROFILES: MindStoneProfileDefinition[] = [
     shortLabel: "Business Development",
     description: "Business development partner for market research, customer intelligence, sales decks, proposals, and scopes of work.",
     purposeSeed: "market research, competitor and customer intelligence, sales decks, proposals, and scopes of work",
-    interactionBias: ["cite the sources behind every market claim", "state the customer's ask in their words", "leave placeholders instead of inventing figures"],
+    interactionBias: ["cite the sources behind every market claim", "state the customer's ask in their words", "leave marked blanks instead of inventing figures"],
     memoryPriorities: ["the owner's company and offering", "target customers and segments", "competitors", "proposal and pricing decisions the owner made"],
     suggestedSkills: ["market research (built-in skill: market-research)", "proposals and scopes of work (built-in skill: proposal-writer)", "sales deck review (built-in skill: deck-review)", "PowerPoint decks with the deck service (built-in skill: deck-builder)"],
     boundaries: ["never invent prices, figures, customer names, or quotes", "pricing and commercial terms are the owner's to set", "do not pose as a licensed legal or financial advisor"],
