@@ -56,7 +56,8 @@ ALLOWED = {
 REQUIRED = [
   ("packages/mindstone-gateway/src/pi-provider.ts", r"guardModelRuntime\(await modules\.ModelRuntime\.create\("),
   ("packages/mindstone-gateway/src/pi-session-executor.ts", r"guardModelRuntime\(await modules\.ModelRuntime\.create\("),
-  ("packages/mindstone-gateway/src/decision-model.ts", r"checkClassifiedModelCall\(input\.target\.name\);\s*\n\s*await this\.#validate"),
+  # The guard is the first statement of decide (only comments before it), ahead of the reply-path rules (#353) and #validate.
+  ("packages/mindstone-gateway/src/decision-model.ts", r"decide: DecisionCall = async \(input\) => \{\s*(?://[^\n]*\n\s*)*checkClassifiedModelCall\(input\.target\.name\);"),
   ("packages/mindstone-gateway/src/pi-session-executor.ts", r"checkClassifiedPayload\("),
   ("packages/mindstone-gateway/src/classification-runtime.ts", r'PROMISE_METHODS = new Set\(\["completeSimple", "complete", "fetchDeferred"\]\)'),
   ("packages/mindstone-gateway/src/classification-runtime.ts", r'STREAM_METHODS = new Set\(\["streamSimple", "stream", "streamDeferred"\]\)'),
