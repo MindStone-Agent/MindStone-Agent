@@ -4310,7 +4310,7 @@ async function handleShellToolsRequest(
   if (!body) return;
   const keys = Object.keys(body);
   if (keys.length !== 1 || keys[0] !== "mode" || !isShellToolsMode(body.mode)) {
-    sendJson(res, 400, { ok: false, error: 'the body must be exactly { mode: "off" | "sandbox" | "server" }' });
+    refuse(400, { error: 'the body must be exactly { mode: "off" | "sandbox" | "server" }' }, { reason: "invalid" });
     return;
   }
   const mode = body.mode;
@@ -4341,7 +4341,7 @@ async function handleShellToolsRequest(
       issues = ["the new config has a value of the wrong type"];
     }
     if (issues.length > 0) {
-      sendJson(res, 422, { ok: false, error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) });
+      refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { reason: "invalid_config", mode });
       return;
     }
     const nextText = `${JSON.stringify(next, null, 2)}\n`;

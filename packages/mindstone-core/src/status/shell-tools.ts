@@ -23,9 +23,10 @@ export type ShellToolsView = {
   /** `routing.pi.builtinTools`: the terminal chat's built-ins (mindstone chat, the TUI). */
   terminalTools: string[];
   /**
-   * An install whose terminal setting has built-ins while the gateway setting was never written: a config
-   * from before the two were split (#49), where `builtinTools` also covered the Console. Gateway turns get
-   * none now; the doctor says how to turn them back on. Nothing is widened automatically.
+   * The terminal setting has built-ins while the gateway setting was never written: usually a config from
+   * before the two were split (#49), where `builtinTools` also covered the Console (it can also be a terminal-only
+   * choice; the setting can't tell). Gateway turns get none; the doctor says how to turn them on. Nothing is
+   * widened automatically.
    */
   carryOver: boolean;
 };
@@ -43,7 +44,8 @@ export function shellToolsView(config: MindStoneConfig | undefined): ShellToolsV
   const carryOver = !sandboxOn && configured === undefined && terminalTools.length > 0;
   if (sandboxOn) {
     const tools = configured === undefined ? [...PI_ENABLEABLE_BUILTIN_TOOL_NAMES] : enabledPiBuiltinTools(configured);
-    return { mode: tools.length === PI_ENABLEABLE_BUILTIN_TOOL_NAMES.length ? "sandbox" : "custom", tools, terminalTools, carryOver };
+    const mode: ShellToolsView["mode"] = tools.length === 0 ? "off" : tools.length === PI_ENABLEABLE_BUILTIN_TOOL_NAMES.length ? "sandbox" : "custom";
+    return { mode, tools, terminalTools, carryOver };
   }
   const tools = enabledPiBuiltinTools(configured);
   const all = PI_ENABLEABLE_BUILTIN_TOOL_NAMES.every((name) => tools.includes(name));

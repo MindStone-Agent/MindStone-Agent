@@ -711,7 +711,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
           : "routing.pi.builtinTools applies to the terminal chat only",
         carryOver
           ? `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools isn't set, so the Console and channels get no shell tools. ${restore}`
-          : `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools is [], so the Console and channels get none.`,
+          : `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools enables none, so the Console and channels get none.`,
       );
     }
     // Project resources: the terminal's opt-in only; gateway turns never load them (#49).

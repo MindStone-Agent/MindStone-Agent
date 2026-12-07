@@ -65,7 +65,7 @@ echo "ok: fresh install reads off, sandbox unavailable"
 before="$(cfg)"
 code="$(put '{"mode":"server"}')"
 [[ "${code}" == "403" ]] || fail "server mode without advanced settings: expected 403, got ${code}"
-grep -q '"path":"tools.shell"' "${TEMP_RUNTIME}/put.json" || fail "the refusal should name tools.shell, so the Console can ask for advanced settings inline: $(cat "${TEMP_RUNTIME}/put.json")"
+grep -Eq '"path": ?"tools.shell"' "${TEMP_RUNTIME}/put.json" || fail "the refusal should name tools.shell, so the Console can ask for advanced settings inline: $(cat "${TEMP_RUNTIME}/put.json")"
 [[ "$(cfg)" == "${before}" ]] || fail "a refused change must not touch the config: $(cfg)"
 tail -n 1 "${AUDIT}" | grep -q '"action":"refused"' || fail "the refusal should be audited: $(tail -n 1 "${AUDIT}")"
 tail -n 1 "${AUDIT}" | grep -q '"target":"shell_tools"' || fail "the refusal should name shell tools: $(tail -n 1 "${AUDIT}")"
@@ -76,6 +76,7 @@ curl -sf -X POST "${H[@]}" --data '{"enabled":true,"confirm":"enable advanced se
 for body in '{"mode":"on"}' '{}' '{"mode":"server","extra":1}' '{"mode":["server"]}'; do
   code="$(put "${body}")"
   [[ "${code}" == "400" ]] || fail "body ${body}: expected 400, got ${code}"
+  tail -n 1 "${AUDIT}" | grep -q '"reason":"invalid"' || fail "a refused body should be audited: $(tail -n 1 "${AUDIT}")"
 done
 echo "ok: only { mode: off | sandbox | server } is accepted"
 
@@ -141,5 +142,18 @@ if (!c.detail.includes("Shell tools in the Console") || !c.detail.includes(Strin
 console.log("ok: doctor warns on carry-over and says how to restore");'
 [[ "$(cfg)" == '{"sandbox":null,"gateway":"unset","terminal":["read","bash"]}' ]] || fail "the doctor and GET must not change the config: $(cfg)"
 echo "ok: carry-over left as it is"
+stop_gateway
+
+# 10. The sandbox on with an empty list gives the Admin no tools: it reads as off, not custom.
+python3 - "${CONFIG}" <<'PY'
+import json, sys, pathlib
+p = pathlib.Path(sys.argv[1]); c = json.loads(p.read_text())
+c["sandbox"] = {"enabled": True}
+c["routing"]["pi"] = {"gatewayBuiltinTools": []}
+p.write_text(json.dumps(c, indent=2))
+PY
+start_gateway
+[[ "$(get | field mode)" == "off" ]] || fail "sandbox on with no tools should read off: $(get)"
+echo "ok: sandbox on with no tools reads off"
 stop_gateway
 echo "== Shell tools smoke test passed =="

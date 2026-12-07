@@ -22,11 +22,11 @@ The Admin chooses where the agent's shell and file tools run, with one setting o
 |---|---|---|
 | **Off** | No shell or file tools in the Console or on channels. | `sandbox.enabled` false, `routing.pi.gatewayBuiltinTools` `[]` |
 | **In the sandbox** (recommended) | `bash`, `read`, `write` and `edit` in the sandbox container. To let it reach a website, approve the domain on the Approvals page. Only on the Docker stack, which includes the sandbox. | `sandbox.enabled` true, `routing.pi.gatewayBuiltinTools` removed |
-| **On the server** (unsandboxed) | The same four tools, run on the gateway as the gateway user, with the server's files, network and stored secrets within reach. A message from a channel can reach them too. | `sandbox.enabled` false, `routing.pi.gatewayBuiltinTools` all four |
+| **On the server** (unsandboxed) | The same four tools, run on the gateway as the gateway user, with the server's files, network and stored secrets within reach. A channel's `toolSenders` get them too, and a message from a channel can reach them. | `sandbox.enabled` false, `routing.pi.gatewayBuiltinTools` all four |
 
 The change applies from the next message; no restart is needed. A config set by hand to a partial list (for example `["bash"]`) shows as **Custom** until the Admin picks one of the three. The terminal chat's own setting, `routing.pi.builtinTools`, isn't changed.
 
-Shell tools are for the Admin's chats only for now. A User of the Console gets none; shell tools for each User, each with a sandbox of its own, are part of the multi-user design.
+In the sandbox, shell tools are for the Admin's chats only. On the server, a chat-app channel's `toolSenders` (if any are set) get them too. A User of the Console gets none in any setting; shell tools for each User, each with a sandbox of its own, are part of the multi-user design.
 
 **After updating from 0.1.x or 0.2.x.** Before 0.3, `routing.pi.builtinTools` also gave the Console its shell tools. Since 0.3 it covers the terminal chat only, and the Console reads `routing.pi.gatewayBuiltinTools`. An install that only ever set `builtinTools` has no shell tools in the Console after the update. `mindstone doctor` warns about it (`piSession.localBuiltinTools`) and says how to turn them back on: pick a Shell tools setting in the Console, or set `routing.pi.gatewayBuiltinTools`. Nothing is turned back on automatically.
 
@@ -34,7 +34,7 @@ Shell tools are for the Admin's chats only for now. A User of the Console gets n
 
 - **The Admin's turns through the gateway** get the sandbox: the Console as a signed-in Admin, WebChat, the OpenAI-compatible API, and the Admin's turns on channels.
 - **The tools** are the names in `routing.pi.gatewayBuiltinTools`, or all four (`read`, `bash`, `edit`, `write`) when that setting is unset. Set it to `["bash"]`, for example, to offer only the shell, or to `[]` for none.
-- **Every other gateway turn** gets no built-in tools while the sandbox is on: other senders, a channel's `toolSenders` and App Engine runs. The sandbox's folders belong to the owner.
+- **Every other gateway turn** gets no built-in tools while the sandbox is on: other senders, a channel's `toolSenders` and App Engine runs. The sandbox's folders belong to the Admin.
 - **The terminal chat** (`mindstone chat`, the TUI) is not affected. It keeps `routing.pi.builtinTools`, which runs on the machine it runs on.
 
 ## What the sandbox can and can't reach
