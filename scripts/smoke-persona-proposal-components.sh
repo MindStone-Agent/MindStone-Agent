@@ -441,7 +441,8 @@ node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 PERSONA_CARD="$(card p2 persona_create)"; SKILL_CARD="$(card p2 skill_install)"; WF_CARD="$(card p2 workflow_create)"; KB_CARD="$(card p2 persona_kb_create)"
 # The owner's turn was told this install's ids (#160).
 node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/owner.prompt"
-grep -qF "installed skills: alpha-skill; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
+# qa is installed by default (#360), so it is listed with the sentinel skill.
+grep -qF "installed skills: alpha-skill, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
 echo "cards ok"
 # The CLI shows everything each card holds before it is approved (#125 review).
 shows() { # shows <card> <text>...

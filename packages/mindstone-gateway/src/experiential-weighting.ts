@@ -150,7 +150,7 @@ export function memoryFeedbackToolForTurn(turn: AgentSaveTurn, deps: {
   return [{
     name: MEMORY_FEEDBACK_TOOL_NAME,
     label: "Memory feedback",
-    description: "Record that a memory in front of you this turn changed your answer or action (helped), or stopped you doing a specific wrong thing (prevented). It raises how strongly that memory is recalled later. Never ask the owner whether a memory helped.",
+    description: "Record that a memory in front of you this turn changed your answer or action (helped), or stopped you doing a specific wrong thing (prevented). It raises how strongly that memory is recalled later. Only when the memory changed what you did: a memory you only recalled, mentioned or restated doesn't count, and being relevant isn't enough. Never ask the owner whether a memory helped, and never call it just because the owner said thanks.",
     promptSnippet: "Record that a memory changed your answer (helped) or stopped a specific mistake (prevented)",
     parameters: FEEDBACK_PARAMETERS,
     execute: async (toolCallId, params) => {

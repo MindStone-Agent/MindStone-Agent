@@ -465,7 +465,7 @@ if (isAdvancedChange("memory.experientialWeighting.agentFeedback", { memory: { e
   const results = [parentKey, `${parentKey}:mindstone-delegate:c1-research`, `${parentKey}:mindstone-delegate:c2-draft`].map((sessionKey) => countMemoryRead({ config: undefined, sessionKey, callerKey: KEY_A, documentId: ids[0], paths }));
   if (results.join() !== "counted,capped,capped" || (readExperientialFields(r(ids[0]), { paths }).hits ?? 0) !== hitsBefore + 1) bad.push("U9 a parent and its delegated children should make one bump: " + results);
   const statement = toolsStatement(["memory_feedback", "mindstone_memory_read"]);
-  if (!statement.includes("- memory_feedback: with prevented only when you can name the specific wrong thing") || !statement.includes("Never ask the user whether a memory helped") || !statement.includes("A memory you only mentioned or restated doesn't count; it must have changed what you did.")) bad.push("U9 the when-to-use line");
+  if (!statement.includes("- memory_feedback: prevented only when you can name the wrong thing you would have done") || !statement.includes("Never ask the user; never call it for a thanks.") || !statement.includes("not when just mentioned")) bad.push("U9 the when-to-use line");
 }
 
 // U10. The weight log.
@@ -650,7 +650,7 @@ const PLAIN = "memory:memory/ew-a-plain.md";
 
 // G1. Default on, the owner's Console turn only.
 const g1 = await chat("What is the marina slip number?");
-if (!g1.tools.includes("memory_feedback") || !g1.system.includes("- memory_feedback: with prevented only when you can name the specific wrong thing")) bad.push("G1 an admin's turn should get memory_feedback and its line: " + JSON.stringify(g1.tools));
+if (!g1.tools.includes("memory_feedback") || !g1.system.includes("- memory_feedback: prevented only when you can name the wrong thing you would have done")) bad.push("G1 an admin's turn should get memory_feedback and its line: " + JSON.stringify(g1.tools));
 const g1u = await chat("What is the marina slip number?", { user: "user-d", role: "user" });
 if (g1u.tools.includes("memory_feedback")) bad.push("G1 a non-admin's turn should not get memory_feedback");
 const r1 = rankOf(g1.conv, TARGET);
