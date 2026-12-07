@@ -15,8 +15,9 @@
  *   list points at skills that aren't installed would leave the agent with none of them. Seeding installs each listed
  *   skill (built-ins only: a seeded persona can't bring a skill of its own) that isn't installed already, unless the
  *   admin uninstalled it before (the audit log says so, or it is a default skill seeded once and gone since); the
- *   persona is then added without that skill on its list. A folder already in the skills folder under a listed id is
- *   left as it is. If one wouldn't fit in the skills prompt budget, or a listed skill isn't a built-in,
+ *   persona is then added without that skill on its list (unless every skill it lists was removed: an empty list
+ *   would mean every skill, so it keeps its list, naming skills that aren't installed). A folder already in the skills
+ *   folder under a listed id is left as it is, and the persona lists it all the same. If one wouldn't fit in the skills prompt budget, or a listed skill isn't a built-in,
  *   the persona isn't seeded this time and isn't remembered, so a later start tries again.
  *
  * The built-in personas are found by listing the assets folder, so adding a persona is adding a folder there.
@@ -127,7 +128,8 @@ export function seedDefaultMindStonePersonas(personasDir: string, options: SeedD
     );
     // Anything already in the skills folder under the id (an installed skill, or a folder an admin made) is left as it is.
     const toInstall = wanted.filter((entry) => !existsSync(join(options.skillsDir, entry.skillId)) && !removed.has(entry.skillId));
-    // Never at the cost of a skill already installed: all of them go in only if every installed skill still fits.
+    // Never at the cost of a skill already installed, in the form measured (the gateway's turns'): all of them go in
+    // only if every installed skill still fits. Another form (mindstone chat's full text) can still overflow.
     if (toInstall.length > 0) {
       const current = buildMindStoneSkillsPrompt(options.skillsDir, { loadOnDemand: options.loadOnDemand === true });
       const added = toInstall.reduce((sum, entry) => {

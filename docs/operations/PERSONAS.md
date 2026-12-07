@@ -22,18 +22,22 @@ system's):
 - **With its skills.** A persona's skills.json limits the turn to those skills while it's active, so adding one also
   installs the built-in skills it lists. It installs only built-ins, and only those not already installed and not
   removed by an admin before: the audit log records the uninstall, or it's a default skill like `qa` seeded once and
-  gone since. A removed skill is left off the added persona's list, and a folder already in the skills folder under
-  a listed id is left as it is. If the skills wouldn't fit in the skills prompt budget, the persona waits for a later
-  start. The budget is measured in the form the install's gateway turns use (on a fresh install, before setup, the
-  form `skills.loadOnDemand` asks for, since guided setup turns on skills on demand).
+  gone since. A removed skill is left off the added persona's list (unless every skill it lists was removed: an empty
+  list would mean every skill, so it keeps its list). A folder already in the skills folder under a listed id is left
+  as it is. A persona naming a skill that isn't installed gets that skill reported missing while it's active, and the
+  gateway refuses an edit that keeps it on the list until it's installed or taken off. If the skills wouldn't fit in the skills prompt budget, the persona waits for a later
+  start. The budget is measured in the form the install's gateway turns use; on a fresh install, before setup, in the
+  form `skills.loadOnDemand` asks for (guided setup's model providers turn on skills on demand; the terminal wizard's
+  mock and skip choices don't).
 
 Adding a built-in persona is adding a folder there; its skills.json may list only built-in skills.
 
 **What this changes on every install.** The built-in personas' skills are installed, so with no persona active the
 owner's turns carry their catalog lines too (about 400 characters each), as does any persona without a skills.json
 (no list means every skill). With skills on demand, the gateway's default, that's one line per skill; `mindstone chat`
-and routes without skills on demand put each skill's full text in the prompt, and past the 24,000-character budget
-some are listed by name only. An admin can uninstall any of them, and it stays uninstalled.
+and routes without skills on demand (mock, and an install still on the placeholder route) put each skill's full text
+in the prompt, and past the 24,000-character budget some are listed by name only: on a fresh install that's `qa`, and
+`mindstone doctor` and the Skills page say so. An admin can uninstall any of them, and it stays uninstalled.
 
 | Persona | Id | Skills |
 | --- | --- | --- |
