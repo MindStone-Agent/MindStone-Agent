@@ -8631,7 +8631,10 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
         skillsDir: skillsDirFromConfig(loaded.config, paths),
         referencedPersonaIds: referencedPersonaIds(loaded.config, paths),
         uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
-        loadOnDemand: skillsLoadOnDemand(loaded.config),
+        // Measured in the form the setting asks for (skills on demand unless skills.loadOnDemand is false), not the
+        // route's form now: on a fresh install this runs before setup, while the route is still the placeholder, and
+        // the full form would leave a persona out until some later restart.
+        loadOnDemand: loaded.config?.skills?.loadOnDemand !== false,
       });
       for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona" });
       for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "persona_created", persona: id, reason: "default_persona" });

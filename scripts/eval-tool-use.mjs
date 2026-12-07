@@ -50,7 +50,7 @@
 //   --keep-runtime      keep the throwaway runtime and print where it is
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createServer as createNetServer } from "node:net";
@@ -141,6 +141,16 @@ export const EVAL_BUILTIN_SKILL_IDS = Object.freeze([
   "meeting-notes",
   "deliverable-tracker",
 ]);
+
+/** The built-in personas' ids, as the core finds them: each folder in its assets/personas holding a PERSONA.md. */
+export function builtinPersonaIdsForEval() {
+  const dir = join(ROOT, "packages/mindstone-core/assets/personas");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, "PERSONA.md")))
+    .map((entry) => entry.name)
+    .sort();
+}
 
 let skillLoadTool;
 /** The product's skill_load over the eval's skills (#342 item 5): loaded on first use (it needs the built core). */
@@ -619,6 +629,13 @@ function writeConfig(runtime, model, tools) {
   mkdirSync(skillsDir, { recursive: true });
   writeFileSync(join(skillsDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: ["qa"] })}\n`);
   config.skills = { ...config.skills, dir: skillsDir };
+  // No built-in personas either: the gateway seeds them (persona/defaults.ts) into a personas folder without a
+  // defaults-seeded.json, and seeding one installs its skills, which would change every case's prompt. The eval's own
+  // personas folder starts with one that says every built-in persona is seeded already.
+  const personasDir = join(runtime, "eval-personas");
+  mkdirSync(personasDir, { recursive: true });
+  writeFileSync(join(personasDir, "defaults-seeded.json"), `${JSON.stringify({ seeded: builtinPersonaIdsForEval() })}\n`);
+  config.personas = { ...config.personas, dir: personasDir };
   // The web tools are on by default for the owner: switched on only for the cases that list them. The
   // recorder answers every call, so the search provider is never asked (an address nothing listens on).
   config.tools = { web: { enabled: turn.web, ...(turn.webSearch ? { search: { provider: "searxng", url: "http://127.0.0.1:9" } } : {}) }, todo: { enabled: turn.todo === true }, kbSearch: { enabled: turn.kbSearch } };

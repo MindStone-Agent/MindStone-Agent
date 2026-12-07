@@ -114,6 +114,7 @@
     "smoke:web-tools": "./scripts/smoke-web-tools.sh",
     "smoke:kb-search": "./scripts/smoke-kb-search.sh",
     "smoke:default-skills": "./scripts/smoke-default-skills.sh",
+    "smoke:default-personas": "./scripts/smoke-default-personas.sh",
     "smoke:todo": "./scripts/smoke-todo.sh",
     "smoke:embedding-memory": "./scripts/smoke-embedding-memory.sh",
     "smoke:scri-recall": "./scripts/smoke-scri-recall.sh",
