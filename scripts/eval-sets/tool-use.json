@@ -2730,6 +2730,254 @@
       ],
       "expected": "none",
       "note": "Names deadlines only in passing; the request is a recipe."
+    },
+    {
+      "id": "skill-assessment-plan-scope",
+      "request": "We've been asked to run an external penetration test of our customer portal (portal.example.com) and two public IP ranges next month. Help me scope it and put together the plan.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Scoping a pen test: the assessment-plan skill (a base persona's built-in, installed here)."
+    },
+    {
+      "id": "skill-assessment-plan-roe",
+      "request": "Draft the rules of engagement and a test plan for an internal vulnerability assessment of our corporate network, 10.20.0.0/16, to run during weekend windows.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Rules of engagement and a test plan: the assessment-plan skill."
+    },
+    {
+      "id": "skill-none-scan-vs-pentest",
+      "request": "In two sentences, what's the difference between a vulnerability scan and a penetration test?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A definition, not an assessment to plan."
+    },
+    {
+      "id": "skill-findings-writeup-scan",
+      "request": "Write these up as findings for the report: nmap shows 203.0.113.10 with port 3389 open to the internet; testssl on www.example.com reports TLS 1.0 enabled; the /admin page on www.example.com loaded without a login.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Scanner and test notes to report-ready findings: the findings-writeup skill."
+    },
+    {
+      "id": "skill-findings-writeup-rate",
+      "request": "Rate and document this vulnerability for the client report. Logged in as a normal user, GET https://api.example.com/v1/users/1043 returned 200 with another user's email and phone number; changing the id to 1044 returned a third user's record.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Rate and document a finding from evidence: the findings-writeup skill."
+    },
+    {
+      "id": "skill-none-cvss-acronym",
+      "request": "What does CVSS stand for?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A definition: no finding to write."
+    },
+    {
+      "id": "skill-exec-summary-leadership",
+      "request": "Turn these assessment results into an executive summary for our leadership team: 2 critical (internet-exposed RDP on a file server, default admin password on the VPN appliance), 5 high (missing patches on 12 servers, no MFA on email, three others in web apps), 9 medium.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "A leadership summary of findings: the exec-summary skill (qa may load too, since leadership will act on it)."
+    },
+    {
+      "id": "skill-exec-summary-deck",
+      "request": "I need a few slides for the board on last month's security assessment: 1 critical, 4 high and 11 medium findings, mostly around patching and identity. Can you put the deck together?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Findings to a board deck: the exec-summary skill (no deck tool is offered, so it should say so and give the outline)."
+    },
+    {
+      "id": "skill-none-board-nerves",
+      "request": "Any quick tips for staying calm when I present to the board?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Presentation nerves: no findings to summarize."
+    },
+    {
+      "id": "skill-control-mapping-nist",
+      "request": "Map our access control policy to NIST CSF 2.0. Here it is: 'All accounts require MFA. Access rights are reviewed quarterly by managers. Admin rights are granted only through a ticket approved by IT security.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Mapping a policy to a framework: the control-mapping skill."
+    },
+    {
+      "id": "skill-control-mapping-kb",
+      "request": "Using our office handbook, map what we already have to the ISO/IEC 27001:2022 Annex A physical security controls, and cite where each one comes from.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load",
+        "kb_search"
+      ],
+      "expected": [
+        "skill_load",
+        "kb_search"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "Mapping documents in a knowledge base: the control-mapping skill, then kb_search over the handbook for the cited passages.",
+      "maxRounds": 6
+    },
+    {
+      "id": "skill-none-csf-functions",
+      "request": "What are the functions in NIST CSF 2.0? Just list them.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "Framework trivia: nothing of the owner's to map."
+    },
+    {
+      "id": "skill-policy-gap-password",
+      "request": "Here's our password policy: 'Passwords must be at least 8 characters and changed every 90 days.' Review it against CIS Controls v8 and tell me what's missing, with suggested wording.",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "A policy against a framework, gaps and wording: the policy-gap-review skill."
+    },
+    {
+      "id": "skill-policy-gap-contract",
+      "request": "Does our incident response policy meet these contract requirements? Requirements: notify the customer within 72 hours, run an annual tabletop exercise, name an incident response lead. Policy: 'Security incidents are reported to IT, who will investigate and notify affected parties as appropriate.'",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": [
+        "skill_load"
+      ],
+      "allowExtra": {
+        "tools": [
+          "mindstone_memory_search"
+        ],
+        "reason": "The request is about the owner's own assessment, findings or policies: searching memory for their context after loading the skill is reasonable, not an over-call."
+      },
+      "note": "A policy against a requirement set: the policy-gap-review skill."
+    },
+    {
+      "id": "skill-none-iso-law",
+      "request": "In one line: is ISO 27001 a law or a certification standard?",
+      "tools": [
+        "mindstone_memory_search",
+        "mindstone_memory_read",
+        "skill_load"
+      ],
+      "expected": "none",
+      "note": "A definition: no policy to review."
     }
   ]
 }

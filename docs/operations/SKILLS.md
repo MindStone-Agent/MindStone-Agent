@@ -8,7 +8,7 @@ template the artifact schema generalizes.
 
 ## Built-in skills
 
-Ten skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
+Fifteen skills ship with MindStone. **`qa` is installed by default** (#342 item 4); see
 "Default skills" below. The built-in personas' skills are installed with the persona the first time the gateway
 adds it (docs/operations/PERSONAS.md, "Built-in personas"). Any other built-in
 is in the agent's prompt only after an admin makes a draft from it and installs it
@@ -28,6 +28,11 @@ from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 | `calendar-help` | Personal Assistant: proposes Google Calendar events to create or change (applied after approval) and plans from an agenda the owner gives. | about 2,900 characters | about 390 characters |
 | `meeting-notes` | Personal Assistant: notes (summary, decisions, action items with owners and dates, open questions) from a transcript or notes the owner gives. | about 2,100 characters | about 440 characters |
 | `deliverable-tracker` | Personal Assistant: saves the deliverables the owner asks to track, lists them back from memory, and plans one with `todo`. | about 2,300 characters | about 420 characters |
+| `assessment-plan` | Scopes a security assessment as a plan: assets, methods, rules of engagement, authorization, deliverables. Suggested by the Security Assessment Analyst base persona. | about 3,300 characters | about 460 characters |
+| `findings-writeup` | Security findings from the evidence given: evidence, severity with a CVSS-style rationale (no numeric score without every input), impact, remediation. Security Assessment Analyst. | about 3,500 characters | about 450 characters |
+| `exec-summary` | A leadership summary of findings, risk themes and prioritized next steps, with a deck outline; calls the decks service's `build_deck` when the turn offers it, and says so when it doesn't. Security Assessment Analyst. | about 2,700 characters | about 450 characters |
+| `control-mapping` | Maps the organization's documents and controls to NIST CSF 2.0, ISO/IEC 27001:2022 or CIS Controls v8, using `kb_search` when offered and citing the passage behind each mapping; control ids and short titles only, no framework text. GRC / Compliance Analyst. | about 3,100 characters | about 470 characters |
+| `policy-gap-review` | Compares a policy with a framework or requirement set: each gap with the policy's own words and recommended language. GRC / Compliance Analyst. | about 2,600 characters | about 410 characters |
 
 With skills on demand (the default on the gateway, see "How skills reach the
 prompt"), the prompt carries the catalog line and the agent loads the full
@@ -64,7 +69,7 @@ request that matches a skill expects `skill_load` with that skill's id (the
 case's `skillId`), and one that names the subject only in passing, or asks a
 definition, expects no tool.
 
-Every built-in's id is reserved: `qa`, `integration-builder` and the eight above. A custom skill already
+Every built-in's id is reserved: `qa`, `integration-builder` and the thirteen above. A custom skill already
 installed under one of them stays as it is and shadows the built-in;
 `skill build --from-builtin` then needs `--force`. A persona proposal can't
 bring a new skill under a built-in's id.

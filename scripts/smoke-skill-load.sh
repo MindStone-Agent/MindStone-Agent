@@ -271,6 +271,77 @@ const run = async (tool, id) => (await tool.execute("t1", { id })).content[0].te
   const crowded = core.seedDefaultMindStoneSkills(fullCatalog, { loadOnDemand: true });
   check("U8 seeding on demand skips qa when the catalog is over the budget", JSON.stringify(crowded.skipped) === '[{"id":"qa","reason":"over_budget"}]', JSON.stringify(crowded));
 }
+// U9. The analyst base personas and their built-in skills.
+{
+  const ANALYSTS = { security_assessment_analyst: ["assessment-plan", "findings-writeup", "exec-summary"], grc_compliance_analyst: ["control-mapping", "policy-gap-review"] };
+  const builtins = core.builtinMindStoneSkills();
+  const builtinOf = (id) => builtins.find((s) => s.artifact.id === id);
+  for (const [pid, ids] of Object.entries(ANALYSTS)) {
+    const p = core.getBuiltInMindStoneProfile(pid);
+    check(`U9 persona ${pid} exists`, Boolean(p && core.isBuiltInMindStoneProfileId(pid) && p.label && p.shortLabel && p.description && p.purposeSeed && p.interactionBias.length && p.memoryPriorities.length), JSON.stringify(p));
+    check(`U9 persona ${pid} suggests its skills by id`, JSON.stringify(p?.suggestedSkills) === JSON.stringify(ids), JSON.stringify(p?.suggestedSkills));
+    for (const id of ids) {
+      const b = builtinOf(id);
+      check(`U9 ${id} is a built-in with its text`, Boolean(b && b.artifact.origin === "builtin" && b.artifact.version && b.artifact.whenToUse.length && (b.skillMarkdown ?? "").length > 1000), JSON.stringify(b?.artifact));
+      check(`U9 ${id} text is plain ASCII under 6,000 characters`, /^[\x09\x0a\x20-\x7e]*$/.test(b?.skillMarkdown ?? "xé") && (b?.skillMarkdown ?? "").length <= 6000);
+    }
+  }
+  const sec = core.getBuiltInMindStoneProfile("security_assessment_analyst")?.boundaries.join(" | ") ?? "";
+  const grc = core.getBuiltInMindStoneProfile("grc_compliance_analyst")?.boundaries.join(" | ") ?? "";
+  check("U9 security boundary: authorized testing only", /only plan or support testing the owner is authorized to perform/.test(sec), sec);
+  check("U9 security boundary: no harmful operational guidance", /do not provide harmful operational guidance/.test(sec), sec);
+  check("U9 GRC boundary: not legal advice", grc.includes("not legal advice"), grc);
+  check("U9 GRC boundary: not a certification or audit opinion", grc.includes("not a certification or audit opinion"), grc);
+  // What each skill must say (the rules the personas promise).
+  const md = (id) => builtinOf(id)?.skillMarkdown ?? "";
+  check("U9 findings-writeup: no score without inputs", md("findings-writeup").includes("CVSS: not scored (missing: <metrics>)") && md("findings-writeup").includes("Verify before you assert"));
+  check("U9 exec-summary: says when the decks tool is missing", md("exec-summary").includes("the decks tool is not installed") && md("exec-summary").includes("build_deck"));
+  check("U9 control-mapping: kb_search and a citation for every mapping", md("control-mapping").includes("kb_search") && md("control-mapping").includes("A mapping without a cited passage is a gap"));
+  check("U9 control-mapping and policy-gap-review: no framework text", md("control-mapping").includes("Do not reproduce control text") && md("policy-gap-review").includes("do not reproduce framework text"));
+  check("U9 assessment-plan: authorization first", md("assessment-plan").includes("## Authorization first"));
+  // Not defaults: a fresh install seeds only qa, and none of them loads until an admin installs it.
+  check("U9 the defaults are only qa", JSON.stringify(core.DEFAULT_SKILL_IDS) === '["qa"]', JSON.stringify(core.DEFAULT_SKILL_IDS));
+  const dir = freshDir();
+  const seeded = core.seedDefaultMindStoneSkills(dir, { loadOnDemand: true });
+  check("U9 a fresh install seeds only qa", JSON.stringify(seeded.installed) === '["qa"]', JSON.stringify(seeded));
+  const all = Object.values(ANALYSTS).flat();
+  for (const id of all) {
+    const before = core.loadMindStoneSkillForTurn(dir, id);
+    check(`U9 ${id} is not loadable before it is installed`, !before.ok && before.reason === "not_loadable", JSON.stringify(before));
+  }
+  // Installed the way an admin does it (a draft from the built-in, then install): each loads with its own text.
+  for (const id of all) {
+    const draft = core.buildMindStoneSkillDraft({ skillsDir: dir, fromBuiltin: id });
+    const installed = draft.ok ? core.installMindStoneSkill(dir, id) : draft;
+    check(`U9 ${id} installs from the built-in`, installed.ok === true, JSON.stringify(installed));
+  }
+  const catalog = core.buildMindStoneSkillsPrompt(dir, { loadOnDemand: true }).promptText;
+  const tool = core.createSkillLoadTool({ skillsDir: dir });
+  for (const id of all) {
+    check(`U9 ${id} has a catalog line`, catalog.includes(`- ${id} (${builtinOf(id)?.artifact.label}): `), catalog.slice(0, 400));
+    const text = await run(tool, id);
+    const heading = md(id).split("\n")[0];
+    check(`U9 ${id} loads with skill_load`, text.startsWith(`The skill "${id}", loaded.`) && text.includes(`<skill id="${id}">`) && text.includes(heading), text.slice(0, 300));
+  }
+  // The persona overlays shipped in packages/mindstone-core/assets/personas: each loads as a persona, with its
+  // boundaries in safety.md, and its skills.json is the base persona's skills plus qa, every one a built-in.
+  const assets = path.resolve("packages/mindstone-core/assets/personas");
+  for (const [folder, pid, safety] of [["security-assessment-analyst", "security_assessment_analyst", /authorized to perform[\s\S]*No harmful operational guidance/], ["grc-compliance-analyst", "grc_compliance_analyst", /Not legal advice[\s\S]*Not a certification or audit opinion/]]) {
+    const loaded = core.loadMindStonePersona(assets, folder);
+    check(`U9 overlay ${folder} loads`, loaded.ok && Boolean(loaded.persona.name && loaded.persona.description && loaded.persona.personaMarkdown.trim()), JSON.stringify(loaded));
+    if (!loaded.ok) continue;
+    check(`U9 overlay ${folder} lists its skills`, JSON.stringify(loaded.persona.skills) === JSON.stringify([...ANALYSTS[pid], "qa"]), JSON.stringify(loaded.persona.skills));
+    check(`U9 overlay ${folder} lists only built-ins`, loaded.persona.skills.every((id) => builtinOf(id)), JSON.stringify(loaded.persona.skills));
+    check(`U9 overlay ${folder} has its boundaries`, safety.test(loaded.persona.safetyMarkdown ?? ""), loaded.persona.safetyMarkdown ?? "(no safety.md)");
+    // With its skills installed (above), the overlay's list loads each of them and nothing else.
+    const listTool = core.createSkillLoadTool({ skillsDir: dir, only: loaded.persona.skills });
+    for (const id of ANALYSTS[pid]) check(`U9 overlay ${folder} loads ${id}`, (await run(listTool, id)).startsWith(`The skill "${id}", loaded.`));
+  }
+  // A persona's list narrows the turn: the GRC list doesn't load a security skill.
+  const grcTool = core.createSkillLoadTool({ skillsDir: dir, only: ANALYSTS.grc_compliance_analyst });
+  check("U9 the GRC list loads its own skill", (await run(grcTool, "control-mapping")).startsWith('The skill "control-mapping", loaded.'));
+  check("U9 the GRC list refuses a security skill", (await run(grcTool, "findings-writeup")).startsWith("Not loaded:"));
+}
 if (bad.length) { console.error(bad.map((b) => `FAIL ${b}`).join("\n")); process.exit(1); }
 console.log("units ok");
 JS

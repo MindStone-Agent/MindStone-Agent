@@ -43,6 +43,8 @@ in the prompt, and past the 24,000-character budget some are listed by name only
 | --- | --- | --- |
 | Business Development Specialist | `business-development` | `market-research`, `proposal-writer`, `deck-review`, `deck-builder`, `qa` |
 | Personal Assistant | `personal-assistant` | `email-triage`, `calendar-help`, `meeting-notes`, `deliverable-tracker`, `deck-builder` |
+| Security Assessment Analyst | `security-assessment-analyst` | `assessment-plan`, `findings-writeup`, `exec-summary`, `qa` |
+| GRC / Compliance Analyst | `grc-compliance-analyst` | `control-mapping`, `policy-gap-review`, `qa` |
 
 **Business Development Specialist:** market research and customer briefs with every claim cited to a page read,
 proposals and scopes of work with marked blanks instead of invented figures, sales deck review and outlines, and

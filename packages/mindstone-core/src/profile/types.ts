@@ -5,6 +5,8 @@ export type BuiltInMindStoneProfileId =
   | "research_analyst"
   | "project_strategist"
   | "cybersecurity_specialist"
+  | "security_assessment_analyst"
+  | "grc_compliance_analyst"
   | "business_advisor"
   | "therapist_reflective_support"
   | "life_coach"

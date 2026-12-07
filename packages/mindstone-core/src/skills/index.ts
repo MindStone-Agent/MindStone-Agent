@@ -3,6 +3,8 @@ export * from "./integration-builder.js";
 export * from "./qa.js";
 export * from "./business-development.js";
 export * from "./personal-assistant.js";
+export * from "./security-assessment.js";
+export * from "./grc-compliance.js";
 export * from "./artifacts.js";
 export * from "./defaults.js";
 export * from "./prompt.js";

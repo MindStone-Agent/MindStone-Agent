@@ -6,6 +6,8 @@ import { INTEGRATION_BUILDER_SKILL, formatIntegrationBuilderSkillMarkdown } from
 import { QA_SKILL, QA_SKILL_VERSION, formatQaSkillMarkdown } from "./qa.js";
 import { BUSINESS_DEVELOPMENT_SKILLS, BUSINESS_DEVELOPMENT_SKILL_VERSION } from "./business-development.js";
 import { PERSONAL_ASSISTANT_SKILLS, PERSONAL_ASSISTANT_SKILL_VERSION } from "./personal-assistant.js";
+import { SECURITY_ASSESSMENT_SKILLS, SECURITY_ASSESSMENT_SKILLS_VERSION, securityAssessmentSkillMarkdown } from "./security-assessment.js";
+import { GRC_COMPLIANCE_SKILLS, GRC_COMPLIANCE_SKILLS_VERSION, grcComplianceSkillMarkdown } from "./grc-compliance.js";
 import type { MindStoneSkillDefinition } from "./types.js";
 import { forgetDisabledMindStoneSkill, readDisabledMindStoneSkills } from "./disabled.js";
 
@@ -73,7 +75,8 @@ export function builtinMindStoneSkills(): MindStoneSkill[] {
       source: "builtin",
       skillMarkdown: formatQaSkillMarkdown(),
     },
-    // The Business Development Specialist's and the Personal Assistant's skills: built-ins to install, never seeded.
+    // The built-in personas' skills (Business Development Specialist, Personal Assistant, Security Assessment Analyst,
+    // GRC / Compliance Analyst): installed with their persona when the gateway adds it (persona/defaults.ts).
     ...BUSINESS_DEVELOPMENT_SKILLS.map(({ definition, markdown }) => ({
       artifact: { ...definition, version: BUSINESS_DEVELOPMENT_SKILL_VERSION, origin: "builtin" as const },
       source: "builtin" as const,
@@ -83,6 +86,16 @@ export function builtinMindStoneSkills(): MindStoneSkill[] {
       artifact: { ...definition, version: PERSONAL_ASSISTANT_SKILL_VERSION, origin: "builtin" as const },
       source: "builtin" as const,
       skillMarkdown: markdown,
+    })),
+    ...SECURITY_ASSESSMENT_SKILLS.map((skill): MindStoneSkill => ({
+      artifact: { ...skill, version: SECURITY_ASSESSMENT_SKILLS_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: securityAssessmentSkillMarkdown(skill.id),
+    })),
+    ...GRC_COMPLIANCE_SKILLS.map((skill): MindStoneSkill => ({
+      artifact: { ...skill, version: GRC_COMPLIANCE_SKILLS_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: grcComplianceSkillMarkdown(skill.id),
     })),
   ];
 }
