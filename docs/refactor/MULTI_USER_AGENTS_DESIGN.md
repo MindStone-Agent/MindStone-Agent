@@ -1171,25 +1171,26 @@ and records the refs, install mode and each journey's result.
 `journey.spec.ts`, numbered as added (`README.md:148-177`), with optional ones behind
 `UAT_EXPECT_*` flags (`README.md:39-45`).
 - Each issue adds its own J row behind its own flag.
-- J15 onward run on the stack install (`UAT_INSTALL=stack`, with the host agent). J1 to J14
-  keep running in both modes.
+- J15 is the shell tools journey (#401), already in the gate. The user journeys start at J16.
+- J16 onward run on the stack install (`UAT_INSTALL=stack`, with the host agent). J1 to J15
+  keep running in the modes they run in today.
 - User journeys use a second account made with `create-user`, as J14 U5 does (`README.md:176`).
 - Steps marked **(API probe)** call the gateway or Console routes directly rather than the UI, as
   J14 U6 does.
 
 | Journey | Flag | As | Steps and pass condition |
 |---|---|---|---|
-| J15 Browser access | `UAT_EXPECT_WEB_ACCESS` | Admin, on a second machine or VM | Turn on access with an uploaded test certificate; host checks pass. On a **second machine or VM** on the same network, open the access-check link and sign in. It passes, and the cookie is `Secure` after sign-in. Turn it off: loopback works. A bad certificate is refused before any change. A forced failed check rolls back. After `--with-ollama` and after an update through the host agent, the `web` profile is still set. |
-| J16 User agents | `UAT_EXPECT_MULTIUSER` | User | Create two agents; both appear in the picker. A fact told to agent 1 in chat 1 is recalled in chat 2 of agent 1, and not by agent 2. |
-| J17 No cross-User leakage | `UAT_EXPECT_MULTIUSER` | User, User 2, Admin | User 1's agent is told a marker fact. User 2's agent and the Admin's agent don't recall it; their memory search and learned list don't show it. **(API probe)** the Admin's memory, Documents, working-note and file routes don't return it. **(API probe)** User 2 naming User 1's agent id as the model is refused. |
-| J18 Admin permissions | `UAT_EXPECT_USER_POLICY` | Admin, then User | The Admin allows `web_fetch` for Users; the User's agent fetches a page. The Admin turns it off; on the next turn the tool is absent, and **(API probe)** a direct call is refused. The same for one MCP tool. Over `maxAgentsPerUser`, create is refused. With `canCreateAgents` off, the control is hidden, and **(API probe)** the route returns 403. |
-| J19 Private skill | `UAT_EXPECT_USER_SKILLS` | User | Build and install a skill, add it to agent 1; agent 1 uses it, and agent 2 (not chosen) and User 2's agents don't list it. The Admin's Skills page doesn't list it. |
-| J20 Share a skill | `UAT_EXPECT_USER_SKILLS` | User, Admin | Share; the Admin sees the full text and approves; it shows as shared. After availability to User 2, User 2's agent lists it. An author edit doesn't change the shared copy. |
-| J21 Persona request and toggle | `UAT_EXPECT_PERSONA_REQUESTS` | User, Admin | Request; the Admin builds it, marks it done, makes it available. Enabled on an agent, the reply's metadata names it. Disabled, it doesn't. Availability removed, it's off on the next turn. |
-| J22 Sign-in provider (Entra) | `UAT_EXPECT_SIGNIN_PROVIDER` | Provider User, provider Admin | Only where a test tenant exists. A Users-group member signs in as USER, an Admins-group member as ADMIN, a non-member is refused. Removed from Admins, the next sign-in is USER. A relinked local account signs in through the provider. |
-| J23 Sandbox per agent | `UAT_EXPECT_AGENT_SANDBOX` | Admin, User, User 2 | The Admin turns the sandbox on for User 1 only. User 1's agent writes a file. **(API probe)** User 1's other agent and User 2's agent (sandbox on for this step) can't list or read it. User 2 with the sandbox off gets no sandbox tools. A command over the memory limit is stopped. An egress approval for agent 1 doesn't open the domain for agent 2. Removing agent 1 removes its container and workspace. |
+| J16 Browser access | `UAT_EXPECT_WEB_ACCESS` | Admin, on a second machine or VM | Turn on access with an uploaded test certificate; host checks pass. On a **second machine or VM** on the same network, open the access-check link and sign in. It passes, and the cookie is `Secure` after sign-in. Turn it off: loopback works. A bad certificate is refused before any change. A forced failed check rolls back. After `--with-ollama` and after an update through the host agent, the `web` profile is still set. |
+| J17 User agents | `UAT_EXPECT_MULTIUSER` | User | Create two agents; both appear in the picker. A fact told to agent 1 in chat 1 is recalled in chat 2 of agent 1, and not by agent 2. |
+| J18 No cross-User leakage | `UAT_EXPECT_MULTIUSER` | User, User 2, Admin | User 1's agent is told a marker fact. User 2's agent and the Admin's agent don't recall it; their memory search and learned list don't show it. **(API probe)** the Admin's memory, Documents, working-note and file routes don't return it. **(API probe)** User 2 naming User 1's agent id as the model is refused. |
+| J19 Admin permissions | `UAT_EXPECT_USER_POLICY` | Admin, then User | The Admin allows `web_fetch` for Users; the User's agent fetches a page. The Admin turns it off; on the next turn the tool is absent, and **(API probe)** a direct call is refused. The same for one MCP tool. Over `maxAgentsPerUser`, create is refused. With `canCreateAgents` off, the control is hidden, and **(API probe)** the route returns 403. |
+| J20 Private skill | `UAT_EXPECT_USER_SKILLS` | User | Build and install a skill, add it to agent 1; agent 1 uses it, and agent 2 (not chosen) and User 2's agents don't list it. The Admin's Skills page doesn't list it. |
+| J21 Share a skill | `UAT_EXPECT_USER_SKILLS` | User, Admin | Share; the Admin sees the full text and approves; it shows as shared. After availability to User 2, User 2's agent lists it. An author edit doesn't change the shared copy. |
+| J22 Persona request and toggle | `UAT_EXPECT_PERSONA_REQUESTS` | User, Admin | Request; the Admin builds it, marks it done, makes it available. Enabled on an agent, the reply's metadata names it. Disabled, it doesn't. Availability removed, it's off on the next turn. |
+| J23 Sign-in provider (Entra) | `UAT_EXPECT_SIGNIN_PROVIDER` | Provider User, provider Admin | Only where a test tenant exists. A Users-group member signs in as USER, an Admins-group member as ADMIN, a non-member is refused. Removed from Admins, the next sign-in is USER. A relinked local account signs in through the provider. |
+| J24 Sandbox per agent | `UAT_EXPECT_AGENT_SANDBOX` | Admin, User, User 2 | The Admin turns the sandbox on for User 1 only. User 1's agent writes a file. **(API probe)** User 1's other agent and User 2's agent (sandbox on for this step) can't list or read it. User 2 with the sandbox off gets no sandbox tools. A command over the memory limit is stopped. An egress approval for agent 1 doesn't open the domain for agent 2. Removing agent 1 removes its container and workspace. |
 
-Each of J16 to J21 also runs as the Admin on the Admin's own agents.
+Each of J17 to J22 also runs as the Admin on the Admin's own agents.
 
 **Migration** is checked by a gateway smoke script on a fixture install (multi-user off: today's
 behaviour; on: the Admin agent recalls old memories, a User's past chats are in that User's agent
@@ -1459,10 +1460,10 @@ phase. Design: `docs/refactor/MULTI_USER_AGENTS_DESIGN.md`. Children: 1 (#389), 
 
 Done when:
 - Every go-live child is closed.
-- The team's UAT tester (not the author) has passed J15 to J21 on a fresh stack install, as a
+- The team's UAT tester (not the author) has passed J16 to J22 on a fresh stack install, as a
   User and as an Admin.
-- J22 is passed where a provider is configured.
-- J23 is passed if Users get the sandbox.
+- J23 is passed where a provider is configured.
+- J24 is passed if Users get the sandbox.
 
 ### 1. (#389) Browser access from the Console: HTTPS, public address and a sign-in check from another machine [go-live]
 
@@ -1491,7 +1492,7 @@ Done when:
 - The request's key file is gone after pickup and absent from the backup.
 - LibreChat's sign-in rate limits are confirmed in this fork, with the result written in
   `STACK_DEPLOYMENT.md`.
-- J15 passes, run by the team's UAT tester (not the author).
+- J16 passes, run by the team's UAT tester (not the author).
 - `STACK_DEPLOYMENT.md` §3 is rewritten.
 
 ### 2. (#393) Sign-in providers for the Console, behind one interface, with Entra ID first (optional)
@@ -1518,7 +1519,7 @@ Done when:
 - Each untested item in 6.4 has a written result.
 - Q11 and Q12 are implemented as decided.
 - With no provider set, sign-in is unchanged.
-- J22 passes, run by the team's UAT tester (not the author).
+- J23 passes, run by the team's UAT tester (not the author).
 
 ### 2b. (#390) Workload identity providers for model endpoints and integrations, Azure first
 
@@ -1561,7 +1562,7 @@ Done when:
 - With multi-user off, J1 to J14 pass unchanged, and the migration smoke passes.
 - The `/admin/logs` content check (T13) has a written result.
 - #71's persona-memory setting exists, with a CHANGELOG entry.
-- J16 and J17 pass, run by the team's UAT tester (not the author).
+- J17 and J18 pass, run by the team's UAT tester (not the author).
 - Closes #71.
 
 ### 3b. (#394) Signed forwarded identity from the Console [go-live]
@@ -1605,7 +1606,7 @@ Done when:
 - Availability at the per-agent level works.
 - A User agent never gets an Admin KB that isn't listed.
 - Policy writes are audited.
-- J18 passes, run by the team's UAT tester (not the author).
+- J19 passes, run by the team's UAT tester (not the author).
 - Closes #288.
 
 ### 4b. (#396) A sandbox per agent: isolated workspace, limits, scoped egress, Admin policy and cleanup
@@ -1633,7 +1634,7 @@ Done when:
 - The manager refuses any request outside its fixed type, and an id that fails `^ua-[a-z0-9]+$`.
 - Reconciliation removes an orphaned labelled container, network and volume.
 - `sandbox.maxRunning` is enforced.
-- J23 passes, run by the team's UAT tester (not the author).
+- J24 passes, run by the team's UAT tester (not the author).
 
 ### 5. (#397) User Skill Builder for private skills, and sharing a skill with Admin approval
 
@@ -1655,7 +1656,7 @@ Done when:
 - A share request's detail view returns the full text.
 - Approval installs exactly the frozen text (byte-compared).
 - An author's edit afterwards leaves the installed copy unchanged.
-- J19 and J20 pass, run by the team's UAT tester (not the author).
+- J20 and J21 pass, run by the team's UAT tester (not the author).
 
 ### 6. (#398) Persona requests to the Admin, and persona toggles per agent
 
@@ -1672,7 +1673,7 @@ Done when:
 - A request appears in the Admin's approvals list and can be marked done with a persona id.
 - Enabling a persona on an agent makes the next reply's metadata name it; disabling removes it.
 - Removing availability removes it from the next turn, shown by the reply metadata.
-- J21 passes, run by the team's UAT tester (not the author).
+- J22 passes, run by the team's UAT tester (not the author).
 
 ### 7. (#392) Renames: "owner" to "admin" where it means the Admin, staged
 
@@ -1692,7 +1693,7 @@ Depends on: none. This comes first; each issue then adds its own row.
 
 Body:
 - A second-account helper (as J14 U5) and the API-probe helpers.
-- Stack-install mode with the host agent for J15 onward.
+- Stack-install mode with the host agent for J16 onward.
 - The flags in section 15, and README rows in the existing table.
 
 Done when:
