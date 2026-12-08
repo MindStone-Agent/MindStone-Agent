@@ -321,6 +321,28 @@ User their own agents as `mindstone/ua-<id>`. **Still to check:** whether a cach
 one does, the Console gets its own picker. Either way, the gateway checks ownership on every turn
 (4.1 row 2).
 
+**The chat surface (#417).** The User talks to an agent, not to a model, and the Console shows that:
+- **The agent's own name.** Replies, the conversation header and the conversation list show the
+  agent's name from its IDENTITY.md, never "MindStone". The Console already reads these names for
+  the model menu (`console:api/server/routes/mindstoneModelNames.js`: control, bidi and zero-width
+  characters removed, the setup placeholders read as MindStone, a 10-second cache). The same source
+  feeds the new places; names are rendered as text (escaped), capped in length for display, and a
+  rename shows within the cache window without a reload. This part doesn't depend on multi-user
+  and can ship first for single-agent installs (16).
+- **The header dropdown is the agent picker.** It lists the signed-in person's agents (an Admin's
+  agents, or a User's own) and "New agent" when the policy allows it (5.1). It never lists raw
+  models. Choosing an agent starts or continues a conversation with that agent.
+- **The model is a per-agent setting, not a per-message switch.** Models differ in context window,
+  tool quality and cost, so a switch mid-conversation can drop context silently or change what the
+  agent can do. Each agent records its model, chosen from an Admin-governed allowlist (Q19). By
+  default only the Admin changes an agent's model. Where the policy lets a User change their own
+  agent's model, the Console shows each allowed model's context size, warns when the current
+  conversation is longer than the new model's window, and applies the change from the next message;
+  the change is audited. The gateway enforces the allowlist on every turn: a request naming a model
+  outside it is refused, whatever the Console sent.
+- **Persona toggles from the header,** under the agent's name: the agent's `enabledPersonas` (9.4),
+  each with a switch, plus "Request a persona" (9.3).
+
 ### 4.3 Data isolation
 
 Each agent gets a folder, `<dataDir>/agents/<agentId>/`, holding:
@@ -934,6 +956,11 @@ goes to the Admin skill (proposal).
   request, then a workflow step, then route rules, then `personas.active`
   (`PERSONAS.md:94-100`, `:208-211`).
 - A persona's skills and private KBs reach the agent only while it is enabled.
+- **Where the toggles live (#417):** under the agent's name in the chat header, as well as on the
+  agent's settings page. The header lists the personas available to that agent with a switch each,
+  and "Request a persona", which opens the request form (9.3). A switch saves through the same
+  route and the same checks as the settings page; nothing in the header can enable a persona that
+  isn't available.
 
 ---
 
@@ -1216,6 +1243,8 @@ two-User, two-agent smoke are the developer's checks and don't replace the teste
 | 8 | #388 | User journeys scaffolding in the fresh-install gate | **[go-live]** | none (scaffolding first; each issue adds its row) |
 | 9 | #399 | Computer use (#229), later phase | no | 3b, 4, 4b |
 
+**Chat surface (#417):** the agent's own name on replies, the header and the conversation list can ship first, for single-agent installs (Q20). The header agent picker, the per-agent model with the Admin allowlist (Q19), and the header persona toggles are part of issue 3 (#391) and issue 6 (#398), and must follow 4.2 and 9.4.
+
 **Prerequisite, already in progress (not one of this epic's issues):** the Admin-configurable
 shell tools control in the Console (Off / Sandbox / On-server). Issue 4b builds on it.
 
@@ -1406,6 +1435,28 @@ Sub-question: how is a workspace kept and capped (8.5)? The options are tmpfs, l
 | B. Roles from Google groups through the directory API | New Console code and a Google admin permission. |
 
 **Recommended:** A, because it needs no new Console code and no Google admin permission.
+
+**Q19. Who chooses an agent's model, and from what list (#417).** *Added 2026-12-08, after the approval above: not yet decided.*
+
+| Option | Effect |
+|---|---|
+| A. The Admin sets an allowlist of models; only the Admin sets each agent's model | Simplest to reason about: cost and tool quality stay under the Admin's control. Users ask the Admin for a change. |
+| B. The Admin sets an allowlist; Users may pick their own agents' model from it, per User or per agent in the policy | Users choose speed or depth themselves, within the Admin's bounds. Needs the context-size display, the long-conversation warning and the audit described in 4.2. |
+| C. Any configured model, no allowlist | Least control: a User could move an agent onto an expensive or weak-tool model. |
+
+**Recommended:** A as the default, with B available per User or per agent in the policy, because it
+keeps cost and tool quality under the Admin while letting the Admin delegate the choice where it
+makes sense. In every option the gateway enforces the agent's model and the allowlist each turn.
+
+**Q20. Ship the agent's own name before multi-user (#417 item 1)?** *Added 2026-12-08: not yet decided.*
+
+| Option | Effect |
+|---|---|
+| A. Yes, as a small separate Console change for today's single-agent installs | Users see the agent's real name now. The multi-user work reuses it. |
+| B. No, wait for the picker in issue 3 | One change instead of two, but the "MindStone" label stays until then. |
+
+**Recommended:** A, because it is user-visible today, small, and reuses the names source the model
+menu already has.
 
 ---
 
