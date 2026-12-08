@@ -6,6 +6,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.2-beta] - 2026-12-08
+
+Tested with **MindStone Console 0.2.2-beta**.
+
 ### Added
 - **Shell tools for the agent, as one Admin setting.** `GET /admin/tools/shell` reads it and `PUT /admin/tools/shell` with `{ "mode": "off" | "sandbox" | "server" }` sets it, writing `sandbox.enabled` and `routing.pi.gatewayBuiltinTools` together: off (no built-ins on gateway turns), in the sandbox (`sandbox.enabled` true and the gateway list removed, so all four run in the sandbox container), or on the server (all four, unsandboxed, as the gateway user). Admin only, through the Console's admin proxy; every change needs the advanced-settings permission and is audited as `shell_tools_changed` with the mode before and after; "sandbox" is refused (409) on a gateway with no sandbox. The terminal chat's `routing.pi.builtinTools` isn't touched. The Console's control is in MindStone Console's matching release. `npm run smoke:shell-tools`.
 
