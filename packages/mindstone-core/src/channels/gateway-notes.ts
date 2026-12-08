@@ -29,6 +29,11 @@ export const PERSONA_CAPPED_NOTE = "(The persona proposal wasn't saved: too many
 
 /** The fixed start of the notes whose middle is a reason the runtime words: each ends ".)". */
 export const PERSONA_REFUSED_NOTE_START = "(The persona proposal wasn't saved, and nothing was put up for approval: ";
+/**
+ * Ids a recorded persona proposal listed that this install doesn't have, left out of it (#416).
+ * The middle names them (ids can't hold ")"), and it ends ".)" like the others.
+ */
+export const PERSONA_DROPPED_NOTE_START = "(The persona proposal was put up for approval without ";
 export const SKILL_REFUSED_NOTE_START = "(The skill proposal wasn't saved, and nothing was put up for approval: ";
 export const NETWORK_DROPPED_NOTE_START = "(The network proposal wasn't saved: ";
 export const NETWORK_REFUSED_NOTE_START = "(The network proposal wasn't saved, and nothing was put up for approval: ";
@@ -77,7 +82,7 @@ const EXACT_NOTES = [CONSOLE_APPROVALS_NOTE, TERMINAL_APPROVALS_NOTE, CONNECTOR_
  * closes the note: a paragraph that goes on past it is the model's own text,
  * and is left whole.
  */
-const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START];
+const REASON_NOTE_STARTS = [PERSONA_REFUSED_NOTE_START, PERSONA_DROPPED_NOTE_START, SKILL_REFUSED_NOTE_START, NETWORK_DROPPED_NOTE_START, NETWORK_REFUSED_NOTE_START];
 
 /**
  * Data classification's route note, matched as its whole template only (no prefix hold while a reply

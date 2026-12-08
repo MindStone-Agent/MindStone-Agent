@@ -325,6 +325,7 @@ import {
   getBuiltInMindStoneProfile,
   type MindStoneIdentityFormationPrompt,
   applyActionProposalDiscipline,
+  lastPersonaProposalFeedback,
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
@@ -3255,7 +3256,7 @@ async function runConfiguredRouteUncounted(input: {
         connectorContext: input.connectorContext ? { promptText: input.connectorContext } : undefined,
         identityFormation: input.audience === "owner" ? input.identityFormation : undefined,
         // With this install's ids, so a proposal never copies the example's (#160).
-        ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
+        ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)) : undefined,
         memoryRecall: {
           enabled: (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).
@@ -3537,6 +3538,8 @@ async function runConfiguredRouteUncounted(input: {
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
       // Where to decide a recorded proposal, said by the surface (#272, #298).
       approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
+      // A refused persona proposal is in the gateway's log too, not only the transcript (#416).
+      logProposal: (line) => console.info(line),
     });
 
     // Which of the answering persona's components were in play (#125). A

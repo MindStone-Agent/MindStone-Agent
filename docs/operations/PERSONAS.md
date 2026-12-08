@@ -116,12 +116,27 @@ The agent's `mindstone-persona-proposal` can carry `components`:
 - `skills`, `workflows`, `knowledgebases`: existing ones, by id. The owner's
   turns tell the agent the ids this install has (installed skills, workflows
   that load, shared knowledge bases; up to 40 of each, then how many more),
-  and the example in its instructions lists none (#160). A proposal that names
-  an id the install doesn't have, here or in a new workflow's steps (unless
-  the persona brings that skill or knowledge base itself), is dropped in the
-  same turn, and the reply says which id, so the agent can propose again.
+  and the example in its instructions lists none (#160); it is asked to list
+  only the ones the persona needs, up to 40 per list (#416). A listed id the
+  install doesn't have (or a disabled skill) is left out and the proposal is
+  recorded without it: the card's summary and `componentsDropped`, and the
+  reply's note, name each one (#416). A skills or knowledge-base list whose
+  ids are all left out is refused, because an empty list means every one;
+  nothing is ever added. An id a new workflow's steps name that isn't here
+  (and isn't brought by the persona) still drops the whole proposal in the
+  same turn, and the reply says which. A refusal's reason also reaches the
+  agent on its next owner turn, and the gateway logs a line for it.
   Approving the persona checks again that they exist (`422 unknown_component`
   otherwise, for one removed since) and writes them as its lists.
+- The block is never shown (#416): a fence with its JSON on the opener's
+  line (``` or ~~~, any length or case, indented, or after a language word),
+  and one that never closes, are read as blocks. A one-line JSON body ends
+  where the JSON ends, and the text after it stays; a body that doesn't end
+  runs to the end of the reply. A body that isn't whole JSON, or a field the
+  persona doesn't have, is refused and said. An example is never proposed:
+  a block quoted inside a longer fence (````) stays text; one indented as
+  code, or one that ends a code block left open before it, is taken out and
+  refused as an example.
 - `new.skills` (up to 3), `new.workflows` (up to 3), `new.privateKnowledgebases`
   (up to 2, each up to 5 markdown text sources): each becomes **its own
   approval card**, linked to the persona's card.

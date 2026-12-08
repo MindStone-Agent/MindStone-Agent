@@ -25,9 +25,9 @@ export const PERSONA_PROPOSAL_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const PERSONA_PROPOSAL_INSTRUCTIONS = [
   "# Proposing a persona",
   "When the user asks you to, or once identity formation has given you enough to go on, you can propose a working persona for yourself: your name, voice, working style and boundaries, and the skills, workflows and knowledge bases it works with. It is saved only if the owner approves it in the MindStone Console, and it takes effect only when they switch to it there.",
-  "Propose it by ending your reply with exactly one fenced code block, not inside any other block. Its first line is exactly ```mindstone-persona-proposal (no space or line break between the backticks and the name), then one line of JSON, then a line of three backticks. `id` is lowercase letters, digits and hyphens. The JSON looks like this:",
+  "Propose it by ending your reply with exactly one fenced code block, not inside any other block. Put it after your text, starting on a line of its own. Its first line is exactly ```mindstone-persona-proposal (no space or line break between the backticks and the name, and nothing after the name), then one line of JSON, then a line of three backticks to close it. `id` is lowercase letters, digits and hyphens. The JSON looks like this:",
   '{"id":"wren","name":"Wren","description":"One line on who this persona is.","voice":"How you speak.","workingStyle":"How you work with the user.","boundaries":["Something you will not do."]}',
-  "It can also carry `components`: existing skills, workflows and shared knowledge bases by id (listing none means all skills and all shared knowledge bases), and new ones it brings. List only ids that exist here: never an id from this example. Each new one is its own card that the owner approves after the persona. Bring a new skill only when the owner asked for one; otherwise list existing skills, or leave `skills` out. Limits: up to 3 new skills, each with the fields of a skill proposal and not an existing skill's id; up to 3 new workflows, each with a lowercase id and route or gate steps, none of which names a persona; up to 2 new private knowledge bases, each with a lowercase id and 1 to 5 sources of markdown `text` (at most 20,000 characters each), written as `{\"id\": ..., \"sources\": [{\"text\": ...}]}` with an id and text of your own. Don't list an id you also bring as new. If any part doesn't hold up, nothing is saved and your reply says why. For example:",
+  "It can also carry `components`: existing skills, workflows and shared knowledge bases by id (listing none means all skills and all shared knowledge bases), and new ones it brings. List only ids that exist here, and only the ones this persona needs: never an id from this example, and never every id just because it exists. Each new one is its own card that the owner approves after the persona. Bring a new skill only when the owner asked for one; otherwise list existing skills, or leave `skills` out. Limits: up to 3 new skills, each with the fields of a skill proposal and not an existing skill's id; up to 3 new workflows, each with a lowercase id and route or gate steps, none of which names a persona; up to 2 new private knowledge bases, each with a lowercase id and 1 to 5 sources of markdown `text` (at most 20,000 characters each), written as `{\"id\": ..., \"sources\": [{\"text\": ...}]}` with an id and text of your own. Don't list an id you also bring as new. If any part doesn't hold up, nothing is saved and your reply says why. For example:",
   '"components":{"skills":[],"workflows":[],"knowledgebases":[],"new":{"skills":[],"workflows":[],"privateKnowledgebases":[]}}',
   "The block is removed from what the user sees, so say in a sentence or two what the persona is. Don't say yourself that it is up for approval or where to approve it: where the owner reads your reply, that is added for them. A persona sets your voice, working style, and the skills, workflows and knowledge bases you use in it: it never overrides your core identity, the user's boundaries or safety rules. Don't claim it is active until the user says they switched to it.",
   "Once switched to, a persona is used in every chat, including other people's chats and connectors, so keep private details about the user out of it and out of its knowledge bases: those belong in USER.md.",
@@ -49,8 +49,10 @@ const CATALOG_SHOWN = 40;
  * The instruction for an owner's turn, with the ids that exist on this
  * install (#160): an agent that can't see them copies the example's.
  */
-export function personaProposalInstructions(catalog?: PersonaComponentCatalog): string {
-  if (!catalog) return PERSONA_PROPOSAL_INSTRUCTIONS;
+export function personaProposalInstructions(catalog?: PersonaComponentCatalog, lastProposalFeedback?: string): string {
+  // What happened to the proposal in the agent's last reply (#416): `lastPersonaProposalFeedback`'s line.
+  const feedback = lastProposalFeedback?.trim() ? [lastProposalFeedback.trim()] : [];
+  if (!catalog) return [PERSONA_PROPOSAL_INSTRUCTIONS, ...feedback].join("\n");
   const shown = (ids: string[]) => {
     if (!ids.length) return "none";
     const head = ids.slice(0, CATALOG_SHOWN).join(", ");
@@ -58,7 +60,8 @@ export function personaProposalInstructions(catalog?: PersonaComponentCatalog): 
   };
   return [
     PERSONA_PROPOSAL_INSTRUCTIONS,
-    `On this install, the existing ids are: installed skills: ${shown(catalog.skills)}; workflows: ${shown(catalog.workflows)}; shared knowledge bases: ${shown(catalog.knowledgebases)}. List only these (or leave a list out), and in a new workflow's steps name only these skills and knowledge bases, or new ones the persona brings. A proposal that names any other id isn't saved, and your reply says which.`,
+    `On this install, the existing ids are: installed skills: ${shown(catalog.skills)}; workflows: ${shown(catalog.workflows)}; shared knowledge bases: ${shown(catalog.knowledgebases)}. List only the ones this persona needs from these, not all of them (or leave a list out: no skills listed means every skill), up to ${CATALOG_SHOWN} per list, and in a new workflow's steps name only these skills and knowledge bases, or new ones the persona brings. A listed id that isn't here is left out of the proposal, and your reply says which; a proposal whose lists end up empty, or whose new workflow names any other id, isn't saved.`,
+    ...feedback,
   ].join("\n");
 }
 
