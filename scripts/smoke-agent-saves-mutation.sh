@@ -39,7 +39,7 @@ echo "unmutated copy: smoke passes"
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-quote check removed (any quote is accepted)|packages/mindstone-core/src/memory/agent-saves.ts|  if (found === "absent") return { ok: false, reason: "quote_not_in_message" };|  if (found === "absent") return { ok: true, quote: wanted };
+quote check removed (any quote is accepted)|packages/mindstone-core/src/memory/agent-saves.ts|  return { ok: false, reason: fragment ? "quote_not_a_clause" : "quote_not_in_message" };|  return { ok: true, quote: wanted, index: 0, matches: 0 };
 clause boundaries removed (a fragment passes)|packages/mindstone-core/src/memory/agent-saves.ts|    if (startsClause(owner.text, owner.breaks, at) && endsClause(owner.text, owner.breaks, at + quote.length)) return "clause";|    return "clause";
 invisible characters allowed|packages/mindstone-core/src/memory/agent-saves.ts|return { ok: false, reason: "quote_invisible" };|void PERSONA_TEXT_INVISIBLE;
 attached-file text not taken out|packages/mindstone-core/src/memory/agent-saves.ts|    text = `${text.slice(0, start)}|    void `${text.slice(0, start)}
@@ -60,7 +60,24 @@ a connector turn gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  
 someone else's words as the owner's message (learningTurnHasOutsideText)|packages/mindstone-gateway/src/agent-saves.ts|  if (learningTurnHasOutsideText(turn.entries, owner)) return false;|  void learningTurnHasOutsideText;
 an edit or regenerate gets the tools|packages/mindstone-gateway/src/agent-saves.ts|  return !turn.rewindRequested;|  return true;
 memory.agentSaves.enabled false ignored|packages/mindstone-gateway/src/agent-saves.ts|  if (config?.memory?.agentSaves?.enabled === false) return [];|  void config?.memory?.agentSaves;
-source id taken from the model, not the turn|packages/mindstone-gateway/src/agent-saves.ts|            ownerMessageId,\n            sessionKey: turn.sessionKey,|            ownerMessageId: typeof params.source_message_id === "string" ? params.source_message_id : ownerMessageId,\n            sessionKey: turn.sessionKey,
+source id taken from the model, not the turn|packages/mindstone-gateway/src/agent-saves.ts|            ownerMessageId: checked.source.id,\n            ...(checked.source.at ? { ownerMessageAt|            ownerMessageId: typeof params.source_message_id === "string" ? params.source_message_id : checked.source.id,\n            ...(checked.source.at ? { ownerMessageAt
+#407 one word is enough (min words 1)|packages/mindstone-core/src/memory/agent-saves.ts|export const AGENT_SAVE_QUOTE_MIN_WORDS = 2;|export const AGENT_SAVE_QUOTE_MIN_WORDS = 1;
+#407 scripts without spaces not split into words (a Chinese sentence is one word)|packages/mindstone-core/src/memory/agent-saves.ts|    count += Math.max(1, words);|    count += Math.min(1, words);
+#407 cap back to 3|packages/mindstone-core/src/memory/agent-saves.ts|export const AGENT_SAVE_MAX_PER_TURN = 10;|export const AGENT_SAVE_MAX_PER_TURN = 3;
+#407 the over-cap refusal doesn't name its quote|packages/mindstone-gateway/src/agent-saves.ts|  return JSON.stringify(line.length > 200 ? `${line.slice(0, 197)}...` : line);|  return line.length > 200 ? "" : "";
+#407 from earlier: any user entry, ledger not consulted|packages/mindstone-gateway/src/agent-saves.ts| {PIPE}{PIPE} !ledger.has(entry.id)) continue;|) continue;
+#407 from earlier: any role (replies, tool results)|packages/mindstone-gateway/src/agent-saves.ts|    if (entry.role !== "user" {PIPE}{PIPE} typeof entry.id|    if (typeof entry.id
+#407 from earlier: owner-text cleaning skipped (file text, blockquotes)|packages/mindstone-gateway/src/agent-saves.ts|    const quotable = quotableOwnerText(entry.text, { standIns: AGENT_SAVE_STAND_INS });|    const quotable = { ok: entry.text.length >= 0, text: entry.text };
+#407 from earlier: source and outside-text checks removed|packages/mindstone-gateway/src/agent-saves.ts|    if (!learningSourceAllowed(entry.source) {PIPE}{PIPE} learningTurnHasOutsideText(entries as TranscriptEntry[], entry)) continue;|    void learningSourceAllowed;
+#407 an edit doesn't take messages out of the ledger|packages/mindstone-gateway/src/agent-saves.ts|  forgetTakenBackOwnerMessages(turn, deps.paths);|  void forgetTakenBackOwnerMessages;
+#407 a rewind without exact ids leaves the ledger|packages/mindstone-gateway/src/agent-saves.ts|ids: exact ? change.retracted : "all"|ids: exact ? change.retracted : []
+#407 the owner's message not recorded in the ledger|packages/mindstone-gateway/src/agent-saves.ts|    recordAgentSaveOwnerMessage({ sessionKey|    void ({ sessionKey
+#407 the oldest matching message cited, not the newest|packages/mindstone-core/src/memory/agent-saves.ts|      if (index < 0) index = at;|      index = at;
+#407 a quote may span two messages|packages/mindstone-gateway/src/agent-saves.ts|    const quoted = findOwnerQuote(params.quote, candidates.map((candidate) => candidate.text), maxChars);|    const quoted = findOwnerQuote(params.quote, [candidates.map((candidate) => candidate.text).join(" ")], maxChars);
+#407 provenance is the current message, not the matched one|packages/mindstone-gateway/src/agent-saves.ts|            ownerMessageId: checked.source.id,\n            ...(checked.source.at|            ownerMessageId,\n            ...(checked.source.at
+#407 provenance time not recorded|packages/mindstone-core/src/memory/learning.ts|[`source_message_at: ${frontmatterValue(input.sourceMessageAt, 40)}`]|[]
+#407 a bad from is taken as current|packages/mindstone-gateway/src/agent-saves.ts|    if (!from) return { ok: false, result: refuse("bad_from") };|    void from;
+#407 the ledger read for another session|packages/mindstone-core/src/memory/agent-saves.ts| {PIPE}{PIPE} parsed.sessionKey !== sessionKey {PIPE}{PIPE}| {PIPE}{PIPE}
 kind check removed|packages/mindstone-gateway/src/agent-saves.ts|!(AGENT_MEMORY_SAVE_KINDS as readonly string[]).includes(kind)) return refuse("bad_kind");|false) return refuse("bad_kind");
 per-turn cap removed (memory_save)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_memory_save", calls,|check("agent_memory_save", 1,
 per-turn cap removed (working_note_add)|packages/mindstone-gateway/src/agent-saves.ts|check("agent_working_note_add", calls,|check("agent_working_note_add", 1,
