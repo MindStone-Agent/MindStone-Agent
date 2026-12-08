@@ -129,14 +129,14 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   Approving the persona checks again that they exist (`422 unknown_component`
   otherwise, for one removed since) and writes them as its lists.
 - The block is never shown (#416): a fence with its JSON on the opener's
-  line (``` or ~~~, any length or case, indented, or after a language word),
-  and one that never closes, are read as blocks. A one-line JSON body ends
-  where the JSON ends, and the text after it stays; a body that doesn't end
-  runs to the end of the reply. A body that isn't whole JSON, or a field the
-  persona doesn't have, is refused and said. An example is never proposed:
-  a block quoted inside a longer fence (````) stays text; one indented as
-  code, or one that ends a code block left open before it, is taken out and
-  refused as an example.
+  line (``` or ~~~, any length or case, or after a language word), and one
+  that never closes, are read as blocks. An unclosed block ends where its
+  JSON object ends, and the text after it stays. A body that isn't whole
+  JSON, or a field the persona doesn't have, is refused and said. Examples
+  and mentions stay as written, never proposed and with no note: a fence
+  quoted in another code block, indented as code, or inside a code block
+  left open before it, and a sentence that mentions the fence with text
+  after its JSON.
 - `new.skills` (up to 3), `new.workflows` (up to 3), `new.privateKnowledgebases`
   (up to 2, each up to 5 markdown text sources): each becomes **its own
   approval card**, linked to the persona's card.
