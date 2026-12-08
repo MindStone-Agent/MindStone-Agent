@@ -332,33 +332,32 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
 - **The header dropdown is the agent picker.** It lists the signed-in person's agents (an Admin's
   agents, or a User's own) and "New agent" when the policy allows it (5.1). It never lists raw
   models. Choosing an agent starts or continues a conversation with that agent.
-- **The model is a per-agent setting, not a per-message switch.** Models differ in context window,
-  tool quality and cost, so a switch mid-conversation can drop context silently or change what the
-  agent can do. Each agent records its model. **By default the Admin picks each agent's model, and
-  Users can't change it** (Q19, decided). The Admin may instead let Users pick from an allowlist (per
-  User or per agent), or allow any configured model. Whoever changes an agent's model, the Console
-  shows the new model's context size, warns if the conversation is longer than the new window, and
-  applies the change from the next message; the change is audited. The
-  gateway enforces the agent's model, and the allowlist when one is set, on every turn: a request
-  naming another model is refused, whatever the Console sent.
-- **Explaining the model to Users, and why.** A User sees which model their agent uses, read-only
-  when the policy doesn't let them change it, with a short plain explanation: models differ in how
-  much of the conversation they can hold (shown as context size in plain terms, for example "about
-  300 pages of text"), in how well they use tools, and in cost, so the Admin manages them centrally.
-  Beside it, **Request a change** sends a request through the same path as persona requests (9.3),
-  so the Admin sees it in the approvals list. Where the policy lets Users choose, each allowed model
-  shows its context size in the same plain terms, and choosing a smaller window than the current
-  conversation needs shows the long-conversation warning above before it applies.
-  - **The gateway's refusal is readable.** A turn naming a model the agent isn't allowed gets a
-    human-readable message in the reply ("This agent uses <model>, which your administrator manages.
-    You can ask for a change from the model panel."), never a bare 403.
-  - **Docs:** a short section for Admins (the policy options in Q19, how to set an agent's model and
-    the allowlist, how change requests arrive) and one for Users (why the model is fixed, how to ask
-    for a change).
-  - **Done when** (with issue 3, #391): a component test covers the read-only display, the
-    explanation and Request a change, and the chooser with context sizes and the smaller-window
-    warning where allowed. J19 asserts that a User can't change the model, sees the explanation, and
-    gets the readable refusal on a direct API attempt.
+- **The model is chosen when the agent is created, then locked to it.** Models differ in context
+  window, tool quality and cost, and an agent's memory and behaviour settle around its model, so a
+  switch later (or per message) can drop context silently or change what the agent can do.
+  - **The Admin decides which models are available** (an allowlist in the policy, 5.1).
+  - **The User picks the model when creating a new agent,** from that allowlist. The creation form
+    shows each allowed model's context size in plain terms (for example "about 300 pages of text")
+    and its notes, with the line "This choice is permanent for this agent."
+  - **After creation the model is fixed.** The agent's settings show it read-only, with the
+    explanation: "Chosen at creation and fixed so the agent keeps a consistent memory window and
+    behaviour. To use a different model, create a new agent."
+  - **The gateway enforces it on every turn:** a request for an agent naming any other model, or a
+    model not on the allowlist at creation, is refused with a human-readable message in the reply
+    ("This agent uses <model>, chosen when it was created. To use a different model, create a new
+    agent."), never a bare 403.
+  - **Admin override** (Q21, open): if the Admin changes a locked agent's model, for example when a
+    model is retired, the Console shows the new model's context size, warns if the conversation is
+    longer than the new window, applies the change from the next message, and audits it. This is
+    the only case the smaller-window warning applies to.
+  - **Docs:** a short section for Admins (setting the allowlist, what happens when a model is
+    removed, the override in Q21) and one for Users (choosing at creation, why it's fixed, how to
+    get a different model by creating a new agent).
+  - **Done when** (with issue 3, #391): a component test covers the creation-time choice with
+    context sizes and the permanence note, and the locked read-only display with its explanation.
+    J17 creates an agent choosing a model from the allowlist and sees it locked; J19 asserts that a
+    model outside the allowlist can't be chosen, and that a direct API attempt to change or override
+    an agent's model gets the readable refusal.
 - **Persona toggles from the header,** under the agent's name: the agent's `enabledPersonas` (9.4),
   each with a switch, plus "Request a persona" (9.3).
 
@@ -1227,9 +1226,9 @@ and records the refs, install mode and each journey's result.
 | Journey | Flag | As | Steps and pass condition |
 |---|---|---|---|
 | J16 Browser access | `UAT_EXPECT_WEB_ACCESS` | Admin, on a second machine or VM | Turn on access with an uploaded test certificate; host checks pass. On a **second machine or VM** on the same network, open the access-check link and sign in. It passes, and the cookie is `Secure` after sign-in. Turn it off: loopback works. A bad certificate is refused before any change. A forced failed check rolls back. After `--with-ollama` and after an update through the host agent, the `web` profile is still set. |
-| J17 User agents | `UAT_EXPECT_MULTIUSER` | User | Create two agents; both appear in the picker. A fact told to agent 1 in chat 1 is recalled in chat 2 of agent 1, and not by agent 2. |
+| J17 User agents | `UAT_EXPECT_MULTIUSER` | User | Create two agents, each choosing its model from the Admin's allowlist at creation (the context size and the permanence note are shown); both appear in the picker, and each agent's settings show its model locked, read-only, with the explanation. A fact told to agent 1 in chat 1 is recalled in chat 2 of agent 1, and not by agent 2. |
 | J18 No cross-User leakage | `UAT_EXPECT_MULTIUSER` | User, User 2, Admin | User 1's agent is told a marker fact. User 2's agent and the Admin's agent don't recall it; their memory search and learned list don't show it. **(API probe)** the Admin's memory, Documents, working-note and file routes don't return it. **(API probe)** User 2 naming User 1's agent id as the model is refused. |
-| J19 Admin permissions | `UAT_EXPECT_USER_POLICY` | Admin, then User | The Admin allows `web_fetch` for Users; the User's agent fetches a page. The Admin turns it off; on the next turn the tool is absent, and **(API probe)** a direct call is refused. The same for one MCP tool. Over `maxAgentsPerUser`, create is refused. With `canCreateAgents` off, the control is hidden, and **(API probe)** the route returns 403. |
+| J19 Admin permissions | `UAT_EXPECT_USER_POLICY` | Admin, then User | The Admin allows `web_fetch` for Users; the User's agent fetches a page. The Admin turns it off; on the next turn the tool is absent, and **(API probe)** a direct call is refused. The same for one MCP tool. Over `maxAgentsPerUser`, create is refused. With `canCreateAgents` off, the control is hidden, and **(API probe)** the route returns 403. A model outside the allowlist can't be chosen at creation, and **(API probe)** an attempt to change an agent's model, or to send a turn naming another model, gets the readable refusal. |
 | J20 Private skill | `UAT_EXPECT_USER_SKILLS` | User | Build and install a skill, add it to agent 1; agent 1 uses it, and agent 2 (not chosen) and User 2's agents don't list it. The Admin's Skills page doesn't list it. |
 | J21 Share a skill | `UAT_EXPECT_USER_SKILLS` | User, Admin | Share; the Admin sees the full text and approves; it shows as shared. After availability to User 2, User 2's agent lists it. An author edit doesn't change the shared copy. |
 | J22 Persona request and toggle | `UAT_EXPECT_PERSONA_REQUESTS` | User, Admin | Request; the Admin builds it, marks it done, makes it available. Enabled on an agent, the reply's metadata names it. Disabled, it doesn't. Availability removed, it's off on the next turn. |
@@ -1262,7 +1261,7 @@ two-User, two-agent smoke are the developer's checks and don't replace the teste
 | 8 | #388 | User journeys scaffolding in the fresh-install gate | **[go-live]** | none (scaffolding first; each issue adds its row) |
 | 9 | #399 | Computer use (#229), later phase | no | 3b, 4, 4b |
 
-**Chat surface (#417):** the agent's own name on replies, the header and the conversation list can ship first, for single-agent installs (Q20). The header agent picker, the per-agent model set by the Admin (Q19), and the header persona toggles are part of issue 3 (#391) and issue 6 (#398), and must follow 4.2 and 9.4.
+**Chat surface (#417):** the agent's own name on replies, the header and the conversation list can ship first, for single-agent installs (Q20). The header agent picker, the model chosen at creation from the Admin's allowlist and locked to the agent (Q19, Q21), and the header persona toggles are part of issue 3 (#391) and issue 6 (#398), and must follow 4.2 and 9.4.
 
 **Prerequisite, already in progress (not one of this epic's issues):** the Admin-configurable
 shell tools control in the Console (Off / Sandbox / On-server). Issue 4b builds on it.
@@ -1463,10 +1462,21 @@ Sub-question: how is a workspace kept and capped (8.5)? The options are tmpfs, l
 | B. Users may pick their own agents' model from an Admin allowlist | Users choose speed or depth themselves, within the Admin's bounds. |
 | C. Any configured model, chosen by anyone | Least control. |
 
-**Decided 2026-12-08 (Clint): A, as the default.** The Admin picks each agent's model, and Users
-can't change it. B and C stay available as Admin policy options: the Admin can let Users pick from
-an allowlist (per User or per agent), or allow any configured model. Whichever is set, the gateway
-enforces the agent's model, and the allowlist when there is one, on every turn.
+**Decided 2026-12-08 (Clint): the Admin sets the allowlist; the User chooses the model at agent
+creation; it is locked to the agent after that.** None of A to C above as written: the Admin
+decides which models are available, the User picks from them when creating an agent, and the agent
+keeps that model. The gateway enforces the agent's model and the allowlist on every turn.
+
+**Q21. Can an Admin change a locked agent's model, for example when a model is retired? (#417)**
+*Open: for Clint.*
+
+| Option | Effect |
+|---|---|
+| A. Admin-only override, audited, with the smaller-window warning; plus a defined fallback when an allowlisted model is removed (agents on it are flagged, keep working until the model is actually unavailable, then the Admin picks a replacement per agent) | Keeps agents usable through model retirements, under the Admin's control. |
+| B. No override: a retired model's agents stop, and the User creates a new agent | Simplest rule, but Users lose their agent's history and memory continuity on every retirement. |
+
+**Proposed:** A, because model retirements are routine, and an audited Admin-only change with the
+warning keeps the agent's memory without giving Users a mid-life switch.
 
 **Q20. Ship the agent's own name before multi-user (#417 item 1)?**
 
