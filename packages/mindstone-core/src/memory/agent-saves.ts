@@ -391,8 +391,14 @@ export function forgetAgentSaveOwnerMessages(input: { sessionKey: string; ids: r
  */
 const SECRET_LABEL = "(?:password|passwd|passcode|passphrase|pass code|pass|pwd|pw|pin(?: code| number)?|code|secret(?: key| access key)?|security answer|security code|ssn|ss#|social security(?: number)?|cvv|cvc|api key|access key|private key|recovery code|backup code|wi-?fi key)";
 const LABELLED_SECRET = new RegExp(`(?<![A-Za-z])${SECRET_LABEL}(?![A-Za-z])(?:\\s{1,3}[^\\s:=]{1,24}){0,4}(?:\\s{1,3}(?:is|was)(?![A-Za-z])|\\s{0,3}[=:]|\\s{1,3}(?:->|-))\\s{0,3}["'\`]?[^\\s"'\`]{3,}`, "i");
-/** A PIN, passcode or SSN said without a separator ("my PIN 4821"): the label then a run of at least four digits. */
-const LABELLED_NUMBER = /(?<![A-Za-z])(?:pin|passcode|password|ssn|cvv)\s{1,3}(?:number\s{1,3}|code\s{1,3})?[0-9](?:[ -]?[0-9]){3}/i;
+/**
+ * A secret said without a separator: a PIN, passcode, password, pass, pwd, pw, code, SSN or CVV label (optionally
+ * "number" or "code" after it), then a value of at least four characters holding a digit ("my PIN 4821", "pw
+ * hunter2.", "Code 7731."); or "alarm" (optionally "code") then at least four digits that aren't a time ("Alarm
+ * 9911.", not "Alarm 0700am"). Short quotes pass the 2-word minimum since #407, so the old 12-character floor no
+ * longer refuses these. A label then a word with no digit ("code review", "pass the salt") is not one.
+ */
+const LABELLED_NUMBER = /(?<![A-Za-z])(?:(?:pin|passcode|password|pass|pwd|pw|code|ssn|cvv)\s{1,3}(?:number\s{1,3}|code\s{1,3})?(?=[^\s0-9]*[0-9])\S{4,}|alarm\s{1,3}(?:code\s{1,3})?[0-9](?:[ -]?[0-9]){3,}(?![0-9]|\s?[ap]\.?m))/i;
 /** ddd-dd-dddd anywhere, as an SSN (the classification detector leaves out ranges never issued; a memory need not). */
 const BARE_SSN = /(?<![0-9])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9])/;
 /** An AWS-style secret key (40 characters of base64 with upper, lower and digits): it has no prefix of its own. */

@@ -129,26 +129,37 @@ export function forgetTakenBackOwnerMessages(turn: Pick<AgentSaveTurn, "entries"
     const exact = change && !change.legacyPath && change.retracted.length > 0;
     forgetAgentSaveOwnerMessages({ sessionKey: turn.sessionKey, ids: exact ? change.retracted : "all", ...(paths ? { paths } : {}) });
   } catch (error) {
-    console.warn(`[mindstone] the owner messages an edit took back could not be taken out of the save ledger: ${error instanceof Error ? error.message : String(error)}`);
+    // Fails closed: the ledger could be neither rewritten nor removed, so it may still hold a message taken back.
+    // Nothing earlier in this conversation is quotable until the gateway restarts (and reads the ledger again).
+    LEDGER_CLEANUP_FAILED.add(turn.sessionKey);
+    console.warn(`[mindstone] the owner messages an edit took back could not be taken out of the save ledger, so nothing earlier in this conversation can be quoted until the gateway restarts: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
+
+/** Conversations whose ledger cleanup failed in this process: their ledger is not trusted (N2 of #408's review). */
+const LEDGER_CLEANUP_FAILED = new Set<string>();
 
 /** One of the owner's messages a quote can come from: its id, time and quotable text. */
 type QuotableMessage = { id: string; at?: string; text: string };
 
 /**
  * The owner's earlier messages a `from: "earlier"` quote may come from, newest first (the current message is not
- * among them): user entries before the current one, in the ledger, from an allowed source (learningSourceAllowed),
- * not carrying someone else's words (learningTurnHasOutsideText), each as quotableOwnerText. A message whose file
- * block can't be split is left out whole.
+ * among them): user entries before the current one, in the ledger, from the same person as the current message
+ * (the same non-empty `source.senderId`: on a Console turn, the forwarded user id; so one Console admin can never
+ * save another's words from a shared session), from an allowed source (learningSourceAllowed), not carrying someone
+ * else's words (learningTurnHasOutsideText), each as quotableOwnerText. A message whose file block can't be split
+ * is left out whole. No sender on the current message: nothing.
  */
 export function earlierQuotableOwnerMessages(entries: readonly TranscriptEntry[], current: TranscriptEntry, ledger: ReadonlySet<string>): QuotableMessage[] {
+  const sender = current.source?.senderId;
+  if (typeof sender !== "string" || !sender) return [];
   const at = entries.findIndex((entry) => entry.id === current.id);
   const out: QuotableMessage[] = [];
   for (let i = (at < 0 ? entries.length : at) - 1; i >= 0; i -= 1) {
     const entry = entries[i]!;
     if (entry.role !== "user" || typeof entry.id !== "string" || !entry.id || entry.id === current.id || !ledger.has(entry.id)) continue;
     if (typeof entry.text !== "string" || !entry.text.trim()) continue;
+    if (entry.source?.senderId !== sender) continue;
     if (!learningSourceAllowed(entry.source) || learningTurnHasOutsideText(entries as TranscriptEntry[], entry)) continue;
     const quotable = quotableOwnerText(entry.text, { standIns: AGENT_SAVE_STAND_INS });
     if (!quotable.ok) continue;
@@ -160,7 +171,7 @@ export function earlierQuotableOwnerMessages(entries: readonly TranscriptEntry[]
 type Outcome = "saved" | "duplicate" | "refused" | "capped";
 type Reason =
   | "quote_missing" | "quote_too_short" | "quote_too_long" | "quote_invisible" | "quote_not_in_message" | "quote_not_a_clause"
-  | "quote_secret" | "file_context_unparsed" | "bad_kind" | "bad_from" | "over_cap" | "not_kept" | "write_failed";
+  | "quote_secret" | "file_context_unparsed" | "bad_kind" | "bad_from" | "over_cap" | "over_cap_unsaveable" | "not_kept" | "write_failed";
 type From = "current" | "earlier";
 type RefusalContext = { max: number; from: From; tool: string; quote: unknown };
 
@@ -189,6 +200,9 @@ const REFUSAL_TEXT: Record<Reason, (ctx: RefusalContext) => string> = {
   bad_kind: () => `kind must be one of ${AGENT_MEMORY_SAVE_KINDS.join(", ")}: call again with one of them`,
   bad_from: () => `from must be "current" (the owner's message this turn, the default) or "earlier" (an earlier message of theirs in this conversation): call again with one of them`,
   over_cap: ({ tool, quote }) => `this turn already made ${AGENT_SAVE_MAX_PER_TURN} calls of ${tool}, the most one turn may make, so this quote was not saved: ${echoQuote(quote)}. Tell the owner which items weren't saved; if they ask next turn (for example "save the rest"), call ${tool} again with this quote and from: "earlier"`,
+  // Past the cap, a quote that would not pass the checks anyway (not the owner's words, too short, a secret): no echo
+  // and no retry offered (a retry would be refused, and a secret is never repeated back).
+  over_cap_unsaveable: ({ tool }) => `this turn already made ${AGENT_SAVE_MAX_PER_TURN} calls of ${tool}, the most one turn may make, so this one was not saved (the per-turn cap). Its quote would not be accepted on a later turn either, so don't offer to save it later`,
   not_kept: () => "the working note is full of items that matter more, so this one would be dropped at once. Tell the owner it was not added",
   write_failed: () => "it could not be written (an error on the gateway). Tell the owner it was not saved",
 };
@@ -241,9 +255,11 @@ export function agentSaveToolsForTurn(turn: AgentSaveTurn, deps: AgentSaveDeps):
   } catch (error) {
     console.warn(`[mindstone] the owner's message could not be added to the save ledger: ${error instanceof Error ? error.message : String(error)}`);
   }
-  // The earlier messages a from: "earlier" call may quote, read once when first needed (the ledger as the turn began).
+  // The earlier messages a from: "earlier" call may quote, read at the first from: "earlier" call (the ledger as it is
+  // then, this turn's own message already in it). None when this conversation's ledger cleanup failed (fails closed).
   let earlier: QuotableMessage[] | undefined;
   const earlierMessages = (): QuotableMessage[] => {
+    if (LEDGER_CLEANUP_FAILED.has(turn.sessionKey)) return [];
     earlier ??= earlierQuotableOwnerMessages(turn.entries, owner, readAgentSaveLedger(turn.sessionKey, deps.paths));
     return earlier;
   };
@@ -277,10 +293,19 @@ export function agentSaveToolsForTurn(turn: AgentSaveTurn, deps: AgentSaveDeps):
   const check = (event: "agent_memory_save" | "agent_working_note_add", calls: number, params: Record<string, unknown>, maxChars: number, refuse: (reason: Reason, extra?: Record<string, unknown>) => MemoryToolResult, call: Record<string, unknown>): Checked => {
     const tool = event === "agent_memory_save" ? AGENT_MEMORY_SAVE_TOOL_NAME : AGENT_WORKING_NOTE_ADD_TOOL_NAME;
     if (calls > AGENT_SAVE_MAX_PER_TURN) {
+      // Echo the quote and offer the retry only when a from: "earlier" call next turn would take it: it is a whole
+      // clause of the owner's quotable words (this message, or an earlier eligible one) and no secret.
+      const retry = [...(quotable.ok ? [quotable.text] : []), ...earlierMessages().map((candidate) => candidate.text)];
+      const found = findOwnerQuote(params.quote, retry, maxChars);
+      const saveable = found.ok && !agentQuoteSecret(found.quote);
+      const text = (saveable ? REFUSAL_TEXT.over_cap : REFUSAL_TEXT.over_cap_unsaveable)({ max: maxChars, from: "current", tool, quote: params.quote });
       const over = calls - AGENT_SAVE_MAX_PER_TURN;
-      if (over === 1) return { ok: false, result: refuse("over_cap") };
+      if (over === 1) {
+        record(event, "refused", { reason: "over_cap", ...call });
+        return { ok: false, result: textResult(`${event === "agent_memory_save" ? "Not saved" : "Not added"}: ${text}. Nothing was written.`, { outcome: "refused", reason: "over_cap" }) };
+      }
       if (over === 2) record(event, "capped", { reason: "over_cap", ...call });
-      return { ok: false, result: textResult(`${event === "agent_memory_save" ? "Not saved" : "Not added"}: ${REFUSAL_TEXT.over_cap({ max: maxChars, from: "current", tool, quote: params.quote })}. Nothing was written.`, { outcome: "refused", reason: "over_cap" }) };
+      return { ok: false, result: textResult(`${event === "agent_memory_save" ? "Not saved" : "Not added"}: ${text}. Nothing was written.`, { outcome: "refused", reason: "over_cap" }) };
     }
     const from = fromOf(params.from);
     if (!from) return { ok: false, result: refuse("bad_from") };
