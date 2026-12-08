@@ -346,7 +346,7 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
     model not on the allowlist at creation, is refused with a human-readable message in the reply
     ("This agent uses <model>, chosen when it was created. To use a different model, create a new
     agent."), never a bare 403.
-  - **Admin override** (Q21, open): if the Admin changes a locked agent's model, for example when a
+  - **Admin override** (Q21, decided): if the Admin changes a locked agent's model, for example when a
     model is retired, the Console shows the new model's context size, warns if the conversation is
     longer than the new window, applies the change from the next message, and audits it. This is
     the only case the smaller-window warning applies to.
@@ -1468,15 +1468,17 @@ decides which models are available, the User picks from them when creating an ag
 keeps that model. The gateway enforces the agent's model and the allowlist on every turn.
 
 **Q21. Can an Admin change a locked agent's model, for example when a model is retired? (#417)**
-*Open: for Clint.*
+*Decided 2026-12-08 (Clint): A.*
 
 | Option | Effect |
 |---|---|
 | A. Admin-only override, audited, with the smaller-window warning; plus a defined fallback when an allowlisted model is removed (agents on it are flagged, keep working until the model is actually unavailable, then the Admin picks a replacement per agent) | Keeps agents usable through model retirements, under the Admin's control. |
 | B. No override: a retired model's agents stop, and the User creates a new agent | Simplest rule, but Users lose their agent's history and memory continuity on every retirement. |
 
-**Proposed:** A, because model retirements are routine, and an audited Admin-only change with the
-warning keeps the agent's memory without giving Users a mid-life switch.
+**Decided 2026-12-08 (Clint): A.** The Admin can change a locked agent's model: Admin-only, audited,
+with the smaller-window warning to the agent's Owner, and the retirement flow above. In one line: the
+Admin sets the available models; the User picks one at agent creation; it is locked to the agent;
+only the Admin can change it later, with an audit entry and a warning.
 
 **Q20. Ship the agent's own name before multi-user (#417 item 1)?**
 
