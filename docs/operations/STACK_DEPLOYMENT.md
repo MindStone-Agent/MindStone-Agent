@@ -82,13 +82,25 @@ After editing `console.env`, apply it with `cd <install dir> && docker compose u
 
 ## 4. Accounts
 
-Sign-up from the page is off (`ALLOW_REGISTRATION=false`). Otherwise anyone who could reach the page could register. The admin adds people:
+There is no sign-up page: an Admin makes every account. The installer creates the first Admin.
+
+**On the Users page** (MindStone > Users, with MindStone Console 0.2.3-beta or later), an Admin:
+- adds a person as an Admin or a User, with a temporary password shown once (they choose their own at their first sign-in) or a password the Admin types;
+- edits a name, email, username or role, and resets a password;
+- disables an account, which signs it out everywhere at once and blocks sign-in until it is enabled again;
+- deletes an account and everything it owns, after typing its email.
+
+Disabling is the usual way to remove someone: it keeps what they made, and it can be undone. Every change is listed on the page with who made it.
+
+**From the command line**, for scripts:
 
 ```bash
 cd <install dir> && docker compose exec console npm run create-user
 ```
 
-It asks for the email, name, username and password. Or give them as arguments: `npm run create-user -- <email> "<name>" <username> --email-verified=true`, and it asks only for the password.
+It asks for the email, name, username and password. Or give them as arguments: `npm run create-user -- <email> "<name>" <username> --email-verified=true`, and it asks only for the password. The account is a User (only the very first account is an Admin), and it appears in the Users page's list of changes like the others.
+
+The Console refuses its register API whatever `ALLOW_REGISTRATION` says, so leave it `false`.
 
 ## 5. Branding
 
