@@ -60,11 +60,52 @@ A tool's result is given to the agent between two marker lines, as content from 
 
 - The address follows the same rules as an enterprise model endpoint: https, a public host, and no credentials, query or fragment in the URL. A server that needs a key in the query string can't be added.
 - Private-network servers, and plain http to the gateway's own machine, are allowed only when the gateway host sets `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS=1` in its own environment. The Console can't turn this on.
-- One more plain-http address is accepted: the Docker stack's own deck service, when the gateway's environment names it (`MINDSTONE_DECKS_MCP_URL`) and the server's address is that URL exactly. See [DECKS.md](DECKS.md).
+- Plain http is also accepted for the Docker stack's own MCP services, and only at the addresses the gateway's environment names: the deck service (`MINDSTONE_DECKS_MCP_URL`, see [DECKS.md](DECKS.md)) and add-ons (`MINDSTONE_STACK_MCP_URLS`, see [Stack MCP add-ons](#stack-mcp-add-ons) below). A server's address must be one of them exactly.
 - A token is stored first with `POST /admin/secrets/<name>` and named in the server's `secret`. It is sent as `Authorization: Bearer <token>` to that server's address only: a redirect is treated as an error, never followed. The token is not shown by the admin API and is not written to the audit log.
 - The address and the stored secret are checked again at each call, with the same refusals as when they were saved.
 - **The address check looks at the name, not at where it resolves.** A public host name that resolves to a private address passes the check, as it does for an enterprise model endpoint. Add only servers whose names you control or trust.
 - **Errors can show how a server answered.** When a server can't be used, the error names the HTTP status or the JSON-RPC error code it gave. No text the server sent is ever in an error. An admin with the advanced-settings permission can therefore learn the HTTP status of any address the check lets through. Because the check looks at the name (above), that includes a public name that resolves inside the network, with or without the private-hosts opt-in. The request is an https POST with host-name checking (plain http only to the gateway's own machine, with the opt-in), and only the status or the numeric error code is shown, never text the address sent back.
+
+## Stack MCP add-ons
+
+An add-on can ship its own MCP server as a container in the Docker stack, the way the deck service does: a service in a compose override, on an internal network that only the gateway shares. Its address is plain http to a private name, which the rule above refuses, so the operator names it to the gateway in `MINDSTONE_STACK_MCP_URLS`.
+
+- **A comma-separated list of exact addresses.** Each entry is trimmed and must be an absolute `http://` URL whose host is a single-label service name (letters, digits, `-` and `_`, not starting or ending with `-`; no dots, never an IP address; at most 63 characters), with no credentials, query, fragment or wildcard. The port and path are part of the address; leave the port out and it is 80.
+- **Exact match only.** A server's address is accepted under an entry only when its scheme, host, port and path are that entry's, compared as the URL parser normalises them: `HTTP://My-Addon:8080/mcp` is the same address as `http://my-addon:8080/mcp`, while a trailing slash, another path or port, a different letter case in the path, or a percent-encoded path character is not. This is the same comparison the deck service's address has always had. Nothing else about private addresses changes, and `MINDSTONE_ENTERPRISE_PRIVATE_HOSTS` is not needed.
+- **A bad entry is ignored** and `mindstone doctor` warns about it by its place in the list and the reason (`stackMcp.entry.<n>`), with any credentials in it masked. The other entries still work.
+- **The environment only.** The variable is read from the gateway's environment, set by whoever runs the stack. It can't be set in the config file, through the admin API or from the Console.
+- **The same checks at the call as the deck service.** The gateway resolves an add-on's name before each request and connects only if every address it resolves to is on a network the gateway is attached to, at the address it checked. A redirect is an error, never followed.
+- **`MINDSTONE_DECKS_MCP_URL` is unchanged.** It keeps its own rule (an IP address or a dotted name still works there) and is accepted with or without the list; the deck service is one more stack address.
+- **The doctor** lists the accepted entries (`stackMcp.entries`) and runs the stack-address check for each listed host (`stackMcp.address.<host>`), the same check as `decks.address`.
+- The server still has to be added by an admin, and each of its tools allowed with its hash, like any other. A regular user's turns can't call it: MCP tools are for the owner's turns only.
+
+An add-on's compose override, here for a generic `my-addon` image that serves MCP at `/mcp` on port 8080. If you already have a `compose.override.yml`, add these entries to it instead of replacing it, and append your address to any `MINDSTONE_STACK_MCP_URLS` value already there (Compose replaces a variable's value, it does not join two):
+
+```yaml
+services:
+  gateway:
+    environment:
+      # Every stack add-on's address, comma-separated: append, never replace.
+      MINDSTONE_STACK_MCP_URLS: http://my-addon:8080/mcp
+    networks: [my-addon]
+    # As the deck service's file does: the host's search domain is never added to the stack's service names.
+    dns_search: ["."]
+
+  my-addon:
+    image: example/my-addon:1.0.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks: [my-addon]
+
+networks:
+  # The gateway and the add-on only. Internal: the add-on has no route out.
+  my-addon:
+    internal: true
+```
+
+Then add the server on the Console's MCP page at `http://my-addon:8080/mcp`, list its tools and allow the ones you want. Two add-ons are `MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/mcp,http://other-addon:9000/mcp"`.
 
 ## What is spoken
 
