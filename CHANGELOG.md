@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **A JSON file the agent hands you downloads as `.json`** (#426). A JSON file from a tool, such as a generated scenario file, used to arrive as `scenario.json.bin` (`application/octet-stream`), and had to be renamed before another product would take it. It now keeps its name and is served as `application/json`. Like every download, it is an attachment with nosniff and a sandbox CSP, so the browser saves it and never shows or runs it. Names that only contain `json` are unchanged: `a.json.exe` and `x.jsonp` still get `.bin`. Through a Console that doesn't list `application/json` yet, the file is still saved as `scenario.json`, sent as `application/octet-stream`. `scripts/smoke-files.sh` covers the name, the type and the download headers. Guide: `docs/operations/FILES.md`.
+
 ## [0.3.2-beta] - 2026-12-08
 
 Tested with **MindStone Console 0.2.2-beta**.
