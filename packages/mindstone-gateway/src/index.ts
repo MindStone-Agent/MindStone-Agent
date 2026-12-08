@@ -209,9 +209,13 @@ export {
   TEAMS_MESSAGES_PATH,
   isAllowedTeamsServiceUrl,
   teamsActivityToInbound,
+  teamsChannelConfigIssues,
+  isDocumentedTeamsServiceUrl,
+  TEAMS_SERVICE_URL_HOSTS,
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, teamsChannelConfigIssues as teamsIssues } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -6931,6 +6935,59 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/admin/connectors/teams/test") {
+    // The Teams connector's own check (#405): a real client-credentials token request to the tenant's Entra
+    // token endpoint with the saved app id and client secret (the connector's probe). It sends the stored
+    // secret to that endpoint, so it needs the advanced-settings permission, like saving the settings. The
+    // answer and the audit carry ok and the connector's fixed detail (an HTTP status and OAuth error code at
+    // most), redacted with the secret and the token; never the secret.
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    if (Object.keys(body).length > 0) {
+      refuse(400, { error: "the body must be empty ({})" }, { reason: "invalid", target: "teams_test" });
+      return;
+    }
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });
+      return;
+    }
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const channelConfig = ((loaded.config?.channels ?? {}) as Record<string, unknown>).teams;
+    if (!channelConfig || typeof channelConfig !== "object" || Array.isArray(channelConfig)) {
+      refuse(409, { error: "Microsoft Teams isn't configured yet: save its settings first" }, { reason: "not_configured", target: "teams_test" });
+      return;
+    }
+    const teamsConfig = channelConfig as Record<string, unknown>;
+    const secrets = new Set<string>();
+    const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
+    const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+    if (resolved?.present) secrets.add(resolved.value);
+    const ctx: ConnectorContext = {
+      config: loaded.config,
+      channelConfig: teamsConfig,
+      credential: resolved?.present ? resolved.value : undefined,
+      registerSecret: (value) => {
+        if (value) secrets.add(value);
+      },
+    };
+    let result: { ok: boolean; detail?: string };
+    try {
+      result = await TEAMS_CONNECTOR_IMPL.probe!(ctx);
+    } catch (error) {
+      result = { ok: false, detail: error instanceof Error ? error.message : String(error) };
+    }
+    let detail = result.detail ?? "";
+    for (const secret of [...secrets].flatMap(credentialForms).sort((a, b) => b.length - a.length)) detail = detail.split(secret).join("***");
+    detail = maskInlineSecrets(detail).slice(0, 500);
+    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true });
+    sendJson(res, 200, { ok: true, test: { ok: result.ok === true, detail } });
+    return;
+  }
+
   const sectionMatch = /^\/admin\/config\/([A-Za-z]+)$/.exec(url.pathname);
   if (req.method === "PATCH" && sectionMatch) {
     const section = sectionMatch[1]!;
@@ -7030,6 +7087,20 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
       }
+      // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
+      // object ids, documented Bot Connector hosts). Refused while the connector would be on; stored with the
+      // problems as warnings while it is off, so a broken section can always be turned off.
+      let teamsWarnings: string[] = [];
+      if (section === "channels" && changed.some((path) => path === "channels.teams" || path.startsWith("channels.teams."))) {
+        const teamsSection = (merged as Record<string, unknown> | undefined)?.teams;
+        const teamsProblems = teamsIssues(teamsSection);
+        const teamsOn = teamsSection !== undefined && teamsSection !== null && typeof teamsSection === "object" && (teamsSection as { enabled?: unknown }).enabled !== false;
+        if (teamsProblems.length > 0 && teamsOn) {
+          refuse(422, { error: "the Microsoft Teams settings don't validate", errors: teamsProblems.map((issue) => ({ error: issue })) }, { section, reason: "teams_invalid" });
+          return;
+        }
+        teamsWarnings = teamsProblems.map((issue) => `not valid (Teams is off, so it isn't used): ${issue}`);
+      }
       const advanced = changed.filter((path) => isAdvancedChange(path, next, current));
       if (advanced.length > 0 && !readAdminPermissions(paths.dataDir).advancedSettings) {
         refuse(403, {
@@ -7045,7 +7116,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length ? { warnings: classificationWarnings } : {}) });
+      // A patch is one section, so at most one of these has anything in it.
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length ? { warnings: classificationWarnings } : {}), ...(teamsWarnings.length ? { warnings: teamsWarnings } : {}) });
     });
     return;
   }

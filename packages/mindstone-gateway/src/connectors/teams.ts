@@ -39,9 +39,10 @@ import {
  *     conversation-reference cache on disk, so a queued reply still goes out
  *     after a restart. Reply-only: no proactive first contact.
  *
- * Credentials are refs: the app password is the framework-primary credential
- * (tokenEnv/tokenFile); the app id and tenant id come from appIdEnv/appIdFile
- * and tenantIdEnv/tenantIdFile. Nothing here logs a token or a message body.
+ * The app password is a ref, the framework-primary credential (tokenEnv/tokenFile);
+ * the app id and tenant id are plain values (appId, tenantId: what the Console
+ * saves, #405) or refs (appIdEnv/appIdFile, tenantIdEnv/tenantIdFile), one or
+ * the other. Nothing here logs a token or a message body.
  */
 
 export const TEAMS_MESSAGES_PATH = "/api/messages";
@@ -198,6 +199,70 @@ export function isAllowedTeamsServiceUrl(serviceUrl: string, allowlist: readonly
 }
 
 // ---------------------------------------------------------------------------
+// Admin write check (#405): what the Console may save under channels.teams
+// ---------------------------------------------------------------------------
+
+/**
+ * The Bot Connector hosts Microsoft documents for Teams' global service URLs, one per cloud
+ * (public, GCC, GCC High, DoD): "Send proactive messages" on Microsoft Learn. An allowedServiceUrls
+ * entry saved from the Console must be https on one of these, or a loopback stub.
+ */
+export const TEAMS_SERVICE_URL_HOSTS = [
+  "smba.trafficmanager.net",
+  "smba.infra.gcc.teams.microsoft.com",
+  "smba.infra.gov.teams.microsoft.us",
+  "smba.infra.dod.teams.microsoft.us",
+] as const;
+
+const LOWER_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function senderListIssues(key: string, value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return [`channels.teams.${key} must be a list of Entra object IDs`];
+  const bad = value.filter((entry) => typeof entry !== "string" || !LOWER_GUID.test(entry)).length;
+  // The entries are never quoted back: one is a person's id, and a problem names the field only.
+  return bad > 0 ? [`channels.teams.${key}: ${bad} ${bad === 1 ? "entry isn't" : "entries aren't"} an Entra object ID (a GUID in lower case; "*" is not allowed)`] : [];
+}
+
+/** Whether an allowedServiceUrls entry is one the Console may save: https on a documented Bot Connector host, or a loopback stub. */
+export function isDocumentedTeamsServiceUrl(value: string): boolean {
+  const url = parseHttpUrl(value);
+  if (!url || url.search || url.hash) return false;
+  if (isLoopbackHost(url)) return true;
+  return url.protocol === "https:" && url.port === "" && (TEAMS_SERVICE_URL_HOSTS as readonly string[]).includes(url.hostname);
+}
+
+/**
+ * Problems with a `channels.teams` section as an admin write would store it (#405). Field names only,
+ * never a value. The connector checks the same things again when it starts; this lets the admin API
+ * refuse them when they are saved instead.
+ */
+export function teamsChannelConfigIssues(section: unknown): string[] {
+  if (section === undefined || section === null) return [];
+  if (typeof section !== "object" || Array.isArray(section)) return ["channels.teams must be an object"];
+  const teams = section as Record<string, unknown>;
+  const issues: string[] = [];
+  if (teams.enabled !== undefined && typeof teams.enabled !== "boolean") issues.push("channels.teams.enabled must be true or false");
+  for (const [plain, env, file, label] of [["appId", "appIdEnv", "appIdFile", "app (client) ID"], ["tenantId", "tenantIdEnv", "tenantIdFile", "directory (tenant) ID"]] as const) {
+    const value = teams[plain];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !GUID.test(value.trim())) issues.push(`channels.teams.${plain} must be the ${label}, a GUID`);
+    if (teams[env] !== undefined || teams[file] !== undefined) issues.push(`channels.teams: set ${plain} or ${env}/${file}, not both`);
+  }
+  issues.push(...senderListIssues("allowedSenders", teams.allowedSenders));
+  issues.push(...senderListIssues("ownerSenders", teams.ownerSenders));
+  if (teams.allowedServiceUrls !== undefined) {
+    const urls = teams.allowedServiceUrls;
+    if (!Array.isArray(urls) || urls.length === 0) {
+      issues.push("channels.teams.allowedServiceUrls must be a non-empty list of URLs (remove it to use the default)");
+    } else if (urls.some((entry) => typeof entry !== "string" || !isDocumentedTeamsServiceUrl(entry))) {
+      issues.push(`channels.teams.allowedServiceUrls: each entry must be https on a Teams Bot Connector host (${TEAMS_SERVICE_URL_HOSTS.join(", ")}) with no query, or a loopback address for a local stub`);
+    }
+  }
+  return issues;
+}
+
+// ---------------------------------------------------------------------------
 // Bot Connector JWT verification
 // ---------------------------------------------------------------------------
 
@@ -340,6 +405,21 @@ function stringSetting(ctx: ConnectorContext, key: string): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+/**
+ * The app id or tenant id: the plain value (`appId`, `tenantId`: identifiers, not secrets, which the
+ * Console saves, #405), or a ref (`…Env`/`…File`). Both at once is refused: which one wins would be a guess.
+ */
+function resolveIdentifier(ctx: ConnectorContext, plainKey: string, envKey: string, fileKey: string, label: string): string {
+  const plain = ctx.channelConfig[plainKey];
+  const hasRef = ctx.channelConfig[envKey] !== undefined || ctx.channelConfig[fileKey] !== undefined;
+  if (plain !== undefined) {
+    if (hasRef) throw new Error(`Teams ${label}: set ${plainKey} or ${envKey}/${fileKey}, not both`);
+    if (typeof plain !== "string" || !plain.trim()) throw new Error(`Teams ${label} (${plainKey}) must be a non-empty string`);
+    return plain.trim();
+  }
+  return resolveRef(ctx, envKey, fileKey, label);
+}
+
 function resolveRef(ctx: ConnectorContext, envKey: string, fileKey: string, label: string): string {
   const ref = connectorCredentialRefFromChannelConfig({ tokenEnv: ctx.channelConfig[envKey], tokenFile: ctx.channelConfig[fileKey] });
   const resolved = ref ? resolveConnectorCredential(ref) : undefined;
@@ -359,8 +439,8 @@ type TeamsSettings = {
 /** Everything the connector needs, resolved and validated; throws (fail closed) on anything missing. */
 function teamsSettings(ctx: ConnectorContext): TeamsSettings {
   if (!ctx.credential) throw new Error("Teams app password is not resolved (configure tokenEnv or tokenFile)");
-  const appId = resolveRef(ctx, "appIdEnv", "appIdFile", "app id");
-  const tenantId = resolveRef(ctx, "tenantIdEnv", "tenantIdFile", "tenant id").toLowerCase();
+  const appId = resolveIdentifier(ctx, "appId", "appIdEnv", "appIdFile", "app id");
+  const tenantId = resolveIdentifier(ctx, "tenantId", "tenantIdEnv", "tenantIdFile", "tenant id").toLowerCase();
   // An empty or malformed tenant would allow nobody anyway; refuse to start instead.
   if (!GUID.test(tenantId)) throw new Error("Teams tenant id must be the directory (tenant) GUID");
   let allowedServiceUrls = DEFAULT_ALLOWED_SERVICE_URLS;
@@ -548,7 +628,7 @@ const TEAMS_SETUP: ConnectorSetupAdapter = {
         "2. An Azure Bot resource on that app, with the Microsoft Teams channel enabled.",
         `3. Its messaging endpoint set to https://<your public host>${TEAMS_MESSAGES_PATH}, reverse-proxied to the Gateway.`,
         "4. A Teams app package for the bot uploaded to your tenant.",
-        "See docs/operations/TEAMS_CONNECTOR_DESIGN.md.",
+        "See docs/operations/TEAMS_SETUP.md (or set it up in the Console: Settings > Microsoft Teams).",
       ].join("\n"),
       "Microsoft Teams",
     );
