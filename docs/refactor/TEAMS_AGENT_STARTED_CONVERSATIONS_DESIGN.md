@@ -1,6 +1,6 @@
 # Agent-started conversations in Teams: design (#405 part 3)
 
-**Status:** design only. Nothing here is built. Cairn's review is applied (agent naming and reply routing, confirmed pairing, recorded completions for trigger C, the keyed audit hash, exact "stop", the first `serviceUrl`). Aegis reviews next, then Clint decides the open questions in section 9.
+**Status:** design only. Nothing here is built. Cairn's review is applied (agent naming and reply routing, confirmed pairing, recorded completions for trigger C, the keyed audit hash, exact "stop", the first `serviceUrl`), and so are Aegis's asks (a countable decision for every refusal, held versus capped, an expiry bound for held messages, announcements never in the agent's own voice). Aegis confirms, then Clint decides the open questions in section 9.
 
 **The ask (Clint, 2026-12-07, through #405):** today the Teams connector only replies. Some situations will need the agent to start a conversation; which ones is still to be decided. Before any build, the design has to cover:
 - which triggers may start a conversation, and which never may;
@@ -26,7 +26,17 @@ One rule carries most of the safety: **an agent starts a conversation only with 
 
 The flow, when a trigger fires:
 1. The trigger (section 3) names the agent and the reason.
-2. The gateway checks, in order: the Admin has turned agent-started messages on for this Owner and this agent; the Owner hasn't opted out; the Owner is paired with a Teams identity (section 5); it isn't quiet hours for the Owner; the caps aren't used up (section 6). Any failure: the message isn't sent; it goes to the Console notification list instead (or is held to the end of quiet hours, section 6), and the reason is recorded.
+2. The gateway checks, in this order, and stops at the first that fails:
+   1. the kill switch is off;
+   2. the Admin has turned agent-started messages on for this Owner and this agent;
+   3. the Admin allows this trigger type;
+   4. the Owner hasn't opted out (for all agents, or this one);
+   5. the Owner is paired with a Teams identity (section 5), and a conversation reference exists;
+   6. that identity is in `allowedSenders`;
+   7. it isn't the Owner's quiet hours (section 6);
+   8. the caps aren't used up (section 6).
+
+   Each check that fails has its own audit decision (section 7), so every refusal can be counted. A failure at 7 holds the message to the end of quiet hours. Any other failure means it's not sent: it goes to the Console notification list instead, with the reason.
 3. The message goes to the Owner's 1:1 conversation with the bot, through the delivery queue. It opens with the agent's name (section 5, "Many agents, one chat"), because every agent the Owner has shares that one chat.
 4. One audit record is written (section 7), and the message is added to that agent's transcript as an agent-started turn. A reply in Teams is routed back to that agent (section 5) and continues the same conversation.
 
@@ -50,6 +60,7 @@ The flow, when a trigger fires:
 - A message to a User from another User's agent.
 - A group chat or channel the agent wasn't added to; and, in the first phase, any group chat or channel at all.
 - A message after the Owner has opted out, or during the Owner's quiet hours (held, not dropped).
+- An Admin announcement (E, if Clint chooses it) presented as the agent's own message (Q3).
 - Content the Owner hasn't already been able to see in the Console: the message is a notice or a result, never a new channel for something the Console would refuse (data classification gates still apply to what the agent writes).
 
 ## 4. Who controls it
@@ -73,7 +84,7 @@ The flow, when a trigger fires:
 **Where the `serviceUrl` comes from for the first conversation.** The Bot Connector needs a `serviceUrl` before the bot can create a conversation, and a person who has never written to the bot hasn't supplied one. In order of preference:
 1. **The install event.** When the Teams admin pre-installs the app for a person, Teams sends the bot an `installationUpdate` activity (and a `conversationUpdate` with the bot as the member added) for that person's personal scope. It carries the `serviceUrl` and the new 1:1 conversation id. The connector stores them as that person's reference, so with pre-install (option 1) the reference usually exists before any trigger fires.
 2. **Any earlier activity from the same tenant.** The `serviceUrl` is per tenant and region, not per person, so one stored from another person's activity in the same tenant serves.
-3. **Neither:** the trigger isn't sent; it goes to the Console notification list with the reason `no_teams_reference`, and the Admin sees an "install not seen yet" note on the connector page. MindStone doesn't guess a regional endpoint.
+3. **Neither:** the trigger isn't sent; it goes to the Console notification list with the decision `refused_no_teams_reference`, and the Admin sees an "install not seen yet" note on the connector page. MindStone doesn't guess a regional endpoint.
 
 Whatever its source, the `serviceUrl` must pass `allowedServiceUrls`, as replies already do. Build checks the install activities against Microsoft's current documentation and the live tenant leg.
 
@@ -101,7 +112,15 @@ Whatever its source, the `serviceUrl` must pass `allowedServiceUrls`, as replies
 ## 6. Limits
 
 - **Caps** (Admin-set, with defaults Clint picks; section 9, Q2): per Owner per day across all their agents, per agent per day, and per install per hour. A trigger over its cap goes to the Console notification list with the reason.
-- **Quiet hours:** per User, in the User's time zone (from their settings), within the Admin's default. A message due in quiet hours is held to the end of them, then sent if it's still current (a reminder for a time that has passed is sent with "this was due at ..."). Held messages count toward the next day's cap.
+- **Quiet hours:** per User, in the User's time zone (from their settings), within the Admin's default. A message due in quiet hours is **held**, not dropped: deferred to the end of the quiet hours. Then it goes through every check in section 2 again, since the Admin may have turned messages off or the Owner may have opted out overnight. It's sent only if it's still current (below). A held message counts toward the cap of the day it's sent, so a held message can still be capped at 08:00. That is recorded as `capped`, linked to the earlier `held_quiet_hours` record.
+- **Still current.** Every trigger occurrence carries a `valid_until`, set when it fires:
+  - a reminder with a due time (trigger A): the due time plus a grace period (illustrative: 1 hour);
+  - an approval waiting (B): while the approval is still pending. Once it's decided or expired, the notice is never sent;
+  - a scheduled result or a completion notice (A, C): 24 hours after the event (illustrative). These stay true, but a day-old notice is no longer one;
+  - a late answer (D), if chosen: the same 24 hours.
+
+  At the end of quiet hours, a held message past its `valid_until` is not sent. It's recorded as `expired_while_held`, and the Console notification list keeps it. So a reminder that was true at 18:00 is never delivered at 09:00 as if it were current. A held message that is sent says when it was raised ("Held for your quiet hours, raised at 18:04"). Clint picks the grace and the 24 hours with the other defaults (Q2).
+- **Held is not capped.** A held message is deferred and re-checked later. A capped one is dropped from Teams for good and lands only in the Console notification list. They're recorded as different decisions, and the Console shows them differently.
 - **No repeats:** one message per trigger occurrence; a retry after a failure never sends a second copy.
 - **Only paired and allowed:** the recipient must be paired (section 5) and in `allowedSenders`.
 - **The kill switch** (section 4) stops everything at once and is audited.
@@ -109,10 +128,30 @@ Whatever its source, the `serviceUrl` must pass `allowedServiceUrls`, as replies
 ## 7. Audit
 
 Every agent-started message, sent or not, writes one record to `<dataDir>/logs/agent-started.jsonl` (0600):
-- time, agent id, Owner key, recipient's Entra object id, trigger type and id (the schedule, approval or request), the decision (`sent`, `held`, `capped`, `opted_out`, `not_paired`, `quiet_hours`, `failed`) and the delivery result;
+- time, agent id, Owner key, recipient's Entra object id, trigger type and id (the schedule, approval or request), an occurrence id (shared by every record about the same occurrence, so a hold and its outcome link up), the decision and the delivery result;
 - the message's length and an HMAC-SHA256 of its text under a per-install key, never the text itself. A plain hash of a short message ("Report ready") could be reversed by hashing likely messages; the keyed hash can't be checked without the key. The key is generated at install, stored with the gateway's other secrets (0600), and never shown in the Console. It lets support confirm that a given text was the one sent, when the Owner supplies the text.
 
 Pairing events (link requested, confirmed, rejected, expired, unlinked, refused for tenant or rate) write their own records to the same file, without the code itself.
+
+**Decisions.** One value per outcome, one per check in section 2, so every path is countable:
+
+| Decision | When | What happens to the message |
+|---|---|---|
+| `sent` | every check passed and delivery succeeded | delivered in Teams |
+| `refused_kill_switch` | check 1 | notification list |
+| `refused_admin_off` | check 2 | notification list |
+| `refused_trigger_not_allowed` | check 3 | notification list |
+| `refused_opted_out` | check 4 | notification list |
+| `refused_not_paired` | check 5, no pairing | notification list |
+| `refused_no_teams_reference` | check 5, paired but no conversation reference yet (section 5) | notification list |
+| `refused_not_allowed` | check 6, not in `allowedSenders` | notification list |
+| `held_quiet_hours` | check 7: deferred, not dropped | re-checked at the end of quiet hours; a second record follows |
+| `expired_while_held` | a held message past its `valid_until` | notification list |
+| `capped` | check 8: dropped from Teams for good | notification list |
+| `duplicate_suppressed` | a retry of an occurrence already sent | nothing new sent |
+| `failed` | every check passed, but delivery failed after the queue's retries | notification list, with the delivery error |
+
+**Why the counts matter.** Admins never see message text, so these counts are the only way to answer "why did my agent never message me?". The Admin's view shows them per User and per agent, by decision and trigger type. The `refused_kill_switch`, `refused_admin_off` and `refused_not_allowed` counts also show security controls doing their job. The Owner sees their own records in the Console notification list.
 
 The text is in that agent's transcript, which the Owner can read. Admins see the audit records (who was messaged, when and why) but not the text, matching "Admins never read Users' chats" in the multi-user design (section 4.4 there). The Console's notification list shows the Owner their own records.
 
@@ -136,9 +175,11 @@ Each is a choice, not a default this design assumes.
 
 A and B carry the least risk, since the Owner set each one up. F carries the most.
 
-**Q2. Default limits.** For example (illustrative numbers): 5 messages per Owner per day, 3 per agent per day, quiet hours 18:00 to 08:00 in the User's time zone. What should the defaults be, and can a User widen their own quiet hours or only narrow them?
+**Q2. Default limits.** For example (illustrative numbers): 5 messages per Owner per day, 3 per agent per day, quiet hours 18:00 to 08:00 in the User's time zone. What should the defaults be, and can a User widen their own quiet hours or only narrow them? Also: how long a held message stays current (section 6; illustrative: a reminder's due time plus 1 hour, other notices 24 hours).
 
 **Q3. Admin announcements (E):** in scope at all? If yes, should they go through the Admin's own agent (one sender, clearly the Admin) or through each User's agent?
+
+Whichever you pick, an announcement never arrives as the agent's own message (Aegis). It's marked as an announcement from the named Admin, in its own card style, and the agent never repeats it in its own words or vouches for it. Otherwise a User's trusted agent becomes a phishing channel: a compromised Admin account could speak through every agent at once. That's why the Admin's own agent, as the single sender, is the safer of the two.
 
 **Q4. Pairing without Entra sign-in:** allow the one-time code, or require Entra sign-in for agent-started messages?
 
@@ -150,7 +191,9 @@ A and B carry the least risk, since the Owner set each one up. F carries the mos
 
 ## 10. Testing, when it's built
 
-- Each refusal path: Admin off, trigger type not allowed, Owner opted out, not paired, not allowed, quiet hours (held, then sent), cap reached, kill switch on. Each goes to the notification list with its reason, and writes its audit record.
+- Each decision in section 7 has a test that reaches it and checks its audit record: kill switch on, Admin off, trigger type not allowed, opted out, not paired, no conversation reference, not in `allowedSenders`, held, expired while held, capped, duplicate suppressed, failed, and sent. Every refusal lands in the notification list with its reason.
+- Held is not capped: a message held overnight and then sent records `held_quiet_hours`, then `sent`, under one occurrence id. One held while the Admin turns messages off overnight records `held_quiet_hours`, then `refused_admin_off`. One that reaches 08:00 over the cap records `held_quiet_hours`, then `capped`.
+- Still current: a reminder due at 18:00, held to 08:00, records `expired_while_held` and is never sent. An approval decided overnight is never sent. A completion notice raised at 18:04 is sent at 08:00, saying when it was raised.
 - A trigger can't be created from inbound text: a channel message asking the agent to message someone produces no agent-started message.
 - A User's agent can't message another User; an unpaired Entra object id is refused.
 - Pairing: an expired code, a reused code, a code sent from another tenant and a code past the attempt limit are refused. A code sent by a second Teams user shows that user's name and UPN in the Console, and rejecting it links nothing. No link exists until the Console confirmation. Each case writes its audit record.
@@ -158,7 +201,7 @@ A and B carry the least risk, since the Owner set each one up. F carries the mos
 - Many agents: each agent-started message names its agent; a quoted reply, a named reply, a reply inside the window and one outside it each reach the agent the rules in section 5 pick; a reply never reaches an Admin agent.
 - Trigger C: a model reply saying "done" with no recorded completion sends nothing.
 - The audit holds the keyed hash, not a plain one: the same text under two installs gives different values.
-- A first conversation with no stored reference and no install event goes to the notification list as `no_teams_reference`; an install event creates the reference.
+- A first conversation with no stored reference and no install event goes to the notification list as `refused_no_teams_reference`; an install event creates the reference.
 - Teams: the 1:1 conversation is created against a stub Bot Connector; a 429 is retried without a duplicate; a `serviceUrl` outside the allow-list is refused.
 - The live tenant leg (#405 part 2's runbook) gets an agent-started step once part 2 has run.
 
