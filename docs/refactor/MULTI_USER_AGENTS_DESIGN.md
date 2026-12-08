@@ -341,6 +341,24 @@ one does, the Console gets its own picker. Either way, the gateway checks owners
   applies the change from the next message; the change is audited. The
   gateway enforces the agent's model, and the allowlist when one is set, on every turn: a request
   naming another model is refused, whatever the Console sent.
+- **Explaining the model to Users, and why.** A User sees which model their agent uses, read-only
+  when the policy doesn't let them change it, with a short plain explanation: models differ in how
+  much of the conversation they can hold (shown as context size in plain terms, for example "about
+  300 pages of text"), in how well they use tools, and in cost, so the Admin manages them centrally.
+  Beside it, **Request a change** sends a request through the same path as persona requests (9.3),
+  so the Admin sees it in the approvals list. Where the policy lets Users choose, each allowed model
+  shows its context size in the same plain terms, and choosing a smaller window than the current
+  conversation needs shows the long-conversation warning above before it applies.
+  - **The gateway's refusal is readable.** A turn naming a model the agent isn't allowed gets a
+    human-readable message in the reply ("This agent uses <model>, which your administrator manages.
+    You can ask for a change from the model panel."), never a bare 403.
+  - **Docs:** a short section for Admins (the policy options in Q19, how to set an agent's model and
+    the allowlist, how change requests arrive) and one for Users (why the model is fixed, how to ask
+    for a change).
+  - **Done when** (with issue 3, #391): a component test covers the read-only display, the
+    explanation and Request a change, and the chooser with context sizes and the smaller-window
+    warning where allowed. J19 asserts that a User can't change the model, sees the explanation, and
+    gets the readable refusal on a direct API attempt.
 - **Persona toggles from the header,** under the agent's name: the agent's `enabledPersonas` (9.4),
   each with a switch, plus "Request a persona" (9.3).
 
