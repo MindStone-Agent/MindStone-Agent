@@ -70,6 +70,7 @@ function Install-MindStoneStack {
     $MsaRepo = 'MindStone-Agent/MindStone-Agent'
     $ConsoleRepo = 'MindStone-Agent/mindstone-console'
     $ConsoleGitUrl = "https://github.com/$ConsoleRepo.git"
+    $MsaGitUrl = "https://github.com/$MsaRepo.git"
     # The Console is built from a local shallow clone at the pinned ref (#174), so Docker applies the
     # Console's .dockerignore (it doesn't to a git-URL build context). It lives in the install folder.
     $ConsoleCloneName = 'console-src'
@@ -96,7 +97,7 @@ function Install-MindStoneStack {
     $CreatedFiles = @('compose.yml', 'librechat.yaml', 'console.env.example', '.env', 'gateway.env', 'console.env', 'search.env', 'admin-password', '.admin-created', $Marker)
     # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env
     # only: the installer's own docker compose commands run without them.
-    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID)$'
+    $ComposeEnvPattern = '^(COMPOSE_.*|OLLAMA_BASE_URL|CONSOLE_PORT|MINDSTONE_GATEWAY_PORT|MINDSTONE_REF|CONSOLE_REF|MINDSTONE_REF_NAME|CONSOLE_REF_NAME|MINDSTONE_INSTALLER|MINDSTONE_LOCAL_SOURCE|MINDSTONE_BUILD_CONTEXT|CONSOLE_BUILD_CONTEXT|MINDSTONE_MONGO_DATA|MINDSTONE_MONGO_USER|UID|GID)$'
     $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     $PathComparison = [StringComparison]::Ordinal
@@ -146,8 +147,10 @@ Usage:
 Options:
   -Dir PATH           Install folder. Default: `$HOME\$DefaultDirName. It must be new,
                       empty, or an earlier stack install
-  -Ref REF            MindStone-Agent git ref to install. Default: main
-  -ConsoleRef REF     MindStone Console git ref to install. Default: main. Cloned with
+  -Ref REF            MindStone-Agent git ref to install: a release tag (v0.3.5-beta),
+                      a branch or a full commit. Default: main. .env keeps the commit
+                      it is at, and the ref as given
+  -ConsoleRef REF     MindStone Console git ref to install, the same way. Default: main. Cloned with
                       git into <dir>\$ConsoleCloneName and built there (git is required
                       unless -ConsoleSource is given)
   -Source PATH        Build MindStone-Agent from this local checkout instead of
@@ -722,6 +725,25 @@ Your own changes to the stack (a GPU for Ollama, extra mounts) go in
         return ((Invoke-Git @('check-ref-format', '--allow-onelevel', $GitRef)).ExitCode -eq 0)
     }
 
+    # The commit a tag or branch of a repository is at (#461), asked of the repository
+    # itself (git ls-remote, no API rate limit). A tag is preferred to a branch of the
+    # same name, as git does; an annotated tag is followed to its commit. Returns the
+    # commit, '' when the repository has no such tag or branch, or $null when it
+    # couldn't be reached.
+    function Resolve-GitRef([string]$GitUrl, [string]$GitRef) {
+        $result = Invoke-Git @('ls-remote', $GitUrl, "refs/tags/$GitRef", "refs/tags/$GitRef^{}", "refs/heads/$GitRef")
+        if ($result.ExitCode -ne 0) { return $null }
+        $found = @{}
+        foreach ($line in $result.Output.Split("`n")) {
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Count -eq 2 -and $parts[0] -cmatch '\A[0-9a-f]{40}\z') { $found[$parts[1]] = $parts[0] }
+        }
+        foreach ($name in @("refs/tags/$GitRef^{}", "refs/tags/$GitRef", "refs/heads/$GitRef")) {
+            if ($found.ContainsKey($name)) { return $found[$name] }
+        }
+        return ''
+    }
+
     # Deletes a folder and everything in it (git's read-only object files included),
     # if it is there. A link or junction is removed itself, never what it points to.
     function Clear-Tree([string]$Path) {
@@ -1124,8 +1146,16 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             return $Value
         }
 
-        $agentGitRef = Get-Setting 'MINDSTONE_REF' $Ref 'MINDSTONE_REF' 'main'
-        $consoleGitRef = Get-Setting 'CONSOLE_REF' $ConsoleRef 'CONSOLE_REF' 'main'
+        # The refs as given (#461): a parameter, else the stack's variable, else the name an
+        # earlier run kept (MINDSTONE_REF_NAME), else .env's ref (an install from before #461,
+        # or a commit), else main. A bare re-run so follows what was given: a branch moves on,
+        # a tag stays. .env's MINDSTONE_REF and CONSOLE_REF get the commit that is installed.
+        $agentRefName = Get-Setting 'MINDSTONE_REF_NAME' $Ref 'MINDSTONE_REF' ''
+        if (-not $agentRefName) { $agentRefName = Get-Setting 'MINDSTONE_REF' '' '' 'main' }
+        $consoleRefName = Get-Setting 'CONSOLE_REF_NAME' $ConsoleRef 'CONSOLE_REF' ''
+        if (-not $consoleRefName) { $consoleRefName = Get-Setting 'CONSOLE_REF' '' '' 'main' }
+        $agentGitRef = $agentRefName
+        $consoleGitRef = $consoleRefName
         # Local checkouts to build from: a parameter, else the one an earlier run kept
         # in .env. No session variable is read for these. A build context set in .env
         # by hand that isn't an absolute path (a git URL, say) is left as it is, and
@@ -1197,6 +1227,28 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         foreach ($gitRef in @($agentGitRef, $consoleGitRef)) {
             if (-not (Test-GitRef $gitRef)) { Exit-Install "Not a git ref: $gitRef" }
         }
+        # Pin a ref from GitHub to its commit (#461), before anything is written: compose builds
+        # and the files come from that commit, and the host updater (on macOS and Linux) reads the
+        # installed version there. A local checkout ignores its ref, so it isn't looked up. The
+        # Console's clone gives its own commit (below); a Console built from a URL in .env still
+        # takes its files from GitHub.
+        function Get-PinnedRef([string]$What, [string]$GitUrl, [string]$Repo, [string]$GitRef) {
+            if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return $GitRef }
+            if (-not $S.Git) {
+                Write-InstallWarning "git isn't installed, so $What's ref $GitRef isn't pinned to a commit in .env. Install git and run this again, or give a full commit as the ref."
+                return $GitRef
+            }
+            $sha = Resolve-GitRef $GitUrl $GitRef
+            if ($null -eq $sha) { Exit-Install "github.com/$Repo couldn't be reached to look up $What's ref $GitRef. Check this machine's internet connection and run this again." }
+            if (-not $sha) { Exit-Install "$What has no release tag or branch $GitRef on github.com/$Repo. Give a release, as in -Ref v0.3.5-beta, a branch, or a full 40-character commit." }
+            return $sha
+        }
+        if (-not $msaCheckout) { $agentGitRef = Get-PinnedRef 'MindStone-Agent' $MsaGitUrl $MsaRepo $agentRefName }
+        if ($consoleOtherContext) { $consoleGitRef = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName }
+        function Get-ShownCommit([string]$GitRef) {
+            if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
+            return 'not pinned to a commit'
+        }
         # The address the gateway container uses for Ollama.
         if ($gatewayOllamaUrl -cnotmatch '\Ahttps?://[^/\s]+(/\S*)?\z') { Exit-Install "Not an http(s) URL for Ollama: $gatewayOllamaUrl" }
         $ollamaHost = $gatewayOllamaUrl.Substring($gatewayOllamaUrl.IndexOf('://') + 3).Split('/')[0]
@@ -1267,16 +1319,16 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($msaCheckout) {
             Write-InstallLog "MindStone-Agent:    $(Get-SourceDescription $msaCheckout)"
         } elseif ($msaOtherContext) {
-            Write-InstallLog "MindStone-Agent:    built from $msaOtherContext (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/$MsaRepo at $agentGitRef"
+            Write-InstallLog "MindStone-Agent:    built from $msaOtherContext (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/$MsaRepo at $agentRefName ($(Get-ShownCommit $agentGitRef))"
         } else {
-            Write-InstallLog "MindStone-Agent:    github.com/$MsaRepo at $agentGitRef"
+            Write-InstallLog "MindStone-Agent:    github.com/$MsaRepo at $agentRefName ($(Get-ShownCommit $agentGitRef))"
         }
         if ($consoleCheckout) {
             Write-InstallLog "MindStone Console:  $(Get-SourceDescription $consoleCheckout)"
         } elseif ($consoleOtherContext) {
-            Write-InstallLog "MindStone Console:  built from $consoleOtherContext (CONSOLE_BUILD_CONTEXT in .env); files from github.com/$ConsoleRepo at $consoleGitRef"
+            Write-InstallLog "MindStone Console:  built from $consoleOtherContext (CONSOLE_BUILD_CONTEXT in .env); files from github.com/$ConsoleRepo at $consoleRefName ($(Get-ShownCommit $consoleGitRef))"
         } else {
-            Write-InstallLog "MindStone Console:  github.com/$ConsoleRepo at $consoleGitRef (a shallow clone in $cloneDir, built there)"
+            Write-InstallLog "MindStone Console:  github.com/$ConsoleRepo at $consoleRefName (a shallow clone in $cloneDir, built there)"
         }
         # Run from a checkout (a fork, say) without -Source: say it isn't what gets built.
         if (-not $msaCheckout -and -not $msaOtherContext -and $ScriptCheckout) {
@@ -1309,6 +1361,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
         Write-EnvValue $S.EnvFile 'COMPOSE_PROJECT_NAME' $S.Project
         Write-EnvValue $S.EnvFile 'MINDSTONE_REF' $agentGitRef
+        Write-EnvValue $S.EnvFile 'MINDSTONE_REF_NAME' $agentRefName
         # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
         Write-EnvValue $S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'
         # Which half is built from a local checkout (#375): both, msa, console, or 0 (none). A half from a checkout
@@ -1318,7 +1371,10 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if ($msaCheckout -and $consoleCheckout) { $localSource = 'both' } elseif ($msaCheckout) { $localSource = 'msa' } elseif ($consoleCheckout) { $localSource = 'console' }
         Write-EnvValue $S.EnvFile 'MINDSTONE_LOCAL_SOURCE' $localSource
         # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
-        if (-not $consoleClone) { Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef }
+        if (-not $consoleClone) {
+            Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
+            Write-EnvValue $S.EnvFile 'CONSOLE_REF_NAME' $consoleRefName
+        }
         Write-EnvValue $S.EnvFile 'CONSOLE_PORT' $consolePort
         Write-EnvValue $S.EnvFile 'MINDSTONE_GATEWAY_PORT' $gatewayPort
         Write-EnvValue $S.EnvFile 'OLLAMA_BASE_URL' $gatewayOllamaUrl
@@ -1329,10 +1385,13 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         $consoleCommit = ''
         if ($consoleClone) {
-            Write-InstallLog "Cloning the Console at $consoleGitRef..."
-            $consoleCommit = Sync-ConsoleClone $consoleGitRef
+            Write-InstallLog "Cloning the Console at $consoleRefName..."
+            $consoleCommit = Sync-ConsoleClone $consoleRefName
             Write-InstallLog "MindStone Console:  commit $consoleCommit"
+            # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
+            $consoleGitRef = $consoleCommit
             Write-EnvValue $S.EnvFile 'CONSOLE_REF' $consoleGitRef
+            Write-EnvValue $S.EnvFile 'CONSOLE_REF_NAME' $consoleRefName
             Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $cloneContext
             Write-EnvValue $S.EnvFile 'CONSOLE_COMMIT' $consoleCommit
         } elseif ($consoleCheckout) {
