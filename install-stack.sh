@@ -897,6 +897,11 @@ MSG
   if [[ -z "$(env_get "${console_env}" ALLOW_REGISTRATION)" ]]; then
     env_set "${console_env}" ALLOW_REGISTRATION <<<"false"
   fi
+  # Nobody deletes their own account, Admins included: an Admin removes accounts on the Users
+  # page, with its guards and an audit entry (console #160).
+  if [[ -z "$(env_get "${console_env}" ALLOW_ACCOUNT_DELETION)" ]]; then
+    env_set "${console_env}" ALLOW_ACCOUNT_DELETION <<<"false"
+  fi
   umask 022
 
   local secret_count

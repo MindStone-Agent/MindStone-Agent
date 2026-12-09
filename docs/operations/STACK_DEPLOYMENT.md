@@ -85,12 +85,14 @@ After editing `console.env`, apply it with `cd <install dir> && docker compose u
 There is no sign-up page: an Admin makes every account. The installer creates the first Admin.
 
 **On the Users page** (MindStone > Users, with MindStone Console 0.2.3-beta or later), an Admin:
-- adds a person as an Admin or a User, with a temporary password shown once (they choose their own at their first sign-in) or a password the Admin types;
-- edits a name, email, username or role, and resets a password;
-- disables an account, which signs it out everywhere at once and blocks sign-in until it is enabled again;
+- adds a person as an Admin or a User, with a temporary password shown once or a password the Admin types; either way they choose their own at their first sign-in, so no Admin keeps a way into their account;
+- edits a name, email, username or role, and resets a password (not for an account that signs in with single sign-on: its password stays with that provider);
+- disables an account, which signs it out everywhere at once and blocks sign-in, its agent API keys and its shared links until it is enabled again;
 - deletes an account and everything it owns, after typing its email.
 
 Disabling is the usual way to remove someone: it keeps what they made, and it can be undone. Every change is listed on the page with who made it.
+
+Nobody deletes their own account: the installers set `ALLOW_ACCOUNT_DELETION=false` in `console.env` (when it isn't set already), for Admins too, so Settings shows no Delete account. An Admin removes accounts on the Users page.
 
 **From the command line**, for scripts:
 
@@ -100,7 +102,7 @@ cd <install dir> && docker compose exec console npm run create-user
 
 It asks for the email, name, username and password. Or give them as arguments: `npm run create-user -- <email> "<name>" <username> --email-verified=true`, and it asks only for the password. The account is a User (only the very first account is an Admin), and it appears in the Users page's list of changes like the others.
 
-The Console refuses its register API whatever `ALLOW_REGISTRATION` says, so leave it `false`.
+The Console refuses its register API whatever `ALLOW_REGISTRATION` says, so leave it `false`. Leave `ALLOW_ACCOUNT_DELETION=false` too.
 
 ## 5. Branding
 
