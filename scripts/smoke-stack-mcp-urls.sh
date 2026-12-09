@@ -240,19 +240,24 @@ const missing = find("stackMcp.address.mindstone-nothing-404");
 if (missing?.severity !== "warn" || !/doesn't resolve/.test(missing.title)) bad.push("a listed name that doesn't resolve: " + JSON.stringify(missing));
 if (checks.filter((c) => c.id.startsWith("stackMcp.address.")).length !== 2) bad.push("not one check per listed host: " + checks.filter((c) => c.id.startsWith("stackMcp.address.")).map((c) => c.id).join(", "));
 if (find("decks.address")?.severity !== "pass") bad.push("the deck check changed: " + JSON.stringify(find("decks.address")));
-// A warning per dropped entry, naming it and saying why; a password is never shown.
-const want = { 4: ["is empty", '""'], 5: ["credentials", '"http://***@my-addon:8080/mcp"'], 6: ["IP address", '"http://10.0.0.5:8080/mcp"'], 7: ["wildcard", '"http://*:1/x"'] };
-for (const [index, [why, shown]] of Object.entries(want)) {
+// A warning per dropped entry, naming its place and saying why. Its text is never shown, only its length:
+// the list is split on commas first, so a credential can be cut across entries (below).
+const notShown = (entry) => `entry not shown (${entry.length} characters): a dropped entry is never printed, since the list's commas can split a credential across entries`;
+const want = { 4: ["is empty", ""], 5: ["credentials", "http://u:SECRET-PASS-77@my-addon:8080/mcp"], 6: ["IP address", "http://10.0.0.5:8080/mcp"], 7: ["wildcard", "http://*:1/x"], 8: ["not plain http", "user:SECRET-PASS-78@my-addon:8080/mcp"], 9: ["absolute URL", "http://u:SECRET/PASS-79@my-addon/mcp"] };
+for (const [index, [why, entry]] of Object.entries(want)) {
   const c = find(`stackMcp.entry.${index}`);
-  if (c?.severity !== "warn" || !c.title.includes(`MINDSTONE_STACK_MCP_URLS entry ${index} is ignored`) || !c.title.includes(why) || c.detail !== shown) bad.push(`dropped entry ${index}: ` + JSON.stringify(c));
+  if (c?.severity !== "warn" || !c.title.includes(`MINDSTONE_STACK_MCP_URLS entry ${index} is ignored`) || !c.title.includes(why) || c.detail !== notShown(entry)) bad.push(`dropped entry ${index}: ` + JSON.stringify(c));
 }
 if (checks.filter((c) => c.id.startsWith("stackMcp.entry.")).length !== 6) bad.push("not one warning per dropped entry");
-// Credentials the parser could not read (no scheme; a "/" in the password) are masked too.
-if (find("stackMcp.entry.8")?.detail !== '"***@my-addon:8080/mcp"' || find("stackMcp.entry.9")?.detail !== '"http://***@my-addon/mcp"') bad.push("unparsed credentials: " + JSON.stringify([find("stackMcp.entry.8"), find("stackMcp.entry.9")]));
-if (/SECRET/.test(JSON.stringify(checks))) bad.push("a password in a dropped entry is in the doctor's report");
-// A long dropped entry is cut.
+if (/SECRET|my-addon|10\.0\.0\.5/.test(JSON.stringify(checks))) bad.push("a dropped entry's text is in the doctor's report");
+// A password with a comma in it is cut in two by the list's split: neither half is ever shown (#414 review L1).
+checks = run({ MINDSTONE_STACK_MCP_URLS: "http://admin:hunter2,more@my-addon:8080/mcp" });
+const halves = checks.filter((c) => c.id.startsWith("stackMcp."));
+if (halves.length !== 2 || find("stackMcp.entry.1")?.detail !== notShown("http://admin:hunter2") || find("stackMcp.entry.2")?.detail !== notShown("more@my-addon:8080/mcp")) bad.push("a password split by a comma: " + JSON.stringify(halves));
+if (/hunter|more/.test(JSON.stringify(halves)) || /hunter|more@/.test(JSON.stringify(checks))) bad.push("part of a password split by a comma is in the doctor's report: " + JSON.stringify(halves));
+// A long dropped entry is never shown either.
 checks = run({ MINDSTONE_STACK_MCP_URLS: "ftp://" + "y".repeat(300) });
-if ((find("stackMcp.entry.1")?.detail ?? "").length > 124) bad.push("a long dropped entry is not cut: " + find("stackMcp.entry.1")?.detail?.length);
+if (find("stackMcp.entry.1")?.detail !== notShown("ftp://" + "y".repeat(300))) bad.push("a long dropped entry: " + JSON.stringify(find("stackMcp.entry.1")));
 // Without the variable: none of these lines.
 checks = run({});
 if (checks.some((c) => c.id.startsWith("stackMcp."))) bad.push("stackMcp lines without the variable: " + checks.filter((c) => c.id.startsWith("stackMcp.")).map((c) => c.id).join(", "));
@@ -358,6 +363,37 @@ c = json.loads(p.read_text())
 c.pop("MINDSTONE_STACK_MCP_URLS", None); c.pop("env", None); c["gateway"].pop("env", None)
 for section in ("gateway", "mcp"):
     if isinstance(c.get(section), dict): c[section].pop("MINDSTONE_STACK_MCP_URLS", None); c[section].pop("env", None)
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+
+# --- GET /admin/doctor, as every Console admin sees it, with a password that has a comma in it: the list's split
+# cuts it in two, both halves are dropped and warned about, and no part of the password is in the answer
+# (#414 review L1). The doctor reports the stack lines on a pi-session gateway, so this run uses one.
+python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "openai/gpt-5.1", "pi": {"agentDir": os.environ["MINDSTONE_AGENT_RUNTIME_DIR"] + "/pi-agent"}}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+MINDSTONE_STACK_MCP_URLS="${ADDON_A},http://admin:hunter2,more@my-addon:8080/mcp" SMOKE_SKIP_BUILD=1 start_gateway
+code="$(curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/doctor")"
+expect "${code}" 200 "GET /admin/doctor"
+node -e '
+const body = require("fs").readFileSync(process.argv[1], "utf8");
+const checks = JSON.parse(body).report?.checks ?? [];
+const stack = checks.filter((c) => String(c.id).startsWith("stackMcp."));
+const halves = stack.filter((c) => c.id === "stackMcp.entry.2" || c.id === "stackMcp.entry.3");
+if (halves.length !== 2 || halves.some((c) => c.severity !== "warn")) { console.error("the split entries are not both warned about: " + JSON.stringify(stack)); process.exit(1); }
+if (/hunter|more@/.test(body) || /\bmore\b/.test(JSON.stringify(stack))) { console.error("part of the password is in GET /admin/doctor: " + JSON.stringify(stack)); process.exit(1); }
+' "${BODY}" || fail "GET /admin/doctor with a password split by a comma"
+echo "GET /admin/doctor: a password split by the list's comma is not shown"
+stop_gateway
+python3 - <<'PY'
+import json, os, pathlib
+p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+c["routing"] = {"mode": "mock", "defaultAgentId": "default", "defaultModel": "mindstone/mock"}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 

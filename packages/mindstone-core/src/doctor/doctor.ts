@@ -126,15 +126,13 @@ function stackMcpHosts(env: NodeJS.ProcessEnv): string[] {
 }
 
 /**
- * A dropped list entry as the doctor shows it, at most 120 characters. Everything before the last "@"
- * (after a scheme, when there is one) is masked: a credential in an entry the parser couldn't read is
- * still a credential.
+ * A dropped list entry as the doctor shows it: its length, never its text. The list is split on its
+ * commas before an entry is read, so a password with a comma in it is cut across two entries, and
+ * neither half reads as a credential. The warning's place in the list and its reason say which entry
+ * to fix.
  */
 function shownStackEntry(entry: string): string {
-  const at = entry.lastIndexOf("@");
-  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(entry)?.[0] ?? "";
-  const masked = at < 0 ? entry : `${scheme}***${entry.slice(at)}`;
-  return masked.length > 120 ? `${masked.slice(0, 117)}...` : masked;
+  return `entry not shown (${entry.length} characters): a dropped entry is never printed, since the list's commas can split a credential across entries`;
 }
 
 /**
@@ -702,7 +700,7 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         stackAddressCheck(checks, `stackMcp.address.${host}`, `stack MCP service ${host}`, `http://${host}/`, options.stackAddressResults);
       }
       for (const problem of list.problems) {
-        check(checks, "warn", `stackMcp.entry.${problem.index}`, `${MCP_STACK_URLS_ENV} entry ${problem.index} is ignored: ${problem.reason}`, JSON.stringify(shownStackEntry(problem.entry)));
+        check(checks, "warn", `stackMcp.entry.${problem.index}`, `${MCP_STACK_URLS_ENV} entry ${problem.index} is ignored: ${problem.reason}`, shownStackEntry(problem.entry));
       }
     }
     if (sandboxOn) {
