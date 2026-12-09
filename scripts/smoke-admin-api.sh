@@ -359,7 +359,6 @@ for bad in '{"text": "one line"}' '"d" * 161' '"line one\nline two"' '"safe" + c
   [[ "$(description_key)" != "absent" ]] || { echo "the hand edit ${bad} was not written" >&2; exit 1; }
   [[ "$(agent_description)" == "200 absent" ]] || { echo "a hand-edited bad description (${bad}) must be left out of a 200 status: $(agent_description)" >&2; exit 1; }
 done
-# Removing a bad value is free too.
 # A bad description already in the file doesn't block other changes to the agents section (#452): only a
 # description the change sets is checked. The model goes back as it was.
 hand_edit '"d" * 195'
@@ -367,6 +366,7 @@ DEFAULT_AGENT_MODEL="$(node -e 'const a=JSON.parse(require("fs").readFileSync(pr
 expect "$(patch agents '{"default":{"defaultModel":"mindstone/mock-452"}}')" 200 "another agents change beside a hand-edited bad description"
 expect "$(patch agents "{\"default\":{\"defaultModel\":${DEFAULT_AGENT_MODEL}}}")" 200 "putting the agent's model back"
 [[ "$(description_key)" == "\"$(printf 'd%.0s' $(seq 1 195))\"" ]] || { echo "the hand-edited description should be left as it was: $(description_key)" >&2; exit 1; }
+# Removing a bad value is free too.
 expect "$(patch agents '{"default":{"description":null}}')" 200 "removing a hand-edited description"
 [[ "$(description_key)" == "absent" ]] || { echo "the hand-edited description was not removed" >&2; exit 1; }
 expect "$(patch channels '{"telegram":{"allowedChats":["chat-1"],"respondWithoutMention":false}}')" 200 "keeping a chat allowlist and turning off answering without a mention"

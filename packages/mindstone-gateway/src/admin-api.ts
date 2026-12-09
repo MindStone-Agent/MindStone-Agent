@@ -649,7 +649,6 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   return !rule.value(valueAt(nextConfig, path), valueAt(previousConfig, path));
 }
 
-/** Dotted paths whose values differ between two values (leaf level). */
 /**
  * The agent descriptions a change to the agents section sets that break the rule (#452), one error per
  * agent, named by path. The safe-settings check alone only decides the permission, so with advanced
@@ -672,6 +671,7 @@ export function agentDescriptionErrors(before: unknown, after: unknown): Array<{
   return errors;
 }
 
+/** Dotted paths whose values differ between two values (leaf level). */
 export function changedPaths(before: unknown, after: unknown, prefix = ""): string[] {
   const isObject = (value: unknown): value is Record<string, unknown> =>
     Boolean(value) && typeof value === "object" && !Array.isArray(value);

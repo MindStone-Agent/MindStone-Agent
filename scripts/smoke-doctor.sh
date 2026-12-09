@@ -177,7 +177,7 @@ try {
   assert.equal(long.length, 1, "one agents.description check");
   assert.equal(long[0]!.severity, "warn", `a 195-character description warns: ${JSON.stringify(long)}`);
   assert.match(long[0]!.detail ?? "", /agents\.default\.description is 195 characters: one line of plain text, at most 160 characters/);
-  assert.match(long[0]!.detail ?? "", /MindStone settings > Agent descriptions/, "the warning says where to fix it");
+  assert.match(long[0]!.detail ?? "", /Edit it in config\.json, or in MindStone settings > Agent descriptions/, "the warning says where to fix it");
   const twoLines = withDescription("line one\nline two");
   assert.equal(twoLines[0]?.severity, "warn", "a two-line description warns");
   assert.match(twoLines[0]?.detail ?? "", /has a line break/);
