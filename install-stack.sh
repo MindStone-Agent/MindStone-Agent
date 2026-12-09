@@ -716,7 +716,7 @@ MSG
   # the installed version at that commit, and compose builds and the files come from that same
   # commit. A local checkout ignores its ref, so it isn't looked up. The Console's clone gives its
   # own commit (below); a Console built from a URL in .env still takes its files from GitHub.
-  pin_ref() { # pin_ref WHAT GIT_URL REPO REF
+  pin_ref() { # pin_ref WHAT GIT_URL REPO REF EXAMPLE
     local sha rc=0
     if [[ "$4" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$4"; return; fi
     if ! git --version >/dev/null 2>&1; then
@@ -727,20 +727,20 @@ MSG
     case "${rc}" in
       0) printf '%s' "${sha}" ;;
       2) fail "github.com/$3 couldn't be reached to look up $1's ref $4. Check this machine's internet connection and run this again." ;;
-      *) fail "$1 has no release tag or branch $4 on github.com/$3. Give a release, as in --ref v0.3.5-beta, a branch, or a full 40-character commit." ;;
+      *) fail "No release tag or branch $4 of $1 on github.com/$3. Give a release, as in $5, a branch, or a full 40-character commit." ;;
     esac
   }
   if [[ -z "${MINDSTONE_SOURCE}" ]]; then
-    MINDSTONE_REF="$(pin_ref MindStone-Agent "${MSA_GIT_URL}" "${MSA_REPO}" "${MINDSTONE_REF_NAME}")" || exit 1
+    MINDSTONE_REF="$(pin_ref MindStone-Agent "${MSA_GIT_URL}" "${MSA_REPO}" "${MINDSTONE_REF_NAME}" "--ref v0.3.5-beta")" || exit 1
   fi
   if [[ -n "${console_other_context}" ]]; then
-    CONSOLE_REF="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}")" || exit 1
+    CONSOLE_REF="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
   fi
   # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
   # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
   local console_ref_check=""
   if [[ "${console_clone}" == "1" ]]; then
-    console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}")" || exit 1
+    console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
   fi
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"

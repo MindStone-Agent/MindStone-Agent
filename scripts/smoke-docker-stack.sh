@@ -255,7 +255,7 @@ for bad_ref in "-upload-pack" "main..v-smoke" "main/" "a//b" "x.lock" "pull/9/he
   check "the ref ${bad_ref} is refused before anything is fetched" '[[ "${bad_out}" == *"Not a git ref"* ]] && ! grep "^git .*fetch" "${CALLS}" | grep -qF -- "${bad_ref}"'
 done
 missing_out="$(run_installer "${INSTALL}" --console-ref no-such-branch 2>&1 || true)"
-check "a ref the repository doesn't have fails clearly, before anything is fetched, and keeps the last clone" '[[ "${missing_out}" == *"the MindStone Console has no release tag or branch no-such-branch"* && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src.new" ]]'
+check "a ref the repository doesn't have fails clearly, before anything is fetched, and keeps the last clone" '[[ "${missing_out}" == *"No release tag or branch no-such-branch of the MindStone Console on github.com/MindStone-Agent/mindstone-console. Give a release, as in --console-ref v0.2.4-beta"* && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src.new" ]]'
 # The #461 review's case: a new MindStone-Agent ref with a Console ref GitHub doesn't have. The run stops before
 # .env changes, so .env never names a release that wasn't installed.
 # An install by hand clears the host updater's finished status (#461), so the Updates card shows no stale
@@ -270,7 +270,7 @@ check "an install by hand leaves an updater run under way alone (#461)" 'grep -q
 rm -f "${INSTALL}/data/update-status/status.json" "${INSTALL}/data/update-status/history.jsonl"
 msa_before="$(value .env MINDSTONE_REF)"; msa_name_before="$(value .env MINDSTONE_REF_NAME)"
 both_out="$(run_installer "${INSTALL}" --ref v9.9.9 --console-ref no-such-branch 2>&1 || true)"
-check "a bad Console ref with a new --ref leaves MindStone-Agent's ref in .env as it was (#461)" '[[ "${both_out}" == *"no release tag or branch no-such-branch"* && "$(value .env MINDSTONE_REF)" == "${msa_before}" && "$(value .env MINDSTONE_REF_NAME)" == "${msa_name_before}" ]]'
+check "a bad Console ref with a new --ref leaves MindStone-Agent's ref in .env as it was (#461)" '[[ "${both_out}" == *"No release tag or branch no-such-branch of the MindStone Console"* && "$(value .env MINDSTONE_REF)" == "${msa_before}" && "$(value .env MINDSTONE_REF_NAME)" == "${msa_name_before}" ]]'
 check "a refused or failed ref is not kept in .env: the last good one is" '[[ "$(value .env CONSOLE_REF)" == "${MAIN_SHA}" && "$(value .env CONSOLE_REF_NAME)" == "${MAIN_SHA}" ]]'
 # #461: MindStone-Agent's ref pinned to its commit. A release tag (annotated) is the commit it tags; a
 # bare re-run follows the ref as given; a ref GitHub doesn't have fails before .env changes.
@@ -279,7 +279,7 @@ check "a release tag is pinned to the commit it tags, not the tag object (#461)"
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "a bare re-run stays on the tag's commit (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 ]]'
 nosuch_out="$(run_installer "${INSTALL}" --ref v0.0.0-nope 2>&1 || true)"
-check "a ref MindStone-Agent doesn't have fails clearly, and .env keeps the last good one (#461)" '[[ "${nosuch_out}" == *"has no release tag or branch v0.0.0-nope"* && "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 ]]'
+check "a ref MindStone-Agent doesn't have fails clearly, and .env keeps the last good one (#461)" '[[ "${nosuch_out}" == *"No release tag or branch v0.0.0-nope of MindStone-Agent on github.com/MindStone-Agent/MindStone-Agent. Give a release, as in --ref v0.3.5-beta"* && "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 ]]'
 run_installer "${INSTALL}" --ref main >/dev/null 2>&1
 mgit commit -q --allow-empty -m three; MSA_MAIN_SHA2="$(mgit rev-parse HEAD)"
 run_installer "${INSTALL}" >/dev/null 2>&1

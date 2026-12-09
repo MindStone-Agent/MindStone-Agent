@@ -1232,7 +1232,7 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         # installed version there. A local checkout ignores its ref, so it isn't looked up. The
         # Console's clone gives its own commit (below); a Console built from a URL in .env still
         # takes its files from GitHub.
-        function Get-PinnedRef([string]$What, [string]$GitUrl, [string]$Repo, [string]$GitRef) {
+        function Get-PinnedRef([string]$What, [string]$GitUrl, [string]$Repo, [string]$GitRef, [string]$Example) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return $GitRef }
             if (-not $S.Git) {
                 Write-InstallWarning "git isn't installed, so $What's ref $GitRef isn't pinned to a commit in .env. Install git and run this again, or give a full commit as the ref."
@@ -1240,14 +1240,14 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             }
             $sha = Resolve-GitRef $GitUrl $GitRef
             if ($null -eq $sha) { Exit-Install "github.com/$Repo couldn't be reached to look up $What's ref $GitRef. Check this machine's internet connection and run this again." }
-            if (-not $sha) { Exit-Install "$What has no release tag or branch $GitRef on github.com/$Repo. Give a release, as in -Ref v0.3.5-beta, a branch, or a full 40-character commit." }
+            if (-not $sha) { Exit-Install "No release tag or branch $GitRef of $What on github.com/$Repo. Give a release, as in $Example, a branch, or a full 40-character commit." }
             return $sha
         }
-        if (-not $msaCheckout) { $agentGitRef = Get-PinnedRef 'MindStone-Agent' $MsaGitUrl $MsaRepo $agentRefName }
-        if ($consoleOtherContext) { $consoleGitRef = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName }
+        if (-not $msaCheckout) { $agentGitRef = Get-PinnedRef 'MindStone-Agent' $MsaGitUrl $MsaRepo $agentRefName '-Ref v0.3.5-beta' }
+        if ($consoleOtherContext) { $consoleGitRef = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
         # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
         # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
-        if ($consoleClone) { $null = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName }
+        if ($consoleClone) { $null = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName '-ConsoleRef v0.2.4-beta' }
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
             return 'not pinned to a commit'
