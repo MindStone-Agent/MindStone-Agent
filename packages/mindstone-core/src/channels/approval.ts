@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
+import { lastLineBreak, splitProposalBlocks, stripTrailingOpeners } from "./proposal-blocks.js";
 import type { ConnectorOutboundMessage } from "./connector.js";
 import { withFileLock } from "./file-lock.js";
 import {
@@ -754,94 +755,6 @@ export const MAX_PENDING_PERSONAS = 3;
 /** The fields a persona proposal block may have (#416). */
 const PERSONA_PROPOSAL_FIELDS: readonly string[] = ["id", "name", "description", "voice", "workingStyle", "boundaries", "components"];
 
-/** The proposal kinds, in one place: every fence pattern below is built from it. */
-const PROPOSAL_KINDS = "memory|calendar|persona|skill|network";
-// Any case, and after a language word ("json mindstone-persona-proposal"): a block a model labels
-// that way is still a proposal, and is never shown (#416 review).
-const PROPOSAL_INFO = new RegExp(`^(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-(${PROPOSAL_KINDS})-proposal$`, "i");
-// Not after another backtick or tilde: a ```` fence is not text followed by a ``` one (#416 review).
-const PROPOSAL_INLINE_OPENER = new RegExp(`^(.*?\\S)[ \\t]*(?<![\`~])(\`\`\`(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-(?:${PROPOSAL_KINDS})-proposal[ \\t]*\\r?)$`, "i");
-/**
- * A proposal fence with its JSON on the same line (#416): `text ```mindstone-persona-proposal {...}`,
- * with or without text before it, ``` or ~~~ of any length. Only a `{` after the name counts, so
- * prose that names the fence in passing stays text. `[^\n]`, not `.`: a CR at the end of the line,
- * or a U+2028 in the JSON (valid in a JSON string), must not hide the block.
- */
-const PROPOSAL_OPENER_WITH_BODY = new RegExp(`^([^\\n]*?)[ \\t]*(?<![\`~])((?:\`{3,}|~{3,})(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-(?:${PROPOSAL_KINDS})-proposal)[ \\t]*(\\{[^\\n]*)$`, "i");
-const PROPOSAL_INDENTED_OPENER = new RegExp(`^[ \\t\\uFEFF]+(?=(?:\`{3,}|~{3,})(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-(?:${PROPOSAL_KINDS})-proposal[ \\t]*(?:\\{|\\r?$))`, "i");
-const PROPOSAL_TRAILING_OPENER = new RegExp(`[ \\t]*(?:\`{3,}|~{3,})(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-(?:${PROPOSAL_KINDS})-proposal[ \\t]*$`, "i");
-
-/** Where the JSON object that `text` starts with ends (just past its `}`), or -1 when it doesn't end in `text`. */
-function jsonObjectEnd(text: string): number {
-  let depth = 0;
-  let inString = false;
-  for (let at = 0; at < text.length; at += 1) {
-    const char = text[at]!;
-    if (inString) {
-      if (char === "\\") at += 1;
-      else if (char === '"') inString = false;
-    } else if (char === '"') inString = true;
-    else if (char === "{") depth += 1;
-    else if (char === "}") {
-      depth -= 1;
-      if (depth === 0) return at + 1;
-    }
-  }
-  return -1;
-}
-
-/** A byte-order mark or up to 3 spaces before a proposal fence at a line start, read without them (#416 review); "" otherwise. */
-function readProposalIndent(line: string, listContent = -1): string {
-  const indent = PROPOSAL_INDENTED_OPENER.exec(line)?.[0] ?? "";
-  if (!indentIsCode(indent)) return indent;
-  // Under a list item, at its content column (up to 3 more): a fenced block in the item, as Markdown
-  // renders it, so a real one (#416 PM ruling). Otherwise indented as code: an example, left as text
-  // and never proposed (#416 review).
-  const width = indentWidth(indent);
-  return listContent >= 0 && width >= listContent && width < listContent + 4 ? indent : "";
-}
-
-/** An indent that makes the line code in Markdown: a tab, or four spaces (byte-order marks aside). */
-function indentIsCode(indent: string): boolean {
-  return /\t| {4}/.test(indent.replace(/\uFEFF/g, ""));
-}
-
-/** Only ">" (and spaces) before an opener: it is in a blockquote (#416 review). */
-const BLOCKQUOTE_ONLY = /^[ \t]*>[ \t>]*$/;
-
-/** Any openers at the end of `text` taken off: they and the one after them are one block (#416 review). */
-function stripTrailingOpeners(text: string): string {
-  let out = text;
-  while (PROPOSAL_TRAILING_OPENER.test(out)) out = out.replace(PROPOSAL_TRAILING_OPENER, "");
-  return out;
-}
-
-/** A persona fence's same-line JSON that parses and holds parsePersonaProposal's required fields (#416 PM ruling). */
-function isCompletePersonaProposal(opener: string, json: string): boolean {
-  if (!/mindstone-persona-proposal/i.test(opener)) return false;
-  try {
-    return parsePersonaProposal(JSON.parse(json)) !== undefined;
-  } catch {
-    return false;
-  }
-}
-
-/** A line that opens a proposal fence at its start, on its own or with its JSON after it. */
-function isProposalOpenerLine(line: string): boolean {
-  const open = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(line);
-  if (open && PROPOSAL_INFO.test(open[2]!.trim())) return true;
-  const withBody = PROPOSAL_OPENER_WITH_BODY.exec(line);
-  return Boolean(withBody && !withBody[1]!.trim());
-}
-
-/** A line that opens an ordinary fence nested in one of `marker`'s (a ```lang line), for the nesting count (#416 review). */
-function opensNestedFence(line: string, marker: string): boolean {
-  const open = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(line);
-  if (!open || open[1]![0] !== marker[0] || open[1]!.length < marker.length) return false;
-  const info = open[2]!.trim();
-  return info.length > 0 && !(marker[0] === "`" && info.includes("`"));
-}
-
 /** Columns of leading whitespace (tabs to the next multiple of 4, byte-order marks ignored). */
 function indentWidth(text: string): number {
   let width = 0;
@@ -853,183 +766,8 @@ function indentWidth(text: string): number {
   return width;
 }
 
-/** A list item's marker and spacing: the column its content starts at is where an indented fence belongs to it. */
-const LIST_ITEM = /^[ \t]*(?:\d{1,9}[.)]|[-*+])[ \t]+(?=\S)/;
-
-/**
- * The list a line leaves the reply in (#416 review), as the content column of the open list item, or -1:
- * a list item opens one; a line indented less than its content ends it; blank lines don't change it.
- */
-function nextListContent(line: string, listContent: number): number {
-  if (!line.trim()) return listContent;
-  const item = LIST_ITEM.exec(line);
-  if (item) return indentWidth(item[0].replace(/(?:\d{1,9}[.)]|[-*+])/, (m) => " ".repeat(m.length)));
-  return indentWidth(line) < listContent ? -1 : listContent;
-}
-
-/**
- * A proposal block whose JSON object ends before text that isn't blank, where a later code block's
- * fence closed it (#416 review): the body up to the JSON's end, and the lines after it. Undefined when
- * the body doesn't start with an object that ends, or no code block opens after it.
- */
-function splitAtJsonEnd(bodyLines: string[], needFenceAfter: boolean): { body: string[]; after: string[] } | undefined {
-  const joined = bodyLines.join("\n");
-  const start = joined.search(/\S/);
-  const end = start >= 0 && joined[start] === "{" ? jsonObjectEnd(joined.slice(start)) : -1;
-  if (end <= 0) return undefined;
-  const after = joined.slice(start + end).replace(/^[ \t]*(?:(?:`{3,}|~{3,})[ \t]*)*\r?/, "").split("\n");
-  if (!after[0]!.trim()) after.shift();
-  if (!after.some((line) => line.trim())) return undefined;
-  if (needFenceAfter && !after.some((line) => /^ {0,3}(?:`{3,}|~{3,})/.test(line))) return undefined;
-  return { body: joined.slice(0, start + end).split("\n"), after };
-}
-
-/**
- * A line split where a proposal fence opens on it: the text before (if any), the opener, then, for
- * JSON on the same line (#416), the JSON, and a closing line when a fence follows it on the line.
- * JSON that doesn't end on the line runs on as before. With text after the JSON, the line is a
- * sentence that mentions the fence: undefined, and it stays text.
- */
-function splitOpenerLine(line: string): string[] | undefined {
-  const inline = PROPOSAL_INLINE_OPENER.exec(line);
-  // In a blockquote (only ">" before it): quoted, so the whole thing stays text (#416 review).
-  if (inline) return BLOCKQUOTE_ONLY.test(inline[1]!) ? undefined : [stripTrailingOpeners(inline[1]!), inline[2]!];
-  const withBody = PROPOSAL_OPENER_WITH_BODY.exec(line);
-  if (!withBody) return undefined;
-  const lead = line.slice(0, line.indexOf(withBody[2]!));
-  // Indented as code (a tab, or four spaces) with nothing else before it: an example, left as text.
-  if (!lead.trim() && indentIsCode(lead)) return undefined;
-  if (BLOCKQUOTE_ONLY.test(lead)) return undefined;
-  // Openers in a row ("```mindstone-persona-proposal ```mindstone-persona-proposal {"): one block.
-  const before = stripTrailingOpeners(withBody[1]!).replace(/[ \t]+$/, "");
-  const opener = withBody[2]!;
-  const rest = withBody[3]!;
-  const marker = /^(`+|~+)/.exec(opener)![1]!;
-  const end = jsonObjectEnd(rest);
-  if (end < 0) return [...(before ? [before] : []), opener, rest];
-  let after = rest.slice(end);
-  // Fence runs right after the JSON close the block and are dropped, unless one opens another
-  // proposal: on the opener's line they are inline text, so none may become a fence of its own that
-  // would turn the rest of the reply into code (#416 review).
-  const fenceRun = /^[ \t]*(`{3,}|~{3,})(?![ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-)/i;
-  let closed = false;
-  for (let run = fenceRun.exec(after); run; run = fenceRun.exec(after)) {
-    after = after.slice(run[0].length);
-    closed = true;
-  }
-  after = after.replace(/^[ \t\r]+/, "");
-  // Words after the JSON on the same line: decided by what the JSON is, not where it sits (#416 PM
-  // ruling). A complete persona proposal (it parses, and parsePersonaProposal's required fields hold)
-  // is a block, and the words after it stay text: at worst an admin declines a card. Anything else
-  // (an illustrative `{"id":"x"}`, partial or prose JSON, another kind) is a sentence that mentions
-  // the fence: the line stays text, with no note.
-  if (after) {
-    if (!isCompletePersonaProposal(opener, rest.slice(0, end))) return undefined;
-    return [...(before ? [before] : []), opener, rest.slice(0, end), marker, after];
-  }
-  // A fence right after the JSON closes the block; with none, the block is closed by a fence on a later
-  // line, or ends where its JSON ends, as any proposal block does.
-  return [...(before ? [before] : []), opener, rest.slice(0, end), ...(closed ? [marker] : [])];
-}
-
-/**
- * The reply split into its text and its proposal blocks. A block counts only
- * at the top level, outside any other fenced block (``` or ~~~): one shown
- * inside another fence (an example, or instructions echoed back) is left in
- * the text and never proposed (#105 review). As before, a proposal fence may
- * open at the end of a line of text and close at the end of its last line.
- * Its JSON may start on the opener's own line (#416). A proposal fence that
- * never closes runs to the end of the reply (#416): it is still a block, so
- * it is never shown, and its body is read like any other (a cut-off body
- * isn't valid JSON, and is refused).
- */
-function splitProposalBlocks(replyText: string, listIn = -1): { text: string; blocks: Array<{ kind: string; body: string; unterminated?: boolean }>; listOut: number } {
-  const lines = replyText.split("\n");
-  const kept: string[] = [];
-  const blocks: Array<{ kind: string; body: string; unterminated?: boolean }> = [];
-  // The open list item's content column (#416 PM ruling), or -1: a fence indented under it is the item's.
-  let listContent = listIn;
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i]!;
-    // A proposal fence after a byte-order mark, or indented under a list item, is read without the
-    // indent; the line itself keeps it, so a walk over these lines again reads it the same way.
-    const indent = readProposalIndent(line, listContent);
-    const read = indent ? line.slice(indent.length) : line;
-    // A proposal fence opened after some text, or with its JSON after it on the same line: the
-    // text stays, the fence starts its own line, and the JSON starts the next.
-    const parts = splitOpenerLine(read);
-    if (parts && parts.length > 1) {
-      if (indent) parts[0] = `${indent}${parts[0]}`;
-      lines.splice(i, 1, ...parts);
-      continue;
-    }
-    const open = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(read);
-    if (!open || (open[1]![0] === "`" && open[2]!.includes("`"))) {
-      kept.push(line);
-      listContent = nextListContent(line, listContent);
-      i += 1;
-      continue;
-    }
-    const marker = open[1]!;
-    // A bare ``` fence whose first line is the kind counts too: a model may
-    // break the line between the backticks and the name (#105 journey).
-    const kindOnNextLine = !open[2]!.trim() && marker === "```" && i + 1 < lines.length
-      ? PROPOSAL_INFO.exec(lines[i + 1]!.trim())?.[1]?.toLowerCase()
-      : undefined;
-    const kind = PROPOSAL_INFO.exec(open[2]!.trim())?.[1]?.toLowerCase() ?? kindOnNextLine;
-    const bodyStart = kindOnNextLine && !PROPOSAL_INFO.test(open[2]!.trim()) ? i + 2 : i + 1;
-    // An opener whose next line opens a proposal fence again (a doubled opener across lines): the
-    // first one is dropped and the second read (#416 review).
-    if (kind && bodyStart < lines.length && isProposalOpenerLine(lines[bodyStart]!)) {
-      i = bodyStart;
-      continue;
-    }
-    if (!kind) listContent = nextListContent(line, listContent);
-    // A proposal block's closing fence may be indented like its opener, when its opener was (#416 review).
-    const close = new RegExp(`^${kind && indent ? "[ \\t\\uFEFF]*" : " {0,3}"}\\${marker[0]}{${marker.length},}[ \\t\\r]*$`);
-    // A proposal may also close at the end of its JSON's last line ("}```").
-    const closesInline = (text: string) => kind !== undefined && marker === "```" && /\}[ \t]*```[ \t]*\r?$/.test(text);
-    let j = bodyStart;
-    // In an ordinary fence, a ```lang line opens a nested level and a bare fence closes one (#416
-    // review): an example quoted in a ```markdown block keeps its own closing fence, and the outer one
-    // still closes the outer block.
-    let depth = 0;
-    for (; j < lines.length; j += 1) {
-      if (closesInline(lines[j]!)) break;
-      if (close.test(lines[j]!)) {
-        if (kind || depth === 0) break;
-        depth -= 1;
-      } else if (!kind && opensNestedFence(lines[j]!, marker)) depth += 1;
-    }
-    if (kind) {
-      // Its JSON object ends before more text (#416 review): never closed, or closed by the fence of a
-      // code block that opens after it. The block ends where the JSON ends, a closing line is put in
-      // there, and the walk reads the lines again. (The stream holds an open block until it closes or
-      // the reply ends, so what it shows is still the stored reply's start.)
-      const unclosed = j >= lines.length;
-      const split = unclosed || close.test(lines[j]!) ? splitAtJsonEnd(lines.slice(bodyStart, unclosed ? lines.length : j), !unclosed) : undefined;
-      if (split) {
-        lines.splice(bodyStart, (unclosed ? lines.length : j) - bodyStart, ...split.body, marker, ...split.after);
-        continue;
-      }
-    }
-    if (kind && j < lines.length) {
-      const last = close.test(lines[j]!) ? [] : [lines[j]!.replace(/[ \t]*```[ \t]*\r?$/, "")];
-      blocks.push({ kind, body: [...lines.slice(bodyStart, j), ...last].join("\n") });
-      // An empty line where the block was, as before, so the text around it stays apart.
-      kept.push("");
-    } else if (kind) {
-      // Never closed (#416): the block is the rest of the reply, and none of it is shown.
-      blocks.push({ kind, body: lines.slice(bodyStart).join("\n"), unterminated: true });
-      kept.push("");
-    } else {
-      kept.push(...lines.slice(i, Math.min(j, lines.length - 1) + 1));
-    }
-    i = j + 1;
-  }
-  return { text: kept.join("\n"), blocks, listOut: listContent };
-}
+/** A proposal fence opened on a line, with its JSON after it: the stream holds the line from it on. */
+const PARTIAL_OPENER_WITH_BODY = /^([^\n]*?)[ \t]*(?<![`~])(?:`{3,}|~{3,})(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
 
 /** Blank lines at the start of a part: the only leading whitespace a part loses (#416 review). */
 const LEADING_BLANK_LINES = /^(?:[ \t]*\r?\n)+/;
@@ -1063,8 +801,8 @@ function partStart(text: string): string {
  */
 function shownOfPartialLine(partial: string): string {
   if (/^[ \t\uFEFF]*(?:[`~]|$)/.test(partial)) return "";
-  const withBody = PROPOSAL_OPENER_WITH_BODY.exec(partial);
-  // As splitOpenerLine: an opener just before this one is part of it ("x ```mindstone-... ```mindstone-... {").
+  const withBody = PARTIAL_OPENER_WITH_BODY.exec(partial);
+  // An opener just before this one is part of it ("x ```mindstone-... ```mindstone-... {").
   if (withBody) return stripTrailingOpeners(withBody[1]!).replace(/[ \t]+$/, "");
   // Openers before the one being written may be part of it (a doubled opener): held with it.
   return stripTrailingOpeners(partial.replace(/[ \t]*(?:`+|~+)(?:[A-Za-z0-9_+-]{1,40}[ \t]+)?[A-Za-z-]{0,40}[ \t\r]*$/, ""));
@@ -1097,12 +835,9 @@ function shownOfPartialLine(partial: string): string {
 export class ReplyStreamFilter {
   /** The reply so far, before proposal blocks are taken out. */
   #raw = "";
-  /** How much of #raw is settled: whole lines, outside any fence. */
-  #settledChars = 0;
-  /** The settled part with its proposal blocks taken out; ends in a line break when non-empty. */
-  #settledText = "";
-  /** The list the settled text leaves the reply in (`splitProposalBlocks`' listOut), for the next lines. */
-  #listContent = -1;
+  /** The complete lines last read, and what `splitProposalBlocks` made of them (stream mode). */
+  #readLines = "";
+  #readResult: ReturnType<typeof splitProposalBlocks> = { text: "", blocks: [] };
   /** What goes between the text so far and the next text. */
   #join = "";
   /** The current part has text: whitespace before a part's first text is dropped. */
@@ -1200,7 +935,6 @@ export class ReplyStreamFilter {
     }
     this.#raw = this.#raw.replace(/\s+$/, "");
     if (!options.failed) this.#finishedChars = this.#raw.length;
-    if (this.#settledChars > this.#raw.length) this.#resettle();
     // A retry that broke off while still repeating added nothing new, and leaves the same text to be
     // repeated by the next one.
     this.#repeated = "";
@@ -1244,7 +978,7 @@ export class ReplyStreamFilter {
     // The runtime's notes are never shown (#307), so they are not in this either.
     const finished = assistantPartText(stripGatewayNotes(assistantPartText(splitProposalBlocks(this.#raw.slice(0, this.#finishedChars)).text)));
     if (!this.#shown.startsWith(finished)) return "";
-    return this.#shown.slice(finished.length).trim();
+    return assistantPartText(this.#shown.slice(finished.length));
   }
 
   /** The reply so far, before proposal blocks are taken out: parts trimmed, an empty line between. */
@@ -1260,134 +994,33 @@ export class ReplyStreamFilter {
     return more;
   }
 
-  #resettle(): void {
-    this.#settledChars = 0;
-    this.#settledText = "";
-    this.#listContent = -1;
-  }
-
-  /** What may be shown of the reply so far: no leading or trailing whitespace. */
+  /**
+   * What may be shown of the reply so far (#416 review): the complete lines read the way the stored reply
+   * is read (`splitProposalBlocks`, in stream mode, so a block later lines could still change is held),
+   * then the line still being written: held when it may open a proposal fence, shown as written inside an
+   * ordinary fence. Trimmed as the stored reply is (assistantPartText), so what is shown is its start.
+   */
   #candidate(): string {
-    // Read as if the reply ended here: whitespace at the end is never shown, and is trimmed away if the
-    // part does end here, which can change what the last line is (a fence opener followed only by
-    // spaces is one, once they are gone).
-    const lines = this.#raw.replace(/\s+$/, "").slice(this.#settledChars).split("\n");
-    // The last element is the line still being written.
-    const complete = lines.length - 1;
-    // The complete lines, read the way splitProposalBlocks reads them: a proposal fence opened after
-    // text on a line becomes two lines when the walk reaches it. `source` says which line each came from.
-    const work = lines.slice(0, complete);
-    const source = work.map((_, index) => index);
-    let i = 0;
-    // The walk stopped at a fence that isn't closed yet; `plain`: an ordinary one.
-    let open = false;
-    let plain = false;
-    // The list the walk is in, as splitProposalBlocks tracks it, from where the settled text left it.
-    let listContent = this.#listContent;
-    // A doubled opener's dropped first line, and the opener read instead: nothing is settled between them.
-    let droppedFrom = -1;
-    let droppedTo = -1;
-    while (i < work.length) {
-      const line = work[i]!;
-      // As splitProposalBlocks: an indented opener is read without its indent, and the line keeps it.
-      const indent = readProposalIndent(line, listContent);
-      const read = indent ? line.slice(indent.length) : line;
-      const parts = splitOpenerLine(read);
-      if (parts && parts.length > 1) {
-        if (indent) parts[0] = `${indent}${parts[0]}`;
-        work.splice(i, 1, ...parts);
-        source.splice(i, 1, ...parts.map(() => source[i]!));
-        continue;
-      }
-      const opener = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(read);
-      if (!opener || (opener[1]![0] === "`" && opener[2]!.includes("`"))) {
-        listContent = nextListContent(line, listContent);
-        i += 1;
-        continue;
-      }
-      const marker = opener[1]!;
-      const bare = !opener[2]!.trim() && marker === "```";
-      // A bare fence may name its kind on the next line, which isn't complete yet.
-      if (bare && i + 1 >= work.length) {
-        open = true;
-        break;
-      }
-      const kindOnNextLine = bare ? PROPOSAL_INFO.exec(work[i + 1]!.trim())?.[1]?.toLowerCase() : undefined;
-      const kind = PROPOSAL_INFO.exec(opener[2]!.trim())?.[1]?.toLowerCase() ?? kindOnNextLine;
-      const bodyStart = kindOnNextLine && !PROPOSAL_INFO.test(opener[2]!.trim()) ? i + 2 : i + 1;
-      // As splitProposalBlocks: a doubled opener across lines drops the first.
-      if (kind && bodyStart < work.length && isProposalOpenerLine(work[bodyStart]!)) {
-        droppedFrom = droppedTo === i ? droppedFrom : i;
-        droppedTo = bodyStart;
-        i = bodyStart;
-        continue;
-      }
-      if (!kind) listContent = nextListContent(line, listContent);
-      const close = new RegExp(`^${kind && indent ? "[ \\t\\uFEFF]*" : " {0,3}"}\\${marker[0]}{${marker.length},}[ \\t\\r]*$`);
-      const closesInline = (text: string) => kind !== undefined && marker === "```" && /\}[ \t]*```[ \t]*\r?$/.test(text);
-      // As splitProposalBlocks: nested ```lang levels in an ordinary fence.
-      let j = bodyStart;
-      let depth = 0;
-      for (; j < work.length; j += 1) {
-        if (closesInline(work[j]!)) break;
-        if (close.test(work[j]!)) {
-          if (kind || depth === 0) break;
-          depth -= 1;
-        } else if (!kind && opensNestedFence(work[j]!, marker)) depth += 1;
-      }
-      // As splitProposalBlocks: closed by a later code block's fence, with its JSON ending before more
-      // text, the block ends where the JSON ends. (An unclosed one is held: only the reply's end decides.)
-      if (kind && j < work.length && close.test(work[j]!)) {
-        const split = splitAtJsonEnd(work.slice(bodyStart, j), true);
-        if (split) {
-          const sources = source.slice(bodyStart, j);
-          const k = split.body.length;
-          const afterSources = split.after.length === sources.length - k + 1 ? [sources[k - 1]!, ...sources.slice(k)] : sources.slice(k);
-          work.splice(bodyStart, j - bodyStart, ...split.body, marker, ...split.after);
-          source.splice(bodyStart, j - bodyStart, ...sources.slice(0, k), sources[k - 1]!, ...afterSources);
-          continue;
-        }
-      }
-      if (j < work.length) {
-        i = j + 1;
-        continue;
-      }
-      // Not closed yet. An ordinary fence is text whether or not it closes, so it is let through as written.
-      open = true;
-      plain = !kind;
-      break;
+    const raw = this.#raw.replace(/\s+$/, "");
+    // A line break as CommonMark reads one (a lone carriage return counts), as the classifier does. The
+    // complete lines end before the whole break (a CRLF's CR too), and the break is put back as written.
+    const lastBreak = lastLineBreak(raw);
+    const crlf = lastBreak > 0 && raw[lastBreak] === "\n" && raw[lastBreak - 1] === "\r";
+    const completeEnd = lastBreak < 0 ? 0 : crlf ? lastBreak - 1 : lastBreak;
+    const complete = raw.slice(0, completeEnd);
+    const separator = lastBreak < 0 ? "" : raw.slice(completeEnd, lastBreak + 1);
+    const partial = raw.slice(lastBreak + 1);
+    if (complete !== this.#readLines) {
+      this.#readLines = complete;
+      this.#readResult = splitProposalBlocks(complete, { stream: true });
     }
-    // Only whole lines of the reply are settled: text split off the front of the line the walk stopped in stays unsettled.
-    let settleTo = open && i === droppedTo ? droppedFrom : i;
-    while (settleTo > 0 && settleTo < work.length && source[settleTo] === source[settleTo - 1]) settleTo -= 1;
-    if (settleTo > 0) {
-      const sourceLines = settleTo < work.length ? source[settleTo]! : complete;
-      // The walk's lines, which hold its decisions (a block split where its JSON ends depends on lines
-      // after it), with every indent as written, so splitProposalBlocks reads them the same way.
-      const settled = splitProposalBlocks(work.slice(0, settleTo).join("\n"), this.#listContent);
-      this.#settledText += `${settled.text}\n`;
-      this.#listContent = settled.listOut;
-      this.#settledChars += lines.slice(0, sourceLines).join("\n").length + 1;
-    }
-    let tail: string;
-    if (open) {
-      // Text before the unclosed fence on its own line; then, for an ordinary fence, everything in it so far.
-      const before = work.slice(settleTo, i);
-      // In an ordinary fence, the line being written is code: shown as written.
-      const partialLine = lines[complete]!;
-      // The lines before it can be the parts of one source line with a whole proposal block in them
-      // (#416 review): they are read as splitProposalBlocks reads them, so the block is never shown.
-      const beforeText = before.length ? [splitProposalBlocks(before.join("\n"), this.#listContent).text] : [];
-      tail = (plain ? [...beforeText, ...work.slice(i), ...(partialLine ? [partialLine] : [])] : beforeText).join("\n");
-    } else {
-      tail = shownOfPartialLine(lines[complete]!);
-    }
+    const read = this.#readResult;
+    const partialShown = read.held ? "" : read.openOrdinaryFence ? partial : shownOfPartialLine(partial);
+    const text = lastBreak >= 0 ? (read.held ? read.text : `${read.text}${separator}${partialShown}`) : partialShown;
     // A note the runtime adds is never shown as the model writes it: the stored reply has the
     // runtime's own notes only (#307). A last paragraph that may still become one is held until
     // a blank line or the end of the reply decides it.
-    // Trimmed as the stored reply is (assistantPartText): blank lines at the start and whitespace at the
-    // end go, and a first line's indent stays, so what is shown is the stored reply's start (#416 review).
-    return assistantPartText(stripGatewayNotes(assistantPartText(`${this.#settledText}${tail}`), { holdOpenTail: !/\n[ \t\r]*\n\s*$/.test(this.#raw) }));
+    return assistantPartText(stripGatewayNotes(assistantPartText(text), { holdOpenTail: !/\n[ \t\r]*\n\s*$/.test(this.#raw) }));
   }
 }
 

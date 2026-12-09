@@ -325,6 +325,7 @@ import {
   getBuiltInMindStoneProfile,
   type MindStoneIdentityFormationPrompt,
   applyActionProposalDiscipline,
+  assistantPartText,
   lastPersonaProposalFeedback,
   readAgentDescription,
   extractActionProposals,
@@ -9637,7 +9638,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // A streamed turn that is stopped keeps what was shown (the client still shows it). Messages the
     // model had finished are in the session already; only what was shown of the model call that was
     // cut is added to it, and the filter knows which part of the shown text that is.
-    const stoppedShown = (): string => (clientGone && live ? shown.shown.trim() : "");
+    // Trimmed as the shown text is (assistantPartText): a leading code indent the client showed stays (#416 review).
+    const stoppedShown = (): string => (clientGone && live ? assistantPartText(shown.shown) : "");
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
       if (!text) return;

@@ -128,21 +128,18 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   agent on its next owner turn, and the gateway logs a line for it.
   Approving the persona checks again that they exist (`422 unknown_component`
   otherwise, for one removed since) and writes them as its lists.
-- The block is never shown (#416): a fence with its JSON on the opener's
-  line (``` or ~~~, any length or case, or after a language word), one
-  indented under a list item, doubled openers, and one that never closes,
-  are read as blocks. A block ends where its JSON object ends when more text
-  follows, and that text stays. A body that isn't whole JSON, or a field the
+- The block is never shown (#416), and is read where a CommonMark parser
+  (micromark) puts it: a proposal fence at the top level or in a list item
+  is a block; one in a blockquote, an indented code block, another fenced
+  block or an HTML block is an example, left as written, never proposed and
+  with no note. Where a model writes a proposal the parser reads as text
+  (the ticket's shape, an opener at the end of a line, JSON on the fence's
+  info line, doubled openers), it is still read, and a block whose JSON ends
+  before more text ends there. A body that isn't whole JSON, or a field the
   persona doesn't have, is refused and said.
-- Same-line shapes (text, a fence with JSON, a close, words) are decided by
-  content: a complete persona proposal is a block and the words stay; any
-  other JSON is a mention and stays as written.
-- Examples stay as written, never proposed and with no note: a fence quoted
-  in another code block (```` or ```markdown, nesting counted), indented as
-  code (not under a list item), inside a code block left open before it, or
-  in a blockquote. A reply part keeps a code indent on its first line (a
-  tab or four spaces), so this holds at the start of a reply and after a
-  tool call too.
+- Same-line shapes with words after the JSON are decided by content: JSON
+  with a persona proposal's required keys is a block (refused with a note if
+  it doesn't validate); anything else stays as written.
 - `new.skills` (up to 3), `new.workflows` (up to 3), `new.privateKnowledgebases`
   (up to 2, each up to 5 markdown text sources): each becomes **its own
   approval card**, linked to the persona's card.

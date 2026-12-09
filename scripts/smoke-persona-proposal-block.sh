@@ -31,6 +31,7 @@ npx tsx <<'TS'
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as core from "./packages/mindstone-core/src/index.ts";
+import { parse, postprocess, preprocess } from "micromark";
 
 const failures: string[] = [];
 function check(name: string, test: () => void): void {
@@ -71,6 +72,7 @@ function turn(reply: string | string[], options: { catalog?: typeof catalog; ses
   run += 1;
   const store = new core.ApprovalStore({ path: join(process.env.TEMP_RUNTIME!, `approvals-${run}.json`) });
   const logged: string[] = [];
+  parserGate(replyText);
   const result = core.applyActionProposalDiscipline({
     replyText,
     sessionKey: options.sessionKey ?? `smoke-416-${run}`,
@@ -84,7 +86,56 @@ function turn(reply: string | string[], options: { catalog?: typeof catalog; ses
     approvalsNote: core.CONSOLE_APPROVALS_NOTE,
     logProposal: (line: string) => logged.push(line),
   } as Parameters<typeof core.applyActionProposalDiscipline>[0]);
+  gateCheck(result.text, `turn ${run}`);
   return { ...result, store, logged };
+}
+/**
+ * The parser gate (#416 review): what CommonMark (micromark, read here on its own) shows as a proposal
+ * fence at the top level or in a list item is taken out, and an example it shows as code or quote (a
+ * fenced, indented or HTML block, or a blockquote, holding a proposal opener) is left exactly as it is.
+ */
+const gateFailures: string[] = [];
+function parserView(text: string) {
+  const events = postprocess(parse().document().write(preprocess()(text, undefined, true)));
+  // micromark drops a byte-order mark at the very start: its offsets are one short after one.
+  const shift = text.startsWith("\uFEFF") ? 1 : 0;
+  const cut = (token: { start: { offset: number }; end: { offset: number } }) => text.slice(token.start.offset + shift, token.end.offset + shift);
+  // D7: a bare fence right after a line ending a JSON object is the model's closing fence for a block read
+  // from text (D1, D2), not the start of a code block the user is shown: not an example.
+  const closesJson = (token: { start: { offset: number } }) => {
+    // The paragraph before the fence: its last line ends a JSON object and it holds a proposal opener.
+    const lines = text.slice(0, token.start.offset + shift).replace(/\s+$/, "").split(/\r\n|\r|\n/);
+    const paragraph: string[] = [];
+    for (let at = lines.length - 1; at >= 0 && lines[at]!.trim(); at -= 1) paragraph.unshift(lines[at]!);
+    return /\}[ \t]*\r?$/.test(paragraph.at(-1) ?? "") && /(?:`{3,}|~{3,})(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-[a-z]+-proposal/i.test(paragraph.join("\n"));
+  };
+  const real: string[] = [];
+  const examples: string[] = [];
+  let quote = 0;
+  for (let index = 0; index < events.length; index += 1) {
+    const [kind, token] = events[index]!;
+    if (token.type === "blockQuote") { quote += kind === "enter" ? 1 : -1; if (kind === "enter") examples.push(cut(token)); continue; }
+    if (kind !== "enter") continue;
+    const slice = cut(token);
+    if (token.type === "codeIndented" || token.type === "htmlFlow") { examples.push(slice); continue; }
+    if (token.type !== "codeFenced") continue;
+    const opener = slice.split(/\r\n|\r|\n/)[0]!;
+    // D3: a bare fence whose first line is the kind is a block too.
+    if (quote === 0 && (/mindstone-[a-z]+-proposal/i.test(opener) || (/^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$/.test(opener) && /^[ \t]*mindstone-[a-z]+-proposal[ \t]*\r?$/i.test(slice.split(/\r\n|\r|\n/)[1] ?? "")))) real.push(opener.replace(/\r$/, ""));
+    else if (!(/^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$/.test(opener) && closesJson(token))) examples.push(slice);
+  }
+  return { real, examples: examples.filter((example) => /mindstone-[a-z]+-proposal/i.test(example)) };
+}
+function parserGate(input: string): void {
+  // Checked after the turn: see `gateCheck`.
+  pendingGate = input;
+}
+let pendingGate = "";
+function gateCheck(output: string, label: string): void {
+  const input = pendingGate;
+  const view = parserView(input);
+  for (const example of view.examples) if (!output.includes(example)) gateFailures.push(`${label}: an example the parser shows as code or quote was changed: ${JSON.stringify(example.slice(0, 80))}`);
+  if (parserView(output).real.length) gateFailures.push(`${label}: the stored reply still has a proposal fence the parser shows at the top level`);
 }
 function noRawBlock(text: string, label: string): void {
   ok(!text.includes(FENCE), `${label}: the reply still holds the proposal fence: ${JSON.stringify(text.slice(-200))}`);
@@ -381,27 +432,6 @@ check("a tripled opener is one block, never streamed", () => {
   ok(result.proposals.some((action) => action.kind === "persona_create"), `not proposed: ${JSON.stringify(result.text)}`);
   for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "tripled");
 });
-check("a markdown example, then a quoted (````) example: neither proposed", () => {
-  keptAsText(`\`\`\`markdown\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\`\`\`\n\n\`\`\`\`\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\`\``, "markdown then ````");
-});
-check("a markdown example, then a real block: the real one is proposed and stripped", () => {
-  const example = `\`\`\`markdown\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\``;
-  for (const real of [`Here's yours:\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\``, `Here's yours: \`\`\`${FENCE} ${valid()}`]) {
-    const text = `${example}\n\n${real}`;
-    const result = turn(text);
-    const cards = result.proposals.filter((action) => action.kind === "persona_create");
-    ok(cards.length === 1 && cards[0]!.persona?.id === "wren", `proposed: ${JSON.stringify(cards.map((c) => c.persona?.id))}`);
-    ok(result.text.startsWith(example) && !result.text.slice(example.length).includes(FENCE), `stored: ${JSON.stringify(result.text)}`);
-    for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "markdown then real", true);
-  }
-});
-check("an unclosed same-line block, then a markdown example, then a real block", () => {
-  const text = `Intro \`\`\`${FENCE} ${valid({ id: "kite" })}\n\n\`\`\`markdown\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\`\n\n\`\`\`${FENCE}\n${valid({ id: "owl" })}\n\`\`\`\nThe answer is 42.`;
-  const result = turn(text);
-  ok(result.proposals.filter((action) => action.kind === "persona_create").map((action) => action.persona?.id).join() === "kite", `proposed: ${JSON.stringify(result.proposals.map((p) => p.persona?.id))}`);
-  ok(!result.text.includes('"kite"') && !result.text.includes('"owl"') && result.text.includes('"example"') && result.text.includes("The answer is 42."), `stored: ${JSON.stringify(result.text)}`);
-  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "same-line, markdown, real", true);
-});
 check("a line ending in ``` without a brace doesn't close a block", () => {
   const text = `Here:\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`js inline\`\`\`\n\`\`\`\n\nDone.`;
   const result = turn(text);
@@ -449,6 +479,104 @@ check("a real block indented under a list item is proposed and stripped", () => 
   keptAsText(`1. One.\n\nBack to prose.\n\n    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\``, "indented after the list ended");
 });
 
+// --- 4g. CommonMark as the classifier (third review of #421).
+check("a markdown example's inner fence closes it, as CommonMark reads it: what follows is classified as rendered", () => {
+  // The inner ``` closes the ```markdown block; the outer ``` then opens a bare block that holds the rest.
+  const example = `\`\`\`markdown\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\``;
+  keptAsText(`${example}\n\nHere's yours:\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\``, "markdown then a block inside the stray fence");
+  const separate = turn(`${example}\n\n\`\`\`\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\``);
+  ok(separate.proposals.some((action) => action.persona?.id === "wren"), `a block after the stray fence closes is real: ${JSON.stringify(separate.text)}`);
+});
+check("an indented code line with words before the opener is never proposed", () => {
+  keptAsText(`Intro.\n\n    Here you go: \`\`\`${FENCE} ${valid()}\n\nThat's the shape.`, "indented, same line");
+  keptAsText(`Intro.\n\n    Example: \`\`\`${FENCE}\n    ${valid()}\n    \`\`\``, "indented, own lines");
+  keptAsText(`Intro.\n\n\tExample: \`\`\`${FENCE}\n\t${valid()}\n\t\`\`\``, "tab, own lines");
+  keptAsText([`\tHere you go: \`\`\`${FENCE} ${valid()} Thanks.`], "part start, tab");
+  keptAsText([`    Here you go: \`\`\`${FENCE} ${valid()}\`\`\` Let me know!`], "part start, spaces");
+  const listed = turn(`1. x\n\n    Here: \`\`\`${FENCE} ${valid()}`);
+  ok(listed.proposals.some((action) => action.kind === "persona_create") && !listed.text.includes('{"id"'), `in a list item it is real: ${JSON.stringify(listed.text)}`);
+});
+check("a blockquote with words before the opener is an example, and the text after it stays", () => {
+  keptAsText(`> Here: \`\`\`${FENCE} ${valid()}`, "quote, words");
+  keptAsText(`> 1. \`\`\`${FENCE} ${valid()}`, "quote, list");
+  keptAsText(`> You sent: \`\`\`${FENCE}\n> ${valid()}\n> \`\`\`\n\nDone.`, "quote, own lines, then text");
+});
+check("lazy continuation and a dedent back to the outer item keep a real block in its list", () => {
+  for (const text of [
+    `- Step one\ncontinues lazily.\n\n    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\`\n\nDone.`,
+    `- a\n  - b\n\n  back in a\n\n    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\`\n\nDone.`,
+  ]) {
+    const result = turn(text);
+    noRawBlock(result.text, "list shape");
+    ok(result.proposals.some((action) => action.kind === "persona_create") && result.text.includes("Done."), `stored: ${JSON.stringify(result.text)}`);
+    for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "list shape");
+  }
+});
+check("a closing fence indented four spaces under an unindented opener leaves no stray fence", () => {
+  const text = `Hi.\n\n\`\`\`${FENCE}\n${valid()}\n    \`\`\`\n\nBye.`;
+  const result = turn(text);
+  ok(result.proposals.some((action) => action.kind === "persona_create") && !/\`\`\`/.test(result.text) && result.text.includes("Bye."), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "indented closer");
+});
+check("PM (b) refined: a same-line JSON with the proposal's shape is a block even when it doesn't validate", () => {
+  const text = `Here you go: \`\`\`${FENCE} ${valid({ voice: "x".repeat(1501) })}\`\`\` Let me know!`;
+  refused(text, "shape, invalid", /don't hold up/);
+  const result = turn(text);
+  ok(result.text.includes("Let me know!"), `the words after it were lost: ${JSON.stringify(result.text.slice(0, 120))}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "shape, invalid");
+});
+check("PM (b) refined: a same-line JSON without the proposal's shape stays as text", () => {
+  keptAsText(`Use \`\`\`${FENCE} {"id":"x","voice":"y"}\`\`\` like this.`, "no name");
+  keptAsText(`Use \`\`\`${FENCE} {"name":"x"} like this.`, "no id, no voice");
+});
+check("the proposal's shape is the validator's required keys", () => {
+  ok(JSON.stringify(core.PERSONA_PROPOSAL_REQUIRED_KEYS) === JSON.stringify({ all: ["id", "name"], oneOf: ["voice", "workingStyle"] }), `keys: ${JSON.stringify(core.PERSONA_PROPOSAL_REQUIRED_KEYS)}`);
+  for (const value of [{ id: "a", name: "A" }, { id: "a", voice: "v" }, { name: "A", voice: "v" }, ["id"], "id"]) {
+    ok(!core.hasPersonaProposalShape(value) && core.parsePersonaProposal(value) === undefined, `${JSON.stringify(value)} has no shape, and the validator agrees`);
+  }
+  ok(core.hasPersonaProposalShape({ id: "a", name: "A", workingStyle: "w" }) && core.parsePersonaProposal({ id: "a", name: "A", workingStyle: "w" }), "the shape, and it validates");
+  ok(core.hasPersonaProposalShape({ id: "a", name: "A", voice: "x".repeat(1501) }) && !core.parsePersonaProposal({ id: "a", name: "A", voice: "x".repeat(1501) }), "the shape, and it doesn't validate");
+});
+
+// --- 4h. Departures from CommonMark, each pinned.
+check("D3: a bare fence whose first line is the kind is a block", () => {
+  const text = `Here:\n\n\`\`\`\n${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  const result = turn(text);
+  ok(result.proposals.some((action) => action.kind === "persona_create") && !result.text.includes(FENCE) && result.text.includes("Done."), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D3");
+});
+check("D7: a fenced example right after a same-line block keeps its own fence", () => {
+  const example = `\`\`\`\`\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\`\``;
+  const text = `Intro \`\`\`${FENCE} ${valid()}\n${example}\nThe answer is 42.`;
+  const result = turn(text);
+  const cards = result.proposals.filter((action) => action.kind === "persona_create");
+  ok(cards.length === 1 && cards[0]!.persona?.id === "wren" && result.text.includes(example) && result.text.includes("The answer is 42."), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 example", true);
+});
+check("a quoted fence, then a real fence on the next line: the stream never shows the real one", () => {
+  const text = `> \`\`\`${FENCE} ${valid({ id: "quoted" })}\n~~~MindStone-Persona-Proposal\n${valid()}\n~~~\n\nDone.`;
+  const result = turn(text);
+  ok(result.proposals.some((action) => action.persona?.id === "wren") && result.text.includes('"quoted"') && !result.text.includes("~~~"), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "quote then real", true);
+});
+check("the classifier reads a leading byte-order mark at the right offsets", () => {
+  // Not trimmed first (a reply read straight from a provider): micromark drops the mark, so its offsets shift.
+  const extracted = core.extractActionProposals(`\uFEFFIntro.\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`);
+  ok(extracted.persona?.id === "wren" && extracted.text === "Intro.\n\n\n\nDone.", `extracted: ${JSON.stringify(extracted.text)} ${JSON.stringify(extracted.persona)}`);
+});
+check("a reply that starts with a byte-order mark", () => {
+  for (const [text, expected] of [
+    [`\uFEFF\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`, "\n\nDone."],
+    // The part's start loses the byte-order mark (assistantPartText), and nothing else moves.
+    [`\uFEFFIntro.\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`, "Intro.\n\n\n\nDone."],
+  ]) {
+    const result = turn(text);
+    ok(result.proposals.some((action) => action.kind === "persona_create"), `not proposed: ${JSON.stringify(result.text)}`);
+    ok(result.text.startsWith(expected.replace(/^\n\n/, "")) && result.text.includes(expected.trim()) && !result.text.includes("\`"), `stored: ${JSON.stringify(result.text)}`);
+    for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "leading BOM");
+  }
+});
+
 // --- 5. The model is told why; the guidance.
 check("model-facing reason on the next owner turn", () => {
   const sessionKey = "smoke-416-feedback";
@@ -475,6 +603,10 @@ check("guidance asks for the skills the persona needs, not all", () => {
   const instructions = core.personaProposalInstructions(catalog);
   ok(instructions.includes("only the ones this persona needs") && !instructions.includes("List only these (or leave a list out)"), "the guidance still invites listing every id");
   ok(instructions.includes("starting on a line of its own") && instructions.includes("nothing after the name"), "the guidance doesn't say the fence starts its own line");
+});
+
+check("the parser gate held for every reply above", () => {
+  ok(gateFailures.length === 0, `${gateFailures.length} gate failure(s): ${gateFailures.slice(0, 3).join(" | ")}`);
 });
 
 if (failures.length) {

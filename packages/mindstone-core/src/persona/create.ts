@@ -91,9 +91,28 @@ function text(value: unknown, max: number, singleLine = false): string | undefin
   return trimmed;
 }
 
+/**
+ * The keys a persona proposal must carry (#416 PM ruling): all of `all`, and at least one of `oneOf`.
+ * `hasPersonaProposalShape` and `parsePersonaProposal` both read this, so the shape a same-line block
+ * is recognised by and the fields the validator requires never drift apart.
+ */
+export const PERSONA_PROPOSAL_REQUIRED_KEYS = { all: ["id", "name"], oneOf: ["voice", "workingStyle"] } as const;
+
+/**
+ * A JSON value that has a persona proposal's shape (#416 PM ruling): an object carrying its required
+ * keys, whatever their values. One with the shape is a proposal (refused with a reason when it doesn't
+ * validate); one without is text that mentions the fence.
+ */
+export function hasPersonaProposalShape(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return PERSONA_PROPOSAL_REQUIRED_KEYS.all.every((key) => record[key] !== undefined)
+    && PERSONA_PROPOSAL_REQUIRED_KEYS.oneOf.some((key) => record[key] !== undefined);
+}
+
 /** The payload from a parsed proposal block, or undefined when it doesn't hold up. */
 export function parsePersonaProposal(value: unknown): PersonaProposalPayload | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (!hasPersonaProposalShape(value)) return undefined;
   const record = value as Record<string, unknown>;
   const id = typeof record.id === "string" ? record.id.trim() : "";
   if (!PERSONA_PROPOSAL_ID.test(id)) return undefined;
