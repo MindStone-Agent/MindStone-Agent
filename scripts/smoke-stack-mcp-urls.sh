@@ -142,6 +142,8 @@ for (const [entry, why] of entries) {
   for (const probe of [ENTRY, "http://my-addon:8080/*", "http://anything:8080/mcp", "http://127.0.0.1:8080/mcp"]) if (ok(probe, env)) bad.push(`${probe} is accepted under the bad entry ${JSON.stringify(entry)}`);
 }
 // The deck service's own variable keeps its own rule: an IP literal or a dotted name still works there.
+// The deck variable refuses credentials in its address too (its own rule, shared with the list entries).
+if (mcpStackUrl({ MINDSTONE_DECKS_MCP_URL: "http://u:p@decks:8080/mcp" }) || ok("http://u:p@decks:8080/mcp", { MINDSTONE_DECKS_MCP_URL: "http://u:p@decks:8080/mcp" })) bad.push("the deck variable takes an address with credentials");
 if (!mcpStackUrl({ MINDSTONE_DECKS_MCP_URL: "http://127.0.0.1:8080/mcp" }) || !ok("http://127.0.0.1:8080/mcp", { MINDSTONE_DECKS_MCP_URL: "http://127.0.0.1:8080/mcp" })) bad.push("the deck variable no longer takes an IP literal");
 if (!ok("http://decks.internal:8080/mcp", { MINDSTONE_DECKS_MCP_URL: "http://decks.internal:8080/mcp" })) bad.push("the deck variable no longer takes a dotted name");
 // No variable, or an empty one: nothing listed, nothing dropped.
@@ -243,7 +245,7 @@ if (find("decks.address")?.severity !== "pass") bad.push("the deck check changed
 // A warning per dropped entry, naming its place and saying why. Its text is never shown, only its length:
 // the list is split on commas first, so a credential can be cut across entries (below).
 const notShown = (entry) => `entry not shown (${entry.length} characters): a dropped entry is never printed, since the list's commas can split a credential across entries`;
-const want = { 4: ["is empty", ""], 5: ["credentials", "http://u:SECRET-PASS-77@my-addon:8080/mcp"], 6: ["IP address", "http://10.0.0.5:8080/mcp"], 7: ["wildcard", "http://*:1/x"], 8: ["not plain http", "user:SECRET-PASS-78@my-addon:8080/mcp"], 9: ["absolute URL", "http://u:SECRET/PASS-79@my-addon/mcp"] };
+const want = { 4: ["is empty", ""], 5: ["credentials in the address aren't allowed", "http://u:SECRET-PASS-77@my-addon:8080/mcp"], 6: ["IP address", "http://10.0.0.5:8080/mcp"], 7: ["wildcard", "http://*:1/x"], 8: ["credentials in the address aren't allowed", "user:SECRET-PASS-78@my-addon:8080/mcp"], 9: ["absolute URL", "http://u:SECRET/PASS-79@my-addon/mcp"] };
 for (const [index, [why, entry]] of Object.entries(want)) {
   const c = find(`stackMcp.entry.${index}`);
   if (c?.severity !== "warn" || !c.title.includes(`MINDSTONE_STACK_MCP_URLS entry ${index} is ignored`) || !c.title.includes(why) || c.detail !== notShown(entry)) bad.push(`dropped entry ${index}: ` + JSON.stringify(c));
@@ -255,6 +257,28 @@ checks = run({ MINDSTONE_STACK_MCP_URLS: "http://admin:hunter2,more@my-addon:808
 const halves = checks.filter((c) => c.id.startsWith("stackMcp."));
 if (halves.length !== 2 || find("stackMcp.entry.1")?.detail !== notShown("http://admin:hunter2") || find("stackMcp.entry.2")?.detail !== notShown("more@my-addon:8080/mcp")) bad.push("a password split by a comma: " + JSON.stringify(halves));
 if (/hunter|more/.test(JSON.stringify(halves)) || /hunter|more@/.test(JSON.stringify(checks))) bad.push("part of a password split by a comma is in the doctor's report: " + JSON.stringify(halves));
+// An address with credentials that a comma cuts apart is dropped whole, every piece of it, even a piece that is a
+// valid address on its own: nothing of it is accepted, shown or resolved (#414 delta review). The resolver is
+// recorded: every host the doctor would look up is read from stackAddressResults, which answers for any name.
+for (const value of ["http://admin:12,34-pass@my-addon:8080/mcp", "http://ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp"]) {
+  const pieces = value.split(",");
+  const looked = [];
+  const recorder = new Proxy({}, { get: (_target, host) => { looked.push(String(host)); return { ok: true, address: "10.0.0.9" }; } });
+  checks = getMindStoneDoctorReport({ env: { ...process.env, MINDSTONE_STACK_MCP_URLS: value }, stackAddressResults: recorder }).checks;
+  const stack = checks.filter((c) => c.id.startsWith("stackMcp."));
+  const wantIds = ["stackMcp.entry.1", "stackMcp.entry.2"];
+  if (JSON.stringify(stack.map((c) => c.id)) !== JSON.stringify(wantIds)) bad.push(`${value}: an accepted or resolved piece: ` + JSON.stringify(stack.map((c) => c.id)));
+  stack.forEach((c, i) => { if (i >= pieces.length || c.detail !== notShown(pieces[i]) || !c.title.includes("credentials in the address aren't allowed; use the add-on's bearer secret")) bad.push(`${value}: piece ${i + 1}: ` + JSON.stringify(c)); });
+  if (/admin|34-pass|tok3n|rest/i.test(JSON.stringify(stack))) bad.push(`${value}: part of the credential is in the doctor's report`);
+  if (looked.some((host) => /admin|tok3n/i.test(host))) bad.push(`${value}: the doctor looked up a piece of the credential: ` + JSON.stringify(looked));
+  const listHosts = stackAddressDoctorHosts({ env: { MINDSTONE_STACK_MCP_URLS: value } }).filter((h) => h.label.startsWith("stack MCP service"));
+  if (listHosts.length) bad.push(`${value}: the gateway's doctor would resolve ` + JSON.stringify(listHosts));
+}
+// An "@" in a path is allowed (an aggregator mounts servers at paths like that), and a list of two plain entries is unaffected.
+checks = run({ MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/@scope/mcp" });
+if (find("stackMcp.entries")?.detail !== "http://my-addon:8080/@scope/mcp" || checks.some((c) => c.id.startsWith("stackMcp.entry."))) bad.push("an @ in a path: " + JSON.stringify(checks.filter((c) => c.id.startsWith("stackMcp."))));
+checks = run({ MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/mcp,http://other-addon:9000/mcp" });
+if (find("stackMcp.entries")?.detail !== "http://my-addon:8080/mcp, http://other-addon:9000/mcp" || checks.some((c) => c.id.startsWith("stackMcp.entry."))) bad.push("two plain entries: " + JSON.stringify(checks.filter((c) => c.id.startsWith("stackMcp."))));
 // A long dropped entry is never shown either.
 checks = run({ MINDSTONE_STACK_MCP_URLS: "ftp://" + "y".repeat(300) });
 if (find("stackMcp.entry.1")?.detail !== notShown("ftp://" + "y".repeat(300))) bad.push("a long dropped entry: " + JSON.stringify(find("stackMcp.entry.1")));
@@ -376,16 +400,20 @@ c = json.loads(p.read_text())
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "openai/gpt-5.1", "pi": {"agentDir": os.environ["MINDSTONE_AGENT_RUNTIME_DIR"] + "/pi-agent"}}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
-MINDSTONE_STACK_MCP_URLS="${ADDON_A},http://admin:hunter2,more@my-addon:8080/mcp" SMOKE_SKIP_BUILD=1 start_gateway
+MINDSTONE_STACK_MCP_URLS="${ADDON_A},http://admin:hunter2,more@my-addon:8080/mcp,http://admin:12,34-pass@my-addon:8080/mcp,http://ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp" SMOKE_SKIP_BUILD=1 start_gateway
 code="$(curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/doctor")"
 expect "${code}" 200 "GET /admin/doctor"
 node -e '
 const body = require("fs").readFileSync(process.argv[1], "utf8");
 const checks = JSON.parse(body).report?.checks ?? [];
 const stack = checks.filter((c) => String(c.id).startsWith("stackMcp."));
-const halves = stack.filter((c) => c.id === "stackMcp.entry.2" || c.id === "stackMcp.entry.3");
-if (halves.length !== 2 || halves.some((c) => c.severity !== "warn")) { console.error("the split entries are not both warned about: " + JSON.stringify(stack)); process.exit(1); }
-if (/hunter|more@/.test(body) || /\bmore\b/.test(JSON.stringify(stack))) { console.error("part of the password is in GET /admin/doctor: " + JSON.stringify(stack)); process.exit(1); }
+// Each dropped piece, exactly as the doctor words it: its place, the reason and its length, nothing else.
+const pieces = ["http://admin:hunter2", "more@my-addon:8080/mcp", "http://admin:12", "34-pass@my-addon:8080/mcp", "http://ghp_Tok3nPrefixAbc", "rest@my-addon:8080/mcp"];
+const notShown = (entry) => `entry not shown (${entry.length} characters): a dropped entry is never printed, since the list\u0027s commas can split a credential across entries`;
+const dropped = stack.filter((c) => c.id.startsWith("stackMcp.entry."));
+const ok = dropped.length === 6 && dropped.every((c, i) => c.id === `stackMcp.entry.${i + 2}` && c.severity === "warn" && c.detail === notShown(pieces[i]) && c.title.includes("credentials in the address aren\u0027t allowed; use the add-on\u0027s bearer secret"));
+if (!ok) { console.error("the cut pieces are not each dropped and worded exactly: " + JSON.stringify(stack)); process.exit(1); }
+if (stack.some((c) => c.id.startsWith("stackMcp.address.") && c.id !== "stackMcp.address.localhost") || /hunter|more@|admin|34-pass|:12\b|tok3n|rest@/i.test(JSON.stringify(stack)) || /hunter2|more@|34-pass|tok3n|rest@my-addon/i.test(body)) { console.error("part of a credential is in GET /admin/doctor: " + JSON.stringify(stack)); process.exit(1); }
 ' "${BODY}" || fail "GET /admin/doctor with a password split by a comma"
 echo "GET /admin/doctor: a password split by the list's comma is not shown"
 stop_gateway

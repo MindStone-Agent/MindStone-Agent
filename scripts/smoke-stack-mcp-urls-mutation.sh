@@ -44,13 +44,15 @@ equality: a prefix of a listed address|packages/mindstone-core/src/mcp/address.t
 single-label host not required (dotted names kept)|packages/mindstone-core/src/mcp/address.ts|  if (!SINGLE_LABEL_HOST.test(url.hostname)) return problem(|  if (!SINGLE_LABEL_HOST.test(url.hostname) && false) return problem(
 IP literal check removed|packages/mindstone-core/src/mcp/address.ts|    if (isIP(url.hostname.replace(/^\[{PIPE}\]$/g, "")) {PIPE}{PIPE} url.hostname.startsWith("[")) return problem(|    if (url.hostname === "\u0000") return problem(
 scheme: https taken as well as http|packages/mindstone-core/src/mcp/address.ts|  if (url.protocol !== "http:") return "it is not plain http";|  if (url.protocol !== "http:" && url.protocol !== "https:") return "it is not plain http";
-malformed-drop: an entry with credentials kept|packages/mindstone-core/src/mcp/address.ts|  if (url.username {PIPE}{PIPE} url.password) return "it has credentials";|  if (false) return "it has credentials";
+malformed-drop: an entry with credentials kept|packages/mindstone-core/src/mcp/address.ts|  if (url.username {PIPE}{PIPE} url.password) return CREDENTIALS_REASON;|  if (false) return CREDENTIALS_REASON;
 malformed-drop: a wildcard entry not dropped|packages/mindstone-core/src/mcp/address.ts|    if (entry.includes("*")) return problem(|    if (entry.includes("*")) void problem(
 malformed-drop: entries not trimmed|packages/mindstone-core/src/mcp/address.ts|    const entry = raw.trim();|    const entry = raw;
 deck merge: the deck address left out of the set|packages/mindstone-core/src/mcp/address.ts|  if (deck) out.push({ url: deck, label: "deck service" });|  void deck;
 deck merge: the list left out of the set|packages/mindstone-core/src/mcp/address.ts|  for (const entry of mcpStackUrlList(env).addresses) {|  for (const entry of mcpStackUrlList(env).addresses.slice(0, 0)) {
 call path: list entries skip the stack-address check|packages/mindstone-core/src/mcp/client.ts|  return stack ? createStackFetch({ label: stack.label }) : fetch;|  return stack && stack.label === "deck service" ? createStackFetch({ label: stack.label }) : fetch;
 doctor: dropped entries not reported|packages/mindstone-core/src/doctor/doctor.ts|      for (const problem of list.problems) {|      for (const problem of list.problems.slice(0, 0)) {
+list: an address cut apart by a comma kept in pieces (#414 delta review)|packages/mindstone-core/src/mcp/address.ts|    if (cut.has(position)) return problem(|    if (cut.has(position) && false) return problem(
+list: an entry with userinfo not refused before parsing|packages/mindstone-core/src/mcp/address.ts|.split(/[/\\]/)[0] ?? "")) return problem(CREDENTIALS_REASON);|.split(/[/\\]/)[0] ?? "") && false) return problem(CREDENTIALS_REASON);
 doctor: a dropped entry's text shown|packages/mindstone-core/src/doctor/doctor.ts|  return `entry not shown (|  return entry ? entry : `entry not shown (
 doctor: a dropped entry shown with the credentials before its "@" masked (#414 review L1)|packages/mindstone-core/src/doctor/doctor.ts|  return `entry not shown (|  return entry ? entry.replace(/\/\/[^@/]*@/, "//***@") : `entry not shown (
 doctor: listed hosts not checked|packages/mindstone-core/src/doctor/doctor.ts|      for (const host of stackMcpHosts(env)) {|      for (const host of stackMcpHosts(env).slice(0, 0)) {

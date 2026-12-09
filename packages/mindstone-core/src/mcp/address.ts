@@ -31,6 +31,34 @@ export type McpStackAddress = { url: URL; label: string };
 /** A list entry that was dropped: its 1-based place in the list, the entry as written, and why. */
 export type McpStackAddressProblem = { index: number; entry: string; reason: string };
 
+/** Why an address with credentials (userinfo before the host) is refused: an add-on's secret is the server's bearer secret. */
+const CREDENTIALS_REASON = "credentials in the address aren't allowed; use the add-on's bearer secret";
+
+/**
+ * The pieces of the list (0-based) that an address's credentials cross: from a "//" to the "@" that ends its userinfo
+ * (an authority ends at "/" or "\", so the span never reaches into a path, where "@" is allowed), when one of the
+ * list's commas falls inside it. Each such piece is dropped whole, even one that would be a valid address on its own:
+ * it is part of a credential, so nothing of it is shown or resolved.
+ */
+function piecesCutByCredential(value: string, pieces: readonly string[]): Set<number> {
+  const cut = new Set<number>();
+  const starts: number[] = [];
+  let offset = 0;
+  for (const piece of pieces) {
+    starts.push(offset);
+    offset += piece.length + 1;
+  }
+  for (const match of value.matchAll(/\/\/[^/\\]*@/g)) {
+    if (!match[0].includes(",")) continue;
+    const from = match.index ?? 0;
+    const to = from + match[0].length;
+    pieces.forEach((piece, i) => {
+      if (starts[i]! < to && starts[i]! + piece.length > from) cut.add(i);
+    });
+  }
+  return cut;
+}
+
 /** Why a value can't be a stack address under the deck service's rule, or the URL when it can. */
 function stackUrlOrReason(value: string): URL | string {
   if (!value) return "it is empty";
@@ -45,7 +73,7 @@ function stackUrlOrReason(value: string): URL | string {
   }
   if (url.protocol !== "http:") return "it is not plain http";
   if (!url.hostname) return "it has no host";
-  if (url.username || url.password) return "it has credentials";
+  if (url.username || url.password) return CREDENTIALS_REASON;
   if (url.search || url.hash) return "it has a query or fragment";
   return url;
 }
@@ -67,9 +95,15 @@ export function mcpStackUrlList(env: NodeJS.ProcessEnv = process.env): { address
   const addresses: McpStackAddress[] = [];
   const problems: McpStackAddressProblem[] = [];
   if (typeof value !== "string" || value === "") return { addresses, problems };
-  value.split(",").forEach((raw, position) => {
+  const pieces = value.split(",");
+  // Before any piece is read: the pieces an address's credentials cross, which the commas cut apart.
+  const cut = piecesCutByCredential(value, pieces);
+  pieces.forEach((raw, position) => {
     const entry = raw.trim();
     const problem = (reason: string) => problems.push({ index: position + 1, entry, reason });
+    if (cut.has(position)) return problem(CREDENTIALS_REASON);
+    // Userinfo ("@" in the authority, before any path), with or without a scheme the parser accepts.
+    if (/@/.test((entry.includes("//") ? entry.slice(entry.indexOf("//") + 2) : entry).split(/[/\\]/)[0] ?? "")) return problem(CREDENTIALS_REASON);
     if (!entry) return problem("it is empty");
     if (entry.includes("*")) return problem("it has a wildcard: each entry is one exact address");
     const url = stackUrlOrReason(entry);
