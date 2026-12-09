@@ -115,6 +115,7 @@ out=""; url=""
 while [[ \$# -gt 0 ]]; do
   case "\$1" in -o) out="\$2"; shift 2 ;; --retry|--max-time) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
 done
+echo "curl \${url}" >>"${CALLS}"
 case "\${url}" in
   */deploy/docker/compose.yml) cp "${ROOT}/deploy/docker/compose.yml" "\${out}" ;;
   */mindstone/librechat.yaml) cp "${FIXTURES}/librechat.yaml" "\${out}" ;;
@@ -171,12 +172,21 @@ TAG_SHA="$(fgit rev-parse HEAD)"
 fgit reset -q --hard "${MAIN_SHA}"
 fgit config uploadpack.allowAnySHA1InWant true
 CLONE_YAML_MAIN="$(printf 'version: 1.2.8\n# from the clone, at main')"
+# MindStone-Agent's repository (#461), for the installer's ls-remote: main, and an annotated release
+# tag at an earlier commit.
+FAKE_MSA="${TMP_DIR}/fake-msa"
+git init -q -b main "${FAKE_MSA}"
+mgit() { git -C "${FAKE_MSA}" -c user.name=smoke -c user.email=smoke@example.com "$@"; }
+printf 'one\n' >"${FAKE_MSA}/f" && mgit add -A && mgit commit -q -m one && mgit tag -a v9.9.9 -m "release v9.9.9"
+MSA_TAG_SHA="$(mgit rev-parse HEAD)"
+printf 'two\n' >"${FAKE_MSA}/f" && mgit commit -q -am two
+MSA_MAIN_SHA="$(mgit rev-parse HEAD)"
 REAL_GIT="$(command -v git)"
 {
   printf '#!/usr/bin/env bash\n'
   printf 'echo "git $*" >>"%s"\n' "${CALLS}"
   printf 'args=()\n'
-  printf 'for a in "$@"; do [[ "${a}" == "https://github.com/MindStone-Agent/mindstone-console.git" ]] && a="file://%s"; args+=("${a}"); done\n' "${FAKE_CONSOLE}"
+  printf 'for a in "$@"; do [[ "${a}" == "https://github.com/MindStone-Agent/mindstone-console.git" ]] && a="file://%s"; [[ "${a}" == "https://github.com/MindStone-Agent/MindStone-Agent.git" ]] && a="file://%s"; args+=("${a}"); done\n' "${FAKE_CONSOLE}" "${FAKE_MSA}"
   printf 'exec "%s" "${args[@]}"\n' "${REAL_GIT}"
 } >"${STUB}/git"
 chmod +x "${STUB}/curl" "${STUB}/docker" "${STUB}/git"
@@ -221,6 +231,10 @@ check "the stack was built and started" 'grep -q "up -d --build --remove-orphans
 # #174: the Console is a shallow clone at its ref, in the install folder, and the build context.
 check "the Console is cloned at main, shallow, into console-src" 'grep -q "fetch -q --depth 1 --no-tags https://github.com/MindStone-Agent/mindstone-console.git main" "${CALLS}" && [[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" ]]'
 check ".env builds the Console from the clone and records its commit" '[[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(value .env CONSOLE_COMMIT)" == "${MAIN_SHA}" ]]'
+check "MindStone-Agent's ref is pinned to the commit main is at, and the ref as given is kept (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_MAIN_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == main ]]'
+check "the Console's ref is the commit its clone is at, and the ref as given is kept (#461)" '[[ "$(value .env CONSOLE_REF)" == "${MAIN_SHA}" && "$(value .env CONSOLE_REF_NAME)" == main ]]'
+check "the stack's files come from GitHub at that commit (#461)" 'grep -qx "curl https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/${MSA_MAIN_SHA}/deploy/docker/compose.yml" "${CALLS}"'
+check "the output names the ref and its commit (#461)" '[[ "${first_out}" == *"github.com/MindStone-Agent/MindStone-Agent at main (commit ${MSA_MAIN_SHA})"* ]]'
 check "an install from GitHub (the Console as its clone) isn't a local source (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "0" ]]'
 check "the Console's files come from the clone (not GitHub's raw files), and no half-made clone is left" '[[ "$(cat "${INSTALL}/librechat.yaml")" == "${CLONE_YAML_MAIN}" ]] && ! cmp -s "${INSTALL}/librechat.yaml" "${FIXTURES}/librechat.yaml" && [[ ! -e "${INSTALL}/console-src.new" ]]'
 check "the output says where the Console is built from, and its commit" '[[ "${first_out}" == *"a shallow clone in ${INSTALL}/console-src, built there"* && "${first_out}" == *"commit ${MAIN_SHA}"* ]]'
@@ -233,7 +247,7 @@ check "a re-run keeps every secret" '[[ "${sums_before}" == "${sums_after}" ]]'
 check "a re-run doesn't create the admin again" '[[ "$(creates)" == 1 ]] && [[ "${second_out}" == *"set up by an earlier run"* ]]'
 # A re-run clones again at the ref it is given: a tag, then a full commit.
 tag_out="$(run_installer "${INSTALL}" --console-ref v-smoke 2>&1)"
-check "a re-run at a tag clones the Console again at that tag, files and all" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${TAG_SHA}" && "$(value .env CONSOLE_COMMIT)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF)" == v-smoke && -f "${INSTALL}/console-src/second.txt" ]] && grep -q "at the tag" "${INSTALL}/librechat.yaml"'
+check "a re-run at a tag clones the Console again at that tag, files and all" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${TAG_SHA}" && "$(value .env CONSOLE_COMMIT)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF_NAME)" == v-smoke && -f "${INSTALL}/console-src/second.txt" ]] && grep -q "at the tag" "${INSTALL}/librechat.yaml"'
 sha_out="$(run_installer "${INSTALL}" --console-ref "${MAIN_SHA}" 2>&1)"
 check "a full commit works as the ref" '[[ "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src/second.txt" ]]'
 for bad_ref in "-upload-pack" "main..v-smoke" "main/" "a//b" "x.lock" "pull/9/head" "refs/pull/9/head"; do
@@ -242,7 +256,24 @@ for bad_ref in "-upload-pack" "main..v-smoke" "main/" "a//b" "x.lock" "pull/9/he
 done
 missing_out="$(run_installer "${INSTALL}" --console-ref no-such-branch 2>&1 || true)"
 check "a ref the repository doesn't have fails clearly and keeps the last clone" '[[ "${missing_out}" == *"could not be fetched"*"no-such-branch"* && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src.new" ]]'
-check "a refused or failed ref is not kept in .env: the last good one is" '[[ "$(value .env CONSOLE_REF)" == "${MAIN_SHA}" ]]'
+check "a refused or failed ref is not kept in .env: the last good one is" '[[ "$(value .env CONSOLE_REF)" == "${MAIN_SHA}" && "$(value .env CONSOLE_REF_NAME)" == "${MAIN_SHA}" ]]'
+# #461: MindStone-Agent's ref pinned to its commit. A release tag (annotated) is the commit it tags; a
+# bare re-run follows the ref as given; a ref GitHub doesn't have fails before .env changes.
+run_installer "${INSTALL}" --ref v9.9.9 >/dev/null 2>&1
+check "a release tag is pinned to the commit it tags, not the tag object (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 ]]'
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "a bare re-run stays on the tag's commit (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 ]]'
+nosuch_out="$(run_installer "${INSTALL}" --ref v0.0.0-nope 2>&1 || true)"
+check "a ref MindStone-Agent doesn't have fails clearly, and .env keeps the last good one (#461)" '[[ "${nosuch_out}" == *"has no release tag or branch v0.0.0-nope"* && "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 ]]'
+run_installer "${INSTALL}" --ref main >/dev/null 2>&1
+mgit commit -q --allow-empty -m three; MSA_MAIN_SHA2="$(mgit rev-parse HEAD)"
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "a bare re-run of a branch install follows the branch (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_MAIN_SHA2}" && "$(value .env MINDSTONE_REF_NAME)" == main ]]'
+# An install made before #461: tags in .env, no names. A bare re-run pins both to their commits.
+sed -i.bak -e "s/^MINDSTONE_REF=.*/MINDSTONE_REF=v9.9.9/" -e "s/^CONSOLE_REF=.*/CONSOLE_REF=v-smoke/" -e "/^MINDSTONE_REF_NAME=/d" -e "/^CONSOLE_REF_NAME=/d" "${INSTALL}/.env" && rm -f "${INSTALL}/.env.bak"
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "a bare re-run of an install from before #461 pins its tags to their commits (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 && "$(value .env CONSOLE_REF)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF_NAME)" == v-smoke ]]'
+run_installer "${INSTALL}" --ref main --console-ref "${MAIN_SHA}" >/dev/null 2>&1
 # --ref with ".." would point the raw downloads at another repository: refused, and not kept.
 dotdot_out="$(run_installer "${INSTALL}" --ref ../../attacker/evil/main 2>&1 || true)"
 check "a --ref with .. is refused and not kept" '[[ "${dotdot_out}" == *"Not a git ref: ../../attacker/evil/main"* && "$(value .env MINDSTONE_REF)" != *..* ]]'
@@ -318,14 +349,14 @@ check "a local MindStone-Agent with the Console as its clone is local on msa onl
 # The Updates card's command for msa (#375): run again with the Console's release as its ref. The checkout is kept,
 # and the Console is cloned again at the release.
 run_installer "${INSTALL}" --console-ref v-smoke >/dev/null 2>&1
-check "the card's msa command updates the Console to its release and keeps the checkout" '[[ "$(value .env CONSOLE_REF)" == v-smoke && "$(value .env CONSOLE_COMMIT)" == "${TAG_SHA}" && "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "msa" ]]'
+check "the card's msa command updates the Console to its release and keeps the checkout" '[[ "$(value .env CONSOLE_REF)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF_NAME)" == v-smoke && "$(value .env CONSOLE_COMMIT)" == "${TAG_SHA}" && "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "msa" ]]'
 run_installer "${INSTALL}" --from-github >/dev/null 2>&1
 run_installer "${INSTALL}" --console-source "${SRC_CONSOLE}" >/dev/null 2>&1
 check "a local Console with MindStone-Agent from GitHub is local on console only" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "console" ]]'
 # The Updates card's command for console (#375): MindStone-Agent at the release's ref, no Console ref. The Console
 # checkout is kept.
 run_installer "${INSTALL}" --ref v9.9.9 >/dev/null 2>&1
-check "the card's console command moves MindStone-Agent to the release and keeps the Console checkout" '[[ "$(value .env MINDSTONE_REF)" == v9.9.9 && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "console" ]]'
+check "the card's console command moves MindStone-Agent to the release and keeps the Console checkout" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "console" ]]'
 run_installer "${INSTALL}" --from-github >/dev/null 2>&1
 check "a checkout without compose.yml is refused" '! run_installer "${INSTALL}" --source "${SRC_CONSOLE}" >/dev/null 2>&1'
 mkdir -p "${TMP_DIR}/src/with space"
