@@ -300,14 +300,17 @@ grep -q '"agents.default.description"' "${BODY}" || { echo "the description is m
 expect "$(patch agents "$(description_body '" " + "d".repeat(159) + String.fromCodePoint(0x1F600) + " "')")" 200 "a description of 160 characters"
 [[ "$(agent_description)" == "200 \"$(node -e 'process.stdout.write("d".repeat(159) + String.fromCodePoint(0x1F600))')\"" ]] || { echo "a 160-character description should be published: $(agent_description)" >&2; exit 1; }
 expect "$(patch agents '{"default":{"description":"Answers questions about the handbook."}}')" 200 "changing an agent's description"
-# Refused like any other value that fails its check (403), and nothing is written.
+# Refused as invalid (422, #452), with or without the permission (with it is checked below), naming
+# the field and saying what is wrong; nothing is written.
 DESCRIPTION_SUM="$(cksum < "${REAL_CONFIG}")"
 while IFS='|' read -r label value; do
-  expect "$(patch agents "$(description_body "${value}")")" 403 "${label} without the permission"
-  grep -q '"agents.default.description' "${BODY}" || { echo "${label}: the refusal should name the description: $(cat "${BODY}")" >&2; exit 1; }
+  expect "$(patch agents "$(description_body "${value}")")" 422 "${label} without the permission"
+  grep -Eq '"path": ?"agents\.default\.description"' "${BODY}" || { echo "${label}: the refusal should name the description: $(cat "${BODY}")" >&2; exit 1; }
+  grep -q 'one line of plain text, at most 160 characters' "${BODY}" || { echo "${label}: the refusal should state the rule: $(cat "${BODY}")" >&2; exit 1; }
   [[ "$(cksum < "${REAL_CONFIG}")" == "${DESCRIPTION_SUM}" ]] || { echo "${label}: a refused description changed the config" >&2; exit 1; }
 done <<'ROWS'
 a description of 161 characters|"d".repeat(161)
+a description of 195 characters, padded with spaces|" " + "d".repeat(195) + " "
 a description with a newline|"line one\nline two"
 a description that is only a newline|"\n"
 a description with a tab|"one\ttwo"
@@ -356,6 +359,13 @@ for bad in '{"text": "one line"}' '"d" * 161' '"line one\nline two"' '"safe" + c
   [[ "$(description_key)" != "absent" ]] || { echo "the hand edit ${bad} was not written" >&2; exit 1; }
   [[ "$(agent_description)" == "200 absent" ]] || { echo "a hand-edited bad description (${bad}) must be left out of a 200 status: $(agent_description)" >&2; exit 1; }
 done
+# A bad description already in the file doesn't block other changes to the agents section (#452): only a
+# description the change sets is checked. The model goes back as it was.
+hand_edit '"d" * 195'
+DEFAULT_AGENT_MODEL="$(node -e 'const a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).agents.default; console.log(JSON.stringify(a.defaultModel ?? null))' "${REAL_CONFIG}")"
+expect "$(patch agents '{"default":{"defaultModel":"mindstone/mock-452"}}')" 200 "another agents change beside a hand-edited bad description"
+expect "$(patch agents "{\"default\":{\"defaultModel\":${DEFAULT_AGENT_MODEL}}}")" 200 "putting the agent's model back"
+[[ "$(description_key)" == "\"$(printf 'd%.0s' $(seq 1 195))\"" ]] || { echo "the hand-edited description should be left as it was: $(description_key)" >&2; exit 1; }
 # Removing a bad value is free too.
 expect "$(patch agents '{"default":{"description":null}}')" 200 "removing a hand-edited description"
 [[ "$(description_key)" == "absent" ]] || { echo "the hand-edited description was not removed" >&2; exit 1; }
@@ -443,6 +453,15 @@ expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"  enable 
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable  advanced settings"}')" 200 "granting advanced settings with a double space"
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings"
 expect "$(patch routing '{"pi":{"builtinTools":["read"]}}')" 200 "an advanced patch with the permission"
+# #452: the permission never lets a description through that the Console can't show. Before, a 195-character
+# one counted only as an advanced change, so with the permission it was written.
+DESCRIPTION_SUM="$(cksum < "${REAL_CONFIG}")"
+expect "$(patch agents "$(description_body '"d".repeat(195)')")" 422 "a 195-character description with the permission"
+grep -q 'is 195 characters: one line of plain text, at most 160 characters' "${BODY}" || { echo "the refusal should say how long it is: $(cat "${BODY}")" >&2; exit 1; }
+expect "$(patch agents "$(description_body '"line one\nline two"')")" 422 "a two-line description with the permission"
+grep -q 'has a line break' "${BODY}" || { echo "the refusal should name the line break: $(cat "${BODY}")" >&2; exit 1; }
+expect "$(patch agents '{"new-agent":{"description":"'"$(printf 'x%.0s' $(seq 1 161))"'"}}')" 422 "a new agent with a 161-character description, with the permission"
+[[ "$(cksum < "${REAL_CONFIG}")" == "${DESCRIPTION_SUM}" ]] || { echo "a refused description changed the config with the permission" >&2; exit 1; }
 # autoRecall: off is free (#78: the earlier check patched false onto false,
 # which changed nothing). Absent means on (#106): turning it on from false
 # needs the permission, whether by true or by removing the key; a change that

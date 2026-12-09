@@ -33,6 +33,7 @@ import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSa
 import { shellToolsView } from "../status/shell-tools.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
+import { agentDescriptionProblem } from "../config/agent-description.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { classificationDoctorChecks } from "../classification/doctor.js";
 import { resolveAgentModelId } from "../chat/run.js";
@@ -1090,6 +1091,23 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         ...(unindexedKbs.length ? [`not indexed (run mindstone kb ingest): ${unindexedKbs.map((kb) => kb.id).join(", ")}`] : []),
       ].join(" · "),
     );
+  }
+
+  // Agent descriptions (#452): the admin API refuses one that breaks the rule, but config.json can be edited by
+  // hand. A text one then shows in the Console as an error its Admin didn't make, and none of them reaches system
+  // status. Only when one is set.
+  {
+    const described = Object.entries(config?.agents ?? {}).filter(([, agent]) =>
+      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "description") && (agent as { description?: unknown }).description !== null);
+    const bad = described.flatMap(([id, agent]) => {
+      const problem = agentDescriptionProblem((agent as { description?: unknown }).description);
+      return problem ? [`agents.${id}.description ${problem}`] : [];
+    });
+    if (bad.length) {
+      check(checks, "warn", "agents.description", "Agent descriptions follow the Console's rule", `${bad.join(" · ")}. Edit it in config.json, or in MindStone settings > Agent descriptions when the agent is listed there`);
+    } else if (described.length) {
+      check(checks, "pass", "agents.description", "Agent descriptions follow the Console's rule", `${described.length} set`);
+    }
   }
 
   // Data classification (#324): no checks at all unless the block is in the config.
