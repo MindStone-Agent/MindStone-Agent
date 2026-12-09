@@ -16,6 +16,7 @@ CONSOLE_REPO="MindStone-Agent/mindstone-console"
 RAW_MSA="https://raw.githubusercontent.com/${MSA_REPO}"
 RAW_CONSOLE="https://raw.githubusercontent.com/${CONSOLE_REPO}"
 CONSOLE_GIT_URL="https://github.com/${CONSOLE_REPO}.git"
+MSA_GIT_URL="https://github.com/${MSA_REPO}.git"
 # The Console is built from a local shallow clone at the pinned ref (#174), so Docker applies the
 # Console's .dockerignore (it doesn't to a git-URL build context). It lives in the install folder.
 CONSOLE_CLONE_NAME="console-src"
@@ -47,8 +48,10 @@ Usage:
 Options:
   --dir PATH            Install folder. Default: ~/.mindstone-stack. It must be new,
                         empty, or an earlier stack install
-  --ref REF             MindStone-Agent git ref to install. Default: main
-  --console-ref REF     MindStone Console git ref to install. Default: main
+  --ref REF             MindStone-Agent git ref to install: a release tag (v0.3.5-beta),
+                        a branch or a full commit. Default: main. .env keeps the commit
+                        it is at, which the host updater reads, and the ref as given
+  --console-ref REF     MindStone Console git ref to install, the same way. Default: main
   --source PATH         Build MindStone-Agent from this local checkout instead of
                         GitHub: a fork, or a private copy. --ref is then not used,
                         and the checkout is built as it is, local changes included
@@ -184,7 +187,7 @@ dc() {
   for name in $(compgen -e); do
     case "${name}" in
       COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
-        MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
+        MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
     esac
   done
   env ${unset[@]+"${unset[@]}"} docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
@@ -254,18 +257,33 @@ valid_clone_ref() {
   [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || git check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
 }
 
+# git with no user or system git config and none of git's location variables: a hook, a template,
+# a URL rewrite or a GIT_DIR from the calling shell can't change what is fetched or run anything.
+# (Proxies set in the environment, HTTPS_PROXY and the like, still apply.) No prompt for a password,
+# no credential helper: both repositories are public.
+sgit() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c credential.helper= "$@"; }
+
+# The commit a tag or branch of a repository is at (#461), asked of the repository itself (git
+# ls-remote, no API rate limit). A tag is preferred to a branch of the same name, as git does; an
+# annotated tag is followed to its commit. Exit 2: the repository couldn't be reached. Exit 1: it has
+# no such tag or branch.
+resolve_ref() { # resolve_ref GIT_URL REF
+  local out sha
+  out="$(sgit ls-remote "$1" "refs/tags/$2" "refs/tags/$2^{}" "refs/heads/$2" 2>/dev/null)" || return 2
+  sha="$(awk -v r="refs/tags/$2^{}" '$2 == r { print $1; exit }' <<<"${out}")"
+  [[ -n "${sha}" ]] || sha="$(awk -v r="refs/tags/$2" '$2 == r { print $1; exit }' <<<"${out}")"
+  [[ -n "${sha}" ]] || sha="$(awk -v r="refs/heads/$2" '$2 == r { print $1; exit }' <<<"${out}")"
+  [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s' "${sha}"
+}
+
 # A shallow clone of the Console at the ref, into the install folder, replacing the one an earlier
 # run made. Prints the commit it is at.
 clone_console() {
   local ref="$1" dir="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}" next="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}.new" commit
   valid_clone_ref "${ref}" || fail "Not a git ref the Console can be cloned at: ${ref}"
   rm -rf "${next}" "${next}.err"
-  # The clone is made with no user or system git config and none of git's location variables: a
-  # hook, a template, a URL rewrite or a GIT_DIR from the calling shell can't change what is fetched
-  # or run anything. (Proxies set in the environment, HTTPS_PROXY and the like, still apply.)
-  sgit() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c credential.helper= "$@"; }
   sgit init -q --template= "${next}" || fail "git could not make ${next}."
-  # No prompt for a password, no credential helper: the Console's repository is public.
   if ! sgit -C "${next}" fetch -q --depth 1 --no-tags "${CONSOLE_GIT_URL}" "${ref}" 2>"${next}.err"; then
     local why; why="$(tail -n 2 "${next}.err" 2>/dev/null | tr '\n' ' ')"
     rm -rf "${next}" "${next}.err"
@@ -281,6 +299,9 @@ clone_console() {
   [[ "$(sgit -C "${dir}" rev-parse HEAD 2>/dev/null)" == "${commit}" ]] || fail "The Console's clone in ${dir} is not at ${commit}."
   printf '%s' "${commit}"
 }
+
+# How a pinned ref is shown: its commit, or that it isn't pinned (no git).
+shown_commit() { if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then printf 'commit %s' "$1"; else printf 'not pinned to a commit'; fi; }
 
 # How a local checkout is shown: its path, commit and whether it has local changes.
 describe_source() {
@@ -616,8 +637,16 @@ MSG
     printf '%s' "${value}"
   }
 
-  MINDSTONE_REF="$(setting MINDSTONE_REF "${arg_ref}" MINDSTONE_REF main)"
-  CONSOLE_REF="$(setting CONSOLE_REF "${arg_console_ref}" CONSOLE_REF main)"
+  # The refs as given (#461): a flag, else the stack's variable, else the name an earlier run kept
+  # (MINDSTONE_REF_NAME), else .env's ref (an install from before #461, or a commit), else main. A bare
+  # re-run so follows what was given: a branch moves on, a tag stays. .env's MINDSTONE_REF and
+  # CONSOLE_REF get the commit that is installed, set below.
+  MINDSTONE_REF_NAME="$(setting MINDSTONE_REF_NAME "${arg_ref}" MINDSTONE_REF "")"
+  [[ -n "${MINDSTONE_REF_NAME}" ]] || MINDSTONE_REF_NAME="$(setting MINDSTONE_REF "" "" main)"
+  CONSOLE_REF_NAME="$(setting CONSOLE_REF_NAME "${arg_console_ref}" CONSOLE_REF "")"
+  [[ -n "${CONSOLE_REF_NAME}" ]] || CONSOLE_REF_NAME="$(setting CONSOLE_REF "" "" main)"
+  MINDSTONE_REF="${MINDSTONE_REF_NAME}"
+  CONSOLE_REF="${CONSOLE_REF_NAME}"
   CONSOLE_PORT="$(setting CONSOLE_PORT "" CONSOLE_PORT 3080)"
   # Local checkouts to build from: a flag, else the one an earlier run kept in
   # .env. No shell variable is read for these. A build context set in .env by
@@ -683,6 +712,36 @@ MSG
     # another repository, no leading "-", no empty path segment.
     [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ && "${ref}" != -* && "${ref}" != *..* && "${ref}" != *//* && "${ref}" != /* && "${ref}" != */ ]] || fail "Not a git ref: ${ref}"
   done
+  # Pin a ref from GitHub to its commit (#461), before anything is written: the host updater reads
+  # the installed version at that commit, and compose builds and the files come from that same
+  # commit. A local checkout ignores its ref, so it isn't looked up. The Console's clone gives its
+  # own commit (below); a Console built from a URL in .env still takes its files from GitHub.
+  pin_ref() { # pin_ref WHAT GIT_URL REPO REF EXAMPLE
+    local sha rc=0
+    if [[ "$4" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$4"; return; fi
+    if ! git --version >/dev/null 2>&1; then
+      warn "git isn't installed, so $1's ref $4 isn't pinned to a commit in .env. Install git and run this again for the Console's Update button to work, or give a full commit as the ref."
+      printf '%s' "$4"; return
+    fi
+    sha="$(resolve_ref "$2" "$4")" || rc=$?
+    case "${rc}" in
+      0) printf '%s' "${sha}" ;;
+      2) fail "github.com/$3 couldn't be reached to look up $1's ref $4. Check this machine's internet connection and run this again." ;;
+      *) fail "No release tag or branch $4 of $1 on github.com/$3. Give a release, as in $5, a branch, or a full 40-character commit." ;;
+    esac
+  }
+  if [[ -z "${MINDSTONE_SOURCE}" ]]; then
+    MINDSTONE_REF="$(pin_ref MindStone-Agent "${MSA_GIT_URL}" "${MSA_REPO}" "${MINDSTONE_REF_NAME}" "--ref v0.3.5-beta")" || exit 1
+  fi
+  if [[ -n "${console_other_context}" ]]; then
+    CONSOLE_REF="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
+  fi
+  # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
+  # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
+  local console_ref_check=""
+  if [[ "${console_clone}" == "1" ]]; then
+    console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
+  fi
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -743,16 +802,16 @@ MSG
   if [[ -n "${MINDSTONE_SOURCE}" ]]; then
     log "MindStone-Agent:    $(describe_source "${MINDSTONE_SOURCE}")"
   elif [[ -n "${msa_other_context}" ]]; then
-    log "MindStone-Agent:    built from ${msa_other_context} (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/${MSA_REPO} at ${MINDSTONE_REF}"
+    log "MindStone-Agent:    built from ${msa_other_context} (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/${MSA_REPO} at ${MINDSTONE_REF_NAME} ($(shown_commit "${MINDSTONE_REF}"))"
   else
-    log "MindStone-Agent:    github.com/${MSA_REPO} at ${MINDSTONE_REF}"
+    log "MindStone-Agent:    github.com/${MSA_REPO} at ${MINDSTONE_REF_NAME} ($(shown_commit "${MINDSTONE_REF}"))"
   fi
   if [[ -n "${CONSOLE_SOURCE}" ]]; then
     log "MindStone Console:  $(describe_source "${CONSOLE_SOURCE}")"
   elif [[ -n "${console_other_context}" ]]; then
-    log "MindStone Console:  built from ${console_other_context} (CONSOLE_BUILD_CONTEXT in .env); files from github.com/${CONSOLE_REPO} at ${CONSOLE_REF}"
+    log "MindStone Console:  built from ${console_other_context} (CONSOLE_BUILD_CONTEXT in .env); files from github.com/${CONSOLE_REPO} at ${CONSOLE_REF_NAME} ($(shown_commit "${CONSOLE_REF}"))"
   else
-    log "MindStone Console:  github.com/${CONSOLE_REPO} at ${CONSOLE_REF} (a shallow clone in ${INSTALL_DIR}/${CONSOLE_CLONE_NAME}, built there)"
+    log "MindStone Console:  github.com/${CONSOLE_REPO} at ${CONSOLE_REF_NAME} (a shallow clone in ${INSTALL_DIR}/${CONSOLE_CLONE_NAME}, built there)"
   fi
   # Run from a checkout (a fork, say) without --source: say it isn't what gets built.
   if [[ -z "${MINDSTONE_SOURCE}" && -z "${msa_other_context}" && -n "${SCRIPT_CHECKOUT}" ]]; then
@@ -777,7 +836,6 @@ MSG
 
   # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
   env_set "${ENV_FILE}" COMPOSE_PROJECT_NAME <<<"${COMPOSE_PROJECT_NAME}"
-  env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
   # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
   env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"
   # Which half is built from a local checkout (#375): both, msa, console, or 0 (none). A half from a checkout
@@ -790,7 +848,10 @@ MSG
   fi
   env_set "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE <<<"${local_source}"
   # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
-  [[ "${console_clone}" == "1" ]] || env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
+  if [[ "${console_clone}" != "1" ]]; then
+    env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
+    env_set "${ENV_FILE}" CONSOLE_REF_NAME <<<"${CONSOLE_REF_NAME}"
+  fi
   env_set "${ENV_FILE}" CONSOLE_PORT <<<"${CONSOLE_PORT}"
   env_set "${ENV_FILE}" MINDSTONE_GATEWAY_PORT <<<"${MINDSTONE_GATEWAY_PORT}"
   env_set "${ENV_FILE}" OLLAMA_BASE_URL <<<"${ollama_url}"
@@ -801,10 +862,13 @@ MSG
   fi
   local console_commit=""
   if [[ "${console_clone}" == "1" ]]; then
-    log "Cloning the Console at ${CONSOLE_REF}..."
-    console_commit="$(clone_console "${CONSOLE_REF}")"
+    log "Cloning the Console at ${CONSOLE_REF_NAME}..."
+    console_commit="$(clone_console "${CONSOLE_REF_NAME}")"
     log "MindStone Console:  commit ${console_commit}"
+    # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
+    CONSOLE_REF="${console_commit}"
     env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
+    env_set "${ENV_FILE}" CONSOLE_REF_NAME <<<"${CONSOLE_REF_NAME}"
     env_set "${ENV_FILE}" CONSOLE_BUILD_CONTEXT <<<"${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
     env_set "${ENV_FILE}" CONSOLE_COMMIT <<<"${console_commit}"
   elif [[ -n "${CONSOLE_SOURCE}" ]]; then
@@ -814,6 +878,11 @@ MSG
     env_unset "${ENV_FILE}" CONSOLE_BUILD_CONTEXT
     env_unset "${ENV_FILE}" CONSOLE_COMMIT
   fi
+  # MindStone-Agent's ref is written once the Console's clone has worked (#461 review): a Console ref that
+  # can't be cloned (a full commit GitHub doesn't have, which ls-remote can't look up) then leaves .env
+  # naming the release that is installed, not one this run never got to.
+  env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
+  env_set "${ENV_FILE}" MINDSTONE_REF_NAME <<<"${MINDSTONE_REF_NAME}"
   env_set "${ENV_FILE}" UID <<<"$(id -u)"
   env_set "${ENV_FILE}" GID <<<"$(id -g)"
   if [[ -n "${profiles}" ]]; then
@@ -933,6 +1002,23 @@ MSG
   }
   wait_for gateway "http://127.0.0.1:${MINDSTONE_GATEWAY_PORT}/health" 180
   wait_for console "http://127.0.0.1:${CONSOLE_PORT}/" 300
+
+  # Run by hand, this install is now the state of the stack, so the host updater's last finished run (a
+  # refusal, a failure, an update) is about an earlier one (#461): it is cleared, and the Console's Updates
+  # card shows no stale line. A run under way is left alone, and its history stays.
+  # The pause after a refusal (updater/last-refused) is cleared too: the Admin can ask at once. While the
+  # updater holds its lock, a run may be about to write its status: nothing is touched then.
+  local update_status="${INSTALL_DIR}/data/update-status/status.json" update_state
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && ! -e "${INSTALL_DIR}/updater/.lock" ]]; then
+    rm -f "${INSTALL_DIR}/updater/last-refused" 2>/dev/null || true
+  fi
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && ! -e "${INSTALL_DIR}/updater/.lock" && -f "${update_status}" ]]; then
+    update_state="$(sed -n 's/.*"state": *"\([a-z_]*\)".*/\1/p' "${update_status}" 2>/dev/null | head -n 1)" || update_state=""
+    case "${update_state}" in
+      running | rolling_back) ;;
+      *) rm -f "${update_status}" 2>/dev/null || true ;;
+    esac
+  fi
 
   # The host updater (#322): installed or removed after the stack is up. When the updater itself
   # runs this installer (MINDSTONE_UPDATER_RUNNING), its job is left as it is: re-loading it would
