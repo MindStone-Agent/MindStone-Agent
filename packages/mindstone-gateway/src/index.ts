@@ -10593,7 +10593,8 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     ? setInterval(() => {
         const dataDir = runtimePathsFromEnv().dataDir;
         auditFinishedUpdateRun(dataDir, readUpdaterView(dataDir).status);
-      }, 60_000)
+        // A test setting (the update-check smoke) shortens the wait; anything else is once a minute.
+      }, Math.max(500, Number(process.env.MINDSTONE_UPDATE_AUDIT_POLL_MS) || 60_000))
     : undefined;
   finishedUpdateTimer?.unref();
   server.on("close", () => {
