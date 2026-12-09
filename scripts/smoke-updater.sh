@@ -311,18 +311,43 @@ sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=main/' "${DIR}/.env" && rm -f "${D
 fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
 run
 want "${S}/status.json" state refused "a .env pinned to a branch, not a commit"
-want_like "${S}/status.json" error "*installed version can't be determined*" "the reason for a branch pin"
+want_like "${S}/status.json" error "*follows main rather than a release*run the install command once with a release*" "the reason for a branch pin, in words an Admin can act on"
 sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=9999999999999999999999999999999999999999/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
 fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
 run
 want "${S}/status.json" state refused "a pinned commit with no package.json"
-want_like "${S}/status.json" error "*installed version can't be determined*" "the reason for a missing package.json"
+want_like "${S}/status.json" error "*version can't be told (no package.json*" "the reason for a missing package.json"
 package MindStone-Agent/MindStone-Agent 9999999999999999999999999999999999999999 next
 fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
 run
 want "${S}/status.json" state refused "a pinned commit whose package.json version isn't a semantic version"
 want_like "${S}/status.json" error "*holds no semantic version*" "the reason for a non-semver package.json"
 [[ ! -f "${T}/installs.log" ]] || { echo "an undetermined version should install nothing" >&2; exit 1; }
+# A refusal changed nothing, so it leaves no cooldown (#461): the run never reached the backup.
+[[ ! -f "${DIR}/updater/last-attempt" ]] || { echo "a refused request should leave no cooldown" >&2; exit 1; }
+
+# --- 13b. An install made with the documented command pins a release tag, not a commit (#461). The tag is
+# resolved to its commit from the updater's own repository, and the update runs; the rollback ref is that commit.
+package MindStone-Agent/MindStone-Agent 8888888888888888888888888888888888888882 0.2.0-beta
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.2.0-beta/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state succeeded "an install pinned to a release tag"
+want "${S}/status.json" fromRef 8888888888888888888888888888888888888882 "the rollback ref is the tag's commit"
+grep -q "the installed release v0.2.0-beta is 8888888888888888888888888888888888888882" "${T}/updater.log" || { echo "the tag should be resolved to its commit, and logged" >&2; exit 1; }
+grep -q "^request /repos/MindStone-Agent/MindStone-Agent/commits/v0.2.0-beta " "${T}/stub.log" || { echo "the tag should be resolved from the updater's own repo" >&2; exit 1; }
+# A tag that isn't a release of the updater's repository: refused in plain words, nothing changed.
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v9.9.9/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state refused "a tag that can't be looked up"
+want_like "${S}/status.json" error "*release, v9.9.9, couldn't be looked up*" "the reason for an unknown tag"
+[[ ! -f "${T}/installs.log" && ! -f "${DIR}/updater/last-attempt" ]] || { echo "an unknown tag should install nothing and leave no cooldown" >&2; exit 1; }
+# And the Admin can ask again at once: the next good request runs, with no cooldown from the refusal.
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.2.0-beta/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+rm -f "${S}/status.json" "${T}/installs.log"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"y"}'
+run
+want "${S}/status.json" state succeeded "a request right after a refusal (no cooldown)"
 cp "${T}/env.keep" "${DIR}/.env"
 
 # --- 14. The run is "running" from the moment it takes the request, before any network call, so the

@@ -234,7 +234,8 @@ if [[ -n "$(envval MINDSTONE_BUILD_CONTEXT)" || -n "${console_context}" ]]; then
   exit 0
 fi
 
-# --- 4. Cooldown after any attempt.
+# --- 4. Cooldown after an attempt that reached the backup (#461): a refusal or a failure before it
+# changed nothing, so it doesn't count, and the Admin can ask again at once.
 LAST="${UPD}/last-attempt"
 if [[ -f "${LAST}" ]]; then
   last="$(cat "${LAST}" 2>/dev/null || echo 0)"
@@ -245,7 +246,6 @@ if [[ -f "${LAST}" ]]; then
     exit 0
   fi
 fi
-date +%s > "${LAST}"
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 BK="${DIR}/backups/${TS}"
@@ -274,11 +274,29 @@ refuse() { # refuse ERROR: nothing was changed
   log "refused ${VERSION}: $1"
   exit 0
 }
+api() { curl -fsS --max-time 30 -H 'Accept: application/vnd.github+json' -H "User-Agent: MindStone-updater/${UPDATER_VERSION}" "${API_BASE%/}$1"; }
+sha_of() { # sha_of REPO TAG
+  local out="${BK}/commit-$(printf '%s' "$1$2" | tr -c 'A-Za-z0-9' '_').json"
+  api "/repos/$1/commits/$2" > "${out}" 2>&3 || return 1
+  local sha; sha="$(json_get "${out}" 'd.get("sha")')"
+  [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s' "${sha}"
+}
 INSTALLED_REF="$(envval MINDSTONE_REF)"
-[[ "${INSTALLED_REF}" =~ ^[0-9a-f]{40}$ ]] || refuse "the installed version can't be determined (.env pins no commit); update with install-stack.sh"
+# An install made with the documented command pins a release tag (--ref v0.3.4-beta), not a commit
+# (#461). The tag is resolved to its commit here, from this updater's own repository, never from the
+# request, and the check below reads the version at that commit as for any other install.
+if [[ "${INSTALLED_REF}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+  installed_tag="${INSTALLED_REF}"
+  INSTALLED_REF="$(sha_of "${REPO}" "${installed_tag}")" \
+    || refuse "this install's release, ${installed_tag}, couldn't be looked up on GitHub, so its version can't be told; try again later"
+  log "the installed release ${installed_tag} is ${INSTALLED_REF}"
+fi
+[[ "${INSTALLED_REF}" =~ ^[0-9a-f]{40}$ ]] \
+  || refuse "this install follows ${INSTALLED_REF:-no release} rather than a release, so its version can't be told and it can't update itself; run the install command once with a release (--ref v<version>) to enable updates"
 installed_pkg="${BK}/installed-package.json"
 curl -fsS --max-time 30 "${RAW_BASE%/}/${REPO}/${INSTALLED_REF}/package.json" -o "${installed_pkg}" 2>&3 \
-  || refuse "the installed version can't be determined (no package.json at ${INSTALLED_REF})"
+  || refuse "this install's version can't be told (no package.json at ${INSTALLED_REF}); run the install command once with a release (--ref v<version>) to enable updates"
 # json_get evaluates without builtins; anything but a version string fails the semver match below.
 INSTALLED_VERSION="$(json_get "${installed_pkg}" 'd.get("version")')"
 order="$(python3 - "${VERSION}" "${INSTALLED_VERSION}" <<'PY'
@@ -308,11 +326,10 @@ case "${order}" in
   newer) log "v${VERSION} is newer than the installed v${INSTALLED_VERSION} (${INSTALLED_REF})" ;;
   same) refuse "v${VERSION} is not newer than the installed v${INSTALLED_VERSION}" ;;
   older) refuse "v${VERSION} is not newer than the installed v${INSTALLED_VERSION}: a downgrade is never installed by request" ;;
-  *) refuse "the installed version can't be determined (package.json at ${INSTALLED_REF} holds no semantic version)" ;;
+  *) refuse "this install's version can't be told (package.json at ${INSTALLED_REF} holds no semantic version); run the install command once with a release (--ref v<version>) to enable updates" ;;
 esac
 
 # --- 5. Resolve the release by commit, from this updater's own repositories.
-api() { curl -fsS --max-time 30 -H 'Accept: application/vnd.github+json' -H "User-Agent: MindStone-updater/${UPDATER_VERSION}" "${API_BASE%/}$1"; }
 release_json="${BK}/release.json"
 api "/repos/${REPO}/releases/tags/v${VERSION}" > "${release_json}" 2>&3 || fail_early "v${VERSION} is not a published release of ${REPO}"
 [[ "$(json_get "${release_json}" 'd.get("draft") is False and d.get("tag_name") == "v'"${VERSION}"'"')" == "True" ]] || fail_early "v${VERSION} is not a published release of ${REPO}"
@@ -324,13 +341,6 @@ print(m.group(1) if m else "")
 PY
 )"
 [[ -n "${CONSOLE_VERSION}" ]] || fail_early "the v${VERSION} release notes name no MindStone Console version"
-sha_of() { # sha_of REPO TAG
-  local out="${BK}/commit-$(printf '%s' "$1$2" | tr -c 'A-Za-z0-9' '_').json"
-  api "/repos/$1/commits/$2" > "${out}" 2>&3 || return 1
-  local sha; sha="$(json_get "${out}" 'd.get("sha")')"
-  [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || return 1
-  printf '%s' "${sha}"
-}
 TARGET_SHA="$(sha_of "${REPO}" "v${VERSION}")" || fail_early "v${VERSION} could not be resolved to a commit"
 console_release="${BK}/console-release.json"
 api "/repos/${CONSOLE_REPO}/releases/tags/v${CONSOLE_VERSION}" > "${console_release}" 2>&3 || fail_early "Console v${CONSOLE_VERSION} is not a published release of ${CONSOLE_REPO}"
@@ -338,7 +348,7 @@ api "/repos/${CONSOLE_REPO}/releases/tags/v${CONSOLE_VERSION}" > "${console_rele
 TARGET_CONSOLE_SHA="$(sha_of "${CONSOLE_REPO}" "v${CONSOLE_VERSION}")" || fail_early "Console v${CONSOLE_VERSION} could not be resolved to a commit"
 
 # The refs installed now, to roll back to.
-FROM_REF="$(envval MINDSTONE_REF)"
+FROM_REF="${INSTALLED_REF}"
 FROM_CONSOLE_REF="$(envval CONSOLE_COMMIT)"; FROM_CONSOLE_REF="${FROM_CONSOLE_REF:-$(envval CONSOLE_REF)}"
 [[ -n "${FROM_REF}" && -n "${FROM_CONSOLE_REF}" ]] || fail_early "the install's current refs are not in .env"
 
@@ -350,7 +360,9 @@ running() { # running STATE [ERROR]
 running running
 log "updating to v${VERSION} (${TARGET_SHA}), Console v${CONSOLE_VERSION} (${TARGET_CONSOLE_SHA}); backup ${BK}"
 
-# --- 6. Backup: config and secrets, then the gateway's data volumes.
+# --- 6. Backup: config and secrets, then the gateway's data volumes. From here the run counts as an
+# attempt for the cooldown.
+date +%s > "${LAST}"
 touch "${LOCK}" 2>/dev/null || true
 mkdir -p "${BK}/files"
 for f in .env gateway.env console.env search.env compose.yml compose.override.yml librechat.yaml updater/updater.conf; do
