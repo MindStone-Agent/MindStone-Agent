@@ -6,6 +6,26 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### What's new for you
+<!-- Draft for the release PR. -->
+- **Upgrading turns on the host updater, which only acts when an Admin presses Update. To keep it off, run the installer with `--without-updater`.** A new install has it from the start (macOS and Linux), so an Admin can update from the Console's Updates card. It never acts on its own.
+- **Before every update, the Console's database is backed up too**, along with the settings, secrets and the agent's data, and the newest 5 backups are kept. If the database can't be backed up, the update doesn't start.
+- **On Linux, the installer keeps the updater running after you log out** when it can (it says when it turns that on), and tells you the one command when it can't.
+- **The installer's closing summary gives your release's own commands** for updating and uninstalling, never the unreleased `main` branch's.
+
+### Added
+- **The host updater is on by default** (#453). `install-stack.sh` installs it on macOS and Linux unless it is run with `--without-updater`; it still acts only when an Admin presses Update in the Console.
+  - **The choice is remembered:** `--with-updater` or `--without-updater` writes `MINDSTONE_UPDATER_CHOSEN=1` to `.env`, and a later run keeps it. An install with `MINDSTONE_UPDATER=off` and no choice recorded (every install an installer from 0.3.6-beta or earlier made without `--with-updater`) counts as never having chosen: upgrading turns the updater on, and the summary says "Upgrading turned on the host updater, which only acts when an Admin presses Update. To keep it off, run the installer with --without-updater."
+  - **Where it can't run** (no `python3`, no launchd, no systemd user session, or not macOS/Linux), the installer goes on without it, says why in the summary, and records no choice, so a later run tries again; an explicit `--with-updater` fails there. An install built from local checkouts has it off unless chosen (the updater doesn't update one).
+  - **Linux lingering:** after installing the systemd user timer, the installer turns lingering on for the install user when it can without a password (`loginctl --no-ask-password enable-linger`), and the summary says it did and how to undo it. When it can't, the summary says **Update now** works only while that user is logged in and gives `sudo loginctl enable-linger <user>`. The updater's heartbeat carries `linger` on Linux, and `GET /admin/updates` passes on `updater.linger: false` (only an explicit false), so the Updates card can warn.
+  - **The gateway reports the choice:** compose passes `MINDSTONE_UPDATER` (on or off) to the gateway, and `GET /admin/updates` reports it as `updater.mode` (null on a stack the installer didn't make), so the Updates card can tell "turned off" from "on but not checking in".
+  - **`update_finished` is audited** once per run, when the gateway first sees the updater's finished status (on an Updates read or a once-a-minute check), with who asked, the versions before and after (`fromVersion` is new in the status), the outcome and the backup folder.
+- **The updater backs up the Console's database** before an update (#453): `mongodump --archive --gzip` inside the `mongodb` container, saved as `mongodb.archive.gz` in the backup. No `mongodump`, a failed or empty dump stops the update before anything changes, and the unfinished backup is taken out again, as it now is when a volume can't be backed up. Only the newest `BACKUP_KEEP` (5) backups are kept; a folder holding only a stopped run's log goes after 7 days. `docs/operations/UPDATES.md` gives the restore command.
+
+### Changed
+- **The installer's summary gives the installed release's own commands** (#453, Hearth): update and uninstall use that release's `install-stack.sh` with its `--ref`/`--console-ref` (the commit for a branch install), and say the updater's state (on, off by choice, or not installed and why). It printed `main`'s installer with no ref, which installs unreleased code the updater then refuses as a branch. The printed delete now takes the `updater` and `backups` folders too.
+- Tests: `scripts/smoke-docker-stack.sh` (the default, the choice remembered, the old-off upgrade, unsupported machines, Linux with and without a systemd user session and lingering, a local-checkout install, the pinned summary; every installer run now has a scratch HOME and stubbed launchctl, systemctl and loginctl), `scripts/smoke-updater.sh` (the dump, its two stops and the unfinished backup taken out, retention, the linger heartbeat, `fromVersion`), `scripts/smoke-update-check.sh` (`updater.mode`, `updater.linger`, `update_finished` once per run, with and without a card read), `scripts/smoke-update-customer-path.sh` (a default install's first Update end to end; an old off upgraded), and the new `scripts/smoke-updater-db-backup.sh` (`npm run smoke:updater-db-backup`: a dump made the updater's way restores into a fresh database with the documented command, and a known document reads back; needs Docker).
+
 ## [0.3.6-beta] - 2026-12-09
 
 Tested with **MindStone Console 0.2.4-beta**.
