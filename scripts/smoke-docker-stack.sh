@@ -255,7 +255,22 @@ for bad_ref in "-upload-pack" "main..v-smoke" "main/" "a//b" "x.lock" "pull/9/he
   check "the ref ${bad_ref} is refused before anything is fetched" '[[ "${bad_out}" == *"Not a git ref"* ]] && ! grep "^git .*fetch" "${CALLS}" | grep -qF -- "${bad_ref}"'
 done
 missing_out="$(run_installer "${INSTALL}" --console-ref no-such-branch 2>&1 || true)"
-check "a ref the repository doesn't have fails clearly and keeps the last clone" '[[ "${missing_out}" == *"could not be fetched"*"no-such-branch"* && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src.new" ]]'
+check "a ref the repository doesn't have fails clearly, before anything is fetched, and keeps the last clone" '[[ "${missing_out}" == *"the MindStone Console has no release tag or branch no-such-branch"* && "$(git -C "${INSTALL}/console-src" rev-parse HEAD)" == "${MAIN_SHA}" && ! -e "${INSTALL}/console-src.new" ]]'
+# The #461 review's case: a new MindStone-Agent ref with a Console ref GitHub doesn't have. The run stops before
+# .env changes, so .env never names a release that wasn't installed.
+# An install by hand clears the host updater's finished status (#461), so the Updates card shows no stale
+# refusal, and leaves a run under way alone.
+printf '{"state": "refused", "version": "9.9.9", "error": "the installed version can\x27t be determined (.env pins no commit)"}\n' >"${INSTALL}/data/update-status/status.json"
+printf '{"outcome": "refused"}\n' >"${INSTALL}/data/update-status/history.jsonl"
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "an install by hand clears a finished updater status, and keeps the history (#461)" '[[ ! -e "${INSTALL}/data/update-status/status.json" && -s "${INSTALL}/data/update-status/history.jsonl" ]]'
+printf '{"state": "running", "version": "9.9.9"}\n' >"${INSTALL}/data/update-status/status.json"
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "an install by hand leaves an updater run under way alone (#461)" 'grep -q "\"running\"" "${INSTALL}/data/update-status/status.json"'
+rm -f "${INSTALL}/data/update-status/status.json" "${INSTALL}/data/update-status/history.jsonl"
+msa_before="$(value .env MINDSTONE_REF)"; msa_name_before="$(value .env MINDSTONE_REF_NAME)"
+both_out="$(run_installer "${INSTALL}" --ref v9.9.9 --console-ref no-such-branch 2>&1 || true)"
+check "a bad Console ref with a new --ref leaves MindStone-Agent's ref in .env as it was (#461)" '[[ "${both_out}" == *"no release tag or branch no-such-branch"* && "$(value .env MINDSTONE_REF)" == "${msa_before}" && "$(value .env MINDSTONE_REF_NAME)" == "${msa_name_before}" ]]'
 check "a refused or failed ref is not kept in .env: the last good one is" '[[ "$(value .env CONSOLE_REF)" == "${MAIN_SHA}" && "$(value .env CONSOLE_REF_NAME)" == "${MAIN_SHA}" ]]'
 # #461: MindStone-Agent's ref pinned to its commit. A release tag (annotated) is the commit it tags; a
 # bare re-run follows the ref as given; a ref GitHub doesn't have fails before .env changes.

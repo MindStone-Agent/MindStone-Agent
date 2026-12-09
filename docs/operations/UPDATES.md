@@ -18,7 +18,7 @@ To install a release pair, pass both tags:
 install-stack.sh --ref v0.2.0-beta --console-ref v0.1.0-beta
 ```
 
-The installer pins each ref to the commit it installs (#461): `.env` keeps the commit as `MINDSTONE_REF` and `CONSOLE_REF`, and the ref as you gave it as `MINDSTONE_REF_NAME` and `CONSOLE_REF_NAME`. A tag or branch is looked up with `git ls-remote` on GitHub; a ref that isn't there stops the install before anything changes. Running the installer again with no `--ref` uses the saved name, so an install made from a release stays at that release's commit, and one made from a branch (`main`) moves to the branch's newest commit. An install built from a local checkout (`--source`) ignores its ref, so it isn't looked up.
+The installer pins each ref to the commit it installs (#461): `.env` keeps the commit as `MINDSTONE_REF` and `CONSOLE_REF`, and the ref as you gave it as `MINDSTONE_REF_NAME` and `CONSOLE_REF_NAME`. A tag or branch is looked up with `git ls-remote` on GitHub, both refs before anything is written, so a ref that isn't there stops the install before anything changes. Give a release tag, a branch or a full 40-character commit: a short commit or a `refs/...` name isn't found. A run that stops later (a download or the image build failing) can leave `.env` naming the release that run was installing; run the same command again. Running the installer again with no `--ref` uses the saved name: the ref you last gave it, or the commit the Console's updater last installed. So an install made from a release stays at that release's commit, and one made from a branch (`main`) moves to the branch's newest commit until an update from the Console pins it to a release. An install built from a local checkout (`--source`) ignores its ref, so it isn't looked up.
 
 This install's version is the root `package.json`'s `version`. The gateway's `/health` and `/status` report it as `version`.
 
@@ -88,7 +88,7 @@ It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without
 
    A waiting request can be withdrawn (`DELETE /admin/updates/request`).
 2. **The updater picks it up.** It reads the request with the host's docker and removes it at once, so it never runs twice. It takes only exactly `{version, requestedBy, at}` with a release version, and rejects anything else. As soon as the request is valid, the status says `running` (with the version, who asked and when), before any check that takes time, so from then on the gateway refuses another request (`409`, an update is already under way). What remains is the moment between the request leaving the gateway and that status being written, a fraction of a second.
-3. **It refuses during the cooldown.** No new attempt runs within `COOLDOWN_MINUTES` (30) of the last one that reached the backup (step 5). A request refused or failed before that changed nothing, so it starts no cooldown, and the Admin can ask again at once. Only one update runs at a time.
+3. **It refuses during the cooldown.** No new attempt runs within `COOLDOWN_MINUTES` (30) of the last one that reached the backup (step 5). A request refused or failed before that changed nothing, so it starts no cooldown. It starts a short pause instead (`REFUSED_PAUSE_MINUTES`, 5): each run asks GitHub's API, which allows this machine 60 requests an hour, shared with the gateway's update check, so a request repeated every minute is held to one run per pause. A request in the pause is refused ("ask again in a few minutes") without asking GitHub anything. Only one update runs at a time.
    **It installs only a newer version.** It never downgrades, and never reinstalls the same version, whatever the request says. It reads the installed version from the host's own state, not from the gateway: the commit `.env` pins (`MINDSTONE_REF`), whose root `package.json` in `MindStone-Agent/MindStone-Agent` gives the version. An install whose `.env` names a release tag instead (`v0.3.4-beta`, written by an installer from before #461) has the tag resolved to its commit in that same repository first. It then compares the two by semantic version, pre-releases included (`0.2.0` is newer than `0.2.0-beta`, and `0.2.0-alpha` is older). Anything not strictly newer ends `refused` ("… is not newer than the installed …"). If the installed version can't be read (`.env` names a branch such as `main` rather than a release, the tag can't be looked up, or the commit has no `package.json` with a semantic version), the request is refused too, never guessed, and the reason says to run the install command once with a release (`--ref v<version>`). The rollback in step 7 is the updater's own step, so it isn't subject to this check.
 4. **It resolves the release by commit.** It uses only `MindStone-Agent/MindStone-Agent` and `MindStone-Agent/mindstone-console`, the repositories `install-stack.sh` builds from, never anything from the request. It checks two releases:
    - `v<version>` must be a published release, not a draft, and is resolved to its commit;
@@ -105,6 +105,7 @@ It writes its status to `<dir>/data/update-status/status.json`. The states are `
 - **Backup and log:** a status from an update that started (`running` onwards) names the backup folder and the log. `failed`, `refused` and `rejected` before that carry only the reason.
 - **Interruptions:** a run that died (a reboot, a kill) leaves `running`. The next run marks it `failed`, so the Console can ask again.
 - **History:** every outcome is appended to `history.jsonl` in the same folder.
+- **An install by hand:** `install-stack.sh` run by hand clears a finished status (a refusal, a failure, an update), since the stack is then what that run installed, so the Updates card shows no stale line. A run under way is left alone, and the history is kept.
 
 An install built from local checkouts (`--source`, `--console-source`) isn't updated by the updater (`failed`, with the reason). Update it with `install-stack.sh`.
 
@@ -120,7 +121,7 @@ On an install made by an installer from before #461 (0.3.5-beta and earlier), wi
 curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/v<version>/install-stack.sh | bash -s -- --ref v<version> --console-ref v<Console version> --with-updater
 ```
 
-`<version>` is the newest MindStone-Agent release and `<Console version>` the MindStone Console version its release notes name; the Console's Updates card shows both. The command keeps your secrets and data, as any re-run does, installs that release, pins both refs to their commits, and puts that release's updater in place. From then on, the **Update to** button installs newer releases. A self-refreshing updater, so a later fix like this needs no step by hand, is [#463](https://github.com/MindStone-Agent/MindStone-Agent/issues/463).
+`<version>` is the newest MindStone-Agent release and `<Console version>` the MindStone Console version its release notes name; the Console's Updates card shows both. The command keeps your secrets and data, as any re-run does, installs that release, pins both refs to their commits, puts that release's updater in place, and clears the old refusal from the Updates card. From then on, the **Update to** button installs newer releases. If you pressed **Update to** in the 30 minutes before, the old updater's cooldown from that press still holds for the rest of the 30 minutes. A self-refreshing updater, so a later fix like this needs no step by hand, is [#463](https://github.com/MindStone-Agent/MindStone-Agent/issues/463).
 
 The updater's settings (`<dir>/updater/updater.conf`, `KEY=VALUE`):
 
@@ -128,6 +129,7 @@ The updater's settings (`<dir>/updater/updater.conf`, `KEY=VALUE`):
 |---|---|---|
 | `COOLDOWN_MINUTES` | `30` | Minutes after an attempt before another is taken. |
 | `HEALTH_TIMEOUT_SECONDS` | `600` | How long the new version has to come up (at most 3600). |
+| `REFUSED_PAUSE_MINUTES` | `5` | Minutes after a refused or early-failed request before another is taken. |
 
 ## Coming
 

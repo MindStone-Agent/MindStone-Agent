@@ -1245,6 +1245,9 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         }
         if (-not $msaCheckout) { $agentGitRef = Get-PinnedRef 'MindStone-Agent' $MsaGitUrl $MsaRepo $agentRefName }
         if ($consoleOtherContext) { $consoleGitRef = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName }
+        # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
+        # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
+        if ($consoleClone) { $null = Get-PinnedRef 'the MindStone Console' $ConsoleGitUrl $ConsoleRepo $consoleRefName }
         function Get-ShownCommit([string]$GitRef) {
             if ($GitRef -cmatch '\A[0-9a-f]{40}\z') { return "commit $GitRef" }
             return 'not pinned to a commit'

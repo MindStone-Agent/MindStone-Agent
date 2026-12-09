@@ -736,6 +736,12 @@ MSG
   if [[ -n "${console_other_context}" ]]; then
     CONSOLE_REF="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}")" || exit 1
   fi
+  # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
+  # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
+  local console_ref_check=""
+  if [[ "${console_clone}" == "1" ]]; then
+    console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}")" || exit 1
+  fi
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -993,6 +999,18 @@ MSG
   }
   wait_for gateway "http://127.0.0.1:${MINDSTONE_GATEWAY_PORT}/health" 180
   wait_for console "http://127.0.0.1:${CONSOLE_PORT}/" 300
+
+  # Run by hand, this install is now the state of the stack, so the host updater's last finished run (a
+  # refusal, a failure, an update) is about an earlier one (#461): it is cleared, and the Console's Updates
+  # card shows no stale line. A run under way is left alone, and its history stays.
+  local update_status="${INSTALL_DIR}/data/update-status/status.json" update_state
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && -f "${update_status}" ]]; then
+    update_state="$(sed -n 's/.*"state": *"\([a-z_]*\)".*/\1/p' "${update_status}" 2>/dev/null | head -n 1)" || update_state=""
+    case "${update_state}" in
+      running | rolling_back) ;;
+      *) rm -f "${update_status}" 2>/dev/null || true ;;
+    esac
+  fi
 
   # The host updater (#322): installed or removed after the stack is up. When the updater itself
   # runs this installer (MINDSTONE_UPDATER_RUNNING), its job is left as it is: re-loading it would

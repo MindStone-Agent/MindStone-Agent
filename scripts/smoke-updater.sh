@@ -159,7 +159,7 @@ field() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get(s
 want() { local got; got="$(field "$1" "$2")"; [[ "${got}" == "$3" ]] || { echo "$4: $2 is '${got}', expected '$3' ($(cat "$1"))" >&2; exit 1; }; }
 want_like() { local got; got="$(field "$1" "$2")"; [[ "${got}" == $3 ]] || { echo "$4: $2 is '${got}', expected like '$3'" >&2; exit 1; }; }
 request() { printf '%s' "$1" > "${FAKE_CONTAINER}/update-request.json"; }
-fresh() { rm -f "${DIR}/updater/last-attempt" "${S}/status.json" "${T}/installs.log"; rm -rf "${T}/unhealthy"; }
+fresh() { rm -f "${DIR}/updater/last-attempt" "${DIR}/updater/last-refused" "${S}/status.json" "${T}/installs.log"; rm -rf "${T}/unhealthy"; }
 
 # --- 1. No request: only the heartbeat.
 run
@@ -343,11 +343,20 @@ run
 want "${S}/status.json" state refused "a tag that can't be looked up"
 want_like "${S}/status.json" error "*release, v9.9.9, couldn't be looked up*" "the reason for an unknown tag"
 [[ ! -f "${T}/installs.log" && ! -f "${DIR}/updater/last-attempt" ]] || { echo "an unknown tag should install nothing and leave no cooldown" >&2; exit 1; }
-# And the Admin can ask again at once: the next good request runs, with no cooldown from the refusal.
+# A request within REFUSED_PAUSE_MINUTES of a refusal is held, asking GitHub nothing and leaving no log or cooldown.
 sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.2.0-beta/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
-rm -f "${S}/status.json" "${T}/installs.log"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"y"}'
+rm -f "${S}/status.json" "${T}/installs.log"; requests_before="$(grep -c '^request ' "${T}/stub.log")"; backups_before="$(ls "${DIR}/backups" | wc -l)"
+request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"y"}'
 run
-want "${S}/status.json" state succeeded "a request right after a refusal (no cooldown)"
+want "${S}/status.json" state refused "a request right after a refusal (the pause)"
+want_like "${S}/status.json" error "*refused less than 5 minutes ago; ask again in a few minutes*" "the pause's reason"
+[[ "$(grep -c '^request ' "${T}/stub.log")" == "${requests_before}" ]] || { echo "the pause should ask GitHub nothing" >&2; exit 1; }
+[[ "$(ls "${DIR}/backups" | wc -l)" == "${backups_before}" && ! -f "${T}/installs.log" && ! -f "${DIR}/updater/last-attempt" ]] || { echo "the pause should leave no log, install nothing and start no cooldown" >&2; exit 1; }
+# Once the pause is over, the Admin's next request runs: the refusal started no 30-minute cooldown.
+echo "$(( $(date +%s) - 360 ))" > "${DIR}/updater/last-refused"
+rm -f "${S}/status.json"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"z"}'
+run
+want "${S}/status.json" state succeeded "a request after the pause (no cooldown from the refusal)"
 cp "${T}/env.keep" "${DIR}/.env"
 
 # --- 14. The run is "running" from the moment it takes the request, before any network call, so the

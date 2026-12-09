@@ -174,12 +174,10 @@ expect_update() { # expect_update DIR VERSION WHAT
   echo "ok: $3"
 }
 
-# --- A. A fresh install at the previous release; Update installs the next one.
+# --- A. A fresh install at the previous release; Update installs the next one. Update is pressed before
+# anything else is checked, so on code from before #461 this case fails at the press, with the customer's error.
 A="${T}/a"
 install_release "${A}" custa v0.3.0-beta
-[[ "$(value "${A}" MINDSTONE_REF)" == "$(msa_sha 0.3.0-beta)" && "$(value "${A}" MINDSTONE_REF_NAME)" == v0.3.0-beta ]] \
-  || fail "A: the install should pin v0.3.0-beta's commit and keep the tag as its name: $(grep -E '^(MINDSTONE|CONSOLE)_REF' "${A}/.env" | tr '\n' ' ')"
-[[ "$(value "${A}" CONSOLE_REF)" == "${CONSOLE_SHA}" && "$(value "${A}" CONSOLE_REF_NAME)" == v0.2.0-beta ]] || fail "A: the Console's ref should be its clone's commit, named v0.2.0-beta"
 cmp -s "${A}/updater/mindstone-updater.sh" "${ROOT}/deploy/updater/mindstone-updater.sh" || fail "A: the updater copy should be the release's"
 press_update "${A}" 0.4.0-beta
 expect_update "${A}" 0.4.0-beta "A. fresh install at the previous release, Update to the next"
@@ -196,6 +194,7 @@ echo "ok: B. before #461, Update is refused ('pins no commit')"
 install_release "${B}" custb v0.3.0-beta
 [[ "$(value "${B}" MINDSTONE_REF)" == "$(msa_sha 0.3.0-beta)" ]] || fail "B: the one-time step should pin the install to v0.3.0-beta's commit"
 cmp -s "${B}/updater/mindstone-updater.sh" "${ROOT}/deploy/updater/mindstone-updater.sh" || fail "B: the one-time step should refresh the updater copy"
+[[ ! -f "${B}/data/update-status/status.json" ]] || fail "B: the one-time step should clear the old refusal, so the Updates card doesn't show it: $(cat "${B}/data/update-status/status.json")"
 # The old updater's refusal started its 30-minute cooldown. A real Admin's next Update is for a later
 # release, days on, so the stamp is moved back an hour here rather than waiting.
 [[ -f "${B}/updater/last-attempt" ]] && echo "$(( $(date +%s) - 3600 ))" >"${B}/updater/last-attempt"
@@ -205,6 +204,10 @@ expect_update "${B}" 0.4.0-beta "B. after the one-time step, Update works"
 # --- C. .env still names a tag (an installer before #461), with the new updater: the tag is resolved.
 C="${T}/c"
 install_release "${C}" custc v0.3.0-beta
+# What the install wrote: both refs pinned to commits, with the refs as given kept as their names.
+[[ "$(value "${C}" MINDSTONE_REF)" == "$(msa_sha 0.3.0-beta)" && "$(value "${C}" MINDSTONE_REF_NAME)" == v0.3.0-beta ]] \
+  || fail "C: the install should pin v0.3.0-beta's commit and keep the tag as its name: $(grep -E '^(MINDSTONE|CONSOLE)_REF' "${A}/.env" | tr '\n' ' ')"
+[[ "$(value "${C}" CONSOLE_REF)" == "${CONSOLE_SHA}" && "$(value "${C}" CONSOLE_REF_NAME)" == v0.2.0-beta ]] || fail "C: the Console's ref should be its clone's commit, named v0.2.0-beta"
 sed -i.bak -e 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.3.0-beta/' -e '/^MINDSTONE_REF_NAME=/d' "${C}/.env" && rm -f "${C}/.env.bak"
 press_update "${C}" 0.4.0-beta
 expect_update "${C}" 0.4.0-beta "C. a tag in .env with the new updater, Update works"

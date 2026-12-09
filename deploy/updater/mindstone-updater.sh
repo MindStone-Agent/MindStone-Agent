@@ -60,12 +60,13 @@ envval() { # envval KEY (from the install's .env)
 REPO=MindStone-Agent/MindStone-Agent
 CONSOLE_REPO=MindStone-Agent/mindstone-console
 COOLDOWN_MINUTES="$(conf COOLDOWN_MINUTES 30)"
+REFUSED_PAUSE_MINUTES="$(conf REFUSED_PAUSE_MINUTES 5)"
 HEALTH_TIMEOUT_SECONDS="$(conf HEALTH_TIMEOUT_SECONDS 600)"
 API_BASE="$(conf API_BASE https://api.github.com)"
 RAW_BASE="$(conf RAW_BASE https://raw.githubusercontent.com)"
 # A test setting: makes every health check fail, to prove the rollback.
 FORCE_HEALTH_FAIL="$(conf FORCE_HEALTH_FAIL 0)"
-[[ "${COOLDOWN_MINUTES}" =~ ^[0-9]{1,5}$ && "${HEALTH_TIMEOUT_SECONDS}" =~ ^[0-9]{1,5}$ ]] || die "COOLDOWN_MINUTES and HEALTH_TIMEOUT_SECONDS must be whole numbers"
+[[ "${COOLDOWN_MINUTES}" =~ ^[0-9]{1,5}$ && "${HEALTH_TIMEOUT_SECONDS}" =~ ^[0-9]{1,5}$ && "${REFUSED_PAUSE_MINUTES}" =~ ^[0-9]{1,5}$ ]] || die "COOLDOWN_MINUTES, HEALTH_TIMEOUT_SECONDS and REFUSED_PAUSE_MINUTES must be whole numbers"
 # At most an hour per health wait. The lock is also touched between stages, so a run that is still
 # working never looks stale (six hours untouched).
 (( HEALTH_TIMEOUT_SECONDS <= 3600 )) || HEALTH_TIMEOUT_SECONDS=3600
@@ -246,6 +247,20 @@ if [[ -f "${LAST}" ]]; then
     exit 0
   fi
 fi
+# A short pause after a refusal or an early failure (#461 review): those start no cooldown, but each run
+# asks GitHub's API (60 requests an hour for this machine, shared with the gateway's update check) and
+# leaves a log, so a request repeated every minute is held to one run per REFUSED_PAUSE_MINUTES. The
+# pause's own refusal asks nothing and leaves no log.
+REFUSED="${UPD}/last-refused"
+if [[ -f "${REFUSED}" ]]; then
+  last="$(cat "${REFUSED}" 2>/dev/null || echo 0)"
+  if [[ "${last}" =~ ^[0-9]+$ ]] && (( $(date +%s) - last < REFUSED_PAUSE_MINUTES * 60 )); then
+    status "state=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "error=a request was refused less than ${REFUSED_PAUSE_MINUTES} minutes ago; ask again in a few minutes"
+    record "outcome=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=pause after a refusal"
+    log "refused ${VERSION}: pause after a refusal"
+    exit 0
+  fi
+fi
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 BK="${DIR}/backups/${TS}"
@@ -254,6 +269,7 @@ chmod 700 "${DIR}/backups" "${BK}"
 LOGFILE="${BK}/update.log"
 exec 3>>"${LOGFILE}"
 fail_early() { # fail_early ERROR: nothing was changed
+  [[ -n "${STARTED_BACKUP:-}" ]] || date +%s > "${REFUSED}"
   status "state=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
   record "outcome=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=$1"
   log "failed ${VERSION}: $1"
@@ -269,6 +285,7 @@ fail_early() { # fail_early ERROR: nothing was changed
 # way is refused, never guessed. The rollback below is this updater's own step, not a request, and is
 # never checked here.
 refuse() { # refuse ERROR: nothing was changed
+  date +%s > "${REFUSED}"
   status "state=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
   record "outcome=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=$1"
   log "refused ${VERSION}: $1"
@@ -363,6 +380,7 @@ log "updating to v${VERSION} (${TARGET_SHA}), Console v${CONSOLE_VERSION} (${TAR
 # --- 6. Backup: config and secrets, then the gateway's data volumes. From here the run counts as an
 # attempt for the cooldown.
 date +%s > "${LAST}"
+STARTED_BACKUP=1
 touch "${LOCK}" 2>/dev/null || true
 mkdir -p "${BK}/files"
 for f in .env gateway.env console.env search.env compose.yml compose.override.yml librechat.yaml updater/updater.conf; do
