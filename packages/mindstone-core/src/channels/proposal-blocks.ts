@@ -25,9 +25,11 @@ import { hasPersonaProposalShape } from "../persona/create.js";
  * - D6, a block whose JSON object ends before more text ends there, and that text is read as Markdown
  *   again: when it never closes (CommonMark runs it to the end of its container), and when the fence that
  *   closed it belongs to a code block that opens in that text.
- * - D7, a fence-only line right after a D1, D2 or D6 block's JSON is that block's closing fence: always
- *   when it is the opener's own fence run, and otherwise unless the code block it would open is closed
- *   and wraps a proposal's example (see `wrapsExample`).
+ * - D7, a fence-only line right after a D1, D2 or D6 block's JSON is that block's closing fence where
+ *   CommonMark's own pairing breaks: the code block it would open is empty, or holds a fence line with an
+ *   info string or a proposal opener, so the closing fence pairs with the next fence and shows what is
+ *   between (a real block's JSON, or text) as code. Not after a line that already closed the block, and not when the code
+ *   block it would open wraps an example or holds only code (see `endAfterJson`).
  * - D8, an opener on a lazy line of a blockquote (a line with no `>` of its own, which the parser keeps
  *   in the quote) is read at the quote's parent level.
  *
@@ -57,21 +59,41 @@ const FENCE_ONLY_LINE = /^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$/;
 /** A line with its own blockquote marker: an opener on it is quoted (an example); on a lazy line it isn't (D8). */
 const QUOTED_LINE = /^[ \t]{0,3}>/;
 /**
- * Blocks that change what follows them (so the reply is parsed again after each), at most, per reply
- * (#416 review: no reply can make the parser run without end). The reply is cut at the block that
- * would pass it: the stored reply is the text before it and RESHAPE_LIMIT_NOTE, and a stream holds from
- * there, so what was shown is the start of the stored reply.
+ * Blocks that change what follows them (so the text is parsed again after each), at most, per reply.
+ * The reply is cut at the block that would pass it: the stored reply is the text before it and
+ * RESHAPE_LIMIT_NOTE (the rest, text included, isn't shown or stored), and a stream holds from there, so
+ * what was shown is the start of the stored reply.
  */
 export const RESHAPE_LIMIT = 16;
-export const RESHAPE_LIMIT_NOTE = "(The rest of this reply isn't shown: it has more proposal blocks than one reply can carry.)";
-/** The same, per read of a stream's unsettled lines (each new line reads them again): past it the stream holds until the reply ends. */
-const STREAM_READ_RESHAPES = 4;
+export const RESHAPE_LIMIT_NOTE = "(This reply was too long to show in full; ask me to continue.)";
 /**
- * Unsettled text a stream reads again on each new line, at most (#416 review: about 2 ms of parsing a
- * line). Past this (a long list or quote with no settled line in it) the stream holds until the reply
- * ends, and the stored reply is shown then.
+ * The reply couldn't be read within the classifier's limits (below): nothing in it is proposed, the
+ * rest of it is shown as written, and it ends with this note (PM ruling: fail safe).
  */
-export const STREAM_UNSETTLED_LIMIT = 8_000;
+export const UNREAD_PROPOSAL_NOTE = "(I couldn't read a proposal in that reply; ask me again.)";
+/** A proposal fence's name: a reply (or piece) without one has no block, and isn't parsed at all. */
+export const ANY_PROPOSAL_NAME = new RegExp(`mindstone-(?:${PROPOSAL_KINDS})-proposal`, "i");
+/**
+ * Nesting micromark parses in superlinear time (#416 review: 100,000 `>` took 8.5 s): a quote 33 deep,
+ * a list marker indented 64 columns, or 256 `[` in a row. Text from the first line with one is never
+ * parsed: a reply with a proposal fence name after it is read fail safe (UNREAD_PROPOSAL_NOTE).
+ */
+const DEEP_NESTING = /^(?:[ \t]{0,3}>[ \t]?){33}|^[ \t]{64,}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)|\[{256}/m;
+/**
+ * How far into a reply proposals are read: its complete lines within the first CLASSIFY_LIMIT
+ * characters. A proposal fence name after that, or a block still undecided there, and the reply is read
+ * fail safe (UNREAD_PROPOSAL_NOTE). Together with the limits below, it bounds the parsing a reply can
+ * cause (#416 review: a denial-of-service fix): see `splitProposalBlocks`.
+ */
+export const CLASSIFY_LIMIT = 24_000;
+/** Re-parses after a block that changes what follows it, per read (a window, or a stream's read of its unsettled lines). */
+const READ_RESHAPES = 1;
+/**
+ * Unsettled text with a proposal fence name in it that a stream reads again on a new line, at most
+ * (about 2 ms of parsing). Past it the stream holds until the reply ends, and the stored reply is shown
+ * then; the gateway says so after a second (`ReplyStreamFilter.holding`).
+ */
+export const STREAM_UNSETTLED_LIMIT = 2_000;
 
 export type ProposalBlock = { kind: string; body: string; unterminated?: boolean };
 
@@ -90,10 +112,8 @@ type Parsed = {
   openOrdinaryFence: boolean;
   /** Where a top-level list item starts, at the margin: a stream can settle there (see `settle`). */
   topItemStarts: Set<number>;
-  /** That fence: where it starts and where its content starts (a stream can settle inside it, see `settle`). */
-  openFence?: { start: number; contentStart: number };
   /** Fences that aren't proposals: where they start, whether a closing fence ended them, and whether they wrap a proposal's example (D7). */
-  ordinaryFences: Array<{ start: number; end: number; closed: boolean; wrapsExample: boolean }>;
+  ordinaryFences: Array<{ start: number; end: number; closed: boolean; wrapsExample: boolean; pairsWrongly: boolean }>;
 };
 
 /** Where the JSON object that `text` starts with ends (just past its `}`), or -1 when it doesn't end in `text`. */
@@ -117,6 +137,8 @@ export function jsonObjectEnd(text: string): number {
 
 /** Any openers at the end of `text` taken off: they and the one after them are one block (D5). */
 export function stripTrailingOpeners(text: string): string {
+  // No fence name: no opener (and TRAILING_OPENER is slow on long runs of spaces).
+  if (!ANY_PROPOSAL_NAME.test(text)) return text;
   let out = text;
   while (TRAILING_OPENER.test(out)) out = out.replace(TRAILING_OPENER, "");
   return out;
@@ -168,7 +190,6 @@ function parseReply(text: string): Parsed {
   let quoteDepth = 0;
   let listDepth = 0;
   let openOrdinaryFence = false;
-  let openFence: Parsed["openFence"];
   const topItemStarts = new Set<number>();
   // A block open at the end reaches the text's very end (a container closed by a blank line doesn't).
   const textEnd = source.length;
@@ -245,18 +266,20 @@ function parseReply(text: string): Parsed {
       fences.push({ start, end, kind: kindName, bodyStart, bodyEnd: closeStart, closed, withJson: Boolean(withJson) });
     } else {
       codeRanges.push([start, end]);
-      ordinaryFences.push({ start, end, closed, wrapsExample: wrapsExample(source.slice(start, openerEnd), source.slice(contentStart, closeStart)) });
+      const content = source.slice(contentStart, closeStart);
+      // Empty, holding a fence line with an info string (one that opens a block), or holding a proposal
+      // opener: read after a block's JSON, this is the block's closing fence paired with a later fence (D7).
+      ANY_OPENER.lastIndex = 0;
+      const pairsWrongly = !content.trim() || /^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*\S/m.test(content) || ANY_OPENER.test(content);
+      ordinaryFences.push({ start, end, closed, wrapsExample: wrapsExample(source.slice(start, openerEnd), content), pairsWrongly });
       // Open at the end and at the top level: the line being written is its content or its closing fence.
       // (In a quote or a list, a line can end the container, and the fence with it.)
-      if (!closed && end >= textEnd && quoteDepth === 0 && listDepth === 0) {
-        openOrdinaryFence = true;
-        openFence = { start, contentStart };
-      }
+      if (!closed && end >= textEnd && quoteDepth === 0 && listDepth === 0) openOrdinaryFence = true;
       // A bare fence with nothing in it yet may still name its kind on the next line (D3).
       if (!closed && !info.trim() && contentStart >= textEnd) fences.push({ start, end, kind: "", bodyStart: end, bodyEnd: end, closed, withJson: false });
     }
   }
-  return { fences, codeRanges, quoteRanges, containerRanges, openOrdinaryFence, ordinaryFences, topItemStarts, ...(openFence ? { openFence } : {}) };
+  return { fences, codeRanges, quoteRanges, containerRanges, openOrdinaryFence, ordinaryFences, topItemStarts };
 }
 
 /**
@@ -304,7 +327,7 @@ function bodyOffset(text: string, bodyStart: number, bodyEnd: number): number {
  * line or the next line isn't in the text yet, or a code block it would open is still open (the stream
  * holds it); otherwise the end, whether words follow on the line, and whether a fence line was taken.
  */
-function endAfterJson(text: string, jsonEnd: number, stream: boolean, parsed: Parsed, openerRun: string): { end: number; words: boolean; tookFence: boolean } | undefined {
+function endAfterJson(text: string, jsonEnd: number, stream: boolean, parsed: Parsed): { end: number; words: boolean; tookFence: boolean } | undefined {
   // A region ends before a CRLF's CR, which stays with the line break (render keeps it).
   const beforeBreak = (at: number) => (text[at] === "\n" && text[at - 1] === "\r" ? at - 1 : at);
   const le = lineEnd(text, jsonEnd);
@@ -315,13 +338,16 @@ function endAfterJson(text: string, jsonEnd: number, stream: boolean, parsed: Pa
   const next = lineEnd(text, le + 1);
   if (stream && next >= text.length) return undefined;
   if (!FENCE_ONLY_LINE.test(text.slice(le + 1, next))) return { end: beforeBreak(le), words: false, tookFence: false };
-  // D7: the block's closing fence. The same run as the block's opener always is. Another (longer, or the
-  // other character) isn't when the code block CommonMark opens there is closed and wraps a proposal's
-  // example (it keeps its own fence); still open at the end of a stream, later lines decide.
-  const sameRun = /(`{3,}|~{3,})/.exec(text.slice(le + 1, next))?.[1] === openerRun;
-  const opened = sameRun ? undefined : parsed.ordinaryFences.find((fence) => lineStart(text, fence.start) === le + 1);
+  // D7, where CommonMark's own pairing breaks: a fence-only line after the JSON opens, to CommonMark, a code
+  // block that is empty or holds a fence line with an info string or a proposal opener (the block's closing
+  // fence paired with the next fence: a real block, or the text between, would be shown as code). Then it is the block's
+  // closing fence. Anywhere else CommonMark's reading stands: after a line that already closed the block
+  // (`{…}````), and for a closed code block that wraps an example or holds only code. Still open at the end
+  // of a stream: later lines decide.
+  if (/(?:`{3,}|~{3,})/.test(rest.slice(0, runs))) return { end: beforeBreak(le), words: false, tookFence: false };
+  const opened = parsed.ordinaryFences.find((fence) => lineStart(text, fence.start) === le + 1);
   if (opened && stream && !opened.closed && opened.end >= text.length) return undefined;
-  if (opened?.closed && opened.wrapsExample) return { end: beforeBreak(le), words: false, tookFence: false };
+  if (opened?.closed && (opened.wrapsExample || !opened.pairsWrongly)) return { end: beforeBreak(le), words: false, tookFence: false };
   return { end: beforeBreak(next), words: false, tookFence: true };
 }
 
@@ -341,27 +367,31 @@ function textFormIsBlock(kind: string, json: string, words: boolean): boolean {
 type ClassifyOptions = {
   /** Hold what later lines could still change (the text is a reply's complete lines so far). */
   hold?: boolean;
-  /** Stop at STREAM_READ_RESHAPES re-parses in this read (a stream reads its unsettled lines on every line). */
+  /** Stop at READ_RESHAPES re-parses in this read. */
   readLimit?: boolean;
   reshapesBefore?: number;
-  settleFrom?: number;
 };
 
 type Classified = {
   text: string;
   blocks: ProposalBlock[];
   held?: boolean;
-  /** Stopped at a limit: RESHAPE_LIMIT for the whole reply, or this read's STREAM_READ_RESHAPES. */
+  /** Stopped at a limit: RESHAPE_LIMIT for the whole reply, or this read's READ_RESHAPES. */
   capped?: "reshape" | "read";
   openOrdinaryFence?: boolean;
   settle?: Settle;
+  /** Held or capped: where the line it stopped on starts, and the text before that line. */
+  stoppedLine?: number;
+  textBeforeStop?: string;
+  /** Characters parsed (every pass). */
+  parsedChars: number;
 };
 
 /**
  * The reply split into its text and its proposal blocks (#416).
  *
  * Read in pieces that end at settled lines (see `Settle`): a final read takes the reply a window at a
- * time, and a stream (`stream`, with `reshapesBefore` and `settleFrom` from `ReplyStreamFilter`) reads
+ * time, and a stream (`stream`, with `reshapesBefore` from `ReplyStreamFilter`) reads
  * the complete lines after the text it froze. Each piece reads the same as it would in the whole reply,
  * so the stream and the stored reply decide every block the same way, and no piece is parsed again
  * past its own lines (#416 review: the cost stays close to linear).
@@ -372,49 +402,104 @@ type Classified = {
  */
 export function splitProposalBlocks(
   replyText: string,
-  options: { stream?: boolean; reshapesBefore?: number; settleFrom?: number } = {},
-): Classified & { cut?: boolean } {
-  if (options.stream) return classify(replyText, { hold: true, readLimit: true, reshapesBefore: options.reshapesBefore, settleFrom: options.settleFrom });
+  options: { stream?: boolean; reshapesBefore?: number } = {},
+): Omit<Classified, "parsedChars"> & { cut?: boolean; unread?: boolean } {
+  if (options.stream) return classify(replyText, { hold: true, readLimit: true, reshapesBefore: options.reshapesBefore });
+  // No proposal fence name: no block, nothing to parse (the common case).
+  if (!ANY_PROPOSAL_NAME.test(replyText)) return { text: replyText, blocks: [] };
+  const end = readableEnd(replyText);
+  const tail = replyText.slice(end);
+  const read = readPieces(replyText.slice(0, end), end < replyText.length);
+  if (read.cut) return { text: `${read.text.trimEnd()}\n\n${RESHAPE_LIMIT_NOTE}`, blocks: read.blocks, cut: true };
+  // Fail safe: a piece over its limits, a block undecided where reading stops, or a fence name past it.
+  // Nothing is proposed, the rest is shown as written, and the note says so.
+  if (read.stoppedAt !== undefined || ANY_PROPOSAL_NAME.test(tail)) {
+    const at = read.stoppedAt ?? end;
+    return { text: `${`${read.text}${replyText.slice(at)}`.trimEnd()}\n\n${UNREAD_PROPOSAL_NOTE}`, blocks: [], unread: true };
+  }
+  return { text: `${read.text}${tail}`, blocks: read.blocks, ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
+}
+
+/**
+ * Where the part of a reply proposals are read in ends: after its complete lines within CLASSIFY_LIMIT,
+ * and before the first line with DEEP_NESTING (before the whole line break). Both depend only on the text
+ * up to there, so a stream finds the same place.
+ */
+export function readableEnd(text: string, scanFrom = 0): number {
+  let end = text.length;
+  if (text.length > CLASSIFY_LIMIT) end = completeLinesEnd(text, CLASSIFY_LIMIT);
+  // `scanFrom`: the text before it is known to have no deeply nested line (a stream's earlier lines).
+  const from = lineStart(text, Math.min(scanFrom, end));
+  const deep = DEEP_NESTING.exec(text.slice(from, end));
+  if (deep) end = Math.min(end, completeLinesEnd(text, lineStart(text, from + deep.index)));
+  return end;
+}
+
+/** The end of the complete lines before `limit` (before the whole line break: a CRLF's CR too), or 0. */
+function completeLinesEnd(text: string, limit: number): number {
+  const lb = lastLineBreak(text.slice(0, limit));
+  if (lb < 0) return 0;
+  return text[lb] === "\n" && text[lb - 1] === "\r" ? lb - 1 : lb;
+}
+
+/**
+ * The readable part classified a window at a time (see `Settle`). `more`: the reply goes on after it, so
+ * what its last lines leave undecided is held. Returns the text so far; `stoppedAt` when the rest is to
+ * be shown as written (fail safe): a window that needs more than READ_RESHAPES re-parses with no settled
+ * line before the block that would pass it, or a block still held at the end. Then the text is what a
+ * stream could have shown from the last settled line (its longest read, STREAM_UNSETTLED_LIMIT), so the
+ * stored reply starts with whatever was streamed.
+ */
+function readPieces(text: string, more: boolean): { text: string; blocks: ProposalBlock[]; cut?: boolean; stoppedAt?: number; openOrdinaryFence?: boolean } {
   let at = 0;
-  let lead = "";
   let frozen = "";
   let reshapes = 0;
   const blocks: ProposalBlock[] = [];
   let size = FINAL_WINDOW;
+  const stop = (read: Classified) => ({ text: `${frozen}${read.textBeforeStop!}`, blocks: [], stoppedAt: at + read.stoppedLine! });
+  const failSafe = () => {
+    // A stream's longest read from here: its unsettled limit, in complete lines.
+    const rest = text.slice(at);
+    const piece = rest.length <= STREAM_UNSETTLED_LIMIT ? rest : rest.slice(0, completeLinesEnd(rest, STREAM_UNSETTLED_LIMIT));
+    const read = classify(piece, { hold: true, readLimit: true, reshapesBefore: reshapes });
+    if (read.stoppedLine !== undefined) return stop(read);
+    return { text: `${frozen}${read.text}`, blocks: [], stoppedAt: at + piece.length };
+  };
   for (;;) {
-    const rest = replyText.slice(at);
-    if (rest.length <= size) {
-      const read = classify(`${lead}${rest}`, { reshapesBefore: reshapes, settleFrom: lead.length });
-      const text = `${frozen}${read.text.slice(lead.length)}`;
-      blocks.push(...read.blocks);
-      if (read.capped === "reshape") return { text: `${text.trimEnd()}\n\n${RESHAPE_LIMIT_NOTE}`, blocks, cut: true };
-      return { text, blocks, ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
+    const rest = text.slice(at);
+    // No fence name left: the rest has no block and reads as written.
+    if (!ANY_PROPOSAL_NAME.test(rest) && !(more && FENCE_ONLY_LINE.test(rest.slice(lineStart(rest, rest.length))))) {
+      return { text: `${frozen}${rest}`, blocks };
     }
-    // The window's complete lines, as a stream would have them (before the whole line break).
-    let end = lineEnd(rest, size);
-    if (end >= rest.length) { size = rest.length; continue; }
-    if (rest[end] === "\n" && rest[end - 1] === "\r") end -= 1;
-    const read = classify(`${lead}${rest.slice(0, end)}`, { hold: true, reshapesBefore: reshapes, settleFrom: lead.length });
+    const whole = rest.length <= size;
+    const piece = whole ? rest : rest.slice(0, completeLinesEnd(rest, size));
+    const read = classify(piece, { hold: !whole || more, readLimit: true, reshapesBefore: reshapes });
     if (read.capped === "reshape") {
       blocks.push(...read.blocks);
-      return { text: `${`${frozen}${read.text.slice(lead.length)}`.trimEnd()}\n\n${RESHAPE_LIMIT_NOTE}`, blocks, cut: true };
+      return { text: `${frozen}${read.text}`, blocks, cut: true };
     }
-    if (!read.settle) {
-      // No settled line in it (a long quote, say): a larger window.
-      size *= 2;
+    if (whole && !read.capped) {
+      if (read.held) return stop(read);
+      blocks.push(...read.blocks);
+      return { text: `${frozen}${read.text}`, blocks, ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
+    }
+    if (read.settle) {
+      frozen += read.settle.text;
+      blocks.push(...read.settle.blocks);
+      at += read.settle.at;
+      reshapes = read.settle.reshapes;
+      size = FINAL_WINDOW;
       continue;
     }
-    frozen += read.settle.text.slice(lead.length);
-    blocks.push(...read.settle.blocks);
-    at += read.settle.at - lead.length;
-    reshapes = read.settle.reshapes;
-    lead = read.settle.lead;
-    size = FINAL_WINDOW;
+    // Over this read's re-parses with no settled line before: fail safe.
+    if (read.capped === "read") return failSafe();
+    // No settled line in it (a long quote, say): a larger window.
+    size *= 2;
   }
 }
 
-/** The text a final read classifies at a time (more when it has no settled line). */
-const FINAL_WINDOW = 4_096;
+/** The text a final read classifies at a time (doubled when it has no settled line, up to the readable part). */
+const FINAL_WINDOW = 2_048;
 
 function classify(replyText: string, options: ClassifyOptions): Classified {
   const stream = options.hold === true;
@@ -425,6 +510,7 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
   let capped: Classified["capped"];
   let readReshapes = 0;
   let parsed = parseReply(masked);
+  let parsedChars = masked.length;
   let reshapes = options.reshapesBefore ?? 0;
   // Each pass handles the first candidate at or after `cursor`. A region is taken out of the text the
   // parser reads (spaces, and a line break where text follows on its last line); the text is parsed again
@@ -455,8 +541,7 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
       const open = !fence.closed;
       if (stream && open && fence.end >= masked.length) { heldAt = fence.start; break; }
       const brace = masked[bodyStart] === "{" ? jsonObjectEnd(masked.slice(bodyStart, fence.bodyEnd)) : -1;
-      const fenceRun = /(`{3,}|~{3,})/.exec(masked.slice(fence.start, lineEnd(masked, fence.start)))?.[1] ?? "";
-      const after = brace > 0 ? endAfterJson(masked, bodyStart + brace, stream, parsed, fenceRun) : undefined;
+      const after = brace > 0 ? endAfterJson(masked, bodyStart + brace, stream, parsed) : undefined;
       if (brace > 0 && !after && stream) { heldAt = fence.start; break; }
       const json = brace > 0 ? replyText.slice(bodyStart, bodyStart + brace) : "";
       if (fence.withJson && after?.words) {
@@ -489,7 +574,6 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
       const openerStart = textMatch.index;
       const kind = textMatch[1]!.toLowerCase();
       const afterOpener = openerStart + textMatch[0].length;
-      const openerRun = /^(`{3,}|~{3,})/.exec(textMatch[0])![1]!;
       const le = lineEnd(masked, afterOpener);
       const restLine = masked.slice(afterOpener, le);
       if (/^[ \t]*\{/.test(restLine)) {
@@ -502,7 +586,7 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
           if (kind === "persona") { cursor = afterOpener; continue; }
           region = { start: openerStart, end: masked.length, block: { kind, body: replyText.slice(jsonStart).trimEnd(), unterminated: true } };
         } else {
-          const after = endAfterJson(masked, jsonStart + end, stream, parsed, openerRun);
+          const after = endAfterJson(masked, jsonStart + end, stream, parsed);
           if (!after) { heldAt = openerStart; break; }
           const json = replyText.slice(jsonStart, jsonStart + end);
           if (!textFormIsBlock(kind, json, after.words)) { cursor = afterOpener; continue; }
@@ -531,7 +615,7 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
               if (kind === "persona") { cursor = afterOpener; continue; }
               region = { start: openerStart, end: masked.length, block: { kind, body: replyText.slice(bodyStart).trimEnd(), unterminated: true } };
             } else {
-              const after = endAfterJson(masked, bodyStart + end, stream, parsed, openerRun);
+              const after = endAfterJson(masked, bodyStart + end, stream, parsed);
               if (!after) { heldAt = openerStart; break; }
               const json = replyText.slice(bodyStart, bodyStart + end);
               if (!textFormIsBlock(kind, json, false)) { cursor = afterOpener; continue; }
@@ -561,7 +645,7 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
       capped = "reshape";
       break;
     }
-    if (region.reshapes && options.readLimit && readReshapes >= STREAM_READ_RESHAPES) {
+    if (region.reshapes && options.readLimit && readReshapes >= READ_RESHAPES) {
       heldAt = region.start;
       capped = "read";
       break;
@@ -573,28 +657,35 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
       reshapes += 1;
       readReshapes += 1;
       parsed = parseReply(masked);
+      parsedChars += masked.length;
     }
   }
+  const stoppedLine = heldAt >= 0 ? lineStart(replyText, heldAt) : undefined;
   return {
     text: render(replyText, regions, heldAt).text,
     blocks: regions.flatMap((region) => (region.block ? [region.block] : [])),
     ...(heldAt >= 0 ? { held: true } : {}),
     ...(capped ? { capped } : {}),
     ...(parsed.openOrdinaryFence && heldAt < 0 ? { openOrdinaryFence: true } : {}),
-    ...(stream && !capped ? settle(replyText, masked, parsed, regions, heldAt, options.reshapesBefore ?? 0, options.settleFrom ?? 0) : {}),
+    // A read capped by its re-parses may still settle before the block that capped it.
+    ...((stream && capped !== "reshape") || capped === "read" ? settle(replyText, masked, parsed, regions, heldAt, options.reshapesBefore ?? 0) : {}),
+    ...(stoppedLine !== undefined
+      ? { stoppedLine, textBeforeStop: render(replyText.slice(0, stoppedLine), regions.filter((region) => region.end < stoppedLine), -1).text }
+      : {}),
+    parsedChars,
   };
 }
 
 const NON_SPACE = /\S/g;
 
 /**
- * Where a stream may freeze the text it has read (#416 review: a stream reads only the lines after it).
- * `at` is a line start: the text before it reads the same whatever follows (`text` is how it reads, with
- * its blocks taken out, and `reshapes` counts its regions that changed what followed them), and the text
- * from `at` on reads the same parsed on its own, after `lead` when there is one: the opening lines of an
- * ordinary fence the stream is inside.
+ * Where a read may freeze the text it has read (#416 review: a stream reads only the lines after it; the
+ * stored reply is read a window at a time). `at` is a line start: the text before it reads the same
+ * whatever follows (`text` is how it reads, with its blocks taken out, and `reshapes` counts its regions
+ * that changed what followed them), and the text from `at` on reads the same parsed on its own. The same
+ * lines are settled whatever the read's bounds, so a stream and the stored reply freeze at the same places.
  */
-export type Settle = { at: number; text: string; blocks: ProposalBlock[]; reshapes: number; lead: string };
+export type Settle = { at: number; text: string; blocks: ProposalBlock[]; reshapes: number };
 
 /**
  * A line that, after a line with text, reads the same on its own (#416 review): one starting with a
@@ -604,7 +695,7 @@ export type Settle = { at: number; text: string; blocks: ProposalBlock[]; reshap
  */
 const SETTLED_AFTER_TEXT = /^(?:\p{L}|\d+(?![\d.)])|[|("'#])/u;
 
-function settle(replyText: string, masked: string, parsed: Parsed, regions: Region[], heldAt: number, reshapesBefore: number, settleFrom: number): { settle?: Settle } {
+function settle(replyText: string, masked: string, parsed: Parsed, regions: Region[], heldAt: number, reshapesBefore: number): { settle?: Settle } {
   const limit = heldAt >= 0 ? heldAt : masked.length;
   let best = 0;
   let previousBlank = true;
@@ -615,7 +706,7 @@ function settle(replyText: string, masked: string, parsed: Parsed, regions: Regi
     const end = match ? match.index : masked.length;
     const line = masked.slice(start, end);
     if (
-      start > settleFrom &&
+      start > 0 &&
       start <= limit &&
       // At the margin, and either after an empty line or a line no earlier line can turn into something else.
       // (Not a byte-order mark: one at the start of the text read on its own would be dropped, C3.)
@@ -632,19 +723,6 @@ function settle(replyText: string, masked: string, parsed: Parsed, regions: Regi
     if (!match) break;
     start = match.index + 1;
   }
-  let lead = "";
-  if (!best && heldAt < 0 && parsed.openFence) {
-    // Inside an ordinary fence still open at the end, at the top level: its lines are its content. The
-    // stream keeps its opening line and first content line (so it is read the same, D3 included) and
-    // freezes the rest up to the last line.
-    const fenceLine = lineStart(masked, parsed.openFence.start);
-    const firstEnd = lineEnd(masked, parsed.openFence.contentStart);
-    const last = lineStart(masked, masked.length);
-    if (parsed.openFence.contentStart < masked.length && firstEnd < masked.length && last > firstEnd && last > settleFrom) {
-      best = last;
-      lead = replyText.slice(fenceLine, firstEnd + 1);
-    }
-  }
   if (!best) return {};
   const before = regions.filter((region) => region.end < best);
   return {
@@ -653,7 +731,6 @@ function settle(replyText: string, masked: string, parsed: Parsed, regions: Regi
       text: render(replyText.slice(0, best), before, -1).text,
       blocks: before.flatMap((region) => (region.block ? [region.block] : [])),
       reshapes: reshapesBefore + before.filter((region) => region.reshapes).length,
-      lead,
     },
   };
 }

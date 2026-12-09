@@ -177,7 +177,8 @@ function gateCheck(output: string, label: string): void {
   const input = pendingGate;
   const view = parserView(input);
   for (const example of view.examples) if (!output.includes(example)) gateFailures.push(`${label}: an example the parser shows as code or quote was changed: ${JSON.stringify(example.slice(0, 80))}`);
-  if (parserView(output).real.length) gateFailures.push(`${label}: the stored reply still has a proposal fence the parser shows at the top level: ${JSON.stringify(output.slice(0, 160))}`);
+  // A reply read fail safe shows its rest as written (PM ruling), real fences included: that is the declared exception.
+  if (parserView(output).real.length && !output.includes(core.UNREAD_PROPOSAL_NOTE)) gateFailures.push(`${label}: the stored reply still has a proposal fence the parser shows at the top level: ${JSON.stringify(output.slice(0, 160))}`);
 }
 function noRawBlock(text: string, label: string): void {
   ok(!text.includes(FENCE), `${label}: the reply still holds the proposal fence: ${JSON.stringify(text.slice(-200))}`);
@@ -688,11 +689,24 @@ check("residual, pinned: a code block left open by mistake before a real block s
   const text = `Run this:\n\`\`\`bash\nnpm i\n\nAnd the persona:\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
   keptAsText(text, "forgotten close");
 });
-check("D7: a block's own fence run closes it, even when the code block it would open holds an example of the other fence", () => {
+check("D7, CommonMark wins: a closing line whose code block wraps an example of the other fence opens that code block, as CommonMark shows it", () => {
   const text = `Here: \`\`\`${FENCE} ${valid()}\n\`\`\`\n\nIn short:\n~~~text\nUse ~~~${FENCE} for the other form.\n~~~\n\nNow run:\n\`\`\`bash\nnpm i\n\`\`\`\n\nDone.`;
   const result = turn(text);
-  ok(result.proposals.length === 1 && result.text.includes(`~~~text\nUse ~~~${FENCE} for the other form.\n~~~`) && result.text.split("```").length === 3, `stored: ${JSON.stringify(result.text)}`);
-  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 own run", true);
+  ok(result.proposals.length === 1 && result.text.startsWith("Here:\n\n```\n\nIn short:\n~~~text\nUse ~~~"), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 CommonMark wins", true);
+});
+const D7X_STORED = "Here is the persona:\n\n```\nnpm run setup\n```\n\nThen restart the gateway.";
+check("D7x1: a same-line block closed on its own line, then a bare code block: CommonMark's reading stands", () => {
+  const result = proposedStreamed(`Here is the persona: \`\`\`${FENCE} ${valid()}\`\`\`\n\`\`\`\nnpm run setup\n\`\`\`\n\nThen restart the gateway.`, "D7x1", ["Then restart the gateway."]);
+  ok(result.text.startsWith(D7X_STORED), `D7x1: ${JSON.stringify(result.text)}`);
+});
+check("D7x2: a same-line block, then a bare code block holding only code: CommonMark's reading stands", () => {
+  const result = proposedStreamed(`Here is the persona: \`\`\`${FENCE} ${valid()}\n\`\`\`\nnpm run setup\n\`\`\`\n\nThen restart the gateway.`, "D7x2", ["Then restart the gateway."]);
+  ok(result.text.startsWith(D7X_STORED), `D7x2: ${JSON.stringify(result.text)}`);
+});
+check("D7x3: a next-line block's closing line, then a bare code block: the line closes the block (CommonMark would pair it into an empty code block)", () => {
+  const result = proposedStreamed(`Here is the persona: \`\`\`${FENCE}\n${valid()}\n\`\`\`\n\`\`\`\nnpm run setup\n\`\`\`\n\nThen restart the gateway.`, "D7x3", ["Then restart the gateway."]);
+  ok(result.text.startsWith(D7X_STORED), `D7x3: ${JSON.stringify(result.text)}`);
 });
 check("D7: a longer closing line is the block's close when the code block it would open never closes", () => {
   const text = `Here: \`\`\`${FENCE} ${valid()}\n\`\`\`\`\n\nThe other form starts with ~~~${FENCE} on a line of its own.\n\nDone.`;
@@ -739,20 +753,77 @@ check("a long ````-fenced example with a proposal deep inside streams as code (t
   const text = `Here is the format:\n\n\`\`\`\`markdown\n# Example\n${filler}\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n${filler}\n\`\`\`\`\n\nDone.`;
   keptAsText(text, "long wrapped example");
 });
-check("stream cap: a reply with no settled line past the unsettled limit holds, then shows the stored reply at its end", () => {
-  ok(core.STREAM_UNSETTLED_LIMIT === 8_000 && core.RESHAPE_LIMIT === 16, `limits: ${core.STREAM_UNSETTLED_LIMIT}, ${core.RESHAPE_LIMIT}`);
-  // A long quote: no line in it is settled (a quote's line could be read differently on its own).
+check("stream cap: a fence name in more unsettled text than a read may parse holds the stream, which says so; the stored reply is exact and shown at the end", () => {
+  ok(core.STREAM_UNSETTLED_LIMIT === 2_000 && core.RESHAPE_LIMIT === 16 && core.CLASSIFY_LIMIT === 24_000, `limits: ${core.STREAM_UNSETTLED_LIMIT}, ${core.RESHAPE_LIMIT}, ${core.CLASSIFY_LIMIT}`);
+  // A long quote (no line in it is settled) that mentions the fence name near its start.
   const quoted = Array.from({ length: Math.ceil(core.STREAM_UNSETTLED_LIMIT / 30) + 20 }, (_, index) => `> quoted line ${index} with words`);
-  const text = `Here is the passage:\n\n${quoted.join("\n")}\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
-  const result = proposedStreamed(text, "unsettled cap", ["> quoted line 0 ", `> quoted line ${quoted.length - 1} `, "Done."]);
+  const text = `Here is the passage:\n\n> It starts with \`\`\`${FENCE} on a line.\n${quoted.join("\n")}\n\nDone.`;
+  const result = turn(text);
+  ok(result.proposals.length === 0 && result.text.includes(`> It starts with \`\`\`${FENCE} on a line.`) && result.text.includes("Done."), `stored: ${JSON.stringify(result.text.slice(0, 120))}`);
   const filter = new core.ReplyStreamFilter();
   for (let at = 0; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
   filter.segmentBreak();
   const before = filter.shown;
-  // What the user sees: the reply up to where the cap tripped, then nothing more until the reply ends.
-  ok(before.length > 0 && before.length < result.text.indexOf(`> quoted line ${quoted.length - 1} `), `unsettled cap: the stream didn't hold (${before.length} of ${result.text.length})`);
+  // What the user sees: the reply up to where the limit was reached, a "still writing" status from the
+  // gateway (the filter reports the hold), then the rest when the reply ends.
+  ok(filter.holding && before.length > 0 && before.length < result.text.indexOf(quoted.at(-1)!), `stream cap: the stream didn't hold (${before.length} of ${result.text.length}, holding ${filter.holding})`);
   const rest = filter.finish(result.text);
-  ok(!filter.diverged && filter.shown === result.text && before + rest === result.text, "unsettled cap: the stored reply wasn't shown whole at the end");
+  ok(!filter.diverged && filter.shown === result.text && before + rest === result.text, "stream cap: the stored reply wasn't shown whole at the end");
+});
+/** Streamed in 7-character pushes: what was shown before the reply ended reaches `late`, and the end is the stored reply. */
+function streamsAsItGoes(text: string, late: string, label: string): void {
+  const result = turn(text);
+  const filter = new core.ReplyStreamFilter();
+  for (let at = 0; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+  ok(filter.shown.includes(late) && !filter.holding, `${label}: held at ${filter.shown.length} of ${text.length}`);
+  filter.segmentBreak();
+  filter.finish(result.text);
+  ok(!filter.diverged && filter.shown === result.text, `${label}: shown isn't the stored reply`);
+}
+check("the review's three hold shapes stream as they go: a long quote, a fenced block in a list item, a long nested list", () => {
+  streamsAsItGoes(`Intro line.\n\n${Array.from({ length: 300 }, (_, index) => `> quoted line ${index} from the document you sent`).join("\n")}\n\n${Array.from({ length: 100 }, (_, index) => `Paragraph ${index} of my answer, with a few words.`).join("\n\n")}`, "Paragraph 98 of", "a long quote");
+  streamsAsItGoes(`Steps:\n\n1. Install:\n   \`\`\`bash\n${Array.from({ length: 400 }, (_, index) => `   echo "step ${index} of the setup script here"`).join("\n")}\n   \`\`\`\n2. Then restart.\n\n${Array.from({ length: 50 }, (_, index) => `Paragraph ${index} after.`).join("\n\n")}`, "Paragraph 48 after.", "a fenced block in a list item");
+  streamsAsItGoes(`- top\n${Array.from({ length: 3000 }, (_, index) => `  - sub ${index} words words`).join("\n")}\n\nDone here.\nAnd more.`, "Done here.", "a long nested list");
+});
+/** Read fail safe: nothing proposed, the rest shown as written, the note at the end; streamed, the end is the stored reply. */
+function failSafe(text: string, label: string, check: (stored: string) => void): void {
+  const result = turn(text);
+  ok(result.proposals.length === 0 && result.store.pending().length === 0, `${label}: something was proposed`);
+  ok(result.text.includes(core.UNREAD_PROPOSAL_NOTE), `${label}: no note: ${JSON.stringify(result.text.slice(-200))}`);
+  const extracted = core.extractActionProposals(text);
+  // The connectors' reply is this same text (extractActionProposals), note included.
+  ok(extracted.text.endsWith(core.UNREAD_PROPOSAL_NOTE) && !extracted.persona && !extracted.memory && extracted.mutations.length === 0, `${label}: extract: ${JSON.stringify(extracted.text.slice(-120))}`);
+  check(result.text);
+  for (const size of [1, 7, 100000]) {
+    const filter = new core.ReplyStreamFilter();
+    for (let at = 0; at < text.length; at += size) filter.push(text.slice(at, at + size));
+    filter.segmentBreak();
+    filter.finish(result.text);
+    ok(!filter.diverged && filter.shown === result.text, `${label}: shown isn't the stored reply (${size})`);
+  }
+}
+check("fail safe: a fence name past CLASSIFY_LIMIT: nothing proposed, the rest shown as written, the owner's note", () => {
+  const filler = Array.from({ length: Math.ceil(core.CLASSIFY_LIMIT / 30) + 5 }, (_, index) => `Paragraph ${index} of a long answer, words.`).join("\n\n");
+  const text = `Here: \`\`\`${FENCE} ${valid({ id: "early" })}\n\n${filler}\n\nAnd: \`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  failSafe(text, "past the limit", (stored) => {
+    // The early block was read (taken out, as streamed) but not proposed; the late one is shown as written.
+    ok(stored.startsWith("Here:\n\n") && !stored.includes('"early"') && stored.includes(`And: \`\`\`${FENCE}\n${valid()}\n\`\`\``) && stored.includes("Done."), `past the limit: ${JSON.stringify(stored.slice(-300))}`);
+  });
+});
+check("fail safe: a fence name after deep nesting (a quote 40 deep): nothing proposed, the rest shown as written, the note", () => {
+  const text = `Intro.\n\n${">".repeat(40)} deep\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  failSafe(text, "deep nesting", (stored) => ok(stored.startsWith(`Intro.\n\n${">".repeat(40)} deep\n\n\`\`\`${FENCE}`), `deep nesting: ${JSON.stringify(stored.slice(0, 160))}`));
+});
+check("fail safe: two blocks that change what follows them with no settled line between (a sub-list): the rest shown as written, the note", () => {
+  const memory = (index: number) => `  - s${index}: \`\`\`mindstone-memory-proposal\n    {"path":"a${index}.md","content":"b"}\n    \`\`\``;
+  const text = `- top\n${memory(0)}\n${memory(1)}\n  - after\n\nDone.`;
+  failSafe(text, "sub-list", (stored) => ok(stored.includes(memory(1)) && stored.includes("Done."), `sub-list: ${JSON.stringify(stored)}`));
+});
+check("a reply with no proposal fence name is returned as written, unparsed (the common case)", () => {
+  const text = `${">".repeat(100_000)} x`;
+  const started = performance.now();
+  const extracted = core.extractActionProposals(text);
+  ok(extracted.text === text && performance.now() - started < 50, `no fence name: ${(performance.now() - started).toFixed(1)} ms`);
 });
 check("a long list streams as it is written (the stream settles at each top-level item) and ends as stored", () => {
   const items = Array.from({ length: 600 }, (_, index) => `- item ${index} with a few words in it`);
@@ -775,7 +846,10 @@ check("reshape cap: the reply is cut at the block past RESHAPE_LIMIT, with a not
   const limit = core.RESHAPE_LIMIT;
   // What the user sees: the reply up to the block past the limit (its line's words kept), then the note.
   ok(!result.text.includes("mindstone-memory-proposal") && !result.text.includes('"path"'), `reshape cap: a block is stored: ${JSON.stringify(result.text.slice(-200))}`);
+  ok(core.RESHAPE_LIMIT_NOTE === "(This reply was too long to show in full; ask me to continue.)", `note: ${core.RESHAPE_LIMIT_NOTE}`);
   ok(result.text.includes(`Note ${limit - 1}:`) && result.text.includes(`Note ${limit}:\n\n${core.RESHAPE_LIMIT_NOTE}`) && !result.text.includes(`Note ${limit + 1}`) && !result.text.includes("Done."), `reshape cap: not cut at the limit: ${JSON.stringify(result.text.slice(-200))}`);
+  // The connectors' reply is this same text (extractActionProposals): the same note.
+  ok(core.extractActionProposals(text).text.endsWith(`Note ${limit}:\n\n${core.RESHAPE_LIMIT_NOTE}`), "reshape cap: the extract text doesn't end with the note");
   ok(result.proposals.length === 1 && result.proposals[0]!.kind === "memory_write", `reshape cap: proposed ${JSON.stringify(result.proposals.map((action) => action.kind))}`);
   for (const size of [1, 7, 100000]) streamed(text, result.text, size, `reshape cap (${size})`);
 });

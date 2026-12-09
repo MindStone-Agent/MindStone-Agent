@@ -3,10 +3,10 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
-import { lastLineBreak, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners } from "./proposal-blocks.js";
+import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners } from "./proposal-blocks.js";
 
 /** The stream's limits (#416 review), for the gateway's docs and the smokes. */
-export { RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, STREAM_UNSETTLED_LIMIT } from "./proposal-blocks.js";
+export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
 import type { ConnectorOutboundMessage } from "./connector.js";
 import { withFileLock } from "./file-lock.js";
 import {
@@ -804,6 +804,8 @@ function partStart(text: string): string {
  */
 function shownOfPartialLine(partial: string): string {
   if (/^[ \t\uFEFF]*(?:[`~]|$)/.test(partial)) return "";
+  // No backtick or tilde: nothing in it can open a fence (and the patterns below are slow on long runs of spaces).
+  if (!/[`~]/.test(partial)) return partial;
   const withBody = PARTIAL_OPENER_WITH_BODY.exec(partial);
   // An opener just before this one is part of it ("x ```mindstone-... ```mindstone-... {").
   if (withBody) return stripTrailingOpeners(withBody[1]!).replace(/[ \t]+$/, "");
@@ -843,17 +845,21 @@ export class ReplyStreamFilter {
   #readResult: { text: string; held?: boolean; openOrdinaryFence?: boolean } = { text: "" };
   /**
    * The complete lines up to here are settled (#416 review): read once, frozen as `#frozenText`, and only
-   * the lines after are read again as more arrive, after `#lead` (the opening lines of an ordinary fence
-   * the frozen text ends inside). `#reshapes` counts the frozen text's regions toward RESHAPE_LIMIT.
+   * the lines after are read again as more arrive. `#reshapes` counts the frozen text's regions toward
+   * RESHAPE_LIMIT.
    */
   #frozenEnd = 0;
   /** The frozen lines' last characters, to check the complete lines still start with them. */
   #frozenTail = "";
   #frozenText = "";
-  #lead = "";
   #reshapes = 0;
   /** The reply passed a stream limit: nothing more is shown until it ends, and then the stored reply is. */
   #capped = false;
+  /** With no fence name in the unsettled lines, the length they reach before they are read to settle again. */
+  #nextFreezeTry = 0;
+  /** `readableEnd` of the complete lines when they were `#readableOf` long. */
+  #readable: number | undefined;
+  #readableOf = 0;
   /** What goes between the text so far and the next text. */
   #join = "";
   /** The current part has text: whitespace before a part's first text is dropped. */
@@ -1040,10 +1046,11 @@ export class ReplyStreamFilter {
   }
 
   /**
-   * The complete lines read: the frozen text, then the lines after it read in stream mode (after the
-   * lead). Where that read says the stream may settle, the frozen text moves up to there. Past
-   * STREAM_UNSETTLED_LIMIT of unsettled text, or RESHAPE_LIMIT, the stream holds: what was shown stays,
-   * and the rest shows when the reply ends (`finish`), as stored.
+   * The complete lines read: the frozen text, then the lines after it, read in stream mode only when
+   * they hold a proposal fence name (else they show as written). Where a read settles, the frozen text
+   * moves up to there. Past STREAM_UNSETTLED_LIMIT of unsettled text with a fence name, READ_RESHAPES
+   * with no settled line, RESHAPE_LIMIT, or `readableEnd`, the stream holds: what was shown stays, and
+   * the rest shows when the reply ends (`finish`), as stored.
    */
   #read(complete: string): { text: string; held?: boolean; openOrdinaryFence?: boolean } {
     // The complete lines only grow (#raw is only added to, and its trimmed form keeps its start). Should
@@ -1052,35 +1059,86 @@ export class ReplyStreamFilter {
       this.#frozenEnd = 0;
       this.#frozenTail = "";
       this.#frozenText = "";
-      this.#lead = "";
       this.#reshapes = 0;
       this.#capped = false;
+      this.#nextFreezeTry = 0;
+      this.#readable = undefined;
+      this.#readableOf = 0;
     }
     if (this.#capped) return { text: this.#frozenText, held: true };
-    const rest = complete.slice(this.#frozenEnd);
-    if (rest.length > STREAM_UNSETTLED_LIMIT) {
-      this.#capped = true;
-      return { text: this.#frozenText, held: true };
+    // Proposals are read only up to `readableEnd` (as in the stored reply); a fence name after it, and the
+    // stored reply is read fail safe from where this stream stops.
+    // The readable end only moves with the text until a limit fixes it; earlier lines aren't scanned again.
+    if (this.#readable === undefined || this.#readable >= this.#readableOf) {
+      this.#readable = readableEnd(complete, this.#readableOf);
+      this.#readableOf = complete.length;
     }
-    if (this.#lead && !rest) return { text: this.#frozenText, openOrdinaryFence: true };
-    const lead = this.#lead;
-    const read = splitProposalBlocks(`${lead}${rest}`, { stream: true, reshapesBefore: this.#reshapes, settleFrom: lead.length });
-    const text = `${this.#frozenText}${read.text.slice(lead.length)}`;
-    if (read.capped) {
-      // RESHAPE_LIMIT (the stored reply is cut here) or this read's re-parse limit: either way the
-      // stream holds, and the stored reply is shown when the reply ends.
-      this.#capped = true;
-      return { text, held: true };
+    const end = Math.max(Math.min(this.#readable, complete.length), this.#frozenEnd);
+    const tail = complete.slice(end);
+    if (ANY_PROPOSAL_NAME.test(tail)) return this.#hold();
+    for (let pass = 0; pass < 3; pass += 1) {
+      const rest = complete.slice(this.#frozenEnd, end);
+      if (!ANY_PROPOSAL_NAME.test(rest)) {
+        // No fence name: nothing to take out, and nothing parsed (#416 review). A last line that is only a
+        // fence waits for the next line (it may open a block whose kind is on that line, D3). Now and then
+        // the lines are read anyway, while short, so the stream can settle before a name arrives.
+        const last = lineStartOf(rest, rest.length);
+        if (rest.length >= this.#nextFreezeTry && rest.length <= STREAM_UNSETTLED_LIMIT && rest.trim()) {
+          this.#nextFreezeTry = rest.length + 1_000;
+          const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
+          if (read.settle) this.#freeze(read.settle, complete);
+        }
+        const shown = `${this.#frozenText}${complete.slice(this.#frozenEnd, end)}`;
+        if (end === complete.length && /^[ \t]*(?:`{3,}|~{3,})[ \t]*$/.test(rest.slice(last))) return { text: shown.slice(0, shown.length - (rest.length - last)), held: true };
+        return { text: `${shown}${tail}` };
+      }
+      // A fence name in more unsettled text than a read may parse: held until the reply ends.
+      if (rest.length > STREAM_UNSETTLED_LIMIT) return this.#hold();
+      const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
+      const text = `${this.#frozenText}${read.text}`;
+      if (read.capped === "reshape") return this.#hold(text);
+      if (read.settle) this.#freeze(read.settle, complete);
+      if (read.capped === "read") {
+        // Over this read's re-parses: read again from where it settled, or hold until the reply ends.
+        if (read.settle) continue;
+        return this.#hold(text);
+      }
+      const after = read.held || end === complete.length ? "" : tail;
+      return { text: `${text}${after}`, ...(read.held ? { held: true } : {}), ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
     }
-    if (read.settle) {
-      this.#frozenText += read.settle.text.slice(lead.length);
-      this.#frozenEnd += read.settle.at - lead.length;
-      this.#frozenTail = complete.slice(Math.max(0, this.#frozenEnd - 256), this.#frozenEnd);
-      this.#reshapes = read.settle.reshapes;
-      this.#lead = read.settle.lead;
-    }
-    return { text, ...(read.held ? { held: true } : {}), ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
+    return this.#hold();
   }
+
+  /** Nothing more is shown until the reply ends (`finish` shows the stored reply). */
+  #hold(text?: string): { text: string; held: boolean } {
+    this.#capped = true;
+    return { text: text ?? this.#frozenText, held: true };
+  }
+
+  #freeze(settle: Settle, complete: string): void {
+    this.#frozenText += settle.text;
+    this.#frozenEnd += settle.at;
+    this.#frozenTail = complete.slice(Math.max(0, this.#frozenEnd - 256), this.#frozenEnd);
+    this.#reshapes = settle.reshapes;
+    this.#nextFreezeTry = 0;
+  }
+
+  /**
+   * The stream is holding back text the model has written (a block not yet decided, or a limit reached):
+   * the gateway tells the client after a second (#416 PM ruling), so a hold doesn't look like a stall.
+   */
+  get holding(): boolean {
+    return this.#capped || this.#readResult.held === true;
+  }
+}
+
+/** Where the line holding `at` starts (a line feed, or a carriage return on its own, ends a line). */
+function lineStartOf(text: string, at: number): number {
+  for (let index = Math.min(at, text.length) - 1; index >= 0; index -= 1) {
+    const char = text[index];
+    if (char === "\n" || (char === "\r" && text[index + 1] !== "\n")) return index + 1;
+  }
+  return 0;
 }
 
 export type ExtractedActionProposals = {

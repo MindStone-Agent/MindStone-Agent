@@ -564,6 +564,13 @@ export function toolUseNote(name: string, phase: "start" | "end", failed = false
   return failed ? `${shown} returned an error\n` : "";
 }
 
+/** A status `openAiLiveStream.status` sends: "reply_held", text the model has written is being held back (#416). */
+export type ReplyStreamStatus = "reply_held";
+
+/** The line sent with "reply_held" (#416 PM ruling), and how long a hold lasts before it is sent. */
+export const REPLY_HELD_STATUS_TEXT = "Still writing…\n";
+export const REPLY_HELD_STATUS_AFTER_MS = 1_000;
+
 /**
  * An OpenAI-style streamed chat completion written as the reply arrives
  * (#209). Nothing is sent until there is text or a tool note to send, so a
@@ -579,6 +586,12 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
    * clients show apart from the answer. Empty text sends nothing.
    */
   note(text: string): void;
+  /**
+   * A status about the reply itself, sent beside it like a note (`reasoning_content`, so any chat client
+   * shows it apart from the answer) and marked for clients that act on it: the chunk carries a top-level
+   * `"mindstone": { "status": <status> }` (#416: "reply_held", the gateway is holding back text).
+   */
+  status(status: ReplyStreamStatus, text: string): void;
   /** The stop chunk and [DONE]. */
   end(): void;
 } {
@@ -607,6 +620,11 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
       if (!text || ended || res.writableEnded || res.destroyed) return;
       start();
       res.write(chunk({ reasoning_content: text }, null));
+    },
+    status(status, text) {
+      if (!text || ended || res.writableEnded || res.destroyed) return;
+      start();
+      res.write(chunk({ reasoning_content: text }, null).replace(/\}\n\n$/, `,"mindstone":{"status":${JSON.stringify(status)}}}\n\n`));
     },
     end() {
       if (ended || res.writableEnded || res.destroyed) return;
@@ -9608,6 +9626,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // (text before a tool call included), not only its last message.
     const live = input.stream === true ? openAiLiveStream(res, { id: `chatcmpl-${randomUUID()}`, model }) : undefined;
     const shown = new ReplyStreamFilter();
+    // A hold (a proposal block not yet decided, or the filter's limits, #416): after a second of it the
+    // client is told, once per hold, so it doesn't look like a stall.
+    let heldSince: number | undefined;
+    let heldSaid = false;
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
     const failStream = (failure?: unknown): void => {
@@ -9689,7 +9711,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   endedOnFailure = event.failed;
                 } else {
                   endedOnFailure = false;
-                  live.write(shown.push(event.text));
+                  const more = shown.push(event.text);
+                  live.write(more);
+                  if (more || !shown.holding) {
+                    heldSince = undefined;
+                    heldSaid = false;
+                  } else {
+                    heldSince ??= Date.now();
+                    if (!heldSaid && Date.now() - heldSince >= REPLY_HELD_STATUS_AFTER_MS) {
+                      heldSaid = true;
+                      live.status("reply_held", REPLY_HELD_STATUS_TEXT);
+                    }
+                  }
                 }
               },
             }
