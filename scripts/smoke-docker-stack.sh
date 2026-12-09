@@ -422,7 +422,8 @@ cp "${ROOT}/deploy/docker/compose.yml" "${ONE}/deploy/docker/compose.yml"
 cp "${SRC_CONSOLE}/mindstone/librechat.yaml" "${SRC_CONSOLE}/mindstone/.env.example" "${ONE}/console/mindstone/"
 phys_one="$(cd -P "${ONE}" && pwd -P)"
 (cd "${ONE}" && PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 \
-  MINDSTONE_PROJECT=smoketest bash "${ROOT}/install-stack.sh" --dir "${INSTALL}" --source . --console-source ./console </dev/null >/dev/null 2>&1)
+  MINDSTONE_PROJECT=smoketest bash "${ROOT}/install-stack.sh" --dir "${INSTALL}" --source . --console-source ./console </dev/null >/dev/null 2>&1) || true
+check "an install from local checkouts leaves the host updater off by default, with no choice recorded (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env"'
 check "one repository with the Console in console/ builds both from it, local on both halves" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_one}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_one}/console" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "both" ]]'
 run_installer "${INSTALL}" --from-github >/dev/null 2>&1
 run_installer "${INSTALL}" --source "${SRC_MSA}" >/dev/null 2>&1
