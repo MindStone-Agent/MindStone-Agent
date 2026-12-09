@@ -265,10 +265,10 @@ mkdir -p "${INSTALL}/updater" && date +%s >"${INSTALL}/updater/last-refused"
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "an install by hand clears a finished updater status and the pause, and keeps the history (#461)" '[[ ! -e "${INSTALL}/data/update-status/status.json" && ! -e "${INSTALL}/updater/last-refused" && -s "${INSTALL}/data/update-status/history.jsonl" ]]'
 printf '{"state": "refused", "version": "9.9.9"}\n' >"${INSTALL}/data/update-status/status.json"
-mkdir "${INSTALL}/updater/.lock"
+mkdir "${INSTALL}/updater/.lock" && date +%s >"${INSTALL}/updater/last-refused"
 run_installer "${INSTALL}" >/dev/null 2>&1
-check "while the updater holds its lock, an install by hand leaves its status alone (#461)" 'grep -q "\"refused\"" "${INSTALL}/data/update-status/status.json"'
-rmdir "${INSTALL}/updater/.lock" "${INSTALL}/updater"
+check "while the updater holds its lock, an install by hand leaves its status and its pause alone (#461)" 'grep -q "\"refused\"" "${INSTALL}/data/update-status/status.json" && [[ -f "${INSTALL}/updater/last-refused" ]]'
+rmdir "${INSTALL}/updater/.lock" && rm -f "${INSTALL}/updater/last-refused" && rmdir "${INSTALL}/updater"
 printf '{"state": "running", "version": "9.9.9"}\n' >"${INSTALL}/data/update-status/status.json"
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "an install by hand leaves an updater run under way alone (#461)" 'grep -q "\"running\"" "${INSTALL}/data/update-status/status.json"'
