@@ -400,7 +400,8 @@ printf 'version: 1.2.8\n# from the local checkout\n' >"${SRC_CONSOLE}/mindstone/
 cp "${FIXTURES}/env.example" "${SRC_CONSOLE}/mindstone/.env.example"
 ROOT_PHYS="$(cd -P "${ROOT}" && pwd -P)"
 phys_msa="$(cd -P "${SRC_MSA}" && pwd -P)" phys_console="$(cd -P "${SRC_CONSOLE}" && pwd -P)"
-src_out="$(run_installer "${INSTALL}" --source "${SRC_MSA}" --console-source "${SRC_CONSOLE}" 2>&1)"
+src_out="$(run_installer "${INSTALL}" --source "${SRC_MSA}" --console-source "${SRC_CONSOLE}" 2>&1)" || true
+check "an install from local checkouts leaves the host updater off, with no choice recorded: it doesn't update one (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env"'
 check "--source and --console-source go into .env as build contexts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
 check "a --console-source install records no clone commit" '! grep -q "^CONSOLE_COMMIT=" "${INSTALL}/.env"'
 check "a --source and --console-source install is local on both halves (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "both" ]]'
