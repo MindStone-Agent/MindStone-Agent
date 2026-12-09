@@ -152,6 +152,7 @@
     "smoke:teams": "./scripts/smoke-teams.sh",
     "smoke:teams-admin": "./scripts/smoke-teams-admin.sh",
     "smoke:teams-admin-mutation": "./scripts/smoke-teams-admin-mutation.sh",
+    "smoke:teams-secret-refs": "./scripts/smoke-teams-secret-refs.sh",
     "smoke:email": "./scripts/smoke-email.sh",
     "smoke:calendar": "./scripts/smoke-calendar.sh",
     "smoke:update-check": "./scripts/smoke-update-check.sh"

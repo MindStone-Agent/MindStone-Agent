@@ -110,11 +110,18 @@ secret stored through `POST /admin/secrets` and referenced as `tokenFile`. Set e
 not both: the connector refuses to start when both are set. The Console's setup (Settings >
 Microsoft Teams, or the connector step) and the Microsoft side are in
 [TEAMS_SETUP.md](TEAMS_SETUP.md). A Console save of `channels.teams` is checked when it is written
-(`PATCH /admin/config/channels`): GUIDs, lower-case object ids with no `*`, and
-`allowedServiceUrls` entries that are https on a documented Teams Bot Connector host (public, GCC,
-GCC High, DoD) or a loopback stub; refused (`422`) while the connector is on, stored with
-`warnings` while it is off. `POST /admin/connectors/teams/test` runs the connector's own check, a
-client-credentials token request to the tenant's Entra endpoint (`npm run smoke:teams-admin`).
+(`PATCH /admin/config/channels`) the way the connector reads it: GUIDs, lower-case object ids with no
+`*` (in `allowedSenders`, `ownerSenders`, `toolSenders` and `pairedSenders`), the app id, tenant id and
+client secret present, and `allowedServiceUrls` entries that are https on a documented Teams Bot
+Connector host (public, GCC; GCC High and DoD are not supported yet). A problem in a field the save
+changes is refused (`422`) while the connector is on, and the rest come back as `warnings`.
+`tokenEnv`, `tokenFile` (except `secrets/teams-app.secret`) and `openIdMetadataUrl` are set on the
+gateway host only, and `tokenUrl` may only be the tenant's Entra token endpoint; a local stub stands
+in for Microsoft only with `MINDSTONE_TEAMS_ALLOW_STUB=1` in the gateway's environment
+([TEAMS_SETUP.md](TEAMS_SETUP.md#settings-that-stay-on-the-gateway-host)). `POST
+/admin/connectors/teams/test` runs the connector's own check, a client-credentials token request to
+the tenant's Entra endpoint, every time (never a cached token), at most 5 a minute (`npm run
+smoke:teams-admin`, `npm run smoke:teams-secret-refs`).
 
 `ownerChannels` names one Teams thread, not a whole channel: a channel conversation id carries
 `;messageid=<root post>`. A refused sender is dropped and counted (`deniedCount`) with no reply and

@@ -15,7 +15,13 @@ set -euo pipefail
 #   G5 after a restart the connector runs on the plain app and tenant ids: an allowed sender is answered,
 #      another sender denied, a request with no token rejected, and GET /admin/status shows the counts
 #   G6 turning it off is free; nothing secret in config answers, the audit log, the gateway log or status
-#   G7 a hand-edited config naming an id both ways fails visibly at startup and serves no route
+#   G7 a hand-edited config naming an id both ways fails visibly at startup and serves no route (the 401 on
+#      /api/messages is then the gateway's own, not the connector's)
+#   #415 review: a section with no `enabled` key is on; a stored problem in a field this write doesn't change is a
+#   warning, not a refusal; the app id is used in lower case (saved in upper case, Test and replies still work); Test
+#   asks the token endpoint every time (never a cached token) and is rate-limited (429); a secret value in Test's
+#   detail is masked. Where the secret may go and which secret may be read: smoke-teams-secret-refs.sh.
+#   The stub stands in for Microsoft only because this script sets MINDSTONE_TEAMS_ALLOW_STUB=1 for the gateway.
 #   Binds gateway port base+96 + stub port base+92 — serialize per smoke protocol.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,13 +50,16 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export TEAMS_ADMIN_GATEWAY_TOKEN="teams-admin-gateway-${RAND}"
 export TEAMS_ADMIN_ADMIN_TOKEN="teams-admin-admin-${RAND}"
-APP_ID="11111111-2222-3333-4444-555555555555"
+APP_ID="1111abcd-2222-3333-4444-5555deadbeef"
 TENANT_ID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 SECRET="teams-admin-secret-${RAND}"
 WRONG_SECRET="teams-admin-wrong-${RAND}"
 OWNER_AAD="0f0f0f0f-1111-2222-3333-444444444444"
 OTHER_AAD="9e9e9e9e-5555-6666-7777-888888888888"
-export STUB_TEAMS_PORT="${STUB_PORT}" STUB_TEAMS_APP_ID="${APP_ID}" STUB_TEAMS_APP_PASSWORD="${SECRET}"
+APP_ID_UPPER="$(printf '%s' "${APP_ID}" | tr 'a-f' 'A-F')"
+export STUB_PORT STUB_TEAMS_PORT="${STUB_PORT}" STUB_TEAMS_APP_ID="${APP_ID}" STUB_TEAMS_APP_PASSWORD="${SECRET}"
+# The local stub may stand in for Microsoft only with this flag in the gateway's own environment.
+export MINDSTONE_TEAMS_ALLOW_STUB=1
 
 cd "${PROJECT_ROOT}"
 echo "== Teams admin setup smoke test =="
@@ -62,7 +71,7 @@ AUDIT="${TEMP_RUNTIME}/mindstone/admin/audit.jsonl"
 # --- U1. The write check ---
 MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx -e '
 import assert from "node:assert/strict";
-import { teamsChannelConfigIssues as check, isDocumentedTeamsServiceUrl as documented } from "'"${PROJECT_ROOT}"'/packages/mindstone-gateway/src/connectors/teams.ts";
+import { teamsChannelConfigIssues as check, teamsChannelConfigProblems as problems, teamsHostOnlyChanges as hostOnly, isDocumentedTeamsServiceUrl as documented } from "'"${PROJECT_ROOT}"'/packages/mindstone-gateway/src/connectors/teams.ts";
 const ok = { enabled: true, appId: "11111111-2222-3333-4444-555555555555", tenantId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", tokenFile: "secrets/teams-app.secret",
   ownerSenders: ["0f0f0f0f-1111-2222-3333-444444444444"], allowedSenders: ["0f0f0f0f-1111-2222-3333-444444444444"] };
 const only = (patch, what) => { const issues = check({ ...ok, ...patch }); assert.equal(issues.length, 1, `${what}: ${JSON.stringify(issues)}`); return issues[0]; };
@@ -89,10 +98,44 @@ fails({ allowedServiceUrls: ["https://smba.trafficmanager.net:8443/teams/"] }, "
 fails({ allowedServiceUrls: ["https://smba.trafficmanager.net/teams/?x=1"] }, "a URL with a query");
 fails({ allowedServiceUrls: ["https://u:p@smba.trafficmanager.net/teams/"] }, "a URL with credentials");
 fails({ allowedServiceUrls: ["http://192.168.1.5/teams/"] }, "plain http to a private address");
-for (const url of ["https://smba.trafficmanager.net/teams/", "https://smba.trafficmanager.net/", "https://smba.infra.gcc.teams.microsoft.com/teams", "https://smba.infra.gov.teams.microsoft.us/teams", "https://smba.infra.dod.teams.microsoft.us/teams", "http://127.0.0.1:19892/teams/", "http://localhost:1/teams/"]) {
+for (const url of ["https://smba.trafficmanager.net/teams/", "https://smba.trafficmanager.net/", "https://smba.infra.gcc.teams.microsoft.com/teams", "http://127.0.0.1:19892/teams/", "http://localhost:1/teams/"]) {
   assert.ok(documented(url), `${url} refused`);
 }
+// GCC High and DoD are not supported yet (#415 review): their hosts are not accepted.
+for (const url of ["https://smba.infra.gov.teams.microsoft.us/teams", "https://smba.infra.dod.teams.microsoft.us/teams"]) assert.ok(!documented(url), `${url} accepted`);
+// A loopback stub only with the stub flag.
+delete process.env.MINDSTONE_TEAMS_ALLOW_STUB;
+for (const url of ["http://127.0.0.1:19892/teams/", "http://localhost:1/teams/", "https://[::1]:8443/"]) assert.ok(!documented(url), `${url} accepted without the stub flag`);
+process.env.MINDSTONE_TEAMS_ALLOW_STUB = "1";
 assert.deepEqual(check({ ...ok, allowedServiceUrls: ["https://smba.trafficmanager.net/teams/", "https://smba.infra.gcc.teams.microsoft.com/teams"] }), []);
+// #415 review: every field the connector reads is checked, and missing ones too.
+fails({ toolSenders: ["*"] }, "a wildcard tool sender");
+fails({ pairedSenders: ["Someone"] }, "a non-GUID paired sender");
+fails({ appId: undefined }, "no app id at all");
+fails({ tenantId: undefined }, "no tenant id at all");
+fails({ tokenFile: undefined }, "no client secret at all");
+fails({ openIdMetadataUrl: "https://keys.example/meta" }, "signing keys from another host");
+const T = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+assert.deepEqual(check({ ...ok, tokenUrl: `https://login.microsoftonline.com/${T}/oauth2/v2.0/token` }), [], "the tenant Entra token endpoint");
+assert.deepEqual(check({ ...ok, tokenUrl: `https://login.microsoftonline.us/${T}/oauth2/v2.0/token` }), [], "the US Government Entra token endpoint");
+for (const url of [`https://login.microsoftonline.com.example/${T}/oauth2/v2.0/token`, `https://login.microsoftonline.com/bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee/oauth2/v2.0/token`, `https://login.microsoftonline.com:8443/${T}/oauth2/v2.0/token`,
+  `https://login.microsoftonline.com/${T}/oauth2/v2.0/token?x=1`, `http://login.microsoftonline.com/${T}/oauth2/v2.0/token`, `https://example.com/${T}/oauth2/v2.0/token`, "https://169.254.169.254/latest", 42]) {
+  fails({ tokenUrl: url }, `tokenUrl ${url}`);
+}
+delete process.env.MINDSTONE_TEAMS_ALLOW_STUB;
+fails({ tokenUrl: "http://127.0.0.1:1/t" }, "a loopback tokenUrl without the stub flag");
+fails({ openIdMetadataUrl: "http://127.0.0.1:1/meta" }, "a loopback openIdMetadataUrl without the stub flag");
+process.env.MINDSTONE_TEAMS_ALLOW_STUB = "1";
+assert.deepEqual(check({ ...ok, tokenUrl: "http://127.0.0.1:1/t" }), [], "a loopback tokenUrl with the stub flag");
+// A service URL with a path is advice (replies from other regions would be refused), never a refusal.
+const pathed = problems({ ...ok, allowedServiceUrls: ["https://smba.trafficmanager.net/teams/"] });
+assert.ok(pathed.length === 1 && pathed[0].warning === true && /root/.test(pathed[0].error), "a service URL with a path: " + JSON.stringify(pathed));
+assert.deepEqual(problems({ ...ok, allowedServiceUrls: ["https://smba.trafficmanager.net/"] }), [], "a host root");
+// Host-only fields: any new value is refused, except the Teams secret own stored file; removing one is allowed.
+assert.deepEqual(hostOnly({}, { tokenFile: "secrets/teams-app.secret" }), []);
+assert.deepEqual(hostOnly({}, { tokenFile: "secrets/other.secret", tokenEnv: "X", openIdMetadataUrl: "https://login.botframework.com/v1/.well-known/openidconfiguration" }), ["tokenEnv", "tokenFile", "openIdMetadataUrl"]);
+assert.deepEqual(hostOnly({ tokenEnv: "X" }, { tokenEnv: "X" }), [], "unchanged");
+assert.deepEqual(hostOnly({ tokenEnv: "X" }, { tokenEnv: null }), [], "removed");
 console.log("U1 ok");
 ' || fail U1 "write check"
 
@@ -136,12 +179,16 @@ teams_patch() {
   # teams_patch <enabled> [extra json merged in]
   node -e '
 const [enabled, extra] = process.argv.slice(1);
-const t = { enabled: enabled === "true", appId: process.env.APP_ID, tenantId: process.env.TENANT_ID, tokenFile: "secrets/teams-app.secret",
-  tokenUrl: process.env.STUB_TOKEN_URL, openIdMetadataUrl: process.env.STUB_METADATA, allowedServiceUrls: [process.env.STUB_SERVICE],
+const t = { enabled: enabled === "true", appId: process.env.APP_ID, tenantId: process.env.TENANT_ID, tokenFile: "secrets/teams-app.secret", allowedServiceUrls: [process.env.STUB_SERVICE],
   ownerSenders: [process.env.OWNER_AAD], allowedSenders: [process.env.OWNER_AAD], queueDrainMs: 250, ...(extra ? JSON.parse(extra) : {}) };
 console.log(JSON.stringify({ teams: t }));' "$@"
 }
-export APP_ID TENANT_ID STUB_TOKEN_URL STUB_METADATA STUB_SERVICE OWNER_AAD
+export APP_ID TENANT_ID STUB_TOKEN_URL STUB_METADATA STUB_SERVICE OWNER_AAD APP_ID_UPPER
+# The stub's token and signing-key URLs are host settings (an admin write can't set openIdMetadataUrl): written to
+# the config file here, as the gateway host would.
+host_stub_urls() {
+  node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.channels.teams={ ...(c.channels.teams||{}), tokenUrl: process.env.STUB_TOKEN_URL, openIdMetadataUrl: process.env.STUB_METADATA }; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+}
 
 # --- G1. Auth and the permission ---
 test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${TEAMS_ADMIN_GATEWAY_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json' --data '{}' "${BASE}/admin/connectors/teams/test")" = "401" || fail G1 "the test route without the admin credential"
@@ -161,23 +208,41 @@ expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"appId":"not-a
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"appIdEnv":"TEAMS_APP_ID"}')")" 422 G2
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedServiceUrls":["https://example.com/teams/"]}')")" 422 G2
 expect "$(call PATCH /admin/config/channels "$(teams_patch true '{"allowedSenders":["*"]}')")" 422 G2
+# A section with no enabled key is on, as the connector reads it: an invalid one is refused, not stored with warnings.
+expect "$(call PATCH /admin/config/channels '{"teams":{"appId":"not-a-guid","tenantId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","tokenFile":"secrets/teams-app.secret"}}')" 422 G2
+# The stub's URLs through the API: openIdMetadataUrl is a host setting, refused on or off.
+expect "$(call PATCH /admin/config/channels "$(teams_patch false "{\"openIdMetadataUrl\":\"${STUB_METADATA}\"}")")" 422 G2
+body_check 'b.errors.some((e) => e.path === "channels.teams.openIdMetadataUrl")' G2 "the host-only refusal doesn't name the field"
 node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(c.channels && c.channels.teams ? 1 : 0)' "${CONFIG}" || fail G2 "a refused patch was written"
 # Off, an invalid section is stored with warnings (a broken section can always be turned off).
 expect "$(call PATCH /admin/config/channels "$(teams_patch false '{"allowedSenders":["not-an-id"]}')")" 200 G2
 body_check 'Array.isArray(b.warnings) && b.warnings.some((w) => /allowedSenders/.test(w))' G2 "no warning for an invalid section that is off"
 grep -q '"reason":"teams_invalid"' "${AUDIT}" || fail G2 "the refusals are not audited"
+host_stub_urls
 
 # --- G3. The client secret ---
 expect "$(call POST /admin/secrets/teams-app.secret "{\"value\":\"${SECRET}\"}")" 200 G3
 no_secret_in "${BODY}" G3
 expect "$(call PATCH /admin/config/channels "$(teams_patch true "{\"appPassword\":\"${SECRET}\"}")")" 400 G3
 no_secret_in "${BODY}" G3
-expect "$(call PATCH /admin/config/channels "$(teams_patch true)")" 200 G3
+# The app id saved in upper case: the connector uses it in lower case (Test, the token audience).
+expect "$(call PATCH /admin/config/channels "$(teams_patch true "{\"appId\":\"${APP_ID_UPPER}\"}")")" 200 G3
 body_check 'b.restartRequired === true && b.changed.includes("channels.teams.enabled")' G3 "saving Teams doesn't ask for a restart"
 expect "$(call GET /admin/config)" 200 G3
-body_check '(t => t.appId === process.env.APP_ID && t.tenantId === process.env.TENANT_ID && t.tokenFile === "secrets/teams-app.secret" && t.enabled === true && t.allowedSenders[0] === process.env.OWNER_AAD)(b.config.channels.teams)' G3 "the saved settings don't read back"
+body_check '(t => t.appId === process.env.APP_ID_UPPER && t.tenantId === process.env.TENANT_ID && t.tokenFile === "secrets/teams-app.secret" && t.enabled === true && t.allowedSenders[0] === process.env.OWNER_AAD)(b.config.channels.teams)' G3 "the saved settings don't read back"
 no_secret_in "${BODY}" G3
 grep -q '"action":"config_patched","section":"channels"' "${AUDIT}" || fail G3 "the save is not audited"
+# A stored problem in a field this write doesn't change (here a hand-edited bad toolSenders entry) doesn't block
+# narrowing allowedSenders: it comes back as a warning.
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.channels.teams.toolSenders=["not-an-id"]; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+wider="$(node -e 'console.log(JSON.stringify({ teams: { allowedSenders: [process.env.OWNER_AAD, process.argv[1]] } }))' "${OTHER_AAD}")"
+narrower="$(node -e 'console.log(JSON.stringify({ teams: { allowedSenders: [process.env.OWNER_AAD] } }))')"
+expect "$(call PATCH /admin/config/channels "${wider}")" 200 G3
+expect "$(call PATCH /admin/config/channels "${narrower}")" 200 G3
+body_check 'Array.isArray(b.warnings) && b.warnings.some((w) => /toolSenders/.test(w))' G3 "the stored problem isn't a warning"
+# The same problem in a field the write changes is refused.
+expect "$(call PATCH /admin/config/channels '{"teams":{"toolSenders":["still-not-an-id"]}}')" 422 G3
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.channels.teams.toolSenders; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
 
 # --- G4. The test route ---
 expect "$(call POST /admin/connectors/teams/test '{"x":1}')" 400 G4
@@ -188,12 +253,30 @@ expect "$(call POST /admin/secrets/teams-app.secret "{\"value\":\"${WRONG_SECRET
 expect "$(call POST /admin/connectors/teams/test '{}')" 200 G4
 body_check 'b.test.ok === false && /invalid_client/.test(b.test.detail)' G4 "a wrong secret passed the test"
 no_secret_in "${BODY}" G4
+# A secret value that shows up in what Test answers is masked (here a stored secret that equals the endpoint's error code).
+expect "$(call POST /admin/secrets/teams-app.secret '{"value":"invalid_client"}')" 200 G4
+expect "$(call POST /admin/connectors/teams/test '{}')" 200 G4
+body_check 'b.test.ok === false && b.test.detail.includes("(***)") && !b.test.detail.includes("invalid_client")' G4 "a secret value in Test's detail is not masked"
 expect "$(call POST /admin/secrets/teams-app.secret "{\"value\":\"${SECRET}\"}")" 200 G4
-node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse).filter(e=>e.action==="connector_tested"); process.exit(l.length===2 && l[0].ok===true && l[1].ok===false && l.every(e=>e.userId==="smoke-admin"&&e.connector==="teams") ? 0 : 1)' "${AUDIT}" || fail G4 "the tests are not audited as connector_tested"
+node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse).filter(e=>e.action==="connector_tested"); process.exit(l.length===3 && l[0].ok===true && l[1].ok===false && l.every(e=>e.userId==="smoke-admin"&&e.connector==="teams"&&e.tokenHost===`127.0.0.1:${process.env.STUB_PORT}`) ? 0 : 1)' "${AUDIT}" || fail G4 "the tests are not audited as connector_tested with the token host"
+# Test asks the token endpoint every time: two passing tests are two token requests, never a cached token
+# (a secret revoked since would otherwise still pass).
+before="$(curl -s "${STUB_URL}/_test/stats" | node -e 'process.stdin.on("data",(d)=>console.log(JSON.parse(d).tokenRequests))')"
+expect "$(call POST /admin/connectors/teams/test '{}')" 200 G4
+body_check 'b.test.ok === true' G4 "the test failed with the right secret"
+expect "$(call POST /admin/connectors/teams/test '{}')" 200 G4
+after="$(curl -s "${STUB_URL}/_test/stats" | node -e 'process.stdin.on("data",(d)=>console.log(JSON.parse(d).tokenRequests))')"
+[[ "$((after - before))" == 2 ]] || fail G4 "two tests made $((after - before)) token requests (a cached token passed)"
 
 # --- G5. After a restart, the connector runs on the plain ids ---
 stop_gateway
 start_gateway
+# Test is rate-limited (5 a minute, counted since the gateway started): the 6th is 429 and asks nothing.
+for i in 1 2 3 4 5; do expect "$(call POST /admin/connectors/teams/test '{}')" 200 "G5 test ${i} of 5"; done
+before="$(curl -s "${STUB_URL}/_test/stats" | node -e 'process.stdin.on("data",(d)=>console.log(JSON.parse(d).tokenRequests))')"
+expect "$(call POST /admin/connectors/teams/test '{}')" 429 G5
+after="$(curl -s "${STUB_URL}/_test/stats" | node -e 'process.stdin.on("data",(d)=>console.log(JSON.parse(d).tokenRequests))')"
+[[ "${after}" == "${before}" ]] || fail G5 "a rate-limited test still asked the token endpoint"
 STATUS_FILE="${TEMP_RUNTIME}/mindstone/connectors/teams/status.json"
 for _ in $(seq 1 60); do grep -q '"state": "running"' "${STATUS_FILE}" 2>/dev/null && break; sleep 0.25; done
 grep -q '"state": "running"' "${STATUS_FILE}" || fail G5 "the connector didn't start on the plain app and tenant ids: $(cat "${STATUS_FILE}" 2>/dev/null)"
@@ -239,7 +322,9 @@ fs.writeFileSync(process.argv[1], JSON.stringify(c, null, 2) + "\n");' "${CONFIG
 start_gateway
 for _ in $(seq 1 60); do grep -q '"state": "error"' "${STATUS_FILE}" 2>/dev/null && break; sleep 0.25; done
 grep -q 'set appId or appIdEnv/appIdFile, not both' "${STATUS_FILE}" || fail G7 "an app id set both ways didn't fail at startup: $(cat "${STATUS_FILE}")"
-test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE}/api/messages")" = "401" || fail G7 "/api/messages is served by a connector that failed to start"
+# Both the gateway's auth and a running connector answer 401 here; the body tells them apart.
+test "$(curl -s -o "${BODY}" -w '%{http_code}' -X POST "${BASE}/api/messages")" = "401" || fail G7 "/api/messages didn't answer 401"
+body_check 'b.ok === false && b.error !== "unauthorized"' G7 "/api/messages is served by a connector that failed to start"
 stop_gateway
 
 echo "Teams admin setup smoke test passed."

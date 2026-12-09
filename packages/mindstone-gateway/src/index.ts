@@ -211,12 +211,17 @@ export {
   isAllowedTeamsServiceUrl,
   teamsActivityToInbound,
   teamsChannelConfigIssues,
+  teamsChannelConfigProblems,
+  teamsHostOnlyChanges,
+  teamsTokenUrlProblem,
   isDocumentedTeamsServiceUrl,
   TEAMS_SERVICE_URL_HOSTS,
+  ENTRA_TOKEN_HOSTS,
+  TEAMS_STUB_ENV,
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
-import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, teamsChannelConfigIssues as teamsIssues } from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -6963,6 +6968,20 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const teamsConfig = channelConfig as Record<string, unknown>;
+    // The client secret's reference may not name a gateway credential or another connector's token (#415 review).
+    const credentialProblem = channelCredentialProblem("teams", teamsConfig, loaded.config, configPath, paths);
+    if (credentialProblem) {
+      refuse(422, { error: `the Teams client secret reference names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret` }, { reason: "credential_refused", target: "teams_test" });
+      return;
+    }
+    // At most TEAMS_TEST_LIMIT tests a minute: repeated invalid_client answers can get the app throttled by Entra.
+    const now = Date.now();
+    while (teamsTestTimes.length > 0 && now - teamsTestTimes[0]! > TEAMS_TEST_WINDOW_MS) teamsTestTimes.shift();
+    if (teamsTestTimes.length >= TEAMS_TEST_LIMIT) {
+      refuse(429, { error: `Teams was tested ${teamsTestTimes.length} times in the last minute; wait a minute and test again` }, { reason: "rate_limited", target: "teams_test" });
+      return;
+    }
+    teamsTestTimes.push(now);
     const secrets = new Set<string>();
     const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
     const resolved = ref ? resolveConnectorCredential(ref) : undefined;
@@ -6984,7 +7003,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     let detail = result.detail ?? "";
     for (const secret of [...secrets].flatMap(credentialForms).sort((a, b) => b.length - a.length)) detail = detail.split(secret).join("***");
     detail = maskInlineSecrets(detail).slice(0, 500);
-    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true });
+    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true, tokenHost: teamsTokenHost(teamsConfig) });
     sendJson(res, 200, { ok: true, test: { ok: result.ok === true, detail } });
     return;
   }
@@ -7098,18 +7117,37 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         return;
       }
       // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
-      // object ids, documented Bot Connector hosts). Refused while the connector would be on; stored with the
-      // problems as warnings while it is off, so a broken section can always be turned off.
+      // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
+      // - Where the client secret is read from (tokenEnv, tokenFile) and whose signing keys are trusted
+      //   (openIdMetadataUrl) are set on the gateway host, on or off (#415 review); a tokenUrl that isn't the
+      //   tenant's Entra endpoint is refused on or off too, since Test sends the secret there either way.
+      // - Other problems are refused while the connector would be on, but only in the fields this write changes
+      //   (or all of them when it turns Teams on), so an unrelated stored problem doesn't block narrowing
+      //   allowedSenders; the rest are warnings. A broken section can always be turned off.
       let teamsWarnings: string[] = [];
       if (section === "channels" && changed.some((path) => path === "channels.teams" || path.startsWith("channels.teams."))) {
+        const before = (current.channels as Record<string, unknown> | undefined)?.teams;
         const teamsSection = (merged as Record<string, unknown> | undefined)?.teams;
-        const teamsProblems = teamsIssues(teamsSection);
-        const teamsOn = teamsSection !== undefined && teamsSection !== null && typeof teamsSection === "object" && (teamsSection as { enabled?: unknown }).enabled !== false;
-        if (teamsProblems.length > 0 && teamsOn) {
-          refuse(422, { error: "the Microsoft Teams settings don't validate", errors: teamsProblems.map((issue) => ({ error: issue })) }, { section, reason: "teams_invalid" });
+        const hostOnly = teamsHostOnlyChanges(before, teamsSection);
+        if (hostOnly.length > 0) {
+          refuse(422, {
+            error: "where the Teams client secret is read from and whose signing keys are trusted are set on the gateway host",
+            errors: hostOnly.map((field) => ({ path: `channels.teams.${field}`, error: field === "tokenFile" ? "set on the gateway host (from the Console, only secrets/teams-app.secret)" : "set on the gateway host" })),
+          }, { section, reason: "host_only", paths: hostOnly.map((field) => `channels.teams.${field}`) });
           return;
         }
-        teamsWarnings = teamsProblems.map((issue) => `not valid (Teams is off, so it isn't used): ${issue}`);
+        const problems = teamsChannelConfigProblems(teamsSection);
+        const teamsOn = teamsSectionOn(teamsSection);
+        const wasOn = teamsSectionOn(before);
+        const was = before && typeof before === "object" && !Array.isArray(before) ? (before as Record<string, unknown>) : undefined;
+        const now = teamsSection && typeof teamsSection === "object" && !Array.isArray(teamsSection) ? (teamsSection as Record<string, unknown>) : {};
+        const fieldChanged = (field: string) => !was || field === "" || JSON.stringify(was[field]) !== JSON.stringify(now[field]);
+        const refused = problems.filter((problem) => !problem.warning && (problem.field === "tokenUrl" || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
+        if (refused.length > 0) {
+          refuse(422, { error: "the Microsoft Teams settings don't validate", errors: refused.map((problem) => ({ path: `channels.teams${problem.field ? `.${problem.field}` : ""}`, error: problem.error })) }, { section, reason: "teams_invalid" });
+          return;
+        }
+        teamsWarnings = problems.map((problem) => problem.warning ? problem.error : `not valid (${teamsOn ? "not changed by this save" : "Teams is off, so it isn't used"}): ${problem.error}`);
       }
       const advanced = changed.filter((path) => isAdvancedChange(path, next, current));
       if (advanced.length > 0 && !readAdminPermissions(paths.dataDir).advancedSettings) {
@@ -7526,6 +7564,44 @@ function mcpAdminView(registry: McpRegistry): { servers: Array<Record<string, un
 
 /** How long the Console's provider Test waits: inside the Console proxy's 15 s timeout. */
 const PROVIDER_TEST_MS = 12_000;
+
+/** Connectors whose client-secret reference is checked with channelCredentialProblem before it is read (#415 review). */
+const GUARDED_CONNECTOR_CREDENTIALS = new Set(["teams"]);
+
+/**
+ * Why a connector's client-secret reference (tokenEnv / tokenFile) may not be read for it, or undefined: it names
+ * one of the gateway's own credentials (readProviderSecret's guards: gatewayCredentialEnvNames,
+ * hostCredentialFiles, holdsGatewayCredential), or another connector's token (its tokenEnv, or any of its …File
+ * settings). Names a kind only, never a value.
+ */
+function channelCredentialProblem(
+  channelId: string,
+  channelConfig: Record<string, unknown>,
+  config: MindStoneConfig | undefined,
+  configPath: string,
+  paths: MindStoneRuntimePaths,
+): string | undefined {
+  const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
+  const fileRef = typeof channelConfig.tokenFile === "string" ? channelConfig.tokenFile.trim() : "";
+  const file = fileRef ? resolveConnectorSecretPath(fileRef, paths) : undefined;
+  if (env && gatewayCredentialEnvNames(config).includes(env)) return "a gateway credential";
+  if (file && hostCredentialFiles(config, configPath).some((held) => pointsAtSameFile(held, file))) return "a gateway credential";
+  for (const [id, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+    if (id === channelId || !section || typeof section !== "object" || Array.isArray(section)) continue;
+    const other = section as Record<string, unknown>;
+    if (env && typeof other.tokenEnv === "string" && other.tokenEnv.trim() === env) return "another connector's token";
+    if (file && connectorTokenFiles({ channels: { [id]: other } } as MindStoneConfig, configPath, paths).all.some((held) => pointsAtSameFile(held, file))) return "another connector's token";
+  }
+  const ref = connectorCredentialRefFromChannelConfig(channelConfig);
+  const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+  if (resolved?.present && holdsGatewayCredential(resolved.value, config, configPath)) return "a gateway credential";
+  return undefined;
+}
+
+/** When the Teams Test route ran, for its rate limit (#415 review). */
+const teamsTestTimes: number[] = [];
+const TEAMS_TEST_LIMIT = 5;
+const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
  * A stored secret for a model provider, with the guards every provider key
@@ -10411,6 +10487,14 @@ export async function startConfiguredConnectors(): Promise<void> {
     }
     try {
       const channelConfig = channels[connectorId] ?? {};
+      if (GUARDED_CONNECTOR_CREDENTIALS.has(connectorId)) {
+        const paths = runtimePathsFromEnv();
+        const problem = channelCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
+        if (problem) {
+          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused: the client secret reference names ${problem}`, updatedAt: new Date().toISOString() });
+          continue;
+        }
+      }
       const ref = connectorCredentialRefFromChannelConfig(channelConfig);
       let credential: string | undefined;
       if (ref) {

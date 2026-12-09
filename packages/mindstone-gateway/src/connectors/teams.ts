@@ -150,24 +150,63 @@ export function teamsActivityToInbound(activity: TeamsActivity): ConnectorInboun
 // serviceUrl allowlist
 // ---------------------------------------------------------------------------
 
-/** https, or http to a loopback address only (local stubs): config typos must not send secrets in cleartext. */
+/**
+ * A local stub may stand in for Microsoft (the token endpoint, the signing keys, a Bot Connector service URL) only
+ * when the gateway host sets MINDSTONE_TEAMS_ALLOW_STUB=1 in the gateway's own environment: the smokes and the
+ * Console's journey do. Never from the config file, the admin API or the Console.
+ */
+export const TEAMS_STUB_ENV = "MINDSTONE_TEAMS_ALLOW_STUB";
+function stubAllowed(): boolean {
+  return process.env[TEAMS_STUB_ENV] === "1";
+}
+
+/** https, or http to a loopback stub (with the stub flag only): config typos must not send secrets in cleartext. */
 function isSecureOrLoopbackUrl(value: string): boolean {
   const url = parseHttpUrl(value);
   if (!url) return false;
-  if (url.protocol === "https:") return true;
-  return isLoopbackHost(url);
+  if (url.protocol === "https:" && !isLoopbackHost(url)) return true;
+  return isLoopbackHost(url) && stubAllowed();
 }
 
 function isLoopbackHost(url: URL): boolean {
   return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
 }
 
-/** Bot Framework OpenID metadata: Microsoft's host over https, or a loopback stub. */
+/** Bot Framework OpenID metadata: Microsoft's host over https, or a loopback stub (with the stub flag only). */
 function isAllowedOpenIdMetadataUrl(value: string): boolean {
   const url = parseHttpUrl(value);
   if (!url) return false;
-  if (isLoopbackHost(url)) return true;
+  if (isLoopbackHost(url)) return stubAllowed();
   return url.protocol === "https:" && url.host === "login.botframework.com";
+}
+
+/**
+ * The Microsoft Entra token hosts a tokenUrl may name: the commercial cloud and the US Government cloud
+ * (sovereign). The connector's scope, issuer and signing-key host are the commercial cloud's, so only the
+ * commercial cloud works today; GCC High and DoD are not supported yet (TEAMS_SETUP.md).
+ */
+export const ENTRA_TOKEN_HOSTS = ["login.microsoftonline.com", "login.microsoftonline.us"] as const;
+
+/**
+ * Why a tokenUrl can't be used, or undefined. The connector sends the client secret there, so it must be the
+ * tenant's own Entra token endpoint, https://<Entra host>/<tenant>/oauth2/v2.0/token exactly (no port, query or
+ * fragment), or a loopback stub with the stub flag. With no tenant given (a tenant ref the caller can't read),
+ * any tenant GUID in the path is accepted.
+ */
+export function teamsTokenUrlProblem(value: unknown, tenantId?: string): string | undefined {
+  const url = typeof value === "string" ? parseHttpUrl(value.trim()) : undefined;
+  if (url && isLoopbackHost(url) && stubAllowed()) return undefined;
+  const path = url?.pathname ?? "";
+  const tenantPath = tenantId ? path === `/${tenantId.toLowerCase()}/oauth2/v2.0/token` : /^\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/oauth2\/v2\.0\/token$/.test(path);
+  const ok = url !== undefined && url.protocol === "https:" && url.port === "" && !url.search && !url.hash && (ENTRA_TOKEN_HOSTS as readonly string[]).includes(url.hostname) && tenantPath;
+  return ok ? undefined : "tokenUrl must be the tenant's Microsoft Entra token endpoint, https://login.microsoftonline.com/<tenant id>/oauth2/v2.0/token";
+}
+
+/** The host a section's token requests go to (for the audit): its tokenUrl's, or Entra's when none is set. */
+export function teamsTokenHost(section: Record<string, unknown>): string {
+  const raw = typeof section.tokenUrl === "string" && section.tokenUrl.trim() ? section.tokenUrl.trim() : undefined;
+  if (!raw) return ENTRA_TOKEN_HOSTS[0];
+  return parseHttpUrl(raw)?.host ?? "(not a URL)";
 }
 
 function parseHttpUrl(value: string): URL | undefined {
@@ -203,63 +242,119 @@ export function isAllowedTeamsServiceUrl(serviceUrl: string, allowlist: readonly
 // ---------------------------------------------------------------------------
 
 /**
- * The Bot Connector hosts Microsoft documents for Teams' global service URLs, one per cloud
- * (public, GCC, GCC High, DoD): "Send proactive messages" on Microsoft Learn. An allowedServiceUrls
- * entry saved from the Console must be https on one of these, or a loopback stub.
+ * The Bot Connector hosts Microsoft documents for Teams' global service URLs in the clouds the connector
+ * supports (public, GCC): "Send proactive messages" on Microsoft Learn. GCC High and DoD need other token,
+ * scope, issuer and signing-key hosts as well, which the connector doesn't switch yet, so their hosts are not
+ * listed. An allowedServiceUrls entry saved from the Console must be https on one of these, or a loopback stub
+ * with the stub flag.
  */
 export const TEAMS_SERVICE_URL_HOSTS = [
   "smba.trafficmanager.net",
   "smba.infra.gcc.teams.microsoft.com",
-  "smba.infra.gov.teams.microsoft.us",
-  "smba.infra.dod.teams.microsoft.us",
 ] as const;
 
 const LOWER_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-function senderListIssues(key: string, value: unknown): string[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) return [`channels.teams.${key} must be a list of Entra object IDs`];
+/** A problem with one field of a `channels.teams` section: its field, the message (field names only), and whether it is a warning only. */
+export type TeamsConfigProblem = { field: string; error: string; warning?: true };
+
+/** Sender lists the connector reads as Entra object ids (the framework's allowlists and #49's tool senders). */
+const TEAMS_SENDER_LISTS = ["allowedSenders", "ownerSenders", "toolSenders", "pairedSenders"] as const;
+
+function senderListProblem(key: string, value: unknown): TeamsConfigProblem | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return { field: key, error: `channels.teams.${key} must be a list of Entra object IDs` };
   const bad = value.filter((entry) => typeof entry !== "string" || !LOWER_GUID.test(entry)).length;
   // The entries are never quoted back: one is a person's id, and a problem names the field only.
-  return bad > 0 ? [`channels.teams.${key}: ${bad} ${bad === 1 ? "entry isn't" : "entries aren't"} an Entra object ID (a GUID in lower case; "*" is not allowed)`] : [];
+  return bad > 0 ? { field: key, error: `channels.teams.${key}: ${bad} ${bad === 1 ? "entry isn't" : "entries aren't"} an Entra object ID (a GUID in lower case; "*" is not allowed)` } : undefined;
 }
 
-/** Whether an allowedServiceUrls entry is one the Console may save: https on a documented Bot Connector host, or a loopback stub. */
+/** Whether an allowedServiceUrls entry is one the Console may save: https on a documented Bot Connector host, or a loopback stub (stub flag only). */
 export function isDocumentedTeamsServiceUrl(value: string): boolean {
   const url = parseHttpUrl(value);
   if (!url || url.search || url.hash) return false;
-  if (isLoopbackHost(url)) return true;
+  if (isLoopbackHost(url)) return stubAllowed();
   return url.protocol === "https:" && url.port === "" && (TEAMS_SERVICE_URL_HOSTS as readonly string[]).includes(url.hostname);
 }
 
+/** Whether a `channels.teams` section is on as the connector reads it: present, and `enabled` not false (no key is on). */
+export function teamsSectionOn(section: unknown): boolean {
+  if (section === undefined || section === null || typeof section !== "object" || Array.isArray(section)) return false;
+  const enabled = (section as { enabled?: unknown }).enabled;
+  return enabled !== false;
+}
+
 /**
- * Problems with a `channels.teams` section as an admin write would store it (#405). Field names only,
- * never a value. The connector checks the same things again when it starts; this lets the admin API
- * refuse them when they are saved instead.
+ * Problems with a `channels.teams` section as an admin write would store it (#405), checked the way the
+ * connector reads it. Field names only, never a value. The connector checks the same things again when it
+ * starts; this lets the admin API refuse them when they are saved instead. Warnings (a service URL with a
+ * path) are advice, never a refusal.
  */
-export function teamsChannelConfigIssues(section: unknown): string[] {
+export function teamsChannelConfigProblems(section: unknown): TeamsConfigProblem[] {
   if (section === undefined || section === null) return [];
-  if (typeof section !== "object" || Array.isArray(section)) return ["channels.teams must be an object"];
+  if (typeof section !== "object" || Array.isArray(section)) return [{ field: "", error: "channels.teams must be an object" }];
   const teams = section as Record<string, unknown>;
-  const issues: string[] = [];
-  if (teams.enabled !== undefined && typeof teams.enabled !== "boolean") issues.push("channels.teams.enabled must be true or false");
+  const problems: TeamsConfigProblem[] = [];
+  if (teams.enabled !== undefined && typeof teams.enabled !== "boolean") problems.push({ field: "enabled", error: "channels.teams.enabled must be true or false" });
   for (const [plain, env, file, label] of [["appId", "appIdEnv", "appIdFile", "app (client) ID"], ["tenantId", "tenantIdEnv", "tenantIdFile", "directory (tenant) ID"]] as const) {
     const value = teams[plain];
-    if (value === undefined) continue;
-    if (typeof value !== "string" || !GUID.test(value.trim())) issues.push(`channels.teams.${plain} must be the ${label}, a GUID`);
-    if (teams[env] !== undefined || teams[file] !== undefined) issues.push(`channels.teams: set ${plain} or ${env}/${file}, not both`);
+    if (value === undefined) {
+      if (teams[env] === undefined && teams[file] === undefined) problems.push({ field: plain, error: `channels.teams.${plain} is missing: the ${label} is needed` });
+      continue;
+    }
+    if (typeof value !== "string" || !GUID.test(value.trim())) problems.push({ field: plain, error: `channels.teams.${plain} must be the ${label}, a GUID` });
+    if (teams[env] !== undefined || teams[file] !== undefined) problems.push({ field: plain, error: `channels.teams: set ${plain} or ${env}/${file}, not both` });
   }
-  issues.push(...senderListIssues("allowedSenders", teams.allowedSenders));
-  issues.push(...senderListIssues("ownerSenders", teams.ownerSenders));
+  if (teams.tokenEnv === undefined && teams.tokenFile === undefined) problems.push({ field: "tokenFile", error: "channels.teams has no client secret: store it with POST /admin/secrets/teams-app.secret and refer to it as tokenFile" });
+  for (const key of TEAMS_SENDER_LISTS) {
+    const problem = senderListProblem(key, teams[key]);
+    if (problem) problems.push(problem);
+  }
   if (teams.allowedServiceUrls !== undefined) {
     const urls = teams.allowedServiceUrls;
     if (!Array.isArray(urls) || urls.length === 0) {
-      issues.push("channels.teams.allowedServiceUrls must be a non-empty list of URLs (remove it to use the default)");
+      problems.push({ field: "allowedServiceUrls", error: "channels.teams.allowedServiceUrls must be a non-empty list of URLs (remove it to use the default)" });
     } else if (urls.some((entry) => typeof entry !== "string" || !isDocumentedTeamsServiceUrl(entry))) {
-      issues.push(`channels.teams.allowedServiceUrls: each entry must be https on a Teams Bot Connector host (${TEAMS_SERVICE_URL_HOSTS.join(", ")}) with no query, or a loopback address for a local stub`);
+      problems.push({ field: "allowedServiceUrls", error: `channels.teams.allowedServiceUrls: each entry must be https on a Teams Bot Connector host (${TEAMS_SERVICE_URL_HOSTS.join(", ")}) with no query` });
+    } else if (urls.some((entry) => parseHttpUrl(entry as string)?.pathname !== "/")) {
+      // Path-prefix matching: a listed path refuses replies from the other regions (/amer/, /emea/...).
+      problems.push({ field: "allowedServiceUrls", error: "channels.teams.allowedServiceUrls: list each host's root (https://smba.trafficmanager.net/): an entry with a path refuses replies from Teams' other regions", warning: true });
     }
   }
-  return issues;
+  if (teams.tokenUrl !== undefined) {
+    const tenant = typeof teams.tenantId === "string" && GUID.test(teams.tenantId.trim()) ? teams.tenantId.trim() : undefined;
+    const problem = teamsTokenUrlProblem(teams.tokenUrl, tenant);
+    if (problem) problems.push({ field: "tokenUrl", error: `channels.teams.${problem}` });
+  }
+  if (teams.openIdMetadataUrl !== undefined && (typeof teams.openIdMetadataUrl !== "string" || !isAllowedOpenIdMetadataUrl(teams.openIdMetadataUrl.trim()))) {
+    problems.push({ field: "openIdMetadataUrl", error: "channels.teams.openIdMetadataUrl may only be https://login.botframework.com/… (Microsoft's Bot Framework keys)" });
+  }
+  return problems;
+}
+
+/** The refusing problems of a section, as messages (warnings left out). */
+export function teamsChannelConfigIssues(section: unknown): string[] {
+  return teamsChannelConfigProblems(section).filter((problem) => !problem.warning).map((problem) => problem.error);
+}
+
+/**
+ * Settings of `channels.teams` an admin write may not change (#415 review): which env var or file the client
+ * secret is read from, and whose signing keys are trusted, are set on the gateway host. The one exception is
+ * pointing tokenFile at the secret POST /admin/secrets/teams-app.secret stores. Removing one is allowed.
+ */
+export const TEAMS_HOST_ONLY_FIELDS = ["tokenEnv", "tokenFile", "openIdMetadataUrl"] as const;
+export const TEAMS_STORED_SECRET_FILE = "secrets/teams-app.secret";
+
+/** The host-only fields an admin write would set to something new: field names only. */
+export function teamsHostOnlyChanges(before: unknown, after: unknown): string[] {
+  const was = before && typeof before === "object" && !Array.isArray(before) ? (before as Record<string, unknown>) : {};
+  const now = after && typeof after === "object" && !Array.isArray(after) ? (after as Record<string, unknown>) : {};
+  return TEAMS_HOST_ONLY_FIELDS.filter((field) => {
+    const value = now[field];
+    if (value === undefined || value === null) return false;
+    if (JSON.stringify(value) === JSON.stringify(was[field])) return false;
+    return !(field === "tokenFile" && value === TEAMS_STORED_SECRET_FILE);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -322,7 +417,9 @@ export async function verifyBotFrameworkJwt(
 
   if (claims.iss !== BOT_FRAMEWORK_ISSUER) return { ok: false, reason: "token issuer not Bot Framework" };
   const aud = claims.aud;
-  const audOk = typeof aud === "string" ? aud === options.appId : Array.isArray(aud) && aud.length > 0 && aud.every((value) => value === options.appId);
+  // A GUID's case carries nothing: compared in lower case, so an app id saved in upper case still matches.
+  const appId = options.appId.toLowerCase();
+  const audOk = typeof aud === "string" ? aud.toLowerCase() === appId : Array.isArray(aud) && aud.length > 0 && aud.every((value) => typeof value === "string" && value.toLowerCase() === appId);
   if (!audOk) return { ok: false, reason: "token audience is not this bot" };
   const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) return { ok: false, reason: "token has no expiry" };
@@ -439,7 +536,10 @@ type TeamsSettings = {
 /** Everything the connector needs, resolved and validated; throws (fail closed) on anything missing. */
 function teamsSettings(ctx: ConnectorContext): TeamsSettings {
   if (!ctx.credential) throw new Error("Teams app password is not resolved (configure tokenEnv or tokenFile)");
-  const appId = resolveIdentifier(ctx, "appId", "appIdEnv", "appIdFile", "app id");
+  // Lower case, as Entra writes GUIDs: the token audience is compared with it.
+  const appId = resolveIdentifier(ctx, "appId", "appIdEnv", "appIdFile", "app id").toLowerCase();
+  // A GUID even from a ref, so an appIdFile or appIdEnv can't carry anything else out as client_id (#415 review).
+  if (!GUID.test(appId)) throw new Error("Teams app id must be the app (client) GUID");
   const tenantId = resolveIdentifier(ctx, "tenantId", "tenantIdEnv", "tenantIdFile", "tenant id").toLowerCase();
   // An empty or malformed tenant would allow nobody anyway; refuse to start instead.
   if (!GUID.test(tenantId)) throw new Error("Teams tenant id must be the directory (tenant) GUID");
@@ -448,17 +548,19 @@ function teamsSettings(ctx: ConnectorContext): TeamsSettings {
     const raw = ctx.channelConfig.allowedServiceUrls;
     if (!Array.isArray(raw) || raw.length === 0) throw new Error("Teams allowedServiceUrls must be a non-empty list of URLs");
     allowedServiceUrls = raw.map((entry) => {
-      if (typeof entry !== "string" || !isSecureOrLoopbackUrl(entry.trim())) throw new Error("Teams allowedServiceUrls holds an entry that is not an https URL (http only to loopback)");
+      if (typeof entry !== "string" || !isSecureOrLoopbackUrl(entry.trim())) throw new Error("Teams allowedServiceUrls holds an entry that is not an https URL (a loopback stub only with the stub flag)");
       return entry.trim();
     });
   }
   const tokenUrl = stringSetting(ctx, "tokenUrl") ?? `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
   const openIdMetadataUrl = stringSetting(ctx, "openIdMetadataUrl") ?? DEFAULT_OPENID_METADATA_URL;
-  if (!isSecureOrLoopbackUrl(tokenUrl)) throw new Error("Teams tokenUrl must be https (http only to loopback)");
+  // The client secret goes to tokenUrl, so it must be the tenant's Entra token endpoint (#415 review).
+  const tokenUrlProblem = teamsTokenUrlProblem(tokenUrl, tenantId);
+  if (tokenUrlProblem) throw new Error(`Teams ${tokenUrlProblem}`);
   // The metadata decides which keys are trusted, so the override is not a way to switch validation
-  // off: it may point only at Microsoft's Bot Framework login host or at a loopback stub.
+  // off: it may point only at Microsoft's Bot Framework login host, or a loopback stub with the stub flag.
   if (!isAllowedOpenIdMetadataUrl(openIdMetadataUrl)) {
-    throw new Error("Teams openIdMetadataUrl may only be https://login.botframework.com/… or a loopback address (a local stub)");
+    throw new Error("Teams openIdMetadataUrl may only be https://login.botframework.com/… (a loopback stub only with the stub flag)");
   }
   return { appId, appPassword: ctx.credential, tenantId, tokenUrl, openIdMetadataUrl, allowedServiceUrls };
 }
@@ -484,7 +586,8 @@ async function botToken(ctx: ConnectorContext, settings: TeamsSettings): Promise
   return request;
 }
 
-async function requestBotToken(ctx: ConnectorContext, settings: TeamsSettings, key: string): Promise<string> {
+/** A token from Entra; kept in the shared cache under `key`, or not kept at all (the Test route's probe). */
+async function requestBotToken(ctx: ConnectorContext, settings: TeamsSettings, key: string | undefined): Promise<string> {
   const payload = await fetchJson(
     settings.tokenUrl,
     {
@@ -503,7 +606,7 @@ async function requestBotToken(ctx: ConnectorContext, settings: TeamsSettings, k
   const expiresIn = Number(payload.expires_in);
   if (!token) throw new Error("Teams token response had no access_token");
   ctx.registerSecret?.(token);
-  botTokens.set(key, { token, expiresAt: Date.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000 });
+  if (key !== undefined) botTokens.set(key, { token, expiresAt: Date.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000 });
   return token;
 }
 
@@ -776,7 +879,10 @@ export const TEAMS_CONNECTOR: MindStoneConnector = {
   async probe(ctx) {
     try {
       const settings = teamsSettings(ctx);
-      await botToken(ctx, settings);
+      // Test asks Entra every time (#415 review): a cached token would pass a secret revoked since it was
+      // fetched. The cached one is dropped, and the probe's own token is never kept for the connector.
+      botTokens.delete(botTokenKey(settings));
+      await requestBotToken(ctx, settings, undefined);
       return {
         ok: true,
         detail: `bot token acquired; the public messaging endpoint is not probed from inside: POST https://<your public host>${TEAMS_MESSAGES_PATH} should answer 401 without a token`,

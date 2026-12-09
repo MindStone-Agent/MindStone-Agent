@@ -89,19 +89,27 @@ In the Azure Bot resource, open **Channels** and select **Microsoft Teams**. Rea
 terms, choose your cloud on the **Messaging** tab (commercial for most tenants), and select
 **Apply**.
 
-If your tenant is in GCC, GCC High or DoD, Teams sends messages from that cloud's Bot Connector
-host. In the Console, open **Advanced** and list that cloud's service URL under **Service URLs**:
+If your tenant is in GCC, Teams sends messages from GCC's Bot Connector host. In the Console, open
+**Advanced** and list that cloud's host under **Service URLs**:
 
-| Cloud | Service URL |
+| Cloud | Service URL to list |
 |---|---|
-| Public (default) | `https://smba.trafficmanager.net/teams/` |
-| GCC | `https://smba.infra.gcc.teams.microsoft.com/teams` |
-| GCC High | `https://smba.infra.gov.teams.microsoft.us/teams` |
-| DoD | `https://smba.infra.dod.teams.microsoft.us/teams` |
+| Public (default) | `https://smba.trafficmanager.net/` |
+| GCC | `https://smba.infra.gcc.teams.microsoft.com/` |
+
+List the host's root, as above. Microsoft's proactive-messaging page gives these hosts with a `/teams`
+path, but the service URL in each incoming message carries a region path (`/amer/`, `/emea/` and
+others) and an entry matches only URLs under its own path, so an entry with a path refuses replies
+from other regions. The gateway saves one, with a warning.
 
 With nothing listed, the connector allows `https://smba.trafficmanager.net/` (the public cloud).
-The gateway accepts only https URLs on these four hosts (or a loopback address, for a local test
-stub), because replies carry the bot's token to whatever URL is listed.
+The gateway accepts only https URLs on these hosts, because replies carry the bot's token to
+whatever URL is listed.
+
+**GCC High and DoD are not supported yet.** Those clouds need other Microsoft hosts for the token
+(`login.microsoftonline.us`), the token's scope and issuer (`api.botframework.us`) and the signing keys
+(`login.botframework.azure.us`), and the connector uses the commercial cloud's. A setting that switches
+all four for a cloud is on the roadmap.
 
 Sources: [Connect a bot to Microsoft Teams](https://learn.microsoft.com/en-us/azure/bot-service/channel-connect-teams?view=azure-bot-service-4.0);
 the service URLs are from [Send proactive messages](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/send-proactive-messages).
@@ -151,7 +159,8 @@ two apart: don't send `/api/messages` to the Console, and don't expose the gatew
 
 People can't chat with an Azure bot until it is part of a Teams app.
 
-1. **Make the app package.** In the [Developer Portal for Teams](https://dev.teams.microsoft.com),
+1. **Make the app package.** In the [Developer Portal for Teams](https://dev.teams.microsoft.com)
+   (not available in GCC High or DoD),
    select **Apps > + New app**, give it a name and select **Add**. Fill in the basic information and
    icons, then under **Configure > App features** add a **Bot** and identify it by the app ID from step
    1 (in the manifest, `bots[].botId` must be the bot's Microsoft App ID). Choose the scopes you want:
@@ -211,6 +220,21 @@ In the Console (advanced settings on):
    (requests refused before they became messages, with the latest reason) and the last error.
 
 If nothing arrives at all, check the messaging endpoint (step 5) and the proxy (step 7): from outside,
-`curl -i -X POST https://<your public host>/api/messages` should answer `401` while the connector
-runs. A rising **rejected** count during real use means a setting is wrong (app ID, tenant ID, service
+`curl -i -X POST https://<your public host>/api/messages` should answer `401` with the body
+`{"error":"unauthorized"}` while the connector runs. A `401` whose body has `"ok":false` comes from the
+gateway's own sign-in check: the request reached the gateway, but the connector isn't running (see the
+status panel's last error). A rising **rejected** count during real use means a setting is wrong (app ID, tenant ID, service
 URL), not an attack.
+
+## Settings that stay on the gateway host
+
+Where the client secret is read from (`tokenEnv`, `tokenFile`) and whose signing keys are trusted
+(`openIdMetadataUrl`) are set on the gateway host, never from the Console: the admin API refuses a
+change to them (`422`), except pointing `tokenFile` at the secret the Console stores
+(`secrets/teams-app.secret`). The token endpoint (`tokenUrl`, normally left unset) may only be the
+tenant's Microsoft Entra endpoint, `https://login.microsoftonline.com/<tenant id>/oauth2/v2.0/token`.
+A client secret reference that names one of the gateway's own credentials, or another connector's
+token, is refused by Test and by the connector at startup. A local stand-in for Microsoft (a loopback
+token endpoint, signing keys or service URL) is accepted only when the gateway's own environment sets
+`MINDSTONE_TEAMS_ALLOW_STUB=1`, as the smoke tests do; never set it on a real install. These rules fix
+a credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c).

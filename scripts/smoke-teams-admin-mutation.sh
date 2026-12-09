@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Mutation check for Teams set up through the admin API (#405 part 1): each guard is turned off in a copy of the tree, the copy
-# is built, and scripts/smoke-teams-admin.sh must fail. A guard whose removal leaves the smoke green is reported
+# is built, and scripts/smoke-teams-admin.sh or scripts/smoke-teams-secret-refs.sh must fail. A guard whose removal leaves the smoke green is reported
 # and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
 # kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and
-# vendor. Binds the smoke's port (base+96, stub base+92), one mutant at a time. Takes a while.
+# vendor. Binds the smokes' ports (base+96 and stub base+92; base+84 and listener base+83), one mutant at a time. Takes a while.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -29,7 +29,9 @@ build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/bui
 run_smoke() {
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-teams-admin.sh >"${WORK}/smoke.log" 2>&1) || return 1
   # A pass is the smoke's own last line, not only its exit code.
-  grep -q "^Teams admin setup smoke test passed.$" "${WORK}/smoke.log"
+  grep -q "^Teams admin setup smoke test passed.$" "${WORK}/smoke.log" || return 1
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-teams-secret-refs.sh >>"${WORK}/smoke.log" 2>&1) || return 1
+  grep -q "^Teams client secret references smoke test passed.$" "${WORK}/smoke.log"
 }
 
 build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
@@ -39,20 +41,32 @@ echo "unmutated copy: smoke passes"
 # name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-PATCH check not run on channels.teams|packages/mindstone-gateway/src/index.ts|        const teamsProblems = teamsIssues(teamsSection);|        const teamsProblems = teamsIssues(undefined);
-an invalid section is refused while off (no warnings path)|packages/mindstone-gateway/src/index.ts|(teamsSection as { enabled?: unknown }).enabled !== false;|true;
+PATCH check not run on channels.teams|packages/mindstone-gateway/src/index.ts|        const problems = teamsChannelConfigProblems(teamsSection);|        const problems = teamsChannelConfigProblems(undefined);
+an invalid section is refused while off (no warnings path)|packages/mindstone-gateway/src/index.ts|        const teamsOn = teamsSectionOn(teamsSection);|        const teamsOn = true;
+a section with no enabled key treated as off (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  return enabled !== false;|  return enabled === true;
+every stored problem refused, changed or not (#415 review)|packages/mindstone-gateway/src/index.ts|(problem.field === "tokenUrl" {PIPE}{PIPE} (teamsOn && (!wasOn {PIPE}{PIPE} fieldChanged(problem.field))))|(problem.field === "tokenUrl" {PIPE}{PIPE} teamsOn)
+host-only fields written from the admin API (#415 review)|packages/mindstone-gateway/src/index.ts|        if (hostOnly.length > 0) {|        if (hostOnly.length > 99) {
+any tokenUrl accepted (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  return ok ? undefined : "tokenUrl must be|  return ok {PIPE}{PIPE} true ? undefined : "tokenUrl must be
+a loopback stand-in without the stub flag (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  return process.env[TEAMS_STUB_ENV] === "1";|  return true;
+Test reads a gateway credential or another connector's token (#415 review)|packages/mindstone-gateway/src/index.ts|    if (credentialProblem) {|    if (credentialProblem && false) {
+the connector starts on a gateway credential (#415 review)|packages/mindstone-gateway/src/index.ts|        if (problem) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused|        if (problem && false) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused
+an app id from a ref not checked as a GUID (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  if (!GUID.test(appId)) throw new Error("Teams app id must|  if (false) throw new Error("Teams app id must
+the app id used as saved, not in lower case (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|"appIdFile", "app id").toLowerCase();|"appIdFile", "app id");
+Test answers from the cached token (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|      botTokens.delete(botTokenKey(settings));\n      await requestBotToken(ctx, settings, undefined);|      await botToken(ctx, settings);
+Test not rate-limited (#415 review)|packages/mindstone-gateway/src/index.ts|    if (teamsTestTimes.length >= TEAMS_TEST_LIMIT) {|    if (teamsTestTimes.length >= 9999) {
+the Test route's redaction removed (#415 review)|packages/mindstone-gateway/src/index.ts|    for (const secret of [...secrets].flatMap(credentialForms).sort((a, b) => b.length - a.length)) detail = detail.split(secret).join("***");|    void secrets;
 upper-case object ids accepted|packages/mindstone-gateway/src/connectors/teams.ts|const LOWER_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;|const LOWER_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 any string accepted as an object id|packages/mindstone-gateway/src/connectors/teams.ts|(entry) => typeof entry !== "string" {PIPE}{PIPE} !LOWER_GUID.test(entry)|(entry) => typeof entry !== "string"
-a non-GUID app or tenant id accepted|packages/mindstone-gateway/src/connectors/teams.ts|    if (typeof value !== "string" {PIPE}{PIPE} !GUID.test(value.trim())) issues.push|    if (typeof value !== "string") issues.push
-plain value and ref both accepted on write|packages/mindstone-gateway/src/connectors/teams.ts|    if (teams[env] !== undefined {PIPE}{PIPE} teams[file] !== undefined) issues.push|    if (false) issues.push
+a non-GUID app or tenant id accepted|packages/mindstone-gateway/src/connectors/teams.ts|    if (typeof value !== "string" {PIPE}{PIPE} !GUID.test(value.trim())) problems.push|    if (typeof value !== "string") problems.push
+plain value and ref both accepted on write|packages/mindstone-gateway/src/connectors/teams.ts|    if (teams[env] !== undefined {PIPE}{PIPE} teams[file] !== undefined) problems.push|    if (false) problems.push
 any https host accepted as a service URL|packages/mindstone-gateway/src/connectors/teams.ts|url.port === "" && (TEAMS_SERVICE_URL_HOSTS as readonly string[]).includes(url.hostname);|url.port === "";
 any port accepted on a Microsoft host|packages/mindstone-gateway/src/connectors/teams.ts|return url.protocol === "https:" && url.port === "" && |return url.protocol === "https:" && 
-a query accepted on a service URL|packages/mindstone-gateway/src/connectors/teams.ts|  if (!url {PIPE}{PIPE} url.search {PIPE}{PIPE} url.hash) return false;\n  if (isLoopbackHost(url)) return true;\n  return url.protocol|  if (!url) return false;\n  if (isLoopbackHost(url)) return true;\n  return url.protocol
+a query accepted on a service URL|packages/mindstone-gateway/src/connectors/teams.ts|  if (!url {PIPE}{PIPE} url.search {PIPE}{PIPE} url.hash) return false;\n  if (isLoopbackHost(url)) return stubAllowed();\n  return url.protocol|  if (!url) return false;\n  if (isLoopbackHost(url)) return stubAllowed();\n  return url.protocol
 plain id ignored at startup (refs only)|packages/mindstone-gateway/src/connectors/teams.ts|  if (plain !== undefined) {|  if (plain !== undefined && !plainKey) {
 plain id and ref both accepted at startup|packages/mindstone-gateway/src/connectors/teams.ts|    if (hasRef) throw new Error|    if (hasRef && false) throw new Error
 test route without the advanced-settings permission|packages/mindstone-gateway/src/index.ts|      refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });\n      return;|      void 0;
 test route takes a body|packages/mindstone-gateway/src/index.ts|    if (Object.keys(body).length > 0) {\n      refuse(400, { error: "the body must be empty ({})" }|    if (Object.keys(body).length > 99) {\n      refuse(400, { error: "the body must be empty ({})" }
-test route not audited|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true });|    void 0;
+test route not audited|packages/mindstone-gateway/src/index.ts|    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true, tokenHost: teamsTokenHost(teamsConfig) });|    void 0;
 test route reports ok whatever the probe said|packages/mindstone-gateway/src/index.ts|    sendJson(res, 200, { ok: true, test: { ok: result.ok === true, detail } });|    sendJson(res, 200, { ok: true, test: { ok: true, detail } });
 EOT
 
@@ -91,7 +105,7 @@ PY
   else
     killed=$((killed + 1))
     # Which checks failed (units U*, gateway G*), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL [UG][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    echo "killed: ${name} [$(grep -oE '^FAIL [UGR][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
