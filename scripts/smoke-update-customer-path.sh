@@ -206,7 +206,7 @@ C="${T}/c"
 install_release "${C}" custc v0.3.0-beta
 # What the install wrote: both refs pinned to commits, with the refs as given kept as their names.
 [[ "$(value "${C}" MINDSTONE_REF)" == "$(msa_sha 0.3.0-beta)" && "$(value "${C}" MINDSTONE_REF_NAME)" == v0.3.0-beta ]] \
-  || fail "C: the install should pin v0.3.0-beta's commit and keep the tag as its name: $(grep -E '^(MINDSTONE|CONSOLE)_REF' "${A}/.env" | tr '\n' ' ')"
+  || fail "C: the install should pin v0.3.0-beta's commit and keep the tag as its name: $(grep -E '^(MINDSTONE|CONSOLE)_REF' "${C}/.env" | tr '\n' ' ')"
 [[ "$(value "${C}" CONSOLE_REF)" == "${CONSOLE_SHA}" && "$(value "${C}" CONSOLE_REF_NAME)" == v0.2.0-beta ]] || fail "C: the Console's ref should be its clone's commit, named v0.2.0-beta"
 sed -i.bak -e 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.3.0-beta/' -e '/^MINDSTONE_REF_NAME=/d' "${C}/.env" && rm -f "${C}/.env.bak"
 press_update "${C}" 0.4.0-beta

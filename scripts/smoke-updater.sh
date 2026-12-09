@@ -220,7 +220,18 @@ for case in "0.4.0-beta|*is not a published release of MindStone-Agent/MindStone
   want "${S}/status.json" state failed "v${v}"
   want_like "${S}/status.json" error "${why}" "v${v}: the reason"
   [[ ! -f "${T}/installs.log" ]] || { echo "v${v} should install nothing" >&2; exit 1; }
+  # An early failure starts the short pause, not the cooldown (#461).
+  [[ -f "${DIR}/updater/last-refused" && ! -f "${DIR}/updater/last-attempt" ]] || { echo "v${v}: an early failure should start the pause and no cooldown" >&2; exit 1; }
 done
+
+# --- 6b. A failure after the backup (the release's installer can't be downloaded) is an attempt: the cooldown,
+# not the pause (#461).
+release MindStone-Agent/MindStone-Agent v0.6.0-beta false "Tested with MindStone Console 0.2.0-beta." 7777777777777777777777777777777777777777
+fresh; request '{"version":"0.6.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state failed "v0.6.0-beta with no installer"
+want_like "${S}/status.json" error "*installer could not be downloaded*" "v0.6.0-beta: the reason"
+[[ -f "${DIR}/updater/last-attempt" && ! -f "${DIR}/updater/last-refused" ]] || { echo "a failure after the backup should start the cooldown and no pause" >&2; exit 1; }
 
 # --- 7. A failed health check: rolled back to the previous refs.
 fresh; touch "${T}/unhealthy"

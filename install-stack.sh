@@ -836,8 +836,6 @@ MSG
 
   # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
   env_set "${ENV_FILE}" COMPOSE_PROJECT_NAME <<<"${COMPOSE_PROJECT_NAME}"
-  env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
-  env_set "${ENV_FILE}" MINDSTONE_REF_NAME <<<"${MINDSTONE_REF_NAME}"
   # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
   env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"
   # Which half is built from a local checkout (#375): both, msa, console, or 0 (none). A half from a checkout
@@ -880,6 +878,11 @@ MSG
     env_unset "${ENV_FILE}" CONSOLE_BUILD_CONTEXT
     env_unset "${ENV_FILE}" CONSOLE_COMMIT
   fi
+  # MindStone-Agent's ref is written once the Console's clone has worked (#461 review): a Console ref that
+  # can't be cloned (a full commit GitHub doesn't have, which ls-remote can't look up) then leaves .env
+  # naming the release that is installed, not one this run never got to.
+  env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
+  env_set "${ENV_FILE}" MINDSTONE_REF_NAME <<<"${MINDSTONE_REF_NAME}"
   env_set "${ENV_FILE}" UID <<<"$(id -u)"
   env_set "${ENV_FILE}" GID <<<"$(id -g)"
   if [[ -n "${profiles}" ]]; then
@@ -1003,8 +1006,13 @@ MSG
   # Run by hand, this install is now the state of the stack, so the host updater's last finished run (a
   # refusal, a failure, an update) is about an earlier one (#461): it is cleared, and the Console's Updates
   # card shows no stale line. A run under way is left alone, and its history stays.
+  # The pause after a refusal (updater/last-refused) is cleared too: the Admin can ask at once. While the
+  # updater holds its lock, a run may be about to write its status: nothing is touched then.
   local update_status="${INSTALL_DIR}/data/update-status/status.json" update_state
-  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && -f "${update_status}" ]]; then
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && ! -e "${INSTALL_DIR}/updater/.lock" ]]; then
+    rm -f "${INSTALL_DIR}/updater/last-refused" 2>/dev/null || true
+  fi
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && ! -e "${INSTALL_DIR}/updater/.lock" && -f "${update_status}" ]]; then
     update_state="$(sed -n 's/.*"state": *"\([a-z_]*\)".*/\1/p' "${update_status}" 2>/dev/null | head -n 1)" || update_state=""
     case "${update_state}" in
       running | rolling_back) ;;

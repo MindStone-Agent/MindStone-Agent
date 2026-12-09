@@ -1363,8 +1363,6 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
 
         # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
         Write-EnvValue $S.EnvFile 'COMPOSE_PROJECT_NAME' $S.Project
-        Write-EnvValue $S.EnvFile 'MINDSTONE_REF' $agentGitRef
-        Write-EnvValue $S.EnvFile 'MINDSTONE_REF_NAME' $agentRefName
         # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
         Write-EnvValue $S.EnvFile 'MINDSTONE_INSTALLER' 'ps1'
         # Which half is built from a local checkout (#375): both, msa, console, or 0 (none). A half from a checkout
@@ -1401,6 +1399,10 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
             Write-EnvValue $S.EnvFile 'CONSOLE_BUILD_CONTEXT' $consoleCheckout
             Clear-EnvValue $S.EnvFile 'CONSOLE_COMMIT'
         }
+        # MindStone-Agent's ref is written once the Console's clone has worked (#461 review): a Console ref
+        # that can't be cloned then leaves .env naming the release that is installed.
+        Write-EnvValue $S.EnvFile 'MINDSTONE_REF' $agentGitRef
+        Write-EnvValue $S.EnvFile 'MINDSTONE_REF_NAME' $agentRefName
         $uid = '1000'
         $gid = '1000'
         if (-not $OnWindows) {
