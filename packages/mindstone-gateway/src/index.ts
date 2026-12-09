@@ -221,7 +221,7 @@ export {
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
-import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -7118,9 +7118,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
       // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
-      // - Where the client secret is read from (tokenEnv, tokenFile) and whose signing keys are trusted
-      //   (openIdMetadataUrl) are set on the gateway host, on or off (#415 review); a tokenUrl that isn't the
-      //   tenant's Entra endpoint is refused on or off too, since Test sends the secret there either way.
+      // - Where the client secret and the ids are read from and whose signing keys are trusted are set on the
+      //   gateway host, on or off (#415 review); a new tokenUrl that isn't the tenant's Entra endpoint is refused
+      //   on or off too.
       // - Other problems are refused while the connector would be on, but only in the fields this write changes
       //   (or all of them when it turns Teams on), so an unrelated stored problem doesn't block narrowing
       //   allowedSenders; the rest are warnings. A broken section can always be turned off.
@@ -7141,8 +7141,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const wasOn = teamsSectionOn(before);
         const was = before && typeof before === "object" && !Array.isArray(before) ? (before as Record<string, unknown>) : undefined;
         const now = teamsSection && typeof teamsSection === "object" && !Array.isArray(teamsSection) ? (teamsSection as Record<string, unknown>) : {};
-        const fieldChanged = (field: string) => !was || field === "" || JSON.stringify(was[field]) !== JSON.stringify(now[field]);
-        const refused = problems.filter((problem) => !problem.warning && (problem.field === "tokenUrl" || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
+        // A field and the settings that can supply it count as one (removing appIdEnv changes "appId").
+        const fieldChanged = (field: string) => !was || field === "" || (Object.hasOwn(TEAMS_FIELD_GROUPS, field) ? TEAMS_FIELD_GROUPS[field]! : [field]).some((key) => JSON.stringify(was[key]) !== JSON.stringify(now[key]));
+        // tokenUrl is refused on or off, but only when this write changes it: a stored one is refused at Test and startup.
+        const refused = problems.filter((problem) => !problem.warning && ((problem.field === "tokenUrl" && fieldChanged("tokenUrl")) || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
         if (refused.length > 0) {
           refuse(422, { error: "the Microsoft Teams settings don't validate", errors: refused.map((problem) => ({ path: `channels.teams${problem.field ? `.${problem.field}` : ""}`, error: problem.error })) }, { section, reason: "teams_invalid" });
           return;

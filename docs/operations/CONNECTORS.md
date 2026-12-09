@@ -115,7 +115,7 @@ Microsoft Teams, or the connector step) and the Microsoft side are in
 client secret present, and `allowedServiceUrls` entries that are https on a documented Teams Bot
 Connector host (public, GCC; GCC High and DoD are not supported yet). A problem in a field the save
 changes is refused (`422`) while the connector is on, and the rest come back as `warnings`.
-`tokenEnv`, `tokenFile` (except `secrets/teams-app.secret`) and `openIdMetadataUrl` are set on the
+`tokenEnv`, `tokenFile` (except `secrets/teams-app.secret`), the id refs (`appIdEnv`, `appIdFile`, `tenantIdEnv`, `tenantIdFile`) and `openIdMetadataUrl` are set on the
 gateway host only, and `tokenUrl` may only be the tenant's Entra token endpoint; a local stub stands
 in for Microsoft only with `MINDSTONE_TEAMS_ALLOW_STUB=1` in the gateway's environment
 ([TEAMS_SETUP.md](TEAMS_SETUP.md#settings-that-stay-on-the-gateway-host)). `POST

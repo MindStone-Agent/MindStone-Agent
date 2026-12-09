@@ -228,12 +228,12 @@ URL), not an attack.
 
 ## Settings that stay on the gateway host
 
-Where the client secret is read from (`tokenEnv`, `tokenFile`) and whose signing keys are trusted
-(`openIdMetadataUrl`) are set on the gateway host, never from the Console: the admin API refuses a
-change to them (`422`), except pointing `tokenFile` at the secret the Console stores
-(`secrets/teams-app.secret`). The token endpoint (`tokenUrl`, normally left unset) may only be the
-tenant's Microsoft Entra endpoint, `https://login.microsoftonline.com/<tenant id>/oauth2/v2.0/token`.
-A client secret reference that names one of the gateway's own credentials, or another connector's
-token, is refused by Test and by the connector at startup. A local stand-in for Microsoft (a loopback
-token endpoint, signing keys or service URL) is accepted only when the gateway's own environment sets
-`MINDSTONE_TEAMS_ALLOW_STUB=1`, as the smoke tests do; never set it on a real install.
+- The admin API refuses (`422`) a new value for `tokenEnv`, `tokenFile`, `appIdEnv`, `appIdFile`, `tenantIdEnv`,
+  `tenantIdFile` and `openIdMetadataUrl`. Removing one is allowed, and so is pointing `tokenFile` at the secret the
+  Console stores (`secrets/teams-app.secret`). Set the others in the gateway's config on the host.
+- `tokenUrl` is normally left unset. When set, it may only be the tenant's Microsoft Entra endpoint,
+  `https://login.microsoftonline.com/<tenant id>/oauth2/v2.0/token`.
+- Test and the connector at startup refuse a client secret setting that names one of the gateway's own credentials,
+  or another connector's token.
+- A local stand-in for Microsoft (a loopback token endpoint, signing keys or service URL) is accepted only when the
+  gateway's own environment sets `MINDSTONE_TEAMS_ALLOW_STUB=1`, as the smoke tests do; never set it on a real install.

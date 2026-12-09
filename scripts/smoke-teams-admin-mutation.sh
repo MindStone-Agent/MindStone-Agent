@@ -44,7 +44,11 @@ IFS= read -r -d '' MUTANTS <<'EOT' || true
 PATCH check not run on channels.teams|packages/mindstone-gateway/src/index.ts|        const problems = teamsChannelConfigProblems(teamsSection);|        const problems = teamsChannelConfigProblems(undefined);
 an invalid section is refused while off (no warnings path)|packages/mindstone-gateway/src/index.ts|        const teamsOn = teamsSectionOn(teamsSection);|        const teamsOn = true;
 a section with no enabled key treated as off (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  return enabled !== false;|  return enabled === true;
-every stored problem refused, changed or not (#415 review)|packages/mindstone-gateway/src/index.ts|(problem.field === "tokenUrl" {PIPE}{PIPE} (teamsOn && (!wasOn {PIPE}{PIPE} fieldChanged(problem.field))))|(problem.field === "tokenUrl" {PIPE}{PIPE} teamsOn)
+every stored problem refused, changed or not (#415 review)|packages/mindstone-gateway/src/index.ts|{PIPE}{PIPE} (teamsOn && (!wasOn {PIPE}{PIPE} fieldChanged(problem.field)))))|{PIPE}{PIPE} teamsOn))
+a stored tokenUrl refused whether or not the save changes it (#415 delta review L2)|packages/mindstone-gateway/src/index.ts|((problem.field === "tokenUrl" && fieldChanged("tokenUrl")) {PIPE}{PIPE}|((problem.field === "tokenUrl") {PIPE}{PIPE}
+a field's other settings ignored when deciding what changed (#415 delta review L1)|packages/mindstone-gateway/src/index.ts|(Object.hasOwn(TEAMS_FIELD_GROUPS, field) ? TEAMS_FIELD_GROUPS[field]! : [field])|[field]
+the id refs writable from the admin API (#415 delta review L3)|packages/mindstone-gateway/src/connectors/teams.ts|"openIdMetadataUrl", "appIdEnv", "appIdFile", "tenantIdEnv", "tenantIdFile"]|"openIdMetadataUrl"]
+Test keeps its token for the connector (#415 delta review L4)|packages/mindstone-gateway/src/connectors/teams.ts|      await requestBotToken(ctx, settings, undefined);|      await requestBotToken(ctx, settings, botTokenKey(settings));
 host-only fields written from the admin API (#415 review)|packages/mindstone-gateway/src/index.ts|        if (hostOnly.length > 0) {|        if (hostOnly.length > 99) {
 any tokenUrl accepted (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  return ok ? undefined : "tokenUrl must be|  return ok {PIPE}{PIPE} true ? undefined : "tokenUrl must be
 a loopback stand-in without the stub flag (#415 review)|packages/mindstone-gateway/src/connectors/teams.ts|  return process.env[TEAMS_STUB_ENV] === "1";|  return true;

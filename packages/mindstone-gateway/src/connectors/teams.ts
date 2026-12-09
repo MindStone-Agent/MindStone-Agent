@@ -181,11 +181,10 @@ function isAllowedOpenIdMetadataUrl(value: string): boolean {
 }
 
 /**
- * The Microsoft Entra token hosts a tokenUrl may name: the commercial cloud and the US Government cloud
- * (sovereign). The connector's scope, issuer and signing-key host are the commercial cloud's, so only the
- * commercial cloud works today; GCC High and DoD are not supported yet (TEAMS_SETUP.md).
+ * The Microsoft Entra token host a tokenUrl may name: the commercial cloud's. The connector's scope, issuer and
+ * signing-key host are the commercial cloud's too; GCC High and DoD are not supported yet (TEAMS_SETUP.md).
  */
-export const ENTRA_TOKEN_HOSTS = ["login.microsoftonline.com", "login.microsoftonline.us"] as const;
+export const ENTRA_TOKEN_HOSTS = ["login.microsoftonline.com"] as const;
 
 /**
  * Why a tokenUrl can't be used, or undefined. The connector sends the client secret there, so it must be the
@@ -339,10 +338,17 @@ export function teamsChannelConfigIssues(section: unknown): string[] {
 
 /**
  * Settings of `channels.teams` an admin write may not change (#415 review): which env var or file the client
- * secret is read from, and whose signing keys are trusted, are set on the gateway host. The one exception is
+ * secret and the ids are read from, and whose signing keys are trusted, are set on the gateway host. The one exception is
  * pointing tokenFile at the secret POST /admin/secrets/teams-app.secret stores. Removing one is allowed.
  */
-export const TEAMS_HOST_ONLY_FIELDS = ["tokenEnv", "tokenFile", "openIdMetadataUrl"] as const;
+export const TEAMS_HOST_ONLY_FIELDS = ["tokenEnv", "tokenFile", "openIdMetadataUrl", "appIdEnv", "appIdFile", "tenantIdEnv", "tenantIdFile"] as const;
+
+/** A problem's field and the settings that can supply it (an id or the secret can be set more than one way). */
+export const TEAMS_FIELD_GROUPS: Readonly<Record<string, readonly string[]>> = {
+  appId: ["appId", "appIdEnv", "appIdFile"],
+  tenantId: ["tenantId", "tenantIdEnv", "tenantIdFile"],
+  tokenFile: ["tokenFile", "tokenEnv"],
+};
 export const TEAMS_STORED_SECRET_FILE = "secrets/teams-app.secret";
 
 /** The host-only fields an admin write would set to something new: field names only. */

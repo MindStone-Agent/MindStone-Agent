@@ -117,7 +117,8 @@ fails({ tokenFile: undefined }, "no client secret at all");
 fails({ openIdMetadataUrl: "https://keys.example/meta" }, "signing keys from another host");
 const T = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 assert.deepEqual(check({ ...ok, tokenUrl: `https://login.microsoftonline.com/${T}/oauth2/v2.0/token` }), [], "the tenant Entra token endpoint");
-assert.deepEqual(check({ ...ok, tokenUrl: `https://login.microsoftonline.us/${T}/oauth2/v2.0/token` }), [], "the US Government Entra token endpoint");
+// GCC High and DoD are not supported yet: their Entra token host is not accepted either.
+fails({ tokenUrl: `https://login.microsoftonline.us/${T}/oauth2/v2.0/token` }, "the US Government Entra token endpoint");
 for (const url of [`https://login.microsoftonline.com.example/${T}/oauth2/v2.0/token`, `https://login.microsoftonline.com/bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee/oauth2/v2.0/token`, `https://login.microsoftonline.com:8443/${T}/oauth2/v2.0/token`,
   `https://login.microsoftonline.com/${T}/oauth2/v2.0/token?x=1`, `http://login.microsoftonline.com/${T}/oauth2/v2.0/token`, `https://example.com/${T}/oauth2/v2.0/token`, "https://169.254.169.254/latest", 42]) {
   fails({ tokenUrl: url }, `tokenUrl ${url}`);
@@ -136,6 +137,8 @@ assert.deepEqual(hostOnly({}, { tokenFile: "secrets/teams-app.secret" }), []);
 assert.deepEqual(hostOnly({}, { tokenFile: "secrets/other.secret", tokenEnv: "X", openIdMetadataUrl: "https://login.botframework.com/v1/.well-known/openidconfiguration" }), ["tokenEnv", "tokenFile", "openIdMetadataUrl"]);
 assert.deepEqual(hostOnly({ tokenEnv: "X" }, { tokenEnv: "X" }), [], "unchanged");
 assert.deepEqual(hostOnly({ tokenEnv: "X" }, { tokenEnv: null }), [], "removed");
+assert.deepEqual(hostOnly({}, { appIdFile: "/etc/hosts", tenantIdEnv: "HOME" }), ["appIdFile", "tenantIdEnv"], "the id refs");
+assert.deepEqual(hostOnly({ appIdEnv: "A" }, { appIdEnv: null, appIdFile: null, tenantIdEnv: null, tenantIdFile: null }), [], "the card clears the id refs");
 console.log("U1 ok");
 ' || fail U1 "write check"
 
@@ -243,6 +246,19 @@ body_check 'Array.isArray(b.warnings) && b.warnings.some((w) => /toolSenders/.te
 # The same problem in a field the write changes is refused.
 expect "$(call PATCH /admin/config/channels '{"teams":{"toolSenders":["still-not-an-id"]}}')" 422 G3
 node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.channels.teams.toolSenders; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+# A field and the settings that supply it count as one: with the secret set on the host (tokenEnv) and no tokenFile,
+# removing tokenEnv while Teams is on leaves no secret, and is refused naming it.
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.channels.teams.tokenFile; c.channels.teams.tokenEnv="TEAMS_ADMIN_HOST_SECRET"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+expect "$(call PATCH /admin/config/channels '{"teams":{"tokenEnv":null}}')" 422 G3
+body_check 'b.errors.some((e) => e.path === "channels.teams.tokenFile")' G3 "removing the host secret ref isn't refused as a missing secret"
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.channels.teams.tokenEnv; c.channels.teams.tokenFile="secrets/teams-app.secret"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+# A stored tokenUrl that isn't allowed doesn't block a save that leaves it alone (here, an unrelated change); only a
+# save that changes it is refused for it.
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.channels.teams.tokenUrl="https://other.example/t"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+expect "$(call PATCH /admin/config/channels "${wider}")" 200 G3
+expect "$(call PATCH /admin/config/channels '{"teams":{"tokenUrl":"https://other.example/u"}}')" 422 G3
+expect "$(call PATCH /admin/config/channels "${narrower}")" 200 G3
+host_stub_urls
 
 # --- G4. The test route ---
 expect "$(call POST /admin/connectors/teams/test '{"x":1}')" 400 G4
@@ -292,11 +308,15 @@ console.log(JSON.stringify({ target: process.env.TARGET, activity, jwt: jwt ? JS
   | curl -s -X POST "${STUB_URL}/_test/send" -H 'content-type: application/json' --data @-
 }
 export TARGET="${BASE}/api/messages"
+# Test never leaves its token for the connector: after the tests above, the reply below asks for its own token.
+before_reply="$(curl -s "${STUB_URL}/_test/stats" | node -e 'process.stdin.on("data",(d)=>console.log(JSON.parse(d).tokenRequests))')"
 send "${OWNER_AAD}" "hello from the owner" | grep -q '"status":200' || fail G5 "the allowed sender's activity was not accepted"
 send "${OTHER_AAD}" "hello from someone else" | grep -q '"status":200' || fail G5 "the other sender's activity was not acknowledged"
 send "${OWNER_AAD}" "no token" '{"omit":true}' | grep -q '"status":401' || fail G5 "a request with no token was not refused"
 for _ in $(seq 1 60); do curl -s "${STUB_URL}/_test/sent" | grep -q "conv-0f0f0f0f" && break; sleep 0.25; done
 curl -s "${STUB_URL}/_test/sent" | grep -q "conv-0f0f0f0f" || fail G5 "the allowed sender got no reply"
+after_reply="$(curl -s "${STUB_URL}/_test/stats" | node -e 'process.stdin.on("data",(d)=>console.log(JSON.parse(d).tokenRequests))')"
+[[ "$((after_reply - before_reply))" == 1 ]] || fail G5 "the reply asked for $((after_reply - before_reply)) tokens (Test's token was kept for the connector)"
 curl -s "${STUB_URL}/_test/sent" | grep -q "conv-9e9e9e9e" && fail G5 "the other sender got a reply"
 sleep 1.2 # rejected counts are written at most once a second
 expect "$(call GET /admin/status)" 200 G5
