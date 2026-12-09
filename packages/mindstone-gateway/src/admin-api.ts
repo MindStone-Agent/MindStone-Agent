@@ -16,6 +16,7 @@ import {
   resolveMemoryEmbeddingProviderConfig,
   getMindStoneSystemStatus,
   readAgentDescription,
+  agentDescriptionProblem,
   resolveGatewayAuthRequirement,
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
@@ -649,6 +650,28 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
 }
 
 /** Dotted paths whose values differ between two values (leaf level). */
+/**
+ * The agent descriptions a change to the agents section sets that break the rule (#452), one error per
+ * agent, named by path. The safe-settings check alone only decides the permission, so with advanced
+ * settings on it let any description through, and the Console then showed it as an error the Admin
+ * hadn't made. Only a description the change sets or alters is checked: one already in a hand-edited
+ * config.json doesn't block other changes (`mindstone doctor` warns about it), and removing one is free.
+ */
+export function agentDescriptionErrors(before: unknown, after: unknown): Array<{ path: string; error: string }> {
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  if (!isObject(after)) return [];
+  const errors: Array<{ path: string; error: string }> = [];
+  for (const [id, agent] of Object.entries(after)) {
+    if (!isObject(agent) || !Object.hasOwn(agent, "description")) continue;
+    const previous = isObject(before) && isObject(before[id]) ? before[id].description : undefined;
+    if (JSON.stringify(previous) === JSON.stringify(agent.description)) continue;
+    const problem = agentDescriptionProblem(agent.description);
+    if (problem) errors.push({ path: `agents.${id}.description`, error: `agents.${id}.description ${problem}` });
+  }
+  return errors;
+}
+
 export function changedPaths(before: unknown, after: unknown, prefix = ""): string[] {
   const isObject = (value: unknown): value is Record<string, unknown> =>
     Boolean(value) && typeof value === "object" && !Array.isArray(value);
