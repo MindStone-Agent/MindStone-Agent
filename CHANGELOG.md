@@ -6,6 +6,10 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.4-beta] - 2026-12-09
+
+Tested with **MindStone Console 0.2.3-beta**.
+
 ### Changed
 - **Accounts are made on the Console's Users page** (mindstone-console #160). STACK_DEPLOYMENT.md §4 and the README now describe MindStone > Users first: add a person as an Admin or a User with a temporary password or a typed one (either way they choose their own at first sign-in), edit, reset a password, disable (signed out everywhere, sign-in blocked, scheduled chats held until it is enabled) or delete. The installers now set `ALLOW_ACCOUNT_DELETION=false` in `console.env` when it isn't set, so nobody deletes their own account, Admins included; the stack smoke checks it. `npm run create-user` stays as the way for scripts. There is no sign-up page, and the Console refuses its register API whatever `ALLOW_REGISTRATION` says. Needs MindStone Console 0.2.3-beta or later.
 
@@ -500,7 +504,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.1-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...HEAD
+[0.3.4-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.3-beta...v0.3.4-beta
 [0.3.1-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.0-beta...v0.3.1-beta
 [0.3.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.2.0-beta...v0.3.0-beta
 [0.2.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.1.0-beta...v0.2.0-beta
