@@ -31,7 +31,7 @@ npx tsx <<'TS'
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as core from "./packages/mindstone-core/src/index.ts";
-import { parse, postprocess, preprocess } from "micromark";
+import { micromark, parse, postprocess, preprocess } from "micromark";
 import { ruleB, ruleBCorpus } from "./scripts/persona-proposal-rule-b.mts";
 
 const failures: string[] = [];
@@ -690,24 +690,34 @@ check("residual, pinned: a code block left open by mistake before a real block s
   const text = `Run this:\n\`\`\`bash\nnpm i\n\nAnd the persona:\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
   keptAsText(text, "forgotten close");
 });
+check("D7: a proposal name mentioned inside a code line isn't a fence of its own kind; CommonMark's reading stands (N1, N1b)", () => {
+  const n1 = `Here is the persona: \`\`\`${FENCE} ${valid()}\n\`\`\`\ngrep -n '\`\`\`${FENCE}' ~/notes/*.md\n\`\`\`\n\nThat's it.`;
+  const r1 = turn(n1);
+  ok(r1.proposals.length === 1 && r1.text.startsWith(`Here is the persona:\n\n\`\`\`\ngrep -n '\`\`\`${FENCE}' ~/notes/*.md\n\`\`\`\n\nThat's it.`), `N1: ${JSON.stringify(r1.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(n1, r1.text, size, "N1", true);
+  const n1b = `Saving this: \`\`\`mindstone-memory-proposal\n${MEMORY}\n\`\`\`\ngrep -c '\`\`\`mindstone-memory-proposal' log.txt\n\`\`\`\n\nThat's it.`;
+  const r1b = turn(n1b);
+  ok(r1b.text.startsWith("Saving this:\n\n```\ngrep -c '```mindstone-memory-proposal' log.txt\n```\n\nThat's it.") && !r1b.text.includes('"notes/x.md"'), `N1b: ${JSON.stringify(r1b.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(n1b, r1b.text, size, "N1b", true);
+});
 check("D7, CommonMark wins: a closing line whose code block wraps an example of the other fence, and holds no fence of its own kind, opens that code block, as CommonMark shows it", () => {
   const text = `Here: \`\`\`${FENCE} ${valid()}\n\`\`\`\n~~~text\nUse ~~~${FENCE} for the other form.\n~~~\n\`\`\`\n\nDone.`;
   const result = turn(text);
-  ok(result.proposals.length === 1 && result.text.startsWith("Here:\n```\n~~~text\nUse ~~~") && result.text.includes("~~~\n```\n\nDone."), `stored: ${JSON.stringify(result.text)}`);
+  ok(result.proposals.length === 1 && result.text.startsWith("Here:\n\n```\n~~~text\nUse ~~~") && result.text.includes("~~~\n```\n\nDone."), `stored: ${JSON.stringify(result.text)}`);
   for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 CommonMark wins", true);
 });
 check("D7: a closing line whose code block holds a fence of its own kind is the block's close, even when that code block also holds an example of the other fence (rule (b))", () => {
   const text = `Here: \`\`\`${FENCE} ${valid()}\n\`\`\`\n\nIn short:\n~~~text\nUse ~~~${FENCE} for the other form.\n~~~\n\nNow run:\n\`\`\`bash\nnpm i\n\`\`\`\n\nDone.`;
   const result = turn(text);
-  ok(result.proposals.length === 1 && result.text.startsWith("Here:\n\nIn short:\n~~~text\nUse ~~~") && result.text.includes("Now run:\n```bash\nnpm i\n```\n\nDone."), `stored: ${JSON.stringify(result.text)}`);
+  ok(result.proposals.length === 1 && result.text.startsWith("Here:\n\n") && result.text.includes("\nIn short:\n~~~text\nUse ~~~") && result.text.includes("Now run:\n```bash\nnpm i\n```\n\nDone."), `stored: ${JSON.stringify(result.text)}`);
   for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 own kind with an example", true);
   // The reviewer's fuzz.ts found it this way: a next-line block, then prose, a real block of the other fence, and a code block.
   const found = `\`\`\`js\nconst a = 1;\n\`\`\`\nHere \`\`\`${FENCE}\n${valid()}\n\`\`\`\nDone!\nThe answer is 42.\n~~~~${FENCE} ${valid({ id: "kite" })}\n~~~~\n\`\`\`js\nconst a = 1;\n\`\`\``;
   const second = turn(found);
-  ok(!second.text.includes(FENCE) && !second.text.includes('"voice"') && second.text.includes("Here\nDone!\nThe answer is 42.\n```js"), `fuzz.ts case: ${JSON.stringify(second.text)}`);
+  ok(!second.text.includes(FENCE) && !second.text.includes('"voice"') && second.text.includes("Here\n\nDone!\nThe answer is 42.\n\n```js"), `fuzz.ts case: ${JSON.stringify(second.text)}`);
   for (const size of [1, 2, 7, 100000]) streamed(found, second.text, size, "D7 fuzz.ts case");
 });
-const D7X_STORED = "Here is the persona:\n```\nnpm run setup\n```\n\nThen restart the gateway.";
+const D7X_STORED = "Here is the persona:\n\n```\nnpm run setup\n```\n\nThen restart the gateway.";
 check("D7x1: a same-line block closed on its own line, then a bare code block: CommonMark's reading stands", () => {
   const result = proposedStreamed(`Here is the persona: \`\`\`${FENCE} ${valid()}\`\`\`\n\`\`\`\nnpm run setup\n\`\`\`\n\nThen restart the gateway.`, "D7x1", ["Then restart the gateway."]);
   ok(result.text.startsWith(D7X_STORED), `D7x1: ${JSON.stringify(result.text)}`);
@@ -757,8 +767,12 @@ check("a next-line block with empty lines before its JSON is never shown while s
 check("CRLF: a block's closing line leaves the line break whole, on both paths", () => {
   const text = `Here: \`\`\`${FENCE}\r\n${valid()}\r\n\`\`\`\r\n\r\nThanks.`;
   const result = proposedStreamed(text, "CRLF close", ["Here:", "Thanks."]);
-  // The text before the block keeps a line of its own ("\n", as for every block); the reply's own CRLFs stay whole.
-  ok(result.text.startsWith("Here:\r\n\r\nThanks."), `CRLF close: a line break lost its CR: ${JSON.stringify(result.text)}`);
+  // The block leaves a paragraph break in the reply's own line ending; the reply's own CRLFs stay whole.
+  ok(result.text.startsWith("Here:\r\n\r\n\r\nThanks.") && !/(?<!\r)\n/.test(result.text.slice(0, result.text.indexOf("Thanks."))), `CRLF close: a line break lost its CR: ${JSON.stringify(result.text)}`);
+  // A same-line block with words after it on a CRLF reply's first line: the stream waits for the line's own break.
+  const first = `Here \`\`\`${FENCE} ${valid()} thanks\r\nMore words.\r\nDone.`;
+  const firstResult = proposedStreamed(first, "CRLF first line", ["Here", "thanks", "Done."]);
+  ok(firstResult.text.startsWith("Here\r\n\r\nthanks\r\nMore words."), `CRLF first line: ${JSON.stringify(firstResult.text)}`);
 });
 check("a long ````-fenced example with a proposal deep inside streams as code (the stream keeps the fence's opening lines)", () => {
   const filler = Array.from({ length: 80 }, (_, index) => `Line ${index} of the example.`).join("\n");
@@ -775,6 +789,7 @@ function ruleBHolds(reply: string, label: string): void {
   for (let at = 0; at < reply.length; at += 7) filter.push(reply.slice(at, at + 7));
   filter.segmentBreak();
   filter.finish(stored);
+  ok(!filter.diverged && filter.shown === stored, `${label}: streamed: what was shown isn't the stored reply`);
   const streamedCheck = ruleB(reply, filter.shown, split.spans);
   ok(streamedCheck.ok, `${label}: streamed: ${streamedCheck.ok ? "" : streamedCheck.why}`);
 }
@@ -814,7 +829,8 @@ check("D7: a bare fence that opens a block of its own (D3, its kind on its next 
 check("a block on a list item's line, then another item: each line keeps its line break (the cut ends at the block's line)", () => {
   const text = `1.\t\`\`\`${FENCE} ${valid({ id: "kite" })}\n-\t\`\`\`mindstone-memory-proposal\n\t{"path":"a.md","content":"b"}\n\t\`\`\`\n\nDone.`;
   const result = turn(text);
-  ok(/^1\.\n-/.test(result.text) && !result.text.includes("mindstone-") && result.text.includes("Done."), `stored: ${JSON.stringify(result.text)}`);
+  // In a list the break is a hard line break (two spaces): the list stays tight.
+  ok(/^1\. {2}\n- {2}\n/.test(result.text) && !result.text.includes("mindstone-") && result.text.includes("Done."), `stored: ${JSON.stringify(result.text)}`);
   for (const size of [1, 7, 100000]) streamed(text, result.text, size, "item lines");
 });
 check("a block on a list item's line that later lines change: the stream never settles on that line, and ends as stored", () => {
@@ -826,6 +842,11 @@ check("a block on a list item's line that later lines change: the stream never s
   const itemResult = turn(item);
   ok(itemResult.text.startsWith("Here they are:\n1.") && itemResult.text.includes("Done.") && !itemResult.text.includes(FENCE), `stored: ${JSON.stringify(itemResult.text)}`);
   for (const size of [1, 2, 3, 7, 100000]) streamed(item, itemResult.text, size, "settle on a list item's block line");
+  // Found by a targeted generator: same-line blocks on list items and setext underlines around them.
+  const setext = `\tindented\n===\n- \`\`\`${FENCE} ${valid({ id: "owl" })}\n\tTitle \`\`\`${FENCE} ${valid()}\n===\n\`\`\`${FENCE} ${valid({ id: "kite" })}\n2.\tnext`;
+  const setextResult = turn(setext);
+  // (The tabbed "Title" lines are indented code: examples, shown as written.)
+  for (const size of [1, 2, 7, 100000]) streamed(setext, setextResult.text, size, "settle around setext underlines", true);
 });
 check("lone carriage returns: a block whose JSON ends before a later fence ends there (D6), and the text between stays", () => {
   const text = `\`\`\`${FENCE}\r${valid({ id: "kite" })}\n\n\r\rSee the guide.\r\`\`\`${FENCE}\r${valid()}\r\`\`\`\rThanks.`;
@@ -836,7 +857,7 @@ check("lone carriage returns: a block whose JSON ends before a later fence ends 
 check("D7: after a line that already closed the block, a fence-only line is CommonMark's, even when its code block holds another fence", () => {
   const text = `Here: \`\`\`${FENCE} ${valid()}\`\`\`\n\`\`\`\n\nNow run:\n\`\`\`bash\nnpm i\n\`\`\`\n\nDone.`;
   const result = turn(text);
-  ok(result.proposals.length === 1 && result.text.startsWith("Here:\n```\n\nNow run:\n```bash"), `stored: ${JSON.stringify(result.text)}`);
+  ok(result.proposals.length === 1 && result.text.startsWith("Here:\n\n```\n\nNow run:\n```bash"), `stored: ${JSON.stringify(result.text)}`);
   for (const size of [1, 7, 100000]) streamed(text, result.text, size, "D7 already closed", true);
 });
 check("a byte-order mark line mid-reply is never a settled line (read on its own, the mark would be dropped)", () => {
@@ -949,17 +970,90 @@ check("a block held at the end of a read's first window (its JSON on the next li
   ok(core.splitProposalBlocks(text).blocks.length === 1 && result.store.pending().length === 1 && !result.text.includes("edge.md") && result.text.includes("  - n299"), `stored: ${result.store.pending().length} pending, ${JSON.stringify(result.text.slice(1_900, 2_100))}`);
   for (const size of [7, 100000]) streamed(text, result.text, size, "held at a window's end");
 });
-check("a block cut with its lines under a list item, then more of the item: streamed as stored", () => {
-  const text = `- item\n  \`\`\`mindstone-memory-proposal\n  {"path":"item.md","content":"b"}\n  \`\`\`\n  more of the item\n  and more of it\n\nDone.`;
+check("a block in a tight list item leaves a hard line break: the item's lines stay apart and the list stays tight (PM ruling)", () => {
+  const text = `- item\n  \`\`\`mindstone-memory-proposal\n  {"path":"item.md","content":"b"}\n  \`\`\`\n  more of the item\n  and more of it\n- next item\n\nDone.`;
   const result = turn(text);
-  ok(result.text.startsWith("- item\n  more of the item\n  and more of it\n\nDone."), `stored: ${JSON.stringify(result.text)}`);
-  for (const size of [1, 7, 100000]) streamed(text, result.text, size, "reused read after a whole-line cut");
+  ok(result.text.startsWith("- item  \n  more of the item\n  and more of it\n- next item\n\nDone."), `stored: ${JSON.stringify(result.text)}`);
+  const html = micromark(result.text);
+  ok(html.includes("<li>item<br />\nmore of the item") && !html.includes("<li>\n<p>"), `a tight list with the break: ${JSON.stringify(html)}`);
+  for (const size of [1, 7, 100000]) streamed(text, result.text, size, "a block in a tight list item");
+});
+check("a block between two top-level paragraphs leaves a paragraph break: two paragraphs, as with the block (PM ruling)", () => {
+  const text = `A.\n\`\`\`mindstone-memory-proposal\n{"path":"a.md","content":"b"}\n\`\`\`\nB.`;
+  const result = turn(text);
+  ok(result.text.startsWith("A.\n\nB."), `stored: ${JSON.stringify(result.text)}`);
+  ok(micromark(result.text).startsWith("<p>A.</p>\n<p>B.</p>"), `two paragraphs: ${JSON.stringify(micromark(result.text))}`);
+  for (const size of [1, 7, 100000]) streamed(text, result.text, size, "two paragraphs");
+});
+check("the paragraph break keeps what the lines around a block were: a rule stays a rule, a definition stays one, an indented line stays code (review nit 1)", () => {
+  const block = `\`\`\`mindstone-memory-proposal\n{"path":"a.md","content":"b"}\n\`\`\``;
+  for (const [label, text, want] of [
+    ["setext", `Notes\n${block}\n---\nNext part.`, "<p>Notes</p>\n<hr />\n<p>Next part.</p>"],
+    ["definition", `See [docs].\n${block}\n[docs]: https://example.com`, '<p>See <a href="https://example.com">docs</a>.</p>'],
+    ["indented code", `A.\n${block}\n    npm run x`, "<p>A.</p>\n<pre><code>npm run x\n</code></pre>"],
+    // Two lists with only a block between them become one list (loose: the empty line is between its items).
+    ["lists", `- one\n${block}\n- two`, "<ul>\n<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n</ul>"],
+  ] as const) {
+    const result = turn(text);
+    const html = micromark(result.text.replace(/\n*\(Waiting for your approval[^\n]*\)$/, ""));
+    ok(html.trim() === want, `${label}: ${JSON.stringify(result.text)} renders ${JSON.stringify(html)}`);
+    for (const size of [1, 7, 100000]) streamed(text, result.text, size, label);
+  }
 });
 check("a block that arrives after lines the stream carried over from its last read is read, never shown", () => {
   const text = `- top\n  - s0: \`\`\`mindstone-memory-proposal\n    {"path":"a.md","content":"b"}\n    \`\`\`\n  - m0\n  - m1\n  - s1: \`\`\`${FENCE} ${valid()}\n  - m2\n  - m3\n`;
   const result = turn(text);
   ok(!result.text.includes(FENCE) && !result.text.includes('"voice"') && result.text.includes("  - m3"), `stored: ${JSON.stringify(result.text)}`);
   for (const size of [1, 7, 100000]) streamed(text, result.text, size, "a block after carried-over lines");
+});
+check("a long code block or quote, then prose, then a block: the text after the block streams before the reply ends (the stream keeps settling after 2,000 unsettled characters)", () => {
+  const paras = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `${tag} paragraph ${i}: a few sentences of ordinary explanation follow here.`).join("\n\n");
+  const memory = `\`\`\`mindstone-memory-proposal\n{"path":"notes/setup.md","content":"Setup steps saved."}\n\`\`\``;
+  for (const [label, long] of [
+    ["code", `\`\`\`bash\n${Array.from({ length: 60 }, (_, i) => `echo "step ${i} of the install script"`).join("\n")}\n\`\`\``],
+    ["quote", Array.from({ length: 60 }, (_, i) => `> line ${i} of the document you pasted in`).join("\n")],
+  ] as const) {
+    const text = `Here it is:\n\n${long}\n\n${paras(60, "After")}\n\nI'll save this for later:\n\n${memory}\n\n${paras(30, "Closing")}`;
+    const result = turn(text);
+    ok(result.store.pending().length === 1 && result.text.includes("Closing paragraph 29"), `${label}: stored ${JSON.stringify(result.text.slice(-80))}`);
+    const filter = new core.ReplyStreamFilter();
+    const upTo = text.indexOf("Closing paragraph 20");
+    for (let at = 0; at < upTo; at += 7) filter.push(text.slice(at, Math.min(at + 7, upTo)));
+    ok(filter.shown.includes("Closing paragraph 18") && !filter.holding, `${label}: held after the block: ${filter.shown.length} of ${upTo} characters shown`);
+    for (let at = upTo; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+    filter.segmentBreak();
+    filter.finish(result.text);
+    ok(!filter.diverged && filter.shown === result.text, `${label}: shown isn't stored`);
+  }
+});
+check("D9: a proposal fence indented under a list item with its JSON back at the margin is a block: a card, the note, and the rest of the reply rendered normally (PM ruling)", () => {
+  const lres = `1. Here it is:\n   \`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nThanks.`;
+  const r1 = turn(lres);
+  ok(r1.proposals.length === 1 && !r1.text.includes('"voice"') && !r1.text.includes(FENCE) && r1.text.includes("(Waiting for your approval"), `L-res: ${JSON.stringify(r1.text)}`);
+  ok(micromark(r1.text).includes("<p>Thanks.</p>") && !micromark(r1.text).includes("<pre>"), `L-res renders: ${JSON.stringify(micromark(r1.text))}`);
+  for (const size of [1, 2, 7, 100000]) streamed(lres, r1.text, size, "L-res");
+  const lres2 = `1. First:\n   \`\`\`${FENCE}\n   ${valid({ id: "kite" })}\n   \`\`\`\n2. Second:\n   \`\`\`mindstone-memory-proposal\n{"path":"notes/x.md","content":"Likes short answers."}\n\`\`\`\n\nThanks.`;
+  const r2 = turn(lres2);
+  ok(r2.proposals.length === 2 && !r2.text.includes("notes/x.md") && !micromark(r2.text).includes("<pre>") && micromark(r2.text).includes('<a href="/mindstone/approvals">'), `L-res2: ${JSON.stringify(r2.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(lres2, r2.text, size, "L-res2");
+  // After an empty line the JSON is a paragraph of its own: CommonMark's reading stands.
+  const apart = `1. Here it is:\n   \`\`\`${FENCE}\n\n${valid()}\n\nThanks.`;
+  ok(!turn(apart).proposals.length, "an empty line between the fence and the JSON is still read as a block");
+  // JSON still in the list (at an outer item's indent) isn't back at the margin: CommonMark's reading stands.
+  const nested = `- a\n  - b\n    \`\`\`${FENCE}\n  ${valid()}\n    \`\`\`\n\nThanks.`;
+  ok(!turn(nested).proposals.length, "JSON at an outer item's indent was read as D9");
+});
+check("D6: a proposal fence left open, whose closing line opens the next code block, ends at its JSON; the prose, quote and code after it read as written", () => {
+  const text = `\`\`\`${FENCE}\n${valid()}\nHere is more text.\n\n> a quoted line\n\n\`\`\`\nnpm run setup\n\`\`\``;
+  const result = turn(text);
+  ok(result.proposals.length === 1 && result.text.startsWith("Here is more text.\n\n> a quoted line\n\n```\nnpm run setup\n```"), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D6 closing line opens the next code block", true);
+});
+check("a block cut with its lines at the end of what has arrived: the line break after it isn't shown again when the next line comes", () => {
+  const text = `Here \`\`\`json ${FENCE} ${valid({ id: "kite" })}\`\`\` thanks\n\n\`\`\`${FENCE}\n${valid({ id: "owl" })}\n\n\`\`\`\n${FENCE}\n${valid()}\n\`\`\`\n\`\`\`bash\nnpm i\n\`\`\``;
+  const result = turn(text);
+  // (The kind line after the closed fence is a paragraph to CommonMark, shown as written, as on main.)
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "the line break after a cut", true);
 });
 check("a reply with no proposal fence name is returned as written, unparsed (the common case)", () => {
   const text = `${">".repeat(100_000)} x`;

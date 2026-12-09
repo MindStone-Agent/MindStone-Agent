@@ -233,6 +233,8 @@ require("http").createServer((req, res) => {
     if (flag("plain")) { await say("  One plain answer, no tools.  ", 4, 25); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     // A proposal block written slowly: the gateway holds it back for well over a second (#416).
     if (flag("slow-block")) { await say("Here it is:\n\n```mindstone-memory-proposal\n{\"path\":\"held.md\",\"content\":\"" + "HELD-BODY ".repeat(30) + "\"}\n```\n\nDone.", 6, 30); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
+    // Two blocks, each stopped mid-way for 1.5 s, with text between: two holds, so two statuses (#416).
+    if (flag("two-holds")) { await say("First:\n\n```mindstone-memory-proposal\n{\"path\":\"one.md\",", 8, 10); await sleep(1500); await say("\"content\":\"ONE-BODY\"}\n```\n\nThen the second:\n\n```mindstone-memory-proposal\n{\"path\":\"two.md\",", 32, 10); await sleep(1500); await say("\"content\":\"TWO-BODY\"}\n```\n\nDone.", 64, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     // A proposal block the model stops writing for two seconds mid-way: the hold is said while nothing arrives (#416).
     if (flag("silent-block")) { await say("Here it is:\n\n```mindstone-memory-proposal\n{\"path\":\"held.md\",", 8, 10); await sleep(2000); await say("\"content\":\"SILENT-BODY\"}\n```\n\nDone.", 64, 5); res.write(chunk({}, "stop")); res.end("data: [DONE]\n\n"); return; }
     // A call of a tool that is no tool of the turn, under a name with characters no tool name has.
@@ -318,6 +320,7 @@ check tool '
 if (r.notes.length !== 1 || r.notes[0].text !== "Calling read\n") bad.push("the tool in use was not named once beside the reply: " + JSON.stringify(r.notes));
 else if (!r.notes[0].after.includes("Let me read the note first.") || r.notes[0].after.includes("The note says")) bad.push("the tool was named at the wrong point of the reply: after " + JSON.stringify(r.notes[0].after));
 if (r.text.includes("Calling read")) bad.push("the line about the tool is in the reply text");
+if (r.statuses.length) bad.push("a reply with nothing held got a status: " + JSON.stringify(r.statuses));
 ' || fail "the tool in use is named beside the reply"
 
 # What was shown is what is stored.
@@ -343,6 +346,7 @@ stream plain conv-stream-2 "Say something plain."
 check plain '
 if (r.text !== "One plain answer, no tools.") bad.push("the plain reply is " + JSON.stringify(r.text));
 if (r.notes.length) bad.push("a turn that called no tool named one: " + JSON.stringify(r.notes));
+if (r.statuses.length) bad.push("a reply with nothing held got a status: " + JSON.stringify(r.statuses));
 if (r.chunks.length < 4) bad.push("only " + r.chunks.length + " chunks");
 if (!r.done || r.finish !== "stop") bad.push("no stop chunk and [DONE]");
 ' || fail "a plain streamed turn"
@@ -391,6 +395,15 @@ else if (!last || last.at - r.statuses[0].at < 600) bad.push("the status came wi
 if (r.text.includes("SILENT-BODY") || !r.text.includes("Done.")) bad.push("the reply is " + JSON.stringify(r.text));
 ' || fail "a hold is said while the model writes nothing (a timer, not the next delta)"
 rm "${STUB_FLAGS}/silent-block"
+# Two holds of over a second, with text that streams between them: one status for each (once per hold).
+touch "${STUB_FLAGS}/two-holds"
+stream twoholds conv-stream-twoholds "Save two things, slowly."
+check twoholds '
+if (r.statuses.length !== 2 || r.statuses.some((status) => status.status !== "reply_held")) bad.push("not one status per hold: " + JSON.stringify(r.statuses));
+else if (r.statuses[0].after !== "First:" || !r.statuses[1].after.includes("Then the second:")) bad.push("the statuses came at the wrong places: " + JSON.stringify(r.statuses));
+if (r.text.includes("ONE-BODY") || r.text.includes("TWO-BODY") || !r.text.includes("Done.")) bad.push("the reply is " + JSON.stringify(r.text));
+' || fail "each hold of over a second is said once (two holds, two statuses)"
+rm "${STUB_FLAGS}/two-holds"
 
 # A call of a tool the turn does not have, under a name no tool could have: the line carries the name
 # cut down to a tool name's characters, then says the call returned an error; neither is in the reply.

@@ -63,6 +63,8 @@ const COUNT_TEMPLATES = [extraPersonaBlocksNote, extraSkillBlocksNote, extraNetw
   const [before, after] = note(0).split("0") as [string, string];
   return { start: before, pattern: new RegExp(`^${escapeRegExp(before)}\\d+${escapeRegExp(after)}$`) };
 });
+/** The patterns built at load time, for `smoke:persona-proposal-perf`'s timing of every pattern on the streaming path. */
+export const GATEWAY_NOTE_PATTERNS: readonly RegExp[] = COUNT_TEMPLATES.map((template) => template.pattern);
 
 /**
  * The start of data classification's route note (#324): "(This conversation holds <Level> data, which

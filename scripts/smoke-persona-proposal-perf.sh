@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Proposal block classification cost (#416 review: a denial-of-service fix). Every budget is a ratio against
-# the code before #416 (origin/main c48b77ed, extracted from git and run in the same process, case by case,
-# so a loaded machine slows both alike), or a fixed bound in milliseconds where the old code did no parsing.
-#   - the review's cases, streamed in 7-character pushes: within 2x of c48b77ed's time
-#   - the reviewer's seven shapes (nested sub-list proposals, deep quotes and brackets with blocks after,
-#     100,000 `>` with no proposal, a 300-deep nested list): no push over 5 ms, no read of the stored reply
-#     over 50 ms, and a streamed total within 2x of c48b77ed's
-#   - 2,000-line worst cases and a seeded generator of adversarial nestings (quotes, lists, brackets,
-#     indents and fences, with proposal blocks among them): the same bounds
-# The fixed bounds are multiplied by this machine's speed against the reference machine (a timed parse),
-# capped at 2, so a slow machine gets a little more time and a regression can't hide behind the scale.
-# Units only, on the sources (npx tsx); no gateway, no model.
+# Proposal block classification cost (#416 review: a denial-of-service fix; PM rulings, round 6). CPU time
+# (process.threadCpuUsage), so a loaded machine doesn't count; every bound is set from the design's worst case.
+#   - The review's cases, streamed in 7-character pushes: the stream's total within 2x of the code before #416
+#     (origin/main c48b77ed, extracted from git and run in the same process).
+#   - The reviewer's shapes (nested sub-list proposals, deep quotes and brackets with blocks after, `> > >`
+#     quotes 30 and 32 deep, 100,000 `>` with no proposal, a 300-deep list, three 6 K sub-lists of blocks),
+#     2,000-line cases and a seeded generator of adversarial nestings: no push over 15 ms and no stored read
+#     over 150 ms of CPU (the confirmed worst cases are about 12 ms and 120 ms), each times this machine's
+#     speed against the reference machine (a timed parse, capped at 2).
+#   - Scaling: doubling the input at most 2.5 times the stored read's CPU, the slowest push, and the
+#     characters the stream parses, so a regression to superlinear fails by name while still under the bound.
+#   - Every regular expression on the streaming path, found in the source, on adversarial input
+#     (scripts/persona-proposal-regex-cost.mts): under 5 ms at 16 K characters, and linear.
+#   - The characters parsed over a whole reply, stored and streamed, up to 1 MB of the dense shape: a small
+#     multiple of its length, and linear.
+# PERF_ONLY=<regex> runs only the checks whose names match. Units only, on the sources (npx tsx); no gateway, no model.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -33,6 +37,7 @@ if (!base?.ReplyStreamFilter) throw new Error(`${process.env.PERF_BASE_REF}'s co
 
 const failures: string[] = [];
 function check(name: string, test: () => void): void {
+  if (process.env.PERF_ONLY && !new RegExp(process.env.PERF_ONLY).test(name)) return;
   try {
     test();
     console.log(`PASS ${name}`);
@@ -54,8 +59,13 @@ function calibration(): number {
   return times.sort((a, b) => a - b)[3]!;
 }
 const scale = Math.min(2, Math.max(1, calibration() / 71));
-const PUSH_MS = 5 * scale;
-const READ_MS = 50 * scale;
+// PM ruling: a push 15 ms of CPU, a stored read 150 ms (the confirmed worst cases, 12 ms and about 120 ms, with headroom).
+const PUSH_MS = 15 * scale;
+const READ_MS = 150 * scale;
+const cpu = () => {
+  const usage = process.threadCpuUsage();
+  return (usage.user + usage.system) / 1000;
+};
 console.log(`machine scale ${scale.toFixed(2)} (fixed bounds: a push ${PUSH_MS.toFixed(1)} ms, a read ${READ_MS.toFixed(1)} ms); compared against ${process.env.PERF_BASE_REF}`);
 
 type Core = typeof core;
@@ -65,23 +75,23 @@ function stream(lib: Core, text: string): { total: number; slowest: number } {
   for (let run = 0; run < 3; run += 1) {
     const filter = new lib.ReplyStreamFilter();
     let slowest = 0;
-    const start = performance.now();
+    const start = cpu();
     for (let at = 0; at < text.length; at += 7) {
-      const pushed = performance.now();
+      const pushed = cpu();
       filter.push(text.slice(at, at + 7));
-      slowest = Math.max(slowest, performance.now() - pushed);
+      slowest = Math.max(slowest, cpu() - pushed);
     }
     filter.segmentBreak();
-    best = { total: Math.min(best.total, performance.now() - start), slowest: Math.min(best.slowest, slowest) };
+    best = { total: Math.min(best.total, cpu() - start), slowest: Math.min(best.slowest, slowest) };
   }
   return best;
 }
 function read(lib: Core, text: string): number {
   let best = Infinity;
   for (let run = 0; run < 2; run += 1) {
-    const start = performance.now();
+    const start = cpu();
     lib.extractActionProposals(text);
-    best = Math.min(best, performance.now() - start);
+    best = Math.min(best, cpu() - start);
   }
   return best;
 }
@@ -134,6 +144,17 @@ bounded("6,000 [ in a list item then 4 blocks", `- t\n  ${"[".repeat(6000)}\n${s
 for (const count of [25_000, 50_000, 100_000]) bounded(`${count.toLocaleString("en-US")} > with no proposal, read once`, `${">".repeat(count)} x`, { streamed: false });
 bounded("16 blocks in a sub-list, then 3,000 sub-bullets, read once", `- top\n${subBlocks(16)}\n${Array.from({ length: 3000 }, (_, index) => `  - sub ${index} words words`).join("\n")}`, { streamed: false });
 bounded("a 300-deep nested list with no proposal, read once", Array.from({ length: 300 }, (_, index) => `${" ".repeat(index * 2)}- x`).join("\n"), { streamed: false });
+// The deep-nesting guard itself (#421 review of 3dfbc77a, S1-1): `> > >` quotes, which the old guard took 2^depth on.
+bounded("a 30-deep quote written with spaces (> > > ...), no proposal, streamed", `Quote:\n\n${"> ".repeat(30)}deep\n\nThanks.`);
+bounded("a 32-deep quote written with spaces (> > > ...), no proposal, streamed", `Quote:\n\n${"> ".repeat(32)}deep\n\nThanks.`);
+bounded("50 lines of a 32-deep quote written with spaces, then a block, read", `${Array.from({ length: 50 }, () => `${"> ".repeat(32)}x`).join("\n")}\n\n${B}mindstone-memory-proposal\n${MEMORY}\n${B}`, { streamed: false });
+// The reviewer's slowest ordinary-shaped read (h/budget.mts): three sections, each a 6 K sub-list with 4 blocks.
+const sections = (size: number) => Array.from({ length: 3 }, (_, section) => {
+  let part = `- Section ${section}\n${subBlocks(4)}`;
+  for (let item = 0; part.length < size; item += 1) part += `\n  - item ${item} of section ${section} with a few words`;
+  return `${part}\nParagraph after section ${section}.\n`;
+}).join("\n");
+bounded("three 6 K sub-lists with 4 blocks each, read", sections(6_000), { streamed: false });
 
 // 2,000-line worst cases.
 bounded("2,000 lines: a list", Array.from({ length: 2000 }, (_, index) => `- item ${index} with a few words`).join("\n"));
@@ -155,6 +176,7 @@ const random = () => {
 const between = (low: number, high: number) => low + Math.floor(random() * (high - low));
 const nestings = [
   () => `${">".repeat(between(10, 4000))} deep`,
+  () => `${"> ".repeat(between(10, 33))}deep`,
   () => Array.from({ length: between(20, 400) }, (_, index) => `${" ".repeat(index * 2)}- x`).join("\n"),
   () => `${"[".repeat(between(100, 3000))}x${"]".repeat(between(0, 50))}`,
   () => Array.from({ length: between(10, 300) }, (_, index) => `${">".repeat(1 + (index % 40))} q`).join("\n"),
@@ -189,6 +211,130 @@ check("adversarial nestings: 40 seeded replies, no push over the bound, no read 
   }
   // Both, so a slow read isn't hidden behind a slow push.
   if (worstPush || worstRead) throw new Error([worstPush, worstRead].filter(Boolean).join("; "));
+});
+
+// Scaling (PM ruling): doubling the input at most 2.5 times the work. Retried once, so one slow sample
+// isn't a failure; a superlinear cost fails both times.
+const blocks: any = await import("./packages/mindstone-core/src/channels/proposal-blocks.ts");
+function scaling(name: string, make: (size: number) => string, size: number, options: { streamed?: boolean } = {}): void {
+  check(`scaling: ${name}, ${size.toLocaleString("en-US")} then ${(2 * size).toLocaleString("en-US")} characters`, () => {
+    const sample = () => {
+      const small = make(size);
+      const large = make(2 * size);
+      const counted = () => blocks.PARSE_COUNT?.characters ?? 0;
+      const parsed = (text: string) => {
+        const before = counted();
+        const filter = new core.ReplyStreamFilter();
+        for (let at = 0; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+        return counted() - before;
+      };
+      const out = { read: [read(core, small), read(core, large)], push: [0, 0], parsed: [0, 0] };
+      if (options.streamed !== false) {
+        out.push = [stream(core, small).slowest, stream(core, large).slowest];
+        out.parsed = [parsed(small), parsed(large)];
+      }
+      return out;
+    };
+    // Below a floor the ratio is noise: a garbage collection inside one push costs a few milliseconds whatever
+    // the input, so the slowest push is compared only from a third of its bound.
+    const ratio = (pair: number[], floor: number) => (pair[1]! < floor ? 0 : pair[1]! / Math.max(pair[0]!, floor / 4));
+    const worst = (out: ReturnType<typeof sample>) => Math.max(ratio(out.read, 2), ratio(out.push, PUSH_MS / 3), ratio(out.parsed, 4_000));
+    let out = sample();
+    if (worst(out) > 2.5) out = sample();
+    console.log(`  ${name}: read ${ms(out.read[0]!)} -> ${ms(out.read[1]!)}, slowest push ${ms(out.push[0]!)} -> ${ms(out.push[1]!)}, characters parsed streaming ${out.parsed[0]} -> ${out.parsed[1]}`);
+    if (worst(out) > 2.5) throw new Error(`doubling the input took ${worst(out).toFixed(2)} times the work`);
+  });
+}
+scaling("a > > > quote line, deeper, then a block", (size) => `${"> ".repeat(Math.round(size / 2))}deep\n\n${B}mindstone-memory-proposal\n${MEMORY}\n${B}\n\nThanks.`, 24);
+scaling("lines with a same-line mention", (size) => mentionLines(Math.round(size / 55)).join("\n"), 6_000);
+scaling("plain lines", (size) => plainLines(Math.round(size / 50)).join("\n"), 6_000);
+scaling("a list", (size) => Array.from({ length: Math.round(size / 30) }, (_, index) => `- item ${index} with a few words`).join("\n"), 6_000);
+scaling("a list of next-line blocks", (size) => Array.from({ length: Math.round(size / 25) }, (_, index) => (index % 10 === 0 ? `- Save ${index}: ${B}mindstone-memory-proposal\n  {"path":"a${index}.md","content":"b"}\n  ${B}` : `- item ${index}`)).join("\n"), 6_000);
+scaling("4 blocks in sub-bullets, then sub-bullets", (size) => `- top\n${subBlocks(4)}\n${Array.from({ length: Math.round(size / 9) }, (_, index) => `  - m${index}`).join("\n")}\n`, 6_000);
+scaling("sub-lists of blocks in sections", (size) => sections(size / 3), 6_000, { streamed: false });
+
+// Every pattern on the streaming path (PM ruling): found in the source, timed on adversarial input.
+const { streamingPatterns, measure } = await import("./scripts/persona-proposal-regex-cost.mts");
+const found = await streamingPatterns(process.cwd());
+check(`every pattern on the streaming path is found and registered (${found.patterns.length} found)`, () => {
+  if (found.unregistered.length) throw new Error(`patterns built at load time that no list registers: ${found.unregistered.join(", ")}`);
+  if (found.patterns.length < 40) throw new Error(`only ${found.patterns.length} patterns found: the source walk missed some`);
+});
+for (const pattern of found.patterns) {
+  check(`pattern ${pattern.file}:${pattern.line} ${pattern.name}: linear on adversarial input, under ${ms(5 * scale)} at 16 K`, () => {
+    let result = measure(pattern.re, 8_000);
+    if (!result.exponential && (result.slowest.large > 5 * scale || result.ratio.value > 2.5)) result = measure(pattern.re, 8_000);
+    if (result.exponential) throw new Error(`exponential: ${result.exponential}`);
+    if (result.slowest.large > 5 * scale) throw new Error(`${result.slowest.input}: ${ms(result.slowest.small)} at 8 K, ${ms(result.slowest.large)} at 16 K`);
+    if (result.ratio.value > 2.5) throw new Error(`${result.ratio.input}: doubling the input took ${result.ratio.value.toFixed(2)} times as long`);
+  });
+}
+
+// The characters parsed over a whole reply (PM ruling): stored and streamed, up to 1 MB of the dense shape that
+// drove the fail-safe figures (the long fuzz's generator). A small multiple of its length, and linear.
+let denseSeed = 416;
+const denseRandom = () => {
+  denseSeed |= 0;
+  denseSeed = (denseSeed + 0x6d2b79f5) | 0;
+  let value = Math.imul(denseSeed ^ (denseSeed >>> 15), 1 | denseSeed);
+  value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+  return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+};
+const pickDense = <T,>(items: T[]) => items[Math.floor(denseRandom() * items.length)]!;
+const words = () => Array.from({ length: 3 + Math.floor(denseRandom() * 14) }, () => pickDense(["the", "plan", "works", "and", "then", "we", "save", "a", "note", "for", "you", "later", "[link](x)", "`code`", "*em*"])).join(" ");
+const prose = () => Array.from({ length: 1 + Math.floor(denseRandom() * 6) }, () => `${words().replace(/^./, (char) => char.toUpperCase())}.`).join(pickDense([" ", "\n"]));
+const densePieces: Array<() => string> = [
+  prose, prose, prose, prose,
+  () => Array.from({ length: 2 + Math.floor(denseRandom() * 30) }, (_, index) => `- item ${index} ${words()}`).join("\n"),
+  () => Array.from({ length: 2 + Math.floor(denseRandom() * 40) }, () => `> ${words()}`).join("\n"),
+  () => `${B}ts\n${Array.from({ length: 2 + Math.floor(denseRandom() * 60) }, (_, index) => `const x${index} = ${index};`).join("\n")}\n${B}`,
+  () => `Here: ${B}mindstone-persona-proposal ${PERSONA}`,
+  () => `Here: ${B}mindstone-persona-proposal\n${PERSONA}\n${B}`,
+  () => `I'll save this: ${B}mindstone-memory-proposal\n${MEMORY}\n${B}`,
+  () => `${B}mindstone-memory-proposal\n${MEMORY}\n${B}`,
+  () => `${B}markdown\n${B}mindstone-persona-proposal\n${PERSONA}\n${B}\n${B}`,
+  () => `- save: ${B}mindstone-memory-proposal\n  ${MEMORY}\n  ${B}`,
+  () => `Title ${words()}\n===`,
+  () => `Now run:\n${B}bash\nnpm i\n${B}`,
+];
+// One seeded reply; a size is its prefix (for the bound), or its first 3 K repeated (uniform, for doubling).
+let denseReply = "";
+while (denseReply.length < 1_100_000) denseReply += (denseReply ? pickDense(["\n\n", "\n\n", "\n"]) : "") + pickDense(densePieces)();
+const prefix = (size: number) => denseReply.slice(0, denseReply.lastIndexOf("\n", size));
+const chunk = `${prefix(3_000)}\n\n`;
+const repeated = (size: number) => chunk.repeat(Math.max(1, Math.round(size / chunk.length)));
+const parsedBy = (work: () => void) => {
+  const before = blocks.PARSE_COUNT.characters;
+  work();
+  return blocks.PARSE_COUNT.characters - before;
+};
+check("the characters parsed over a whole reply are linear in its length: stored up to 1 MB, streamed up to 48 K (beyond the readable part nothing is parsed)", () => {
+  const rows: string[] = [];
+  let previous: { stored: number; streamed: number } | undefined;
+  const parse = (text: string, size: number) => ({
+    stored: parsedBy(() => core.extractActionProposals(text)),
+    streamed: size <= 48_000 ? parsedBy(() => {
+      const filter = new core.ReplyStreamFilter();
+      for (let at = 0; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+    }) : 0,
+  });
+  for (const size of [3_000, 6_000, 12_000, 24_000, 48_000, 131_072, 262_144, 524_288, 1_048_576]) {
+    // Uniform content: doubling it at most 2.5 times the parsing.
+    const uniform = repeated(size);
+    const now = parse(uniform, size);
+    if (previous && (now.stored > 2.5 * previous.stored + 2_000 || now.streamed > 2.5 * previous.streamed + 2_000)) throw new Error(`doubling the reply more than 2.5 times the parsing: ${JSON.stringify(previous)} -> ${JSON.stringify(now)} at ${uniform.length}`);
+    previous = now;
+    const text = prefix(size);
+    const stored = parsedBy(() => core.extractActionProposals(text));
+    // The stream's other per-push work is linear in the reply's length (outside this check): it is timed to 48 K.
+    const streamed = size <= 48_000 ? parsedBy(() => {
+      const filter = new core.ReplyStreamFilter();
+      for (let at = 0; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+    }) : 0;
+    rows.push(`${text.length}: stored ${stored} (${(stored / text.length).toFixed(2)}x), streamed ${size <= 48_000 ? `${streamed} (${(streamed / text.length).toFixed(2)}x)` : "-"}`);
+    if (stored > 16 * text.length || streamed > 16 * text.length) throw new Error(`more than 16 times the reply's length parsed: ${rows.at(-1)}`);
+  }
+  console.log(`  characters parsed: ${rows.join("; ")}`);
 });
 
 if (failures.length) {

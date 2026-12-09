@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
-import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners } from "./proposal-blocks.js";
+import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
 
 /** The stream's limits (#416 review), for the gateway's docs and the smokes. */
 export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
@@ -769,8 +769,23 @@ function indentWidth(text: string): number {
   return width;
 }
 
-/** A proposal fence opened on a line, with its JSON after it: the stream holds the line from it on. */
-const PARTIAL_OPENER_WITH_BODY = /^([^\n]*?)[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
+/**
+ * A proposal fence opened on a line, with its JSON after it: the stream holds the line from it on (from the
+ * spaces before it). It starts only where a run of spaces starts and reads a fence run only from its start
+ * (the lookbehinds), so it is linear on long runs of either (#416 review; `smoke:persona-proposal-perf` times every pattern here).
+ */
+const PARTIAL_OPENER_WITH_BODY = /(?<![ \t])[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
+/**
+ * Whether what follows the last fence run of a partial line may still become a proposal name: spaces, then
+ * at most a language word and the start of a name. Split into words, not one pattern: the pattern it
+ * replaces was quadratic on long runs of spaces (#416 review).
+ */
+function mayStillNameProposal(tail: string): boolean {
+  const words = trimEndOf(tail, " \t\r").split(/[ \t]+/).filter(Boolean);
+  if (words.length === 0) return true;
+  if (words.length > 2 || !/^[A-Za-z0-9_+-]{1,40}$/.test(words[0]!)) return false;
+  return words.length === 1 || /^[A-Za-z-]{1,40}$/.test(words[1]!);
+}
 
 /** Blank lines at the start of a part: the only leading whitespace a part loses (#416 review). */
 const LEADING_BLANK_LINES = /^(?:[ \t]*\r?\n)+/;
@@ -808,9 +823,22 @@ function shownOfPartialLine(partial: string): string {
   if (!/[`~]/.test(partial)) return partial;
   const withBody = PARTIAL_OPENER_WITH_BODY.exec(partial);
   // An opener just before this one is part of it ("x ```mindstone-... ```mindstone-... {").
-  if (withBody) return stripTrailingOpeners(withBody[1]!).replace(/[ \t]+$/, "");
+  if (withBody) return trimEndOf(stripTrailingOpeners(partial.slice(0, withBody.index)), " \t");
   // Openers before the one being written may be part of it (a doubled opener): held with it.
-  return stripTrailingOpeners(partial.replace(/[ \t]*(?:`+|~+)[ \t]*(?:[A-Za-z0-9_+-]{1,40}[ \t]+)?[A-Za-z-]{0,40}[ \t\r]*$/, ""));
+  return stripTrailingOpeners(withoutPartialOpener(partial));
+}
+
+/**
+ * The partial line without a fence it may still be opening at its end: its last run of backticks or
+ * tildes, the spaces before it, and what may follow it on the way to a proposal name. Found from the
+ * last run, in linear time (the one pattern it replaces was quadratic on long runs, #416 review).
+ */
+function withoutPartialOpener(partial: string): string {
+  const last = Math.max(partial.lastIndexOf("`"), partial.lastIndexOf("~"));
+  if (last < 0 || !mayStillNameProposal(partial.slice(last + 1))) return partial;
+  let start = last;
+  while (start > 0 && partial[start - 1] === partial[last]) start -= 1;
+  return trimEndOf(partial.slice(0, start), " \t");
 }
 
 /**
@@ -1088,10 +1116,12 @@ export class ReplyStreamFilter {
       if (!ANY_PROPOSAL_NAME.test(rest)) {
         // No fence name: nothing to take out, and nothing parsed (#416 review). A last line that is only a
         // fence waits for the next line (it may open a block whose kind is on that line, D3). Now and then
-        // the lines are read anyway, while short, so the stream can settle before a name arrives.
+        // the lines are read anyway so the stream can settle before a name arrives, on a geometric schedule
+        // (the parsing over a stretch stays under twice its length), up to STREAM_SETTLE_TRY_LIMIT (the most
+        // a push parses): a long code block or quote no longer stops the stream settling after it.
         const last = lineStartOf(rest, rest.length);
-        if (rest.length >= this.#nextFreezeTry && rest.length <= STREAM_UNSETTLED_LIMIT && rest.trim()) {
-          this.#nextFreezeTry = rest.length + 1_000;
+        if (rest.length >= this.#nextFreezeTry && rest.length <= STREAM_SETTLE_TRY_LIMIT && rest.trim()) {
+          this.#nextFreezeTry = Math.max(rest.length + 1_000, rest.length * 2);
           const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
           if (read.settle) this.#freeze(read.settle, complete);
         }

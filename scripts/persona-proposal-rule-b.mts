@@ -5,10 +5,15 @@
 // removal renders exactly as CommonMark renders the reply with each removed block cut out cleanly, never
 // pulling neighbouring prose into a code box.
 //
-// `ruleB(reply, stored, spans)` checks, independently of the classifier:
-// - the stored text's code blocks (rendered with micromark to HTML) are exactly those of the reply with each
-//   removed span cut out cleanly (the block, its indent and the line break that ends it when it is its
-//   lines' whole text; text before or after it on its line stays);
+// The reference (PM ruling, round 6): the reply with each block cut out and replaced by a paragraph break. In
+// a list an empty line would make a tight list loose, so there the line before ends with a hard line break.
+//
+// `ruleB(reply, stored, spans)` checks:
+// - each span, on its own, is a proposal block and nothing else: its opener(s), fence-only lines and the kind
+//   line (D3) taken off, what is left is exactly one JSON object (or nothing, a doubled opener), or a JSON
+//   object cut off by the end of the reply. A span that also takes text fails, whatever the classifier thinks;
+// - the stored text renders (micromark to HTML, the whole page) exactly as the reference does, built here
+//   from the reply and the blocks' places with its own reading of lists;
 // - a span that took a fence-only line after a block written in text (D7) is justified only where
 //   CommonMark's pairing is wrong at that point: in the reply as it was then (the earlier blocks cut, this
 //   one without that line), the code block that line opens is empty, never closed, or holds a fence of its
@@ -18,7 +23,8 @@
 // The approvals note, the fail-safe note and the 17th-block note are not part of the comparison.
 import { micromark, parse, postprocess, preprocess } from "micromark";
 
-const KIND = /(`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-[a-z]+-proposal/i;
+// An opener that would start a block in text: JSON or nothing after the name (a mention inside a line isn't one).
+const KIND = /(?<![`~])(`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-[a-z]+-proposal(?![A-Za-z0-9_-])[ \t]*(?:\{|\r?$)/i;
 const NOTES = /\n*\((?:Waiting for your approval|I couldn't read a proposal|This reply was too long)[^\n]*\)\s*$/;
 
 /** The contents of the code blocks micromark renders, line endings as `\n`. */
@@ -28,7 +34,119 @@ export function codeBlocks(md: string): string[] {
 
 const lineStartOf = (text: string, at: number) => Math.max(text.lastIndexOf("\n", at - 1), text.lastIndexOf("\r", at - 1)) + 1;
 
-/** The reply with each span cut out cleanly. */
+const lineEndOf = (text: string, at: number) => {
+  const match = /\r\n|\r|\n/.exec(text.slice(at));
+  return match ? at + match.index : text.length;
+};
+
+
+/**
+ * What is wrong with a span as a proposal block, read on its own, or undefined: with a list's line break before
+ * it, its openers (doubled ones too), fence-only lines and a kind line taken off, it must be one JSON object.
+ */
+export function spanProblem(original: string, span: [number, number], earlier: Array<[number, number]> = []): string | undefined {
+  // Read in the text as it was when the block was cut: the earlier blocks taken out.
+  let reply = original;
+  let start = span[0];
+  let end = span[1];
+  for (const [from, to] of [...earlier].sort((a, b) => b[0] - a[0])) {
+    if (to > span[0]) continue;
+    // A span in a list starts with the line break before it (its hard break goes on the line before): that stays.
+    const kept = /^(?:\r\n|\r|\n)/.exec(reply.slice(from, to))?.[0] ?? "";
+    reply = reply.slice(0, from) + kept + reply.slice(to);
+    start -= to - from - kept.length;
+    end -= to - from - kept.length;
+  }
+  // A whole fenced block whose info names a kind is a block whatever it holds (a refused one too).
+  let from = start;
+  while (from < end && /[\r\n]/.test(reply[from]!)) from += 1;
+  let to = end;
+  while (to > from && /[\r\n]/.test(reply[to - 1]!)) to -= 1;
+  for (const [kind, token] of postprocess(parse().document().write(preprocess()(reply, undefined, true)))) {
+    if (kind !== "enter" || token.type !== "codeFenced" || lineStartOf(reply, token.start.offset) !== lineStartOf(reply, from)) continue;
+    const blockEnd = token.end.offset;
+    if (token.start.offset <= from && blockEnd === to && /^[ \t]*(?:`{3,}|~{3,})[^\r\n]*mindstone-[a-z]+-proposal/i.test(reply.slice(lineStartOf(reply, from)))) return undefined;
+  }
+  let body = reply.slice(start, end).replace(/^(?:\r\n|\r|\n)/, "");
+  const opener = /^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?(?:mindstone-[a-z]+-proposal)?/i;
+  const lines = body.split(/\r\n|\r|\n/);
+  const kept: string[] = [];
+  for (let line of lines) {
+    for (let match = opener.exec(line); match && match[0].length; match = opener.exec(line)) line = line.slice(match[0].length);
+    if (/^[ \t]*mindstone-[a-z]+-proposal[ \t]*$/i.test(line)) continue;
+    // A closing run after the JSON on its line (`{…}````).
+    kept.push(line.replace(/[ \t]*(?:(?:`{3,}|~{3,})[ \t]*)+$/, ""));
+  }
+  body = kept.join("\n").trim();
+  if (!body) return undefined;
+  if (body[0] !== "{") return `it holds text that isn't the block: ${JSON.stringify(body.slice(0, 80))}`;
+  let depth = 0;
+  let inString = false;
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index]!;
+    if (inString) {
+      if (char === "\\") index += 1;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === "{") depth += 1;
+    else if (char === "}" && (depth -= 1) === 0) {
+      return index === body.length - 1 ? undefined : `text after its JSON: ${JSON.stringify(body.slice(index + 1, index + 81))}`;
+    }
+  }
+  return end >= reply.trimEnd().length ? undefined : "its JSON never closes, and the reply goes on";
+}
+
+/** The reference: the reply with each block cut out and replaced by a paragraph break (see above). */
+export function referenceCut(reply: string, spans: Array<[number, number]>): string {
+  let text = reply;
+  let delta = 0;
+  for (const [spanStart, spanEnd] of [...spans].sort((a, b) => a[0] - b[0])) {
+    // The block itself: without a list's line break before it, or the line break that ends its lines.
+    let start = spanStart + delta;
+    const end0 = spanEnd + delta;
+    while (start < end0 && /[\r\n]/.test(text[start]!)) start += 1;
+    let end = end0;
+    while (end > start && /[\r\n \t]/.test(text[end - 1]!)) end -= 1;
+    const ls = lineStartOf(text, start);
+    const kept = text.slice(ls, start).replace(/[ \t\uFEFF]+$/, "");
+    const le = lineEndOf(text, end);
+    const afterMatch = /\S/.exec(text.slice(end, le));
+    const textAfter = afterMatch !== null;
+    const afterAt = textAfter ? end + afterMatch!.index : le;
+    // The line break ending the block's line (a line feed after the last line).
+    const nl = /^(?:\r\n|\r|\n)/.exec(text.slice(le))?.[0] ?? "\n";
+    // In a list: the block's line starts with a list marker or an indent (the reference's own definition).
+    const blockInList = /^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(text.slice(ls, start)) || /^[ \t]/.test(text.slice(ls, start + 1));
+    let from: number;
+    let to: number;
+    let put: string;
+    if (kept.trim()) {
+      from = ls + kept.length;
+      to = afterAt;
+      put = blockInList ? (textAfter ? `  ${nl}` : "  ") : textAfter ? `${nl}${nl}` : nl;
+    } else {
+      const breakLength = le >= text.length ? 0 : text.startsWith("\r\n", le) ? 2 : 1;
+      from = ls;
+      to = textAfter ? afterAt : le + breakLength;
+      put = "";
+      if (ls > 0) {
+        const previousStart = lineStartOf(text, ls - (text.startsWith("\r\n", ls - 2) ? 2 : 1));
+        const previous = text.slice(previousStart, ls).replace(/(?:\r\n|\r|\n)$/, "");
+        if (previous.trim() && blockInList) {
+          if (!/ {2}$/.test(previous)) {
+            from = previousStart + previous.length;
+            put = `  ${text.slice(from, ls)}`;
+          }
+        } else if (previous.trim()) put = nl;
+      }
+    }
+    text = `${text.slice(0, from)}${put}${text.slice(to)}`;
+    delta += put.length - (to - from);
+  }
+  return text;
+}
+
+/** The reply with each span cut out literally (no break): for where fences pair, which a break doesn't change. */
 export function cleanCut(text: string, spans: Array<[number, number]>): string {
   let out = "";
   let at = 0;
@@ -79,7 +197,10 @@ export function wronglyPaired(md: string, at: number): boolean | undefined {
 }
 
 /** A span that took a fence-only line after a block written in text (D7): the span without that line. */
-function withoutTakenFence(text: string, [start, end]: [number, number]): [number, number] | undefined {
+function withoutTakenFence(text: string, [spanStart, end]: [number, number]): [number, number] | undefined {
+  // Not the line break a cut in a list starts with (the hard break goes on the line before).
+  let start = spanStart;
+  while (start < end && /[\r\n]/.test(text[start]!)) start += 1;
   const firstLineStart = lineStartOf(text, start);
   // A real fence (its opener starts its line) closes with its own fence.
   if (!text.slice(firstLineStart, start).trim() && /^[ \t]*(`{3,}|~{3,})/.test(text.slice(start))) return undefined;
@@ -89,13 +210,23 @@ function withoutTakenFence(text: string, [start, end]: [number, number]): [numbe
   if (lastLineStart <= start || !/^[ \t]*(`{3,}|~{3,})[ \t]*$/.test(text.slice(lastLineStart, last))) return undefined;
   let before = lastLineStart - 1;
   if (text[before] === "\n" && text[before - 1] === "\r") before -= 1;
-  return [start, before];
+  return [spanStart, before];
 }
 
 export function ruleB(reply: string, stored: string, spans: Array<[number, number]>): { ok: true } | { ok: false; why: string } {
-  const got = codeBlocks(stored.replace(NOTES, ""));
-  const expected = codeBlocks(cleanCut(reply, spans));
-  if (JSON.stringify(expected) !== JSON.stringify(got)) return { ok: false, why: `the code blocks differ from the clean cut's: ${JSON.stringify(got).slice(0, 160)} against ${JSON.stringify(expected).slice(0, 160)}` };
+  for (const [index, span] of spans.entries()) {
+    const problem = spanProblem(reply, span, spans.slice(0, index));
+    if (problem) return { ok: false, why: `a span isn't only a proposal block: ${problem}` };
+  }
+  // Whitespace at the very end renders as nothing (the stored reply is trimmed there).
+  // Line endings as `\n` (micromark writes the input's own).
+  const got = micromark(stored.replace(NOTES, "").trimEnd()).replace(/\r\n?/g, "\n");
+  const expected = micromark(referenceCut(reply, spans).trimEnd()).replace(/\r\n?/g, "\n");
+  if (got !== expected) {
+    let at = 0;
+    while (got[at] === expected[at]) at += 1;
+    return { ok: false, why: `it doesn't render as the reply with its blocks replaced by a paragraph break: ${JSON.stringify(got.slice(Math.max(0, at - 60), at + 80))} against ${JSON.stringify(expected.slice(Math.max(0, at - 60), at + 80))}` };
+  }
   for (const [index, span] of spans.entries()) {
     const without = withoutTakenFence(reply, span);
     if (!without) continue;
@@ -107,8 +238,10 @@ export function ruleB(reply: string, stored: string, spans: Array<[number, numbe
   // The other direction: a fence-only line left right after a block written in text, whose JSON line it
   // didn't close, must not open a code block that pairs wrongly once the blocks are cut (a missed D7).
   const cut = cleanCut(reply, spans);
-  for (const [start, end] of spans) {
-    if (withoutTakenFence(reply, [start, end])) continue;
+  for (const [spanStart, end] of spans) {
+    if (withoutTakenFence(reply, [spanStart, end])) continue;
+    let start = spanStart;
+    while (start < end && /[\r\n]/.test(reply[start]!)) start += 1;
     const firstLineStart = lineStartOf(reply, start);
     if (!reply.slice(firstLineStart, start).trim() && /^[ \t]*(`{3,}|~{3,})/.test(reply.slice(start))) continue;
     if (/(`{3,}|~{3,})[ \t]*[\r\n]*$/.test(reply.slice(start, end))) continue;

@@ -79,9 +79,9 @@ const tilde = '~~~mindstone-persona-proposal\n{"id":"wren","name":"Wren","voice"
 const discipline = applyActionProposalDiscipline({ replyText: `A.\n${tilde}`, content: [{ type: "text", text: `A.\n${tilde}` }], origin: "unit", store: new ApprovalStore({ path: join(mkdtempSync(join(tmpdir(), "persona-content-")), "approvals.json") }), allowPersona: false });
 assert.ok(!JSON.stringify(discipline.content).includes("mindstone-persona-proposal"), "a ~~~ block survived in content");
 // An empty line where the block was, so the text around it stays apart.
-assert.equal(extractActionProposals('A.\n```mindstone-persona-proposal\n{"id":"wren","name":"Wren","voice":"Warm."}\n```\nB.').text, "A.\nB."); // cut out cleanly, with its lines (#416)
+assert.equal(extractActionProposals('A.\n```mindstone-persona-proposal\n{"id":"wren","name":"Wren","voice":"Warm."}\n```\nB.').text, "A.\n\nB.");
 // Structured content is stripped of exactly the blocks the text path finds.
-assert.equal(stripProposalFences('A.\n~~~mindstone-persona-proposal\n{"id":"wren"}\n~~~\nB.'), "A.\nB.", "a ~~~ proposal is stripped from content too");
+assert.equal(stripProposalFences('A.\n~~~mindstone-persona-proposal\n{"id":"wren"}\n~~~\nB.'), "A.\n\nB.", "a ~~~ proposal is stripped from content too");
 const nestedExample = 'Ex:\n````\n```mindstone-persona-proposal\n{"id":"shown"}\n```\n````';
 assert.equal(stripProposalFences(nestedExample), nestedExample, "an example inside another fence stays in content, as in text");
 // A block shown inside another fence (an example, or the instructions echoed back) is text, not a proposal.
