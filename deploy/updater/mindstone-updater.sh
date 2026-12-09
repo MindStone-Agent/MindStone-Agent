@@ -392,6 +392,9 @@ date +%s > "${LAST}"
 STARTED_BACKUP=1
 touch "${LOCK}" 2>/dev/null || true
 mkdir -p "${BK}/files"
+# A backup that couldn't be finished is taken out again, leaving only the run's log (#453): it must never
+# count as one of the kept backups and push a complete one out.
+drop_partial_backup() { rm -rf -- "${BK}/files" "${BK}/mongodb.archive.gz"; rm -f -- "${BK}"/*.tgz; }
 for f in .env gateway.env console.env search.env compose.yml compose.override.yml librechat.yaml updater/updater.conf; do
   [[ -f "${DIR}/${f}" ]] && cp -p "${DIR}/${f}" "${BK}/files/$(printf '%s' "${f}" | tr '/' '_')"
 done
@@ -400,17 +403,17 @@ gateway_image="$(dc images -q gateway 2>/dev/null | head -n 1)"
 for vol in gateway-runtime pi-agent; do
   if [[ -n "${gateway_image}" ]] && docker volume inspect "${PROJECT}_${vol}" >/dev/null 2>&1; then
     docker run --rm --network none --entrypoint tar -v "${PROJECT}_${vol}:/v:ro" "${gateway_image}" czf - -C /v . > "${BK}/${vol}.tgz" 2>&3 \
-      || fail_early "the ${vol} volume could not be backed up"
+      || { drop_partial_backup; fail_early "the ${vol} volume could not be backed up"; }
   fi
 done
 chmod 600 "${BK}"/*.tgz 2>/dev/null || true
 # The Console's database (#453): a dump from inside its container, before anything changes. An update never
 # runs without one: no mongodump there, a dump that fails or comes out empty stops it.
 dc exec -T mongodb sh -c 'command -v mongodump' >/dev/null 2>&3 \
-  || fail_early "the Console's database couldn't be backed up: mongodump isn't in its container (or the database isn't running); nothing was changed"
+  || { drop_partial_backup; fail_early "the Console's database couldn't be backed up: mongodump isn't in its container (or the database isn't running); nothing was changed"; }
 dc exec -T mongodb mongodump --archive --gzip --quiet > "${BK}/mongodb.archive.gz" 2>&3 \
-  || fail_early "the Console's database couldn't be backed up (mongodump failed); nothing was changed"
-[[ -s "${BK}/mongodb.archive.gz" ]] || fail_early "the Console's database backup came out empty; nothing was changed"
+  || { drop_partial_backup; fail_early "the Console's database couldn't be backed up (mongodump failed); nothing was changed"; }
+[[ -s "${BK}/mongodb.archive.gz" ]] || { drop_partial_backup; fail_early "the Console's database backup came out empty; nothing was changed"; }
 chmod 600 "${BK}/mongodb.archive.gz"
 # Only the newest BACKUP_KEEP backups are kept, this one included. A folder from a run that stopped before
 # the backup holds only its log; those go after 7 days.

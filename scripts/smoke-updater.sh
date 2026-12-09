@@ -76,6 +76,9 @@ case "${args}" in
     cp -RP "${FAKE_CONTAINER}/update-request.json" "${dest}" ;;
   *" exec -T gateway rm -f "*) rm -rf "${FAKE_CONTAINER}/update-request.json" ;;
   *" images -q gateway"*) exit 0 ;;
+  # The Console's database (#453): mongodump answers unless a test says it's missing or fails.
+  *" exec -T mongodb sh -c command -v mongodump"*) [[ ! -e "${FAKE_CONTAINER}/../no-mongodump" ]] || exit 1; echo /usr/bin/mongodump ;;
+  *" exec -T mongodb mongodump "*) [[ ! -e "${FAKE_CONTAINER}/../mongodump-fails" ]] || exit 1; printf 'fake mongodump archive' ;;
   *" volume inspect "*) exit 1 ;;
   *) exit 0 ;;
 esac
@@ -205,6 +208,13 @@ BK="$(field "${S}/status.json" backup)"
 [[ "$(stat -f '%Lp' "${BK}" 2>/dev/null || stat -c '%a' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
 grep -q '"outcome": "succeeded"' "${S}/history.jsonl" || { echo "the history should record the update" >&2; exit 1; }
 grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }
+# The Console's database is in the backup (#453), private, and the status names the version updated from.
+[[ "$(cat "${BK}/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || { echo "the backup should hold the Console's database dump" >&2; exit 1; }
+[[ "$(stat -f '%Lp' "${BK}/mongodb.archive.gz" 2>/dev/null || stat -c '%a' "${BK}/mongodb.archive.gz")" == 600 ]] || { echo "the database dump should be 600" >&2; exit 1; }
+want "${S}/status.json" fromVersion 0.2.0-beta "the version updated from (#453)"
+# macOS (this machine, or the stub's default): the heartbeat carries no linger field.
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
+  || { echo "a heartbeat off Linux should have no linger field" >&2; exit 1; }
 
 # --- 5. Within the cooldown: refused.
 rm -f "${S}/status.json" "${T}/installs.log"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T01:05:00Z"}'
@@ -232,6 +242,44 @@ run
 want "${S}/status.json" state failed "v0.6.0-beta with no installer"
 want_like "${S}/status.json" error "*installer could not be downloaded*" "v0.6.0-beta: the reason"
 [[ -f "${DIR}/updater/last-attempt" && ! -f "${DIR}/updater/last-refused" ]] || { echo "a failure after the backup should start the cooldown and no pause" >&2; exit 1; }
+
+# --- 6c. The Console's database can't be dumped (#453): the update stops before anything changes.
+for case in "no-mongodump|*mongodump isn't in its container*" "mongodump-fails|*(mongodump failed)*"; do
+  flag="${case%%|*}"; why="${case#*|}"
+  touch "${T}/${flag}"
+  fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+  run
+  rm -f "${T}/${flag}"
+  want "${S}/status.json" state failed "${flag}"
+  want_like "${S}/status.json" error "${why}" "${flag}: the reason"
+  [[ ! -f "${T}/installs.log" ]] || { echo "${flag}: nothing should be installed without a database backup" >&2; exit 1; }
+  part="$(field "${S}/status.json" log)"; part="${part%/update.log}"
+  [[ -d "${part}" && ! -e "${part}/files" ]] || { echo "${flag}: the unfinished backup should be taken out, leaving the log: $(ls -a "${part}")" >&2; exit 1; }
+done
+
+# --- 6d. Only the newest BACKUP_KEEP (5) backups are kept, this run's included; a folder that holds only a
+# run's log goes after 7 days (#453).
+for n in 1 2 3 4 5 6; do mkdir -p "${DIR}/backups/20200101T00000${n}Z/files"; done
+mkdir -p "${DIR}/backups/20200101T000000Z-logonly" "${DIR}/backups/29990101T000000Z-recentlog"
+touch -t 202001010000 "${DIR}/backups/20200101T000000Z-logonly"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state succeeded "an update with older backups around"
+kept="$(find "${DIR}/backups" -mindepth 2 -maxdepth 2 -type d -name files | wc -l | tr -d ' ')"
+[[ "${kept}" == 5 ]] || { echo "5 backups should be kept, not ${kept}: $(ls "${DIR}/backups")" >&2; exit 1; }
+[[ -d "$(field "${S}/status.json" backup)/files" ]] || { echo "this run's backup should be one of them" >&2; exit 1; }
+[[ ! -e "${DIR}/backups/20200101T000001Z" && ! -e "${DIR}/backups/20200101T000002Z" && -e "${DIR}/backups/20200101T000006Z" ]] || { echo "the oldest backups should go first: $(ls "${DIR}/backups")" >&2; exit 1; }
+[[ ! -e "${DIR}/backups/20200101T000000Z-logonly" && -e "${DIR}/backups/29990101T000000Z-recentlog" ]] || { echo "only a log folder older than 7 days should go: $(ls "${DIR}/backups")" >&2; exit 1; }
+
+# --- 6e. On Linux the heartbeat says whether this user lingers (#453), as a boolean.
+printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n' > "${T}/bin/uname"
+printf '#!/usr/bin/env bash\necho "${FAKE_LINGER:-no}"\n' > "${T}/bin/loginctl"
+chmod +x "${T}/bin/uname" "${T}/bin/loginctl"
+fresh; run
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (h.linger !== false) process.exit(1)' "${S}/updater.json" || { echo "Linux without lingering: linger should be false: $(cat "${S}/updater.json")" >&2; exit 1; }
+FAKE_LINGER=yes bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (h.linger !== true) process.exit(1)' "${S}/updater.json" || { echo "Linux with lingering: linger should be true" >&2; exit 1; }
+rm -f "${T}/bin/uname" "${T}/bin/loginctl"
 
 # --- 7. A failed health check: rolled back to the previous refs.
 fresh; touch "${T}/unhealthy"
