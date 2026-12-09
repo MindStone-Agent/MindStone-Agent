@@ -1444,6 +1444,11 @@ Start it again:  Set-Location -LiteralPath $dirQ; docker compose up -d
         if (-not (Get-EnvValue $consoleEnv 'ALLOW_REGISTRATION')) {
             Write-EnvValue $consoleEnv 'ALLOW_REGISTRATION' 'false'
         }
+        # Nobody deletes their own account, Admins included: an Admin removes accounts on the
+        # Users page, with its guards and an audit entry (console #160).
+        if (-not (Get-EnvValue $consoleEnv 'ALLOW_ACCOUNT_DELETION')) {
+            Write-EnvValue $consoleEnv 'ALLOW_ACCOUNT_DELETION' 'false'
+        }
 
         $secretCount = @((Read-EnvLine $consoleEnv) | Where-Object { $_ -cmatch '^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+' }).Count
         if ($secretCount -ne 7) { Exit-Install "console.env should have 7 secrets set; it has $secretCount." }

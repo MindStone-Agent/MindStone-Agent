@@ -202,6 +202,7 @@ for f in .env gateway.env console.env admin-password; do
 done
 check "console.env has its 7 secrets" '[[ "$(grep -cE "^(CREDS_KEY|CREDS_IV|JWT_SECRET|JWT_REFRESH_SECRET|MINDSTONE_GATEWAY_TOKEN|MINDSTONE_ADMIN_TOKEN|MEILI_MASTER_KEY)=.+" "${INSTALL}/console.env")" == 7 ]]'
 check "search.env is 600 and holds console.env's search key" '[[ "$(mode "${INSTALL}/search.env")" == 600 && -n "$(value search.env MEILI_MASTER_KEY)" && "$(value search.env MEILI_MASTER_KEY)" == "$(value console.env MEILI_MASTER_KEY)" ]]'
+check "nobody deletes their own account by default (console #160)" '[[ "$(value console.env ALLOW_ACCOUNT_DELETION)" == false ]]'
 check "one gateway token in both files" '[[ "$(value gateway.env MINDSTONE_AGENT_GATEWAY_TOKEN)" == "$(value console.env MINDSTONE_GATEWAY_TOKEN)" ]]'
 check "the gateway gets only the admin digest" '[[ "$(value gateway.env MINDSTONE_ADMIN_TOKEN_SHA256)" == "$(printf %s "$(value console.env MINDSTONE_ADMIN_TOKEN)" | sha)" ]] && ! grep -q "^MINDSTONE_ADMIN_TOKEN=" "${INSTALL}/gateway.env"'
 check "the Console reaches the gateway on the stack network" '[[ "$(value console.env MINDSTONE_GATEWAY_URL)" == "http://gateway:19789/v1" ]]'
