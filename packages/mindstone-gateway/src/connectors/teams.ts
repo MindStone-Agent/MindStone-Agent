@@ -348,6 +348,8 @@ export const TEAMS_FIELD_GROUPS: Readonly<Record<string, readonly string[]>> = {
   appId: ["appId", "appIdEnv", "appIdFile"],
   tenantId: ["tenantId", "tenantIdEnv", "tenantIdFile"],
   tokenFile: ["tokenFile", "tokenEnv"],
+  // tokenUrl names the tenant, so a tenant change can make a stored one wrong (#415 review, round 3).
+  tokenUrl: ["tokenUrl", "tenantId", "tenantIdEnv", "tenantIdFile"],
 };
 export const TEAMS_STORED_SECRET_FILE = "secrets/teams-app.secret";
 

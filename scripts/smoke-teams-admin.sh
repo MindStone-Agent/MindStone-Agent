@@ -258,6 +258,13 @@ node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv
 expect "$(call PATCH /admin/config/channels "${wider}")" 200 G3
 expect "$(call PATCH /admin/config/channels '{"teams":{"tokenUrl":"https://other.example/u"}}')" 422 G3
 expect "$(call PATCH /admin/config/channels "${narrower}")" 200 G3
+# tokenUrl names the tenant: with Teams on and the tenant's own Entra tokenUrl stored, a write that changes the tenant
+# makes it wrong, and is refused naming tokenUrl (#415 review, round 3), while leaving the tenant alone saves.
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.channels.teams.tokenUrl="https://login.microsoftonline.com/"+process.env.TENANT_ID+"/oauth2/v2.0/token"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+expect "$(call PATCH /admin/config/channels "${wider}")" 200 G3
+expect "$(call PATCH /admin/config/channels '{"teams":{"tenantId":"bbbbbbbb-cccc-dddd-eeee-ffffffffffff"}}')" 422 G3
+body_check 'b.errors.some((e) => e.path === "channels.teams.tokenUrl")' G3 "a tenant change that makes the stored tokenUrl wrong isn't refused naming tokenUrl"
+expect "$(call PATCH /admin/config/channels "${narrower}")" 200 G3
 host_stub_urls
 
 # --- G4. The test route ---

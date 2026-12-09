@@ -7131,7 +7131,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const hostOnly = teamsHostOnlyChanges(before, teamsSection);
         if (hostOnly.length > 0) {
           refuse(422, {
-            error: "where the Teams client secret is read from and whose signing keys are trusted are set on the gateway host",
+            error: "where the Teams client secret and ids are read from and whose signing keys are trusted are set on the gateway host",
             errors: hostOnly.map((field) => ({ path: `channels.teams.${field}`, error: field === "tokenFile" ? "set on the gateway host (from the Console, only secrets/teams-app.secret)" : "set on the gateway host" })),
           }, { section, reason: "host_only", paths: hostOnly.map((field) => `channels.teams.${field}`) });
           return;
@@ -7144,7 +7144,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // A field and the settings that can supply it count as one (removing appIdEnv changes "appId").
         const fieldChanged = (field: string) => !was || field === "" || (Object.hasOwn(TEAMS_FIELD_GROUPS, field) ? TEAMS_FIELD_GROUPS[field]! : [field]).some((key) => JSON.stringify(was[key]) !== JSON.stringify(now[key]));
         // tokenUrl is refused on or off, but only when this write changes it: a stored one is refused at Test and startup.
-        const refused = problems.filter((problem) => !problem.warning && ((problem.field === "tokenUrl" && fieldChanged("tokenUrl")) || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
+        // The on-or-off rule for tokenUrl stays "this write changes tokenUrl itself"; while Teams is on, a tenant change
+        // that makes it wrong counts too (its field group).
+        const tokenUrlChanged = !was || JSON.stringify(was.tokenUrl) !== JSON.stringify(now.tokenUrl);
+        const refused = problems.filter((problem) => !problem.warning && ((problem.field === "tokenUrl" && tokenUrlChanged) || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
         if (refused.length > 0) {
           refuse(422, { error: "the Microsoft Teams settings don't validate", errors: refused.map((problem) => ({ path: `channels.teams${problem.field ? `.${problem.field}` : ""}`, error: problem.error })) }, { section, reason: "teams_invalid" });
           return;
