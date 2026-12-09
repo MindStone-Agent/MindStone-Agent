@@ -2,9 +2,19 @@
 
 Everything that ships to `main` is recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Dates are UTC.
 
-Every pull request to `main` adds its entry under **Unreleased**. A release moves those entries into a versioned section and tags `main`.
+Every pull request to `main` adds its entry under **Unreleased**. A release moves those entries into a versioned section and tags `main`. A release's section, which is also its GitHub release note and what the Console's Updates card shows an Admin, opens with **What's new for you**: a short list in plain language of what an Admin gets, with no issue numbers or file names. The technical entries follow it, and the section names the Console version it was tested with once.
 
 ## [Unreleased]
+
+## [0.3.5-beta] - 2026-12-09
+
+Tested with **MindStone Console 0.2.4-beta**.
+
+### What's new for you
+- **An agent description that the Console can't show is no longer saved.** A description is one line of plain text, up to 160 characters, shown under the agent's name in the chat's model menu.
+  - The Console's Agent descriptions form already refused a longer one, or one with a line break. Now MindStone refuses it when it is saved through the Console or the admin API too, with the reason (for example "is 195 characters"), even with advanced settings on. So the form no longer opens on an error you didn't make, unless the description was edited by hand or saved before this release.
+  - `mindstone doctor` warns about a description in the gateway's settings file that breaks the rule (one edited by hand, for example), names the agent, and says where to fix it.
+  - The rule is in the [admin API reference](https://github.com/MindStone-Agent/MindStone-Agent/blob/v0.3.5-beta/docs/gateway/API_REFERENCE.md#admin-api-mindstone-console-38-p2).
 
 ### Fixed
 - **The gateway refuses an agent description the Console can't show** (#452). The Console allows one line of plain text, at most 160 characters, and the gateway had the same rule, but only as the test for whether a change needs the advanced-settings permission. With the permission on, `PATCH /admin/config/agents` wrote any description, and the Console then showed it as an error its Admin hadn't made (a 195-character one, set through the admin API, did this on 2026-12-09). Now a description that breaks the rule is refused as invalid with or without the permission: a `422` naming `agents.<id>.description` and saying what is wrong (too long, with its length; a line break; a character that isn't plain text). Before, without the permission, it was a `403` about the permission. Only a description the change sets is checked, so one already in a hand-edited `config.json` doesn't block other changes, and removing it is free. `mindstone doctor` now warns about one in `config.json` (`agents.description`), naming the agent and where to fix it. `scripts/smoke-admin-api.sh` and `scripts/smoke-doctor.sh` cover it, the permission case included.
@@ -507,8 +517,11 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.5-beta...HEAD
+[0.3.5-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...v0.3.5-beta
 [0.3.4-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.3-beta...v0.3.4-beta
+[0.3.3-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.2-beta...v0.3.3-beta
+[0.3.2-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.1-beta...v0.3.2-beta
 [0.3.1-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.0-beta...v0.3.1-beta
 [0.3.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.2.0-beta...v0.3.0-beta
 [0.2.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.1.0-beta...v0.2.0-beta
