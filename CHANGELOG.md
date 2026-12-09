@@ -7,7 +7,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Changed
-- **Accounts are made on the Console's Users page** (mindstone-console #160). STACK_DEPLOYMENT.md §4 and the README now describe MindStone > Users first: add a person as an Admin or a User with a temporary password or a typed one (either way they choose their own at first sign-in), edit, reset a password, disable (signed out everywhere, sign-in blocked) or delete. The installers now set `ALLOW_ACCOUNT_DELETION=false` in `console.env` when it isn't set, so nobody deletes their own account, Admins included; the stack smoke checks it. `npm run create-user` stays as the way for scripts. There is no sign-up page, and the Console refuses its register API whatever `ALLOW_REGISTRATION` says. Needs MindStone Console 0.2.3-beta or later.
+- **Accounts are made on the Console's Users page** (mindstone-console #160). STACK_DEPLOYMENT.md §4 and the README now describe MindStone > Users first: add a person as an Admin or a User with a temporary password or a typed one (either way they choose their own at first sign-in), edit, reset a password, disable (signed out everywhere, sign-in blocked, scheduled chats held until it is enabled) or delete. The installers now set `ALLOW_ACCOUNT_DELETION=false` in `console.env` when it isn't set, so nobody deletes their own account, Admins included; the stack smoke checks it. `npm run create-user` stays as the way for scripts. There is no sign-up page, and the Console refuses its register API whatever `ALLOW_REGISTRATION` says. Needs MindStone Console 0.2.3-beta or later.
 
 ## [0.3.3-beta] - 2026-12-08
 

@@ -87,7 +87,7 @@ There is no sign-up page: an Admin makes every account. The installer creates th
 **On the Users page** (MindStone > Users, with MindStone Console 0.2.3-beta or later), an Admin:
 - adds a person as an Admin or a User, with a temporary password shown once or a password the Admin types; either way they choose their own at their first sign-in, so no Admin keeps a way into their account;
 - edits a name, email, username or role, and resets a password (not for an account that signs in with single sign-on: its password stays with that provider);
-- disables an account, which signs it out everywhere at once and blocks sign-in, its agent API keys and its shared links until it is enabled again;
+- disables an account, which signs it out everywhere at once, blocks sign-in, its agent API keys and its shared links, and holds its scheduled chats until it is enabled again;
 - deletes an account and everything it owns, after typing its email.
 
 Disabling is the usual way to remove someone: it keeps what they made, and it can be undone. Every change is listed on the page with who made it.
