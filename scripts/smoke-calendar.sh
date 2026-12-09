@@ -79,7 +79,8 @@ const both = extractActionProposals(
 );
 assert.ok(both.memory && both.mutations.length === 1);
 assert.equal(both.mutations[0].operation, "update");
-assert.equal(both.text, "A.\n\nB.\n\nC.");
+// Each block cut out cleanly, with its lines (#416 PM rule (b)).
+assert.equal(both.text, "A.\nB.\nC.");
 
 // Malformed calendar blocks are dropped, never proposed.
 assert.equal(extractActionProposals('```mindstone-calendar-proposal\nnot json\n```').mutations.length, 0);

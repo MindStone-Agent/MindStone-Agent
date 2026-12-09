@@ -6,7 +6,7 @@ import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } fr
 import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners } from "./proposal-blocks.js";
 
 /** The stream's limits (#416 review), for the gateway's docs and the smokes. */
-export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
+export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
 import type { ConnectorOutboundMessage } from "./connector.js";
 import { withFileLock } from "./file-lock.js";
 import {
@@ -837,12 +837,15 @@ function shownOfPartialLine(partial: string): string {
  * `segmentBreak` each, gives the same reply the live text gave: that is how
  * the stored reply is made to be what was shown.
  */
+/** Unsettled characters a stream may gain, with nothing in them that could change its last read, before it reads them again. */
+const REREAD_AFTER = 256;
+
 export class ReplyStreamFilter {
   /** The reply so far, before proposal blocks are taken out. */
   #raw = "";
   /** The complete lines last read, and what `splitProposalBlocks` made of them (stream mode). */
   #readLines = "";
-  #readResult: { text: string; held?: boolean; openOrdinaryFence?: boolean } = { text: "" };
+  #readResult: { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } = { text: "" };
   /**
    * The complete lines up to here are settled (#416 review): read once, frozen as `#frozenText`, and only
    * the lines after are read again as more arrive. `#reshapes` counts the frozen text's regions toward
@@ -860,6 +863,8 @@ export class ReplyStreamFilter {
   /** `readableEnd` of the complete lines when they were `#readableOf` long. */
   #readable: number | undefined;
   #readableOf = 0;
+  /** The last full read of unsettled lines that didn't settle: its frozen end, how long those lines were, and its result. */
+  #lastRead: { frozenEnd: number; length: number; result: { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } } | undefined;
   /** What goes between the text so far and the next text. */
   #join = "";
   /** The current part has text: whitespace before a part's first text is dropped. */
@@ -1038,7 +1043,8 @@ export class ReplyStreamFilter {
     }
     const read = this.#readResult;
     const partialShown = read.held ? "" : read.openOrdinaryFence ? partial : shownOfPartialLine(partial);
-    const text = lastBreak >= 0 ? (read.held ? read.text : `${read.text}${separator}${partialShown}`) : partialShown;
+    // After a block cut with its lines (at the end of the complete lines), the line break after it goes with it.
+    const text = lastBreak >= 0 ? (read.held ? read.text : `${read.text}${read.endsWithCut ? "" : separator}${partialShown}`) : partialShown;
     // A note the runtime adds is never shown as the model writes it: the stored reply has the
     // runtime's own notes only (#307). A last paragraph that may still become one is held until
     // a blank line or the end of the reply decides it.
@@ -1052,7 +1058,7 @@ export class ReplyStreamFilter {
    * with no settled line, RESHAPE_LIMIT, or `readableEnd`, the stream holds: what was shown stays, and
    * the rest shows when the reply ends (`finish`), as stored.
    */
-  #read(complete: string): { text: string; held?: boolean; openOrdinaryFence?: boolean } {
+  #read(complete: string): { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } {
     // The complete lines only grow (#raw is only added to, and its trimmed form keeps its start). Should
     // they ever not start with the frozen lines, they are read again from the start.
     if (complete.length < this.#frozenEnd || !complete.startsWith(this.#frozenTail, this.#frozenEnd - this.#frozenTail.length)) {
@@ -1064,6 +1070,7 @@ export class ReplyStreamFilter {
       this.#nextFreezeTry = 0;
       this.#readable = undefined;
       this.#readableOf = 0;
+      this.#lastRead = undefined;
     }
     if (this.#capped) return { text: this.#frozenText, held: true };
     // Proposals are read only up to `readableEnd` (as in the stored reply); a fence name after it, and the
@@ -1094,6 +1101,19 @@ export class ReplyStreamFilter {
       }
       // A fence name in more unsettled text than a read may parse: held until the reply ends.
       if (rest.length > STREAM_UNSETTLED_LIMIT) return this.#hold();
+      // The last read decided everything in its lines, and the lines since can't change it: no fence
+      // character (no code block opens or closes), brace or fence name in them, no line at the margin
+      // (where a line could settle) and no setext underline. Its text stands with those lines after it,
+      // without a parse, until the unsettled lines grow by REREAD_AFTER (#416: blocks over a long sub-list
+      // were parsed again on every line). A full read then checks it; the fuzz compares stream and stored.
+      const last = this.#lastRead;
+      if (last && end === complete.length && last.frozenEnd === this.#frozenEnd && rest.length >= last.length && rest.length - last.length < REREAD_AFTER) {
+        const added = rest.slice(last.length);
+        if (!/[`~{]|(?:^|[\r\n])(?:[^ \t\r\n]|[ \t]*(?:=+|-+)[ \t]*(?:[\r\n]|$))/.test(added) && !ANY_PROPOSAL_NAME.test(added)) {
+          return { ...last.result, text: `${last.result.text}${added}` };
+        }
+      }
+      this.#lastRead = undefined;
       const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
       const text = `${this.#frozenText}${read.text}`;
       if (read.capped === "reshape") return this.#hold(text);
@@ -1103,8 +1123,11 @@ export class ReplyStreamFilter {
         if (read.settle) continue;
         return this.#hold(text);
       }
-      const after = read.held || end === complete.length ? "" : tail;
-      return { text: `${text}${after}`, ...(read.held ? { held: true } : {}), ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
+      const after = read.held || end === complete.length ? "" : read.endsWithCut ? tail.replace(/^(?:\r\n|\r|\n)/, "") : tail;
+      const result = { text: `${text}${after}`, ...(read.held ? { held: true } : {}), ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}), ...(read.endsWithCut && end === complete.length ? { endsWithCut: true } : {}) };
+      // A held block or a cut at the end waits on the next line, so only a read with neither is reused.
+      if (!read.settle && !read.held && !result.endsWithCut && end === complete.length) this.#lastRead = { frozenEnd: this.#frozenEnd, length: rest.length, result };
+      return result;
     }
     return this.#hold();
   }

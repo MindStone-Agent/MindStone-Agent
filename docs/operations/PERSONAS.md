@@ -132,27 +132,50 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   how the Console shows the reply (#416): a proposal fence at the top level
   or in a list item is a block; one on a blockquote line with its own `>`,
   in an indented code block or in another fenced block is an example, left
-  as written, never proposed and with no note. An HTML block and a quote's
-  lazy line (no `>` of its own) are shown as text, so a block there is read.
-  Where a model writes a proposal the parser reads as text (the ticket's
-  shape, an opener at the end of a line, JSON on the fence's info line,
-  doubled openers), it is still read, and a block whose JSON ends before
-  more text ends there. A body that isn't whole JSON, or a field the persona
-  doesn't have, is refused and said. What is streamed is always the start
-  of what is stored.
+  as written, never proposed and with no note. A block is cut out cleanly
+  (with its indent and line break when it is its lines' whole text), and the
+  rest of the reply shows as CommonMark shows it with the block cut out.
+  What is streamed is always the start of what is stored.
+- Departures from CommonMark are allowed for two reasons (PM ruling): (a)
+  CommonMark alone would show real proposal JSON raw: the ticket's shape
+  (JSON on the opener's line after text), an opener at the end of a line,
+  a bare fence with the kind on its first line, JSON on the fence's info
+  line, doubled openers, a block whose JSON ends before more text, an opener
+  on a quote's lazy line, and a block in an HTML block (shown as literal
+  text); (b) our own removal of a block changes how the remaining text
+  pairs: a fence-only line right after a block's JSON is its closing fence
+  where, with the block cut, CommonMark would pair that line wrongly. Example:
+  `Here it is: ```mindstone-persona-proposal {...}`, a lone fence, `Now run:`
+  and a bash block; cut the block and the lone fence pairs with the bash
+  block's, putting `Now run:` in a code box, so the lone fence is taken as the
+  block's close. A body that isn't whole JSON, or a field the persona doesn't
+  have, is refused and said.
 - A persona block written in text is decided by content: JSON with the
   persona's name and its voice or working style (`PERSONA_PROPOSAL_SHAPE_KEYS`,
   no id needed) is a block, validated with `PERSONA_PROPOSAL_REQUIRED_KEYS`
   (a card if it holds up, the note if not); anything else stays as written,
   with no note.
+- Limits (a denial-of-service fix): a reply with no proposal fence name isn't
+  parsed. Otherwise proposals are read in its first 24,000 characters, before
+  any deeply nested line, within a parse budget for text with no settled
+  line. Past a limit the reply is read fail safe: nothing in
+  it is proposed, the rest shows as written, and it ends with "(I couldn't
+  read a proposal in that reply; ask me again.)". Past 16 blocks the reply is
+  cut at the 17th, and the rest of it, text included, isn't shown or stored;
+  it ends with "(This reply was too long to show in full; ask me to
+  continue.)". While a block is held back for more than a second, the Console
+  stream gets a `reply_held` status ("Still writing…"); connectors post only
+  the finished reply.
 - Known limits, as CommonMark shows them: after a ```` ```markdown ````
   example, a real block is shown as code (the user sees the raw JSON; no
   card, no note), and a later ````` ```` `````-wrapped example can become a
   card. A code block left open by mistake before a real block shows it as
-  code too. A reply with more than 16 blocks that change what follows them
-  is cut at the 17th, with a one-line note; a stream that reaches 8,000
-  characters with no settled line (a long quote) shows the rest when the
-  reply ends.
+  code too: the user sees the raw JSON; no card, no note. An opener inside a
+  link reference definition's title (not displayed) is read as text. A block
+  cut from between two lines of text leaves them adjacent, so they show as
+  one paragraph, and an indented code line right after a block joins the text
+  before it. A proposal fence indented under a list item with its JSON at the
+  margin is shown as CommonMark shows it: the JSON as text, no card.
 - `new.skills` (up to 3), `new.workflows` (up to 3), `new.privateKnowledgebases`
   (up to 2, each up to 5 markdown text sources): each becomes **its own
   approval card**, linked to the persona's card.

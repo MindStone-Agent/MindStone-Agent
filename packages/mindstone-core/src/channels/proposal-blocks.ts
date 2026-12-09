@@ -7,36 +7,54 @@ import { hasPersonaProposalShape } from "../persona/create.js";
  * displays is the single source of truth).
  *
  * - A fenced code block whose info names a proposal kind (`mindstone-<kind>-proposal`, any case, after
- *   an optional language word) is a block when it sits at the top level or in a list item.
+ *   an optional language word) is a block when it sits at the top level or in a list item. Its JSON is
+ *   read from its content, or from the info line after the kind; doubled openers at its start are one.
  * - In a blockquote (on a line with its own `>`), in an indented code block or in another fenced block it
- *   is an example: left exactly as written, never proposed. An HTML block is shown as literal text by the
- *   Console and the connectors, so it is read as text (PM ruling).
+ *   is an example: left exactly as written, never proposed.
+ * - A block is cut out cleanly: a block that is its lines' whole text goes with its indent and the line
+ *   break that ends it; text before or after it on its line stays. The rest of the reply is read, and
+ *   shown, as CommonMark reads it with the blocks cut out.
  *
- * Where the reply departs from CommonMark, a model's proposal is still read (each is said where it is
- * applied below):
- * - D1, same-line text: `text ```mindstone-persona-proposal {...}` in text is a paragraph to the parser.
- *   A persona's is a block when its JSON has a persona proposal's shape (name and persona text, PM
- *   ruling), with or without words after it, which stay text; without the shape it is text, no note.
- * - D2, an opener at the end of a text line with the JSON on the next lines (the shape decides, as D1).
- * - D3, a bare fence whose first line is the kind (`````\nmindstone-persona-proposal`).
- * - D4, JSON on a fence's own info line (````mindstone-persona-proposal {...}`); with words after the
+ * Departures from CommonMark (PM ruling), each allowed for one of two reasons and tested:
+ * (a) CommonMark alone would show real proposal JSON raw (a paragraph, quote text or a code box with the
+ *     JSON in it, and nothing recorded);
+ * (b) our own removal of a block changes how the remaining text pairs: the text left after removal must
+ *     render as CommonMark renders the reply with that block cleanly cut out, never pulling neighbouring
+ *     prose into a code box (scripts/persona-proposal-rule-b.mts checks it).
+ * - D1 (a), same-line text: `text ```mindstone-persona-proposal {...}` is a paragraph to the parser. A
+ *   persona's is a block when its JSON has a persona proposal's shape (name and persona text, PM ruling),
+ *   with or without words after it, which stay text; without the shape it is text, no note.
+ * - D2 (a), an opener at the end of a text line with the JSON on the next lines (the shape decides, as D1).
+ * - D3 (a), a bare fence whose first line is the kind (`````\nmindstone-persona-proposal`): a code box
+ *   showing the JSON.
+ * - D4 (a), JSON on a fence's own info line (````mindstone-persona-proposal {...}`): with words after the
  *   JSON on that line, the shape decides, as D1.
- * - D5, doubled openers: an opener just before another is part of it.
- * - D6, a block whose JSON object ends before more text ends there, and that text is read as Markdown
- *   again: when it never closes (CommonMark runs it to the end of its container), and when the fence that
- *   closed it belongs to a code block that opens in that text.
- * - D7, a fence-only line right after a D1, D2 or D6 block's JSON is that block's closing fence where
- *   CommonMark's own pairing breaks: the code block it would open is empty, or holds a fence line with an
- *   info string or a proposal opener, so the closing fence pairs with the next fence and shows what is
- *   between (a real block's JSON, or text) as code. Not after a line that already closed the block, and not when the code
- *   block it would open wraps an example or holds only code (see `endAfterJson`).
- * - D8, an opener on a lazy line of a blockquote (a line with no `>` of its own, which the parser keeps
- *   in the quote) is read at the quote's parent level.
+ * - D5 (a), doubled openers in text: an opener just before another is part of it.
+ * - D6 (a), a block whose JSON object ends before more text ends there, and that text is read again: when
+ *   it never closes (CommonMark runs it to the end of its container), and when the fence that closed it
+ *   belongs to a code block that opens in that text. CommonMark would show the JSON raw in a code box that
+ *   swallows the text after it.
+ * - D7 (b), a fence-only line right after a D1, D2 or D6 block's JSON is that block's closing fence where
+ *   cutting the block leaves CommonMark pairing that line wrongly: the code block it would open is empty,
+ *   never closed, or holds a fence line of its own kind it can't hold (an info string, or a proposal
+ *   opener, after a run of the same character at least as long). Worked example, D7f:
+ *   `Here it is: ```mindstone-persona-proposal {...}` then ```` ``` ````, `Now run:` and a ```` ```bash ````
+ *   block: with the block cut, the lone fence would pair with the bash block's fence and put `Now run:` in
+ *   a code box; taken as the block's close, `Now run:` stays text and the bash block stays code. Not after a
+ *   line that already closed the block, not before a block of its own (D3), and not when the code block it
+ *   would open pairs rightly: no fence line of its own kind in it, only code or an example of the other
+ *   fence (`endAfterJson`).
+ * - D8 (a), an opener on a lazy line of a blockquote (a line with no `>` of its own, which the parser keeps
+ *   in the quote) is read at the quote's parent level: the Console shows it as quote text.
+ * - HTML blocks (a), PM ruling: the Console and the connectors show HTML as literal text, so a block in one
+ *   is read as in text.
  *
- * Cost (#416 review): a reply is read a piece at a time, cut at settled lines (`Settle`): the stored reply
- * a window at a time, a stream the lines after the last settled one (ReplyStreamFilter). A piece is parsed
- * again only after a region changes what follows it. Limits, with what happens past them:
- * RESHAPE_LIMIT and STREAM_UNSETTLED_LIMIT.
+ * Cost (#416 review: a denial-of-service fix): a reply with no proposal fence name isn't parsed at all.
+ * Otherwise only its first CLASSIFY_LIMIT characters, before any deeply nested line (DEEP_NESTING), are
+ * read, a piece at a time, cut at settled lines (`Settle`): the stored reply in windows, a stream the lines
+ * after the last settled one (ReplyStreamFilter), with READ_RESHAPES blocks a read. Past a limit the reply
+ * is read fail safe (UNREAD_PROPOSAL_NOTE), or, past RESHAPE_LIMIT blocks, cut (RESHAPE_LIMIT_NOTE); a
+ * stream holds at the same place, so the stored reply starts with what was streamed.
  */
 
 const PROPOSAL_KINDS = "memory|calendar|persona|skill|network";
@@ -59,8 +77,8 @@ const FENCE_ONLY_LINE = /^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$/;
 /** A line with its own blockquote marker: an opener on it is quoted (an example); on a lazy line it isn't (D8). */
 const QUOTED_LINE = /^[ \t]{0,3}>/;
 /**
- * Blocks that change what follows them (so the text is parsed again after each), at most, per reply.
- * The reply is cut at the block that would pass it: the stored reply is the text before it and
+ * Blocks, at most, per reply (the text is parsed again after each cut). The reply is cut at the block
+ * that would pass it: the stored reply is the text before it and
  * RESHAPE_LIMIT_NOTE (the rest, text included, isn't shown or stored), and a stream holds from there, so
  * what was shown is the start of the stored reply.
  */
@@ -86,8 +104,8 @@ const DEEP_NESTING = /^(?:[ \t]{0,3}>[ \t]?){33}|^[ \t]{64,}(?:[-*+]|\d{1,9}[.)]
  * cause (#416 review: a denial-of-service fix): see `splitProposalBlocks`.
  */
 export const CLASSIFY_LIMIT = 24_000;
-/** Re-parses after a block that changes what follows it, per read (a window, or a stream's read of its unsettled lines). */
-const READ_RESHAPES = 1;
+/** Blocks per read (a window, or a stream's read of its unsettled lines), each cut and the text parsed again: past them the read must settle before the next block, else it is fail safe. */
+const READ_RESHAPES = 4;
 /**
  * Unsettled text with a proposal fence name in it that a stream reads again on a new line, at most
  * (about 2 ms of parsing). Past it the stream holds until the reply ends, and the stored reply is shown
@@ -97,7 +115,7 @@ export const STREAM_UNSETTLED_LIMIT = 2_000;
 
 export type ProposalBlock = { kind: string; body: string; unterminated?: boolean };
 
-type Region = { start: number; end: number; block?: ProposalBlock; reshapes?: boolean };
+type Region = { start: number; end: number; block?: ProposalBlock };
 
 type Parsed = {
   /** Real proposal fences: [start, end), the kind, where the body is, and whether a closing fence ended it. */
@@ -113,7 +131,7 @@ type Parsed = {
   /** Where a top-level list item starts, at the margin: a stream can settle there (see `settle`). */
   topItemStarts: Set<number>;
   /** Fences that aren't proposals: where they start, whether a closing fence ended them, and whether they wrap a proposal's example (D7). */
-  ordinaryFences: Array<{ start: number; end: number; closed: boolean; wrapsExample: boolean; pairsWrongly: boolean }>;
+  ordinaryFences: Array<{ start: number; end: number; closed: boolean; pairsWrongly: boolean }>;
 };
 
 /** Where the JSON object that `text` starts with ends (just past its `}`), or -1 when it doesn't end in `text`. */
@@ -267,11 +285,11 @@ function parseReply(text: string): Parsed {
     } else {
       codeRanges.push([start, end]);
       const content = source.slice(contentStart, closeStart);
-      // Empty, holding a fence line with an info string (one that opens a block), or holding a proposal
-      // opener: read after a block's JSON, this is the block's closing fence paired with a later fence (D7).
-      ANY_OPENER.lastIndex = 0;
-      const pairsWrongly = !content.trim() || /^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*\S/m.test(content) || ANY_OPENER.test(content);
-      ordinaryFences.push({ start, end, closed, wrapsExample: wrapsExample(source.slice(start, openerEnd), content), pairsWrongly });
+      // Empty, or holding a line that opens a fence of its own kind it can't hold (an info string or a
+      // proposal opener after a run of the same character, at least as long): read after a block's JSON,
+      // this is the block's closing fence paired with a later fence (D7).
+      const pairsWrongly = !content.trim() || opensOwnKind(source.slice(start, openerEnd), content);
+      ordinaryFences.push({ start, end, closed, pairsWrongly });
       // Open at the end and at the top level: the line being written is its content or its closing fence.
       // (In a quote or a list, a line can end the container, and the fence with it.)
       if (!closed && end >= textEnd && quoteDepth === 0 && listDepth === 0) openOrdinaryFence = true;
@@ -283,17 +301,21 @@ function parseReply(text: string): Parsed {
 }
 
 /**
- * A code block wraps a proposal's example (D7) when it holds an opener its own fence can't be closed by:
- * a fence of the other character, or a shorter one (````` ```` ````` around ```` ``` ````). One that a
- * fence like the opener's would close (```` ``` ```` before ```` ```mindstone-… ````) doesn't: the inner
- * block's closing fence closes it, so it is not a wrapper but a block's closing fence pairing with a later one.
+ * Content holding a fence line with an info string, or a proposal opener, after a run of the code block's own
+ * character at least as long: a code block can't hold one (its closing fence closes the outer block), so the
+ * code block is a block's closing fence paired with a later fence. An example of the other fence, or a
+ * shorter run (````` ```` ````` around ```` ``` ````), doesn't count: a wrapper holds those.
  */
-function wrapsExample(openerLine: string, content: string): boolean {
+function opensOwnKind(openerLine: string, content: string): boolean {
   const run = /(`{3,}|~{3,})/.exec(openerLine)?.[1] ?? "";
-  ANY_OPENER.lastIndex = 0;
-  for (let match = ANY_OPENER.exec(content); match; match = ANY_OPENER.exec(content)) {
-    const inner = match[1]!;
-    if (inner[0] !== run[0] || inner.length < run.length) return true;
+  const lines = content.split(/\r\n|\r|\n/);
+  for (const line of lines) {
+    const fence = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(\S.*)?$/.exec(line);
+    if (fence?.[2] && fence[1]![0] === run[0] && fence[1]!.length >= run.length) return true;
+    ANY_OPENER.lastIndex = 0;
+    for (let match = ANY_OPENER.exec(line); match; match = ANY_OPENER.exec(line)) {
+      if (match[1]![0] === run[0] && match[1]!.length >= run.length) return true;
+    }
   }
   return false;
 }
@@ -342,12 +364,15 @@ function endAfterJson(text: string, jsonEnd: number, stream: boolean, parsed: Pa
   // block that is empty or holds a fence line with an info string or a proposal opener (the block's closing
   // fence paired with the next fence: a real block, or the text between, would be shown as code). Then it is the block's
   // closing fence. Anywhere else CommonMark's reading stands: after a line that already closed the block
-  // (`{…}````), and for a closed code block that wraps an example or holds only code. Still open at the end
+  // (`{…}````), and for a closed code block that pairs rightly: one holding only code, or an example of the
+  // other fence with no fence line of its own kind (a wrapper). Still open at the end
   // of a stream: later lines decide.
   if (/(?:`{3,}|~{3,})/.test(rest.slice(0, runs))) return { end: beforeBreak(le), words: false, tookFence: false };
+  // A real block starts there (D3: a bare fence whose first line is the kind): CommonMark's reading stands.
+  if (parsed.fences.some((fence) => fence.kind && lineStart(text, fence.start) === le + 1)) return { end: beforeBreak(le), words: false, tookFence: false };
   const opened = parsed.ordinaryFences.find((fence) => lineStart(text, fence.start) === le + 1);
   if (opened && stream && !opened.closed && opened.end >= text.length) return undefined;
-  if (opened?.closed && (opened.wrapsExample || !opened.pairsWrongly)) return { end: beforeBreak(le), words: false, tookFence: false };
+  if (opened?.closed && !opened.pairsWrongly) return { end: beforeBreak(le), words: false, tookFence: false };
   return { end: beforeBreak(next), words: false, tookFence: true };
 }
 
@@ -375,6 +400,8 @@ type ClassifyOptions = {
 type Classified = {
   text: string;
   blocks: ProposalBlock[];
+  /** What was taken out of the text: [start, end) of each region, in the text read (#416 PM rule (b), for its test). */
+  spans: Array<[number, number]>;
   held?: boolean;
   /** Stopped at a limit: RESHAPE_LIMIT for the whole reply, or this read's READ_RESHAPES. */
   capped?: "reshape" | "read";
@@ -385,6 +412,8 @@ type Classified = {
   textBeforeStop?: string;
   /** Characters parsed (every pass). */
   parsedChars: number;
+  /** The text ends where a block that was its lines' whole text was cut: the line break after it, still to come, goes with it. */
+  endsWithCut?: boolean;
 };
 
 /**
@@ -406,18 +435,18 @@ export function splitProposalBlocks(
 ): Omit<Classified, "parsedChars"> & { cut?: boolean; unread?: boolean } {
   if (options.stream) return classify(replyText, { hold: true, readLimit: true, reshapesBefore: options.reshapesBefore });
   // No proposal fence name: no block, nothing to parse (the common case).
-  if (!ANY_PROPOSAL_NAME.test(replyText)) return { text: replyText, blocks: [] };
+  if (!ANY_PROPOSAL_NAME.test(replyText)) return { text: replyText, blocks: [], spans: [] };
   const end = readableEnd(replyText);
   const tail = replyText.slice(end);
   const read = readPieces(replyText.slice(0, end), end < replyText.length);
-  if (read.cut) return { text: `${read.text.trimEnd()}\n\n${RESHAPE_LIMIT_NOTE}`, blocks: read.blocks, cut: true };
+  if (read.cut) return { text: `${read.text.trimEnd()}\n\n${RESHAPE_LIMIT_NOTE}`, blocks: read.blocks, spans: read.spans, cut: true };
   // Fail safe: a piece over its limits, a block undecided where reading stops, or a fence name past it.
   // Nothing is proposed, the rest is shown as written, and the note says so.
   if (read.stoppedAt !== undefined || ANY_PROPOSAL_NAME.test(tail)) {
     const at = read.stoppedAt ?? end;
-    return { text: `${`${read.text}${replyText.slice(at)}`.trimEnd()}\n\n${UNREAD_PROPOSAL_NOTE}`, blocks: [], unread: true };
+    return { text: `${`${read.text}${replyText.slice(at)}`.trimEnd()}\n\n${UNREAD_PROPOSAL_NOTE}`, blocks: [], spans: read.spans, unread: true };
   }
-  return { text: `${read.text}${tail}`, blocks: read.blocks, ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
+  return { text: `${read.text}${tail}`, blocks: read.blocks, spans: read.spans, ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
 }
 
 /**
@@ -450,61 +479,108 @@ function completeLinesEnd(text: string, limit: number): number {
  * stream could have shown from the last settled line (its longest read, STREAM_UNSETTLED_LIMIT), so the
  * stored reply starts with whatever was streamed.
  */
-function readPieces(text: string, more: boolean): { text: string; blocks: ProposalBlock[]; cut?: boolean; stoppedAt?: number; openOrdinaryFence?: boolean } {
+function readPieces(text: string, more: boolean): { text: string; blocks: ProposalBlock[]; spans: Array<[number, number]>; cut?: boolean; stoppedAt?: number; openOrdinaryFence?: boolean } {
   let at = 0;
   let frozen = "";
   let reshapes = 0;
   const blocks: ProposalBlock[] = [];
+  const spans: Array<[number, number]> = [];
+  const add = (read: { blocks: ProposalBlock[]; spans: Array<[number, number]> }) => {
+    blocks.push(...read.blocks);
+    spans.push(...read.spans.map(([start, end]) => [at + start, at + end] as [number, number]));
+  };
+  // The spans before a stop: the regions that end before the line it stopped on.
+  const before = (read: Classified) => [...spans, ...read.spans.filter(([start]) => start < read.stoppedLine!).map(([start, end]) => [at + start, at + end] as [number, number])];
   let size = FINAL_WINDOW;
-  const stop = (read: Classified) => ({ text: `${frozen}${read.textBeforeStop!}`, blocks: [], stoppedAt: at + read.stoppedLine! });
+  const stop = (read: Classified) => ({ text: `${frozen}${read.textBeforeStop!}`, blocks: [], spans: before(read), stoppedAt: at + read.stoppedLine! });
   const failSafe = () => {
     // A stream's longest read from here: its unsettled limit, in complete lines.
     const rest = text.slice(at);
     const piece = rest.length <= STREAM_UNSETTLED_LIMIT ? rest : rest.slice(0, completeLinesEnd(rest, STREAM_UNSETTLED_LIMIT));
     const read = classify(piece, { hold: true, readLimit: true, reshapesBefore: reshapes });
     if (read.stoppedLine !== undefined) return stop(read);
-    return { text: `${frozen}${read.text}`, blocks: [], stoppedAt: at + piece.length };
+    add({ blocks: [], spans: read.spans });
+    return { text: `${frozen}${read.text}`, blocks: [], spans, stoppedAt: at + piece.length };
   };
+  // Characters parsed since the last settled line (windows read again, larger, when none settles).
+  let unsettledParsed = 0;
   for (;;) {
     const rest = text.slice(at);
     // No fence name left: the rest has no block and reads as written.
     if (!ANY_PROPOSAL_NAME.test(rest) && !(more && FENCE_ONLY_LINE.test(rest.slice(lineStart(rest, rest.length))))) {
-      return { text: `${frozen}${rest}`, blocks };
+      return { text: `${frozen}${rest}`, blocks, spans };
     }
     const whole = rest.length <= size;
     const piece = whole ? rest : rest.slice(0, completeLinesEnd(rest, size));
+    // A read parses its piece at most READ_RESHAPES + 2 times (once, after each cut, and for its settled
+    // line). Past the parse budget (#416 PM ruling) for text read with no settled line found, it is read
+    // fail safe from the last settled line.
+    if (unsettledParsed + piece.length * (READ_RESHAPES + 2) > PARSE_BUDGET) return failSafe();
     const read = classify(piece, { hold: !whole || more, readLimit: true, reshapesBefore: reshapes });
+    unsettledParsed += read.parsedChars;
     if (read.capped === "reshape") {
-      blocks.push(...read.blocks);
-      return { text: `${frozen}${read.text}`, blocks, cut: true };
+      add(read);
+      return { text: `${frozen}${read.text}`, blocks, spans, cut: true };
     }
     if (whole && !read.capped) {
       if (read.held) return stop(read);
-      blocks.push(...read.blocks);
-      return { text: `${frozen}${read.text}`, blocks, ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
+      add(read);
+      return { text: `${frozen}${read.text}`, blocks, spans, ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
     }
     if (read.settle) {
       frozen += read.settle.text;
-      blocks.push(...read.settle.blocks);
+      add(read.settle);
       at += read.settle.at;
       reshapes = read.settle.reshapes;
       size = FINAL_WINDOW;
+      unsettledParsed = 0;
       continue;
     }
     // Over this read's re-parses with no settled line before: fail safe.
     if (read.capped === "read") return failSafe();
+    // No settled line in it, but nothing after it can change how it reads: no fence character (no code
+    // block can open or close), so no fence name either, and no setext underline on the next line. Its
+    // reading stands and the rest reads as written (#416: a block over a long sub-list re-read whole).
+    if (!more && !read.held && !read.openOrdinaryFence && !read.endsWithCut) {
+      const after = rest.slice(piece.length);
+      if (!/[`~]/.test(after) && !SETEXT_NEXT.test(after)) {
+        add(read);
+        return { text: `${frozen}${read.text}${after}`, blocks, spans };
+      }
+    }
     // No settled line in it (a long quote, say): a larger window.
     size *= 2;
   }
 }
+
+/**
+ * Characters a stored reply's read may parse with no settled line found (a window, read again and larger
+ * when none settles, and again after each cut): a window that could take it past this is read fail safe
+ * from the last settled line instead. Reading that settles as it goes resets it, and is bounded by
+ * CLASSIFY_LIMIT, the windows and RESHAPE_LIMIT; long text with no settled line before a fence name reaches it.
+ */
+const PARSE_BUDGET = 6 * CLASSIFY_LIMIT;
+
+/** A setext underline as the first line of the text after a window (it would make the window's last line a heading). */
+const SETEXT_NEXT = /^(?:\r\n|\r|\n)[ \t]{0,3}(?:=+|-+)[ \t]*(?:\r\n|\r|\n|$)/;
 
 /** The text a final read classifies at a time (doubled when it has no settled line, up to the readable part). */
 const FINAL_WINDOW = 2_048;
 
 function classify(replyText: string, options: ClassifyOptions): Classified {
   const stream = options.hold === true;
+  // The text as it reads with the blocks so far cut out (#416 PM rule (b): what is shown is the reply with
+  // each block cut out cleanly), and where each cut was, to map its positions back to `replyText`.
   let masked = replyText;
-  const regions: Region[] = [];
+  const cuts: Array<{ at: number; length: number }> = [];
+  const toOriginal = (at: number) => {
+    let position = at;
+    for (let index = cuts.length - 1; index >= 0; index -= 1) if (position >= cuts[index]!.at) position += cuts[index]!.length;
+    return position;
+  };
+  const regions: Array<Region & { original: [number, number] }> = [];
+  let stale = false;
+  let endsWithCut = false;
   let cursor = 0;
   let heldAt = -1;
   let capped: Classified["capped"];
@@ -512,10 +588,16 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
   let parsed = parseReply(masked);
   let parsedChars = masked.length;
   let reshapes = options.reshapesBefore ?? 0;
-  // Each pass handles the first candidate at or after `cursor`. A region is taken out of the text the
-  // parser reads (spaces, and a line break where text follows on its last line); the text is parsed again
-  // only when the region changes what follows it.
+  // Each pass handles the first candidate at or after `cursor`. A region is cut out of the text, and the
+  // text is parsed again before the next candidate is read.
   for (let guard = 0; guard < 100_000; guard += 1) {
+    // No fence name left (and, when holding, no bare fence at the end whose next line may name its kind, D3).
+    if (!ANY_PROPOSAL_NAME.test(masked.slice(cursor)) && !(stream && FENCE_ONLY_LINE.test(masked.slice(lineStart(masked, masked.length))))) break;
+    if (stale) {
+      parsed = parseReply(masked);
+      parsedChars += masked.length;
+      stale = false;
+    }
     const fence = parsed.fences.find((item) => item.start >= cursor);
     let textMatch: RegExpExecArray | undefined;
     TEXT_OPENER.lastIndex = cursor;
@@ -526,10 +608,6 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
     }
     if (!fence && !textMatch) break;
     let region: Region | undefined;
-    // A fence region changes what follows it when it ends before the fence does (D4 with words, D6). A
-    // text-form one does unless it leaves text before it on its line and none after (see below).
-    let fenceReshapes = false;
-    let textForm = false;
     if (fence && (!textMatch || fence.start <= textMatch.index)) {
       if (!fence.kind) {
         // A bare fence at the end with nothing in it yet (D3): only the next line decides.
@@ -543,7 +621,7 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
       const brace = masked[bodyStart] === "{" ? jsonObjectEnd(masked.slice(bodyStart, fence.bodyEnd)) : -1;
       const after = brace > 0 ? endAfterJson(masked, bodyStart + brace, stream, parsed) : undefined;
       if (brace > 0 && !after && stream) { heldAt = fence.start; break; }
-      const json = brace > 0 ? replyText.slice(bodyStart, bodyStart + brace) : "";
+      const json = brace > 0 ? masked.slice(bodyStart, bodyStart + brace) : "";
       if (fence.withJson && after?.words) {
         // D4 with words after the JSON on the info line: the shape decides, as D1.
         if (!textFormIsBlock(fence.kind, json, true)) {
@@ -551,26 +629,23 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
           continue;
         }
         region = { start: fence.start, end: after.end, block: { kind: fence.kind, body: json } };
-        fenceReshapes = true;
       } else {
         // D6: its JSON object ends before more text, and the block is unclosed, or closed by the fence of
         // a code block that opens after the JSON.
         const tail = after ? masked.slice(after.end, fence.bodyEnd) : "";
-        const cut = Boolean(after && tail.trim() && (open || /(?:^|\n)[ \t]{0,3}(?:`{3,}|~{3,})/.test(tail)));
+        const cut = Boolean(after && tail.trim() && (open || /(?:^|[\r\n])[ \t]{0,3}(?:`{3,}|~{3,})/.test(tail)));
         if (cut) {
           region = { start: fence.start, end: after!.end, block: { kind: fence.kind, body: json } };
-          fenceReshapes = true;
         } else if (open && brace > 0 && after) {
           // Never closed, but its JSON ends with nothing after it (a closing fence on the JSON's line, say).
           region = { start: fence.start, end: fence.end, block: { kind: fence.kind, body: json } };
         } else if (fence.closed) {
-          region = { start: fence.start, end: fence.end, block: { kind: fence.kind, body: replyText.slice(bodyStart, fence.bodyEnd).trimEnd() } };
+          region = { start: fence.start, end: fence.end, block: { kind: fence.kind, body: masked.slice(bodyStart, fence.bodyEnd).trimEnd() } };
         } else {
-          region = { start: fence.start, end: fence.end, block: { kind: fence.kind, body: replyText.slice(bodyStart, fence.end).trimEnd(), unterminated: true } };
+          region = { start: fence.start, end: fence.end, block: { kind: fence.kind, body: masked.slice(bodyStart, fence.end).trimEnd(), unterminated: true } };
         }
       }
     } else if (textMatch) {
-      textForm = true;
       const openerStart = textMatch.index;
       const kind = textMatch[1]!.toLowerCase();
       const afterOpener = openerStart + textMatch[0].length;
@@ -584,11 +659,11 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
           if (stream) { heldAt = openerStart; break; }
           // A JSON that never ends has no shape: a persona's is text (B4); another kind's runs to the end.
           if (kind === "persona") { cursor = afterOpener; continue; }
-          region = { start: openerStart, end: masked.length, block: { kind, body: replyText.slice(jsonStart).trimEnd(), unterminated: true } };
+          region = { start: openerStart, end: masked.length, block: { kind, body: masked.slice(jsonStart).trimEnd(), unterminated: true } };
         } else {
           const after = endAfterJson(masked, jsonStart + end, stream, parsed);
           if (!after) { heldAt = openerStart; break; }
-          const json = replyText.slice(jsonStart, jsonStart + end);
+          const json = masked.slice(jsonStart, jsonStart + end);
           if (!textFormIsBlock(kind, json, after.words)) { cursor = afterOpener; continue; }
           region = { start: openerStart, end: after.end, block: { kind, body: json } };
         }
@@ -613,11 +688,11 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
             if (end < 0) {
               if (stream) { heldAt = openerStart; break; }
               if (kind === "persona") { cursor = afterOpener; continue; }
-              region = { start: openerStart, end: masked.length, block: { kind, body: replyText.slice(bodyStart).trimEnd(), unterminated: true } };
+              region = { start: openerStart, end: masked.length, block: { kind, body: masked.slice(bodyStart).trimEnd(), unterminated: true } };
             } else {
               const after = endAfterJson(masked, bodyStart + end, stream, parsed);
               if (!after) { heldAt = openerStart; break; }
-              const json = replyText.slice(bodyStart, bodyStart + end);
+              const json = masked.slice(bodyStart, bodyStart + end);
               if (!textFormIsBlock(kind, json, false)) { cursor = afterOpener; continue; }
               region = { start: openerStart, end: after.end, block: { kind, body: json } };
             }
@@ -629,51 +704,74 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
       }
     }
     if (!region) break;
-    if (textForm) {
-      // Text before it on its line and none after, within the line: the line stays a paragraph line and
-      // nothing after it reads differently. Anything else (a line left empty, text moved to a line of its
-      // own, a fence line taken) can.
-      const ls = lineStart(masked, region.start);
-      const le = lineEnd(masked, region.start);
-      const textBefore = masked.slice(ls, region.start).trim() !== "";
-      const textAfter = masked.slice(region.end, lineEnd(masked, region.end)).trim() !== "";
-      region.reshapes = !(region.end <= le && textBefore && !textAfter);
-    } else region.reshapes = fenceReshapes;
-    if (region.reshapes && reshapes >= RESHAPE_LIMIT) {
+    if (reshapes >= RESHAPE_LIMIT) {
       // Past the limit: the reply is cut here (a stream holds here until it ends).
       heldAt = region.start;
       capped = "reshape";
       break;
     }
-    if (region.reshapes && options.readLimit && readReshapes >= READ_RESHAPES) {
+    if (options.readLimit && readReshapes >= READ_RESHAPES) {
       heldAt = region.start;
       capped = "read";
       break;
     }
-    regions.push(region);
-    cursor = region.end;
-    masked = maskRegion(masked, region);
-    if (region.reshapes) {
-      reshapes += 1;
-      readReshapes += 1;
-      parsed = parseReply(masked);
-      parsedChars += masked.length;
-    }
+    const [cutStart, cutEnd] = cleanCut(masked, region);
+    // A block cut with its lines at the very end, with no line break after it yet (one may still come).
+    endsWithCut = cutEnd >= masked.length && cutStart === lineStart(masked, region.start) && cutStart > 0 && !/[\r\n]$/.test(masked.slice(cutStart, cutEnd));
+    regions.push({ ...region, original: [toOriginal(cutStart), toOriginal(cutStart) + (cutEnd - cutStart)] });
+    masked = `${masked.slice(0, cutStart)}${masked.slice(cutEnd)}`;
+    cuts.push({ at: cutStart, length: cutEnd - cutStart });
+    cursor = cutStart;
+    reshapes += 1;
+    readReshapes += 1;
+    stale = true;
   }
-  const stoppedLine = heldAt >= 0 ? lineStart(replyText, heldAt) : undefined;
+  if (stale) {
+    parsed = parseReply(masked);
+    parsedChars += masked.length;
+  }
+  const stoppedLine = heldAt >= 0 ? lineStart(masked, heldAt) : undefined;
   return {
-    text: render(replyText, regions, heldAt).text,
+    // Held: the text before the block it waits on, without openers or spaces at its end.
+    text: heldAt >= 0 ? stripTrailingOpeners(masked.slice(0, heldAt)).replace(/[ \t\uFEFF]+$/, "").replace(/(?:\r\n|\r|\n)$/, "") : masked,
     blocks: regions.flatMap((region) => (region.block ? [region.block] : [])),
+    spans: regions.map((region) => region.original),
     ...(heldAt >= 0 ? { held: true } : {}),
     ...(capped ? { capped } : {}),
     ...(parsed.openOrdinaryFence && heldAt < 0 ? { openOrdinaryFence: true } : {}),
     // A read capped by its re-parses may still settle before the block that capped it.
-    ...((stream && capped !== "reshape") || capped === "read" ? settle(replyText, masked, parsed, regions, heldAt, options.reshapesBefore ?? 0) : {}),
-    ...(stoppedLine !== undefined
-      ? { stoppedLine, textBeforeStop: render(replyText.slice(0, stoppedLine), regions.filter((region) => region.end < stoppedLine), -1).text }
-      : {}),
+    ...((stream && capped !== "reshape") || capped === "read" ? settle(masked, settledLine(masked, parsed, heldAt), regions, options.reshapesBefore ?? 0, toOriginal) : {}),
+    ...(stoppedLine !== undefined ? { stoppedLine: toOriginal(stoppedLine), textBeforeStop: masked.slice(0, stoppedLine) } : {}),
+    ...(endsWithCut && heldAt < 0 ? { endsWithCut: true } : {}),
     parsedChars,
   };
+}
+
+/**
+ * What a region's cut takes out of the text (#416 PM rule (b): the reply renders as it would with the
+ * block cut out cleanly). A block that is its lines' whole text goes with its indent and the line break
+ * that ends it; text before it on its line stays (doubled openers just before it go too, D5, and the
+ * spaces before it when nothing follows it), and so does text after it on its last line.
+ */
+function cleanCut(text: string, whole: Region): [number, number] {
+  // A region that runs into the next line's start (a fence ended by its container) ends at its own line's end.
+  let regionEnd = whole.end;
+  while (regionEnd > whole.start && /[\r\n]/.test(text[regionEnd - 1]!)) regionEnd -= 1;
+  const region = { start: whole.start, end: regionEnd };
+  const ls = lineStart(text, region.start);
+  const before = text.slice(ls, region.start);
+  const kept = stripTrailingOpeners(before).replace(/[ \t\uFEFF]+$/, "");
+  const le = lineEnd(text, region.end);
+  const textAfter = text.slice(region.end, le).replace(/\r$/, "").trim() !== "";
+  if (!kept.trim()) {
+    if (textAfter) return [ls, region.end];
+    // Whole lines: the line break that ends the last one too (a CRLF whole).
+    const breakLength = le >= text.length ? 0 : text[le] === "\r" && text[le + 1] === "\n" ? 2 : 1;
+    return [ls, le + breakLength];
+  }
+  // Text before it: one space between it and text after, none at the line's end.
+  const keptEnd = ls + kept.length;
+  return [textAfter && keptEnd < region.start && /[ \t]/.test(text[keptEnd]!) ? keptEnd + 1 : keptEnd, textAfter ? region.end : Math.max(region.end, le - (text[le - 1] === "\r" ? 1 : 0))];
 }
 
 const NON_SPACE = /\S/g;
@@ -685,102 +783,60 @@ const NON_SPACE = /\S/g;
  * that changed what followed them), and the text from `at` on reads the same parsed on its own. The same
  * lines are settled whatever the read's bounds, so a stream and the stored reply freeze at the same places.
  */
-export type Settle = { at: number; text: string; blocks: ProposalBlock[]; reshapes: number };
+export type Settle = { at: number; text: string; blocks: ProposalBlock[]; spans: Array<[number, number]>; reshapes: number };
 
 /**
  * A line that, after a line with text, reads the same on its own (#416 review): one starting with a
  * letter, digits that aren't a list marker, or a character that starts no block (`|`, `(`, quotes), or
- * an ATX heading's `#` (which starts a heading after a paragraph too). A line that only continues a
+ * one whose block starts after a paragraph too (an ATX heading's `#`, a fence's backticks or tildes). A line that only continues a
  * paragraph when one is open (`<tag>`, `2.`, `===`, `[a]:`, an indent) isn't.
  */
-const SETTLED_AFTER_TEXT = /^(?:\p{L}|\d+(?![\d.)])|[|("'#])/u;
+const SETTLED_AFTER_TEXT = /^(?:\p{L}|\d+(?![\d.)])|[|("'#`~])/u;
 
-function settle(replyText: string, masked: string, parsed: Parsed, regions: Region[], heldAt: number, reshapesBefore: number): { settle?: Settle } {
-  const limit = heldAt >= 0 ? heldAt : masked.length;
+/**
+ * The last settled line of the text as read (see `Settle`), judged on the text with its blocks cut out.
+ * Held (a block still undecided, or the read stopped at a block): only lines before the held block's line,
+ * which its cut will change.
+ */
+function settledLine(masked: string, parsed: Parsed, heldAt: number): number {
+  const limit = heldAt >= 0 ? lineStart(masked, heldAt) : masked.length + 1;
   let best = 0;
   let previousBlank = true;
   let start = 0;
-  LINE_BREAK.lastIndex = 0;
-  for (;;) {
-    const match = LINE_BREAK.exec(masked);
-    const end = match ? match.index : masked.length;
+  while (start < limit && start <= masked.length) {
+    const end = lineEnd(masked, start);
     const line = masked.slice(start, end);
     if (
       start > 0 &&
-      start <= limit &&
       // At the margin, and either after an empty line or a line no earlier line can turn into something else.
       // (Not a byte-order mark: one at the start of the text read on its own would be dropped, C3.)
       // Or a top-level list item's first line: the items before it read the same without it, and it
       // starts a list read on its own as it starts an item.
       (parsed.topItemStarts.has(start) ||
-        ((previousBlank ? /^[^ \t\r\n\uFEFF]/.test(line) : SETTLED_AFTER_TEXT.test(line)) && !inRanges(parsed.containerRanges, start))) &&
-      // Not inside a region, and not after a block later lines could still change (held, see heldAt).
-      !regions.some((region) => region.start < start && start <= region.end)
+        ((previousBlank ? /^[^ \t\r\n\uFEFF]/.test(line) : SETTLED_AFTER_TEXT.test(line)) && !inRanges(parsed.containerRanges, start)))
     ) {
       best = start;
     }
     previousBlank = !line.trim();
-    if (!match) break;
-    start = match.index + 1;
+    if (end >= masked.length) break;
+    start = end + 1;
   }
+  return best;
+}
+
+function settle(masked: string, best: number, regions: Array<Region & { original: [number, number] }>, reshapesBefore: number, toOriginal: (at: number) => number): { settle?: Settle } {
   if (!best) return {};
-  const before = regions.filter((region) => region.end < best);
+  // The regions cut before the settled line.
+  const original = toOriginal(best);
+  const before = regions.filter((region) => region.original[0] < original);
   return {
     settle: {
-      at: best,
-      text: render(replyText.slice(0, best), before, -1).text,
+      at: original,
+      text: masked.slice(0, best),
       blocks: before.flatMap((region) => (region.block ? [region.block] : [])),
-      reshapes: reshapesBefore + before.filter((region) => region.reshapes).length,
+      spans: before.map((region) => region.original),
+      reshapes: reshapesBefore + before.length,
     },
   };
 }
 
-/** The text the parser reads with a region taken out: spaces, and a line break before text after it on its last line. */
-function maskRegion(text: string, region: Region): string {
-  // Line breaks stay as written (a carriage return on its own is one, as CommonMark reads it).
-  const inner = text.slice(region.start, region.end).replace(/[^\r\n]/g, " ");
-  const textAfter = text.slice(region.end, lineEnd(text, region.end)).trim().length > 0;
-  const replaced = textAfter && inner.length > 0 && !/[\r\n]$/.test(inner) ? `${inner.slice(0, -1)}\n` : inner;
-  return `${text.slice(0, region.start)}${replaced}${text.slice(region.end)}`;
-}
-
-/**
- * The reply's text with its regions taken out, as before: the text before a region on its line stays a
- * line (trailing openers off, D5), a block leaves an empty line, and text after it on its last line
- * starts the next line. A region with no block (a dropped doubled opener) leaves nothing.
- */
-function render(text: string, regions: Region[], heldAt: number): { text: string } {
-  let out = "";
-  let at = 0;
-  const cut = (region: Region, held: boolean) => {
-    const ls = lineStart(text, region.start);
-    if (ls < at) {
-      // Starts on the line the previous region ended on: its text before it is that line's rest.
-      out += text.slice(at, region.start).replace(/[ \t]+$/, "");
-    } else {
-      out += text.slice(at, ls);
-      const before = stripTrailingOpeners(text.slice(ls, region.start)).replace(/[ \t\uFEFF]+$/, "");
-      if (region.block || held) out += before ? `${before}\n` : "";
-      else out += before;
-    }
-    if (held) return;
-    if (region.block) out += "";
-    const le = lineEnd(text, region.end);
-    // The rest of its last line: its text, and a CRLF's CR kept as written (the stream's complete lines end
-    // before the CR and put the break back whole, so both read the same).
-    const rest = text.slice(region.end, le);
-    const cr = rest.endsWith("\r") ? "\r" : "";
-    const after = rest.slice(0, rest.length - cr.length).replace(/^[ \t]+/, "");
-    if (region.block && after.trim()) out += `\n${after}`;
-    else if (!region.block && after) out += ` ${after}`;
-    out += cr;
-    at = le;
-  };
-  for (const region of regions) cut(region, false);
-  if (heldAt >= 0) {
-    cut({ start: heldAt, end: heldAt }, true);
-    return { text: out.replace(/\n$/, "") };
-  }
-  out += text.slice(at);
-  return { text: out };
-}

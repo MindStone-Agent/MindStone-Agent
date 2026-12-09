@@ -9627,9 +9627,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const live = input.stream === true ? openAiLiveStream(res, { id: `chatcmpl-${randomUUID()}`, model }) : undefined;
     const shown = new ReplyStreamFilter();
     // A hold (a proposal block not yet decided, or the filter's limits, #416): after a second of it the
-    // client is told, once per hold, so it doesn't look like a stall.
-    let heldSince: number | undefined;
+    // client is told, once per hold, so it doesn't look like a stall. A timer, so it is said even while the
+    // model writes nothing; it is cleared when the hold ends and when the run does.
+    let heldTimer: ReturnType<typeof setTimeout> | undefined;
     let heldSaid = false;
+    const stopHeld = (): void => {
+      if (heldTimer) clearTimeout(heldTimer);
+      heldTimer = undefined;
+      heldSaid = false;
+    };
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
     const failStream = (failure?: unknown): void => {
@@ -9713,15 +9719,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   endedOnFailure = false;
                   const more = shown.push(event.text);
                   live.write(more);
-                  if (more || !shown.holding) {
-                    heldSince = undefined;
-                    heldSaid = false;
-                  } else {
-                    heldSince ??= Date.now();
-                    if (!heldSaid && Date.now() - heldSince >= REPLY_HELD_STATUS_AFTER_MS) {
+                  if (more || !shown.holding) stopHeld();
+                  else if (!heldTimer && !heldSaid) {
+                    heldTimer = setTimeout(() => {
+                      heldTimer = undefined;
+                      if (!shown.holding || clientGone || res.writableEnded) return;
                       heldSaid = true;
                       live.status("reply_held", REPLY_HELD_STATUS_TEXT);
-                    }
+                    }, REPLY_HELD_STATUS_AFTER_MS);
+                    heldTimer.unref?.();
                   }
                 }
               },
@@ -9729,6 +9735,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           : {}),
       });
     } catch (error) {
+      stopHeld();
       res.off("close", onClientClose);
       if (identityFormation) releaseIdentityFormation(agentId);
       // Nobody is there to be told: the stop is already in the log.
@@ -9743,6 +9750,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       throw error;
     }
+    stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
     if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
