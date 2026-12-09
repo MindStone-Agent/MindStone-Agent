@@ -52,7 +52,22 @@ const FENCE = "mindstone-persona-proposal";
 const installed = ["assessment-plan", "calendar-help", "control-mapping", "deck-builder", "deck-review", "deliverable-tracker", "email-triage", "exec-summary", "findings-writeup", "market-research", "meeting-notes", "policy-gap-review", "proposal-writer", "qa"];
 const catalog = { skills: installed, workflows: [] as string[], knowledgebases: ["handbook"] };
 let run = 0;
-function turn(replyText: string, options: { catalog?: typeof catalog; sessionKey?: string } = {}) {
+/**
+ * The reply as production stores it (#416 review): each assistant message trimmed as the pi-session
+ * capture trims it (assistantPartText), then joined by the stream filter (piSessionAllText's raw).
+ */
+function rawOf(reply: string | string[]): string {
+  const filter = new core.ReplyStreamFilter();
+  for (const part of Array.isArray(reply) ? reply : [reply]) {
+    const text = core.assistantPartText(part);
+    if (!text) continue;
+    filter.push(text);
+    filter.segmentBreak();
+  }
+  return filter.raw;
+}
+function turn(reply: string | string[], options: { catalog?: typeof catalog; sessionKey?: string } = {}) {
+  const replyText = rawOf(reply);
   run += 1;
   const store = new core.ApprovalStore({ path: join(process.env.TEMP_RUNTIME!, `approvals-${run}.json`) });
   const logged: string[] = [];
@@ -76,11 +91,16 @@ function noRawBlock(text: string, label: string): void {
   ok(!text.includes('"components"') && !text.includes('{"id"'), `${label}: the reply still holds the proposal's JSON`);
 }
 /** A reply fed to the stream filter in chunks: nothing shown at any point holds the block, and what was shown is the stored reply. */
-function streamed(replyText: string, stored: string, size: number, label: string, codeMentionsFence = false): void {
+function streamed(reply: string | string[], stored: string, size: number, label: string, codeMentionsFence = false): void {
   const filter = new core.ReplyStreamFilter();
-  for (let at = 0; at < replyText.length; at += size) {
-    filter.push(replyText.slice(at, at + size));
-    ok(codeMentionsFence || (!filter.shown.includes(FENCE) && !filter.shown.includes('{"id"')), `${label}: shown while streaming (${size}-char chunks): ${JSON.stringify(filter.shown.slice(-120))}`);
+  // Each part's live text as the model writes it (untrimmed), a message break between parts.
+  const parts = Array.isArray(reply) ? reply : [reply];
+  for (const [index, replyText] of parts.entries()) {
+    if (index > 0) filter.segmentBreak();
+    for (let at = 0; at < replyText.length; at += size) {
+      filter.push(replyText.slice(at, at + size));
+      ok(codeMentionsFence || (!filter.shown.includes(FENCE) && !filter.shown.includes('{"id"')), `${label}: shown while streaming (${size}-char chunks): ${JSON.stringify(filter.shown.slice(-120))}`);
+    }
   }
   filter.segmentBreak();
   filter.finish(stored);
@@ -98,12 +118,12 @@ function refused(replyText: string, label: string, reason: RegExp): void {
   ok(result.logged.every((line) => !/[{"]/.test(line)), `${label}: the log line carries proposal content: ${JSON.stringify(result.logged)}`);
 }
 /** An example or a mention of the fence: left exactly as written, nothing proposed, no note, nothing logged (#416 review). */
-function keptAsText(text: string, label: string): void {
+function keptAsText(text: string | string[], label: string): void {
   const result = turn(text);
-  ok(result.text === text, `${label}: the text was changed: ${JSON.stringify(result.text)}`);
+  ok(result.text === rawOf(text), `${label}: the text was changed: ${JSON.stringify(result.text)}`);
   ok(result.proposals.length === 0, `${label}: something was proposed`);
   ok(!result.events.some((entry) => /persona_proposal/.test(String(entry.metadata?.event))) && result.logged.length === 0, `${label}: a refusal was recorded`);
-  for (const size of [1, 3, 7]) streamed(text, result.text, size, label, true);
+  for (const size of [1, 2, 3, 7, 100000]) streamed(text, result.text, size, label, true);
 }
 const valid = (extra: Record<string, unknown> = {}) => JSON.stringify({ id: "wren", name: "Wren", voice: "Plain and short.", ...extra });
 const block = (json: string) => `Here is a persona.\n\n\`\`\`${FENCE}\n${json}\n\`\`\``;
@@ -274,6 +294,9 @@ check("an indented line that only starts like the fence stays text", () => {
     const result = turn(text);
     ok(result.text === text && result.proposals.length === 0, `changed: ${JSON.stringify(result.text)}`);
   }
+  // Such a line opens nothing: a real block after it is still read.
+  const later = turn(`Notes:\n\n\uFEFF\`\`\`${FENCE}s are how I propose.\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\``);
+  ok(later.proposals.some((action) => action.kind === "persona_create") && !later.text.includes('{"id"'), `a real block after it wasn't read: ${JSON.stringify(later.text)}`);
 });
 // --- 4d. Round-4 shapes: code that only mentions the fence.
 check("closed code blocks that mention the fence mid-line stay as they are", () => {
@@ -299,7 +322,6 @@ check("a 4-space indented example stays as written, no note", () => {
 check("an inline mention of the fence stays as written, no note", () => {
   keptAsText(`Use \`\`\`${FENCE} {"id":"x"}\`\`\` — that's the shape.\n\nMore.`, "inline mention");
   keptAsText(`To propose, I write \`\`\`${FENCE} {"id":"..."} and wait. Anything else?\n\nSecond paragraph stays.`, "mention without a closing fence");
-  keptAsText(`Hi. \`\`\`${FENCE} ${valid()}\`\`\` Let me know!`, "closed on the line with text after it");
 });
 check("a code block left open before a proposal-shaped block: all of it stays as written, no note", () => {
   keptAsText(`Code:\n\`\`\`js\nconsole.log(1)\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nBye.`, "open code block");
@@ -324,6 +346,107 @@ check("a doubled opener never streams the first opener", () => {
   const result = turn(text);
   noRawBlock(result.text, "doubled opener");
   for (const size of [1, 3, 7]) streamed(text, result.text, size, "doubled opener");
+});
+
+// --- 4f. Second review of #421, and the PM's ruling on same-line shapes.
+check("PM (b): the ticket's shape with a sign-off is proposed, the sign-off stays", () => {
+  for (const text of [`Here you go: \`\`\`${FENCE} ${valid()}\`\`\` Let me know!`, `Here you go: \`\`\`${FENCE} ${valid()} Let me know!`]) {
+    const result = turn(text);
+    noRawBlock(result.text, "sign-off");
+    ok(result.proposals.some((action) => action.kind === "persona_create"), `not proposed: ${JSON.stringify(result.text)}`);
+    ok(result.text.startsWith("Here you go:") && result.text.includes("Let me know!"), `text lost: ${JSON.stringify(result.text)}`);
+    for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "sign-off");
+  }
+});
+check("PM (b): an illustrative same-line example stays as text, no note", () => {
+  keptAsText(`Use \`\`\`${FENCE} {"id":"x"}\`\`\` — that's the shape.`, "illustrative");
+  keptAsText(`Like \`\`\`${FENCE} {"id":"wren","name":"Wren"}\`\`\` with your own voice.`, "missing voice");
+});
+check("an indented example at the start of the reply or of a part is never proposed", () => {
+  const example = `    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\``;
+  keptAsText([`${example}\n\nThat's the format.`], "reply start");
+  keptAsText([`\t\`\`\`${FENCE}\n\t${valid()}\n\t\`\`\`\n\nThat's the format.`], "reply start, tab");
+  keptAsText(["Let me look that up.", example], "part start");
+  keptAsText(["Let me look that up.", `\n\n${example}\n\nDone.`], "part start after blank lines");
+});
+check("a part starting with one to three spaces shows without them", () => {
+  const result = turn(["  Hello there.", "   And this."]);
+  ok(result.text === "Hello there.\n\nAnd this.", `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(["  Hello there.", "   And this."], result.text, size, "short indent");
+});
+check("a tripled opener is one block, never streamed", () => {
+  const text = `x \`\`\`${FENCE} \`\`\`${FENCE} \`\`\`${FENCE} ${valid()}`;
+  const result = turn(text);
+  noRawBlock(result.text, "tripled");
+  ok(result.proposals.some((action) => action.kind === "persona_create"), `not proposed: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "tripled");
+});
+check("a markdown example, then a quoted (````) example: neither proposed", () => {
+  keptAsText(`\`\`\`markdown\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\`\`\`\n\n\`\`\`\`\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\`\``, "markdown then ````");
+});
+check("a markdown example, then a real block: the real one is proposed and stripped", () => {
+  const example = `\`\`\`markdown\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\``;
+  for (const real of [`Here's yours:\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\``, `Here's yours: \`\`\`${FENCE} ${valid()}`]) {
+    const text = `${example}\n\n${real}`;
+    const result = turn(text);
+    const cards = result.proposals.filter((action) => action.kind === "persona_create");
+    ok(cards.length === 1 && cards[0]!.persona?.id === "wren", `proposed: ${JSON.stringify(cards.map((c) => c.persona?.id))}`);
+    ok(result.text.startsWith(example) && !result.text.slice(example.length).includes(FENCE), `stored: ${JSON.stringify(result.text)}`);
+    for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "markdown then real", true);
+  }
+});
+check("an unclosed same-line block, then a markdown example, then a real block", () => {
+  const text = `Intro \`\`\`${FENCE} ${valid({ id: "kite" })}\n\n\`\`\`markdown\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n\`\`\`\n\n\`\`\`${FENCE}\n${valid({ id: "owl" })}\n\`\`\`\nThe answer is 42.`;
+  const result = turn(text);
+  ok(result.proposals.filter((action) => action.kind === "persona_create").map((action) => action.persona?.id).join() === "kite", `proposed: ${JSON.stringify(result.proposals.map((p) => p.persona?.id))}`);
+  ok(!result.text.includes('"kite"') && !result.text.includes('"owl"') && result.text.includes('"example"') && result.text.includes("The answer is 42."), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "same-line, markdown, real", true);
+});
+check("a line ending in ``` without a brace doesn't close a block", () => {
+  const text = `Here:\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`js inline\`\`\`\n\`\`\`\n\nDone.`;
+  const result = turn(text);
+  ok(result.proposals.some((action) => action.kind === "persona_create") && !result.text.includes('{"id"'), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "inline closer without a brace", true);
+});
+check("an unclosed real block, then an indented example: the real one is proposed, the example stays", () => {
+  const example = `    \`\`\`${FENCE}\n    ${valid({ id: "example" })}\n    \`\`\``;
+  const text = `Here:\n\n\`\`\`${FENCE}\n${valid()}\n\nFor example:\n\n${example}`;
+  const result = turn(text);
+  const cards = result.proposals.filter((action) => action.kind === "persona_create");
+  ok(cards.length === 1 && cards[0]!.persona?.id === "wren" && result.text.includes(`For example:\n\n${example}`), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "unclosed then indented example", true);
+});
+check("a blockquoted block stays as text, no note", () => {
+  keptAsText(`> \`\`\`${FENCE}\n> ${valid()}\n> \`\`\``, "own-line quote");
+  keptAsText(`> \`\`\`${FENCE} ${valid()}`, "same-line quote");
+  keptAsText(`> \`\`\`${FENCE}\n${valid()}`, "opener in the quote, body outside");
+});
+check("an unclosed block, then a closed code block later: the text between stays", () => {
+  const text = `Intro.\n\n\`\`\`${FENCE}\n${valid()}\n\nHere's code:\n\`\`\`js\nx()\n\`\`\`\n\nDone.`;
+  const result = turn(text);
+  noRawBlock(result.text, "later code block");
+  ok(result.proposals.some((action) => action.kind === "persona_create"), `not proposed: ${JSON.stringify(result.text)}`);
+  ok(result.text.includes("Here's code:\n\`\`\`js\nx()\n\`\`\`") && result.text.includes("Done."), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "later code block");
+});
+check("a doubled opener across lines is one block, and the text after it stays", () => {
+  for (const text of [`x \`\`\`${FENCE}\n\`\`\`${FENCE} ${valid()}\nafter`, `\`\`\`${FENCE}\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\nafter`, `x \`\`\`${FENCE}\n\`\`\`${FENCE} ${valid()}\nafter\n\n\`\`\`js\nconst a = 1;\n\`\`\`\nmore`]) {
+    const result = turn(text);
+    noRawBlock(result.text, "doubled across lines");
+    ok(result.proposals.some((action) => action.kind === "persona_create") && result.text.includes("after"), `stored: ${JSON.stringify(result.text)}`);
+    for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "doubled across lines");
+  }
+});
+check("a real block indented under a list item is proposed and stripped", () => {
+  const text = `Steps:\n\n1. Here is the persona:\n\n    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\`\n\n2. Approve it.`;
+  const result = turn(text);
+  noRawBlock(result.text, "list item");
+  ok(result.proposals.some((action) => action.kind === "persona_create") && result.text.includes("2. Approve it."), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "list item");
+  // The same indent after a paragraph, not a list item, is an example.
+  keptAsText(`Steps done.\n\n    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\``, "indented after a paragraph");
+  // A paragraph back at the margin ends the list: an indented block after it is an example again.
+  keptAsText(`1. One.\n\nBack to prose.\n\n    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\``, "indented after the list ended");
 });
 
 // --- 5. The model is told why; the guidance.

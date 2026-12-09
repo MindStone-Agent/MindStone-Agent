@@ -35,7 +35,7 @@ npm run build:mindstone
 # The filter on its own: over random replies cut at random places, what it shows is always the start of
 # the stored reply (proposal blocks out), and the whole of it at the end.
 node --input-type=module <<'JS' || { echo "FAIL: the reply stream filter" >&2; exit 1; }
-import { ReplyStreamFilter, extractActionProposals } from "./packages/mindstone-core/dist/index.js";
+import { ReplyStreamFilter, assistantPartText, extractActionProposals } from "./packages/mindstone-core/dist/index.js";
 let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
 const pick = (a) => a[Math.floor(rnd() * a.length)];
 const P = (k, body) => "```mindstone-" + k + "-proposal\n" + body + "\n```";
@@ -55,7 +55,8 @@ const pieces = [
 let fails = 0, runs = 0, lagMax = 0;
 for (let n = 0; n < 4000; n++) {
   const segs = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => Array.from({ length: 1 + Math.floor(rnd() * 6) }, () => pick(pieces)).join(pick(["\n", "\n\n", " ", ""])));
-  const joined = segs.map((s) => s.trim()).filter(Boolean).join("\n\n");
+  // Each part as it is stored (#416): leading blank lines and trailing whitespace go, a first line's indent stays.
+  const joined = segs.map((s) => assistantPartText(s)).filter(Boolean).join("\n\n");
   const final = extractActionProposals(joined).text;
   const f = new ReplyStreamFilter(); let shown = "", ok = true;
   for (const seg of segs) {
@@ -139,8 +140,8 @@ for (let n = 0; n < 3000; n++) {
   for (const message of messages) {
     for (let i = 0; i < message.text.length;) { const k = 1 + Math.floor(rnd() * 9); shown += live.push(message.text.slice(i, i + k)); i += k; }
     live.segmentBreak({ failed: message.failed });
-    // What the executor stores: the message's own text, trimmed, when it has any.
-    if (message.text.trim()) { whole.push(message.text.trim()); whole.segmentBreak({ failed: message.failed }); }
+    // What the executor stores: the message's own text as a part (assistantPartText), when it has any.
+    if (assistantPartText(message.text)) { whole.push(assistantPartText(message.text)); whole.segmentBreak({ failed: message.failed }); }
   }
   const stored = extractActionProposals(whole.raw).text;
   if (live.raw !== whole.raw) ok = false;
