@@ -36,7 +36,7 @@ Settings (`updates` in the gateway config):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `check` | `true` | `false` turns checks off completely: no request is made, and "Check now" is refused. Use it for air-gapped installs. Anything set but `true` (such as `"false"`) counts as off, and so does an `updates` that isn't an object (`"updates": false`). A missing or unreadable config file counts as off too. While checks are off the gateway still re-reads its config on its timer, so turning checks back on needs no restart; it takes effect at the next tick (up to `intervalHours`, or 24 hours when the section isn't an object or the config couldn't be read). Restart the gateway for it to take effect at once. |
+| `check` | `true` | `false` turns checks off completely: no request is made, and "Check now" is refused. Use it so the install doesn't check for releases on its own. It doesn't make an install air-gapped: the installer still downloads from GitHub, and so does an update. Anything set but `true` (such as `"false"`) counts as off, and so does an `updates` that isn't an object (`"updates": false`). A missing or unreadable config file counts as off too. While checks are off the gateway still re-reads its config on its timer, so turning checks back on needs no restart; it takes effect at the next tick (up to `intervalHours`, or 24 hours when the section isn't an object or the config couldn't be read). Restart the gateway for it to take effect at once. |
 | `intervalHours` | `24` | Hours between checks, from 1 to 168. |
 | `repo` | `MindStone-Agent/MindStone-Agent` | The repository whose releases are checked (`owner/name`). |
 
