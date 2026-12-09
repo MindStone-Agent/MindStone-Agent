@@ -11,7 +11,7 @@
 // Each pattern runs (all matches for a global one) on long runs of every character it names and of every
 // pair of them, each ended by a character none of them matches, and on spaced and tabbed quotes 30, 60 and
 // 120 deep, at two sizes. The slower of the two must stay under a fixed bound, and the larger size must take
-// at most 2.5 times the smaller (a quadratic pattern takes 4 times). An exponential one is caught first, at
+// at most 2.5 times the smaller where it takes a millisecond or more (a quadratic pattern takes 4 times). An exponential one is caught first, at
 // small depths, before it can stall the check.
 import { readFileSync } from "node:fs";
 import ts from "typescript";
@@ -137,8 +137,9 @@ export function measure(re: RegExp, size: number): { exponential?: string; slowe
     const small = time(re, make(size));
     const large = time(re, make(2 * size));
     if (large > slowest.large) slowest = { input, small, large };
-    // Below a fifth of a millisecond the ratio is noise.
-    if (large >= 0.2 && large / Math.max(small, 0.05) > ratio.value) ratio = { input, value: large / Math.max(small, 0.05) };
+    // Below a millisecond the ratio is noise (a pattern with a match at every position allocates, and a garbage
+    // collection lands in one run or the other); a quadratic pattern takes tens of milliseconds at these sizes.
+    if (large >= 1 && large / Math.max(small, 0.25) > ratio.value) ratio = { input, value: large / Math.max(small, 0.25) };
   }
   return { slowest, ratio };
 }
