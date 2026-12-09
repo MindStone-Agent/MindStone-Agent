@@ -189,6 +189,8 @@ Whichever you pick, an announcement never arrives as the agent's own message (Ae
 
 **Q7. Reply window.** When a User replies without quoting or naming an agent, how long after an agent-started message should the reply go to that agent rather than the User's default agent? Illustrative: 30 minutes.
 
+**Q8. US government clouds (GCC High, DoD).** Not settled yet, and it decides whether option 2 in section 5 (the agent creating the 1:1 conversation) is available to federal customers at all: does `POST /v3/conversations` against a GCC High or DoD `serviceUrl` behave as it does in the commercial cloud, and does Microsoft publish the same throttling there? Until that's checked against Microsoft's sovereign-cloud documentation (and, ideally, a government tenant), agent-started messages are commercial-cloud only, and the Console says so (Aegis).
+
 ## 10. Testing, when it's built
 
 - Each decision in section 7 has a test that reaches it and checks its audit record: kill switch on, Admin off, trigger type not allowed, opted out, not paired, no conversation reference, not in `allowedSenders`, held, expired while held, capped, duplicate suppressed, failed, and sent. Every refusal lands in the notification list with its reason.
