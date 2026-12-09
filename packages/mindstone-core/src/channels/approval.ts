@@ -3,7 +3,10 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
-import { lastLineBreak, splitProposalBlocks, stripTrailingOpeners } from "./proposal-blocks.js";
+import { lastLineBreak, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners } from "./proposal-blocks.js";
+
+/** The stream's limits (#416 review), for the gateway's docs and the smokes. */
+export { RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, STREAM_UNSETTLED_LIMIT } from "./proposal-blocks.js";
 import type { ConnectorOutboundMessage } from "./connector.js";
 import { withFileLock } from "./file-lock.js";
 import {
@@ -767,7 +770,7 @@ function indentWidth(text: string): number {
 }
 
 /** A proposal fence opened on a line, with its JSON after it: the stream holds the line from it on. */
-const PARTIAL_OPENER_WITH_BODY = /^([^\n]*?)[ \t]*(?<![`~])(?:`{3,}|~{3,})(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
+const PARTIAL_OPENER_WITH_BODY = /^([^\n]*?)[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
 
 /** Blank lines at the start of a part: the only leading whitespace a part loses (#416 review). */
 const LEADING_BLANK_LINES = /^(?:[ \t]*\r?\n)+/;
@@ -779,7 +782,7 @@ const LEADING_BLANK_LINES = /^(?:[ \t]*\r?\n)+/;
  * `ReplyStreamFilter` trims each part the same way, so the reply shown and the reply stored agree.
  */
 export function assistantPartText(text: string): string {
-  return text.trim() ? partStart(text).replace(/\s+$/, "") : "";
+  return text.trim() ? partStart(text).trimEnd() : "";
 }
 
 /**
@@ -805,7 +808,7 @@ function shownOfPartialLine(partial: string): string {
   // An opener just before this one is part of it ("x ```mindstone-... ```mindstone-... {").
   if (withBody) return stripTrailingOpeners(withBody[1]!).replace(/[ \t]+$/, "");
   // Openers before the one being written may be part of it (a doubled opener): held with it.
-  return stripTrailingOpeners(partial.replace(/[ \t]*(?:`+|~+)(?:[A-Za-z0-9_+-]{1,40}[ \t]+)?[A-Za-z-]{0,40}[ \t\r]*$/, ""));
+  return stripTrailingOpeners(partial.replace(/[ \t]*(?:`+|~+)[ \t]*(?:[A-Za-z0-9_+-]{1,40}[ \t]+)?[A-Za-z-]{0,40}[ \t\r]*$/, ""));
 }
 
 /**
@@ -837,7 +840,20 @@ export class ReplyStreamFilter {
   #raw = "";
   /** The complete lines last read, and what `splitProposalBlocks` made of them (stream mode). */
   #readLines = "";
-  #readResult: ReturnType<typeof splitProposalBlocks> = { text: "", blocks: [] };
+  #readResult: { text: string; held?: boolean; openOrdinaryFence?: boolean } = { text: "" };
+  /**
+   * The complete lines up to here are settled (#416 review): read once, frozen as `#frozenText`, and only
+   * the lines after are read again as more arrive, after `#lead` (the opening lines of an ordinary fence
+   * the frozen text ends inside). `#reshapes` counts the frozen text's regions toward RESHAPE_LIMIT.
+   */
+  #frozenEnd = 0;
+  /** The frozen lines' last characters, to check the complete lines still start with them. */
+  #frozenTail = "";
+  #frozenText = "";
+  #lead = "";
+  #reshapes = 0;
+  /** The reply passed a stream limit: nothing more is shown until it ends, and then the stored reply is. */
+  #capped = false;
   /** What goes between the text so far and the next text. */
   #join = "";
   /** The current part has text: whitespace before a part's first text is dropped. */
@@ -873,7 +889,7 @@ export class ReplyStreamFilter {
         }
         // A part's start trimmed as assistantPartText trims it: a code indent is kept (#416 review).
         if (!this.#repeated) incoming = partStart(incoming);
-        const body = incoming.replace(/\s+$/, "");
+        const body = incoming.trimEnd();
         const expected = this.#repeat.slice(this.#repeated.length);
         if (expected.startsWith(body)) {
           this.#repeated += body;
@@ -933,7 +949,7 @@ export class ReplyStreamFilter {
       this.#partHasText = true;
       this.#partStart = this.#raw.length - this.#repeated.length;
     }
-    this.#raw = this.#raw.replace(/\s+$/, "");
+    this.#raw = this.#raw.trimEnd();
     if (!options.failed) this.#finishedChars = this.#raw.length;
     // A retry that broke off while still repeating added nothing new, and leaves the same text to be
     // repeated by the next one.
@@ -983,7 +999,7 @@ export class ReplyStreamFilter {
 
   /** The reply so far, before proposal blocks are taken out: parts trimmed, an empty line between. */
   get raw(): string {
-    return this.#raw.replace(/\s+$/, "");
+    return this.#raw.trimEnd();
   }
 
   #show(candidate: string): string {
@@ -1001,7 +1017,7 @@ export class ReplyStreamFilter {
    * ordinary fence. Trimmed as the stored reply is (assistantPartText), so what is shown is its start.
    */
   #candidate(): string {
-    const raw = this.#raw.replace(/\s+$/, "");
+    const raw = this.#raw.trimEnd();
     // A line break as CommonMark reads one (a lone carriage return counts), as the classifier does. The
     // complete lines end before the whole break (a CRLF's CR too), and the break is put back as written.
     const lastBreak = lastLineBreak(raw);
@@ -1012,7 +1028,7 @@ export class ReplyStreamFilter {
     const partial = raw.slice(lastBreak + 1);
     if (complete !== this.#readLines) {
       this.#readLines = complete;
-      this.#readResult = splitProposalBlocks(complete, { stream: true });
+      this.#readResult = this.#read(complete);
     }
     const read = this.#readResult;
     const partialShown = read.held ? "" : read.openOrdinaryFence ? partial : shownOfPartialLine(partial);
@@ -1020,7 +1036,50 @@ export class ReplyStreamFilter {
     // A note the runtime adds is never shown as the model writes it: the stored reply has the
     // runtime's own notes only (#307). A last paragraph that may still become one is held until
     // a blank line or the end of the reply decides it.
-    return assistantPartText(stripGatewayNotes(assistantPartText(text), { holdOpenTail: !/\n[ \t\r]*\n\s*$/.test(this.#raw) }));
+    return assistantPartText(stripGatewayNotes(assistantPartText(text), { holdOpenTail: !/\n[ \t\r]*\n/.test(this.#raw.slice(this.#raw.trimEnd().length)) }));
+  }
+
+  /**
+   * The complete lines read: the frozen text, then the lines after it read in stream mode (after the
+   * lead). Where that read says the stream may settle, the frozen text moves up to there. Past
+   * STREAM_UNSETTLED_LIMIT of unsettled text, or RESHAPE_LIMIT, the stream holds: what was shown stays,
+   * and the rest shows when the reply ends (`finish`), as stored.
+   */
+  #read(complete: string): { text: string; held?: boolean; openOrdinaryFence?: boolean } {
+    // The complete lines only grow (#raw is only added to, and its trimmed form keeps its start). Should
+    // they ever not start with the frozen lines, they are read again from the start.
+    if (complete.length < this.#frozenEnd || !complete.startsWith(this.#frozenTail, this.#frozenEnd - this.#frozenTail.length)) {
+      this.#frozenEnd = 0;
+      this.#frozenTail = "";
+      this.#frozenText = "";
+      this.#lead = "";
+      this.#reshapes = 0;
+      this.#capped = false;
+    }
+    if (this.#capped) return { text: this.#frozenText, held: true };
+    const rest = complete.slice(this.#frozenEnd);
+    if (rest.length > STREAM_UNSETTLED_LIMIT) {
+      this.#capped = true;
+      return { text: this.#frozenText, held: true };
+    }
+    if (this.#lead && !rest) return { text: this.#frozenText, openOrdinaryFence: true };
+    const lead = this.#lead;
+    const read = splitProposalBlocks(`${lead}${rest}`, { stream: true, reshapesBefore: this.#reshapes, settleFrom: lead.length });
+    const text = `${this.#frozenText}${read.text.slice(lead.length)}`;
+    if (read.capped) {
+      // RESHAPE_LIMIT (the stored reply is cut here) or this read's re-parse limit: either way the
+      // stream holds, and the stored reply is shown when the reply ends.
+      this.#capped = true;
+      return { text, held: true };
+    }
+    if (read.settle) {
+      this.#frozenText += read.settle.text.slice(lead.length);
+      this.#frozenEnd += read.settle.at - lead.length;
+      this.#frozenTail = complete.slice(Math.max(0, this.#frozenEnd - 256), this.#frozenEnd);
+      this.#reshapes = read.settle.reshapes;
+      this.#lead = read.settle.lead;
+    }
+    return { text, ...(read.held ? { held: true } : {}), ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}) };
   }
 }
 

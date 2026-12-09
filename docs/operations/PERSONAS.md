@@ -128,18 +128,31 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   agent on its next owner turn, and the gateway logs a line for it.
   Approving the persona checks again that they exist (`422 unknown_component`
   otherwise, for one removed since) and writes them as its lists.
-- The block is never shown (#416), and is read where a CommonMark parser
-  (micromark) puts it: a proposal fence at the top level or in a list item
-  is a block; one in a blockquote, an indented code block, another fenced
-  block or an HTML block is an example, left as written, never proposed and
-  with no note. Where a model writes a proposal the parser reads as text
-  (the ticket's shape, an opener at the end of a line, JSON on the fence's
-  info line, doubled openers), it is still read, and a block whose JSON ends
-  before more text ends there. A body that isn't whole JSON, or a field the
-  persona doesn't have, is refused and said.
-- Same-line shapes with words after the JSON are decided by content: JSON
-  with a persona proposal's required keys is a block (refused with a note if
-  it doesn't validate); anything else stays as written.
+- The block is read where a CommonMark parser (micromark) puts it, which is
+  how the Console shows the reply (#416): a proposal fence at the top level
+  or in a list item is a block; one on a blockquote line with its own `>`,
+  in an indented code block or in another fenced block is an example, left
+  as written, never proposed and with no note. An HTML block and a quote's
+  lazy line (no `>` of its own) are shown as text, so a block there is read.
+  Where a model writes a proposal the parser reads as text (the ticket's
+  shape, an opener at the end of a line, JSON on the fence's info line,
+  doubled openers), it is still read, and a block whose JSON ends before
+  more text ends there. A body that isn't whole JSON, or a field the persona
+  doesn't have, is refused and said. What is streamed is always the start
+  of what is stored.
+- A persona block written in text is decided by content: JSON with the
+  persona's name and its voice or working style (`PERSONA_PROPOSAL_SHAPE_KEYS`,
+  no id needed) is a block, validated with `PERSONA_PROPOSAL_REQUIRED_KEYS`
+  (a card if it holds up, the note if not); anything else stays as written,
+  with no note.
+- Known limits, as CommonMark shows them: after a ```` ```markdown ````
+  example, a real block is shown as code (the user sees the raw JSON; no
+  card, no note), and a later ````` ```` `````-wrapped example can become a
+  card. A code block left open by mistake before a real block shows it as
+  code too. A reply with more than 16 blocks that change what follows them
+  is cut at the 17th, with a one-line note; a stream that reaches 8,000
+  characters with no settled line (a long quote) shows the rest when the
+  reply ends.
 - `new.skills` (up to 3), `new.workflows` (up to 3), `new.privateKnowledgebases`
   (up to 2, each up to 5 markdown text sources): each becomes **its own
   approval card**, linked to the persona's card.

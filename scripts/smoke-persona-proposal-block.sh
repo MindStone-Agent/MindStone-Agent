@@ -92,7 +92,9 @@ function turn(reply: string | string[], options: { catalog?: typeof catalog; ses
 /**
  * The parser gate (#416 review): what CommonMark (micromark, read here on its own) shows as a proposal
  * fence at the top level or in a list item is taken out, and an example it shows as code or quote (a
- * fenced, indented or HTML block, or a blockquote, holding a proposal opener) is left exactly as it is.
+ * fenced or indented code block holding a proposal opener, or a blockquote line with its own `>` holding
+ * one) is left exactly as it is. An HTML block is shown as literal text, so it is not an example (PM
+ * ruling), and neither is a quote's lazy line (D8).
  */
 const gateFailures: string[] = [];
 function parserView(text: string) {
@@ -101,30 +103,70 @@ function parserView(text: string) {
   const shift = text.startsWith("\uFEFF") ? 1 : 0;
   const cut = (token: { start: { offset: number }; end: { offset: number } }) => text.slice(token.start.offset + shift, token.end.offset + shift);
   // D7: a bare fence right after a line ending a JSON object is the model's closing fence for a block read
-  // from text (D1, D2), not the start of a code block the user is shown: not an example.
-  const closesJson = (token: { start: { offset: number } }) => {
+  // from text (D1, D2), not the start of a code block the user is shown: not an example. Unless it is a
+  // longer run or the other character and its code block wraps a proposal's example (a fence its run
+  // can't be closed by): then that block is an example.
+  const closesJson = (token: { start: { offset: number } }, slice: string) => {
     // The paragraph before the fence: its last line ends a JSON object and it holds a proposal opener.
     const lines = text.slice(0, token.start.offset + shift).replace(/\s+$/, "").split(/\r\n|\r|\n/);
     const paragraph: string[] = [];
     for (let at = lines.length - 1; at >= 0 && lines[at]!.trim(); at -= 1) paragraph.unshift(lines[at]!);
-    return /\}[ \t]*\r?$/.test(paragraph.at(-1) ?? "") && /(?:`{3,}|~{3,})(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-[a-z]+-proposal/i.test(paragraph.join("\n"));
+    const opener = /(`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-[a-z]+-proposal/i.exec(paragraph.join("\n"));
+    if (!/\}[ \t]*\r?$/.test(paragraph.at(-1) ?? "") || !opener) return false;
+    const [first, ...content] = slice.split(/\r\n|\r|\n/);
+    const run = /(`{3,}|~{3,})/.exec(first!)![1]!;
+    if (run === opener[1]) return true;
+    const closed = content.length > 0 && new RegExp(`^ {0,3}${run[0] === "`" ? "`" : "~"}{${run.length},}[ \\t]*$`).test(content.at(-1)!);
+    const wraps = content.some((line) => {
+      const inner = /(`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-[a-z]+-proposal/i.exec(line)?.[1];
+      return inner && (inner[0] !== run[0] || inner.length < run.length);
+    });
+    return !(closed && wraps);
   };
   const real: string[] = [];
   const examples: string[] = [];
   let quote = 0;
   for (let index = 0; index < events.length; index += 1) {
     const [kind, token] = events[index]!;
-    if (token.type === "blockQuote") { quote += kind === "enter" ? 1 : -1; if (kind === "enter") examples.push(cut(token)); continue; }
+    if (token.type === "blockQuote") {
+      quote += kind === "enter" ? 1 : -1;
+      // Its lines with their own `>`; a lazy line is read at the quote's parent level (D8).
+      if (kind === "enter") for (const line of cut(token).split(/\r\n|\r|\n/)) if (/^[ \t]*>/.test(line)) examples.push(line);
+      continue;
+    }
     if (kind !== "enter") continue;
     const slice = cut(token);
-    if (token.type === "codeIndented" || token.type === "htmlFlow") { examples.push(slice); continue; }
+    if (token.type === "codeIndented") { examples.push(slice); continue; }
     if (token.type !== "codeFenced") continue;
     const opener = slice.split(/\r\n|\r|\n/)[0]!;
+    // Ruling (b): a persona fence whose info line carries JSON without the proposal's shape, with words
+    // after it, is text (a mention), neither a block nor an example.
+    if (quote === 0 && infoLineMention(opener)) continue;
     // D3: a bare fence whose first line is the kind is a block too.
     if (quote === 0 && (/mindstone-[a-z]+-proposal/i.test(opener) || (/^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$/.test(opener) && /^[ \t]*mindstone-[a-z]+-proposal[ \t]*\r?$/i.test(slice.split(/\r\n|\r|\n/)[1] ?? "")))) real.push(opener.replace(/\r$/, ""));
-    else if (!(/^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$/.test(opener) && closesJson(token))) examples.push(slice);
+    else if (!(/^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$/.test(opener) && closesJson(token, slice))) examples.push(slice);
   }
   return { real, examples: examples.filter((example) => /mindstone-[a-z]+-proposal/i.test(example)) };
+}
+function infoLineMention(opener: string): boolean {
+  const json = /mindstone-persona-proposal[ \t]*(\{.*)$/i.exec(opener)?.[1];
+  if (!json) return false;
+  let depth = 0;
+  let inString = false;
+  let end = -1;
+  for (let at = 0; at < json.length && end < 0; at += 1) {
+    const char = json[at]!;
+    if (inString) { if (char === "\\") at += 1; else if (char === '"') inString = false; }
+    else if (char === '"') inString = true;
+    else if (char === "{") depth += 1;
+    else if (char === "}" && --depth === 0) end = at + 1;
+  }
+  if (end < 0 || !json.slice(end).replace(/^[ \t]*(?:(?:`{3,}|~{3,})[ \t]*)*/, "").trim()) return false;
+  try {
+    return !core.hasPersonaProposalShape(JSON.parse(json.slice(0, end)));
+  } catch {
+    return true;
+  }
 }
 function parserGate(input: string): void {
   // Checked after the turn: see `gateCheck`.
@@ -135,7 +177,7 @@ function gateCheck(output: string, label: string): void {
   const input = pendingGate;
   const view = parserView(input);
   for (const example of view.examples) if (!output.includes(example)) gateFailures.push(`${label}: an example the parser shows as code or quote was changed: ${JSON.stringify(example.slice(0, 80))}`);
-  if (parserView(output).real.length) gateFailures.push(`${label}: the stored reply still has a proposal fence the parser shows at the top level`);
+  if (parserView(output).real.length) gateFailures.push(`${label}: the stored reply still has a proposal fence the parser shows at the top level: ${JSON.stringify(output.slice(0, 160))}`);
 }
 function noRawBlock(text: string, label: string): void {
   ok(!text.includes(FENCE), `${label}: the reply still holds the proposal fence: ${JSON.stringify(text.slice(-200))}`);
@@ -529,11 +571,13 @@ check("PM (b) refined: a same-line JSON without the proposal's shape stays as te
   keptAsText(`Use \`\`\`${FENCE} {"id":"x","voice":"y"}\`\`\` like this.`, "no name");
   keptAsText(`Use \`\`\`${FENCE} {"name":"x"} like this.`, "no id, no voice");
 });
-check("the proposal's shape is the validator's required keys", () => {
-  ok(JSON.stringify(core.PERSONA_PROPOSAL_REQUIRED_KEYS) === JSON.stringify({ all: ["id", "name"], oneOf: ["voice", "workingStyle"] }), `keys: ${JSON.stringify(core.PERSONA_PROPOSAL_REQUIRED_KEYS)}`);
-  for (const value of [{ id: "a", name: "A" }, { id: "a", voice: "v" }, { name: "A", voice: "v" }, ["id"], "id"]) {
+check("the proposal's shape is its name and persona text; the validator also needs its id (PM ruling B6)", () => {
+  ok(JSON.stringify(core.PERSONA_PROPOSAL_SHAPE_KEYS) === JSON.stringify({ all: ["name"], oneOf: ["voice", "workingStyle"] }), `shape keys: ${JSON.stringify(core.PERSONA_PROPOSAL_SHAPE_KEYS)}`);
+  ok(JSON.stringify(core.PERSONA_PROPOSAL_REQUIRED_KEYS) === JSON.stringify({ all: ["id", "name"], oneOf: ["voice", "workingStyle"] }), `required keys: ${JSON.stringify(core.PERSONA_PROPOSAL_REQUIRED_KEYS)}`);
+  for (const value of [{ id: "a", name: "A" }, { id: "a", voice: "v" }, { id: "a" }, ["id"], "id"]) {
     ok(!core.hasPersonaProposalShape(value) && core.parsePersonaProposal(value) === undefined, `${JSON.stringify(value)} has no shape, and the validator agrees`);
   }
+  ok(core.hasPersonaProposalShape({ name: "A", voice: "v" }) && core.parsePersonaProposal({ name: "A", voice: "v" }) === undefined, "name and voice: the shape, and no id, so it doesn't validate");
   ok(core.hasPersonaProposalShape({ id: "a", name: "A", workingStyle: "w" }) && core.parsePersonaProposal({ id: "a", name: "A", workingStyle: "w" }), "the shape, and it validates");
   ok(core.hasPersonaProposalShape({ id: "a", name: "A", voice: "x".repeat(1501) }) && !core.parsePersonaProposal({ id: "a", name: "A", voice: "x".repeat(1501) }), "the shape, and it doesn't validate");
 });
@@ -552,6 +596,201 @@ check("D7: a fenced example right after a same-line block keeps its own fence", 
   const cards = result.proposals.filter((action) => action.kind === "persona_create");
   ok(cards.length === 1 && cards[0]!.persona?.id === "wren" && result.text.includes(example) && result.text.includes("The answer is 42."), `stored: ${JSON.stringify(result.text)}`);
   for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 example", true);
+});
+// --- 4i. The 02600766 review (#416): D7 pairing, lazy quote lines (D8), HTML blocks, the shape rule on
+// every text form, the space after the backticks, and the disclosed residuals, each on both paths.
+const MEMORY = JSON.stringify({ path: "notes/x.md", content: "Likes short answers." });
+/** Proposed (exactly `kinds`), no raw block stored or streamed, the words in `keep` kept, shown equals stored. */
+function proposedStreamed(text: string, label: string, keep: string[], kinds: string[] = ["persona_create"]) {
+  const result = turn(text);
+  const got = result.proposals.map((action) => action.kind).sort();
+  ok(JSON.stringify(got) === JSON.stringify([...kinds].sort()), `${label}: proposed ${JSON.stringify(got)}; stored ${JSON.stringify(result.text.slice(0, 200))}`);
+  noRawBlock(result.text, label);
+  for (const words of keep) ok(result.text.includes(words), `${label}: lost ${JSON.stringify(words)}: ${JSON.stringify(result.text.slice(0, 240))}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, label);
+  return result;
+}
+check("D7f: a same-line block's closing fence, then a later code block: the fence closes the block, the code block stays code", () => {
+  const text = `Here it is: \`\`\`${FENCE} ${valid()}\n\`\`\`\n\nNow run:\n\`\`\`bash\nnpm i\n\`\`\`\n\nDone.`;
+  const result = proposedStreamed(text, "D7f", ["Here it is:", "Now run:\n```bash\nnpm i\n```", "Done."]);
+  ok(result.text.split("```").length === 3, `D7f: a stray fence is left: ${JSON.stringify(result.text)}`);
+});
+check("D7i: a next-line memory block closed on its own line, then a real persona block: both proposed", () => {
+  const text = `I'll save this: \`\`\`mindstone-memory-proposal\n${MEMORY}\n\`\`\`\n\nAnd the persona:\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  const result = proposedStreamed(text, "D7i", ["I'll save this:", "And the persona:", "Done."], ["memory_write", "persona_create"]);
+  ok(!result.text.includes("```") && !result.text.includes('"path"'), `D7i: a fence or the memory JSON is left: ${JSON.stringify(result.text)}`);
+});
+check("D7j: a same-line persona block with a closing line, then a second one: one card, the other dropped with the note", () => {
+  const text = `Here: \`\`\`${FENCE} ${valid({ id: "kite" })}\n\`\`\`\n\nOr this one:\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  const result = proposedStreamed(text, "D7j", ["Or this one:", "Done.", "1 other persona block(s) in this reply were dropped"]);
+  ok(result.proposals[0]!.persona?.id === "kite" && !result.text.includes("```"), `D7j: ${JSON.stringify(result.text)}`);
+});
+check("D8: a same-line block on a quote's lazy line is read at the quote's parent level (Q1)", () => {
+  proposedStreamed(`> a quote\nHere you go: \`\`\`${FENCE} ${valid()}\`\`\` Let me know!`, "Q1", ["> a quote", "Here you go:", "Let me know!"]);
+});
+check("D8: a next-line block opened on a quote's lazy line is read at the quote's parent level (Q2)", () => {
+  proposedStreamed(`> You asked for a persona.\nHere it is: \`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nThanks.`, "Q2", ["> You asked for a persona.", "Here it is:", "Thanks."]);
+});
+check("HTML blocks are read as the text they are shown as (PM ruling): a block after <details> is proposed (H1)", () => {
+  proposedStreamed(`Here.\n\n<details>\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n</details>\n\nThanks.`, "H1", ["<details>", "</details>", "Thanks."]);
+});
+check("HTML blocks are read as the text they are shown as (PM ruling): a block after <br> is proposed (H3)", () => {
+  proposedStreamed(`Here.\n\n<br>\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nThanks.`, "H3", ["<br>", "Thanks."]);
+});
+/** Text on the extract path too: no persona, no reason (the note's source). */
+function noProposalOnExtract(text: string, label: string): void {
+  const extracted = core.extractActionProposals(text);
+  ok(!extracted.persona && !extracted.personaProposalError, `${label}: extract read a proposal: ${JSON.stringify({ persona: extracted.persona, error: extracted.personaProposalError })}`);
+}
+check("ruling (b) on D4 with words: a fence's info-line JSON without the shape, words after, is text, no note (B2, B3)", () => {
+  for (const [fence, label] of [["~~~", "B2"], ["```", "B3"]] as const) {
+    const text = `${fence}${FENCE} {"id":"x"} like this\n\nDone.`;
+    keptAsText(text, label);
+    noProposalOnExtract(text, label);
+  }
+});
+check("ruling (b): a same-line JSON with only an id and nothing after it is text, no note (B1)", () => {
+  const text = `For example: \`\`\`${FENCE} {"id":"x"}\n\nThat's the idea.`;
+  keptAsText(text, "B1");
+  noProposalOnExtract(text, "B1");
+});
+check("ruling (b): a same-line JSON with the shape but no id goes to validation: refused with the note, words kept (B6)", () => {
+  for (const [text, label] of [
+    [`Here: \`\`\`${FENCE} {"name":"Wren","voice":"Plain."}\`\`\` Thanks!`, "B6 same-line"],
+    [`\`\`\`${FENCE} {"name":"Wren","voice":"Plain."} Thanks!`, "B6 info line"],
+  ] as const) {
+    refused(text, label, /don't hold up/);
+    const result = turn(text);
+    ok(result.text.includes("Thanks!"), `${label}: the words after it were lost: ${JSON.stringify(result.text)}`);
+    for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, label);
+  }
+});
+check("a same-line { that never closes is text, not a block swallowing the rest of the reply (B4)", () => {
+  const text = `Start the block with \`\`\`${FENCE} { and fill in the fields.\n\nMore help here.`;
+  keptAsText(text, "B4");
+  noProposalOnExtract(text, "B4");
+});
+check("a space after the backticks: the ticket's same-line shape is still a block (SP1)", () => {
+  proposedStreamed(`Here: \`\`\` ${FENCE} ${valid()}\n\nThanks.`, "SP1", ["Here:", "Thanks."]);
+});
+check("residual M1, pinned: after a ```markdown example, a later ````-wrapped example can become a card", () => {
+  const text = `Format:\n\`\`\`markdown\n\`\`\`${FENCE}\n${valid({ id: "kite" })}\n\`\`\`\n\`\`\`\n\n\`\`\`\`\n\`\`\`${FENCE}\n${valid({ id: "owl" })}\n\`\`\`\n\`\`\`\`\n\nDone.`;
+  const result = turn(text);
+  ok(result.proposals.length === 1 && result.proposals[0]!.persona?.id === "owl", `M1: ${JSON.stringify(result.proposals.map((action) => action.persona?.id))}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "M1", true);
+});
+check("residual M2, pinned: after a ```markdown example, a real block is shown as code: the user sees the raw JSON; no card, no note", () => {
+  const text = `Format:\n\`\`\`markdown\n\`\`\`${FENCE}\n${valid({ id: "kite" })}\n\`\`\`\n\`\`\`\n\nHere is yours:\n\`\`\`${FENCE}\n${valid({ id: "owl" })}\n\`\`\`\n\nThanks.`;
+  keptAsText(text, "M2");
+  ok(turn(text).text.includes('"owl"'), "M2: the real block's JSON isn't shown as code");
+});
+check("residual, pinned: a code block left open by mistake before a real block shows it as code: raw JSON; no card, no note", () => {
+  const text = `Run this:\n\`\`\`bash\nnpm i\n\nAnd the persona:\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  keptAsText(text, "forgotten close");
+});
+check("D7: a block's own fence run closes it, even when the code block it would open holds an example of the other fence", () => {
+  const text = `Here: \`\`\`${FENCE} ${valid()}\n\`\`\`\n\nIn short:\n~~~text\nUse ~~~${FENCE} for the other form.\n~~~\n\nNow run:\n\`\`\`bash\nnpm i\n\`\`\`\n\nDone.`;
+  const result = turn(text);
+  ok(result.proposals.length === 1 && result.text.includes(`~~~text\nUse ~~~${FENCE} for the other form.\n~~~`) && result.text.split("```").length === 3, `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 own run", true);
+});
+check("D7: a longer closing line is the block's close when the code block it would open never closes", () => {
+  const text = `Here: \`\`\`${FENCE} ${valid()}\n\`\`\`\`\n\nThe other form starts with ~~~${FENCE} on a line of its own.\n\nDone.`;
+  const result = turn(text);
+  ok(result.proposals.length === 1 && !result.text.includes("````") && result.text.includes("on a line of its own.\n\nDone."), `stored: ${JSON.stringify(result.text)}`);
+  for (const size of [1, 2, 7, 100000]) streamed(text, result.text, size, "D7 longer close", true);
+});
+check("a byte-order mark mid-reply before an indented opener is paragraph text: one block, on both paths (C3)", () => {
+  proposedStreamed(`Ex:\n\n\uFEFF    \`\`\`${FENCE}\n    ${valid()}\n    \`\`\`\n\nDone.`, "C3", ["Ex:", "Done."]);
+});
+check("a next-line block whose JSON has an empty line in it: one block, on both paths", () => {
+  proposedStreamed(`Here: \`\`\`${FENCE}\n{"id":"wren",\n\n"name":"Wren","voice":"Plain and short."}\n\`\`\`\n\nThanks.`, "JSON with an empty line", ["Here:", "Thanks."]);
+  // Followed by lines that are never settled (a quote): the line after the empty one is the last
+  // candidate, and it is inside the block.
+  proposedStreamed(`Here: \`\`\`${FENCE}\n{"id":"wren",\n\n"name":"Wren","voice":"Plain and short."}\n\`\`\`\n> a quote after it\n> and more of it`, "JSON with an empty line, then a quote", ["Here:", "> a quote after it"]);
+});
+check("the words after a same-line block start a line of their own, and the stream never settles inside the block", () => {
+  // The words are the last line a stream could settle before (a quote follows): it starts where the block ends.
+  const text = `Here: \`\`\`${FENCE} ${valid()}\`\`\` Thanks!\n> quoted line 1\n> quoted line 2\n> quoted line 3\n> the last line`;
+  const result = proposedStreamed(text, "words after, then a quote", ["Here:", "Thanks!", "> quoted line 1"]);
+  // The stream keeps going: what it shows before the reply ends reaches the last complete line.
+  const filter = new core.ReplyStreamFilter();
+  for (let at = 0; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+  ok(filter.shown.includes("> quoted line 3"), `words after, then a quote: the stream stopped at ${JSON.stringify(filter.shown)}`);
+  filter.segmentBreak();
+  filter.finish(result.text);
+  ok(!filter.diverged && filter.shown === result.text, "words after, then a quote: shown isn't the stored reply");
+});
+check("an empty list marker (*) after text continues the paragraph: an opener indented under it is read as text, on both paths", () => {
+  // On its own the marker would start a list item, and the line under it would be indented code there.
+  proposedStreamed(`Intro\n*\n      Here \`\`\`${FENCE} ${valid()}\n> quoted after it\n> and more`, "empty marker", ["Intro", "> quoted after it"]);
+});
+check("a next-line block with empty lines before its JSON is never shown while streaming", () => {
+  proposedStreamed(`Here: \`\`\`${FENCE}\n\n\n${valid()}\n\`\`\`\n\nThanks.`, "empty lines before the JSON", ["Here:", "Thanks."]);
+});
+check("CRLF: a block's closing line leaves the line break whole, on both paths", () => {
+  const text = `Here: \`\`\`${FENCE}\r\n${valid()}\r\n\`\`\`\r\n\r\nThanks.`;
+  const result = proposedStreamed(text, "CRLF close", ["Here:", "Thanks."]);
+  // The text before the block keeps a line of its own ("\n", as for every block); the reply's own CRLFs stay whole.
+  ok(result.text.startsWith("Here:\n\r\n\r\nThanks."), `CRLF close: a line break lost its CR: ${JSON.stringify(result.text)}`);
+});
+check("a long ````-fenced example with a proposal deep inside streams as code (the stream keeps the fence's opening lines)", () => {
+  const filler = Array.from({ length: 80 }, (_, index) => `Line ${index} of the example.`).join("\n");
+  const text = `Here is the format:\n\n\`\`\`\`markdown\n# Example\n${filler}\n\`\`\`${FENCE}\n${valid({ id: "example" })}\n\`\`\`\n${filler}\n\`\`\`\`\n\nDone.`;
+  keptAsText(text, "long wrapped example");
+});
+check("stream cap: a reply with no settled line past the unsettled limit holds, then shows the stored reply at its end", () => {
+  ok(core.STREAM_UNSETTLED_LIMIT === 8_000 && core.RESHAPE_LIMIT === 16, `limits: ${core.STREAM_UNSETTLED_LIMIT}, ${core.RESHAPE_LIMIT}`);
+  // A long quote: no line in it is settled (a quote's line could be read differently on its own).
+  const quoted = Array.from({ length: Math.ceil(core.STREAM_UNSETTLED_LIMIT / 30) + 20 }, (_, index) => `> quoted line ${index} with words`);
+  const text = `Here is the passage:\n\n${quoted.join("\n")}\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  const result = proposedStreamed(text, "unsettled cap", ["> quoted line 0 ", `> quoted line ${quoted.length - 1} `, "Done."]);
+  const filter = new core.ReplyStreamFilter();
+  for (let at = 0; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+  filter.segmentBreak();
+  const before = filter.shown;
+  // What the user sees: the reply up to where the cap tripped, then nothing more until the reply ends.
+  ok(before.length > 0 && before.length < result.text.indexOf(`> quoted line ${quoted.length - 1} `), `unsettled cap: the stream didn't hold (${before.length} of ${result.text.length})`);
+  const rest = filter.finish(result.text);
+  ok(!filter.diverged && filter.shown === result.text && before + rest === result.text, "unsettled cap: the stored reply wasn't shown whole at the end");
+});
+check("a long list streams as it is written (the stream settles at each top-level item) and ends as stored", () => {
+  const items = Array.from({ length: 600 }, (_, index) => `- item ${index} with a few words in it`);
+  const text = `Here is the list:\n\n${items.join("\n")}\n\n\`\`\`${FENCE}\n${valid()}\n\`\`\`\n\nDone.`;
+  const result = proposedStreamed(text, "long list", ["- item 0 ", "- item 599 ", "Done."]);
+  const filter = new core.ReplyStreamFilter();
+  const half = text.indexOf("- item 500 ");
+  for (let at = 0; at < half; at += 7) filter.push(text.slice(at, Math.min(at + 7, half)));
+  ok(filter.shown.includes("- item 498 with"), `the list was held: ${filter.shown.length} characters shown`);
+  for (let at = half; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+  filter.segmentBreak();
+  filter.finish(result.text);
+  ok(!filter.diverged && filter.shown === result.text, "the long list isn't shown as stored");
+});
+check("reshape cap: the reply is cut at the block past RESHAPE_LIMIT, with a note; the stream holds there and ends as stored", () => {
+  // A next-line block with its closing line changes what follows it (its lines leave an empty one).
+  const notes = Array.from({ length: core.RESHAPE_LIMIT + 3 }, (_, index) => `Note ${index}: \`\`\`mindstone-memory-proposal\n{"path":"n${index}.md","content":"x"}\n\`\`\``);
+  const text = `${notes.join("\n\n")}\n\nDone.`;
+  const result = turn(text);
+  const limit = core.RESHAPE_LIMIT;
+  // What the user sees: the reply up to the block past the limit (its line's words kept), then the note.
+  ok(!result.text.includes("mindstone-memory-proposal") && !result.text.includes('"path"'), `reshape cap: a block is stored: ${JSON.stringify(result.text.slice(-200))}`);
+  ok(result.text.includes(`Note ${limit - 1}:`) && result.text.includes(`Note ${limit}:\n\n${core.RESHAPE_LIMIT_NOTE}`) && !result.text.includes(`Note ${limit + 1}`) && !result.text.includes("Done."), `reshape cap: not cut at the limit: ${JSON.stringify(result.text.slice(-200))}`);
+  ok(result.proposals.length === 1 && result.proposals[0]!.kind === "memory_write", `reshape cap: proposed ${JSON.stringify(result.proposals.map((action) => action.kind))}`);
+  for (const size of [1, 7, 100000]) streamed(text, result.text, size, `reshape cap (${size})`);
+});
+check("a long code block streams as it is written (the stream settles inside it) and ends as stored", () => {
+  const lines = Array.from({ length: 1500 }, (_, index) => `const value${index} = ${index}; // a line of code`);
+  const text = `Here:\n\n\`\`\`ts\n${lines.join("\n")}\n\`\`\`\n\nDone.`;
+  const result = turn(text);
+  const filter = new core.ReplyStreamFilter();
+  const half = text.indexOf("value1200 ");
+  for (let at = 0; at < half; at += 7) filter.push(text.slice(at, Math.min(at + 7, half)));
+  ok(filter.shown.includes("value1199 = 1199;"), `the code block was held: ${filter.shown.length} characters shown`);
+  for (let at = half; at < text.length; at += 7) filter.push(text.slice(at, at + 7));
+  filter.segmentBreak();
+  filter.finish(result.text);
+  ok(!filter.diverged && filter.shown === result.text, "the long code block isn't shown as stored");
 });
 check("a quoted fence, then a real fence on the next line: the stream never shows the real one", () => {
   const text = `> \`\`\`${FENCE} ${valid({ id: "quoted" })}\n~~~MindStone-Persona-Proposal\n${valid()}\n~~~\n\nDone.`;

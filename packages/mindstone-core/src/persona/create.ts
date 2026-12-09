@@ -92,27 +92,33 @@ function text(value: unknown, max: number, singleLine = false): string | undefin
 }
 
 /**
- * The keys a persona proposal must carry (#416 PM ruling): all of `all`, and at least one of `oneOf`.
- * `hasPersonaProposalShape` and `parsePersonaProposal` both read this, so the shape a same-line block
- * is recognised by and the fields the validator requires never drift apart.
+ * The keys a persona proposal must carry to be valid: all of `all`, and at least one of `oneOf`
+ * (`parsePersonaProposal` checks them, then each value).
  */
 export const PERSONA_PROPOSAL_REQUIRED_KEYS = { all: ["id", "name"], oneOf: ["voice", "workingStyle"] } as const;
 
 /**
- * A JSON value that has a persona proposal's shape (#416 PM ruling): an object carrying its required
- * keys, whatever their values. One with the shape is a proposal (refused with a reason when it doesn't
- * validate); one without is text that mentions the fence.
+ * The keys that make JSON a persona proposal at all (#416 PM ruling: "the persona's name and persona
+ * text; `id` isn't needed for the shape"). A text-form block with them is a proposal, validated with
+ * PERSONA_PROPOSAL_REQUIRED_KEYS (a card when it holds up, the owner's note when it doesn't); one
+ * without them is text that mentions the fence, with no note.
  */
-export function hasPersonaProposalShape(value: unknown): boolean {
+export const PERSONA_PROPOSAL_SHAPE_KEYS = { all: ["name"], oneOf: ["voice", "workingStyle"] } as const;
+
+function hasKeys(value: unknown, keys: { all: readonly string[]; oneOf: readonly string[] }): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  return PERSONA_PROPOSAL_REQUIRED_KEYS.all.every((key) => record[key] !== undefined)
-    && PERSONA_PROPOSAL_REQUIRED_KEYS.oneOf.some((key) => record[key] !== undefined);
+  return keys.all.every((key) => record[key] !== undefined) && keys.oneOf.some((key) => record[key] !== undefined);
+}
+
+/** A JSON value with a persona proposal's shape (PERSONA_PROPOSAL_SHAPE_KEYS), whatever its values. */
+export function hasPersonaProposalShape(value: unknown): boolean {
+  return hasKeys(value, PERSONA_PROPOSAL_SHAPE_KEYS);
 }
 
 /** The payload from a parsed proposal block, or undefined when it doesn't hold up. */
 export function parsePersonaProposal(value: unknown): PersonaProposalPayload | undefined {
-  if (!hasPersonaProposalShape(value)) return undefined;
+  if (!hasKeys(value, PERSONA_PROPOSAL_REQUIRED_KEYS)) return undefined;
   const record = value as Record<string, unknown>;
   const id = typeof record.id === "string" ? record.id.trim() : "";
   if (!PERSONA_PROPOSAL_ID.test(id)) return undefined;
