@@ -150,6 +150,11 @@ unset MINDSTONE_INSTALLER MINDSTONE_LOCAL_SOURCE
 configure true acme/fork-agent
 export MINDSTONE_UPDATES_FIRST_CHECK_MS=2000
 start_gateway
+# /health and /status report the release this install runs, the root package.json's version (#461), not 0.0.0.
+health_version="$(curl -sf "${BASE}/health" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).version)))')"
+[[ "${health_version}" == "${VERSION}" && "${VERSION}" != 0.0.0 ]] || { echo "/health should report version ${VERSION}, not ${health_version}" >&2; exit 1; }
+status_version="$(curl -sf -H "Authorization: Bearer ${UPD_TOKEN}" "${BASE}/status" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).version)))' || true)"
+[[ "${status_version}" == "${VERSION}" ]] || { echo "/status should report version ${VERSION}, not ${status_version}" >&2; exit 1; }
 expect "$(get /admin/updates)" 200 "updates before any check"
 want current.version "${VERSION}" "this install's version"
 want checkedAt null "no check yet"

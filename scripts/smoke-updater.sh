@@ -159,7 +159,7 @@ field() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get(s
 want() { local got; got="$(field "$1" "$2")"; [[ "${got}" == "$3" ]] || { echo "$4: $2 is '${got}', expected '$3' ($(cat "$1"))" >&2; exit 1; }; }
 want_like() { local got; got="$(field "$1" "$2")"; [[ "${got}" == $3 ]] || { echo "$4: $2 is '${got}', expected like '$3'" >&2; exit 1; }; }
 request() { printf '%s' "$1" > "${FAKE_CONTAINER}/update-request.json"; }
-fresh() { rm -f "${DIR}/updater/last-attempt" "${S}/status.json" "${T}/installs.log"; rm -rf "${T}/unhealthy"; }
+fresh() { rm -f "${DIR}/updater/last-attempt" "${DIR}/updater/last-refused" "${S}/status.json" "${T}/installs.log"; rm -rf "${T}/unhealthy"; }
 
 # --- 1. No request: only the heartbeat.
 run
@@ -220,7 +220,18 @@ for case in "0.4.0-beta|*is not a published release of MindStone-Agent/MindStone
   want "${S}/status.json" state failed "v${v}"
   want_like "${S}/status.json" error "${why}" "v${v}: the reason"
   [[ ! -f "${T}/installs.log" ]] || { echo "v${v} should install nothing" >&2; exit 1; }
+  # An early failure starts the short pause, not the cooldown (#461).
+  [[ -f "${DIR}/updater/last-refused" && ! -f "${DIR}/updater/last-attempt" ]] || { echo "v${v}: an early failure should start the pause and no cooldown" >&2; exit 1; }
 done
+
+# --- 6b. A failure after the backup (the release's installer can't be downloaded) is an attempt: the cooldown,
+# not the pause (#461).
+release MindStone-Agent/MindStone-Agent v0.6.0-beta false "Tested with MindStone Console 0.2.0-beta." 7777777777777777777777777777777777777777
+fresh; request '{"version":"0.6.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state failed "v0.6.0-beta with no installer"
+want_like "${S}/status.json" error "*installer could not be downloaded*" "v0.6.0-beta: the reason"
+[[ -f "${DIR}/updater/last-attempt" && ! -f "${DIR}/updater/last-refused" ]] || { echo "a failure after the backup should start the cooldown and no pause" >&2; exit 1; }
 
 # --- 7. A failed health check: rolled back to the previous refs.
 fresh; touch "${T}/unhealthy"
@@ -311,18 +322,52 @@ sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=main/' "${DIR}/.env" && rm -f "${D
 fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
 run
 want "${S}/status.json" state refused "a .env pinned to a branch, not a commit"
-want_like "${S}/status.json" error "*installed version can't be determined*" "the reason for a branch pin"
+want_like "${S}/status.json" error "*follows main rather than a release*run the install command once with a release*" "the reason for a branch pin, in words an Admin can act on"
 sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=9999999999999999999999999999999999999999/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
 fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
 run
 want "${S}/status.json" state refused "a pinned commit with no package.json"
-want_like "${S}/status.json" error "*installed version can't be determined*" "the reason for a missing package.json"
+want_like "${S}/status.json" error "*version can't be told (no package.json*" "the reason for a missing package.json"
 package MindStone-Agent/MindStone-Agent 9999999999999999999999999999999999999999 next
 fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
 run
 want "${S}/status.json" state refused "a pinned commit whose package.json version isn't a semantic version"
 want_like "${S}/status.json" error "*holds no semantic version*" "the reason for a non-semver package.json"
 [[ ! -f "${T}/installs.log" ]] || { echo "an undetermined version should install nothing" >&2; exit 1; }
+# A refusal changed nothing, so it leaves no cooldown (#461): the run never reached the backup.
+[[ ! -f "${DIR}/updater/last-attempt" ]] || { echo "a refused request should leave no cooldown" >&2; exit 1; }
+
+# --- 13b. An install made with the documented command pins a release tag, not a commit (#461). The tag is
+# resolved to its commit from the updater's own repository, and the update runs; the rollback ref is that commit.
+package MindStone-Agent/MindStone-Agent 8888888888888888888888888888888888888882 0.2.0-beta
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.2.0-beta/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state succeeded "an install pinned to a release tag"
+want "${S}/status.json" fromRef 8888888888888888888888888888888888888882 "the rollback ref is the tag's commit"
+grep -q "the installed release v0.2.0-beta is 8888888888888888888888888888888888888882" "${T}/updater.log" || { echo "the tag should be resolved to its commit, and logged" >&2; exit 1; }
+grep -q "^request /repos/MindStone-Agent/MindStone-Agent/commits/v0.2.0-beta " "${T}/stub.log" || { echo "the tag should be resolved from the updater's own repo" >&2; exit 1; }
+# A tag that isn't a release of the updater's repository: refused in plain words, nothing changed.
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v9.9.9/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state refused "a tag that can't be looked up"
+want_like "${S}/status.json" error "*release, v9.9.9, couldn't be looked up*" "the reason for an unknown tag"
+[[ ! -f "${T}/installs.log" && ! -f "${DIR}/updater/last-attempt" ]] || { echo "an unknown tag should install nothing and leave no cooldown" >&2; exit 1; }
+# A request within REFUSED_PAUSE_MINUTES of a refusal is held, asking GitHub nothing and leaving no log or cooldown.
+sed -i.bak 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.2.0-beta/' "${DIR}/.env" && rm -f "${DIR}/.env.bak"
+rm -f "${S}/status.json" "${T}/installs.log"; requests_before="$(grep -c '^request ' "${T}/stub.log")"; backups_before="$(ls "${DIR}/backups" | wc -l)"
+request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"y"}'
+run
+want "${S}/status.json" state refused "a request right after a refusal (the pause)"
+want_like "${S}/status.json" error "*refused less than 5 minutes ago; ask again in a few minutes*" "the pause's reason"
+[[ "$(grep -c '^request ' "${T}/stub.log")" == "${requests_before}" ]] || { echo "the pause should ask GitHub nothing" >&2; exit 1; }
+[[ "$(ls "${DIR}/backups" | wc -l)" == "${backups_before}" && ! -f "${T}/installs.log" && ! -f "${DIR}/updater/last-attempt" ]] || { echo "the pause should leave no log, install nothing and start no cooldown" >&2; exit 1; }
+# Once the pause is over, the Admin's next request runs: the refusal started no 30-minute cooldown.
+echo "$(( $(date +%s) - 360 ))" > "${DIR}/updater/last-refused"
+rm -f "${S}/status.json"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"z"}'
+run
+want "${S}/status.json" state succeeded "a request after the pause (no cooldown from the refusal)"
 cp "${T}/env.keep" "${DIR}/.env"
 
 # --- 14. The run is "running" from the moment it takes the request, before any network call, so the

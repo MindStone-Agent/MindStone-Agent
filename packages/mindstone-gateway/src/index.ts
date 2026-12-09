@@ -50,7 +50,7 @@ import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
 import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
-import { checkForUpdates, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
+import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
 import { cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
@@ -8933,7 +8933,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     sendJson(res, 200, {
       ok: true,
       service: "mindstone-agent-gateway",
-      version: "0.0.0",
+      // The release this install runs (#461): the repository root's package.json, as the update check reads it.
+      version: gatewayVersion() ?? "unknown",
       paths: runtimePathsFromEnv(),
     });
     return;
@@ -8980,7 +8981,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const status = getMindStoneSystemStatus();
     sendJson(res, status.ok ? 200 : 503, {
       service: "mindstone-agent-gateway",
-      version: "0.0.0",
+      version: gatewayVersion() ?? "unknown",
       ...status,
       // An agent's description is in GET /admin/status only. This route answers
       // every holder of the service credential, an app making scoped runs included.
