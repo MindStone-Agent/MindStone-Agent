@@ -236,5 +236,4 @@ tenant's Microsoft Entra endpoint, `https://login.microsoftonline.com/<tenant id
 A client secret reference that names one of the gateway's own credentials, or another connector's
 token, is refused by Test and by the connector at startup. A local stand-in for Microsoft (a loopback
 token endpoint, signing keys or service URL) is accepted only when the gateway's own environment sets
-`MINDSTONE_TEAMS_ALLOW_STUB=1`, as the smoke tests do; never set it on a real install. These rules fix
-a credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c).
+`MINDSTONE_TEAMS_ALLOW_STUB=1`, as the smoke tests do; never set it on a real install.

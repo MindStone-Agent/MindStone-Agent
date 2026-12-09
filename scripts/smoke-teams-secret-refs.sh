@@ -1,20 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Where the Teams connector may send its client secret, and which secret it may read (#415 review; fixes a
-# credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c). Non-live: a local listener stands where a
-# token endpoint would be, and records every request it gets. No Microsoft host is ever contacted.
-#   R1 production (no stub flag), Teams off and on: an admin write that names a gateway credential as the client
-#      secret, or a tokenUrl outside the allowed Entra hosts, is refused 422; Test then sends nothing anywhere
-#   R2 production: a tokenUrl outside the allowed hosts written on the host (hand-edited) is refused at Test, before
-#      any request; so is a loopback openIdMetadataUrl
-#   R3 with the stub flag (MINDSTONE_TEAMS_ALLOW_STUB=1), Teams off and on: a client-secret reference to a gateway
-#      credential (its env var, its token file, its value copied into the Teams secret) or to another connector's
-#      token is refused 422 at Test, and the listener gets nothing; the Teams secret itself still reaches the stub
-#      (the positive control)
-#      A gateway credential named as the app id's ref is refused too (the app id must be a GUID).
-#   R4 with the stub flag: a connector whose client-secret reference names a gateway credential doesn't start
-#   Binds gateway port base+84 and listener port base+83, serialize per smoke protocol.
+# Teams client secret references (#415 review; fixes a credential-exposure issue reported privately,
+# GHSA-95v5-rhf2-g45c). Non-live: a local listener records every request; no Microsoft host is contacted.
+# R1/R2 production, R3/R4 with the stub flag. Binds gateway port base+84 and listener port base+83; serialize per
+# smoke protocol.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -139,7 +129,7 @@ expect "$(call POST /admin/secrets/teams-app.secret "{\"value\":\"${TEAMS_SECRET
 entra_extra="{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token\"}"
 entra_patch="{\"teams\":$(teams_json false "${entra_extra}")}"
 expect "$(call PATCH /admin/config/channels "${entra_patch}")" 200 R1
-# R2: written on the host, a listener as tokenUrl or as openIdMetadataUrl is still refused at Test (no stub flag).
+# R2: a loopback tokenUrl or openIdMetadataUrl in the host config is refused at Test without the stub flag.
 for extra in "{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"${LISTENER}/t\"}" "{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"${LISTENER}/t\",\"openIdMetadataUrl\":\"${LISTENER}/meta\"}"; do
   for on in false true; do
     set_teams "$(teams_json "${on}" "${extra}")"
@@ -161,7 +151,7 @@ set_teams "$(teams_json false "${control_extra}")"
 : >"${REQUESTS}"
 expect "$(call POST /admin/connectors/teams/test '{}')" 200 R3
 grep -qF "client_secret=${TEAMS_SECRET}" "${REQUESTS}" || fail R3 "control: the Teams secret didn't reach the stub token endpoint"
-# A gateway credential, or another connector's token, as the client secret: refused at Test, nothing sent.
+# A client secret reference to a gateway credential or another connector's token is refused at Test.
 for on in false true; do
   for ref in '{"tokenEnv":"REFS_GATEWAY_TOKEN"}' "{\"tokenFile\":\"${TEMP_RUNTIME}/host/admin-token\"}" '{"tokenEnv":"REFS_OTHER_CONNECTOR_TOKEN"}' '{"tokenFile":"secrets/other-connector.token"}'; do
     ref_extra="$(node -e 'console.log(JSON.stringify({ ...JSON.parse(process.argv[1]), tokenUrl: process.env.LISTENER + "/t" }))' "${ref}")"
@@ -172,7 +162,7 @@ for on in false true; do
     nothing_sent "R3 Teams ${on}, ${ref}"
   done
 done
-# The app id read from a ref is a GUID or nothing: a gateway credential named as appIdEnv never goes out as client_id.
+# An app id read from a ref that is not a GUID is refused at Test.
 appid_extra="{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"${LISTENER}/t\"}"
 set_teams "$(node -e 'const t = JSON.parse(process.argv[1]); delete t.appId; console.log(JSON.stringify({ ...t, appIdEnv: "REFS_GATEWAY_TOKEN" }))' "$(teams_json true "${appid_extra}")")"
 : >"${REQUESTS}"
@@ -180,14 +170,14 @@ expect "$(call POST /admin/connectors/teams/test '{}')" 200 "R3 a gateway creden
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(b.test && b.test.ok === false && /app id must be/.test(b.test.detail) ? 0 : 1)' "${BODY}" || fail R3 "a non-GUID app id from a ref passed Test: $(cat "${BODY}")"
 grep -qF "client_id=${REFS_GATEWAY_TOKEN}" "${REQUESTS}" && fail R3 "a gateway credential went out as client_id"
 nothing_sent "R3 a gateway credential as the app id"
-# The gateway's own credential copied into the Teams secret's file: refused by its value.
+# A secret file holding a gateway credential's value is refused at Test.
 (umask 077; printf '%s\n' "${ADMIN_TOKEN}" >"${DATA}/secrets/teams-copy.secret")
 copy_extra="{\"tokenFile\":\"secrets/teams-copy.secret\",\"tokenUrl\":\"${LISTENER}/t\"}"
 set_teams "$(teams_json true "${copy_extra}")"
 : >"${REQUESTS}"
 expect "$(call POST /admin/connectors/teams/test '{}')" 422 "R3 a copied gateway credential"
 nothing_sent "R3 a copied gateway credential"
-# R4: Teams on with a gateway credential as its secret doesn't start, and sends nothing.
+# R4: the connector doesn't start on a refused client secret reference.
 start_extra="{\"tokenEnv\":\"REFS_GATEWAY_TOKEN\",\"tokenUrl\":\"${LISTENER}/t\",\"openIdMetadataUrl\":\"${LISTENER}/meta\"}"
 set_teams "$(teams_json true "${start_extra}")"
 stop_gateway
