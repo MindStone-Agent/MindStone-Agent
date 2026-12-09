@@ -142,6 +142,8 @@ case " \$* " in
   *" cp gateway:"*) [[ -f "${T}/container/update-request.json" ]] || exit 1; cp "${T}/container/update-request.json" "\${@: -1}" ;;
   *" exec -T gateway rm -f "*) rm -f "${T}/container/update-request.json" ;;
   *" volume inspect "*) exit 1 ;;
+  *" exec -T mongodb sh -c command -v mongodump"*) echo /usr/bin/mongodump ;;
+  *" exec -T mongodb mongodump "*) printf 'fake mongodump archive' ;;
   *mongosh*countDocuments*) echo "OK:1" ;;
   *mongosh*findOne*) echo "OK:ADMIN" ;;
   *mongosh*) echo "OK:1" ;;
@@ -150,15 +152,21 @@ exit 0
 SH
 printf '#!/usr/bin/env bash\necho "launchctl $*" >>"%s/jobs.log"\n' "${T}" >"${BIN}/launchctl"
 printf '#!/usr/bin/env bash\necho "systemctl $*" >>"%s/jobs.log"\n' "${T}" >"${BIN}/systemctl"
+# On a Linux host the installer would turn lingering on for this user (#453): loginctl only records it here.
+printf '#!/usr/bin/env bash\necho "loginctl $*" >>"%s/jobs.log"\ncase " $* " in *" show-user "*) echo no ;; *" enable-linger "*) exit 1 ;; esac\n' "${T}" >"${BIN}/loginctl"
 chmod +x "${BIN}"/*
 export PATH="${BIN}:${PATH}" HOME="${T}/home"
 
 # The documented command: the installer fetched at the release's own tag and piped to bash.
-install_release() { # install_release DIR PROJECT TAG
-  curl -fsSL "https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/$3/install-stack.sh" \
-    | MINDSTONE_PROJECT="$2" CONSOLE_PORT="${CON_PORT}" MINDSTONE_GATEWAY_PORT="${GW_PORT}" \
-      bash -s -- --dir "$1" --ref "$3" --console-ref v0.2.0-beta --with-updater >>"${T}/install.log" 2>&1 \
-    || { tail -25 "${T}/install.log" >&2; fail "the documented install command at $3 failed"; }
+install_release() { # install_release DIR PROJECT TAG [FLAG...]  (default flag: --with-updater; "-" for none)
+  local dir="$1" project="$2" tag="$3"; shift 3
+  local flags=("$@"); [[ ${#flags[@]} -gt 0 ]] || flags=(--with-updater)
+  [[ "${flags[0]}" != "-" ]] || flags=()
+  curl -fsSL "https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/${tag}/install-stack.sh" \
+    | MINDSTONE_PROJECT="${project}" CONSOLE_PORT="${CON_PORT}" MINDSTONE_GATEWAY_PORT="${GW_PORT}" \
+      bash -s -- --dir "${dir}" --ref "${tag}" --console-ref v0.2.0-beta ${flags[@]+"${flags[@]}"} > "${T}/last-install.log" 2>&1 \
+    || { cat "${T}/last-install.log" >> "${T}/install.log"; tail -25 "${T}/last-install.log" >&2; fail "the documented install command at ${tag} failed"; }
+  cat "${T}/last-install.log" >> "${T}/install.log"
 }
 value() { sed -n "s/^$2=//p" "$1/.env" | tail -n 1; }
 # The Admin presses "Update to v<version>": the gateway writes the request into its data volume. The host
@@ -212,5 +220,28 @@ sed -i.bak -e 's/^MINDSTONE_REF=.*/MINDSTONE_REF=v0.3.0-beta/' -e '/^MINDSTONE_R
 press_update "${C}" 0.4.0-beta
 expect_update "${C}" 0.4.0-beta "C. a tag in .env with the new updater, Update works"
 grep -q "the installed release v0.3.0-beta is $(msa_sha 0.3.0-beta)" "${T}/updater.log" || fail "C: the updater should resolve the tag to its commit"
+
+# --- D. #453: a default install (no --with-updater) has the host updater, and the first Update runs end to end:
+# the database dump and the backup, the install, the finished status.
+D="${T}/d"
+install_release "${D}" custd v0.3.0-beta -
+[[ "$(value "${D}" MINDSTONE_UPDATER)" == on && -x "${D}/updater/mindstone-updater.sh" ]] || fail "D: a default install should have the host updater"
+grep -q "The host" "${T}/last-install.log" && grep -q "updater acts only when an Admin presses Update there." "${T}/last-install.log" || fail "D: the summary should say the updater acts only when an Admin presses Update"
+press_update "${D}" 0.4.0-beta
+expect_update "${D}" 0.4.0-beta "D. a default install: the first Update, end to end"
+[[ "$(cat "$(state "${D}" backup)/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || fail "D: the backup should hold the Console's database dump"
+[[ "$(state "${D}" fromVersion)" == 0.3.0-beta ]] || fail "D: the status should name the version updated from"
+
+# --- E. #453: an install the 0.3.5-beta installer made without --with-updater (MINDSTONE_UPDATER=off, no choice
+# recorded) counts as never chose. The new release's command with no flag turns the updater on and says so,
+# and Update then works.
+E="${T}/e"
+install_release "${E}" custe v0.2.0-beta -
+[[ "$(value "${E}" MINDSTONE_UPDATER)" == off && ! -e "${E}/updater/mindstone-updater.sh" ]] || fail "E: the old installer without --with-updater should leave the updater off (the starting point of this case)"
+install_release "${E}" custe v0.3.0-beta -
+[[ "$(value "${E}" MINDSTONE_UPDATER)" == on && -z "$(value "${E}" MINDSTONE_UPDATER_CHOSEN)" && -x "${E}/updater/mindstone-updater.sh" ]] || fail "E: an upgrade of an install that never chose should turn the updater on, recording no choice"
+grep -q "Upgrading turned on the host updater" "${T}/last-install.log" || fail "E: the summary should say the upgrade turned the updater on"
+press_update "${E}" 0.4.0-beta
+expect_update "${E}" 0.4.0-beta "E. an old off with no choice, upgraded: the updater is on and Update works"
 
 echo "Update from the Console, the customer's path: passed."
