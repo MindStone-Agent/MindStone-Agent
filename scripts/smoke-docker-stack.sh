@@ -118,6 +118,7 @@ done
 echo "curl \${url}" >>"${CALLS}"
 case "\${url}" in
   */deploy/docker/compose.yml) cp "${ROOT}/deploy/docker/compose.yml" "\${out}" ;;
+  */deploy/updater/mindstone-updater.sh) cp "${ROOT}/deploy/updater/mindstone-updater.sh" "\${out}" ;;
   */mindstone/librechat.yaml) cp "${FIXTURES}/librechat.yaml" "\${out}" ;;
   */mindstone/.env.example) cp "${FIXTURES}/env.example" "\${out}" ;;
   http://127.0.0.1:*) exit 0 ;;
@@ -189,7 +190,22 @@ REAL_GIT="$(command -v git)"
   printf 'for a in "$@"; do [[ "${a}" == "https://github.com/MindStone-Agent/mindstone-console.git" ]] && a="file://%s"; [[ "${a}" == "https://github.com/MindStone-Agent/MindStone-Agent.git" ]] && a="file://%s"; args+=("${a}"); done\n' "${FAKE_CONSOLE}" "${FAKE_MSA}"
   printf 'exec "%s" "${args[@]}"\n' "${REAL_GIT}"
 } >"${STUB}/git"
-chmod +x "${STUB}/curl" "${STUB}/docker" "${STUB}/git"
+# The host updater is on by default (#453): every installer run here gets a scratch HOME, so a launchd agent
+# or systemd unit is written there, and launchctl, systemctl and loginctl only record what they're asked.
+# loginctl answers Linger from ${LINGER_STATE} ("no" unless enable-linger has been allowed, LINGER_ALLOW=1).
+export HOME="${TMP_DIR}/home/run" JOBS_LOG="${TMP_DIR}/jobs.log" LINGER_STATE="${TMP_DIR}/linger"
+mkdir -p "${HOME}"
+printf '#!/usr/bin/env bash\necho "launchctl $*" >>"${JOBS_LOG}"\n' >"${STUB}/launchctl"
+printf '#!/usr/bin/env bash\necho "systemctl $*" >>"${JOBS_LOG}"\n[[ "${SYSTEMD_USER:-1}" == 1 ]] || exit 1\n' >"${STUB}/systemctl"
+cat >"${STUB}/loginctl" <<'SH'
+#!/usr/bin/env bash
+echo "loginctl $*" >>"${JOBS_LOG}"
+case " $* " in
+  *" show-user "*) cat "${LINGER_STATE}" 2>/dev/null || echo no ;;
+  *" enable-linger "*) [[ "${LINGER_ALLOW:-0}" == 1 ]] && echo yes >"${LINGER_STATE}" ;;
+esac
+SH
+chmod +x "${STUB}/curl" "${STUB}/docker" "${STUB}/git" "${STUB}/launchctl" "${STUB}/systemctl" "${STUB}/loginctl"
 
 # The calling shell's generic variables must not be adopted (#173 review, 5).
 run_installer() {
@@ -268,7 +284,7 @@ printf '{"state": "refused", "version": "9.9.9"}\n' >"${INSTALL}/data/update-sta
 mkdir "${INSTALL}/updater/.lock" && date +%s >"${INSTALL}/updater/last-refused"
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "while the updater holds its lock, an install by hand leaves its status and its pause alone (#461)" 'grep -q "\"refused\"" "${INSTALL}/data/update-status/status.json" && [[ -f "${INSTALL}/updater/last-refused" ]]'
-rmdir "${INSTALL}/updater/.lock" && rm -f "${INSTALL}/updater/last-refused" && rmdir "${INSTALL}/updater"
+rmdir "${INSTALL}/updater/.lock" && rm -f "${INSTALL}/updater/last-refused"
 printf '{"state": "running", "version": "9.9.9"}\n' >"${INSTALL}/data/update-status/status.json"
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "an install by hand leaves an updater run under way alone (#461)" 'grep -q "\"running\"" "${INSTALL}/data/update-status/status.json"'
@@ -409,10 +425,12 @@ check "uninstall stops the stack and keeps volumes" 'tail -n 1 "${CALLS}" | grep
 check "uninstall never prints down -v or rm -rf of the folder" '[[ "${uninstall_out}" != *"down -v"* && "${uninstall_out}" != *"rm -rf \"${INSTALL}\""* ]]'
 check "uninstall names only this project's volumes" '[[ "${uninstall_out}" == *"docker volume rm smoketest_gateway-runtime smoketest_pi-agent smoketest_pi-sessions smoketest_console-data"* ]]'
 check "uninstall keeps the files" '[[ -f "${INSTALL}/console.env" && -d "${INSTALL}/data/mongo" ]]'
-check "the printed delete names the Console clone (#174)" '[[ "${uninstall_out}" == *"rm -rf data console-src console-src.new console-src.new.err && rm -f "* && -d "${INSTALL}/console-src" ]]'
+check "the printed delete names the Console clone (#174)" '[[ "${uninstall_out}" == *"rm -rf data updater backups console-src console-src.new console-src.new.err && rm -f "* && -d "${INSTALL}/console-src" ]]'
 # The printed delete removes the installer's files and leaves a file of the user's.
 touch "${INSTALL}/compose.override.yml" "${INSTALL}/compose.yml.bak.20260101000000"
 delete_line="$(grep -E '^  cd ".*" && rm -rf data' <<<"${uninstall_out}")"
+# The host updater's folders (#453: on by default) are the installer's and the updater's: the delete takes them.
+mkdir -p "${INSTALL}/backups/20260101T000000Z/files"
 (eval "${delete_line}") 2>/dev/null || true
 check "the printed delete removes only what the installer made" '[[ -d "${INSTALL}" && "$(ls -A "${INSTALL}")" == "compose.override.yml" ]]'
 
