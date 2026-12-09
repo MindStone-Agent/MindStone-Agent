@@ -5,7 +5,7 @@
  *
  * - Read-only: it never downloads, installs or changes anything. Installing an
  *   update is the host updater's job, and only on an admin's request.
- * - `updates.check: false` turns it off completely (air-gapped installs): no
+ * - `updates.check: false` turns it off completely: no
  *   request is made, by the timer or by "Check now". The timer still re-reads
  *   the config at each interval (so turning checks on needs no restart), and a
  *   config that can't be read counts as off: it fails closed.
@@ -267,8 +267,8 @@ export function startUpdateChecks(input: { load: () => { config?: MindStoneConfi
     timer.unref();
   };
   const tick = async () => {
-    // A config that can't be read counts as checks off: an air-gapped install
-    // with a typo in its config must still make no request.
+    // A config that can't be read counts as checks off: an install that turned
+    // checks off, with a typo in its config, must still make no request.
     let config: MindStoneConfig | undefined;
     let readable = false;
     try { const loaded = input.load() as { config?: MindStoneConfig; error?: unknown }; config = loaded.config; readable = Boolean(loaded.config) && !loaded.error; } catch { readable = false; }

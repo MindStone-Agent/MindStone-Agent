@@ -12,6 +12,7 @@ import {
   adminPermissionsPath,
   adminStatus,
   changedPaths,
+  agentDescriptionErrors,
   configEtag,
   decideAdminAccess,
   EDITABLE_SECTIONS,
@@ -7020,6 +7021,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           return;
         }
         classificationWarnings = [...(resolved.ok ? [] : resolved.errors.map((issue) => `not valid (classification is off, so nothing is refused): ${issue}`)), ...resolved.warnings].map((issue) => classificationIssueText(issue));
+      }
+      // Agent descriptions (#452): one the Console can't show is refused as invalid, with or without the
+      // advanced-settings permission, and the refusal says what is wrong.
+      if (section === "agents") {
+        const descriptionErrors = agentDescriptionErrors(current.agents, merged);
+        if (descriptionErrors.length > 0) {
+          refuse(422, { error: descriptionErrors[0]!.error, errors: descriptionErrors }, { section, reason: "invalid", paths: descriptionErrors.map((entry) => entry.path) });
+          return;
+        }
       }
       let issues: string[];
       try {
