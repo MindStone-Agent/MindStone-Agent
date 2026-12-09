@@ -13,7 +13,7 @@ Tested with **MindStone Console 0.2.4-beta**.
 ### What's new for you
 - **An agent description that the Console can't show is no longer saved.** A description is one line of plain text, up to 160 characters, shown under the agent's name in the chat's model menu.
   - The Console's Agent descriptions form already refused a longer one, or one with a line break. Now MindStone refuses it however it is saved, with the reason (for example "is 195 characters"), even with advanced settings on. So the form no longer opens on an error you didn't make.
-  - `mindstone doctor` warns about a description that breaks the rule in `config.json` (edited by hand, for example), names the agent, and says where to fix it.
+  - `mindstone doctor` warns about a description in the gateway's settings file that breaks the rule (one edited by hand, for example), names the agent, and says where to fix it.
   - The rule is in the [admin API reference](https://github.com/MindStone-Agent/MindStone-Agent/blob/v0.3.5-beta/docs/gateway/API_REFERENCE.md#admin-api-mindstone-console-38-p2).
 
 ### Fixed
