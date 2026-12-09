@@ -398,7 +398,14 @@ Ollama Cloud plans limit how many requests run at once (one on the free plan whe
 
 #### A5. Update, restart, stop and uninstall
 
-- **Update:** run the step A1 command again, with the same `--dir` if you used one (`--admin-email` isn't needed again). It keeps the refs and ports saved in `.env`, rebuilds both images, and never regenerates a secret or touches your data. To move to other versions, pass `--ref` and `--console-ref`.
+- **Update:** run the step A1 command again, with the same `--dir` if you used one (`--admin-email` isn't needed again). It keeps the refs and ports saved in `.env`, rebuilds both images, and never regenerates a secret or touches your data. To move to other versions, pass `--ref` and `--console-ref`. The installer pins each ref to the commit it installs: an install made from a release stays at that release, and one made from a branch (`main`) moves to its newest commit when you run it again.
+- **Update from the Console:** with `--with-updater`, an Admin can install a newer release from MindStone settings > Updates ([docs/operations/UPDATES.md](docs/operations/UPDATES.md)). On an install made with an installer from 0.3.5-beta or earlier, the **Update to** button is refused ("`.env` pins no commit"), and the host updater can't fix itself. Run the install command for the newest release once, with `--with-updater` and your `--dir` if you used one; the Updates card shows the release and its Console version:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/v<version>/install-stack.sh | bash -s -- --ref v<version> --console-ref v<Console version> --with-updater
+  ```
+
+  After that, the button installs newer releases.
 - **Restart the gateway:** from the Console's settings page, or `docker compose restart gateway`. The container's restart policy brings the gateway back after the Console restarts it.
 - **Stop and start:** `cd ~/.mindstone-stack && docker compose stop`, then `docker compose up -d`.
 - **Customise:** put your own changes (an Ollama GPU, extra mounts) in `~/.mindstone-stack/compose.override.yml`. The installer includes it and never overwrites it; an update replaces `compose.yml`, keeping the previous copy as `compose.yml.bak.<time>`.
