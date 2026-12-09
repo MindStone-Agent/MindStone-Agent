@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Where the email, calendar, Telegram, Slack and Discord connectors may send their credentials, and which
-# credentials they may read (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c). Non-live: a
+# The email, calendar, Telegram, Slack and Discord connectors' service URLs and credential settings (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c). Non-live: a
 # local listener stands where a service's endpoint would be and records every request; no outside host is contacted.
 #   E1 units: each endpoint setting accepts only the service's own URL (a loopback stand-in only with the stub flag),
 #      and an admin write may not set a credential ref or an endpoint (the Console's own token files excepted)
@@ -87,6 +86,15 @@ assert.deepEqual(writes("telegram", {}, { tokenFile: "secrets/other.token" }).ma
 assert.deepEqual(writes("synapse", {}, { baseUrl: "https://synapse.example" }).map((p) => p.path), ["channels.synapse.baseUrl"]);
 assert.deepEqual(writes("loopback", {}, { spoolDir: "/tmp" }).map((p) => p.path), ["channels.loopback.spoolDir"]);
 assert.ok(!JSON.stringify(writes("email", {}, { clientSecretEnv: "SOME_SECRET_NAME" })).includes("SOME_SECRET_NAME"), "a problem quotes the value");
+// The host-only key list is the Console proxy's too: it must equal the committed copy of the Console's list, so a
+// change on either side fails here (or in the Console's test) until both agree.
+const { CONNECTOR_HOST_ONLY_KEYS } = await import(`${root}/packages/mindstone-gateway/dist/connectors/endpoints.js`);
+const consoleCopy = JSON.parse((await import("node:fs")).readFileSync(`${root}/scripts/fixtures/console-host-only-keys.json`, "utf8"));
+assert.deepEqual(JSON.parse(JSON.stringify(CONNECTOR_HOST_ONLY_KEYS)), consoleCopy, "the gateway's host-only keys differ from the Console proxy's (scripts/fixtures/console-host-only-keys.json)");
+// Every host-only setting is refused for any connector but Teams, whatever its value (even the service's own URL).
+for (const key of ["apiBaseUrl", "baseUrl", "openIdMetadataUrl", "spoolDir", "tokenUrl", "signingSecretEnv", "anyFile"]) {
+  assert.deepEqual(writes("discord", {}, { [key]: "https://discord.com/api/v10" }).map((p) => p.path), [`channels.discord.${key}`], key);
+}
 // A channel named like an Object.prototype key is an ordinary channel, never a crash.
 for (const id of ["toString", "__proto__", "constructor", "hasOwnProperty"]) {
   assert.doesNotThrow(() => writes(id, {}, { enabled: false, apiBaseUrl: "https://x.example", tokenEnv: "X" }), id);

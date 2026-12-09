@@ -7042,10 +7042,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
       }
-      // Where a connector sends its credentials and where it reads them from are set on the gateway host (fixes a
-      // credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c): an endpoint URL may only be the
-      // service's own, and a credential ref only the token file the Console stores for that connector. Refused with
-      // or without the advanced-settings permission. Microsoft Teams has its own rules.
+      // A connector's service URLs and credential settings are set on the gateway host (fixes a credential-exposure
+      // issue reported privately, GHSA-95v5-rhf2-g45c): an admin write may only remove one, or point a token file at
+      // the one the Console stores for that connector. Refused with or without the advanced-settings permission.
+      // Microsoft Teams has its own rules.
       if (section === "channels") {
         const channelsBefore = (current.channels ?? {}) as Record<string, unknown>;
         const channelsAfter = (merged ?? {}) as Record<string, unknown>;
@@ -7477,8 +7477,8 @@ const PROVIDER_TEST_MS = 12_000;
 const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["email", "calendar"])];
 
 /**
- * Why a connector may not read one of its credentials, or undefined (fixes a credential-exposure issue reported
- * privately, GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
+ * Why a connector's credential settings are refused at startup, or undefined (fixes a credential-exposure issue
+ * reported privately, GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
  * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
  * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
  * never a value. Microsoft Teams has its own check.

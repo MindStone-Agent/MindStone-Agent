@@ -7,7 +7,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Fixed
-- **Connector endpoints and credential settings are set on the gateway host.** Email, calendar, Telegram, Slack and Discord send their credentials only to the service's own URL (`apiBaseUrl`, and `tokenUrl` for email and calendar; a local stub only with `MINDSTONE_CONNECTOR_ALLOW_STUB=1` in the gateway's environment). The admin API refuses a new value for a connector's `…Env` or `…File` setting (except the token file the Console stores for it), Synapse's `baseUrl` and the loopback connector's `spoolDir`. A connector doesn't start when a credential setting names one of the gateway's own credentials, or another connector's token. Fixes a credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c). `npm run smoke:connector-endpoints`, `npm run smoke:connector-endpoints-mutation`.
+- **Connector endpoints and credential settings are set on the gateway host.** Email, calendar, Telegram, Slack and Discord use only the service's own URL (`apiBaseUrl`, and `tokenUrl` for email and calendar; a local stub only with `MINDSTONE_CONNECTOR_ALLOW_STUB=1` in the gateway's environment). The admin API refuses a new value for a connector's `apiBaseUrl`, `tokenUrl`, `baseUrl`, `openIdMetadataUrl` or `spoolDir`, or any setting ending in `Env` or `File` (except the token file the Console stores for it). A connector doesn't start when a credential setting names one of the gateway's own credentials, or another connector's token. Fixes a credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c). `npm run smoke:connector-endpoints`, `npm run smoke:connector-endpoints-mutation`.
 
 ## [0.3.6-beta] - 2026-12-09
 

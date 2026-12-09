@@ -2,13 +2,12 @@
  * Where each connector may send its credentials, and which of its settings stay on the gateway host. Fixes a
  * credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c).
  *
- * - Endpoint URLs (`apiBaseUrl`, and `tokenUrl` for the Google connectors) carry a token or a client secret, so
- *   each may only be the service's own URL: the connector's default. A local stand-in (a loopback address, any
- *   port and path) is accepted only when the gateway's own environment sets MINDSTONE_CONNECTOR_ALLOW_STUB=1, as
- *   the smoke tests do.
- * - Where a credential is read from (every `…Env` and `…File` setting), the Synapse server and the loopback
- *   connector's spool directory are set on the gateway host: an admin write may only point a token file at the
- *   secret the Console stores for that connector, or remove a setting.
+ * - Endpoint URLs (`apiBaseUrl`, and `tokenUrl` for the Google connectors) may only be the service's own URL: the
+ *   connector's default. A local stand-in (a loopback address, any port and path) is accepted only when the gateway's
+ *   own environment sets MINDSTONE_CONNECTOR_ALLOW_STUB=1, as the smoke tests do.
+ * - Those URLs, where a credential is read from (every `…Env` and `…File` setting) and the loopback connector's spool
+ *   directory are set on the gateway host (CONNECTOR_HOST_ONLY_KEYS): an admin write may only point a token file at
+ *   the secret the Console stores for that connector, or remove a setting.
  *
  * Microsoft Teams has its own rules (connectors/teams.ts).
  */
@@ -28,18 +27,28 @@ export const CONNECTOR_ENDPOINTS: Readonly<Record<string, Readonly<Record<string
   discord: { apiBaseUrl: "https://discord.com/api/v10" },
 };
 
-/** The token files the Console stores for a connector (OnboardingView's connector step), which an admin write may name. */
-export const CONSOLE_TOKEN_FILES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  telegram: { tokenFile: "secrets/telegram-bot.token" },
-  slack: { tokenFile: "secrets/slack-bot.token", appTokenFile: "secrets/slack-app.token" },
-  discord: { tokenFile: "secrets/discord-bot.token" },
-};
+/**
+ * The settings of every connector an admin write may not set, the one list the Console's admin proxy also enforces
+ * (mindstone-console api/server/routes/hostOnlyKeys.js). The smoke compares it with a committed copy of the
+ * Console's (scripts/fixtures/console-host-only-keys.json), so a change to either one fails until both agree.
+ * - `settingKeys`: a connector's service and token URLs, and the loopback connector's spool directory;
+ * - `suffixes`: any setting whose name ends with one of these (where a credential is read from);
+ * - `consoleTokenFiles`: the token files the Console's cards store for a connector, the only values an admin write may
+ *   give those settings.
+ */
+export const CONNECTOR_HOST_ONLY_KEYS = {
+  settingKeys: ["apiBaseUrl", "baseUrl", "openIdMetadataUrl", "spoolDir", "tokenUrl"],
+  suffixes: ["Env", "File"],
+  consoleTokenFiles: {
+    discord: { tokenFile: "secrets/discord-bot.token" },
+    slack: { appTokenFile: "secrets/slack-app.token", tokenFile: "secrets/slack-bot.token" },
+    teams: { tokenFile: "secrets/teams-app.secret" },
+    telegram: { tokenFile: "secrets/telegram-bot.token" },
+  },
+} as const;
 
-/** Settings, beyond `…Env` and `…File`, that an admin write may not change for a connector. */
-const HOST_ONLY_SETTINGS: Readonly<Record<string, readonly string[]>> = {
-  synapse: ["baseUrl"],
-  loopback: ["spoolDir"],
-};
+/** The token files the Console stores for a connector, which an admin write may name. */
+export const CONSOLE_TOKEN_FILES: Readonly<Record<string, Readonly<Record<string, string>>>> = CONNECTOR_HOST_ONLY_KEYS.consoleTokenFiles;
 
 /** A table entry by own key only: a channel named "toString" or "__proto__" never reaches Object.prototype. */
 function own<T>(table: Readonly<Record<string, T>>, key: string): T | undefined {
@@ -90,15 +99,15 @@ function consoleTokenFile(connectorId: string, key: string): string | undefined 
   return files ? own(files, key) : undefined;
 }
 
-/** Whether a setting of a connector is one an admin write may not set: a credential ref, or one of its host-only settings. */
-function hostOnlySetting(connectorId: string, key: string): boolean {
-  return /(Env|File)$/.test(key) || (own(HOST_ONLY_SETTINGS, connectorId) ?? []).includes(key);
+/** Whether a setting is one an admin write may not set (CONNECTOR_HOST_ONLY_KEYS). */
+function hostOnlySetting(key: string): boolean {
+  return (CONNECTOR_HOST_ONLY_KEYS.settingKeys as readonly string[]).includes(key) || CONNECTOR_HOST_ONLY_KEYS.suffixes.some((suffix) => key.endsWith(suffix));
 }
 
 /**
- * The problems an admin write of one connector's section would bring (Teams excluded): an endpoint setting set to
- * something other than the service's own URL, and a host-only setting given a new value (removing one, or a token
- * file the Console stores for this connector, is allowed). Paths and reasons only, never a value.
+ * The problems an admin write of one connector's section would bring (Teams has its own check): a host-only setting
+ * given a new value (removing one, or a token file the Console stores for this connector, is allowed). Paths and
+ * reasons only, never a value.
  */
 export function connectorWriteProblems(connectorId: string, before: unknown, after: unknown): Array<{ path: string; error: string }> {
   if (connectorId === "teams") return [];
@@ -108,9 +117,7 @@ export function connectorWriteProblems(connectorId: string, before: unknown, aft
   for (const [key, value] of Object.entries(now)) {
     if (value === undefined || value === null || JSON.stringify(value) === JSON.stringify(was[key])) continue;
     const path = `channels.${connectorId}.${key}`;
-    const endpoint = connectorEndpointProblem(connectorId, key, value);
-    if (endpoint) problems.push({ path, error: endpoint });
-    else if (hostOnlySetting(connectorId, key) && consoleTokenFile(connectorId, key) !== value) {
+    if (hostOnlySetting(key) && consoleTokenFile(connectorId, key) !== value) {
       const console = consoleTokenFile(connectorId, key);
       problems.push({ path, error: `${path} is set on the gateway host${console ? ` (from the Console, only ${console})` : ""}` });
     }

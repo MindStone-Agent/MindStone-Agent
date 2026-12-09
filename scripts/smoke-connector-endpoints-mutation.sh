@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mutation check for where connectors may send their credentials and which they may read (fixes a credential-exposure
+# Mutation check for the connectors' service URLs and credential settings (fixes a credential-exposure
 # issue reported privately, GHSA-95v5-rhf2-g45c): each guard is turned off in a copy of the tree, the copy is built, and
 # scripts/smoke-connector-endpoints.sh must fail. A guard whose removal leaves the smoke green is reported
 # and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
@@ -45,8 +45,9 @@ a loopback stand-in without the stub flag|packages/mindstone-gateway/src/connect
 Telegram's API base not pinned at startup|packages/mindstone-gateway/src/connectors/telegram.ts|  const configured = connectorEndpoint("telegram", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "Telegram");|  const configured = typeof ctx.channelConfig.apiBaseUrl === "string" ? ctx.channelConfig.apiBaseUrl : "https://api.telegram.org";
 email's token URL not pinned at startup|packages/mindstone-gateway/src/connectors/email.ts|  const tokenUrl = connectorEndpoint("email", "tokenUrl", ctx.channelConfig.tokenUrl, "email");|  const tokenUrl = typeof ctx.channelConfig.tokenUrl === "string" ? ctx.channelConfig.tokenUrl : "https://oauth2.googleapis.com/token";
 calendar's API base not pinned at startup|packages/mindstone-gateway/src/connectors/calendar.ts|  const apiBaseUrl = connectorEndpoint("calendar", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "calendar").replace(|  const apiBaseUrl = String(ctx.channelConfig.apiBaseUrl ?? "https://www.googleapis.com").replace(
-credential refs writable from the admin API|packages/mindstone-gateway/src/connectors/endpoints.ts|    else if (hostOnlySetting(connectorId, key) && consoleTokenFile(connectorId, key) !== value) {|    else if (false) {
-the Console's own token files refused|packages/mindstone-gateway/src/connectors/endpoints.ts|    else if (hostOnlySetting(connectorId, key) && consoleTokenFile(connectorId, key) !== value) {|    else if (hostOnlySetting(connectorId, key)) {
+host-only settings writable from the admin API|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (hostOnlySetting(key) && consoleTokenFile(connectorId, key) !== value) {|    if (false) {
+a setting named ...Env writable from the admin API|packages/mindstone-gateway/src/connectors/endpoints.ts|CONNECTOR_HOST_ONLY_KEYS.suffixes.some((suffix) => key.endsWith(suffix))|key.endsWith("File")
+the Console's own token files refused|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (hostOnlySetting(key) && consoleTokenFile(connectorId, key) !== value) {|    if (hostOnlySetting(key)) {
 the write check not applied|packages/mindstone-gateway/src/index.ts|        if (connectorProblems.length > 0) {|        if (connectorProblems.length > 999) {
 connectors start on a gateway credential|packages/mindstone-gateway/src/index.ts|        if (problem) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused|        if (problem && false) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused
 a credential file's contents not checked|packages/mindstone-gateway/src/index.ts|      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      void held;\n    }\n  }

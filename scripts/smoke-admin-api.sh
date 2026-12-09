@@ -424,7 +424,7 @@ agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
 personas|{"active":"../x"}|a persona id with a path
 workspace|{"root":"/"}|workspace
 CASES
-# Where a connector sends its credentials, and where it reads them from, are set on the gateway host: refused
+# A connector's service URLs and credential settings are set on the gateway host: refused
 # with or without the permission (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c;
 # smoke:connector-endpoints has the rest).
 while IFS='|' read -r section body label; do
