@@ -517,8 +517,11 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.5-beta...HEAD
+[0.3.5-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...v0.3.5-beta
 [0.3.4-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.3-beta...v0.3.4-beta
+[0.3.3-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.2-beta...v0.3.3-beta
+[0.3.2-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.1-beta...v0.3.2-beta
 [0.3.1-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.0-beta...v0.3.1-beta
 [0.3.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.2.0-beta...v0.3.0-beta
 [0.2.0-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.1.0-beta...v0.2.0-beta
