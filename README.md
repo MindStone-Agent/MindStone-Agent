@@ -405,7 +405,7 @@ Ollama Cloud plans limit how many requests run at once (one on the free plan whe
   curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/v<version>/install-stack.sh | bash -s -- --ref v<version> --console-ref v<Console version> --with-updater
   ```
 
-  After that, the button installs newer releases.
+  After that, the button installs newer releases (if you pressed it in the 30 minutes before, after those 30 minutes).
 - **Restart the gateway:** from the Console's settings page, or `docker compose restart gateway`. The container's restart policy brings the gateway back after the Console restarts it.
 - **Stop and start:** `cd ~/.mindstone-stack && docker compose stop`, then `docker compose up -d`.
 - **Customise:** put your own changes (an Ollama GPU, extra mounts) in `~/.mindstone-stack/compose.override.yml`. The installer includes it and never overwrites it; an update replaces `compose.yml`, keeping the previous copy as `compose.yml.bak.<time>`.
