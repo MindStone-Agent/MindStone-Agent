@@ -6,8 +6,20 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.5-beta] - 2026-12-09
+
+Tested with **MindStone Console 0.2.4-beta**.
+
 ### Fixed
-- **The gateway refuses an agent description the Console can't show** (#452). The Console allows one line of plain text, at most 160 characters, and the gateway had the same rule, but only as the test for whether a change needs the advanced-settings permission. With the permission on, `PATCH /admin/config/agents` wrote any description, and the Console then showed it as an error its Admin hadn't made (a 195-character one, set through the admin API, did this on 2026-12-09). Now a description that breaks the rule is refused as invalid with or without the permission: a `422` naming `agents.<id>.description` and saying what is wrong (too long, with its length; a line break; a character that isn't plain text). Before, without the permission, it was a `403` about the permission. Only a description the change sets is checked, so one already in a hand-edited `config.json` doesn't block other changes, and removing it is free. `mindstone doctor` now warns about one in `config.json` (`agents.description`), naming the agent and where to fix it. `scripts/smoke-admin-api.sh` and `scripts/smoke-doctor.sh` cover it, the permission case included.
+- **The gateway refuses an agent description the Console can't show** (#452). The Console allows one line of plain text, at most 160 characters, and the gateway had the same rule, but only as the test for whether a change needs the advanced-settings permission. With the permission on, `PATCH /admin/config/agents` wrote any description, and the Console then showed it as an error its Admin hadn't made (a 195-character one, set through the admin API, did this on 2026-12-09). Now:
+  - **A description that breaks the rule is refused as invalid**, with or without the permission: a `422` that names `agents.<id>.description` and says what is wrong:
+    - too long, with its length;
+    - a line break;
+    - a character that isn't plain text.
+
+    Before, without the permission, it was a `403` about the permission. Only a description the change sets is checked, so one already in a hand-edited `config.json` doesn't block other changes, and removing it is free.
+  - **`mindstone doctor` warns about one in `config.json`** (`agents.description`), naming the agent and where to fix it.
+  - The rule and the `422` are in the [admin API reference](https://github.com/MindStone-Agent/MindStone-Agent/blob/v0.3.5-beta/docs/gateway/API_REFERENCE.md#admin-api-mindstone-console-38-p2) (the agent's description paragraph). `scripts/smoke-admin-api.sh` and `scripts/smoke-doctor.sh` cover it, the permission case included.
 
 ## [0.3.4-beta] - 2026-12-09
 
