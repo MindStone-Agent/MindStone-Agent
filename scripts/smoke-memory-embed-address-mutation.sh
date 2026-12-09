@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Mutation check for the memory embedding address and failure text (#411): each rule is broken in a copy of
+# the core sources, and scripts/smoke-memory-embed-address.sh must fail on the check named for it. A mutant
+# that leaves the smoke green, or fails it only some other way (a crash, another check), fails this check.
+# The working tree is never changed: the copy is core's package.json and src in a temporary folder (core
+# imports only Node's own modules, so the copy needs no node_modules). No gateway, no model.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-memory-embed-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+echo "== Memory embedding address mutation check (#411) =="
+FILE="packages/mindstone-core/src/memory/embedding.ts"
+copy() {
+  rm -rf "${WORK}/core"
+  mkdir -p "${WORK}/core"
+  cp packages/mindstone-core/package.json "${WORK}/core/"
+  cp -R packages/mindstone-core/src "${WORK}/core/src"
+}
+run_smoke() { MEMORY_EMBED_CORE="${WORK}/core/src/index.ts" ./scripts/smoke-memory-embed-address.sh >"${WORK}/smoke.log" 2>&1; }
+
+copy
+run_smoke || { echo "the unmutated copy fails the smoke:"; tail -20 "${WORK}/smoke.log"; exit 1; }
+grep -q '^Memory embedding address smoke test passed.$' "${WORK}/smoke.log" || { echo "the unmutated copy didn't report a pass"; exit 1; }
+echo "unmutated copy: smoke passes"
+
+# name @@ text to find in embedding.ts (exactly once; \n is a line break) @@ replacement @@ a check that must fail (the start of its name)
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+the registered provider is never read@@    ?? registeredOllamaBaseUrl(config, env)\n@@\n@@native: no variable set
+the registered provider comes before OLLAMA_BASE_URL@@    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)\n    ?? registeredOllamaBaseUrl(config, env)@@    ?? registeredOllamaBaseUrl(config, env)\n    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)@@stack: OLLAMA_BASE_URL set
+the registered provider comes before the explicit embedder address@@  return envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL")\n@@  return registeredOllamaBaseUrl(config, env) ?? envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL")\n@@EMBEDDER_BASE_URL wins
+a blank OLLAMA_BASE_URL counts as set@@    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)@@    ?? (env.OLLAMA_BASE_URL !== undefined ? ollamaBaseUrl(env) : undefined)@@a blank OLLAMA_BASE_URL is unset
+a registered server root gets no /v1@@  return found ? ollamaBaseUrl({ OLLAMA_BASE_URL: found.baseUrl }) : undefined;@@  return found ? found.baseUrl : undefined;@@a registered server root gets /v1
+routing.pi.agentDir is ignored@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;\n  const found@@  const agentDir = runtimePathsFromEnv(env).piAgentDir;\n  const found@@routing.pi.agentDir is read before
+the environment's agent directory is ignored@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;\n  const found@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv({}).piAgentDir;\n  const found@@the pull route's shape
+Ollama Cloud and ollama.com entries are used@@  const found = firstOllamaProvider(readIsolatedModelsConfig(agentDir).config);@@  const found = Object.entries(readIsolatedModelsConfig(agentDir).config.providers ?? {}).map(([providerId, entry]) => ({ providerId, baseUrl: String(entry.baseUrl ?? "") })).find((entry) => /ollama/i.test(entry.providerId));@@only Ollama Cloud registered
+a timeout doesn't name the address@@no answer from ${url} within@@no answer within@@no answer in time
+the cause's code is dropped (a bare reason)@@  const code = failureCode(cause);@@  const code = undefined as string | undefined;@@refused: the address and the cause
+an AggregateError's inner codes aren't read@@  if (Array.isArray(cause.errors)) {@@  if (false && Array.isArray(cause.errors)) {@@describeEmbedFailure: an AggregateError
+TLS failures aren't named@@    : code && TLS_FAILURE_CODE.test(code)@@    : false@@https to a plain-http server
+an HTTP error doesn't name the address and status@@      : `${url} answered HTTP ${failure.status} (${message})`;@@      : message;@@a model the server doesn't have
+a reply that came is reported as unreachable@@  if (failure.unavailable !== true) return `${url} answered, but the reply couldn't be used (${message})`;@@  void 0;@@a reply it couldn't use
+the HTTP status and text aren't returned (the missing-model offer)@@      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(raw)) } : {}),@@      ...({}),@@a model the server doesn't have
+the address isn't masked@@    shown = parsed.href.replace("://", `://${userinfo}`);@@    shown = url;@@a query's values in the address are masked
+an address inside the error's text isn't masked@@  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));@@  return text;@@credentials in the address are masked
+a key the embedder quotes back isn't redacted@@      const redacted = known.reduce((result, value) => result.split(value).join("[redacted]"), text);@@      const redacted = text;@@the key an embedder quotes back
+EOT
+
+survivors=()
+total=0
+while IFS= read -r line; do
+  [[ -n "${line}" ]] || continue
+  total=$((total + 1))
+  name="${line%%@@*}"; rest="${line#*@@}"
+  find="${rest%%@@*}"; rest="${rest#*@@}"
+  replace="${rest%%@@*}"; expected="${rest#*@@}"
+  copy
+  if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/core/src/${FILE#packages/mindstone-core/src/}" node -e '
+    const fs = require("fs");
+    const find = process.env.FIND.replace(/\\n/g, "\n"), replace = process.env.REPLACE.replace(/\\n/g, "\n");
+    const text = fs.readFileSync(process.env.TARGET, "utf8");
+    const count = text.split(find).length - 1;
+    if (count !== 1) { console.error(`found ${count} times`); process.exit(1); }
+    fs.writeFileSync(process.env.TARGET, text.replace(find, () => replace));'; then
+    echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
+  fi
+  if run_smoke; then
+    echo "SURVIVED: ${name}"; survivors+=("${name}")
+  elif grep -qF "FAIL ${expected}" "${WORK}/smoke.log"; then
+    echo "killed: ${name} [$(grep -F "FAIL ${expected}" "${WORK}/smoke.log" | head -1 | cut -c1-110)]"
+  else
+    echo "NOT KILLED BY NAME: ${name} (expected \"FAIL ${expected}\"): $(grep -E '^FAIL|Error' "${WORK}/smoke.log" | head -2 | cut -c1-200)"
+    survivors+=("${name} (not killed by its check)")
+  fi
+done <<< "${MUTANTS}"
+
+if (( ${#survivors[@]} )); then
+  echo "Memory embedding address mutation check failed: ${#survivors[@]} of ${total}: ${survivors[*]}"
+  exit 1
+fi
+echo "Memory embedding address mutation check passed: all ${total} mutants killed by name."

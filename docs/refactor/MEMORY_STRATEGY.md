@@ -321,6 +321,7 @@ Implemented in MindStone-Agent first pass:
 - OpenAI-compatible embedding provider interface
 - Ollama-style local embedding config, e.g. `memory.embeddingProvider = "ollama:nomic-embed-text"`
 - `EMBEDDER_BASE_URL`, `EMBEDDER_API_KEY`, `EMBEDDER_MODEL`, and related env hooks
+- the `ollama:` embedding address, in order (#411): `EMBEDDER_BASE_URL` / `OLLAMA_EMBEDDER_BASE_URL`, then `OLLAMA_BASE_URL`, then the first local Ollama provider registered in Pi's `models.json` (so a native install, which sets no variable, embeds through the provider chat uses), then `http://127.0.0.1:11434/v1`; a failed embed probe names the address and the cause
 - `mindstone memory backfill --embed` stores embeddings in SQLite chunk rows
 - embedding-backed recall over embedded SQLite chunks (cosine similarity; sqlite-vec's `vec_distance_cosine` when it is loaded, see "The search index (#317)")
 - `mindstone doctor` runs a sample embedding probe when an embedding provider is configured

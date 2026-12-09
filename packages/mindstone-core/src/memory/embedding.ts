@@ -1,7 +1,8 @@
 import type { MindStoneConfig } from "../config/index.js";
+import { firstOllamaProvider } from "../decision/model.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { enterpriseEmbeddingEndpoint, isEnterpriseEmbeddingProvider } from "../provider/enterprise.js";
-import { ollamaBaseUrl } from "../provider/local-models.js";
+import { ollamaBaseUrl, readIsolatedModelsConfig } from "../provider/local-models.js";
 import { estimateUsageTokens, recordModelUsage, withUsagePurpose } from "../usage/attribution.js";
 
 export type MemoryEmbeddingProviderConfig = {
@@ -23,7 +24,11 @@ export type MemoryEmbeddingProbeResult = {
   model: string;
   baseUrl: string;
   dimensions?: number;
+  /** What failed, for a person: the address (masked) and the cause (#411). */
   error?: string;
+  /** When the embedder answered with an HTTP error: its status, and its own error text (no address in it). */
+  httpStatus?: number;
+  httpMessage?: string;
 };
 
 export interface MemoryEmbeddingProvider {
@@ -54,6 +59,35 @@ function envValue(env: NodeJS.ProcessEnv, ...names: string[]): string | undefine
   return undefined;
 }
 
+/** The default Ollama embedding address, used when nothing sets one and no Ollama provider is registered. */
+export const DEFAULT_OLLAMA_EMBEDDING_BASE_URL = "http://127.0.0.1:11434/v1";
+
+/**
+ * The address of the first local Ollama provider registered in Pi's models.json (the one guided setup's
+ * provider step saves), with a server root read as /v1, as OLLAMA_BASE_URL is. Ollama Cloud and ollama.com
+ * entries are skipped (firstOllamaProvider). Undefined when there is none, or when models.json can't be read
+ * (readIsolatedModelsConfig gives no providers then; it doesn't throw). Read on each call, as the gateway's
+ * other readers of models.json do, so a provider changed in the Console applies to the next embed.
+ */
+function registeredOllamaBaseUrl(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): string | undefined {
+  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;
+  const found = firstOllamaProvider(readIsolatedModelsConfig(agentDir).config);
+  return found ? ollamaBaseUrl({ OLLAMA_BASE_URL: found.baseUrl }) : undefined;
+}
+
+/**
+ * Where `ollama:` embeddings go (#411), in order: an explicit embedder address (EMBEDDER_BASE_URL,
+ * OLLAMA_EMBEDDER_BASE_URL) as given; OLLAMA_BASE_URL as chat reads it (the stack sets it, #171); the Ollama
+ * provider registered in setup (a native install sets no variable, so memory follows the provider chat uses);
+ * then DEFAULT_OLLAMA_EMBEDDING_BASE_URL.
+ */
+function ollamaEmbeddingBaseUrl(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): string {
+  return envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL")
+    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)
+    ?? registeredOllamaBaseUrl(config, env)
+    ?? DEFAULT_OLLAMA_EMBEDDING_BASE_URL;
+}
+
 export function resolveMemoryEmbeddingProviderConfig(
   config?: MindStoneConfig,
   env: NodeJS.ProcessEnv = process.env,
@@ -69,8 +103,7 @@ export function resolveMemoryEmbeddingProviderConfig(
     return {
       id: provider,
       model,
-      // OLLAMA_BASE_URL as chat reads it (a server root gets /v1); an explicit embedder address as given.
-      baseUrl: trimTrailingSlash(envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : "http://127.0.0.1:11434/v1")),
+      baseUrl: trimTrailingSlash(ollamaEmbeddingBaseUrl(config, env)),
       apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY"),
       timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000),
     };
@@ -225,6 +258,95 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
   }
 }
 
+/**
+ * An embedding address as a person sees it (#411): credentials and query values masked, the fragment dropped,
+ * cut short past 160 characters. A registered provider's address can't carry credentials, but an
+ * EMBEDDER_BASE_URL can.
+ */
+export function displayEmbeddingUrl(url: string): string {
+  let shown: string;
+  try {
+    const parsed = new URL(url);
+    const userinfo = parsed.username || parsed.password ? "***@" : "";
+    parsed.username = "";
+    parsed.password = "";
+    for (const key of [...new Set(parsed.searchParams.keys())]) parsed.searchParams.set(key, "***");
+    parsed.hash = "";
+    shown = parsed.href.replace("://", `://${userinfo}`);
+  } catch {
+    // Not a URL: whatever could be userinfo or a query is masked.
+    shown = url.replace(/\/\/[^/?#\s]*@/, "//***@").replace(/[?#][\s\S]*$/, "?***");
+  }
+  return shown.length > 160 ? `${shown.slice(0, 159)}…` : shown;
+}
+
+/** Connection errors (the `code` fetch's error carries in its `cause`), in words a person can act on. */
+const NETWORK_FAILURES: Record<string, string> = {
+  ECONNREFUSED: "connection refused: nothing is listening at that address",
+  ENOTFOUND: "the host name doesn't resolve",
+  EAI_AGAIN: "the host name couldn't be looked up",
+  ETIMEDOUT: "connecting timed out",
+  UND_ERR_CONNECT_TIMEOUT: "connecting timed out",
+  EHOSTUNREACH: "the host is unreachable",
+  ENETUNREACH: "the network is unreachable",
+  ECONNRESET: "the server closed the connection",
+  EPIPE: "the server closed the connection",
+  UND_ERR_SOCKET: "the server closed the connection",
+};
+const TLS_FAILURE_CODE = /SSL|TLS|CERT|EPROTO|SIGNATURE|ISSUER/i;
+// A URL inside an error's text (fetch quotes the address it refused, credentials and all). The lookbehind
+// stops a match restarting inside a run of word characters, so the scan stays linear.
+const URL_IN_TEXT = /(?<![\w.+-])[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/gi;
+/** Every URL in a text shown as displayEmbeddingUrl shows it. */
+function maskUrlsInText(text: string): string {
+  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));
+}
+
+/** The first error code in a fetch failure's cause: its own, an AggregateError's (both address families tried), or a nested cause's. */
+function failureCode(value: unknown, depth = 0): string | undefined {
+  if (!value || typeof value !== "object" || depth > 4) return undefined;
+  const cause = value as { code?: unknown; errors?: unknown; cause?: unknown };
+  if (typeof cause.code === "string" && cause.code) return cause.code;
+  if (Array.isArray(cause.errors)) {
+    for (const inner of cause.errors) {
+      const code = failureCode(inner, depth + 1);
+      if (code) return code;
+    }
+  }
+  return failureCode(cause.cause, depth + 1);
+}
+
+/**
+ * Why an embed request failed, for a person (#411): the address it went to and the cause, never a bare
+ * "fetch failed". A request that got no answer in time names the seconds; an HTTP error names its status and
+ * the embedder's own text; a connection that failed names the reason (refused, DNS, TLS, closed) and its code;
+ * a reply that came but couldn't be used says so. `url` is shown as given (see displayEmbeddingUrl).
+ */
+export function describeEmbedFailure(error: unknown, url: string, timeoutMs: number): string {
+  const failure = (error ?? {}) as { name?: unknown; status?: unknown; cause?: unknown; unavailable?: unknown };
+  if (failure.name === "AbortError" || failure.name === "TimeoutError") {
+    return `no answer from ${url} within ${Math.round(timeoutMs / 1000)} s (a model that is still loading can take longer)`;
+  }
+  const message = maskUrlsInText(error instanceof Error ? error.message : String(error));
+  if (typeof failure.status === "number") {
+    return message === `embedding request failed with HTTP ${failure.status}`
+      ? `${url} answered HTTP ${failure.status}`
+      : `${url} answered HTTP ${failure.status} (${message})`;
+  }
+  // embedTexts marks a request that never got an answer; anything else came after one.
+  if (failure.unavailable !== true) return `${url} answered, but the reply couldn't be used (${message})`;
+  const cause = failure.cause as { message?: unknown } | undefined;
+  const causeMessage = typeof cause?.message === "string" && cause.message ? maskUrlsInText(cause.message) : undefined;
+  if (causeMessage === "unexpected redirect") return `${url} answered with a redirect, which isn't followed for this endpoint`;
+  const code = failureCode(cause);
+  const reason = code && NETWORK_FAILURES[code]
+    ? NETWORK_FAILURES[code]
+    : code && TLS_FAILURE_CODE.test(code)
+      ? "the TLS handshake failed: http and https mixed up, or a certificate problem"
+      : causeMessage ?? message;
+  return `couldn't reach ${url} (${reason}${code ? `; ${code}` : ""})`;
+}
+
 /** Why an embed request failed (#158, #170): the embedder's state, or the text it was sent. */
 export type EmbeddingFailureCause = "unavailable" | "rate-limited" | "rejected";
 
@@ -313,17 +435,23 @@ export async function probeMemoryEmbeddingProvider(
       .map((value) => value?.replace(/^Bearer /i, ""))
       .filter((value): value is string => typeof value === "string" && value.length >= 8)
       .sort((a, b) => b.length - a.length);
-    // The request's own timeout names its limit; an upstream error is cut short (#140 review).
-    const aborted = error instanceof Error && error.name === "AbortError";
-    const message = aborted
-      ? `no answer within ${Math.round(timeoutMs / 1000)} s`
-      : error instanceof Error ? error.message : String(error);
-    const redacted = known.reduce((text, value) => text.split(value).join("[redacted]"), message);
+    const redact = (text: string) => {
+      const redacted = known.reduce((result, value) => result.split(value).join("[redacted]"), text);
+      // An upstream error is cut short (#140 review).
+      return redacted.length > 300 ? `${redacted.slice(0, 300)}…` : redacted;
+    };
+    const raw = error instanceof Error ? error.message : String(error);
+    // The address and the cause (#411); an enterprise endpoint that isn't registered says why as it is.
+    const message = resolved.unavailable
+      ? maskUrlsInText(raw)
+      : describeEmbedFailure(error, displayEmbeddingUrl(`${trimTrailingSlash(resolved.baseUrl)}/embeddings`), timeoutMs);
+    const status = (error as { status?: unknown } | undefined)?.status;
     return {
       providerId: resolved.id,
       model: resolved.model,
       baseUrl: resolved.baseUrl,
-      error: redacted.length > 300 ? `${redacted.slice(0, 300)}…` : redacted,
+      error: redact(message),
+      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(raw)) } : {}),
     };
   }
 }
