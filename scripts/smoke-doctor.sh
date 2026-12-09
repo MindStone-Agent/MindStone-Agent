@@ -154,6 +154,44 @@ assert.doesNotMatch(JSON.stringify(elsewhere), /in a container/);
 console.log("doctor isolation checks passed");
 TS
 
+# Agent descriptions (#452): a description in config.json that breaks the Console's rule (one line of plain text, at
+# most 160 characters), written by hand, is a warning that names the agent and says how to fix it; a good one passes;
+# with none set there is no check at all.
+MINDSTONE_AGENT_ROOT="$(pwd)" npx tsx <<'TS'
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { getMindStoneDoctorReport } from "./packages/mindstone-core/src/index.ts";
+const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR!}/mindstone/config.json`;
+const original = readFileSync(configPath, "utf8");
+const withDescription = (description: unknown) => {
+  const config = JSON.parse(original);
+  config.agents ??= {};
+  config.agents.default = { ...config.agents.default };
+  if (description === undefined) delete config.agents.default.description;
+  else config.agents.default.description = description;
+  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  return getMindStoneDoctorReport({ env: process.env }).checks.filter((entry) => entry.id === "agents.description");
+};
+try {
+  const long = withDescription("d".repeat(195));
+  assert.equal(long.length, 1, "one agents.description check");
+  assert.equal(long[0]!.severity, "warn", `a 195-character description warns: ${JSON.stringify(long)}`);
+  assert.match(long[0]!.detail ?? "", /agents\.default\.description is 195 characters: one line of plain text, at most 160 characters/);
+  assert.match(long[0]!.detail ?? "", /Edit it in config\.json, or in MindStone settings > Agent descriptions/, "the warning says where to fix it");
+  const twoLines = withDescription("line one\nline two");
+  assert.equal(twoLines[0]?.severity, "warn", "a two-line description warns");
+  assert.match(twoLines[0]?.detail ?? "", /has a line break/);
+  const good = withDescription("d".repeat(160));
+  assert.equal(good[0]?.severity, "pass", `a 160-character description passes: ${JSON.stringify(good)}`);
+  assert.equal(withDescription(undefined).length, 0, "no description set: no check");
+  assert.equal(withDescription("").length, 1, "an empty description counts as set");
+  assert.equal(withDescription("")[0]?.severity, "pass", "an empty description passes (it means none)");
+  console.log("doctor agent description checks passed");
+} finally {
+  writeFileSync(configPath, original);
+}
+TS
+
 # The decision model (#317 phase 2), against the stub Ollama decision routes (scripts/stub-systemone.mjs; no
 # model is run): the tev1 suggestion with none set, a decision model that answers on /v1/systemone and is "not
 # calibrated", a chat model refused with the fix, and a non-Ollama provider refused by config.
