@@ -134,6 +134,17 @@ if (lines.some((e) => e.ok === true && ("error" in e || e.url !== `${process.arg
 grep -qF "[mindstone] memory check of ollama:nomic-embed-text failed: ${want}" "${GATEWAY_LOG}" || fail "the gateway log should have the failure with its cause: $(grep -i 'memory check' "${GATEWAY_LOG}" | tail -3)"
 pass "a failed Test names the address and the cause, in the answer, the audit entry and the gateway log"
 
+# The missing-model offer reads Ollama's own answer, never the address: a provider whose host name has
+# "pull" and "not found" in it, unreachable, is not a missing model. (Registered with its model list, since
+# nothing answers there to list them.)
+# (The body is built first: bash 3.2 brace-expands a comma inside braces in "$(… "…")".)
+moved="$(printf '{"baseUrl":"http://pull-not-found.local:%s/v1","models":["llama3.2:3b"]}' "${STUB_PORT}")"
+expect "$(post /admin/providers/ollama "${moved}")" 200 "moving the provider to another address"
+grep -q "pull-not-found.local" "${TEMP_RUNTIME}/runtime/pi-agent-from-config/models.json" || fail "the provider should have moved: $(cat "${BODY}")"
+expect "$(post /admin/memory/check '{"embeddingProvider":"ollama:nomic-embed-text"}')" 200 "the memory Test at the moved address"
+[[ "$(field ok)" == false && "$(field missingModel)" == false && "$(field error)" == "couldn't reach http://pull-not-found.local:${STUB_PORT}/v1/embeddings ("* ]] || fail "an unreachable address is not a missing model, whatever its name: $(cat "${BODY}")"
+pass "the missing-model offer reads Ollama's answer, not the address (a host named pull-not-found.local, unreachable)"
+
 # --- 6. Nothing went to Ollama's default port.
 if grep -q '^blocked ' "${GUARD_LOG}"; then fail "a request went to Ollama's default port: $(grep '^blocked ' "${GUARD_LOG}" | head -3)"; fi
 grep -q "^routed http://${PROVIDER_HOST}/v1/embeddings" "${GUARD_LOG}" || fail "the embeds should have gone to the provider's address"
