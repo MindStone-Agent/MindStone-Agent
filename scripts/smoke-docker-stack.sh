@@ -205,7 +205,9 @@ case " $* " in
   *" enable-linger "*) [[ "${LINGER_ALLOW:-0}" == 1 ]] && echo yes >"${LINGER_STATE}" ;;
 esac
 SH
-chmod +x "${STUB}/curl" "${STUB}/docker" "${STUB}/git" "${STUB}/launchctl" "${STUB}/systemctl" "${STUB}/loginctl"
+REAL_UNAME="$(command -v uname)"
+printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo "${UNAME_S:-Darwin}"; else exec "%s" "$@"; fi\n' "${REAL_UNAME}" >"${STUB}/uname"
+chmod +x "${STUB}/curl" "${STUB}/docker" "${STUB}/git" "${STUB}/launchctl" "${STUB}/systemctl" "${STUB}/loginctl" "${STUB}/uname"
 
 # The calling shell's generic variables must not be adopted (#173 review, 5).
 run_installer() {
@@ -315,6 +317,44 @@ sed -i.bak -e "s/^MINDSTONE_REF=.*/MINDSTONE_REF=v9.9.9/" -e "s/^CONSOLE_REF=.*/
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "a bare re-run of an install from before #461 pins its tags to their commits (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 && "$(value .env CONSOLE_REF)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF_NAME)" == v-smoke ]]'
 run_installer "${INSTALL}" --ref main --console-ref "${MAIN_SHA}" >/dev/null 2>&1
+
+# --- #453: the host updater is on by default. A choice (--with-updater / --without-updater) is remembered;
+# an install that never chose is on, an old MINDSTONE_UPDATER=off with no choice recorded included.
+default_out="$(run_installer "${INSTALL}" 2>&1)"
+check "by default the host updater is on, with no choice recorded, and the gateway is told (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == on ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env" && [[ -x "${INSTALL}/updater/mindstone-updater.sh" ]] && grep -q "launchctl bootstrap" "${JOBS_LOG}"'
+check "the summary says the updater acts only when an Admin presses Update (#453)" '[[ "${default_out}" == *"The host"*"updater acts only when an Admin presses Update there."* ]]'
+check "compose passes MINDSTONE_UPDATER to the gateway (#453)" 'grep -q "MINDSTONE_UPDATER: \${MINDSTONE_UPDATER:-}" "${INSTALL}/compose.yml"'
+: >"${JOBS_LOG}"
+off_out="$(run_installer "${INSTALL}" --without-updater 2>&1)"
+check "--without-updater turns it off and records the choice (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off && "$(value .env MINDSTONE_UPDATER_CHOSEN)" == 1 ]] && [[ "${off_out}" == *"the host updater is off (--without-updater)"* ]]'
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "a bare re-run keeps the choice: still off (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off && "$(value .env MINDSTONE_UPDATER_CHOSEN)" == 1 ]]'
+# An install an installer from before #453 made without --with-updater: off, and no choice recorded.
+sed -i.bak -e "/^MINDSTONE_UPDATER_CHOSEN=/d" "${INSTALL}/.env" && rm -f "${INSTALL}/.env.bak"
+upgraded_out="$(run_installer "${INSTALL}" 2>&1)"
+check "an old off with no choice recorded counts as never chose: an upgrade turns it on and says so (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == on ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env" && [[ "${upgraded_out}" == *"Upgrading turned on the host updater, which only acts when an Admin presses"*"Update. To keep it off, run the installer with --without-updater."* ]]'
+check "a re-run that was already on doesn't say it turned it on (#453)" '[[ "${default_out}" != *"Upgrading turned on"* ]]'
+# A machine that can't run it: the default installs without it and says why, recording no choice;
+# an explicit --with-updater fails there.
+unsupported_out="$(UNAME_S=FreeBSD run_installer "${INSTALL}" 2>&1)"
+check "where it can't run, the default installs without it, says why and records no choice (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env" && [[ "${unsupported_out}" == *"the host updater isn'"'"'t installed: it runs on macOS and Linux only"* ]]'
+explicit_out="$(UNAME_S=FreeBSD run_installer "${INSTALL}" --with-updater 2>&1 || true)"
+check "where it can't run, an explicit --with-updater fails (#453)" '[[ "${explicit_out}" == *"--with-updater: it runs on macOS and Linux only."* ]]'
+nosystemd_out="$(UNAME_S=Linux SYSTEMD_USER=0 run_installer "${INSTALL}" 2>&1)"
+check "Linux without a systemd user session: installed without it, with the reason (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off && "${nosystemd_out}" == *"it needs a systemd user session (systemctl --user)"* ]]'
+: >"${JOBS_LOG}"; rm -f "${LINGER_STATE}"
+nolinger_out="$(UNAME_S=Linux run_installer "${INSTALL}" 2>&1)"
+check "Linux, lingering not allowed: on, and the summary says it runs only while logged in, with the fix (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == on && -f "${HOME}/.config/systemd/user/mindstone-updater-smoketest.timer" ]] && [[ "${nolinger_out}" == *"runs only while $(id -un) is logged in"*"sudo loginctl enable-linger $(id -un)"* ]] && grep -q "loginctl --no-ask-password enable-linger" "${JOBS_LOG}"'
+linger_out="$(UNAME_S=Linux LINGER_ALLOW=1 run_installer "${INSTALL}" 2>&1)"
+check "Linux, lingering allowed: turned on, and the summary says so and how to undo it (#453)" '[[ "${linger_out}" == *"Lingering is now on for $(id -un) (loginctl enable-linger)"*"loginctl disable-linger $(id -un)"* ]]'
+again_out="$(UNAME_S=Linux run_installer "${INSTALL}" 2>&1)"
+check "Linux, lingering already on: nothing said about it (#453)" '[[ "${again_out}" != *"Lingering is now on"* && "${again_out}" != *"runs only while"* ]]'
+rm -f "${LINGER_STATE}"
+# The summary's update and uninstall commands are the installed release's own installer, never main's.
+tag_out="$(run_installer "${INSTALL}" --ref v9.9.9 --console-ref v-smoke 2>&1)"
+check "a release install's summary gives that release's pinned installer, never main's (#453)" '[[ "${tag_out}" == *"curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/v9.9.9/install-stack.sh | bash -s -- --dir \"${INSTALL}\" --ref v9.9.9 --console-ref v-smoke"* && "${tag_out}" == *"Uninstall:  curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/v9.9.9/install-stack.sh"* && "${tag_out}" != *"/main/install-stack.sh"* ]]'
+main_out="$(run_installer "${INSTALL}" --ref main --console-ref "${MAIN_SHA}" 2>&1)"
+check "a branch install's summary says it follows the branch, and pins its uninstall to the commit (#453)" '[[ "${main_out}" == *"this install follows main, not a release"* && "${main_out}" == *"Uninstall:  curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/$(value .env MINDSTONE_REF)/install-stack.sh"* && "${main_out}" != *"/main/install-stack.sh"* ]]'
 # --ref with ".." would point the raw downloads at another repository: refused, and not kept.
 dotdot_out="$(run_installer "${INSTALL}" --ref ../../attacker/evil/main 2>&1 || true)"
 check "a --ref with .. is refused and not kept" '[[ "${dotdot_out}" == *"Not a git ref: ../../attacker/evil/main"* && "$(value .env MINDSTONE_REF)" != *..* ]]'
@@ -387,6 +427,7 @@ check "one repository with the Console in console/ builds both from it, local on
 run_installer "${INSTALL}" --from-github >/dev/null 2>&1
 run_installer "${INSTALL}" --source "${SRC_MSA}" >/dev/null 2>&1
 check "a local MindStone-Agent with the Console as its clone is local on msa only" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(value .env MINDSTONE_LOCAL_SOURCE)" == "msa" ]]'
+check "an install built from a local checkout leaves the updater off, with no choice recorded: it doesn't update one (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == off ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env"'
 # The Updates card's command for msa (#375): run again with the Console's release as its ref. The checkout is kept,
 # and the Console is cloned again at the release.
 run_installer "${INSTALL}" --console-ref v-smoke >/dev/null 2>&1
