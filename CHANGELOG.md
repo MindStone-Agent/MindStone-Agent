@@ -6,12 +6,22 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+## [0.3.6-beta] - 2026-12-09
+
+Tested with **MindStone Console 0.2.4-beta**.
+
 ### What's new for you
-<!-- Draft for the release PR: it fills in this release's versions in the command. -->
-- **The Update button works on installs made with the install command.** On an install made with the install command, with a release (`--ref v0.3.5-beta`) or without one, the Console's **Update to** button was always refused, with "the installed version can't be determined (.env pins no commit)".
-  - **One step, once, on an install made before this release.** The updater on your machine is the copy your installer put there, and it can't fix itself. Run this release's install command once, with `--with-updater`, and your `--dir` if you used one: `curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/v<this release>/install-stack.sh | bash -s -- --ref v<this release> --console-ref v<its Console release> --with-updater`. It keeps your secrets and data, and clears the old refusal from the Updates card. After that, the button installs later releases (if you pressed it in the 30 minutes before the step, after those 30 minutes).
-  - A refused update no longer makes you wait 30 minutes to ask again: a few minutes is enough.
+- **One step, once, if your install has the Update button (the host updater).** An install made before this release can't update itself from the Console: the updater on that machine is the copy its installer put there, and that copy refuses every update. Run this once on that machine, adding `--dir <folder>` if you installed somewhere other than the default folder:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/v0.3.6-beta/install-stack.sh | bash -s -- --ref v0.3.6-beta --console-ref v0.2.4-beta --with-updater
+  ```
+
+  It installs this release and keeps your secrets and data. After that, the **Update to** button works for later releases (if you pressed it in the 30 minutes before, after those 30 minutes), and the Updates card no longer shows the old refusal.
+- **The Update button now works on installs made with the install command.** Before, it was always refused, with "the installed version can't be determined (.env pins no commit)", whether the install named a release (`--ref v0.3.5-beta`) or not.
+- **A refused update no longer blocks a retry for 30 minutes.** You can ask again after a few minutes.
 - **The gateway's health check reports the version it runs**, not `0.0.0`.
+- **The README now says the enterprise model endpoints are smoke-tested, not live-validated.** Azure OpenAI in Microsoft Foundry, Amazon Bedrock and OpenAI-compatible gateways have been tested against local stand-ins, and Google Vertex AI only for its registration. None has been tested against a live service.
 
 ### Fixed
 - **The Update button is no longer refused on installs made with the documented command** (#461). `install-stack.sh` and `install-stack.ps1` wrote `--ref`/`--console-ref` to `.env` as given (a release tag in the documented pinned command, `main` with no `--ref`), and the host updater reads the installed version from the commit `.env` pins, so it refused every such install ("the installed version can't be determined (.env pins no commit)"). Now:
@@ -537,7 +547,8 @@ The full list follows.
 
 The first beta. See the README, and the git log up to tag `v0.1.0-beta`, for its contents.
 
-[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.5-beta...HEAD
+[Unreleased]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.6-beta...HEAD
+[0.3.6-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.5-beta...v0.3.6-beta
 [0.3.5-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.4-beta...v0.3.5-beta
 [0.3.4-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.3-beta...v0.3.4-beta
 [0.3.3-beta]: https://github.com/MindStone-Agent/MindStone-Agent/compare/v0.3.2-beta...v0.3.3-beta
