@@ -7,7 +7,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ## [Unreleased]
 
 ### Changed
-- **The README calls the enterprise model endpoints a preview**, and the update-check docs stop calling `check: false` an air-gapped setting. Azure OpenAI in Microsoft Foundry, Amazon Bedrock, Google Vertex AI and OpenAI-compatible gateways are each tested only against a local stub of the provider's API (the journey for Azure, `smoke:enterprise-endpoints` for all four), not yet against a live service; the README listed the last three as available. `updates.check: false` only stops the install checking for releases on its own: the installer and an update still download from GitHub.
+- **The README marks the enterprise model endpoints smoke-tested, not live-validated**, and the update-check docs stop calling `check: false` an air-gapped setting. None of Azure OpenAI in Microsoft Foundry, Amazon Bedrock, Google Vertex AI and OpenAI-compatible gateways has been tested against a live service; the README listed the last three as available and put all four under what the journey proves. Azure, Bedrock and OpenAI-compatible gateways have their registration and Test smoke-tested against local stubs; Vertex has its registration smoke-tested, and its Test hasn't run. `updates.check: false` only stops the install checking for releases on its own: installing and updating still need the internet.
 
 ## [0.3.5-beta] - 2026-12-09
 
