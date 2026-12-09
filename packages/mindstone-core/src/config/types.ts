@@ -491,7 +491,7 @@ export type MindStoneConfig = {
   tools?: { web?: import("../tools/web-config.js").MindStoneWebToolsConfig; todo?: import("../tools/todo.js").MindStoneTodoConfig; kbSearch?: import("../tools/kb-search-config.js").MindStoneKbSearchToolConfig };
   /** Release checks (#322). */
   updates?: {
-    /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (air-gapped installs). */
+    /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (an install that shouldn't check on its own). */
     check?: boolean;
     /** Hours between checks. Default 24, from 1 to 168. */
     intervalHours?: number;

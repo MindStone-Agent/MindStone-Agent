@@ -95,8 +95,13 @@ whole-suite number.
 - MindStone settings opens on an **Overview** (where setup stands, your choices, what the agent knows about you); configuration, secrets and restart sit under **Advanced**, behind a one-hour advanced-settings permission;
 - **Skills page:** view, edit, install, disable and re-enable each skill; the agent can draft a skill in chat and send it to **Approvals**;
 - personas built in the Console or by the agent, approved in the Console;
-- **automatic recall on by default**, across chats; regular users never see the owner's memory or documents;
-- enterprise model endpoints from the Console with a live Test (journey-proven for Azure OpenAI in Microsoft Foundry against a local stub of the Azure API, not a live tenant; Amazon Bedrock and Google Vertex AI with keys, and OpenAI-compatible gateways, are available; Entra ID sign-in is planned (#393), and keyless workload identity for model endpoints (#390)).
+- **automatic recall on by default**, across chats; regular users never see the owner's memory or documents.
+
+**Enterprise model endpoints (#126): smoke-tested, not live-validated** (the website labels them Preview). The Console registers Azure OpenAI in Microsoft Foundry, Amazon Bedrock and Google Vertex AI (with keys), and OpenAI-compatible gateways, each with a Test that sends one short message through the endpoint. None has been tested against a live service yet:
+- **Azure, Bedrock and OpenAI-compatible gateways:** registration is smoke-tested through the admin API, and the Test against local stubs of their APIs (`smoke:enterprise-endpoints`). The Console journey's J11 also drives Azure through the Console against a stub; it counts in the gate only with `UAT_EXPECT_ENTERPRISE=1`.
+- **Vertex:** registration is smoke-tested through the admin API; its Test hasn't run, not even against a stub.
+
+Entra ID sign-in is planned (#393), and keyless workload identity for model endpoints (#390).
 
 **Checked in browser UAT, not yet in the journey:** chat with streaming, Stop, interrupt-and-send and a queued follow-up; automatic conversation titles; memory search in chat (owner turns only): the agent can search its memory by words, by date ("what did we talk about last week?") and by kind (conversation, journal, memory), and read a memory document.
 
