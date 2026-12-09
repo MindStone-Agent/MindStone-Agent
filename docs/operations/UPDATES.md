@@ -9,6 +9,7 @@ MindStone-Agent and the MindStone Console each publish versioned GitHub releases
 Every release:
 - has a section in its repository's `CHANGELOG.md`;
 - names the version of the other half it was tested with (the stack journey ran on that pair);
+- opens its section, which is also its release note, with **What's new for you**: a short list in plain language of what an Admin gets (no issue numbers or file names), before the technical entries;
 - is a pre-release while the project is in beta.
 
 To install a release pair, pass both tags:
