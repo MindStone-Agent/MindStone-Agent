@@ -396,8 +396,6 @@ while IFS='|' read -r section body label; do
   [[ -n "${section}" ]] || continue
   expect "$(patch "${section}" "${body}")" 403 "${label} without the permission"
 done <<'CASES'
-channels|{"telegram":{"tokenEnv":"HOME"}}|an env reference
-channels|{"telegram":{"apiBaseUrl":"https://attacker.example.test"}}|a connector URL
 channels|{"telegram":{"allowedSenders":["*"]}}|a wildcard sender
 channels|{"telegram":{"allowedChats":null}}|removing a chat allowlist
 channels|{"telegram":{"ownerSenders":["mallory"]}}|who counts as the owner
@@ -406,8 +404,6 @@ channels|{"telegram":{"ownerChannels":[]}}|clearing the owner channels
 channels|{"telegram":{"toolSenders":["outsider"]}}|who keeps the agent's tools
 channels|{"telegram":{"toolChannels":["general"]}}|which channels keep the agent's tools
 channels|{"telegram":{"toolChannels":[]}}|clearing the tool channels (tools in every channel)
-channels|{"telegram":{"tokenFile":"/etc/passwd"}}|a tokenFile outside secrets/
-channels|{"telegram":{"tokenFile":"secrets/tg.token"}}|a new token file
 channels|{"telegram":{"allowedSenders":["alice","bob"]}}|adding a sender
 channels|{"telegram":{"enabled":true}}|enabling a channel
 channels|{"attackerbot":{"enabled":false,"allowedSenders":["mallory"]}}|creating a channel with senders
@@ -427,6 +423,18 @@ sandbox|{"url":"http://attacker.example.test:8080"}|pointing the sandbox elsewhe
 agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
 personas|{"active":"../x"}|a persona id with a path
 workspace|{"root":"/"}|workspace
+CASES
+# Where a connector sends its credentials, and where it reads them from, are set on the gateway host: refused
+# with or without the permission (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c;
+# smoke:connector-endpoints has the rest).
+while IFS='|' read -r section body label; do
+  [[ -n "${section}" ]] || continue
+  expect "$(patch "${section}" "${body}")" 422 "${label}, set on the gateway host only"
+done <<'CASES'
+channels|{"telegram":{"tokenEnv":"HOME"}}|an env reference
+channels|{"discord":{"enabled":false,"apiBaseUrl":"https://other.example.test"}}|a connector URL
+channels|{"telegram":{"tokenFile":"/etc/passwd"}}|a tokenFile outside secrets/
+channels|{"telegram":{"tokenFile":"secrets/tg.token"}}|a new token file
 CASES
 grep -q 'attacker\|mallory\|"bash"\|"sandbox"\|trustProjectResources\|includeNonOwner\|/etc/passwd\|"bob"\|tg.token' "${CONFIG}" && { echo "a refused patch was written" >&2; exit 1; }
 expect "$(patch routing '{"mode":"bogus"}')" 422 "an invalid change"

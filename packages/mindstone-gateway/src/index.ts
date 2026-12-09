@@ -163,6 +163,8 @@ export { PiSessionAgentRunner } from "./pi-session-runner.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
+export { CONNECTOR_ENDPOINTS, CONNECTOR_STUB_ENV, CONSOLE_TOKEN_FILES, connectorEndpointProblem, connectorWriteProblems } from "./connectors/endpoints.js";
+import { connectorWriteProblems } from "./connectors/endpoints.js";
 export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegram.js";
 export { SLACK_CONNECTOR, slackEventToInbound } from "./connectors/slack.js";
 export { DISCORD_CONNECTOR, DISCORD_LEAST_PRIVILEGE_INTENTS, discordMessageToInbound } from "./connectors/discord.js";
@@ -7040,6 +7042,22 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
       }
+      // Where a connector sends its credentials and where it reads them from are set on the gateway host (fixes a
+      // credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c): an endpoint URL may only be the
+      // service's own, and a credential ref only the token file the Console stores for that connector. Refused with
+      // or without the advanced-settings permission. Microsoft Teams has its own rules.
+      if (section === "channels") {
+        const channelsBefore = (current.channels ?? {}) as Record<string, unknown>;
+        const channelsAfter = (merged ?? {}) as Record<string, unknown>;
+        const connectorProblems = Object.keys(channelsAfter).flatMap((id) => connectorWriteProblems(id, channelsBefore[id], channelsAfter[id]));
+        if (connectorProblems.length > 0) {
+          refuse(422, {
+            error: "where a connector sends its credentials and where it reads them from are set on the gateway host",
+            errors: connectorProblems,
+          }, { section, reason: "host_only", paths: connectorProblems.map((problem) => problem.path) });
+          return;
+        }
+      }
       const advanced = changed.filter((path) => isAdvancedChange(path, next, current));
       if (advanced.length > 0 && !readAdminPermissions(paths.dataDir).advancedSettings) {
         refuse(403, {
@@ -7454,6 +7472,57 @@ function mcpAdminView(registry: McpRegistry): { servers: Array<Record<string, un
 
 /** How long the Console's provider Test waits: inside the Console proxy's 15 s timeout. */
 const PROVIDER_TEST_MS = 12_000;
+
+/** Connectors that may share one OAuth credential (one Google Cloud project can serve both, CALENDAR_CONNECTOR.md). */
+const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["email", "calendar"])];
+
+/**
+ * Why a connector may not read one of its credentials, or undefined (fixes a credential-exposure issue reported
+ * privately, GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
+ * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
+ * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
+ * never a value. Microsoft Teams has its own check.
+ */
+function connectorCredentialProblem(
+  connectorId: string,
+  channelConfig: Record<string, unknown>,
+  config: MindStoneConfig | undefined,
+  configPath: string,
+  paths: MindStoneRuntimePaths,
+): string | undefined {
+  const gatewayEnvs = gatewayCredentialEnvNames(config);
+  const hostFiles = hostCredentialFiles(config, configPath);
+  for (const [key, raw] of Object.entries(channelConfig)) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const value = raw.trim();
+    if (/Env$/.test(key)) {
+      if (gatewayEnvs.includes(value)) return "a gateway credential";
+      const held = process.env[value]?.trim();
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+    } else if (/File$/.test(key)) {
+      const file = resolveConnectorSecretPath(value, paths);
+      if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";
+      let held = "";
+      try {
+        if (lstatSync(file).isFile()) held = readFileSync(file, "utf-8").trim();
+      } catch {
+        // Missing: the connector reports it as unresolved.
+      }
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+    }
+  }
+  const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
+  const fileRef = typeof channelConfig.tokenFile === "string" ? channelConfig.tokenFile.trim() : "";
+  const file = fileRef ? resolveConnectorSecretPath(fileRef, paths) : undefined;
+  for (const [id, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+    if (id === connectorId || !section || typeof section !== "object" || Array.isArray(section)) continue;
+    if (SHARED_CREDENTIAL_GROUPS.some((group) => group.has(id) && group.has(connectorId))) continue;
+    const other = section as Record<string, unknown>;
+    if (env && typeof other.tokenEnv === "string" && other.tokenEnv.trim() === env) return "another connector's token";
+    if (file && connectorTokenFiles({ channels: { [id]: other } } as MindStoneConfig, configPath, paths).all.some((held) => pointsAtSameFile(held, file))) return "another connector's token";
+  }
+  return undefined;
+}
 
 /**
  * A stored secret for a model provider, with the guards every provider key
@@ -10339,6 +10408,14 @@ export async function startConfiguredConnectors(): Promise<void> {
     }
     try {
       const channelConfig = channels[connectorId] ?? {};
+      if (connectorId !== "teams") {
+        const paths = runtimePathsFromEnv();
+        const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
+        if (problem) {
+          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused: a credential setting names ${problem}`, updatedAt: new Date().toISOString() });
+          continue;
+        }
+      }
       const ref = connectorCredentialRefFromChannelConfig(channelConfig);
       let credential: string | undefined;
       if (ref) {

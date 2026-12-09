@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Mutation check for where connectors may send their credentials and which they may read (fixes a credential-exposure
+# issue reported privately, GHSA-95v5-rhf2-g45c): each guard is turned off in a copy of the tree, the copy is built, and
+# scripts/smoke-connector-endpoints.sh must fail. A guard whose removal leaves the smoke green is reported
+# and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
+# kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and
+# vendor. Binds the smoke's ports (base+90, listener base+85), one mutant at a time. Takes a while.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-connector-endpoints-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+echo "== Connector endpoints mutation check =="
+
+rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
+ln -s "${PROJECT_ROOT}/vendor" "${WORK}/tree/vendor"
+mkdir -p "${WORK}/tree/node_modules"
+for entry in node_modules/* node_modules/.bin node_modules/.package-lock.json; do
+  [[ -e "${entry}" ]] || continue
+  name="$(basename "${entry}")"
+  [[ "${name}" == "@mindstone-agent" ]] && continue
+  ln -s "${PROJECT_ROOT}/${entry}" "${WORK}/tree/node_modules/${name}"
+done
+mkdir -p "${WORK}/tree/node_modules/@mindstone-agent"
+for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
+
+# --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
+build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
+run_smoke() {
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-connector-endpoints.sh >"${WORK}/smoke.log" 2>&1) || return 1
+  # A pass is the smoke's own last line, not only its exit code.
+  grep -q "^Connector endpoints smoke test passed.$" "${WORK}/smoke.log"
+}
+
+build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
+if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
+echo "unmutated copy: smoke passes"
+
+# name | file | text to find (exactly once; \n is a line break; {PIPE} is a "|") | replacement
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+any endpoint URL accepted|packages/mindstone-gateway/src/connectors/endpoints.ts|  return ok ? undefined : `channels.|  return ok {PIPE}{PIPE} true ? undefined : `channels.
+a loopback stand-in without the stub flag|packages/mindstone-gateway/src/connectors/endpoints.ts|  return process.env[CONNECTOR_STUB_ENV] === "1";|  return true;
+Telegram's API base not pinned at startup|packages/mindstone-gateway/src/connectors/telegram.ts|  const configured = connectorEndpoint("telegram", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "Telegram");|  const configured = typeof ctx.channelConfig.apiBaseUrl === "string" ? ctx.channelConfig.apiBaseUrl : "https://api.telegram.org";
+email's token URL not pinned at startup|packages/mindstone-gateway/src/connectors/email.ts|  const tokenUrl = connectorEndpoint("email", "tokenUrl", ctx.channelConfig.tokenUrl, "email");|  const tokenUrl = typeof ctx.channelConfig.tokenUrl === "string" ? ctx.channelConfig.tokenUrl : "https://oauth2.googleapis.com/token";
+calendar's API base not pinned at startup|packages/mindstone-gateway/src/connectors/calendar.ts|  const apiBaseUrl = connectorEndpoint("calendar", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "calendar").replace(|  const apiBaseUrl = String(ctx.channelConfig.apiBaseUrl ?? "https://www.googleapis.com").replace(
+credential refs writable from the admin API|packages/mindstone-gateway/src/connectors/endpoints.ts|    else if (hostOnlySetting(connectorId, key) && consoleTokenFile(connectorId, key) !== value) {|    else if (false) {
+the Console's own token files refused|packages/mindstone-gateway/src/connectors/endpoints.ts|    else if (hostOnlySetting(connectorId, key) && consoleTokenFile(connectorId, key) !== value) {|    else if (hostOnlySetting(connectorId, key)) {
+the write check not applied|packages/mindstone-gateway/src/index.ts|        if (connectorProblems.length > 0) {|        if (connectorProblems.length > 999) {
+connectors start on a gateway credential|packages/mindstone-gateway/src/index.ts|        if (problem) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused|        if (problem && false) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused
+a credential file's contents not checked|packages/mindstone-gateway/src/index.ts|      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      void held;\n    }\n  }
+an env var's value not checked|packages/mindstone-gateway/src/index.ts|      const held = process.env[value]?.trim();\n      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";|      const held = process.env[value]?.trim();\n      void held;
+EOT
+
+killed=0
+survived=()
+broken=()
+while IFS='|' read -r name file find replace; do
+  [[ -n "${name}" ]] || continue
+  rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys
+path, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+text = open(path).read()
+if text.count(find) != 1:
+    sys.exit(f"the text to find occurs {text.count(find)} times in {path}")
+open(path, "w").write(text.replace(find, replace))
+PY
+  then broken+=("${name} (text not found once)"); continue; fi
+  if ! build; then broken+=("${name} (does not build)"); tail -5 "${WORK}/build.log"; continue; fi
+  # The mutant is in what was built: the replacement is in the built file and the original is not.
+  if ! python3 - "${WORK}/tree/${file}" "${find}" "${replace}" <<'PY'
+import sys, re
+src, find, replace = sys.argv[1], sys.argv[2].replace("\\n", "\n").replace("{PIPE}", "|"), sys.argv[3].replace("\\n", "\n").replace("{PIPE}", "|")
+built = src.replace("/src/", "/dist/").replace(".ts", ".js")
+norm = lambda value: re.sub(r"\s+", " ", value).strip()
+text = norm(open(built).read())
+if norm(replace) not in text:
+    sys.exit(f"the mutant is not in {built}: {replace}")
+if text.count(norm(find)) > norm(replace).count(norm(find)):
+    sys.exit(f"the original is still in {built}: {find}")
+PY
+  then broken+=("${name} (not in the build)"); continue; fi
+  if run_smoke; then
+    survived+=("${name}")
+    echo "SURVIVED: ${name}"
+  else
+    killed=$((killed + 1))
+    # Which checks failed (units U*, gateway G*), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL E[0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+  fi
+done <<<"${MUTANTS}"
+rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
+
+if [[ ${#broken[@]} -gt 0 ]]; then printf 'BROKEN: %s\n' "${broken[@]}"; fi
+if [[ ${#survived[@]} -gt 0 || ${#broken[@]} -gt 0 ]]; then
+  echo "Connector endpoints mutation check failed: ${killed} killed, ${#survived[@]} survived, ${#broken[@]} broken."
+  exit 1
+fi
+echo "Connector endpoints mutation check passed: all ${killed} mutants killed."

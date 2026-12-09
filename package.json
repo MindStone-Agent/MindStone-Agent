@@ -86,6 +86,8 @@
     "smoke:app-engine": "./scripts/smoke-app-engine.sh",
     "smoke:app-engine-audience": "./scripts/smoke-app-engine-audience.sh",
     "smoke:connector": "./scripts/smoke-connector.sh",
+    "smoke:connector-endpoints": "./scripts/smoke-connector-endpoints.sh",
+    "smoke:connector-endpoints-mutation": "./scripts/smoke-connector-endpoints-mutation.sh",
     "smoke:admin-api": "./scripts/smoke-admin-api.sh",
     "smoke:enterprise-endpoints": "./scripts/smoke-enterprise-endpoints.sh",
     "smoke:channel-trust": "./scripts/smoke-channel-trust.sh",

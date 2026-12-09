@@ -9,6 +9,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 ### Changed
 - **The README marks the enterprise model endpoints smoke-tested, not live-validated**, and the update-check docs stop calling `check: false` an air-gapped setting. None of Azure OpenAI in Microsoft Foundry, Amazon Bedrock, Google Vertex AI and OpenAI-compatible gateways has been tested against a live service; the README listed the last three as available and put all four under what the journey proves. Azure, Bedrock and OpenAI-compatible gateways have their registration smoke-tested through the admin API and their Test against local stubs; Vertex has its registration smoke-tested, and its Test hasn't run. `updates.check: false` only stops the install checking for releases on its own: installing and updating still need the internet.
 
+### Fixed
+- **Connector endpoints and credential settings are set on the gateway host.** Email, calendar, Telegram, Slack and Discord send their credentials only to the service's own URL (`apiBaseUrl`, and `tokenUrl` for email and calendar; a local stub only with `MINDSTONE_CONNECTOR_ALLOW_STUB=1` in the gateway's environment). The admin API refuses a new value for a connector's `…Env` or `…File` setting (except the token file the Console stores for it), Synapse's `baseUrl` and the loopback connector's `spoolDir`. A connector doesn't start when a credential setting names one of the gateway's own credentials, or another connector's token. Fixes a credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c). `npm run smoke:connector-endpoints`, `npm run smoke:connector-endpoints-mutation`.
+
 ## [0.3.5-beta] - 2026-12-09
 
 Tested with **MindStone Console 0.2.4-beta**.
