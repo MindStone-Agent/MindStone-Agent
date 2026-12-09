@@ -61,12 +61,14 @@ REPO=MindStone-Agent/MindStone-Agent
 CONSOLE_REPO=MindStone-Agent/mindstone-console
 COOLDOWN_MINUTES="$(conf COOLDOWN_MINUTES 30)"
 REFUSED_PAUSE_MINUTES="$(conf REFUSED_PAUSE_MINUTES 5)"
+# How many backups are kept (#453): the newest, the one this run takes included.
+BACKUP_KEEP="$(conf BACKUP_KEEP 5)"
 HEALTH_TIMEOUT_SECONDS="$(conf HEALTH_TIMEOUT_SECONDS 600)"
 API_BASE="$(conf API_BASE https://api.github.com)"
 RAW_BASE="$(conf RAW_BASE https://raw.githubusercontent.com)"
 # A test setting: makes every health check fail, to prove the rollback.
 FORCE_HEALTH_FAIL="$(conf FORCE_HEALTH_FAIL 0)"
-[[ "${COOLDOWN_MINUTES}" =~ ^[0-9]{1,5}$ && "${HEALTH_TIMEOUT_SECONDS}" =~ ^[0-9]{1,5}$ && "${REFUSED_PAUSE_MINUTES}" =~ ^[0-9]{1,5}$ ]] || die "COOLDOWN_MINUTES, HEALTH_TIMEOUT_SECONDS and REFUSED_PAUSE_MINUTES must be whole numbers"
+[[ "${COOLDOWN_MINUTES}" =~ ^[0-9]{1,5}$ && "${HEALTH_TIMEOUT_SECONDS}" =~ ^[0-9]{1,5}$ && "${REFUSED_PAUSE_MINUTES}" =~ ^[0-9]{1,5}$ && "${BACKUP_KEEP}" =~ ^[1-9][0-9]{0,2}$ ]] || die "COOLDOWN_MINUTES, HEALTH_TIMEOUT_SECONDS, REFUSED_PAUSE_MINUTES and BACKUP_KEEP must be whole numbers (BACKUP_KEEP at least 1)"
 # At most an hour per health wait. The lock is also touched between stages, so a run that is still
 # working never looks stale (six hours untouched).
 (( HEALTH_TIMEOUT_SECONDS <= 3600 )) || HEALTH_TIMEOUT_SECONDS=3600
@@ -81,7 +83,7 @@ dc() { docker compose -p "${PROJECT}" --project-directory "${DIR}" -f "${DIR}/co
 
 # --- JSON helpers (python3, no shell interpolation into JSON).
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-json_write() { # json_write FILE KEY=VALUE...  (atomic; values are strings)
+json_write() { # json_write FILE KEY=VALUE... (atomic; values are strings; KEY:=JSON for a raw value)
   local file="$1"; shift
   python3 - "${file}" "$@" <<'PY'
 import json, os, sys, tempfile
@@ -89,7 +91,9 @@ path, pairs = sys.argv[1], sys.argv[2:]
 data = {}
 for pair in pairs:
     key, _, value = pair.partition("=")
-    if value != "":
+    if key.endswith(":"):
+        data[key[:-1]] = json.loads(value)
+    elif value != "":
         data[key] = value
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
 with os.fdopen(fd, "w") as f:
@@ -127,8 +131,13 @@ HISTORY_FILE="${STATUS_DIR}/history.jsonl"
 status() { json_write "${STATUS_FILE}" "$@"; }
 record() { json_append "${HISTORY_FILE}" "at=$(now)" "$@"; }
 
-# --- 1. Heartbeat, every run.
-json_write "${STATUS_DIR}/updater.json" "lastSeen=$(now)" "updaterVersion=${UPDATER_VERSION}" "repo=${REPO}"
+# --- 1. Heartbeat, every run. On Linux it says whether this user lingers (#453): without lingering, a systemd
+# user timer runs only while the user is logged in, and the Updates card says so. macOS has no such field.
+heartbeat=("lastSeen=$(now)" "updaterVersion=${UPDATER_VERSION}" "repo=${REPO}")
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if [[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" == "yes" ]]; then heartbeat+=("linger:=true"); else heartbeat+=("linger:=false"); fi
+fi
+json_write "${STATUS_DIR}/updater.json" "${heartbeat[@]}"
 
 # --- 2. One run at a time.
 LOCK="${UPD}/.lock"
@@ -370,7 +379,7 @@ FROM_CONSOLE_REF="$(envval CONSOLE_COMMIT)"; FROM_CONSOLE_REF="${FROM_CONSOLE_RE
 [[ -n "${FROM_REF}" && -n "${FROM_CONSOLE_REF}" ]] || fail_early "the install's current refs are not in .env"
 
 running() { # running STATE [ERROR]
-  status "state=$1" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "startedAt=${STARTED}" \
+  status "state=$1" "version=${VERSION}" "fromVersion=${INSTALLED_VERSION:-}" "requestedBy=${REQUESTED_BY}" "startedAt=${STARTED}" \
     "fromRef=${FROM_REF}" "toRef=${TARGET_SHA}" "fromConsoleRef=${FROM_CONSOLE_REF}" "toConsoleRef=${TARGET_CONSOLE_SHA}" \
     "backup=${BK}" "log=${LOGFILE}" "error=${2:-}" ${3:+"finishedAt=$3"}
 }
@@ -395,6 +404,31 @@ for vol in gateway-runtime pi-agent; do
   fi
 done
 chmod 600 "${BK}"/*.tgz 2>/dev/null || true
+# The Console's database (#453): a dump from inside its container, before anything changes. An update never
+# runs without one: no mongodump there, a dump that fails or comes out empty stops it.
+dc exec -T mongodb sh -c 'command -v mongodump' >/dev/null 2>&3 \
+  || fail_early "the Console's database couldn't be backed up: mongodump isn't in its container (or the database isn't running); nothing was changed"
+dc exec -T mongodb mongodump --archive --gzip --quiet > "${BK}/mongodb.archive.gz" 2>&3 \
+  || fail_early "the Console's database couldn't be backed up (mongodump failed); nothing was changed"
+[[ -s "${BK}/mongodb.archive.gz" ]] || fail_early "the Console's database backup came out empty; nothing was changed"
+chmod 600 "${BK}/mongodb.archive.gz"
+# Only the newest BACKUP_KEEP backups are kept, this one included. A folder from a run that stopped before
+# the backup holds only its log; those go after 7 days.
+prune_backups() {
+  local all=() kept=0 dir
+  while IFS= read -r dir; do all+=("${dir}"); done < <(ls -1d "${DIR}/backups"/*/ 2>/dev/null | sort -r)
+  for dir in "${all[@]+"${all[@]}"}"; do
+    dir="${dir%/}"
+    [[ "${dir}" != "${BK}" ]] || { kept=$((kept + 1)); continue; }
+    if [[ -d "${dir}/files" ]]; then
+      kept=$((kept + 1))
+      (( kept <= BACKUP_KEEP )) || rm -rf -- "${dir}"
+    elif [[ -n "$(find "${dir}" -maxdepth 0 -mtime +7 2>/dev/null)" ]]; then
+      rm -rf -- "${dir}"
+    fi
+  done
+}
+prune_backups
 
 # --- 7. Install by commit, health-check, roll back on failure.
 fetch_installer() { # fetch_installer REF OUT
