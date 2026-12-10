@@ -2,6 +2,7 @@ import { webToolsSettings } from "../tools/web-config.js";
 import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
+import { nonConformingSecretNames } from "../security/secret-names.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -208,6 +209,12 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);
   check(checks, existsSync(paths.piSessionDir) ? "pass" : "fail", "pi.sessionDir", "Isolated Pi session directory exists", paths.piSessionDir);
   check(checks, existsSync(paths.dataDir) ? "pass" : "fail", "mindstone.dataDir", "MindStone data directory exists", paths.dataDir);
+  // Secrets stored before the name allow-list (#467): they still work for reads; a new write needs an allowed name.
+  // Names only, never contents.
+  {
+    const odd = nonConformingSecretNames(`${paths.dataDir}/secrets`);
+    if (odd.length > 0) check(checks, "warn", "secrets.names", `${odd.length} stored secret name(s) the secrets route no longer writes: they still work, but a replacement needs a name ending in .secret`, odd.join(", "));
+  }
   check(checks, existsSync(paths.transcriptDir) ? "pass" : "fail", "transcripts.dir", "Transcript directory exists", paths.transcriptDir);
   check(checks, existsSync(paths.vectorDir) ? "pass" : "warn", "vectors.dir", "Vector directory exists", paths.vectorDir);
 

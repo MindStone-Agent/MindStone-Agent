@@ -28,9 +28,11 @@ for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg
 # --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
 build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
 run_smoke() {
+  # Both smokes, the second only when the first passes; a pass is each smoke's own last line, not only its exit code.
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-connector-endpoints.sh >"${WORK}/smoke.log" 2>&1) || return 1
-  # A pass is the smoke's own last line, not only its exit code.
-  grep -q "^Connector endpoints smoke test passed.$" "${WORK}/smoke.log"
+  grep -q "^Connector endpoints smoke test passed.$" "${WORK}/smoke.log" || return 1
+  (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-agent-dir.sh >>"${WORK}/smoke.log" 2>&1) || return 1
+  grep -q "^Agent directory and secret names smoke test passed.$" "${WORK}/smoke.log"
 }
 
 build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
@@ -50,6 +52,11 @@ a setting named ...Env writable from the admin API|packages/mindstone-gateway/sr
 the Console's own token files refused|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (hostOnlySetting(key) && consoleTokenFile(connectorId, key) !== value) {|    if (hostOnlySetting(key)) {
 the write check not applied|packages/mindstone-gateway/src/index.ts|        if (connectorProblems.length > 0) {|        if (connectorProblems.length > 999) {
 an unchanged host-only value refused (a whole section sent back)|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (value === undefined {PIPE}{PIPE} value === null {PIPE}{PIPE} JSON.stringify(value) === JSON.stringify(was[key])) continue;|    if (value === undefined {PIPE}{PIPE} value === null) continue;
+the agent directory writable from the admin API|packages/mindstone-gateway/src/index.ts|^routing\.pi\.(agentDir{PIPE}additionalExtensionPaths|^routing\.pi\.(agentDirX{PIPE}additionalExtensionPaths
+the additional extension paths writable from the admin API|packages/mindstone-gateway/src/index.ts|(agentDir{PIPE}additionalExtensionPaths{PIPE}additionalSkillPaths|(agentDir{PIPE}additionalExtensionPathsX{PIPE}additionalSkillPaths
+secret names not checked|packages/mindstone-gateway/src/index.ts|        if (!secretNameAllowed(name)) {|        if (!secretNameAllowed(name) && false) {
+any secret name ending in .key or .secret allowed, extensions included|packages/mindstone-core/src/security/secret-names.ts|  /^[a-z0-9][a-z0-9-]{0,63}\.secret$/,|  /\.(secret{PIPE}js{PIPE}json)$/,
+the doctor silent about older secret names|packages/mindstone-core/src/doctor/doctor.ts|    if (odd.length > 0) check(|    if (odd.length > 99) check(
 connectors start on a gateway credential|packages/mindstone-gateway/src/index.ts|        if (problem) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused|        if (problem && false) {\n          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused
 a credential file's contents not checked|packages/mindstone-gateway/src/index.ts|      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";\n    }\n  }|      void held;\n    }\n  }
 an env var's value not checked|packages/mindstone-gateway/src/index.ts|      const held = process.env[value]?.trim();\n      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";|      const held = process.env[value]?.trim();\n      void held;
@@ -87,10 +94,13 @@ PY
   if run_smoke; then
     survived+=("${name}")
     echo "SURVIVED: ${name}"
+  elif ! grep -q '^FAIL ' "${WORK}/smoke.log"; then
+    # A failure is a kill only when a named check failed, never a crash or a timeout with no FAIL line.
+    broken+=("${name} (the smoke failed without a FAIL line: $(tail -1 "${WORK}/smoke.log" | cut -c1-100))")
   else
     killed=$((killed + 1))
-    # Which checks failed (units U*, gateway G*), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL E[0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    # Which checks failed (E*, A*), and the first failure.
+    echo "killed: ${name} [$(grep -oE '^FAIL [EA][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist

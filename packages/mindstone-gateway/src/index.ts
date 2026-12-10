@@ -62,6 +62,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
+import { secretNameAllowed } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -6991,12 +6992,14 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const next = { ...current, [section]: merged } as MindStoneConfig;
       // Gateway auth and the admin credential are set on the gateway host,
       // never from the Console, even with the permission: a change there can
-      // open the gateway or lock everyone out (#38 review).
-      const hostOnly = changed.filter((path) => /^gateway\.(auth|admin)(\.|$)/.test(path));
+      // open the gateway or lock everyone out (#38 review). So is every directory the agent runtime
+      // loads its configuration and modules from (HOST_ONLY_CONFIG_PATH). A value sent back unchanged
+      // isn't a change.
+      const hostOnly = changed.filter((path) => HOST_ONLY_CONFIG_PATH.test(path));
       const nextAuth = resolveGatewayAuthRequirement({ config: next.gateway?.auth, configPath });
       if (hostOnly.length > 0 || !nextAuth.enabled || nextAuth.mode === "misconfigured") {
         refuse(422, {
-          error: "gateway auth and the admin credential can only be changed on the gateway host",
+          error: "this setting can only be changed on the gateway host",
           errors: hostOnly.map((path) => ({ path, error: "set on the gateway host" })),
         }, { section, reason: "host_only", paths: hostOnly });
         return;
@@ -7199,6 +7202,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // covers (#78 review). So the file is created exclusively, and if a
         // protected file that was missing now exists, this name reached it:
         // it's removed and refused, whatever the folding or link chain.
+        // A new file takes only an allowed name (secretNameAllowed): checked after the guards above, so their own
+        // refusals still answer first. A file already stored under another name can still be read, and replaced
+        // under the rules above.
+        if (!secretNameAllowed(name)) {
+          refuse(422, { error: "secret names end in .secret (lower-case letters, digits and dashes before it), or are a name the Console's cards use" }, { reason: "name_not_allowed", secret: name });
+          return;
+        }
         const missing = [...hostCredentials, ...connectorFiles.read].filter((file) => !existsSync(file));
         if (!createFileExclusive(target, value, 0o600)) {
           sendJson(res, 409, { ok: false, error: "a secret with this name was created meanwhile; try again" });
@@ -7240,6 +7250,15 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+
+/**
+ * Config settings that are set on the gateway host only, refused in admin writes with or without the advanced-settings
+ * permission (a value sent back unchanged isn't a change): gateway auth and the admin credential, and every directory
+ * the agent runtime loads its configuration and modules from (routing.pi.agentDir and the additional extension, skill,
+ * prompt-template and theme paths), and its working directory (workspace.root), where its context files are read. Fixes a credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c).
+ */
+const HOST_ONLY_CONFIG_PATH = /^gateway\.(auth|admin)(\.|$)|^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)|^workspace\.root$/;
+
 
 /** Admin writes run one at a time, so each reads the config and permission it writes against. */
 let adminWriteChain: Promise<void> = Promise.resolve();
