@@ -471,24 +471,26 @@ if [[ -r /proc/sys/kernel/random/boot_id ]]; then this_boot="$(cat /proc/sys/ker
 [[ -n "${this_boot}" ]] || { echo "this machine's boot couldn't be read" >&2; exit 1; }
 busy_status() { printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x"}' > "${S}/status.json"; }
 own_lock() { mkdir -p "${DIR}/updater/.lock"; printf 'pid=%s\nboot=%s\n' "$1" "$2" > "${DIR}/updater/.lock/owner"; }
-# A live updater run in this boot holds it: left alone, its status untouched.
-(exec -a mindstone-updater.sh sleep 60) & live_pid=$!
-sleep 0.3
+# A live run in this boot holds it: left alone, its status untouched, also where ps is missing or cuts its
+# output (round 6: a run that ps couldn't read was taken for gone).
+sleep 60 & live_pid=$!
 fresh; busy_status; own_lock "${live_pid}" "${this_boot}"
 run
 want "${S}/status.json" state running "a live run's lock is left alone"
 [[ -d "${DIR}/updater/.lock" ]] || { echo "a live run's lock should stay" >&2; exit 1; }
+mkdir -p "${T}/nops"; printf '#!/bin/sh\nexit 127\n' > "${T}/nops/ps"; chmod +x "${T}/nops/ps"
+PATH="${T}/nops:${PATH}" COLUMNS=20 bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1 || { echo "the updater exited non-zero without ps" >&2; exit 1; }
+want "${S}/status.json" state running "a live run's lock is left alone where ps fails"
 # The same live process, but the lock is from an earlier boot: taken over.
 own_lock "${live_pid}" "an-earlier-boot"
 run
 want "${S}/status.json" state failed "a lock from an earlier boot is taken over"
 kill "${live_pid}" 2>/dev/null || true; wait "${live_pid}" 2>/dev/null || true
-# Its id now belongs to another program (not the updater): taken over.
-sleep 60 & other_pid=$!
-fresh; busy_status; own_lock "${other_pid}" "${this_boot}"
+# An id no process has: taken over.
+sleep 0 & dead_pid=$!; wait "${dead_pid}" 2>/dev/null || true
+fresh; busy_status; own_lock "${dead_pid}" "${this_boot}"
 run
-want "${S}/status.json" state failed "a lock whose id is now another program's is taken over"
-kill "${other_pid}" 2>/dev/null || true; wait "${other_pid}" 2>/dev/null || true
+want "${S}/status.json" state failed "a lock whose run's id no process has is taken over"
 # A lock that names no run, and is fresh: left alone (an older updater's, or one being taken this instant).
 fresh; busy_status; rm -rf "${DIR}/updater/.lock"; mkdir "${DIR}/updater/.lock"
 run

@@ -154,9 +154,10 @@ boot_id() {
   fi
 }
 BOOT_ID="$(boot_id)"
-# True when the lock's run is gone: it was taken in an earlier boot, or no process with its id is this updater
-# (an id the system has since given to something else counts as gone). A lock that names no run (an older
-# updater's, or one this instant between taking it and naming itself) is never judged here.
+# True when the lock's run is gone: it was taken in an earlier boot, or no process has its id now (the shell's
+# own kill -0, so nothing can fail to tell; an id the system has since given to another process of this user
+# counts as alive, and the six-hour rule below covers it). A lock that names no run (an older updater's, or one
+# this instant between taking it and naming itself) is never judged here.
 lock_owner_gone() {
   local pid boot
   [[ -f "${LOCK}/owner" ]] || return 1
@@ -164,7 +165,7 @@ lock_owner_gone() {
   boot="$(sed -n 's/^boot=//p' "${LOCK}/owner" | head -n 1)"
   [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
   if [[ -n "${boot}" && -n "${BOOT_ID}" && "${boot}" != "${BOOT_ID}" ]]; then return 0; fi
-  ps -p "${pid}" -o command= 2>/dev/null | grep -q 'mindstone-updater' && return 1
+  kill -0 "${pid}" 2>/dev/null && return 1
   return 0
 }
 if ! mkdir "${LOCK}" 2>/dev/null; then

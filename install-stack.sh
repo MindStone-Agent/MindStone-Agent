@@ -1123,7 +1123,7 @@ MSG
     if [[ -n "${updater_flag}" ]]; then
       if ! install_updater_agent soft; then
         # The choice stays recorded; what is in effect is put right first (#453 review 5): an updater that was on
-        # is left as it was, one that wasn't is unavailable, its files taken out and the gateway told. So a run
+        # is left as it was, one that wasn't is unavailable, its plist or units taken out and the gateway told. So a run
         # again without the flag never takes it for one that was on.
         if [[ "${previous_updater}" != "on" ]]; then
           remove_updater_agent >/dev/null 2>&1 || true
