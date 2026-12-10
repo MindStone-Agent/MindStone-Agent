@@ -26,6 +26,7 @@ import http from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 
 const core = await import(process.env.MEMORY_EMBED_CORE!);
 const { resolveMemoryEmbeddingProviderConfig, probeMemoryEmbeddingProvider, upsertIsolatedProvider, LOCAL_PROVIDER_PRESETS } = core;
@@ -382,7 +383,7 @@ await check("an embed that can't be sent fails in our own wording, for every cal
     return true;
   });
 });
-await check("embedTexts' error for an HTTP answer: the embedder's text, masked, on one line", async () => {
+await check("embedTexts' error for an HTTP answer: the embedder's text, redacted, on one line", async () => {
   const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://127.0.0.1:${echoAbsolute.port}/t/abc'${SECRET}/v1` });
   await assert.rejects(provider!.embedTexts(["x"]), (error: Error & { status?: number }) => {
     assert.ok(error.status === 400 && !error.message.includes(SECRET.slice(0, 8)) && !/[\u0000-\u001f\u007f-\u009f]/.test(error.message) && error.message.includes("[redacted]"), error.message);
@@ -404,7 +405,29 @@ await check("an embedder whose error message isn't text still gives its status t
   });
 });
 
-for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage]) await s.close();
+await check("an address that isn't a valid URL appears nowhere in embedTexts' error or its cause", async () => {
+  // A port out of range: the URL parser refuses it, and the error it gives keeps the whole input.
+  const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://smokeuser:${SECRET}@127.0.0.1:99999/t/${SECRET}x/v1` });
+  await assert.rejects(provider!.embedTexts(["x"]), (error: Error) => {
+    const shown = inspect(error, { depth: 10 });
+    assert.ok(!shown.includes(SECRET) && !shown.includes("smokeuser") && error.message.includes("ERR_INVALID_URL"), shown);
+    return true;
+  });
+});
+const notJson = await stub((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(`${String(req.url).split("/")[2]} is not an embedding`);
+});
+await check("a reply that isn't JSON is said in our own wording, for every caller of embedTexts", async () => {
+  const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://127.0.0.1:${notJson.port}/t/${SECRET}/v1` });
+  await assert.rejects(provider!.embedTexts(["x"]), (error: Error) => {
+    assert.ok(error.message === "the reply isn't JSON" && core.embeddingFailureCause(error) === "rejected", error.message);
+    return true;
+  });
+  says(await test(`http://127.0.0.1:${notJson.port}/t/${SECRET}/v1`), "the reply isn't JSON");
+});
+
+for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage, notJson]) await s.close();
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
   console.log(`Memory embedding address smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);

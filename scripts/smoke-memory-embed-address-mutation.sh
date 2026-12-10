@@ -56,13 +56,15 @@ the query isn't among the hidden parts@@    ...`${parsed.search.slice(1)}&${pars
 fetch's message is shown for an unknown error@@code ?? "unknown error"})`;@@code ?? message})`;@@the error text is our own wording
 the default address gets no key@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true }@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: false }@@the default address keeps the host's key
 an address with credentials isn't said to have them@@  if (options.credentialsInAddress) return@@  if (options.credentialsInAddress && message === "\u0000") return@@the address is shown masked in the memory Test's error (case 5)
-embedTexts throws fetch's own message to its callers@@        const requested = `${this.#baseUrl}/embeddings`;\n        throw Object.assign(new Error(describeEmbedFailure(@@        const requested = `${this.#baseUrl}/embeddings`;\n        if (requested) throw Object.assign(error, { unavailable: true });\n        throw Object.assign(new Error(describeEmbedFailure(@@an embed that can't be sent fails in our own wording
+embedTexts throws fetch's own message to its callers@@code ? { code } : {});\n        throw Object.assign(new Error(describeEmbedFailure(@@code ? { code } : {});\n        if (requested) throw Object.assign(error, { unavailable: true });\n        throw Object.assign(new Error(describeEmbedFailure(@@an embed that can't be sent fails in our own wording
 the embedder's answer reaches the callers unredacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ?? "";@@embedTexts' error for an HTTP answer
 the embedder's answer is cut before it is redacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ? oneLine(redactKnown(message.slice(0, 200), this.#known)) : "";@@the address is shown masked when the embedder repeats it (case 9)
 the embedder's answer is masked before it is redacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ? oneLine(redactKnown(maskUrlsInText(message), this.#known)) : "";@@the address is shown masked when the embedder repeats it (case 9)
 control characters from the embedder are kept@@  return text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");@@  return text;@@a failed Test is one line
 a form-decoded query value isn't among the hidden parts@@...parts.map((part) => decode(part.replace(/\+/g, " ")))@@...[]@@the address is shown masked when the embedder repeats it (case 9)
 the shown address and our own words are redacted too@@      error: cut(message),@@      error: cut(redactAnswer(message)),@@the address as shown keeps its host when a path segment repeats it
+fetch's cause is kept whole@@{ cause }), { name: error.name, unavailable: true });@@{ cause: error.cause }), { name: error.name, unavailable: true });@@an address that isn't a valid URL appears nowhere in embedTexts' error or its cause
+a reply that isn't JSON is passed on in JSON.parse's words@@throw Object.assign(new Error("the reply isn't JSON"), { name: "SyntaxError" });@@throw error;@@a reply that isn't JSON is said in our own wording
 EOT
 
 survivors=()

@@ -225,10 +225,14 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
         if (!(error instanceof Error) || error.name === "AbortError") throw error;
         // Not reached: marked, so the re-embed tells it from a reply it can't use (#158 review). The error the
         // callers get (the recall index update, the re-embeds, knowledge-base indexing, memory search) is a new
-        // one in the memory Test's own wording, with the address shown masked (#411), not fetch's. Its cause and
-        // name stay, for describeEmbedFailure.
+        // one in the memory Test's own wording, with the address shown masked (#411), not fetch's. Its name stays,
+        // and of fetch's cause only what describeEmbedFailure reads: the error code and undici's redirect words,
+        // on a new cause (fetch's own can hold the whole address, as an invalid URL's input).
         const requested = `${this.#baseUrl}/embeddings`;
-        throw Object.assign(new Error(describeEmbedFailure(Object.assign(error, { unavailable: true }), displayEmbeddingUrl(requested), this.#timeoutMs, { credentialsInAddress: hasCredentials(requested) }), { cause: error.cause }), { name: error.name, unavailable: true });
+        const code = failureCode(error.cause);
+        const redirected = (error.cause as { message?: unknown } | undefined)?.message === "unexpected redirect";
+        const cause = Object.assign(new Error(redirected ? "unexpected redirect" : "the embed request got no answer"), code ? { code } : {});
+        throw Object.assign(new Error(describeEmbedFailure(Object.assign(error, { unavailable: true }), displayEmbeddingUrl(requested), this.#timeoutMs, { credentialsInAddress: hasCredentials(requested) }), { cause }), { name: error.name, unavailable: true });
       }
       if (!response.ok) {
         // The status goes with the error (#158): a 429 or a 5xx is the embedder's state, a 400 the text's.
@@ -241,15 +245,23 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
         // A 429's Retry-After, in ms, so a re-embed can wait that long (#158 review).
         const retryAfter = response.headers.get("retry-after");
         const seconds = retryAfter === null ? NaN : /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter) : (Date.parse(retryAfter) - Date.now()) / 1000;
-        // The embedder's own answer, as the callers get it: masked as the memory Test masks it (the key, header
-        // values and the parts of the address that aren't shown), on one line (#411).
+        // The embedder's own answer, as the callers get it: the key, header values and the parts of the address
+        // that aren't shown redacted from it, on one line (#411).
         const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";
         throw Object.assign(new Error(answer || `embedding request failed with HTTP ${response.status}`), {
           status: response.status,
           ...(Number.isFinite(seconds) && seconds >= 0 ? { retryAfterMs: Math.round(seconds * 1000) } : {}),
         });
       }
-      const body = await response.json() as OpenAiEmbeddingResponse;
+      let body: OpenAiEmbeddingResponse;
+      try {
+        body = await response.json() as OpenAiEmbeddingResponse;
+      } catch (error) {
+        // A reply that isn't JSON is said in our own words (JSON.parse's message quotes the reply's first
+        // characters); the name stays, so it is still a reply that couldn't be used (#411).
+        if (error instanceof Error && error.name === "SyntaxError") throw Object.assign(new Error("the reply isn't JSON"), { name: "SyntaxError" });
+        throw error;
+      }
       const data = body.data;
       if (!Array.isArray(data) || data.length !== normalized.length) {
         throw new Error(`embedding response returned ${data?.length ?? 0} vectors for ${normalized.length} inputs`);
