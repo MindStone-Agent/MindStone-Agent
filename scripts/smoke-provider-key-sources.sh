@@ -48,6 +48,8 @@ export SMOKE_VAL_12="Bearer ${SMOKE_FILE_TOKEN}"
 SMOKE_VAL_13="Basic $(printf '%s' "user:${SMOKE_GW_TOKEN}" | base64)"; export SMOKE_VAL_13
 export SMOKE_VAL_14="adm:${SMOKE_ADMIN_TOKEN}"
 SMOKE_VAL_15="$(node -e 'process.stdout.write(Buffer.from("ab" + process.env.SMOKE_GW_TOKEN).toString("base64url"))')"; export SMOKE_VAL_15
+# A connector's token variable (step 7) holding a value with the service token in it.
+export SMOKE_CONN_TOKEN="conn-${SMOKE_GW_TOKEN}"
 export SMOKE_VAL_2_API_KEY="${SMOKE_VAL_2}"
 export SMOKE_VAL_8_API_KEY="${SMOKE_VAL_8}"
 export SMOKE_VAL_10_API_KEY="${SMOKE_VAL_10}"
@@ -513,6 +515,77 @@ console.log("ok: a gateway on a Pi base without the hook logs why at start");
 process.exit(0);
 TS
 
+# 7. Connector and stored secrets: a connector's token setting (a file, then a variable), a stored secret
+#    named as an MCP server's token, and the stored secret holding the web search key are refused when the
+#    value holds a gateway credential inside a longer value. The connector is the loopback one (no network);
+#    the web search provider's address is answered in the gateway's process by a stand-in, so nothing leaves.
+SECRETS_DIR="${TEMP_RUNTIME}/mindstone/secrets"
+mkdir -p "${SECRETS_DIR}"
+printf '%s\n' "conn-${SMOKE_GW_TOKEN}" >"${SECRETS_DIR}/ks-conn.secret"
+printf '%s\n' "web-${SMOKE_GW_TOKEN}" >"${SECRETS_DIR}/ks-web.secret"
+export SMOKE_SEARCH_LOG="${TEMP_RUNTIME}/search.log"
+: >"${SMOKE_SEARCH_LOG}"
+cat >"${TEMP_RUNTIME}/search-stand-in.mjs" <<'MJS'
+import { appendFileSync } from "node:fs";
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (new URL(url).hostname === "api.search.brave.com") {
+    appendFileSync(process.env.SMOKE_SEARCH_LOG, `${url}\n`);
+    return new Response(JSON.stringify({ web: { results: [] } }), { status: 200, headers: { "content-type": "application/json" } });
+  }
+  return realFetch(input, init);
+};
+MJS
+# $1: "file" or "env" (how the loopback connector names its token).
+configure_secrets() {
+  CONN_MODE="$1" python3 - <<'PY'
+import json, os, pathlib
+root = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"])
+p = root / "mindstone" / "config.json"
+c = json.loads(p.read_text())
+loopback = {"enabled": True}
+if os.environ["CONN_MODE"] == "file":
+    loopback["tokenFile"] = "secrets/ks-conn.secret"
+else:
+    loopback["tokenEnv"] = "SMOKE_CONN_TOKEN"
+c["channels"] = {"loopback": loopback}
+c.setdefault("tools", {})["web"] = {"search": {"provider": "brave", "tokenFile": "secrets/ks-web.secret"}}
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+}
+# The loopback connector's status once the gateway has started its connectors.
+connector_status() {
+  local path="${TEMP_RUNTIME}/mindstone/connectors/loopback/status.json"
+  for _ in $(seq 1 40); do [[ -s "${path}" ]] && break; sleep 0.25; done
+  cat "${path}" 2>/dev/null | tr -d '\n' || true
+}
+failures_before_secrets="${failures}"
+configure isolated
+configure_secrets file
+NODE_OPTIONS="--import=file://${TEMP_RUNTIME}/search-stand-in.mjs" start_gateway off
+status="$(connector_status)"
+echo "connector (token file): $(cut -c1-200 <<<"${status}")"
+[[ "${status}" == *'"state": "error"'* && "${status}" == *"credential refused: a credential setting names a gateway credential"* ]] || fail "the connector's token file holding a gateway credential was not refused: ${status}"
+doctor="$(curl -s "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
+search_line="$(node -e 'const r = JSON.parse(process.argv[1]); const c = (r.report?.checks ?? []).find((x) => x.id === "tools.web.search.live"); process.stdout.write(c ? `${c.severity} ${c.detail}` : "none")' "${doctor}")"
+echo "web search: ${search_line}"
+[[ "${search_line}" == "warn brave: the key can't be read: that is a gateway credential and can't be used as a provider key" ]] || fail "the web search key holding a gateway credential was not refused: ${search_line}"
+[[ ! -s "${SMOKE_SEARCH_LOG}" ]] || fail "the web search provider was asked with the refused key"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp.secret" -d "{\"value\":\"mcp-${SMOKE_GW_TOKEN}\"}")"
+echo "secret ks-mcp.secret: $(tr -d '\n' <<<"${answer}" | cut -c1-120)"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/mcp/servers/ks-mcp" -d '{"url":"https://mcp.example.com/mcp","secret":"ks-mcp.secret"}')"
+echo "MCP server with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "a stored secret holding a gateway credential was accepted as an MCP server's token: ${answer}"
+configure_secrets env
+rm -f "${TEMP_RUNTIME}/mindstone/connectors/loopback/status.json"
+start_gateway off
+status="$(connector_status)"
+echo "connector (token variable): $(cut -c1-200 <<<"${status}")"
+[[ "${status}" == *'"state": "error"'* && "${status}" == *"credential refused: a credential setting names a gateway credential"* ]] || fail "the connector's token variable holding a gateway credential was not refused: ${status}"
+stop_gateway
+[[ "${failures}" == "${failures_before_secrets}" ]] && echo "ok: connector and stored secrets holding a gateway credential are refused"
+
 # 8. One reader of the flag, and no admin route or config schema names it.
 # Code (not comments) naming the flag: only its one definition.
 named="$(grep -rnE "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES" packages/*/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(\*|//|/\*)' | grep -v 'export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";' || true)"
@@ -520,6 +593,9 @@ named="$(grep -rnE "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES" packages/*/src | grep 
 grep -n "process.env\[PROVIDER_KEY_SOURCES_ENV\]" packages/mindstone-core/src/provider/key-sources.ts >/dev/null || fail "key-sources.ts no longer reads the flag from the process environment"
 [[ "$(grep -rn "PROVIDER_KEY_SOURCES_ENV\]" packages/*/src | wc -l | tr -d ' ')" == "1" ]] || fail "the flag is read in more than one place"
 grep -q "setConfigValuePolicy" vendor/pi/packages/coding-agent/src/core/resolve-config-value.ts || fail "the vendored resolver lost the provider key source patch"
+# The gateway's credential files have one rule: core's gatewayCredentialFiles.
+grep -q "return gatewayCredentialFiles(config, configPath);" packages/mindstone-gateway/src/gateway-credentials.ts || fail "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
+! grep -q "tokenFile" packages/mindstone-gateway/src/gateway-credentials.ts || fail "gateway-credentials.ts has its own copy of the credential file rule"
 
 [[ "${failures}" == "0" ]] || { echo "FAIL: ${failures} failing step(s)" >&2; exit 1; }
 echo "== Provider key sources smoke test passed =="

@@ -20,6 +20,9 @@
 #   M29 the gateway doesn't log a Pi base without the hook at start
 #   M30-M33 one part of the contained-credential check removed (the admin token from its variable, the
 #       base64url form, the other alignments, values with line breaks)
+#   M34, M35 a connector's token variable, or file, checked only for a whole gateway credential again
+#   M36 a stored secret (provider, MCP server or web search key) checked only for a whole gateway credential again
+#   M37 gateway-credentials.ts keeps its own copy of the credential file rule again
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -217,4 +220,34 @@ run_mutant M32 "p-cred-13 is offered as available"
 mutate "${GATEWAY_CREDENTIALS}" "  const compact = value.replace(/\s+/g, \"\");" "  const compact = value;"
 run_mutant M33 "a value with line breaks isn't recognized"
 
-echo "== Provider key sources mutation check passed: ${killed} of 33 mutants killed =="
+mutate "${GATEWAY_INDEX}" '      const held = process.env[value]?.trim();
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";' '      const held = process.env[value]?.trim();
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";'
+run_mutant M34 "the connector's token variable holding a gateway credential was not refused"
+
+mutate "${GATEWAY_INDEX}" '        // Missing: the connector reports it as unresolved.
+      }
+      if (held && carriesGatewayCredential(held, config, configPath)) return "a gateway credential";' '        // Missing: the connector reports it as unresolved.
+      }
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";'
+run_mutant M35 "the connector's token file holding a gateway credential was not refused"
+
+mutate "${GATEWAY_INDEX}" '  if (carriesGatewayCredential(value, config, configPath)) {
+    return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
+  }
+  return { value, path: secretPath };' '  if (holdsGatewayCredential(value, config, configPath)) {
+    return { status: 422, error: "that is a gateway credential and can'"'"'t be used as a provider key", reason: "host_only" };
+  }
+  return { value, path: secretPath };'
+run_mutant M36 "the web search key holding a gateway credential was not refused"
+
+mutate "${GATEWAY_CREDENTIALS}" 'import { readFileSync } from "node:fs";' 'import { readFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve as resolvePath } from "node:path";'
+mutate "${GATEWAY_CREDENTIALS}" '  return gatewayCredentialFiles(config, configPath);' '  void gatewayCredentialFiles;
+  const gateway = config?.gateway as { auth?: { tokenFile?: unknown }; admin?: { tokenFile?: unknown } } | undefined;
+  return [gateway?.auth?.tokenFile, gateway?.admin?.tokenFile]
+    .filter((file): file is string => typeof file === "string" && file.trim() !== "")
+    .map((file) => (isAbsolute(file) ? resolvePath(file) : resolvePath(dirname(configPath), file)));'
+run_mutant M37 "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
+
+echo "== Provider key sources mutation check passed: ${killed} of 37 mutants killed =="
