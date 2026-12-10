@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Mutation check for the connectors' service URLs and credential settings (fixes a credential-exposure
-# issue reported privately, GHSA-95v5-rhf2-g45c): each guard is turned off in a copy of the tree, the copy is built, and
-# scripts/smoke-connector-endpoints.sh must fail. A guard whose removal leaves the smoke green is reported
+# Mutation check for the connectors' service URLs and credential settings, the secret names and the host-only file
+# settings (GHSA-95v5-rhf2-g45c): each guard is turned off in a copy of the tree, the copy is built, and
+# scripts/smoke-connector-endpoints.sh or scripts/smoke-agent-dir.sh must fail. A guard whose removal leaves the smoke green is reported
 # and fails this check. Every mutant must build (a mutant that doesn't compile is a failure of this check, never a
 # kill). The working tree is never changed: mutants are built in a temporary copy that links node_modules and
 # vendor. Binds the smoke's ports (base+90, listener base+85), one mutant at a time. Takes a while.
@@ -54,6 +54,23 @@ the write check not applied|packages/mindstone-gateway/src/index.ts|        if (
 an unchanged host-only value refused (a whole section sent back)|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (value === undefined {PIPE}{PIPE} value === null {PIPE}{PIPE} JSON.stringify(value) === JSON.stringify(was[key])) continue;|    if (value === undefined {PIPE}{PIPE} value === null) continue;
 the agent directory writable from the admin API|packages/mindstone-gateway/src/index.ts|^routing\.pi\.(agentDir{PIPE}additionalExtensionPaths|^routing\.pi\.(agentDirX{PIPE}additionalExtensionPaths
 the additional extension paths writable from the admin API|packages/mindstone-gateway/src/index.ts|(agentDir{PIPE}additionalExtensionPaths{PIPE}additionalSkillPaths|(agentDir{PIPE}additionalExtensionPathsX{PIPE}additionalSkillPaths
+the additional skill paths writable from the admin API|packages/mindstone-gateway/src/index.ts|additionalSkillPaths{PIPE}additionalPromptTemplatePaths{PIPE}additionalThemePaths)(|additionalSkillPathsX{PIPE}additionalPromptTemplatePaths{PIPE}additionalThemePaths)(
+the additional prompt-template paths writable from the admin API|packages/mindstone-gateway/src/index.ts|{PIPE}additionalPromptTemplatePaths{PIPE}additionalThemePaths)(|{PIPE}additionalPromptTemplatePathsX{PIPE}additionalThemePaths)(
+the additional theme paths writable from the admin API|packages/mindstone-gateway/src/index.ts|{PIPE}additionalThemePaths)(\.{PIPE}$)/,|{PIPE}additionalThemePathsX)(\.{PIPE}$)/,
+the working directory writable from the admin API|packages/mindstone-gateway/src/index.ts|/^workspace\.root(\.{PIPE}$)/,|/^workspace\.rootX(\.{PIPE}$)/,
+an agent's identity file writable from the admin API|packages/mindstone-gateway/src/index.ts|\.(identityPath{PIPE}userPath)(|\.(identityPathX{PIPE}userPath)(
+an agent's user file writable from the admin API|packages/mindstone-gateway/src/index.ts|\.(identityPath{PIPE}userPath)(|\.(identityPath{PIPE}userPathX)(
+the memory folder writable from the admin API|packages/mindstone-gateway/src/index.ts|(memoryDir{PIPE}journalsDir{PIPE}logPath{PIPE}indexPath)(|(memoryDirX{PIPE}journalsDir{PIPE}logPath{PIPE}indexPath)(
+the memory index file writable from the admin API|packages/mindstone-gateway/src/index.ts|(memoryDir{PIPE}journalsDir{PIPE}logPath{PIPE}indexPath)(|(memoryDir{PIPE}journalsDir{PIPE}logPath{PIPE}indexPathX)(
+the personas folder writable from the admin API|packages/mindstone-gateway/src/index.ts|/^(personas{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packs)\.dir(|/^(personasX{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packs)\.dir(
+the packs folder writable from the admin API|packages/mindstone-gateway/src/index.ts|/^(personas{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packs)\.dir(|/^(personas{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packsX)\.dir(
+the mock provider's capture file writable from the admin API|packages/mindstone-gateway/src/index.ts|/^routing\.mock\.captureFile(|/^routing\.mock\.captureFileX(
+a setting named as a file or folder writable unless listed|packages/mindstone-gateway/src/index.ts|  return PATH_SETTING_NAME.test(path.slice(|  return false && PATH_SETTING_NAME.test(path.slice(
+a switch named like a file setting refused|packages/mindstone-gateway/src/index.ts|(location(before) {PIPE}{PIPE} location(after))|true
+the Brave key's allowance covers every tools setting|packages/mindstone-gateway/src/index.ts|/^tools\.web\.search\.tokenFile$/]|/^tools\./]
+the connector token files' allowance covers every connector setting|packages/mindstone-gateway/src/index.ts|[/^channels\.[^.]+\.[A-Za-z]*File$/,|[/^channels\./,
+the doctor names the gateway's own token file|packages/mindstone-core/src/doctor/doctor.ts|nonConformingSecretNames(`${paths.dataDir}/secrets`, gatewayCredentialFiles(loadedConfig.config, configPath))|nonConformingSecretNames(`${paths.dataDir}/secrets`)
+extra endpoints: an entry naming more than a connector and a setting allowed|packages/mindstone-gateway/src/connectors/endpoints.ts|    if (parts.length > 2) return problem(|    if (false) return problem(
 secret names not checked|packages/mindstone-gateway/src/index.ts|        if (!secretNameAllowed(name)) {|        if (!secretNameAllowed(name) && false) {
 any secret name ending in .key or .secret allowed, extensions included|packages/mindstone-core/src/security/secret-names.ts|  /^[a-z0-9][a-z0-9-]{0,63}\.secret$/,|  /\.(secret{PIPE}js{PIPE}json)$/,
 the doctor silent about older secret names|packages/mindstone-core/src/doctor/doctor.ts|    if (odd.length > 0) check(|    if (odd.length > 99) check(

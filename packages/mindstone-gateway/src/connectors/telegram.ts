@@ -121,7 +121,7 @@ const TELEGRAM_SETUP: ConnectorSetupAdapter = {
     });
     const ref = await prompter.text({
       message: mode === "env" ? "Environment variable name holding the bot token" : "Secret file path (relative paths resolve under the runtime data dir)",
-      placeholder: mode === "env" ? "MINDSTONE_TELEGRAM_TOKEN" : "secrets/telegram.token",
+      placeholder: mode === "env" ? "MINDSTONE_TELEGRAM_TOKEN" : "secrets/telegram-bot.token",
     });
     const allow = await prompter.text({
       message: "Allowed Telegram sender ids (comma-separated numeric ids; empty = nobody, access fails closed)",

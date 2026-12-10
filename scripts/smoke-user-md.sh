@@ -63,6 +63,8 @@ ADMIN=(-H "Authorization: Bearer ${UMD_TOKEN}" -H "x-mindstone-admin-token: ${UM
 get() { curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}$1"; }
 post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1"; }
 patch_config() { curl -s -o "${BODY}" -w '%{http_code}' -X PATCH "${ADMIN[@]}" -d "$2" "${BASE}/admin/config/$1"; }
+# The default agent's userPath set on the gateway host (a file setting can't be changed from the Console); null removes it.
+host_user_path() { node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const v=JSON.parse(process.argv[2]); if (v===null) delete c.agents.default.userPath; else c.agents.default.userPath=v; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${DATA}/config.json" "$1"; }
 # put_user <if-match or "none"> <json body file>
 put_user() {
   local match=()
@@ -151,16 +153,17 @@ expect "$(get /admin/user)" 200 "reading before the path checks"
 GOOD_ETAG="$(field etag)"
 printf 'SYNTH-OUTSIDE-140\n' > "${OUTSIDE}/USER.md"
 # A userPath outside the config folder.
-expect "$(patch_config agents '{"default":{"userPath":"'"${OUTSIDE}/USER.md"'"}}')" 200 "pointing userPath outside"
+expect "$(patch_config agents '{"default":{"userPath":"'"${OUTSIDE}/USER.md"'"}}')" 422 "an admin write of userPath (set on the gateway host)"
+host_user_path '"'"${OUTSIDE}/USER.md"'"'  # pointing userPath outside
 expect "$(get /admin/user)" 409 "reading a USER.md outside the config folder"
 grep -q 'SYNTH-OUTSIDE-140' "${BODY}" && { echo "GET read a file outside the config folder" >&2; exit 1; }
 expect "$(put_user "${GOOD_ETAG}" "${NEW}")" 409 "writing a USER.md outside the config folder"
 grep -q 'SYNTH-OUTSIDE-140' "${OUTSIDE}/USER.md" || { echo "a file outside the config folder was written" >&2; exit 1; }
 # ../ out of the config folder, relative.
-expect "$(patch_config agents '{"default":{"userPath":"../outside/USER.md"}}')" 200 "a relative userPath out of the folder"
+host_user_path '"../outside/USER.md"'  # a relative userPath out of the folder
 expect "$(get /admin/user)" 409 "reading ../outside/USER.md"
 # A link as the file.
-expect "$(patch_config agents '{"default":{"userPath":"agents/default/USER.md"}}')" 200 "userPath back"
+host_user_path '"agents/default/USER.md"'  # userPath back
 rm -f "${USER_MD}"
 ln -s "${OUTSIDE}/USER.md" "${USER_MD}"
 expect "$(get /admin/user)" 409 "reading a USER.md that is a link"
@@ -170,39 +173,39 @@ grep -q 'SYNTH-OUTSIDE-140' "${OUTSIDE}/USER.md" || { echo "a write went through
 rm "${USER_MD}"
 # A linked folder on the way, inside the config folder.
 ln -s "${OUTSIDE}" "${DATA}/agents/linked"
-expect "$(patch_config agents '{"default":{"userPath":"agents/linked/USER.md"}}')" 200 "userPath through a linked folder"
+host_user_path '"agents/linked/USER.md"'  # userPath through a linked folder
 expect "$(get /admin/user)" 409 "reading through a linked folder"
 expect "$(put_user "${GOOD_ETAG}" "${NEW}")" 409 "writing through a linked folder"
 grep -q 'SYNTH-OUTSIDE-140' "${OUTSIDE}/USER.md" || { echo "a write went through the linked folder" >&2; exit 1; }
 # Inside the config folder but not an agent's USER.md: a stored secret, the config folder itself, another file name.
 mkdir -p "${DATA}/secrets"
 printf 'SYNTH-SECRET-140\n' > "${DATA}/secrets/USER.md"
-expect "$(patch_config agents '{"default":{"userPath":"secrets/USER.md"}}')" 200 "userPath at the secrets folder"
+host_user_path '"secrets/USER.md"'  # userPath at the secrets folder
 expect "$(get /admin/user)" 409 "reading a USER.md in the secrets folder"
 grep -q 'SYNTH-SECRET-140' "${BODY}" && { echo "GET read a stored secret" >&2; exit 1; }
 expect "$(put_user "${GOOD_ETAG}" "${NEW}")" 409 "writing a USER.md in the secrets folder"
 grep -q 'SYNTH-SECRET-140' "${DATA}/secrets/USER.md" || { echo "a stored secret was overwritten" >&2; exit 1; }
 printf 'SYNTH-ROOT-140\n' > "${DATA}/USER.md"
-expect "$(patch_config agents '{"default":{"userPath":"USER.md"}}')" 200 "userPath at the config folder"
+host_user_path '"USER.md"'  # userPath at the config folder
 expect "$(get /admin/user)" 409 "reading a USER.md next to the config"
 printf 'SYNTH-NOTES-140\n' > "${DATA}/agents/default/NOTES.md"
-expect "$(patch_config agents '{"default":{"userPath":"agents/default/NOTES.md"}}')" 200 "userPath at another file name"
+host_user_path '"agents/default/NOTES.md"'  # userPath at another file name
 expect "$(get /admin/user)" 409 "reading a file not named USER.md"
 grep -q 'SYNTH-NOTES-140' "${BODY}" && { echo "GET read a file not named USER.md" >&2; exit 1; }
 # A link from one agent's folder to another, both inside agents/.
 printf 'SYNTH-ALIAS-140\n' > "${USER_MD}"
 ln -s "${DATA}/agents/default" "${DATA}/agents/alias"
-expect "$(patch_config agents '{"default":{"userPath":"agents/alias/USER.md"}}')" 200 "userPath through a link between agent folders"
+host_user_path '"agents/alias/USER.md"'  # userPath through a link between agent folders
 expect "$(get /admin/user)" 409 "reading through a link between agent folders"
 rm "${DATA}/agents/alias" "${USER_MD}"
 # Over the read limit: refused without reading it.
-expect "$(patch_config agents '{"default":{"userPath":"agents/default/USER.md"}}')" 200 "userPath back for the size limit"
+host_user_path '"agents/default/USER.md"'  # userPath back for the size limit
 head -c $((8 * 1024 * 1024 + 1)) /dev/zero | tr '\0' 'a' > "${USER_MD}"
 expect "$(get /admin/user)" 409 "reading a USER.md over 8 MiB"
 rm "${USER_MD}"
 # A hard link to a stored secret as USER.md: refused, read or write.
 printf 'SYNTH-HARDLINK-140\n' > "${DATA}/secrets/hard.token"
-expect "$(patch_config agents '{"default":{"userPath":"agents/default/USER.md"}}')" 200 "userPath back for the hard link"
+host_user_path '"agents/default/USER.md"'  # userPath back for the hard link
 rm -f "${USER_MD}"
 ln "${DATA}/secrets/hard.token" "${USER_MD}"
 expect "$(get /admin/user)" 409 "reading a USER.md hard-linked to a secret"
@@ -211,13 +214,13 @@ expect "$(put_user "${GOOD_ETAG}" "${NEW}")" 409 "writing a USER.md hard-linked 
 grep -q 'SYNTH-HARDLINK-140' "${DATA}/secrets/hard.token" || { echo "a write changed the hard-linked secret" >&2; exit 1; }
 rm "${USER_MD}"
 # No userPath: the agent reads none, so there is none to show or write.
-expect "$(patch_config agents '{"default":{"userPath":null}}')" 200 "removing userPath"
+host_user_path 'null'  # removing userPath
 expect "$(get /admin/user)" 409 "reading with no userPath"
 expect "$(put_user "${GOOD_ETAG}" "${NEW}")" 409 "writing with no userPath"
 [[ ! -e "${USER_MD}" ]] || { echo "a write with no userPath created a file" >&2; exit 1; }
 
 # The agents folder itself a link to a folder elsewhere.
-expect "$(patch_config agents '{"default":{"userPath":"agents/default/USER.md"}}')" 200 "userPath back again"
+host_user_path '"agents/default/USER.md"'  # userPath back again
 mv "${DATA}/agents" "${OUTSIDE}/agents"
 ln -s "${OUTSIDE}/agents" "${DATA}/agents"
 printf 'SYNTH-MOVED-140\n' > "${OUTSIDE}/agents/default/USER.md"

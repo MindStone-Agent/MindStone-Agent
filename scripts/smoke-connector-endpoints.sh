@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Connector service URLs and credential settings (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c).
+# Connector service URLs and credential settings (GHSA-95v5-rhf2-g45c).
 # Non-live: a local listener records every request; no outside host is contacted. E1 units; E2 admin writes;
 # E3 host config without the stub flag; E4 with MINDSTONE_CONNECTOR_ALLOW_STUB=1.
 # Binds gateway port base+90 and listener port base+85; serialize per smoke protocol.
@@ -113,10 +113,10 @@ assert.ok(problem("telegram", "apiBaseUrl", "https://slack-gov.com/api"), "GovSl
 // Operator-only extra endpoints, read from the gateway's environment only: each entry checked, bad ones ignored by
 // place and reason, an allowed one matched exactly (host, port and path).
 const { connectorExtraEndpoints: extra } = await import(`${root}/packages/mindstone-gateway/dist/connectors/endpoints.js`);
-const extraEnv = { MINDSTONE_CONNECTOR_EXTRA_HOSTS: "telegram=https://bot-api.internal.example:8081, slack.apiBaseUrl=https://u:p@x.example/api bogus telegram=http://bot-api.internal.example/x email.tokenUrl=https://tok.internal.example/t?x=1 discord=http://127.0.0.1:9/api" };
+const extraEnv = { MINDSTONE_CONNECTOR_EXTRA_HOSTS: "telegram=https://bot-api.internal.example:8081, slack.apiBaseUrl=https://u:p@x.example/api bogus telegram=http://bot-api.internal.example/x email.tokenUrl=https://tok.internal.example/t?x=1 discord=http://127.0.0.1:9/api telegram.apiBaseUrl.x=https://more.internal.example" };
 const parsedExtra = extra(extraEnv);
 assert.deepEqual(parsedExtra.allowed.map((e) => `${e.connectorId}.${e.field}=${e.url.href}`), ["telegram.apiBaseUrl=https://bot-api.internal.example:8081/", "discord.apiBaseUrl=http://127.0.0.1:9/api"], "the allowed extra endpoints");
-assert.deepEqual(parsedExtra.problems.map((p) => p.index), [2, 3, 4, 5], "the ignored entries' places");
+assert.deepEqual(parsedExtra.problems.map((p) => p.index), [2, 3, 4, 5, 7], "the ignored entries' places (one naming more than a connector and a setting among them)");
 assert.ok(!JSON.stringify(parsedExtra.problems).includes("u:p"), "an ignored entry's text is never kept");
 assert.deepEqual(extra({}), { allowed: [], problems: [] }, "unset");
 process.env.MINDSTONE_CONNECTOR_EXTRA_HOSTS = extraEnv.MINDSTONE_CONNECTOR_EXTRA_HOSTS;
@@ -125,6 +125,7 @@ assert.ok(problem("telegram", "apiBaseUrl", "https://bot-api.internal.example"),
 assert.ok(problem("telegram", "apiBaseUrl", "https://bot-api.internal.example:8081/other"), "the extra endpoint's host on another path");
 assert.ok(problem("slack", "apiBaseUrl", "https://x.example/api"), "an ignored entry allows nothing");
 assert.ok(problem("email", "apiBaseUrl", "https://bot-api.internal.example:8081"), "an extra endpoint is the named connector's only");
+assert.ok(problem("telegram", "apiBaseUrl", "https://more.internal.example"), "an entry naming more than a connector and a setting allows nothing");
 // The admin API never sets it: the endpoint setting stays host-only, extra or not.
 assert.deepEqual(writes("telegram", {}, { apiBaseUrl: "https://bot-api.internal.example:8081" }).map((p) => p.path), ["channels.telegram.apiBaseUrl"], "an admin write of an extra endpoint");
 delete process.env.MINDSTONE_CONNECTOR_EXTRA_HOSTS;

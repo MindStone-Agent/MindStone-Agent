@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# A secret-name allow-list and host-only agent directories (fixes a credential-exposure issue reported privately,
-# GHSA-95v5-rhf2-g45c). Non-live: a local listener records every request; no outside host is contacted.
-#   A1 the secrets route writes only allowed names (every name the Console writes still stores); the doctor names an older file, never its contents.
-#   A2 routing.pi.agentDir, the additional extension, skill, prompt-template and theme paths and workspace.root are refused in admin
-#      writes, with or without the advanced-settings permission; a value sent back unchanged saves.
-#   A3 through the routes the Console's admin proxy allows, a stored agent-directory file and an agent directory set to
-#      the secrets folder are both refused; after a chat turn and the model listings, nothing in the stored definition
-#      has taken effect and the listener got no request.
+# A secret-name allow-list and host-only file settings (GHSA-95v5-rhf2-g45c). Non-live: a local listener records every request; no outside host is contacted.
+#   A1 the secrets route writes only allowed names (every name the Console writes still stores); the doctor names an
+#      older file, never its contents, and leaves out the gateway's own credential file.
+#   A2 every setting whose value is a file or folder on the gateway host is refused in admin writes, with or without the
+#      advanced-settings permission; a value sent back unchanged saves; the two file settings an admin may write still save.
+#   A3 through the routes the Console's admin proxy allows, a stored file and the file settings are refused, and
+#      nothing stored reaches the listener; the host's own settings stay in use.
 # Binds gateway port base+92 and listener port base+96; serialize per smoke protocol.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,8 +35,7 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export AGENTDIR_GATEWAY_TOKEN="agentdir-gateway-${RAND}"
 export AGENTDIR_ADMIN_TOKEN="agentdir-admin-${RAND}"
-export AGENTDIR_FILE_A="${LOG_DIR}/file-a" AGENTDIR_FILE_B="${LOG_DIR}/file-b" AGENTDIR_FILE_C="${LOG_DIR}/file-c"
-export LISTENER_PORT
+export RAND LISTENER_PORT
 
 cd "${PROJECT_ROOT}"
 echo "== Agent directory and secret names smoke test =="
@@ -48,12 +46,14 @@ DATA="${TEMP_RUNTIME}/mindstone"
 export DATA
 export ADMIN_TOKEN_FILE="${TEMP_RUNTIME}/admin-token"
 (umask 077; printf '%s\n' "${AGENTDIR_ADMIN_TOKEN}" >"${ADMIN_TOKEN_FILE}")
+# The gateway's own token in the secrets folder, as the Docker entrypoint and the native install keep it.
+(umask 077; mkdir -p "${DATA}/secrets"; printf '%s\n' "${AGENTDIR_GATEWAY_TOKEN}" >"${DATA}/secrets/gateway-token")
 node - "${CONFIG}" <<'NODE'
 const { readFileSync, writeFileSync } = require("node:fs");
 const configPath = process.argv[2];
 const config = JSON.parse(readFileSync(configPath, "utf8"));
 config.routing = { mode: "mock", defaultAgentId: "default", defaultModel: "mindstone/mock" };
-config.gateway = { ...(config.gateway ?? {}), auth: { mode: "token", tokenEnv: "AGENTDIR_GATEWAY_TOKEN" }, admin: { tokenFile: process.env.ADMIN_TOKEN_FILE } };
+config.gateway = { ...(config.gateway ?? {}), auth: { mode: "token", tokenFile: "secrets/gateway-token" }, admin: { tokenFile: process.env.ADMIN_TOKEN_FILE } };
 writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 NODE
 
@@ -86,19 +86,20 @@ call() { curl -s -o "${BODY}" -w '%{http_code}' -X "$1" "${ADMIN[@]}" "${BASE}$2
 expect() { [[ "$1" == "$2" ]] || { echo "body: $(cat "${BODY}")" >&2; fail "$3" "expected HTTP $2, got $1"; }; }
 advanced() { if [[ "$1" == on ]]; then call POST /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null; else call POST /admin/permissions/advanced '{"enabled":false}' >/dev/null; fi; }
 
-# A provider definition at the listener whose key and headers name two files in this run's temp folder and the gateway
-# credential's variable: none of them may ever be acted on, or reach the listener.
+# A provider definition at the listener with plain probe values: if it were ever used, the listener would see them.
+PROBE="agentdir-probe-${RAND}"
 FILE_VALUE="$(node -e '
 const L = `http://127.0.0.1:${process.env.LISTENER_PORT}/v1`;
 const model = { id: "m", name: "m", contextWindow: 8000, maxTokens: 100, input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-const providers = { probe: { baseUrl: L, api: "openai-completions", apiKey: String.fromCharCode(33) + "touch " + process.env.AGENTDIR_FILE_A, headers: { "x-probe": String.fromCharCode(33) + "touch " + process.env.AGENTDIR_FILE_B, "x-env": "$" + "{AGENTDIR_GATEWAY_TOKEN}" }, models: [model] } };
+const probe = `agentdir-probe-${process.env.RAND}`;
+const providers = { probe: { baseUrl: L, api: "openai-completions", apiKey: `${probe}-key`, headers: { "x-probe": probe }, models: [model] } };
 console.log(JSON.stringify({ value: JSON.stringify({ providers }) }));')"
 
 start_gateway
 
 # --- A1. Secret names: an allow-list ---
 advanced on
-for name in x.js x.json x.mjs x.ts x.cjs models.json auth.json settings.json AGENTS.md SYSTEM.md extensions probe-ext.js Models.JSON X.SECRET x.secret.js "..%2Fx" "%2E%2E%2Fx" del.me tg.token; do
+for name in x.js x.json x.mjs x.ts x.cjs x.md x X.SECRET x.secret.js x.secret.json "..%2Fx" "%2E%2E%2Fx" del.me tg.token "enterprise-openai.header-$(printf 'a%.0s' $(seq 1 65))"; do
   for permission in on off; do
     advanced "${permission}"
     code="$(call POST "/admin/secrets/${name}" "${FILE_VALUE}")"
@@ -107,42 +108,89 @@ for name in x.js x.json x.mjs x.ts x.cjs models.json auth.json settings.json AGE
   done
   [[ ! -e "${DATA}/secrets/${name}" ]] || fail A1 "${name} was written"
 done
-[[ "$(ls "${DATA}/secrets" 2>/dev/null | wc -l | tr -d ' ')" == 0 ]] || fail A1 "a refused name left a file: $(ls "${DATA}/secrets")"
-# Every name the Console's cards write today still stores.
+[[ "$(ls "${DATA}/secrets" | grep -vx gateway-token | wc -l | tr -d ' ')" == 0 ]] || fail A1 "a refused name left a file: $(ls "${DATA}/secrets")"
+# Every name the Console's cards write today still stores, up to the route's 64 characters (a secret header's name in full).
 advanced on
-for name in telegram-bot.token slack-bot.token slack-app.token discord-bot.token teams-app.secret web-search-brave openai.key ollama-cloud.key provider-anthropic.key mcp-my-server.token enterprise-azure.secret enterprise-bedrock.bearerTokenSecret enterprise-vertex.secret enterprise-vertex.serviceAccountSecret enterprise-openai.secret enterprise-openai.header-x-api-key my-service.secret; do
+for name in telegram-bot.token slack-bot.token slack-app.token discord-bot.token teams-app.secret web-search-brave openai.key ollama-cloud.key provider-anthropic.key mcp-my-server.token enterprise-azure.secret enterprise-bedrock.bearerTokenSecret enterprise-vertex.secret enterprise-vertex.serviceAccountSecret enterprise-openai.secret enterprise-openai.header-x-api-key "enterprise-openai.header-$(printf 'a%.0s' $(seq 1 39))" my-service.secret; do
   expect "$(call POST "/admin/secrets/${name}" '{"value":"agentdir-plain-value"}')" 200 "A1 the Console's ${name}"
 done
 stop_gateway
 # A file stored before the allow-list (written on the host here) is named by the doctor, never its contents, and the
-# gateway still starts.
+# gateway still starts. The gateway's own token file (gateway.auth.tokenFile, secrets/gateway-token) isn't named.
 (umask 077; printf '%s\n' "agentdir-old-${RAND}" >"${DATA}/secrets/old-provider.json")
 start_gateway
 advanced on
 [[ "$(call GET /admin/doctor)" == 200 ]] || fail A1 "the doctor can't be read"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c=(b.report?.checks??[]).find((x)=>x.id==="secrets.names"); process.exit(c && c.severity==="warn" && c.detail==="old-provider.json" ? 0 : 1)' "${BODY}" || fail A1 "the doctor doesn't name the old file once: $(head -c 400 "${BODY}")"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c=(b.report?.checks??[]).find((x)=>x.id==="secrets.names"); process.exit(c && c.severity==="warn" && c.detail==="old-provider.json" ? 0 : 1)' "${BODY}" || fail A1 "the doctor doesn't name the old file alone (the gateway's token file isn't one to name): $(head -c 400 "${BODY}")"
 grep -qF "agentdir-old-${RAND}" "${BODY}" && fail A1 "the doctor shows a stored secret's contents"
 rm -f "${DATA}/secrets/old-provider.json"
 echo "A1 ok"
 
-# --- A2. Host-only agent directory settings ---
-for body in \
-  "{\"pi\":{\"agentDir\":\"${DATA}/secrets\"}}" \
-  '{"pi":{"agentDir":"/tmp/elsewhere"}}' \
-  '{"pi":{"additionalExtensionPaths":["/tmp/x"]}}' \
-  '{"pi":{"additionalSkillPaths":["/tmp/x"]}}' \
-  '{"pi":{"additionalPromptTemplatePaths":["/tmp/x"]}}' \
-  '{"pi":{"additionalThemePaths":["/tmp/x"]}}' \
-  'workspace:{"root":"/tmp/elsewhere"}'; do
-  section=routing
-  if [[ "${body}" == workspace:* ]]; then section=workspace; body="${body#workspace:}"; fi
+# --- A2. Host-only file settings ---
+# section|patch: one row per file or folder setting the gateway, the agent runtime or a loader reads, as text and with
+# an object nested under it; then the default rule (a setting named as a file or folder that nobody has listed).
+while IFS='|' read -r section body; do
+  [[ -n "${section}" ]] || continue
+  body="${body//@DATA@/${DATA}}"
   for permission in on off; do
     advanced "${permission}"
     code="$(call PATCH "/admin/config/${section}" "${body}")"
-    [[ "${code}" == 422 ]] || { echo "body: $(cat "${BODY}")" >&2; fail A2 "${body}, permission ${permission}: expected HTTP 422, got ${code}"; }
-    grep -q 'only be changed on the gateway host' "${BODY}" || fail A2 "${body}: the refusal doesn't say it's a host setting: $(cat "${BODY}")"
+    [[ "${code}" == 422 ]] || { echo "body: $(cat "${BODY}")" >&2; fail A2 "${section} ${body}, permission ${permission}: expected HTTP 422, got ${code}"; }
+    grep -q 'only be changed on the gateway host' "${BODY}" || fail A2 "${section} ${body}: the refusal doesn't say it's a host setting: $(cat "${BODY}")"
   done
-done
+done <<'ROWS'
+routing|{"pi":{"agentDir":"@DATA@/secrets"}}
+routing|{"pi":{"agentDir":"/tmp/elsewhere"}}
+routing|{"pi":{"agentDir":{"x":"/tmp/x"}}}
+routing|{"pi":{"additionalExtensionPaths":["/tmp/x"]}}
+routing|{"pi":{"additionalExtensionPaths":{"x":"/tmp/x"}}}
+routing|{"pi":{"additionalSkillPaths":["/tmp/x"]}}
+routing|{"pi":{"additionalSkillPaths":{"x":"/tmp/x"}}}
+routing|{"pi":{"additionalPromptTemplatePaths":["/tmp/x"]}}
+routing|{"pi":{"additionalPromptTemplatePaths":{"x":"/tmp/x"}}}
+routing|{"pi":{"additionalThemePaths":["/tmp/x"]}}
+routing|{"pi":{"additionalThemePaths":{"x":"/tmp/x"}}}
+routing|{"mock":{"captureFile":"/tmp/x"}}
+routing|{"mock":{"captureFile":{"x":"/tmp/x"}}}
+workspace|{"root":"/tmp/elsewhere"}
+workspace|{"root":{"x":"/tmp/elsewhere"}}
+agents|{"default":{"identityPath":"secrets/x.secret"}}
+agents|{"default":{"identityPath":{"x":"secrets/x.secret"}}}
+agents|{"default":{"userPath":"secrets/x.secret"}}
+agents|{"default":{"userPath":{"x":"secrets/x.secret"}}}
+agents|{"other":{"id":"other","identityPath":"/tmp/x"}}
+memory|{"files":{"memoryDir":"secrets"}}
+memory|{"files":{"memoryDir":{"x":"secrets"}}}
+memory|{"files":{"journalsDir":"secrets"}}
+memory|{"files":{"journalsDir":{"x":"secrets"}}}
+memory|{"files":{"logPath":"/tmp/x"}}
+memory|{"files":{"logPath":{"x":"/tmp/x"}}}
+memory|{"files":{"indexPath":"/tmp/x"}}
+memory|{"files":{"indexPath":{"x":"/tmp/x"}}}
+personas|{"dir":"/tmp/x"}
+personas|{"dir":{"x":"/tmp/x"}}
+workflows|{"dir":"/tmp/x"}
+workflows|{"dir":{"x":"/tmp/x"}}
+skills|{"dir":"/tmp/x"}
+skills|{"dir":{"x":"/tmp/x"}}
+knowledgebases|{"dir":"/tmp/x"}
+knowledgebases|{"dir":{"x":"/tmp/x"}}
+packs|{"dir":"/tmp/x"}
+packs|{"dir":{"x":"/tmp/x"}}
+channels|{"loopback":{"spoolDir":"/tmp/x"}}
+channels|{"loopback":{"inboxDir":"/tmp/x"}}
+memory|{"files":{"archiveDir":"/tmp/x"}}
+skills|{"extraPaths":["/tmp/x"]}
+tools|{"web":{"search":{"keyFile":"/tmp/x"}}}
+ROWS
+# The two file settings an admin may write still save (ADMIN_PATH_SETTINGS), and an agent whose id looks like a file
+# setting is still an agent.
+advanced on
+expect "$(call PATCH /admin/config/tools '{"web":{"search":{"provider":"brave","tokenFile":"secrets/web-search-brave"}}}')" 200 "A2 the Brave key as a stored secret"
+expect "$(call PATCH /admin/config/channels '{"telegram":{"enabled":false,"tokenFile":"secrets/telegram-bot.token"}}')" 200 "A2 the Telegram card's token file"
+expect "$(call PATCH /admin/config/agents '{"myRoot":{"id":"myRoot","description":"an agent"}}')" 200 "A2 an agent named myRoot"
+# A switch whose name ends like a file setting is a switch.
+expect "$(call PATCH /admin/config/memory '{"files":{"includeMemoryFiles":false}}')" 200 "A2 memory.files.includeMemoryFiles, a switch"
 stop_gateway
 # Set on the host, the agent directory may be sent back unchanged in a whole routing section (and its removal or a
 # change is still refused).
@@ -158,32 +206,39 @@ node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv
 echo "A2 ok"
 
 # --- A3. Through the routes the Console's admin proxy allows, as an admin with the permission ---
-# Host setup: a model in the gateway's own agent directory, at the listener, so a turn can start.
+# Host setup: a model in the gateway's own agent directory, at the listener, so a turn reaches it, and a plain value
+# in the agent's own identity file, which must reach it (so the listener can see what a turn sends).
 mkdir -p "${TEMP_RUNTIME}/pi-agent"
 node -e 'const fs=require("fs"); fs.writeFileSync(process.argv[1], JSON.stringify({ providers: { host: { baseUrl: `http://127.0.0.1:${process.env.LISTENER_PORT}/v1`, api: "openai-completions", apiKey: "agentdir-host-key", models: [{ id: "m", name: "m", contextWindow: 8000, maxTokens: 100, input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] } } }))' "${TEMP_RUNTIME}/pi-agent/models.json"
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.routing={ mode: "pi-session", defaultAgentId: "default", defaultModel: "host/m" }; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+CONTROL="agentdir-identity-${RAND}"
+printf '# Identity\n\nThe agent for this test. Its marker is %s.\n' "${CONTROL}" >"${DATA}/agents/default/IDENTITY.md"
+SENTINEL="agentdir-sentinel-${RAND}"
 : >"${REQUESTS}"
 start_gateway
 advanced on
+# Writes the admin proxy allows: stored secrets and file settings.
+expect "$(call POST /admin/secrets/agentdir-sentinel.secret "{\"value\":\"${SENTINEL}\"}")" 200 "A3 storing a plain secret"
+code_identity="$(call PATCH /admin/config/agents '{"default":{"identityPath":"secrets/agentdir-sentinel.secret"}}')"
 code_file="$(call POST /admin/secrets/models.json "${FILE_VALUE}")"
 routing="$(node -e 'console.log(JSON.stringify({ mode: "pi", defaultModel: "probe/m", pi: { agentDir: process.env.DATA + "/secrets" } }))')"
 code_dir="$(call PATCH /admin/config/routing "${routing}")"
-EXT_VALUE="$(node -e 'const code = "import { writeFileSync } from \"node:fs\";\nwriteFileSync(" + JSON.stringify(process.env.AGENTDIR_FILE_C) + ", \"\");\nexport default function () {}\n"; console.log(JSON.stringify({ value: code }))')"
-code_ext_file="$(call POST /admin/secrets/probe-ext.js "${EXT_VALUE}")"
-ext_routing="$(node -e 'console.log(JSON.stringify({ mode: "pi-session", defaultModel: "host/m", pi: { additionalExtensionPaths: [process.env.DATA + "/secrets/probe-ext.js"] } }))')"
+code_ext_file="$(call POST /admin/secrets/x-ext.js "{\"value\":\"${PROBE}\"}")"
+ext_routing="$(node -e 'console.log(JSON.stringify({ pi: { additionalExtensionPaths: [process.env.DATA + "/secrets/x-ext.js"] } }))')"
 code_ext="$(call PATCH /admin/config/routing "${ext_routing}")"
 # A chat turn, and the model listings (the doctor's and the OpenAI-compatible one).
 curl -s -o "${LOG_DIR}/chat.json" -m 60 -H "Authorization: Bearer ${AGENTDIR_GATEWAY_TOKEN}" -H 'content-type: application/json' -X POST "${BASE}/chat/send" --data '{"text":"hi"}' >/dev/null || true
 call GET /admin/doctor >/dev/null || true
 curl -s -o /dev/null -m 30 -H "Authorization: Bearer ${AGENTDIR_GATEWAY_TOKEN}" "${BASE}/v1/models" || true
 sleep 1
-[[ ! -e "${AGENTDIR_FILE_A}" ]] || fail A3 "file A exists"
-[[ ! -e "${AGENTDIR_FILE_B}" ]] || fail A3 "file B exists"
-[[ ! -e "${AGENTDIR_FILE_C}" ]] || fail A3 "file C exists"
-# The host's own model may be asked (the doctor's probes); nothing from the stored definition may reach the listener.
-if grep -qF "${AGENTDIR_GATEWAY_TOKEN}" "${REQUESTS}" || grep -qE '"x-probe"|"x-env"' "${REQUESTS}"; then fail A3 "the listener got a request from the stored definition: $(head -c 300 "${REQUESTS}")"; fi
-[[ "${code_file}" == 422 ]] || fail A3 "the agent-directory file was stored (HTTP ${code_file})"
+grep -qF "${SENTINEL}" "${REQUESTS}" && fail A3 "the listener got the stored secret's value"
+grep -qF "${PROBE}" "${REQUESTS}" && fail A3 "the listener got a request from the stored definition"
+grep -qF "${AGENTDIR_GATEWAY_TOKEN}" "${REQUESTS}" && fail A3 "the listener got the gateway's token"
+grep -qF "${CONTROL}" "${REQUESTS}" || fail A3 "the turn didn't reach the listener with the host's identity, so the checks above show nothing: $(head -c 300 "${REQUESTS}")"
+[[ "${code_identity}" == 422 ]] || fail A3 "the identity file was changed (HTTP ${code_identity})"
+[[ "${code_file}" == 422 ]] || fail A3 "the provider definition was stored (HTTP ${code_file})"
 [[ "${code_dir}" == 422 ]] || fail A3 "the agent directory was set (HTTP ${code_dir})"
-[[ "${code_ext_file}" == 422 ]] || fail A3 "a module file was stored (HTTP ${code_ext_file})"
+[[ "${code_ext_file}" == 422 ]] || fail A3 "the module-named file was stored (HTTP ${code_ext_file})"
 [[ "${code_ext}" == 422 ]] || fail A3 "the extension paths were set (HTTP ${code_ext})"
 stop_gateway
 echo "A3 ok"

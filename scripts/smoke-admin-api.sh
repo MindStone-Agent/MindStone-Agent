@@ -424,7 +424,7 @@ agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
 personas|{"active":"../x"}|a persona id with a path
 CASES
 # A connector's service URLs and credential settings are set on the gateway host: refused
-# with or without the permission (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c;
+# with or without the permission (GHSA-95v5-rhf2-g45c;
 # smoke:connector-endpoints has the rest).
 while IFS='|' read -r section body label; do
   [[ -n "${section}" ]] || continue

@@ -1,6 +1,5 @@
 /**
- * Where each connector may send its credentials, and which of its settings stay on the gateway host. Fixes a
- * credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c).
+ * Each connector's allowed service URLs, and which of its settings stay on the gateway host (GHSA-95v5-rhf2-g45c).
  *
  * - Endpoint URLs (`apiBaseUrl`, and `tokenUrl` for the Google connectors) may only be the service's own URL: the
  *   connector's default. A local stand-in (a loopback address, any port and path) is accepted only when the gateway's
@@ -52,7 +51,9 @@ export function connectorExtraEndpoints(env: NodeJS.ProcessEnv = process.env): C
     const problem = (reason: string) => out.problems.push({ index: position + 1, reason });
     const at = entry.indexOf("=");
     if (at <= 0) return problem("it is not <connector>=<url>");
-    const [connectorId, field = "apiBaseUrl"] = entry.slice(0, at).split(".");
+    const parts = entry.slice(0, at).split(".");
+    if (parts.length > 2) return problem("it names no connector endpoint setting");
+    const [connectorId, field = "apiBaseUrl"] = parts;
     const rules = own(CONNECTOR_ENDPOINTS, connectorId ?? "");
     if (!rules || !own(rules, field)) return problem("it names no connector endpoint setting");
     let url: URL;

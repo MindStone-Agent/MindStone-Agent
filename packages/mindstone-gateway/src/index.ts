@@ -62,7 +62,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { secretNameAllowed } from "@mindstone-agent/core";
+import { gatewayCredentialFiles, secretNameAllowed } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -6992,10 +6992,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const next = { ...current, [section]: merged } as MindStoneConfig;
       // Gateway auth and the admin credential are set on the gateway host,
       // never from the Console, even with the permission: a change there can
-      // open the gateway or lock everyone out (#38 review). So is every directory the agent runtime
-      // loads its configuration and modules from (HOST_ONLY_CONFIG_PATH). A value sent back unchanged
-      // isn't a change.
-      const hostOnly = changed.filter((path) => HOST_ONLY_CONFIG_PATH.test(path));
+      // open the gateway or lock everyone out (#38 review). So is every setting whose value is a file or
+      // folder on the gateway host (hostOnlyConfigChange). A value sent back unchanged isn't a change.
+      const hostOnly = changed.filter((path) => hostOnlyConfigChange(path, configValueAt(current, path), configValueAt(next, path)));
       const nextAuth = resolveGatewayAuthRequirement({ config: next.gateway?.auth, configPath });
       if (hostOnly.length > 0 || !nextAuth.enabled || nextAuth.mode === "misconfigured") {
         refuse(422, {
@@ -7045,8 +7044,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
       }
-      // A connector's service URLs and credential settings are set on the gateway host (fixes a credential-exposure
-      // issue reported privately, GHSA-95v5-rhf2-g45c): an admin write may only remove one, or point a token file at
+      // A connector's service URLs and credential settings are set on the gateway host (GHSA-95v5-rhf2-g45c): an
+      // admin write may only remove one, or point a token file at
       // the one the Console stores for that connector; a value equal to the stored one is no change, so a whole section
       // sent back saves. Refused with or without the advanced-settings permission, for every connector.
       if (section === "channels") {
@@ -7253,12 +7252,57 @@ const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on
 
 /**
  * Config settings that are set on the gateway host only, refused in admin writes with or without the advanced-settings
- * permission (a value sent back unchanged isn't a change): gateway auth and the admin credential, and every directory
- * the agent runtime loads its configuration and modules from (routing.pi.agentDir and the additional extension, skill,
- * prompt-template and theme paths), and its working directory (workspace.root), where its context files are read. Fixes a credential-exposure issue reported privately (GHSA-95v5-rhf2-g45c).
+ * permission (a value sent back unchanged isn't a change). GHSA-95v5-rhf2-g45c.
+ * - Gateway auth and the admin credential.
+ * - Every setting whose value is a file or folder on the gateway host. The ones the gateway, the agent runtime and the
+ *   loaders read today are listed (HOST_ONLY_CONFIG_PATH; a value nested under one counts). Any other setting named as
+ *   a file or folder (PATH_SETTING_NAME) whose value is text, a list or an object is host-only too, so one added later
+ *   is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
  */
-const HOST_ONLY_CONFIG_PATH = /^gateway\.(auth|admin)(\.|$)|^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)|^workspace\.root$/;
+const HOST_ONLY_CONFIG_PATH = new RegExp([
+  /^gateway\.(auth|admin)(\.|$)/,
+  /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
+  /^routing\.mock\.captureFile(\.|$)/,
+  /^workspace\.root(\.|$)/,
+  /^agents\..+\.(identityPath|userPath)(\.|$)/,
+  /^memory\.files\.(memoryDir|journalsDir|logPath|indexPath)(\.|$)/,
+  /^(personas|workflows|skills|knowledgebases|packs)\.dir(\.|$)/,
+  /^channels\.loopback\.spoolDir(\.|$)/,
+].map((pattern) => pattern.source).join("|"));
 
+/** A setting named as a file or folder: dir, root, path, file, or a name ending in Dir, Root, Path, File, Directory or Folder (plural too). */
+const PATH_SETTING_NAME = /^(dirs?|roots?|paths?|files?|director(y|ies)|folders?)$|[a-z0-9](Dirs?|Roots?|Paths?|Files?|Director(y|ies)|Folders?)$/;
+
+/**
+ * The file settings an admin write may change, each with why it is safe. Nothing else named as a file or folder is.
+ * - A connector's credential file (`channels.<id>.<name>File`): the connector check refuses every value but the stored
+ *   secret the Console's card writes for it (CONSOLE_TOKEN_FILES), each a name on the secrets route's allow-list.
+ * - The Brave key (`tools.web.search.tokenFile`): validated as `secrets/<name>` (webToolsConfigIssues), and read at each
+ *   call through readProviderSecret's guards, so never a gateway credential or a connector's token.
+ */
+const ADMIN_PATH_SETTINGS: readonly RegExp[] = [/^channels\.[^.]+\.[A-Za-z]*File$/, /^tools\.web\.search\.tokenFile$/];
+
+/** The value at a dotted path (a path from changedPaths), or undefined. */
+function configValueAt(root: unknown, path: string): unknown {
+  let value = root;
+  for (const key of path.split(".")) {
+    if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, key)) return undefined;
+    value = (value as Record<string, unknown>)[key];
+  }
+  return value;
+}
+
+/**
+ * Whether an admin write may not make this change (a path from changedPaths, with its value before and after): a listed
+ * host-only setting, or a setting named as a file or folder whose value, before or after, is anything but a switch or a
+ * number (a removal included), unless ADMIN_PATH_SETTINGS lists it.
+ */
+function hostOnlyConfigChange(path: string, before: unknown, after: unknown): boolean {
+  if (HOST_ONLY_CONFIG_PATH.test(path)) return true;
+  if (ADMIN_PATH_SETTINGS.some((pattern) => pattern.test(path))) return false;
+  const location = (value: unknown) => value !== undefined && typeof value !== "boolean" && typeof value !== "number";
+  return PATH_SETTING_NAME.test(path.slice(path.lastIndexOf(".") + 1)) && (location(before) || location(after));
+}
 
 /** Admin writes run one at a time, so each reads the config and permission it writes against. */
 let adminWriteChain: Promise<void> = Promise.resolve();
@@ -7496,8 +7540,7 @@ const PROVIDER_TEST_MS = 12_000;
 const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["email", "calendar"])];
 
 /**
- * Why a connector's credential settings are refused at startup, or undefined (fixes a credential-exposure issue
- * reported privately, GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
+ * Why a connector's credential settings are refused at startup, or undefined (GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
  * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
  * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
  * never a value.
@@ -7650,12 +7693,9 @@ function parseProviderRegistration(
   };
 }
 
-/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files). */
+/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files; core's gatewayCredentialFiles, which the doctor uses too). */
 function hostCredentialFiles(config: MindStoneConfig | undefined, configPath: string): string[] {
-  const gateway = config?.gateway as { auth?: { tokenFile?: unknown }; admin?: { tokenFile?: unknown } } | undefined;
-  return [gateway?.auth?.tokenFile, gateway?.admin?.tokenFile]
-    .filter((file): file is string => typeof file === "string" && file.trim() !== "")
-    .map((file) => (isAbsolute(file) ? resolvePath(file) : resolvePath(dirname(configPath), file)));
+  return gatewayCredentialFiles(config, configPath);
 }
 
 /** A JSON object body, or an error response (then undefined). */
