@@ -8,8 +8,8 @@ set -euo pipefail
 #      advanced-settings permission; a value sent back unchanged saves; the two file settings an admin may write still save.
 #   A4 id settings the code turns into folder names (the default agent, agent keys, persona and workflow ids) are refused
 #      unless they are one folder name; setup's files and the workflow loader stay in their folders even when the host
-#      config holds such an id, or the agent's folder is a link out of the agents folder; a whole agent entry can still
-#      be deleted, its host-set files with it.
+#      config holds such an id, or the agent's folder or file is a link the host made; an id already in the config
+#      never blocks a save that doesn't set it; a whole agent entry can still be deleted, its host-set files with it.
 #   A3 through the routes the Console's admin proxy allows, a stored file and the file settings are refused, and
 #      nothing stored reaches the listener; the host's own settings stay in use.
 # Binds gateway port base+92 and listener port base+96; serialize per smoke protocol.
@@ -289,7 +289,7 @@ advanced on
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c=(b.report?.checks??[]).find((x)=>x.id==="config.ids"); process.exit(c && c.severity==="fail" && /routing\.defaultAgentId/.test(c.detail??"") ? 0 : 1)' "${BODY}" || fail A4 "the doctor doesn't name the default agent id: $(head -c 300 "${BODY}")"
 # Finishing setup writes nothing outside the data folder.
 call POST /admin/onboarding/complete '{"userContext":"agentdir onboarding context"}' >/dev/null
-[[ ! -e "${TEMP_RUNTIME}/agentdir-outside" ]] || fail A4 "finishing setup wrote outside the data folder"
+[[ ! -e "${TEMP_RUNTIME}/agentdir-outside" ]] || fail A4 "finishing setup with a bad id left a file in ${TEMP_RUNTIME}"
 stop_gateway
 node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.routing.defaultAgentId="default"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
 start_gateway
@@ -300,9 +300,31 @@ expect "$(call PATCH /admin/config/agents '{"other":{"identityPath":null}}')" 42
 expect "$(call PATCH /admin/config/agents '{"other":{"userPath":"agents/x/USER.md"}}')" 422 "A4 changing an agent's userPath"
 expect "$(call PATCH /admin/config/agents '{"other":null}')" 200 "A4 deleting a whole agent"
 node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(c.agents && Object.hasOwn(c.agents,"other") ? 1 : 0)' "${CONFIG}" || fail A4 "the deleted agent is still in the config"
+# An install the setup wizard made with an agent id that isn't one folder name, in both places it writes it (the
+# default agent and the agent's key, with its own files): an id already in the config never blocks a save that doesn't
+# set it. Unrelated saves and turning shell tools off save, with a note; a new bad id is still refused; each of the two
+# is fixed with its own save.
+stop_gateway
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.agents["team/a"]={ id: "team/a", identityPath: "agents/team/a/IDENTITY.md", userPath: "agents/team/a/USER.md" }; c.routing.defaultAgentId="team/a"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+start_gateway
+advanced on
+expect "$(call PUT /admin/tools/shell '{"mode":"off"}')" 200 "A4 turning shell tools off with a bad id in the host config"
+expect "$(call PATCH /admin/config/memory '{"autoRecall":false}')" 200 "A4 an unrelated save with a bad id in the host config"
+grep -q 'config.ids' "${BODY}" || fail A4 "the save doesn't say an id in the host config needs fixing: $(head -c 300 "${BODY}")"
+expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"a/b"}')" 422 "A4 a new bad default agent id with one already stored"
+expect "$(call PATCH /admin/config/agents '{"x/y":{}}')" 422 "A4 a new bad agent key with one already stored"
+expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"default"}')" 200 "A4 fixing the default agent id while the agent key is still bad"
+expect "$(call PATCH /admin/config/agents '{"team/a":null}')" 200 "A4 deleting the agent with the bad key"
+[[ "$(call GET /admin/doctor)" == 200 ]] || fail A4 "the doctor can't be read"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c=(b.report?.checks??[]).find((x)=>x.id==="config.ids"); process.exit(c && c.severity==="pass" ? 0 : 1)' "${BODY}" || fail A4 "the doctor still reports an id after both were fixed"
+expect "$(call PATCH /admin/config/memory '{"autoRecall":true}')" 200 "A4 the unrelated setting back"
 stop_gateway
 # The default agent with no files of its own (so setup builds the paths from its id), and its folder a link the host made
 # to a folder outside the data folder: finishing setup writes nothing through the link.
+# Each setup case below starts from the agent's files as the host made them (placeholders setup replaces).
+cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/identity-as-made"
+cp "${DATA}/agents/default/USER.md" "${TEMP_RUNTIME}/user-as-made"
+as_made() { rm -f "${DATA}/agents/default/IDENTITY.md" "${DATA}/agents/default/USER.md" "${DATA}/agents/default/"*.pre-onboarding-placeholder.bak; cp "${TEMP_RUNTIME}/identity-as-made" "${DATA}/agents/default/IDENTITY.md"; cp "${TEMP_RUNTIME}/user-as-made" "${DATA}/agents/default/USER.md"; }
 mv "${DATA}/agents/default" "${TEMP_RUNTIME}/agents-default-kept"
 mkdir -p "${TEMP_RUNTIME}/agentdir-linked"
 ln -s "${TEMP_RUNTIME}/agentdir-linked" "${DATA}/agents/default"
@@ -310,11 +332,41 @@ node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv
 start_gateway
 advanced on
 code="$(call POST /admin/onboarding/complete '{"userContext":"agentdir onboarding context"}')"
-[[ -z "$(ls -A "${TEMP_RUNTIME}/agentdir-linked")" ]] || fail A4 "finishing setup wrote through a link out of the agents folder (HTTP ${code})"
+[[ -z "$(ls -A "${TEMP_RUNTIME}/agentdir-linked")" ]] || fail A4 "finishing setup with a linked agent folder left a file in ${TEMP_RUNTIME} (HTTP ${code})"
 [[ "${code}" != 200 ]] || fail A4 "finishing setup reported success with the agent's folder a link out of the agents folder"
 stop_gateway
 rm "${DATA}/agents/default"
 mv "${TEMP_RUNTIME}/agents-default-kept" "${DATA}/agents/default"
+# A link to nothing at the agent's USER.md, which the host made: finishing setup creates nothing through it.
+as_made
+rm "${DATA}/agents/default/USER.md"
+mkdir -p "${TEMP_RUNTIME}/agentdir-dangling"
+ln -s "${TEMP_RUNTIME}/agentdir-dangling/USER.md" "${DATA}/agents/default/USER.md"
+start_gateway
+advanced on
+code="$(call POST /admin/onboarding/complete '{"userContext":"agentdir onboarding context"}')"
+[[ ! -e "${TEMP_RUNTIME}/agentdir-dangling/USER.md" ]] || fail A4 "finishing setup with a linked agent file left a file in ${TEMP_RUNTIME} (HTTP ${code})"
+[[ "${code}" != 200 ]] || fail A4 "finishing setup reported success with the agent's USER.md a link"
+stop_gateway
+# The same for the backup setup keeps of a placeholder IDENTITY.md: a link to nothing there gets nothing either.
+as_made
+ln -s "${TEMP_RUNTIME}/agentdir-dangling/IDENTITY.bak" "${DATA}/agents/default/IDENTITY.md.pre-onboarding-placeholder.bak"
+start_gateway
+advanced on
+code="$(call POST /admin/onboarding/complete '{"userContext":"agentdir onboarding context"}')"
+[[ ! -e "${TEMP_RUNTIME}/agentdir-dangling/IDENTITY.bak" ]] || fail A4 "finishing setup with a linked backup file left a file in ${TEMP_RUNTIME} (HTTP ${code})"
+stop_gateway
+# Files the host sets for the agent are the host's choice, but a missing one is created, never reached through a link.
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); Object.assign(c.agents.default, { identityPath: "agents/default/IDENTITY.md", userPath: "agents/default/USER.md" }); fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+as_made
+rm "${DATA}/agents/default/USER.md"
+ln -s "${TEMP_RUNTIME}/agentdir-dangling/USER-host.md" "${DATA}/agents/default/USER.md"
+start_gateway
+advanced on
+code="$(call POST /admin/onboarding/complete '{"userContext":"agentdir onboarding context"}')"
+[[ ! -e "${TEMP_RUNTIME}/agentdir-dangling/USER-host.md" ]] || fail A4 "finishing setup with a host-set file linked left a file in ${TEMP_RUNTIME} (HTTP ${code})"
+stop_gateway
+as_made
 node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); Object.assign(c.agents.default, { identityPath: "agents/default/IDENTITY.md", userPath: "agents/default/USER.md" }); fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
 # The two places that build a path from an id refuse one that isn't a folder name, however it got there.
 mkdir -p "${DATA}/workflows" "${TEMP_RUNTIME}/agentdir-wf"
@@ -325,9 +377,9 @@ const data = process.env.DATA;
 let threw = false;
 try { core.writeOnboardingIdentityScaffold({ config: { routing: { defaultAgentId: "../../agentdir-unit" }, agents: {} }, configPath: `${data}/config.json`, userContext: "x" }); } catch { threw = true; }
 const fs = await import("node:fs");
-if (!threw || fs.existsSync(`${data}/../agentdir-unit`)) { console.error("FAIL A4: the setup scaffold wrote from an id that is not a folder name"); process.exit(1); }
+if (!threw || fs.existsSync(`${data}/../agentdir-unit`)) { console.error("FAIL A4: the setup scaffold accepted an id that is not a folder name"); process.exit(1); }
 const wf = core.loadMindStoneWorkflow(`${data}/workflows`, "../../agentdir-wf");
-if (wf.ok || !/isn.t a folder name/.test(wf.error)) { console.error("FAIL A4: the workflow loader read a workflow outside its folder: " + JSON.stringify(wf).slice(0, 200)); process.exit(1); }
+if (wf.ok || !/isn.t a folder name/.test(wf.error)) { console.error("FAIL A4: the workflow loader accepted an id that is not a folder name"); process.exit(1); }
 ' || exit 1
 echo "A4 ok"
 

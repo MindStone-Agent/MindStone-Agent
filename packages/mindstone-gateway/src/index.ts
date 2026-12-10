@@ -64,7 +64,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -4261,7 +4261,7 @@ async function handlePriceTableRequest(
     const next = { ...current, usage: nextUsage } as MindStoneConfig;
     let issues: string[];
     try {
-      issues = validateMindStoneConfig(next);
+      issues = validateMindStoneConfig(next, { before: current });
     } catch {
       issues = ["the new config has a value of the wrong type"];
     }
@@ -4356,7 +4356,7 @@ async function handleShellToolsRequest(
     const next = applyShellToolsMode(current, mode);
     let issues: string[];
     try {
-      issues = validateMindStoneConfig(next);
+      issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks turning tools off
     } catch {
       issues = ["the new config has a value of the wrong type"];
     }
@@ -6713,7 +6713,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           identity: { mode: "defer", selectedAt: now, ...config.onboarding?.identity },
         },
       };
-      const issues = validateMindStoneConfig(next);
+      const issues = validateMindStoneConfig(next, { before: config });
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { reason: "invalid" });
         return;
@@ -7144,7 +7144,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       let issues: string[];
       try {
-        issues = validateMindStoneConfig(next);
+        issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks an unrelated save
       } catch {
         issues = ["the new config has a value of the wrong type"];
       }
@@ -7190,6 +7190,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         }
         teamsWarnings = problems.map((problem) => problem.warning ? problem.error : `not valid (${teamsOn ? "not changed by this save" : "Teams is off, so it isn't used"}): ${problem.error}`);
       }
+      // An id already in the host's config that isn't one folder name doesn't block this save (configIdIssues counts
+      // only what the write sets or changes), but the admin hears about it (GHSA-95v5-rhf2-g45c).
+      const storedIdNote = configIdIssues(next).length > 0 ? [STORED_ID_NOTE] : [];
       // A connector's service URLs and credential settings are set on the gateway host (GHSA-95v5-rhf2-g45c): an admin
       // write may only remove one, or point a token file at the one the Console stores for that connector; a value
       // equal to the stored one is no change, so a whole section sent back saves. Refused with or without the
@@ -7221,8 +7224,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      // A patch is one section, so at most one of these has anything in it.
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length ? { warnings: classificationWarnings } : {}), ...(teamsWarnings.length ? { warnings: teamsWarnings } : {}) });
+      // A patch is one section, so classification's and Teams' warnings never meet; an id note can join either.
+      const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(warnings.length ? { warnings } : {}) });
     });
     return;
   }
@@ -7396,6 +7400,8 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+/** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
+const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
 
 /**
  * Config settings that are set on the gateway host only, refused in admin writes with or without the advanced-settings
