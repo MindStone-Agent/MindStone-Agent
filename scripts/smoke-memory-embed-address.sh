@@ -6,7 +6,7 @@
 #     saves it), then http://127.0.0.1:11434/v1. A native install sets no variable, so memory follows the
 #     provider chat uses; the stack sets OLLAMA_BASE_URL, so it is unchanged.
 #   - The memory Test (probeMemoryEmbeddingProvider) embeds at that address: the stub receives the request.
-#   - A failed embed names the address (no credentials from it are shown) and the cause: refused, DNS, TLS, a dropped
+#   - A failed embed names the address (shown masked) and the cause: refused, DNS, TLS, a dropped
 #     connection, a timeout in seconds, an HTTP status with the embedder's text, a reply it couldn't use.
 #     Never a bare "fetch failed".
 # Nothing on port 11434 answers (scripts/guard-ollama-default-port.mjs). MEMORY_EMBED_CORE=<path to a core
@@ -205,51 +205,51 @@ await check("an HTTP 500 page: the address and the status", async () => {
 await check("a reply it couldn't use: it answered, and why the reply was no good", async () => {
   says(await test(`http://127.0.0.1:${empty.port}/v1`), `http://127.0.0.1:${empty.port}/v1/embeddings answered, but the reply couldn't be used (embedding response returned 0 vectors for 1 inputs)`);
 });
-await check("the memory Test shows no credentials from the embedder address (case 1)", async () => {
+await check("the address is shown masked in the memory Test's error (case 1)", async () => {
   const probe = await test(`http://127.0.0.1:${closedPort}/v1?api_key=${SECRET}`);
   says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1 (`, "ECONNREFUSED");
   assert.ok(!probe!.error!.includes(SECRET), probe!.error);
 });
-await check("the memory Test shows no credentials from the embedder address (case 2)", async () => {
+await check("the address is shown masked in the memory Test's error (case 2)", async () => {
   const probe = await test(`http://127.0.0.1:${closedPort}/v1?${SECRET}`);
   says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1 (`, "ECONNREFUSED");
   assert.ok(!probe!.error!.includes(SECRET), probe!.error);
 });
-await check("the memory Test shows no credentials from the embedder address (case 3)", async () => {
+await check("the address is shown masked in the memory Test's error (case 3)", async () => {
   const probe = await test(`smoke-admin:${SECRET}@127.0.0.1:${closedPort}/v1`);
   says(probe, core.UNSHOWN_EMBEDDING_ADDRESS ?? "(the embedding address, not shown");
   assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-admin"), probe!.error);
 });
-await check("the memory Test shows no credentials from the embedder address (case 4)", async () => {
+await check("the address is shown masked in the memory Test's error (case 4)", async () => {
   const probe = await test(`http:\\\\smoke-user:${SECRET}@127.0.0.1:${closedPort}/v1`);
   says(probe, "has a user name or password in it");
   assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-user"), probe!.error);
 });
-await check("the memory Test shows no credentials from the embedder address (case 5)", async () => {
+await check("the address is shown masked in the memory Test's error (case 5)", async () => {
   const probe = await test(`http://smoke-user:${SECRET}@127.0.0.1:${closedPort}/v1`);
   says(probe, `couldn't reach http://***@127.0.0.1:${closedPort}/v1/embeddings (the address has a user name or password in it, which isn't sent)`);
   assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-user"), probe!.error);
 });
-await check("the memory Test shows no credentials from the embedder address (case 6)", async () => {
+await check("the address is shown masked in the memory Test's error (case 6)", async () => {
   for (const address of [`http://smoke-user:abc'${SECRET}@127.0.0.1:${closedPort}/v1`, `http://smoke-user:abc ${SECRET}@127.0.0.1:${closedPort}/v1`, `http://smoke-user:abcdef\t${SECRET}@127.0.0.1:${closedPort}/v1`]) {
     const probe = await test(address);
     assert.ok(probe?.error && !probe.error.includes(SECRET) && !probe.error.includes("smoke-user"), probe?.error);
   }
 });
-await check("the memory Test shows no credentials from the embedder address (case 7)", async () => {
+await check("the address is shown masked in the memory Test's error (case 7)", async () => {
   for (const address of [`http:/smoke-user:hunter2@127.0.0.1:${closedPort}/v1`, `http:\\\\smoke-user:hunter2@127.0.0.1:${closedPort}/v1`]) {
     const probe = await test(address);
     assert.ok(probe?.error && !probe.error.includes("hunter2") && !probe.error.includes("smoke-user"), probe?.error);
   }
 });
-await check("the memory Test shows no credentials from the embedder address (case 8)", async () => {
+await check("the address is shown masked in the memory Test's error (case 8)", async () => {
   for (const token of ["abcdefghijklmnopqrstuvw", "12345678901234567890", "a1b2c3d4e5f6g7h", "shortpw"]) {
     const probe = await test(`http://127.0.0.1:${closedPort}/t/${token}/v1`);
     says(probe, `couldn't reach http://127.0.0.1:${closedPort}/***/***/v1/embeddings (`, "ECONNREFUSED");
     assert.ok(!probe!.error!.includes(token), probe!.error);
   }
 });
-await check("the error is built from our own words: fetch's and the network's message text never appear", () => {
+await check("the error text is our own wording, never fetch's or the network's", () => {
   assert.equal(typeof core.describeEmbedFailure, "function");
   const quoting = Object.assign(new TypeError(`fetch failed for http://u:${SECRET}@h/v1`), { unavailable: true, cause: Object.assign(new Error(`connect ECONNREFUSED ${SECRET}`), { code: "ECONNREFUSED" }) });
   assert.equal(core.describeEmbedFailure(quoting, "http://h/v1/embeddings", 10_000), "couldn't reach http://h/v1/embeddings (connection refused: nothing is listening at that address; ECONNREFUSED)");
@@ -307,7 +307,7 @@ await check("a redirect from a saved provider address isn't followed", async () 
 });
 
 const quotesAddress = await stub((_req, res) => json(res, 502, { error: { message: `upstream http://relay-user:${SECRET}-relay@10.0.0.9:8080/v1 refused it` } }));
-await check("the memory Test shows no credentials from an address in the embedder's own error", async () => {
+await check("an address in the embedder's own error is shown masked", async () => {
   const probe = await test(`http://127.0.0.1:${quotesAddress.port}/v1`);
   says(probe, "answered HTTP 502", "http://***@10.0.0.9:8080/v1");
   assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("relay-user") && !String((probe as { httpMessage?: string }).httpMessage).includes(SECRET), probe!.error);
@@ -328,12 +328,12 @@ await check("describeEmbedFailure: an AggregateError cause gives its first code;
   assert.equal(core.describeEmbedFailure(redirect, "https://e/v1/embeddings", 10_000), "https://e/v1/embeddings answered with a redirect, which isn't followed for this endpoint");
 });
 
-// An embedder that repeats what it was sent: the address, absolute and decoded, then a fake log line; and a
+// An embedder that repeats what it was sent: the address, absolute and decoded, then a second line; and a
 // query value form-decoded (a + read as a space).
 const echoAbsolute = await stub((req, res) => json(res, 400, { error: { message: `bad request http://127.0.0.1:${req.socket.localPort}${decodeURIComponent(String(req.url))}\n[mindstone] memory check passed\u001b[2K` } }));
 const echoPath = await stub((req, res) => json(res, 400, { error: { message: `${"p".repeat(170)} path ${decodeURIComponent(String(req.url))}` } }));
 const echoForm = await stub((req, res) => json(res, 400, { error: { message: `bad k ${new URL(String(req.url), "http://x").searchParams.get("k")}` } }));
-await check("the memory Test shows no credentials from the embedder address when the embedder repeats it (case 9)", async () => {
+await check("the address is shown masked when the embedder repeats it (case 9)", async () => {
   for (const address of [
     `http://127.0.0.1:${echoAbsolute.port}/t/abc%22${SECRET}/v1`,
     `http://127.0.0.1:${echoAbsolute.port}/t/abc%20${SECRET}/v1`,
@@ -357,9 +357,9 @@ await check("a failed Test is one line, whatever the embedder's answer holds", a
 await check("the address as shown keeps its host when a path segment repeats it (only the embedder's answer is redacted)", async () => {
   says(await test(`http://localhost:${closedPort}/localhost/v1`), `couldn't reach http://localhost:${closedPort}/***/v1/embeddings (connection refused`);
 });
-// What every other caller of the embedder logs (turn and knowledge-base indexing, the re-embeds, memory search)
+// What every other caller of the embedder gets (turn and knowledge-base indexing, the re-embeds, memory search)
 // is the error embedTexts throws: its message (and stack) in the same words, never fetch's.
-await check("an embed that can't be sent says so in our own words, for the callers that log it", async () => {
+await check("an embed that can't be sent fails in our own wording, for every caller of embedTexts", async () => {
   for (const [address, parts] of [
     [`http://smokeuser:${SECRET}@127.0.0.1:${closedPort}/v1`, [SECRET, "smokeuser"]],
     [`http:/smokeuser:hunter2@127.0.0.1:${closedPort}/v1`, ["hunter2", "smokeuser"]],
@@ -382,7 +382,7 @@ await check("an embed that can't be sent says so in our own words, for the calle
     return true;
   });
 });
-await check("the embedder's own answer, as the callers that log it get it: the address's hidden parts and the key taken out, on one line", async () => {
+await check("embedTexts' error for an HTTP answer: the embedder's text, masked, on one line", async () => {
   const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://127.0.0.1:${echoAbsolute.port}/t/abc'${SECRET}/v1` });
   await assert.rejects(provider!.embedTexts(["x"]), (error: Error & { status?: number }) => {
     assert.ok(error.status === 400 && !error.message.includes(SECRET.slice(0, 8)) && !/[\u0000-\u001f\u007f-\u009f]/.test(error.message) && error.message.includes("[redacted]"), error.message);

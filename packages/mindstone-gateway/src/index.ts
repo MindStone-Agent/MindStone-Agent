@@ -6838,7 +6838,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const failure = !probe
       ? `no answer${embedUrl ? ` from ${embedUrl}` : ""} within ${MEMORY_CHECK_MS / 1000} s (a model that is still loading can take longer)`
       : probe.error ?? (probe.dimensions ? undefined : `${embedUrl ?? "the provider"} returned no embedding`);
-    // Any credential in an address or in the embedder's own text is masked again, as elsewhere in the admin API.
+    // The text is masked again, as elsewhere in the admin API.
     const error = failure === undefined ? undefined : maskInlineSecrets(failure);
     // Ollama's own text for a model it doesn't have (an HTTP error), never the address around it.
     const missingModel = !ok && spec.startsWith("ollama:") && probe?.httpStatus !== undefined && /not found|pull/i.test(probe.httpMessage ?? "");
