@@ -192,7 +192,7 @@ if [[ -f "${STATUS_FILE}" ]]; then
 import json, os, sys, tempfile
 path, at = sys.argv[1], sys.argv[2]
 d = json.load(open(path))
-d.update(state="failed", finishedAt=at, error="the update was interrupted (the updater stopped before it finished); the backup, if any, is in the folder named here")
+d.update(state="failed", finishedAt=at, error="the update was interrupted (the updater stopped before it finished)")
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp.")
 with os.fdopen(fd, "w") as f:
     json.dump(d, f); f.write("\n")
