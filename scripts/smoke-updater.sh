@@ -471,15 +471,15 @@ if [[ -r /proc/sys/kernel/random/boot_id ]]; then this_boot="$(cat /proc/sys/ker
 [[ -n "${this_boot}" ]] || { echo "this machine's boot couldn't be read" >&2; exit 1; }
 busy_status() { printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x"}' > "${S}/status.json"; }
 own_lock() { mkdir -p "${DIR}/updater/.lock"; printf 'pid=%s\nboot=%s\n' "$1" "$2" > "${DIR}/updater/.lock/owner"; }
-# A live run in this boot holds it: left alone, its status untouched, also where ps is missing or cuts its
-# output (round 6: a run that ps couldn't read was taken for gone).
+# A live run in this boot holds it: left alone, its status untouched, also where ps fails (round 6: a run
+# that ps couldn't read was taken for gone).
 sleep 60 & live_pid=$!
 fresh; busy_status; own_lock "${live_pid}" "${this_boot}"
 run
 want "${S}/status.json" state running "a live run's lock is left alone"
 [[ -d "${DIR}/updater/.lock" ]] || { echo "a live run's lock should stay" >&2; exit 1; }
 mkdir -p "${T}/nops"; printf '#!/bin/sh\nexit 127\n' > "${T}/nops/ps"; chmod +x "${T}/nops/ps"
-PATH="${T}/nops:${PATH}" COLUMNS=20 bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1 || { echo "the updater exited non-zero without ps" >&2; exit 1; }
+PATH="${T}/nops:${PATH}" bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1 || { echo "the updater exited non-zero without ps" >&2; exit 1; }
 want "${S}/status.json" state running "a live run's lock is left alone where ps fails"
 # The same live process, but the lock is from an earlier boot: taken over.
 own_lock "${live_pid}" "an-earlier-boot"
