@@ -51,10 +51,11 @@ deck merge: the deck address left out of the set|packages/mindstone-core/src/mcp
 deck merge: the list left out of the set|packages/mindstone-core/src/mcp/address.ts|  for (const entry of mcpStackUrlList(env).addresses) {|  for (const entry of mcpStackUrlList(env).addresses.slice(0, 0)) {
 call path: list entries skip the stack-address check|packages/mindstone-core/src/mcp/client.ts|  return stack ? createStackFetch({ label: stack.label }) : fetch;|  return stack && stack.label === "deck service" ? createStackFetch({ label: stack.label }) : fetch;
 doctor: dropped entries not reported|packages/mindstone-core/src/doctor/doctor.ts|      for (const problem of list.problems) {|      for (const problem of list.problems.slice(0, 0)) {
-list: an address cut apart by a comma kept in pieces (#414 delta review)|packages/mindstone-core/src/mcp/address.ts|    if (cut.has(position)) return problem(|    if (cut.has(position) && false) return problem(
 list: an entry with userinfo not refused before parsing|packages/mindstone-core/src/mcp/address.ts|.split(/[/\\]/)[0] ?? "")) return problem(CREDENTIALS_REASON);|.split(/[/\\]/)[0] ?? "") && false) return problem(CREDENTIALS_REASON);
-doctor: a dropped entry's text shown|packages/mindstone-core/src/doctor/doctor.ts|  return `entry not shown (|  return entry ? entry : `entry not shown (
-doctor: a dropped entry shown with the credentials before its "@" masked (#414 review L1)|packages/mindstone-core/src/doctor/doctor.ts|  return `entry not shown (|  return entry ? entry.replace(/\/\/[^@/]*@/, "//***@") : `entry not shown (
+list: per-entry dropping restored (good entries kept beside a bad one)|packages/mindstone-core/src/mcp/address.ts|  if (problems.length > 0) return { addresses: [], problems };|  if (problems.length > 0) return { addresses, problems };
+list: a piece of the list shown with its reason|packages/mindstone-core/src/mcp/address.ts|problems.push({ index: position + 1, reason });|problems.push({ index: position + 1, reason: `${reason} (${entry})` });
+doctor: a refused list only a warning|packages/mindstone-core/src/doctor/doctor.ts|      if (refusal) check(checks, "fail", "stackMcp.list",|      if (refusal) check(checks, "warn", "stackMcp.list",
+startup: a refused list not logged|packages/mindstone-gateway/src/main.ts|if (stackListRefusal) console.error(|if (stackListRefusal && false) console.error(
 doctor: listed hosts not checked|packages/mindstone-core/src/doctor/doctor.ts|      for (const host of stackMcpHosts(env)) {|      for (const host of stackMcpHosts(env).slice(0, 0)) {
 doctor: the gateway's doctor hosts leave out the list|packages/mindstone-core/src/doctor/doctor.ts|  for (const host of stackMcpHosts(env)) add(|  for (const host of stackMcpHosts(env).slice(0, 0)) add(
 EOT

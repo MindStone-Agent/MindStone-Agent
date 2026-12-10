@@ -28,36 +28,14 @@ const SINGLE_LABEL_HOST = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 
 /** A stack MCP address the gateway accepts, and what it is called in messages. */
 export type McpStackAddress = { url: URL; label: string };
-/** A list entry that was dropped: its 1-based place in the list, the entry as written, and why. */
-export type McpStackAddressProblem = { index: number; entry: string; reason: string };
+/**
+ * A bad list entry: its 1-based place in the list and why. Never its text: a comma inside a credential can cut it
+ * into pieces, and any of them may be part of a secret.
+ */
+export type McpStackAddressProblem = { index: number; reason: string };
 
 /** Why an address with credentials (userinfo before the host) is refused: an add-on's secret is the server's bearer secret. */
 const CREDENTIALS_REASON = "credentials in the address aren't allowed; use the add-on's bearer secret";
-
-/**
- * The pieces of the list (0-based) that an address's credentials cross: from a "//" to the "@" that ends its userinfo
- * (an authority ends at "/" or "\", so the span never reaches into a path, where "@" is allowed), when one of the
- * list's commas falls inside it. Each such piece is dropped whole, even one that would be a valid address on its own:
- * it is part of a credential, so nothing of it is shown or resolved.
- */
-function piecesCutByCredential(value: string, pieces: readonly string[]): Set<number> {
-  const cut = new Set<number>();
-  const starts: number[] = [];
-  let offset = 0;
-  for (const piece of pieces) {
-    starts.push(offset);
-    offset += piece.length + 1;
-  }
-  for (const match of value.matchAll(/\/\/[^/\\]*@/g)) {
-    if (!match[0].includes(",")) continue;
-    const from = match.index ?? 0;
-    const to = from + match[0].length;
-    pieces.forEach((piece, i) => {
-      if (starts[i]! < to && starts[i]! + piece.length > from) cut.add(i);
-    });
-  }
-  return cut;
-}
 
 /** Why a value can't be a stack address under the deck service's rule, or the URL when it can. */
 function stackUrlOrReason(value: string): URL | string {
@@ -87,22 +65,23 @@ export function mcpStackUrl(env: NodeJS.ProcessEnv = process.env): URL | undefin
 }
 
 /**
- * The add-ons' list (`MINDSTONE_STACK_MCP_URLS`): each entry trimmed and checked; a bad entry is
- * dropped and reported, never narrowed or repaired. Duplicates count once.
+ * The add-ons' list (`MINDSTONE_STACK_MCP_URLS`), all or nothing (#414 review, the PM's ruling): each entry is trimmed
+ * and checked, and if any entry is malformed or carries credentials, the whole list is refused. No address is
+ * accepted, and each bad entry is reported by its place and reason only. The list is split on its commas before an
+ * entry is read, so a comma inside a credential can cut it into pieces that each look like an entry; refusing the
+ * whole list means no such piece is accepted, shown or looked up, whatever the address's spelling. Duplicates count
+ * once. Nothing is narrowed or repaired.
  */
 export function mcpStackUrlList(env: NodeJS.ProcessEnv = process.env): { addresses: McpStackAddress[]; problems: McpStackAddressProblem[] } {
   const value = env[MCP_STACK_URLS_ENV];
   const addresses: McpStackAddress[] = [];
   const problems: McpStackAddressProblem[] = [];
   if (typeof value !== "string" || value === "") return { addresses, problems };
-  const pieces = value.split(",");
-  // Before any piece is read: the pieces an address's credentials cross, which the commas cut apart.
-  const cut = piecesCutByCredential(value, pieces);
-  pieces.forEach((raw, position) => {
+  value.split(",").forEach((raw, position) => {
     const entry = raw.trim();
-    const problem = (reason: string) => problems.push({ index: position + 1, entry, reason });
-    if (cut.has(position)) return problem(CREDENTIALS_REASON);
-    // Userinfo ("@" in the authority, before any path), with or without a scheme the parser accepts.
+    const problem = (reason: string) => problems.push({ index: position + 1, reason });
+    // Userinfo ("@" in the authority, before any path), with or without a scheme the parser accepts; any other
+    // spelling with credentials is caught below from the parser's own username and password.
     if (/@/.test((entry.includes("//") ? entry.slice(entry.indexOf("//") + 2) : entry).split(/[/\\]/)[0] ?? "")) return problem(CREDENTIALS_REASON);
     if (!entry) return problem("it is empty");
     if (entry.includes("*")) return problem("it has a wildcard: each entry is one exact address");
@@ -112,7 +91,19 @@ export function mcpStackUrlList(env: NodeJS.ProcessEnv = process.env): { address
     if (!SINGLE_LABEL_HOST.test(url.hostname)) return problem("its host is not a single-label stack service name (no dots)");
     if (!addresses.some((known) => known.url.href === url.href)) addresses.push({ url, label: `stack MCP service ${url.hostname}` });
   });
+  // One bad entry refuses them all.
+  if (problems.length > 0) return { addresses: [], problems };
   return { addresses, problems };
+}
+
+/**
+ * The message for a refused list, or undefined when the list is unset or every entry is good: the bad entries'
+ * places and reasons, never their text. The doctor and the gateway's startup log say it.
+ */
+export function mcpStackUrlListRefusal(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const { problems } = mcpStackUrlList(env);
+  if (problems.length === 0) return undefined;
+  return `${MCP_STACK_URLS_ENV} is refused, so no add-on address is accepted until it's fixed: ${problems.map((problem) => `entry ${problem.index} (${problem.reason})`).join("; ")}`;
 }
 
 /** Every stack MCP address the gateway accepts: the deck service's first, then the add-ons'. */

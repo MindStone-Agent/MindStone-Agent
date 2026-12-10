@@ -51,7 +51,10 @@ fi
 
 # --- The list and the match, on their own.
 node --input-type=module <<'NODE' || fail "the list rule (see above)"
-import { MCP_STACK_URLS_ENV, mcpStackUrl, mcpStackUrlList, mcpStackAddresses, parseMcpServerUrl } from "./packages/mindstone-core/dist/index.js";
+import * as core from "./packages/mindstone-core/dist/index.js";
+const { MCP_STACK_URLS_ENV, mcpStackUrl, mcpStackUrlList, mcpStackAddresses, parseMcpServerUrl } = core;
+// Read by name, so a build without it fails the checks below rather than the import.
+const mcpStackUrlListRefusal = core.mcpStackUrlListRefusal ?? (() => undefined);
 const bad = [];
 if (MCP_STACK_URLS_ENV !== "MINDSTONE_STACK_MCP_URLS") bad.push("the variable's name is " + MCP_STACK_URLS_ENV);
 const ok = (value, env) => !("error" in parseMcpServerUrl(value, "url", {}, env));
@@ -152,15 +155,25 @@ for (const env of [{}, { MINDSTONE_STACK_MCP_URLS: "" }]) {
   if (parsed.addresses.length || parsed.problems.length) bad.push("an unset or empty variable gives " + JSON.stringify(parsed));
 }
 
-// A list with good and bad entries: the good ones kept in order, each bad one reported at its place.
+// A list with good and bad entries is refused whole (#414 review, the PM's ruling): nothing is accepted, and each bad
+// entry is reported at its place. A bad entry need not carry credentials: one malformed entry refuses the list.
 const mixed = { MINDSTONE_STACK_MCP_URLS: " http://my-addon:8080/mcp ,, http://other-addon:9000/tools,http://*:1/x,  http://10.0.0.5:8080/mcp , HTTP://My-Addon:8080/mcp,http://localhost:9/mcp," };
 const parsed = mcpStackUrlList(mixed);
-const kept = parsed.addresses.map((a) => a.url.href).join(" ");
-if (kept !== "http://my-addon:8080/mcp http://other-addon:9000/tools http://localhost:9/mcp") bad.push("kept from the mixed list: " + kept);
-if (parsed.addresses.map((a) => a.label).join("|") !== "stack MCP service my-addon|stack MCP service other-addon|stack MCP service localhost") bad.push("labels: " + parsed.addresses.map((a) => a.label).join("|"));
-if (parsed.problems.map((p) => p.index).join(",") !== "2,4,5,8") bad.push("dropped places in the mixed list: " + JSON.stringify(parsed.problems));
-for (const [address, want] of [["http://my-addon:8080/mcp", true], ["http://other-addon:9000/tools", true], ["http://localhost:9/mcp", true], ["http://other-addon:9000/mcp", false], ["http://my-addon:9000/tools", false], ["http://10.0.0.5:8080/mcp", false], ["http://x:1/x", false]])
-  if (ok(address, mixed) !== want) bad.push(`mixed list: ${address} is ${want ? "refused" : "accepted"}`);
+if (parsed.addresses.length) bad.push("kept from a list with bad entries: " + parsed.addresses.map((a) => a.url.href).join(" "));
+if (parsed.problems.map((p) => p.index).join(",") !== "2,4,5,8") bad.push("bad places in the mixed list: " + JSON.stringify(parsed.problems));
+if (parsed.problems.some((p) => Object.keys(p).join(",") !== "index,reason")) bad.push("a problem carries more than its place and reason: " + JSON.stringify(parsed.problems));
+for (const address of ["http://my-addon:8080/mcp", "http://other-addon:9000/tools", "http://localhost:9/mcp", "http://10.0.0.5:8080/mcp", "http://x:1/x"])
+  if (ok(address, mixed)) bad.push(`a list with bad entries: ${address} is accepted`);
+const oneBad = { MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/mcp,http://10.0.0.5/z" };
+if (mcpStackUrlList(oneBad).addresses.length || ok("http://my-addon:8080/mcp", oneBad)) bad.push("one malformed, credential-free entry did not refuse the whole list");
+if (!/^MINDSTONE_STACK_MCP_URLS is refused, so no add-on address is accepted until it's fixed: entry 2 \(its host is an IP address/.test(mcpStackUrlListRefusal(oneBad) ?? "")) bad.push("the refusal message: " + mcpStackUrlListRefusal(oneBad));
+// The same good entries alone: kept in order, duplicates once, labelled by host.
+const good = { MINDSTONE_STACK_MCP_URLS: " http://my-addon:8080/mcp , http://other-addon:9000/tools, HTTP://My-Addon:8080/mcp,http://localhost:9/mcp" };
+const goodParsed = mcpStackUrlList(good);
+if (goodParsed.addresses.map((a) => a.url.href).join(" ") !== "http://my-addon:8080/mcp http://other-addon:9000/tools http://localhost:9/mcp" || goodParsed.problems.length || mcpStackUrlListRefusal(good) !== undefined) bad.push("kept from the good list: " + JSON.stringify(goodParsed));
+if (goodParsed.addresses.map((a) => a.label).join("|") !== "stack MCP service my-addon|stack MCP service other-addon|stack MCP service localhost") bad.push("labels: " + goodParsed.addresses.map((a) => a.label).join("|"));
+for (const [address, want] of [["http://my-addon:8080/mcp", true], ["http://other-addon:9000/tools", true], ["http://localhost:9/mcp", true], ["http://other-addon:9000/mcp", false], ["http://my-addon:9000/tools", false], ["http://x:1/x", false]])
+  if (ok(address, good) !== want) bad.push(`good list: ${address} is ${want ? "refused" : "accepted"}`);
 // The consumer's format: the entries joined by "," with nothing else, appended after what was there.
 const appended = { MINDSTONE_STACK_MCP_URLS: "http://other-addon:9000/mcp,http://my-addon:8080/mcp" };
 if (!ok("http://other-addon:9000/mcp", appended) || !ok("http://my-addon:8080/mcp", appended) || mcpStackUrlList(appended).problems.length) bad.push("two plainly joined entries are not both accepted");
@@ -223,71 +236,92 @@ NODE
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
 node --input-type=module <<'NODE' || fail "the doctor (see above)"
 import { readFileSync, writeFileSync } from "node:fs";
-import { getMindStoneDoctorReport, stackAddressDoctorHosts } from "./packages/mindstone-core/dist/index.js";
+import { getMindStoneDoctorReport, stackAddressDoctorHosts, mcpStackAddresses } from "./packages/mindstone-core/dist/index.js";
 const bad = [];
 const path = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
 const config = JSON.parse(readFileSync(path, "utf8"));
 config.routing = { ...(config.routing ?? {}), mode: "pi-session", defaultAgentId: "default", defaultModel: "openai/gpt-5.1", pi: { agentDir: `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/pi-agent` } };
 writeFileSync(path, JSON.stringify(config));
 const run = (env) => getMindStoneDoctorReport({ env: { ...process.env, ...env } }).checks;
-const LIST = "http://localhost:9001/mcp, http://localhost:9002/other,http://mindstone-nothing-404:8080/mcp,, http://u:SECRET-PASS-77@my-addon:8080/mcp ,http://10.0.0.5:8080/mcp,http://*:1/x,user:SECRET-PASS-78@my-addon:8080/mcp,http://u:SECRET/PASS-79@my-addon/mcp";
-let checks = run({ MINDSTONE_STACK_MCP_URLS: LIST, MINDSTONE_DECKS_MCP_URL: "http://localhost:9003/mcp" });
+// A good list: each entry named, one stack-address check per listed host.
+const LIST_OK = "http://localhost:9001/mcp, http://localhost:9002/other,http://mindstone-nothing-404:8080/mcp";
+let checks = run({ MINDSTONE_STACK_MCP_URLS: LIST_OK, MINDSTONE_DECKS_MCP_URL: "http://localhost:9003/mcp" });
 const find = (id) => checks.find((c) => c.id === id);
 const entries = find("stackMcp.entries");
 if (entries?.severity !== "info" || entries.detail !== "http://localhost:9001/mcp, http://localhost:9002/other, http://mindstone-nothing-404:8080/mcp") bad.push("the accepted entries: " + JSON.stringify(entries));
-// One stack-address check per listed host, labelled by it.
 const local = find("stackMcp.address.localhost");
 if (local?.severity !== "pass" || !/^Stack MCP service localhost address is on the gateway's own network/.test(local.title)) bad.push("the listed localhost: " + JSON.stringify(local));
 const missing = find("stackMcp.address.mindstone-nothing-404");
 if (missing?.severity !== "warn" || !/doesn't resolve/.test(missing.title)) bad.push("a listed name that doesn't resolve: " + JSON.stringify(missing));
 if (checks.filter((c) => c.id.startsWith("stackMcp.address.")).length !== 2) bad.push("not one check per listed host: " + checks.filter((c) => c.id.startsWith("stackMcp.address.")).map((c) => c.id).join(", "));
 if (find("decks.address")?.severity !== "pass") bad.push("the deck check changed: " + JSON.stringify(find("decks.address")));
-// A warning per dropped entry, naming its place and saying why. Its text is never shown, only its length:
-// the list is split on commas first, so a credential can be cut across entries (below).
-const notShown = (entry) => `entry not shown (${entry.length} characters): a dropped entry is never printed, since the list's commas can split a credential across entries`;
-const want = { 4: ["is empty", ""], 5: ["credentials in the address aren't allowed", "http://u:SECRET-PASS-77@my-addon:8080/mcp"], 6: ["IP address", "http://10.0.0.5:8080/mcp"], 7: ["wildcard", "http://*:1/x"], 8: ["credentials in the address aren't allowed", "user:SECRET-PASS-78@my-addon:8080/mcp"], 9: ["absolute URL", "http://u:SECRET/PASS-79@my-addon/mcp"] };
-for (const [index, [why, entry]] of Object.entries(want)) {
-  const c = find(`stackMcp.entry.${index}`);
-  if (c?.severity !== "warn" || !c.title.includes(`MINDSTONE_STACK_MCP_URLS entry ${index} is ignored`) || !c.title.includes(why) || c.detail !== notShown(entry)) bad.push(`dropped entry ${index}: ` + JSON.stringify(c));
-}
-if (checks.filter((c) => c.id.startsWith("stackMcp.entry.")).length !== 6) bad.push("not one warning per dropped entry");
-if (/SECRET|my-addon|10\.0\.0\.5/.test(JSON.stringify(checks))) bad.push("a dropped entry's text is in the doctor's report");
-// A password with a comma in it is cut in two by the list's split: neither half is ever shown (#414 review L1).
-checks = run({ MINDSTONE_STACK_MCP_URLS: "http://admin:hunter2,more@my-addon:8080/mcp" });
-const halves = checks.filter((c) => c.id.startsWith("stackMcp."));
-if (halves.length !== 2 || find("stackMcp.entry.1")?.detail !== notShown("http://admin:hunter2") || find("stackMcp.entry.2")?.detail !== notShown("more@my-addon:8080/mcp")) bad.push("a password split by a comma: " + JSON.stringify(halves));
-if (/hunter|more/.test(JSON.stringify(halves)) || /hunter|more@/.test(JSON.stringify(checks))) bad.push("part of a password split by a comma is in the doctor's report: " + JSON.stringify(halves));
-// An address with credentials that a comma cuts apart is dropped whole, every piece of it, even a piece that is a
-// valid address on its own: nothing of it is accepted, shown or resolved (#414 delta review). The resolver is
-// recorded: every host the doctor would look up is read from stackAddressResults, which answers for any name.
-for (const value of ["http://admin:12,34-pass@my-addon:8080/mcp", "http://ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp"]) {
-  const pieces = value.split(",");
+if (find("stackMcp.list") || checks.some((c) => c.id.startsWith("stackMcp.entry."))) bad.push("a good list is reported as refused");
+// One bad entry refuses the whole list (#414 review, the PM's ruling): a fail naming each bad entry's place and
+// reason, a warning per bad entry, nothing accepted or checked, and nothing of any entry's text, not even its length.
+const NOT_SHOWN = "nothing from the list is printed: its commas can cut a credential into pieces, and any of them may be part of a secret";
+const REFUSED = "MINDSTONE_STACK_MCP_URLS is refused, so no add-on address is accepted until it's fixed: ";
+/**
+ * refusedWhole(label, value, want, secrets, hosts): want is { place: reason text }; secrets are strings from the value
+ * that must appear nowhere in the report; hosts are names from the value that must never be looked up.
+ */
+function refusedWhole(label, value, want, secrets, hosts = []) {
   const looked = [];
   const recorder = new Proxy({}, { get: (_target, host) => { looked.push(String(host)); return { ok: true, address: "10.0.0.9" }; } });
   checks = getMindStoneDoctorReport({ env: { ...process.env, MINDSTONE_STACK_MCP_URLS: value }, stackAddressResults: recorder }).checks;
   const stack = checks.filter((c) => c.id.startsWith("stackMcp."));
-  const wantIds = ["stackMcp.entry.1", "stackMcp.entry.2"];
-  if (JSON.stringify(stack.map((c) => c.id)) !== JSON.stringify(wantIds)) bad.push(`${value}: an accepted or resolved piece: ` + JSON.stringify(stack.map((c) => c.id)));
-  stack.forEach((c, i) => { if (i >= pieces.length || c.detail !== notShown(pieces[i]) || !c.title.includes("credentials in the address aren't allowed; use the add-on's bearer secret")) bad.push(`${value}: piece ${i + 1}: ` + JSON.stringify(c)); });
-  if (/admin|34-pass|tok3n|rest/i.test(JSON.stringify(stack))) bad.push(`${value}: part of the credential is in the doctor's report`);
-  if (looked.some((host) => /admin|tok3n/i.test(host))) bad.push(`${value}: the doctor looked up a piece of the credential: ` + JSON.stringify(looked));
+  const wantIds = ["stackMcp.list", ...Object.keys(want).map((place) => `stackMcp.entry.${place}`)];
+  if (JSON.stringify(stack.map((c) => c.id)) !== JSON.stringify(wantIds)) bad.push(`${label}: an accepted, checked or missing entry: ` + JSON.stringify(stack.map((c) => c.id)));
+  const list = find("stackMcp.list");
+  const wantTitle = REFUSED + Object.entries(want).map(([place, why]) => `entry ${place} (${why})`).join("; ");
+  if (list?.severity !== "fail" || list.title !== wantTitle || list.detail !== NOT_SHOWN) bad.push(`${label}: the list's fail: ` + JSON.stringify(list) + " wanted " + wantTitle);
+  for (const [place, why] of Object.entries(want)) {
+    const c = find(`stackMcp.entry.${place}`);
+    if (c?.severity !== "warn" || c.title !== `MINDSTONE_STACK_MCP_URLS entry ${place}: ${why}` || c.detail !== NOT_SHOWN) bad.push(`${label}: entry ${place}: ` + JSON.stringify(c));
+  }
+  const all = JSON.stringify(checks);
+  for (const secret of secrets) if (all.includes(secret)) bad.push(`${label}: "${secret}" is in the doctor's report`);
+  for (const host of hosts) if (looked.some((name) => name.toLowerCase() === host.toLowerCase())) bad.push(`${label}: the doctor looked up ${host}: ` + JSON.stringify(looked));
   const listHosts = stackAddressDoctorHosts({ env: { MINDSTONE_STACK_MCP_URLS: value } }).filter((h) => h.label.startsWith("stack MCP service"));
-  if (listHosts.length) bad.push(`${value}: the gateway's doctor would resolve ` + JSON.stringify(listHosts));
+  if (listHosts.length) bad.push(`${label}: the gateway's doctor would resolve ` + JSON.stringify(listHosts));
+  if (mcpStackAddresses({ MINDSTONE_STACK_MCP_URLS: value }).length) bad.push(`${label}: an address is accepted`);
 }
+const CRED = "credentials in the address aren't allowed; use the add-on's bearer secret";
+const ABS = "it is not an absolute URL";
+refusedWhole("good and bad entries", "http://localhost:9001/mcp, http://localhost:9002/other,http://mindstone-nothing-404:8080/mcp,, http://u:SECRET-PASS-77@my-addon:8080/mcp ,http://10.0.0.5:8080/mcp,http://*:1/x,user:SECRET-PASS-78@my-addon:8080/mcp,http://u:SECRET/PASS-79@my-addon/mcp",
+  { 4: "it is empty", 5: CRED, 6: "its host is an IP address, not a stack service name", 7: "it has a wildcard: each entry is one exact address", 8: CRED, 9: ABS }, ["SECRET", "my-addon", "10.0.0.5", "localhost:9001", "mindstone-nothing-404"], ["localhost", "mindstone-nothing-404", "my-addon"]);
+// A password with a comma in it, cut in two by the list's split, in every spelling the URL parser reads as userinfo
+// (#414 review L1 and the closing pass): no piece is accepted, shown or looked up.
+refusedWhole("a password split by a comma", "http://admin:hunter2,more@my-addon:8080/mcp", { 1: ABS, 2: CRED }, ["hunter2", "more@", "admin:"], ["admin", "my-addon"]);
+for (const [label, value, want] of [
+  ["// with a digits-first password", "http://admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
+  ["// with a token as the user", "http://ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp", { 2: CRED }],
+  ["http: with no slash", "http:admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
+  ["http:/ with one slash", "http:/admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
+  ["http: and backslashes", "http:\\\\admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
+  ["http:/ and a tab", "http:/\t/admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
+  ["backslashes with a token as the user", "http:\\\\ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp", { 2: CRED }],
+  ["http: with a comma in the user", "http:svc-user,x:pw@my-addon/mcp", { 2: CRED }],
+]) {
+  refusedWhole(label, value, want, ["admin:", "//admin", "34-pass", "Tok3n", "tok3n", "rest@", "svc-user", "x:pw", "my-addon"], ["admin", "ghp_tok3nprefixabc", "svc-user", "my-addon"]);
+}
+// A malformed entry with no credentials refuses the whole list too (the new behaviour, pinned here).
+refusedWhole("one malformed entry beside a good one", "http://my-addon:8080/mcp,http://10.0.0.5/z", { 2: "its host is an IP address, not a stack service name" }, ["my-addon", "10.0.0.5"], ["my-addon", "10.0.0.5"]);
 // An "@" in a path is allowed (an aggregator mounts servers at paths like that), and a list of two plain entries is unaffected.
 checks = run({ MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/@scope/mcp" });
 if (find("stackMcp.entries")?.detail !== "http://my-addon:8080/@scope/mcp" || checks.some((c) => c.id.startsWith("stackMcp.entry."))) bad.push("an @ in a path: " + JSON.stringify(checks.filter((c) => c.id.startsWith("stackMcp."))));
 checks = run({ MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/mcp,http://other-addon:9000/mcp" });
 if (find("stackMcp.entries")?.detail !== "http://my-addon:8080/mcp, http://other-addon:9000/mcp" || checks.some((c) => c.id.startsWith("stackMcp.entry."))) bad.push("two plain entries: " + JSON.stringify(checks.filter((c) => c.id.startsWith("stackMcp."))));
-// A long dropped entry is never shown either.
-checks = run({ MINDSTONE_STACK_MCP_URLS: "ftp://" + "y".repeat(300) });
-if (find("stackMcp.entry.1")?.detail !== notShown("ftp://" + "y".repeat(300))) bad.push("a long dropped entry: " + JSON.stringify(find("stackMcp.entry.1")));
+// A long bad entry: nothing of it either.
+refusedWhole("a long bad entry", "ftp://" + "y".repeat(300), { 1: "it is not plain http" }, ["yyyy"]);
 // Without the variable: none of these lines.
 checks = run({});
 if (checks.some((c) => c.id.startsWith("stackMcp."))) bad.push("stackMcp lines without the variable: " + checks.filter((c) => c.id.startsWith("stackMcp.")).map((c) => c.id).join(", "));
 // The gateway's own doctor endpoint gets the list's hosts (it passes their results; no child process).
-const hosts = stackAddressDoctorHosts({ env: { MINDSTONE_SANDBOX_URL: "http://127.0.0.1:8080", MINDSTONE_DECKS_MCP_URL: "http://decks:8080/mcp", MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/mcp,http://my-addon:9000/x,http://other-addon:1/y,http://10.0.0.5/z" } });
+const hosts = stackAddressDoctorHosts({ env: { MINDSTONE_SANDBOX_URL: "http://127.0.0.1:8080", MINDSTONE_DECKS_MCP_URL: "http://decks:8080/mcp", MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/mcp,http://my-addon:9000/x,http://other-addon:1/y" } });
 if (JSON.stringify(hosts) !== JSON.stringify([{ host: "127.0.0.1", label: "sandbox" }, { host: "decks", label: "deck service" }, { host: "my-addon", label: "stack MCP service my-addon" }, { host: "other-addon", label: "stack MCP service other-addon" }])) bad.push("doctor hosts: " + JSON.stringify(hosts));
+// A refused list adds no host; the deck service's stays.
+const refusedHosts = stackAddressDoctorHosts({ env: { MINDSTONE_DECKS_MCP_URL: "http://decks:8080/mcp", MINDSTONE_STACK_MCP_URLS: "http://my-addon:8080/mcp,http://10.0.0.5/z" } });
+if (refusedHosts.some((h) => h.label.startsWith("stack MCP service")) || !refusedHosts.some((h) => h.host === "decks" && h.label === "deck service")) bad.push("doctor hosts with a refused list: " + JSON.stringify(refusedHosts));
 // A result the caller passes is used for a listed host.
 checks = getMindStoneDoctorReport({ env: { ...process.env, MINDSTONE_STACK_MCP_URLS: "http://given-addon:8080/mcp" }, stackAddressResults: { "given-addon": { ok: false, off: true, message: "x" } } }).checks;
 if (find("stackMcp.address.given-addon")?.severity !== "fail") bad.push("a given off-network result is not used: " + JSON.stringify(find("stackMcp.address.given-addon")));
@@ -390,9 +424,10 @@ for section in ("gateway", "mcp"):
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
-# --- GET /admin/doctor, as every Console admin sees it, with a password that has a comma in it: the list's split
-# cuts it in two, both halves are dropped and warned about, and no part of the password is in the answer
-# (#414 review L1). The doctor reports the stack lines on a pi-session gateway, so this run uses one.
+# --- GET /admin/doctor, as every Console admin sees it, and the startup log, with a list whose passwords have commas
+# in them, in three spellings: the whole list is refused (#414 review, the PM's ruling), the bad entries named by place
+# and reason only, nothing accepted (not even the good first entry), checked or looked up, and no part of a password
+# in the answer or the log. The doctor reports the stack lines on a pi-session gateway, so this run uses one.
 python3 - <<'PY'
 import json, os, pathlib
 p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
@@ -400,22 +435,29 @@ c = json.loads(p.read_text())
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "openai/gpt-5.1", "pi": {"agentDir": os.environ["MINDSTONE_AGENT_RUNTIME_DIR"] + "/pi-agent"}}
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
-MINDSTONE_STACK_MCP_URLS="${ADDON_A},http://admin:hunter2,more@my-addon:8080/mcp,http://admin:12,34-pass@my-addon:8080/mcp,http://ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp" SMOKE_SKIP_BUILD=1 start_gateway
+MINDSTONE_STACK_MCP_URLS="${ADDON_A},http://admin:hunter2,more@my-addon:8080/mcp,http:/admin:12,34-pass@my-addon:8080/mcp,http:\\\\ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp" SMOKE_SKIP_BUILD=1 start_gateway
 code="$(curl -s -o "${BODY}" -w '%{http_code}' "${ADMIN[@]}" "${BASE}/admin/doctor")"
 expect "${code}" 200 "GET /admin/doctor"
 node -e '
 const body = require("fs").readFileSync(process.argv[1], "utf8");
 const checks = JSON.parse(body).report?.checks ?? [];
 const stack = checks.filter((c) => String(c.id).startsWith("stackMcp."));
-// Each dropped piece, exactly as the doctor words it: its place, the reason and its length, nothing else.
-const pieces = ["http://admin:hunter2", "more@my-addon:8080/mcp", "http://admin:12", "34-pass@my-addon:8080/mcp", "http://ghp_Tok3nPrefixAbc", "rest@my-addon:8080/mcp"];
-const notShown = (entry) => `entry not shown (${entry.length} characters): a dropped entry is never printed, since the list\u0027s commas can split a credential across entries`;
-const dropped = stack.filter((c) => c.id.startsWith("stackMcp.entry."));
-const ok = dropped.length === 6 && dropped.every((c, i) => c.id === `stackMcp.entry.${i + 2}` && c.severity === "warn" && c.detail === notShown(pieces[i]) && c.title.includes("credentials in the address aren\u0027t allowed; use the add-on\u0027s bearer secret"));
-if (!ok) { console.error("the cut pieces are not each dropped and worded exactly: " + JSON.stringify(stack)); process.exit(1); }
-if (stack.some((c) => c.id.startsWith("stackMcp.address.") && c.id !== "stackMcp.address.localhost") || /hunter|more@|admin|34-pass|:12\b|tok3n|rest@/i.test(JSON.stringify(stack)) || /hunter2|more@|34-pass|tok3n|rest@my-addon/i.test(body)) { console.error("part of a credential is in GET /admin/doctor: " + JSON.stringify(stack)); process.exit(1); }
-' "${BODY}" || fail "GET /admin/doctor with a password split by a comma"
-echo "GET /admin/doctor: a password split by the list's comma is not shown"
+const CRED = "credentials in the address aren\u0027t allowed; use the add-on\u0027s bearer secret";
+const want = [[2, "it is not an absolute URL"], [3, CRED], [5, CRED], [7, CRED]];
+const NOT_SHOWN = "nothing from the list is printed: its commas can cut a credential into pieces, and any of them may be part of a secret";
+const title = "MINDSTONE_STACK_MCP_URLS is refused, so no add-on address is accepted until it\u0027s fixed: " + want.map(([i, why]) => `entry ${i} (${why})`).join("; ");
+const ids = ["stackMcp.list", ...want.map(([i]) => `stackMcp.entry.${i}`)];
+const list = stack.find((c) => c.id === "stackMcp.list");
+const ok = JSON.stringify(stack.map((c) => c.id)) === JSON.stringify(ids) && list?.severity === "fail" && list.title === title && list.detail === NOT_SHOWN
+  && want.every(([i, why]) => { const c = stack.find((x) => x.id === `stackMcp.entry.${i}`); return c?.severity === "warn" && c.title === `MINDSTONE_STACK_MCP_URLS entry ${i}: ${why}` && c.detail === NOT_SHOWN; });
+if (!ok) { console.error("the refused list is not reported exactly: " + JSON.stringify(stack)); process.exit(1); }
+if (/hunter2|more@|34-pass|Tok3n|tok3n|rest@|admin:|my-addon/.test(JSON.stringify(stack)) || /hunter2|more@|34-pass|Tok3n|tok3n|rest@my-addon|admin:12/.test(body)) { console.error("part of the list is in GET /admin/doctor: " + JSON.stringify(stack)); process.exit(1); }
+' "${BODY}" || fail "GET /admin/doctor with a refused list"
+grep -qF "[mindstone] ERROR: MINDSTONE_STACK_MCP_URLS is refused, so no add-on address is accepted until it's fixed: entry 2 (it is not an absolute URL); entry 3 (credentials" "${TEMP_RUNTIME}/gateway.log" || { tail -20 "${TEMP_RUNTIME}/gateway.log"; fail "the startup log doesn't say the list is refused, by place and reason"; }
+if grep -qE 'hunter2|more@|34-pass|Tok3n|tok3n|rest@my-addon|admin:12' "${TEMP_RUNTIME}/gateway.log"; then fail "part of the list is in the gateway's log"; fi
+# The good first entry is refused with the rest: a server at that address can't be added.
+expect "$(post /admin/mcp/servers/alpha '{"url":"'"${ADDON_A}"'"}')" 400 "adding the first entry's add-on while the list is refused"
+echo "GET /admin/doctor and the startup log: a refused list is named by place and reason, nothing of it shown"
 stop_gateway
 python3 - <<'PY'
 import json, os, pathlib
@@ -426,7 +468,8 @@ p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 
 # --- Through the gateway with the variable set by its environment.
-export MINDSTONE_STACK_MCP_URLS=" ${ADDON_A}, ,${ADDON_B},${REDIRECT},http://*:1/x"
+# A clean list (spaces around entries are trimmed): one bad entry would refuse it all (checked above).
+export MINDSTONE_STACK_MCP_URLS=" ${ADDON_A} , ${ADDON_B},${REDIRECT}"
 export MINDSTONE_DECKS_MCP_URL="${DECK}"
 SMOKE_SKIP_BUILD=1 start_gateway
 expect "$(post /admin/mcp/servers/alpha '{"url":"'"${ADDON_A}"'"}')" 200 "adding the first add-on"
