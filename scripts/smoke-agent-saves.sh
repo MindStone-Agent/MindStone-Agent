@@ -237,6 +237,13 @@ for (const text of [
   "Alarm code 4471.",
   "Passcode 123456.",
   "Pwd s3cret!",
+  // The same labels in a sentence of four words or more, which the short-code shape (below) doesn't look at, so only
+  // the label check refuses them.
+  "My gym pw hunter2 please.",
+  "The new code 7731 works fine.",
+  "The house alarm 9911 again tonight.",
+  "Use pass s3cret9 for now.",
+  "My bank pin 48 21 please.",
   // Digits typed in groups after a label (#408 security review H1: refused on main, and again here).
   "My SSN 123 45 6789.",
   "SSN 123 45 6789.",
@@ -264,6 +271,7 @@ for (const text of [
 }
 // The shape check, by itself: a short quote with a 4+ digit run or a 6+ character letters-and-digits token is a code.
 for (const text of ["Gate 4417.", "OTP 482193.", "Locker 22-91.", "Wifi BlueFox77."]) if (agentQuoteSecret(text) !== "short_code" && agentQuoteSecret(text) !== "labelled_secret") bad.push(`U2 a short code not refused by shape: ${text} (${agentQuoteSecret(text)})`);
+for (const text of ["My gym pw hunter2 please.", "The new code 7731 works fine.", "The house alarm 9911 again tonight.", "Use pass s3cret9 for now.", "My bank pin 48 21 please."]) if (agentQuoteSecret(text) !== "labelled_secret") bad.push(`U2 a labelled secret in a longer sentence not refused by its label: ${text} (${agentQuoteSecret(text)})`);
 for (const text of ["Gate 4417.", "OTP 482193.", "Wifi BlueFox77."]) if (agentQuoteSecret(text) !== "short_code") bad.push(`U2 the shape check did not name it: ${text} (${agentQuoteSecret(text)})`);
 for (const text of ["Call me Ana.", "Llámame Ana.", "I am 34.", "Call me R2D2.", "I have 3 cats.", "Born in May.", "Room 101 please."]) if (agentQuoteSecret(text)) bad.push(`U2 a short plain sentence seen as a code (${agentQuoteSecret(text)}): ${text}`);
 // Four words or more is not checked by shape: a fact with a number stays saveable.
