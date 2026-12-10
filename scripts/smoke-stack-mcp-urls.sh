@@ -307,6 +307,8 @@ for (const [label, value, want] of [
   ["an empty userinfo after the cut, // in the path", "http://admin:12,http:@my-addon//mcp", { 2: CRED }],
   // Middle pieces the parser reads as "http:<name>" are refused too: an entry is written "http://" and the host.
   ["middle pieces as http:<name>", "http://admin:443,http:s3cr3t-tok3n,HTTP:\t@my-addon/a//b", { 2: LIT, 3: CRED }],
+  // A tab or line break after "http://" is dropped by the parser, so "http://<tab>/name" is three slashes.
+  ["a tab after http:// and a third slash", "http://\t/my-addon/mcp", { 1: LIT }],
   ["a token as a middle piece", "http://admin:443,http:s3cr3t-tok3n,more@my-addon:8080/mcp", { 2: LIT, 3: CRED }],
 ]) {
   refusedWhole(label, value, want, ["admin:", "//admin", "34-pass", "Tok3n", "tok3n", "rest@", "svc-user", "x:pw", "my-addon", "s3cr3t"], ["admin", "ghp_tok3nprefixabc", "svc-user", "my-addon", "s3cr3t-tok3n"]);

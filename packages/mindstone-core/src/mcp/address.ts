@@ -77,15 +77,16 @@ export function mcpStackUrl(env: NodeJS.ProcessEnv = process.env): URL | undefin
  * Two rules make sure a cut piece is always a bad entry (#414 review, closing pass):
  * 1. Every entry must start with "http://" exactly (any letter case in the scheme, exactly two slashes, then the
  *    host). Credentials sit between the "//" and the "@" that ends them, and the URL parser ends an authority at the
- *    first "/" or "", so no "/" can fall inside them: a piece that a comma cut from inside a credential can't start
+ *    first "/" or "\", so no "/" can fall inside them: a piece that a comma cut from inside a credential can't start
  *    with "http://". It fails this rule, and so does a spelling the parser accepts without "//" ("http:name",
  *    "http:/name", "http:\name", a tab between the slashes).
  * 2. The authority, read right after that "http://" (or, for an entry that fails rule 1, after any scheme and the
- *    slashes, backslashes, tabs and line breaks the parser skips) up to the first "/" or "", may hold no "@", even
+ *    slashes, backslashes, tabs and line breaks the parser skips) up to the first "/" or "\", may hold no "@", even
  *    with nothing before it (the parser drops an empty userinfo, but after a comma cut that "@" ended a credential).
  *    This one names the reason; rule 1 alone already refuses every cut piece.
- * Residual: a password with a raw "/" in it isn't read as a credential by the parser at all (its authority ends at
- * the "/"), so the list is refused only as malformed. Never put credentials in the address.
+ * Residual: a credential with a raw "/" in it isn't read as one by the parser at all (its authority ends at the "/"):
+ * the entry is refused only when what comes before the "/" isn't a valid host and port, and is otherwise accepted as a
+ * different address ("http://admin:12/cd@my-addon/mcp" is port 12 on "admin"). Never put credentials in the address.
  */
 export function mcpStackUrlList(env: NodeJS.ProcessEnv = process.env): { addresses: McpStackAddress[]; problems: McpStackAddressProblem[] } {
   const value = env[MCP_STACK_URLS_ENV];
@@ -105,7 +106,7 @@ export function mcpStackUrlList(env: NodeJS.ProcessEnv = process.env): { address
     const url = stackUrlOrReason(entry);
     if (typeof url === "string") return problem(url);
     // Rule 1 (above): exactly "http://", then the host.
-    if (!literal || /^[/\\]/.test(afterScheme)) return problem(NOT_LITERAL_REASON);
+    if (!literal || /^[\x09\x0a\x0d]*[/\\]/.test(afterScheme)) return problem(NOT_LITERAL_REASON);
     if (isIP(url.hostname.replace(/^\[|\]$/g, "")) || url.hostname.startsWith("[")) return problem("its host is an IP address, not a stack service name");
     if (!SINGLE_LABEL_HOST.test(url.hostname)) return problem("its host is not a single-label stack service name (no dots)");
     if (!addresses.some((known) => known.url.href === url.href)) addresses.push({ url, label: `stack MCP service ${url.hostname}` });
