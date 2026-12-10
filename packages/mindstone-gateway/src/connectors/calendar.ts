@@ -10,6 +10,7 @@ import {
   type MindStoneConnector,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
+import { connectorEndpoint } from "./endpoints.js";
 
 /**
  * Calendar connector MVP (issue #22), Google Calendar first behind a
@@ -33,8 +34,6 @@ import {
  * smokes drive the exact live path against a local stub.
  */
 
-const DEFAULT_API_BASE = "https://www.googleapis.com";
-const DEFAULT_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DEFAULT_UPCOMING_DAYS = 7;
 
 // ---------------------------------------------------------------------------
@@ -231,8 +230,10 @@ function resolveExtraCredential(ctx: ConnectorContext, envKey: string, fileKey: 
 
 export function calendarProviderFromContext(ctx: ConnectorContext): GoogleCalendarProvider {
   if (!ctx.credential) throw new Error("calendar refresh token is not resolved (configure tokenEnv or tokenFile)");
-  const apiBaseUrl = (typeof ctx.channelConfig.apiBaseUrl === "string" && ctx.channelConfig.apiBaseUrl.trim() ? ctx.channelConfig.apiBaseUrl.trim() : DEFAULT_API_BASE).replace(/\/+$/, "");
-  const tokenUrl = typeof ctx.channelConfig.tokenUrl === "string" && ctx.channelConfig.tokenUrl.trim() ? ctx.channelConfig.tokenUrl.trim() : DEFAULT_TOKEN_URL;
+  // The access token goes to apiBaseUrl and the client secret and refresh token to tokenUrl, so each may only be
+  // Google's own (connectors/endpoints.ts).
+  const apiBaseUrl = connectorEndpoint("calendar", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "calendar").replace(/\/+$/, "");
+  const tokenUrl = connectorEndpoint("calendar", "tokenUrl", ctx.channelConfig.tokenUrl, "calendar");
   const calendarId = typeof ctx.channelConfig.calendarId === "string" && ctx.channelConfig.calendarId.trim() ? ctx.channelConfig.calendarId.trim() : "primary";
   return new GoogleCalendarProvider({
     apiBaseUrl,
