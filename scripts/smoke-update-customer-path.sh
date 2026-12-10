@@ -159,6 +159,7 @@ printf '#!/usr/bin/env bash\necho "systemctl $*" >>"%s/jobs.log"\n' "${T}" >"${B
 printf '#!/usr/bin/env bash\necho "loginctl $*" >>"%s/jobs.log"\ncase " $* " in *" show-user "*) echo no ;; *" enable-linger "*) exit 1 ;; esac\n' "${T}" >"${BIN}/loginctl"
 chmod +x "${BIN}"/*
 export PATH="${BIN}:${PATH}" HOME="${T}/home"
+unset XDG_CONFIG_HOME  # per-user records go under the scratch HOME
 
 # The documented command: the installer fetched at the release's own tag and piped to bash.
 install_release() { # install_release DIR PROJECT TAG [FLAG...]  (default flag: --with-updater; "-" for none)

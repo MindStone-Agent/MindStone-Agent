@@ -454,6 +454,8 @@ updater_prereq_reason() {
 # run turned lingering on), "declined" (an earlier run turned it on and it has been turned off since: left
 # off), or "off" (it couldn't without a password). ~/.config/mindstone/linger-set records that a run did.
 UPDATER_LINGER=""
+# Whether this run unloaded a loaded launchd job to load it again (#453 review 3).
+UPDATER_BOOTED_OUT=""
 ensure_linger() {
   local user linger_marker; user="$(id -un)"
   # Lingering is per user, so the record is too, not per install folder.
@@ -496,7 +498,7 @@ CONF
       label="com.mindstone.${name}"
       plist="${agents}/${label}.plist"
       mkdir -p "${agents}"
-      cat > "${plist}" <<PLIST
+      cat > "${plist}.new" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -518,6 +520,15 @@ CONF
 </dict>
 </plist>
 PLIST
+      # A job that is loaded with this same plist is left alone (#453 review 3): unloading it to load it again
+      # can fail from a session without the user's GUI login (SSH), and leave it unloaded until they log in.
+      if [[ -f "${plist}" ]] && cmp -s "${plist}" "${plist}.new" && launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1; then
+        rm -f "${plist}.new"
+        log "Host updater: launchd agent ${label}, already loaded."
+        return 0
+      fi
+      mv -f "${plist}.new" "${plist}"
+      ! launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1 || UPDATER_BOOTED_OUT=1
       launchctl bootout "gui/$(id -u)/${label}" >/dev/null 2>&1 || true
       launchctl bootstrap "gui/$(id -u)" "${plist}" || { agent_failed "launchd did not load the updater (${plist})."; return 1; }
       log "Host updater: launchd agent ${label} (every minute)."
@@ -1096,36 +1107,6 @@ MSG
   fi
 
 
-  # The updater's job (#322), after the stack is up, so a failure here never leaves an install half done.
-  # When the updater itself runs this installer, its job is left as it is: re-loading it would stop the
-  # update. Only an explicit --with-updater on this run fails when launchd or systemd won't load it. Otherwise
-  # an updater that was on is left as it was (a session without the user's GUI or systemd, such as SSH, su or
-  # cron), and one that wasn't is unavailable, its files taken out and the gateway told.
-  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
-    log "Run by the host updater: its job is left as it is."
-  elif [[ -n "${updater_left}" ]]; then
-    warn "The host updater couldn't be checked from here (${updater_skip}): it's left as it was."
-  elif [[ "${updater_mode}" == "on" ]]; then
-    if [[ -n "${updater_flag}" ]]; then
-      install_updater_agent
-    elif ! install_updater_agent soft; then
-      updater_upgraded=""
-      if [[ "${previous_updater}" == "on" ]]; then
-        updater_left=1
-        updater_skip="launchd or systemd didn't load it from this session"
-      else
-        remove_updater_agent >/dev/null 2>&1 || true
-        updater_mode="unavailable"
-        updater_skip="launchd or systemd didn't load it (see the warning above)"
-        env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
-        # The gateway read "on" when the stack started: it's recreated with what is in effect.
-        dc up -d --no-deps gateway >/dev/null 2>&1 || warn "The gateway couldn't be restarted to learn the updater isn't installed; the next run tells it."
-      fi
-    fi
-  else
-    remove_updater_agent
-  fi
-
   # -------------------------------------------------------------------------
   # The Console's admin account
   local password_file="${INSTALL_DIR}/admin-password" admin_status="${admin_mode}" output existing_role="" other_accounts=0 role=""
@@ -1173,6 +1154,41 @@ MSG
     fi
   fi
   admin_password=""
+
+  # The updater's job (#322), after the stack is up and the admin account is set: an explicit --with-updater
+  # that fails here (the only failure that stops the run) leaves a working stack with its admin.
+  # When the updater itself runs this installer, its job is left as it is: re-loading it would stop the
+  # update. Only an explicit --with-updater on this run fails when launchd or systemd won't load it. Otherwise
+  # an updater that was on is left as it was (a session without the user's GUI or systemd, such as SSH, su or
+  # cron), and one that wasn't is unavailable, its files taken out and the gateway told.
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
+    log "Run by the host updater: its job is left as it is."
+  elif [[ -n "${updater_left}" ]]; then
+    warn "The host updater couldn't be checked from here (${updater_skip}): it's left as it was."
+  elif [[ "${updater_mode}" == "on" ]]; then
+    if [[ -n "${updater_flag}" ]]; then
+      install_updater_agent
+    elif ! install_updater_agent soft; then
+      updater_upgraded=""
+      if [[ "${previous_updater}" == "on" ]]; then
+        updater_left=1
+        if [[ -n "${UPDATER_BOOTED_OUT}" ]]; then
+          updater_skip="launchd unloaded it to load the new one and couldn't load it again from this session; it loads again at $(id -un)'s next login"
+        else
+          updater_skip="launchd or systemd didn't load it from this session"
+        fi
+      else
+        remove_updater_agent >/dev/null 2>&1 || true
+        updater_mode="unavailable"
+        updater_skip="launchd or systemd didn't load it (see the warning above)"
+        env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
+        # The gateway read "on" when the stack started: it's recreated with what is in effect.
+        dc up -d --no-deps gateway >/dev/null 2>&1 || warn "The gateway couldn't be restarted to learn the updater isn't installed; the next run tells it."
+      fi
+    fi
+  else
+    remove_updater_agent
+  fi
 
   # -------------------------------------------------------------------------
   # Done
@@ -1259,6 +1275,11 @@ MSG
     cat <<MSG
   Updates:    MindStone settings shows when a newer release is out, and how to install it
               here. The host updater doesn't update an install built from local checkouts.
+MSG
+  elif [[ -n "${updater_left}" && -n "${UPDATER_BOOTED_OUT}" ]]; then
+    cat <<MSG
+  Updates:    the host updater is on, but ${updater_skip}. To load it now, run the installer
+              again from $(id -un)'s own login session.
 MSG
   elif [[ -n "${updater_left}" ]]; then
     cat <<MSG

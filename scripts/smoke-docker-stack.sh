@@ -198,9 +198,20 @@ REAL_GIT="$(command -v git)"
 # The host updater is on by default (#453): every installer run here gets a scratch HOME, so a launchd agent
 # or systemd unit is written there, and launchctl, systemctl and loginctl only record what they're asked.
 # loginctl answers Linger from ${LINGER_STATE} ("no" unless enable-linger has been allowed, LINGER_ALLOW=1).
-export HOME="${TMP_DIR}/home/run" JOBS_LOG="${TMP_DIR}/jobs.log" LINGER_STATE="${TMP_DIR}/linger"
+export HOME="${TMP_DIR}/home/run" JOBS_LOG="${TMP_DIR}/jobs.log" LINGER_STATE="${TMP_DIR}/linger" LAUNCHD_LOADED="${TMP_DIR}/launchd-loaded"
+unset XDG_CONFIG_HOME  # the installer's per-user records go under the scratch HOME, never the real config folder
 mkdir -p "${HOME}"
-printf '#!/usr/bin/env bash\necho "launchctl $*" >>"${JOBS_LOG}"\n[[ "$1" != bootstrap || "${LAUNCHCTL_FAIL:-0}" != 1 ]]\n' >"${STUB}/launchctl"
+cat >"${STUB}/launchctl" <<'SH'
+#!/usr/bin/env bash
+# What launchd has loaded is kept in ${LAUNCHD_LOADED}, one label per line (#453 review 3).
+echo "launchctl $*" >>"${JOBS_LOG}"
+touch "${LAUNCHD_LOADED}"
+case "$1" in
+  bootstrap) [[ "${LAUNCHCTL_FAIL:-0}" != 1 ]] || exit 1; basename "$3" .plist >>"${LAUNCHD_LOADED}" ;;
+  bootout) l="${2##*/}"; grep -qx "${l}" "${LAUNCHD_LOADED}" || exit 3; grep -vx "${l}" "${LAUNCHD_LOADED}" >"${LAUNCHD_LOADED}.t"; mv "${LAUNCHD_LOADED}.t" "${LAUNCHD_LOADED}" ;;
+  print) grep -qx "${2##*/}" "${LAUNCHD_LOADED}" ;;
+esac
+SH
 printf '#!/usr/bin/env bash\necho "systemctl $*" >>"${JOBS_LOG}"\n[[ "${SYSTEMD_USER:-1}" == 1 ]] || exit 1\n' >"${STUB}/systemctl"
 cat >"${STUB}/loginctl" <<'SH'
 #!/usr/bin/env bash
@@ -331,6 +342,13 @@ fresh_install() { PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE
 fresh_install --console-ref 0123456789abcdef0123456789abcdef01234567 >/dev/null 2>&1 || true
 fresh_out="$(fresh_install 2>&1)"
 check "a run after a first install that stopped early doesn't claim an upgrade (#453 review 2)" '[[ -s "${FRESH}/.env" && "${fresh_out}" != *"Upgrading turned on"* ]]'
+# An explicit --with-updater that launchd won't load stops the run, but only after the stack is up and the admin
+# account is set (#453 review 3): a re-run without the flag has nothing left to do.
+EXPL="${TMP_DIR}/explicit-fail"
+expl_rc=0
+PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj LAUNCHCTL_FAIL=1 \
+  bash ./install-stack.sh --dir "${EXPL}" --with-updater --admin-email explicit-fail@example.com </dev/null >/dev/null 2>&1 || expl_rc=$?
+check "an explicit --with-updater that won't load fails, after the stack started and the admin was set (#453 review 3)" '[[ "${expl_rc}" != 0 && -e "${TMP_DIR}/started-explproj" && -f "${EXPL}/.admin-created" ]]'
 # --- #453: the host updater is on by default. MINDSTONE_UPDATER_CHOSEN is the choice (on/off), MINDSTONE_UPDATER
 # what is in effect (on/off/unavailable). Never chose: on; an old off or no key, upgraded: on, and the summary says so.
 default_out="$(run_installer "${INSTALL}" 2>&1)"
@@ -371,14 +389,27 @@ sed -i.bak -e "s/^MINDSTONE_UPDATER=.*/MINDSTONE_UPDATER=off/" -e "/^MINDSTONE_U
 unavailable_out="$(UNAME_S=Linux SYSTEMD_USER=0 run_installer "${INSTALL}" 2>&1)"
 check "an updater that wasn't on, where it can't run: unavailable, with the reason, no choice recorded (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == unavailable ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env" && [[ "${unavailable_out}" == *"the host updater isn'"'"'t installed: it needs a systemd user session (systemctl --user)"* ]]'
 # launchd won't load it (an install over SSH with no GUI session): unavailable, and its plist taken out.
+# A Mac where the updater was never loaded (the runs above switched the stub's system: clear what they left).
+rm -f "${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist"; : >"${LAUNCHD_LOADED}"
 launchd_out="$(LAUNCHCTL_FAIL=1 run_installer "${INSTALL}" 2>&1)"
 check "when launchd won't load it, the default is unavailable and leaves no plist behind (#453 review)" '[[ "$(value .env MINDSTONE_UPDATER)" == unavailable && ! -e "${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist" && "${launchd_out}" == *"launchd or systemd didn'"'"'t load it"* ]]'
 check "and the gateway is recreated, so it reports unavailable (#453 review)" 'grep -q "up -d --no-deps gateway" "${CALLS}"'
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "a later run on a machine that can run it turns it on (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == on ]]'
-# An updater that is on, and launchd won't load it from this session (SSH, su, cron): left as it was, plist kept.
+# A loaded job with the same plist is left alone: no unload, no load (#453 review 3).
+: >"${JOBS_LOG}"
+run_installer "${INSTALL}" >/dev/null 2>&1
+check "a loaded updater job with an unchanged plist isn't unloaded or loaded again (#453 review 3)" '! grep -qE "launchctl (bootout|bootstrap)" "${JOBS_LOG}"'
+# An updater that is on but not loaded, and launchd won't load it from this session (SSH, su, cron): left as it was.
+grep -vx com.mindstone.mindstone-updater-smoketest "${LAUNCHD_LOADED}" >"${LAUNCHD_LOADED}.t" || true; mv "${LAUNCHD_LOADED}.t" "${LAUNCHD_LOADED}"
 left_load_out="$(LAUNCHCTL_FAIL=1 run_installer "${INSTALL}" 2>&1)"
 check "an updater already on is left as it was when launchd won't load it from this session (#453 review 2)" '[[ "$(value .env MINDSTONE_UPDATER)" == on && -f "${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist" && "${left_load_out}" == *"left as it was: this run couldn'"'"'t check it (launchd or systemd didn'"'"'t load it from this session)"* ]]'
+run_installer "${INSTALL}" >/dev/null 2>&1
+# A loaded job whose plist changed is unloaded to load the new one; when that load fails, the summary says it
+# is unloaded until the user's next login, not that it was left as it was (#453 review 3).
+printf '<!-- older -->\n' >>"${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist"
+booted_out="$(LAUNCHCTL_FAIL=1 run_installer "${INSTALL}" 2>&1)"
+check "an updater unloaded to load a new plist, and not loaded again: the summary says when it loads (#453 review 3)" '[[ "$(value .env MINDSTONE_UPDATER)" == on && "${booted_out}" == *"the host updater is on, but launchd unloaded it to load the new one and couldn'"'"'t load it again from this session; it loads again at $(id -un)'"'"'s next login"* && "${booted_out}" != *"left as it was"* ]]'
 run_installer "${INSTALL}" >/dev/null 2>&1
 # Linux: lingering turned on when allowed, said so; turned off by the user later, never turned on again.
 : >"${JOBS_LOG}"; rm -f "${LINGER_STATE}"
