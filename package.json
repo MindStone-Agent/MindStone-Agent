@@ -157,7 +157,8 @@
     "smoke:calendar": "./scripts/smoke-calendar.sh",
     "smoke:update-check": "./scripts/smoke-update-check.sh",
     "smoke:updater": "./scripts/smoke-updater.sh",
-    "smoke:update-customer-path": "./scripts/smoke-update-customer-path.sh"
+    "smoke:update-customer-path": "./scripts/smoke-update-customer-path.sh",
+    "smoke:updater-db-backup": "./scripts/smoke-updater-db-backup.sh"
   },
   "engines": {
     "node": ">=22.19.0"
