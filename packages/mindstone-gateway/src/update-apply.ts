@@ -29,11 +29,11 @@ export type UpdaterView = {
   /** A request is waiting for the updater to pick it up. */
   pending: { version: string; requestedBy: string; at: string } | null;
   /**
-   * Whether the installer turned the host updater on or off (#453, MINDSTONE_UPDATER from the stack's .env),
-   * so the Updates card can tell "turned off" from "on but not checking in". Null on a stack the installer
-   * didn't make.
+   * What the installer left the host updater as (#453, MINDSTONE_UPDATER from the stack's .env): on, off (the
+   * Admin chose --without-updater), or unavailable (the machine can't run it), so the Updates card can tell
+   * them from "on but not checking in". Null on a stack the installer didn't make.
    */
-  mode: "on" | "off" | null;
+  mode: "on" | "off" | "unavailable" | null;
   /** Present, and false, only when the updater's heartbeat says this Linux user doesn't linger (#453). */
   linger?: false;
 };
@@ -79,12 +79,14 @@ export function readUpdaterView(dataDir: string, now: () => number = Date.now): 
     ? { version: pendingRaw.version, requestedBy: pendingRaw.requestedBy, at: pendingRaw.at }
     : null;
   const modeValue = process.env.MINDSTONE_UPDATER?.trim();
-  const mode = modeValue === "on" || modeValue === "off" ? modeValue : null;
+  const mode = modeValue === "on" || modeValue === "off" || modeValue === "unavailable" ? modeValue : null;
   if (!dir) return { installed: false, lastSeen: null, status: null, pending, mode };
   const heartbeat = readJsonFile(join(dir, "updater.json")) as { lastSeen?: unknown; linger?: unknown } | null;
   const lastSeen = typeof heartbeat?.lastSeen === "string" ? heartbeat.lastSeen.slice(0, 40) : null;
   const seenAt = lastSeen ? Date.parse(lastSeen) : NaN;
-  const installed = Number.isFinite(seenAt) && now() - seenAt < UPDATER_FRESH_MS && seenAt <= now() + 60_000;
+  // An updater turned off or unavailable isn't one, whatever its last heartbeat (#453): a heartbeat written
+  // before --without-updater stays fresh for a few minutes, and a request then would wait for nothing.
+  const installed = mode !== "off" && mode !== "unavailable" && Number.isFinite(seenAt) && now() - seenAt < UPDATER_FRESH_MS && seenAt <= now() + 60_000;
   return {
     installed,
     lastSeen,

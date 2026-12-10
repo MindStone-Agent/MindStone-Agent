@@ -451,12 +451,16 @@ updater_prereq_reason() {
 }
 
 # Whether this user's services keep running after they log out (Linux, #453): "already", "enabled" (this
-# run turned lingering on), or "off" (it couldn't without a password).
+# run turned lingering on), "declined" (an earlier run turned it on and it has been turned off since: left
+# off), or "off" (it couldn't without a password). MINDSTONE_LINGER_SET records that a run turned it on.
 UPDATER_LINGER=""
 ensure_linger() {
   local user; user="$(id -un)"
   if [[ "$(loginctl show-user "${user}" -p Linger --value 2>/dev/null)" == "yes" ]]; then UPDATER_LINGER=already
-  elif loginctl --no-ask-password enable-linger "${user}" >/dev/null 2>&1 && [[ "$(loginctl show-user "${user}" -p Linger --value 2>/dev/null)" == "yes" ]]; then UPDATER_LINGER=enabled
+  elif [[ "$(env_get "${ENV_FILE}" MINDSTONE_LINGER_SET)" == "1" ]]; then UPDATER_LINGER=declined
+  elif loginctl --no-ask-password enable-linger "${user}" >/dev/null 2>&1 && [[ "$(loginctl show-user "${user}" -p Linger --value 2>/dev/null)" == "yes" ]]; then
+    UPDATER_LINGER=enabled
+    env_set "${ENV_FILE}" MINDSTONE_LINGER_SET <<<"1"
   else UPDATER_LINGER=off
   fi
 }
@@ -465,7 +469,7 @@ ensure_linger() {
 # won't load it; an explicit --with-updater fails the run, as before.
 install_updater_agent() {
   local soft="${1:-}"
-  agent_failed() { if [[ -n "${soft}" ]]; then warn "$1"; return 1; else fail "$1"; fi; }
+  agent_failed() { if [[ -n "${soft}" ]]; then warn "$1"; remove_updater_agent >/dev/null 2>&1 || true; return 1; else fail "$1"; fi; }
   local script="${INSTALL_DIR}/updater/mindstone-updater.sh" name path_dirs docker_dir
   name="$(updater_name)"
   docker_dir="$(dirname "$(command -v docker)")"
@@ -554,6 +558,8 @@ UNIT
 remove_updater_agent() {
   local name label
   name="$(updater_name)"
+  # Its heartbeat goes with it (#453): the gateway then never sees a fresh one from an updater that's gone.
+  rm -f "${INSTALL_DIR}/data/update-status/updater.json" 2>/dev/null || true
   label="com.mindstone.${name}"
   case "$(uname -s)" in
     Darwin)
@@ -861,6 +867,9 @@ MSG
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
   [[ -f "${INSTALL_DIR}/${MARKER}" ]] || printf 'This folder is a MindStone stack install (install-stack.sh). Delete it only with the commands --uninstall prints.\n' >"${INSTALL_DIR}/${MARKER}"
+  # Whether this run upgrades an earlier install (#453: the summary says when an upgrade turns the updater on).
+  local existing_install=0
+  [[ ! -s "${ENV_FILE}" ]] || existing_install=1
   [[ -f "${ENV_FILE}" ]] || { (umask 077; : >"${ENV_FILE}"); }
   chmod 600 "${ENV_FILE}"
 
@@ -937,41 +946,59 @@ MSG
   mkdir -p "${INSTALL_DIR}/data/update-status"
   chmod 755 "${INSTALL_DIR}/data/update-status"
   # The host updater (#453): on by default, so an Admin can update from the Console. It acts only when an
-  # Admin presses Update there. --with-updater / --without-updater is a choice, remembered
-  # (MINDSTONE_UPDATER_CHOSEN=1). An install that never chose is on: one an installer from before #453 left
-  # at MINDSTONE_UPDATER=off with no choice recorded turns on now, and the summary says so. An install built
-  # from local checkouts stays off unless chosen: the updater doesn't update one. A machine that can't run
-  # it (no python3, no launchd or systemd user session) installs without it, says why, and records no
-  # choice, so a later run tries again; an explicit --with-updater fails there, as before.
-  local previous_updater updater_chosen="" updater_upgraded="" updater_skip=""
+  # Admin presses Update there. MINDSTONE_UPDATER_CHOSEN is the user's choice (on or off, from --with-updater
+  # or --without-updater; absent: never chose). MINDSTONE_UPDATER is what is in effect (on, off, or
+  # unavailable). Never chose: on, except an install built from local checkouts (the updater doesn't update
+  # one). An install whose old installer left it off, or never wrote it, never chose: an upgrade turns it on
+  # and the summary says so. A machine that can't run it (no python3, launchd or systemd user session): an
+  # explicit --with-updater fails; otherwise an updater already on is left exactly as it was (this run may
+  # come from a shell without the user's session), and one that wasn't on is "unavailable", with the reason.
+  local previous_updater updater_choice updater_desired updater_upgraded="" updater_skip="" updater_left=""
   previous_updater="$(env_get "${ENV_FILE}" MINDSTONE_UPDATER)"
-  if [[ -n "${updater_flag}" ]]; then
-    updater_chosen=1
-  elif [[ "$(env_get "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN)" == "1" ]]; then
-    updater_chosen=1
-    updater_mode="${previous_updater}"
+  updater_choice="$(env_get "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN)"
+  [[ "${updater_choice}" == "on" || "${updater_choice}" == "off" ]] || updater_choice=""
+  [[ -z "${updater_flag}" ]] || updater_choice="${updater_mode}"
+  if [[ -n "${updater_choice}" ]]; then
+    updater_desired="${updater_choice}"
   elif [[ "${local_source}" != "0" ]]; then
-    updater_mode="off"
+    updater_desired="off"
   else
-    updater_mode="on"
-    [[ "${previous_updater}" != "off" ]] || updater_upgraded=1
+    updater_desired="on"
   fi
-  [[ "${updater_mode}" == "on" ]] || updater_mode="off"
-  if [[ "${updater_mode}" == "on" ]]; then
+  updater_mode="${updater_desired}"
+  if [[ "${updater_desired}" == "on" ]]; then
     updater_skip="$(updater_prereq_reason)"
     if [[ -n "${updater_skip}" ]]; then
       [[ -z "${updater_flag}" ]] || fail "--with-updater: ${updater_skip}."
-      updater_mode="off"
-      updater_upgraded=""
+      if [[ "${previous_updater}" == "on" ]]; then updater_left=1; else updater_mode="unavailable"; fi
+    elif [[ -z "${updater_choice}" && "${existing_install}" == "1" && "${previous_updater}" != "on" ]]; then
+      updater_upgraded=1
     fi
   fi
   # Written before the stack starts, so the gateway reports it (compose passes MINDSTONE_UPDATER in).
   env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"${updater_mode}"
-  if [[ -n "${updater_chosen}" ]]; then env_set "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN <<<"1"; else env_unset "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN; fi
-  if [[ "${updater_mode}" == "on" ]]; then
+  if [[ -n "${updater_choice}" ]]; then env_set "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN <<<"${updater_choice}"; else env_unset "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN; fi
+  # The updater's job, also before the stack starts, so what the gateway is told matches the machine. When
+  # the updater itself runs this installer, its job is left as it is: re-loading it would stop the update.
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
+    log "Run by the host updater: its job is left as it is."
+  elif [[ -n "${updater_left}" ]]; then
+    warn "The host updater couldn't be checked from here (${updater_skip}): it's left as it was."
+  elif [[ "${updater_mode}" == "on" ]]; then
     mkdir -p "${INSTALL_DIR}/updater"
     download "${msa_files}/deploy/updater/mindstone-updater.sh" "${INSTALL_DIR}/updater/mindstone-updater.sh"
     chmod 755 "${INSTALL_DIR}/updater/mindstone-updater.sh"
+    if [[ -n "${updater_choice}" ]]; then
+      install_updater_agent
+    elif ! install_updater_agent soft; then
+      # The default on, and launchd or systemd wouldn't load it: unavailable, its files taken out.
+      updater_mode="unavailable"
+      updater_upgraded=""
+      updater_skip="launchd or systemd didn't load it (see the warning above)"
+      env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
+    fi
+  else
+    remove_updater_agent
   fi
   if [[ -f "${INSTALL_DIR}/compose.override.yml" ]]; then
     log "Using your compose.override.yml."
@@ -1078,25 +1105,6 @@ MSG
     esac
   fi
 
-  # The host updater (#322): installed or removed after the stack is up. When the updater itself
-  # runs this installer (MINDSTONE_UPDATER_RUNNING), its job is left as it is: re-loading it would
-  # stop the running update.
-  # An explicit --with-updater or --without-updater always wins over the variable.
-  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
-    log "Run by the host updater: its job is left as it is."
-  elif [[ "${updater_mode}" == "on" ]]; then
-    local agent_mode=""
-    [[ -n "${updater_chosen}" ]] || agent_mode="soft"
-    if ! install_updater_agent ${agent_mode}; then
-      # The default on (#453), and launchd or systemd wouldn't load it: off, no choice recorded.
-      updater_mode="off"
-      updater_upgraded=""
-      updater_skip="launchd or systemd didn't load it (see the warning above)"
-      env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"off"
-    fi
-  else
-    remove_updater_agent
-  fi
 
   # -------------------------------------------------------------------------
   # The Console's admin account
@@ -1232,6 +1240,11 @@ MSG
   Updates:    MindStone settings shows when a newer release is out, and how to install it
               here. The host updater doesn't update an install built from local checkouts.
 MSG
+  elif [[ -n "${updater_left}" ]]; then
+    cat <<MSG
+  Updates:    the host updater is left as it was: this run couldn't check it (${updater_skip}).
+              To check it, run the installer again as its user, in a login session.
+MSG
   elif [[ "${updater_mode}" == "on" ]]; then
     cat <<MSG
   Updates:    an Admin can update from the Console (MindStone settings > Updates). The host
@@ -1249,7 +1262,7 @@ MSG
               running after you log out. To undo it: loginctl disable-linger $(id -un)
 MSG
       ;;
-      off) cat <<MSG
+      off | declined) cat <<MSG
               The updater runs only while $(id -un) is logged in, so Update from the Console
               works only then. To keep it running: sudo loginctl enable-linger $(id -un)
 MSG
@@ -1290,10 +1303,11 @@ MSG
               curl -fsSL ${RAW_MSA}/<the release tag>/install-stack.sh | bash -s --${dir_flag} --ref <the release tag>
               (MindStone-Agent comes from GitHub at its ref; secrets and data are kept)
 MSG
-  elif [[ "${MINDSTONE_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+  elif [[ "${MINDSTONE_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ || "${MINDSTONE_REF_NAME}" =~ ^[0-9a-f]{40}$ ]]; then
+    # A release, or the commit the host updater installed (it installs by commit).
     cat <<MSG
   Update:     a newer release: the Update button, or its command in MindStone settings >
-              Updates. This release's installer again (secrets and data are kept):
+              Updates. This install's installer again (secrets and data are kept):
               ${this_release}
 MSG
   else

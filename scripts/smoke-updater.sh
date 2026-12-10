@@ -78,7 +78,7 @@ case "${args}" in
   *" images -q gateway"*) exit 0 ;;
   # The Console's database (#453): mongodump answers unless a test says it's missing or fails.
   *" exec -T mongodb sh -c command -v mongodump"*) [[ ! -e "${FAKE_CONTAINER}/../no-mongodump" ]] || exit 1; echo /usr/bin/mongodump ;;
-  *" exec -T mongodb mongodump "*) [[ ! -e "${FAKE_CONTAINER}/../mongodump-fails" ]] || exit 1; printf 'fake mongodump archive' ;;
+  *" exec -T mongodb mongodump "*) [[ ! -e "${FAKE_CONTAINER}/../mongodump-fails" ]] || exit 1; [[ -e "${FAKE_CONTAINER}/../mongodump-empty" ]] || printf 'fake mongodump archive' ;;
   *" volume inspect "*) exit 1 ;;
   *) exit 0 ;;
 esac
@@ -244,7 +244,7 @@ want_like "${S}/status.json" error "*installer could not be downloaded*" "v0.6.0
 [[ -f "${DIR}/updater/last-attempt" && ! -f "${DIR}/updater/last-refused" ]] || { echo "a failure after the backup should start the cooldown and no pause" >&2; exit 1; }
 
 # --- 6c. The Console's database can't be dumped (#453): the update stops before anything changes.
-for case in "no-mongodump|*mongodump isn't in its container*" "mongodump-fails|*(mongodump failed)*"; do
+for case in "no-mongodump|*mongodump isn't in its container*" "mongodump-fails|*(mongodump failed)*" "mongodump-empty|*backup came out empty*"; do
   flag="${case%%|*}"; why="${case#*|}"
   touch "${T}/${flag}"
   fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'

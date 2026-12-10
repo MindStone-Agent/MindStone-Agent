@@ -31,7 +31,8 @@ docker exec "${A}" mongosh --quiet MindStoneConsole --eval 'db.users.insertOne({
 dump_args="$(sed -n 's/.*dc exec -T mongodb mongodump \(--archive --gzip --quiet\) >.*/\1/p' "${ROOT}/deploy/updater/mindstone-updater.sh" | head -n 1)"
 [[ "${dump_args}" == "--archive --gzip --quiet" ]] || fail "the updater's mongodump command isn't the one this test restores: '${dump_args}'"
 # shellcheck disable=SC2086
-docker exec -i "${A}" mongodump ${dump_args} > "${T}/mongodb.archive.gz" || fail "mongodump failed"
+# As the stack's database runs it: not as root (compose sets the installing user, or the image's mongodb user).
+docker exec -i -u 999:999 "${A}" mongodump ${dump_args} > "${T}/mongodb.archive.gz" || fail "mongodump failed"
 [[ -s "${T}/mongodb.archive.gz" ]] || fail "the dump came out empty"
 
 # The restore command UPDATES.md gives, into a fresh database.

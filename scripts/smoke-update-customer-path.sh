@@ -231,6 +231,18 @@ press_update "${D}" 0.4.0-beta
 expect_update "${D}" 0.4.0-beta "D. a default install: the first Update, end to end"
 [[ "$(cat "$(state "${D}" backup)/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || fail "D: the backup should hold the Console's database dump"
 [[ "$(state "${D}" fromVersion)" == 0.3.0-beta ]] || fail "D: the status should name the version updated from"
+# The update_finished audit row the gateway writes from this run's own status file (the gateway's code, built).
+[[ -f "${ROOT}/packages/mindstone-gateway/dist/update-apply.js" ]] || (cd "${ROOT}" && npm run --silent build:mindstone >/dev/null)
+audit_row="$(node --input-type=module -e '
+const { auditFinishedUpdate } = await import(process.argv[1]);
+const { readFileSync, mkdtempSync } = await import("node:fs");
+const status = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const rows = [];
+auditFinishedUpdate(mkdtempSync(process.argv[3] + "/audit-"), status, (entry) => rows.push(entry));
+console.log(JSON.stringify(rows));
+' "${ROOT}/packages/mindstone-gateway/dist/update-apply.js" "${D}/data/update-status/status.json" "${T}")"
+[[ "${audit_row}" == '[{"requestedBy":"admin1","version":"0.4.0-beta","fromVersion":"0.3.0-beta","outcome":"succeeded","backup":"'"$(state "${D}" backup)"'"}]' ]] \
+  || fail "D: the gateway should audit this run as update_finished, from 0.3.0-beta to 0.4.0-beta: ${audit_row}"
 
 # --- E. #453: an install the 0.3.5-beta installer made without --with-updater (MINDSTONE_UPDATER=off, no choice
 # recorded) counts as never chose. The new release's command with no flag turns the updater on and says so,

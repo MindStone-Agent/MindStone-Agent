@@ -303,6 +303,11 @@ export MINDSTONE_UPDATER=off
 start_gateway
 expect "$(get /admin/updates)" 200 "updates with MINDSTONE_UPDATER=off"
 want updater.mode off "the installer's choice, from MINDSTONE_UPDATER (#453)"
+# A heartbeat still fresh after --without-updater isn't an updater (#453 review): no button, apply refused.
+heartbeat 1
+expect "$(get /admin/updates)" 200 "updates, off, with a fresh heartbeat"
+want updater.installed false "turned off: not installed, whatever the heartbeat (#453)"
+expect "$(apply '{"version":"9.3.0-beta"}')" 409 "apply while turned off"
 # Lingering (#453): passed on only when the heartbeat says false. macOS writes no field; true says nothing.
 node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ lastSeen: new Date().toISOString(), linger: false }))' "${STATUS}/updater.json"
 expect "$(get /admin/updates)" 200 "updates with linger false"
@@ -339,6 +344,14 @@ printf '%s' '{"state":"rolled_back","version":"9.5.0-beta","requestedBy":"admin1
 for _ in $(seq 1 20); do grep -q '"outcome":"rolled_back"' "${DATA}/admin/audit.jsonl" && break; sleep 0.5; done
 grep -q '"action":"update_finished","version":"9.5.0-beta","outcome":"rolled_back"' "${DATA}/admin/audit.jsonl" \
   || { echo "a finished run should be audited with no one reading the card: $(tail -2 "${DATA}/admin/audit.jsonl")" >&2; exit 1; }
+stop_gateway
+# A machine that can't run it (#453 review): unavailable, and never installed.
+export MINDSTONE_UPDATER=unavailable
+start_gateway
+heartbeat 1
+expect "$(get /admin/updates)" 200 "updates with MINDSTONE_UPDATER=unavailable"
+want updater.mode unavailable "a machine that can't run it (#453)"
+want updater.installed false "unavailable: not installed, whatever the heartbeat (#453)"
 stop_gateway
 unset MINDSTONE_UPDATE_STATUS_DIR MINDSTONE_UPDATER
 

@@ -279,7 +279,7 @@ LOGFILE="${BK}/update.log"
 exec 3>>"${LOGFILE}"
 fail_early() { # fail_early ERROR: nothing was changed
   [[ -n "${STARTED_BACKUP:-}" ]] || date +%s > "${REFUSED}"
-  status "state=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
+  status "state=failed" "version=${VERSION}" "fromVersion=${INSTALLED_VERSION:-}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
   record "outcome=failed" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=$1"
   log "failed ${VERSION}: $1"
   exit 0
@@ -295,7 +295,7 @@ fail_early() { # fail_early ERROR: nothing was changed
 # never checked here.
 refuse() { # refuse ERROR: nothing was changed
   date +%s > "${REFUSED}"
-  status "state=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
+  status "state=refused" "version=${VERSION}" "fromVersion=${INSTALLED_VERSION:-}" "requestedBy=${REQUESTED_BY}" "finishedAt=$(now)" "log=${LOGFILE}" "error=$1"
   record "outcome=refused" "version=${VERSION}" "requestedBy=${REQUESTED_BY}" "error=$1"
   log "refused ${VERSION}: $1"
   exit 0
