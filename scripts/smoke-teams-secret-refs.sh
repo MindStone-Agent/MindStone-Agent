@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Teams client secret references (#415 review; fixes a credential-exposure issue reported privately,
-# GHSA-95v5-rhf2-g45c). Non-live: a local listener records every request; no Microsoft host is contacted.
+# Teams client secret references (#415 review; GHSA-95v5-rhf2-g45c). Non-live: a local listener records every request; no Microsoft host is contacted.
 # R1/R2 production, R3/R4 with the stub flag. Binds gateway port base+84 and listener port base+83; serialize per
 # smoke protocol.
 
