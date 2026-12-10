@@ -131,8 +131,9 @@ rm -f "${DATA}/secrets/old-provider.json"
 echo "A1 ok"
 
 # --- A2. Host-only file settings ---
-# section|patch: one row per file or folder setting the gateway, the agent runtime or a loader reads, as text and with
-# an object nested under it; then the default rule (a setting named as a file or folder that nobody has listed).
+# section|patch: one row per file or folder setting the gateway, the agent runtime or a loader reads, as text, with an
+# object nested under it, and as a switch (a listed setting is refused whatever its value); then the default rule (a
+# setting named as a file or folder that nobody has listed).
 while IFS='|' read -r section body; do
   [[ -n "${section}" ]] || continue
   body="${body//@DATA@/${DATA}}"
@@ -181,6 +182,24 @@ knowledgebases|{"dir":"/tmp/x"}
 knowledgebases|{"dir":{"x":"/tmp/x"}}
 packs|{"dir":"/tmp/x"}
 packs|{"dir":{"x":"/tmp/x"}}
+routing|{"pi":{"agentDir":true}}
+routing|{"pi":{"additionalExtensionPaths":true}}
+routing|{"pi":{"additionalSkillPaths":true}}
+routing|{"pi":{"additionalPromptTemplatePaths":true}}
+routing|{"pi":{"additionalThemePaths":true}}
+routing|{"mock":{"captureFile":true}}
+workspace|{"root":true}
+agents|{"default":{"identityPath":true}}
+agents|{"default":{"userPath":true}}
+memory|{"files":{"memoryDir":true}}
+memory|{"files":{"journalsDir":true}}
+memory|{"files":{"logPath":true}}
+memory|{"files":{"indexPath":true}}
+personas|{"dir":true}
+workflows|{"dir":true}
+skills|{"dir":true}
+knowledgebases|{"dir":true}
+packs|{"dir":true}
 channels|{"loopback":{"spoolDir":"/tmp/x"}}
 channels|{"loopback":{"inboxDir":"/tmp/x"}}
 memory|{"files":{"archiveDir":"/tmp/x"}}

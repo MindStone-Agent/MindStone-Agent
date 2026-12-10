@@ -7259,9 +7259,9 @@ const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on
  * permission (a value sent back unchanged isn't a change). GHSA-95v5-rhf2-g45c.
  * - Gateway auth and the admin credential.
  * - Every setting whose value is a file or folder on the gateway host. The ones the gateway, the agent runtime and the
- *   loaders read today are listed (HOST_ONLY_CONFIG_PATH; a value nested under one counts). Any other setting named as
- *   a file or folder (PATH_SETTING_NAME) whose value is text, a list or an object is host-only too, so one added later
- *   is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
+ *   loaders read today are listed (HOST_ONLY_CONFIG_PATH), refused whatever the value, a switch or an object included.
+ *   Any other setting named as a file or folder (PATH_SETTING_NAME) whose value is text, a list or an object is
+ *   host-only too, so one added later is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
  */
 const HOST_ONLY_CONFIG_PATH = new RegExp([
   /^gateway\.(auth|admin)(\.|$)/,
