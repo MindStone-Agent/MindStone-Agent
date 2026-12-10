@@ -7040,7 +7040,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       let issues: string[];
       try {
-        issues = validateMindStoneConfig(next, { before: current });
+        issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks an unrelated save
       } catch {
         issues = ["the new config has a value of the wrong type"];
       }
