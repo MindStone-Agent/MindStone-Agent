@@ -266,44 +266,54 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
 /** What an embedding address that isn't an http(s) URL shows as: nothing of it, since any part could be secret. */
 export const UNSHOWN_EMBEDDING_ADDRESS = "(the embedding address, not shown: it isn't an http or https URL)";
 
+/** Path segments shown as they are; any other segment could be a token and shows as ***. */
+const SHOWN_PATH_SEGMENTS = new Set(["v1", "api", "embeddings", "embed", "tags"]);
+
 /**
- * An embedding address as a person sees it (#411): an http(s) URL with its credentials and its whole query
- * masked and its fragment dropped, cut short past 160 characters; anything else (a scheme left off, another
- * scheme) as UNSHOWN_EMBEDDING_ADDRESS. A saved provider address can't carry credentials, but an
- * EMBEDDER_BASE_URL can.
+ * An embedding address as a person sees it (#411), built from its parts: the scheme, host and port; ***@ where
+ * it has a user name or password; the path with every segment but v1, api, embeddings, embed and tags shown
+ * as ***; never its query or fragment. Anything that isn't an http(s) URL shows as UNSHOWN_EMBEDDING_ADDRESS.
  */
 export function displayEmbeddingUrl(url: string): string {
-  let shown: string;
+  let parsed: URL;
   try {
-    const parsed = new URL(url);
-    // Only an http(s) address is shown.
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;
-    const userinfo = parsed.username || parsed.password ? "***@" : "";
-    // The whole query is masked.
-    const query = parsed.search ? "?***" : "";
-    parsed.username = "";
-    parsed.password = "";
-    parsed.search = "";
-    parsed.hash = "";
-    shown = `${parsed.href.replace("://", `://${userinfo}`)}${query}`;
+    parsed = new URL(url);
   } catch {
     return UNSHOWN_EMBEDDING_ADDRESS;
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;
+  const userinfo = parsed.username || parsed.password ? "***@" : "";
+  const path = parsed.pathname.split("/").map((segment) => (segment === "" || SHOWN_PATH_SEGMENTS.has(segment) ? segment : "***")).join("/");
+  const shown = `${parsed.protocol}//${userinfo}${parsed.host}${path === "/" ? "" : path}`;
   return shown.length > 160 ? `${shown.slice(0, 159)}…` : shown;
 }
 
 /**
- * The parts of an embedding address that may be secret: what comes before its last "@", and its query and
- * fragment, each split into pieces. The probe redacts them wherever they appear in its error.
+ * The parts of an embedding address that aren't shown (user name, password, path segments other than the shown
+ * ones, query and fragment, as written and decoded): the probe redacts them from the embedder's own answer,
+ * the one outside text it shows, in case a server repeats what it was sent.
  */
-function addressSecretParts(url: string): string[] {
-  const queryAt = url.search(/[?#]/);
-  const head = queryAt < 0 ? url : url.slice(0, queryAt);
-  const at = head.lastIndexOf("@");
-  return [
-    ...(at < 0 ? [] : head.slice(0, at).split(/[:/\\]/)),
-    ...(queryAt < 0 ? [] : url.slice(queryAt + 1).split(/[?#&=;]/)),
-  ];
+function hiddenAddressParts(url: string): string[] {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return [];
+  }
+  const decode = (text: string) => {
+    try {
+      return decodeURIComponent(text);
+    } catch {
+      return text;
+    }
+  };
+  const parts = [
+    parsed.username,
+    parsed.password,
+    ...parsed.pathname.split("/").filter((segment) => segment && !SHOWN_PATH_SEGMENTS.has(segment)),
+    ...`${parsed.search.slice(1)}&${parsed.hash.slice(1)}`.split(/[&=;]/),
+  ].filter(Boolean);
+  return [...parts, ...parts.map(decode)];
 }
 
 /** Connection errors (the `code` fetch's error carries in its `cause`), in words a person can act on. */
@@ -320,13 +330,15 @@ const NETWORK_FAILURES: Record<string, string> = {
   UND_ERR_SOCKET: "the server closed the connection",
 };
 const TLS_FAILURE_CODE = /SSL|TLS|CERT|EPROTO|SIGNATURE|ISSUER/i;
-// A URL inside an error's text (fetch quotes the address it refused, credentials and all). The lookbehind
-// stops a match restarting inside a run of word characters, so the scan stays linear.
+// A URL inside the embedder's answer. The lookbehind stops a match restarting inside a run of word
+// characters, so the scan stays linear.
 const URL_IN_TEXT = /(?<![\w.+-])[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/gi;
 /** Every URL in a text shown as displayEmbeddingUrl shows it. */
 function maskUrlsInText(text: string): string {
   return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));
 }
+/** The start of the embedder's own errors about a reply it couldn't use (embedTexts, validateEmbedding). */
+const OWN_REPLY_ERROR = /^embedding response /;
 
 /** The first error code in a fetch failure's cause: its own, an AggregateError's (both address families tried), or a nested cause's. */
 function failureCode(value: unknown, depth = 0): string | undefined {
@@ -343,34 +355,43 @@ function failureCode(value: unknown, depth = 0): string | undefined {
 }
 
 /**
- * Why an embed request failed, for a person (#411): the address it went to and the cause, never a bare
- * "fetch failed". A request that got no answer in time names the seconds; an HTTP error names its status and
- * the embedder's own text; a connection that failed names the reason (refused, DNS, TLS, closed) and its code;
- * a reply that came but couldn't be used says so. `url` is shown as given (see displayEmbeddingUrl).
+ * Why an embed request failed, for a person (#411), built only from our own parts, never from fetch's or the
+ * network's message text: the address (as displayEmbeddingUrl shows it), and
+ * - for no answer in time, the seconds;
+ * - for an HTTP error, its status and the embedder's own answer (the server's text, trimmed);
+ * - for a reply that came but couldn't be used, our own reason;
+ * - for a connection that failed, the error code mapped to words (refused, DNS, TLS, closed), the code kept;
+ *   an unknown one as its code, or "unknown error".
  */
-export function describeEmbedFailure(error: unknown, url: string, timeoutMs: number): string {
-  const failure = (error ?? {}) as { name?: unknown; status?: unknown; cause?: unknown; unavailable?: unknown };
+export function describeEmbedFailure(error: unknown, url: string, timeoutMs: number, options: { credentialsInAddress?: boolean } = {}): string {
+  const failure = (error ?? {}) as { name?: unknown; status?: unknown; cause?: unknown; unavailable?: unknown; message?: unknown };
   if (failure.name === "AbortError" || failure.name === "TimeoutError") {
     return `no answer from ${url} within ${Math.round(timeoutMs / 1000)} s (a model that is still loading can take longer)`;
   }
-  const message = maskUrlsInText(error instanceof Error ? error.message : String(error));
+  const message = typeof failure.message === "string" ? failure.message : "";
   if (typeof failure.status === "number") {
-    return message === `embedding request failed with HTTP ${failure.status}`
-      ? `${url} answered HTTP ${failure.status}`
-      : `${url} answered HTTP ${failure.status} (${message})`;
+    // The message is the embedder's answer (its JSON error text), or ours when it gave none.
+    const answer = message === `embedding request failed with HTTP ${failure.status}` ? "" : maskUrlsInText(message).trim().slice(0, 200);
+    return answer ? `${url} answered HTTP ${failure.status} (${answer})` : `${url} answered HTTP ${failure.status}`;
   }
   // embedTexts marks a request that never got an answer; anything else came after one.
-  if (failure.unavailable !== true) return `${url} answered, but the reply couldn't be used (${message})`;
+  if (failure.unavailable !== true) {
+    const reason = OWN_REPLY_ERROR.test(message) ? message : failure.name === "SyntaxError" ? "the reply isn't JSON" : "unknown error";
+    return `${url} answered, but the reply couldn't be used (${reason})`;
+  }
+  if (options.credentialsInAddress) return `couldn't reach ${url} (the address has a user name or password in it, which isn't sent)`;
   const cause = failure.cause as { message?: unknown } | undefined;
-  const causeMessage = typeof cause?.message === "string" && cause.message ? maskUrlsInText(cause.message) : undefined;
-  if (causeMessage === "unexpected redirect") return `${url} answered with a redirect, which isn't followed for this endpoint`;
+  // Read, never shown: undici's words for a redirect it refused.
+  if (cause?.message === "unexpected redirect") return `${url} answered with a redirect, which isn't followed for this endpoint`;
   const code = failureCode(cause);
   const reason = code && NETWORK_FAILURES[code]
     ? NETWORK_FAILURES[code]
     : code && TLS_FAILURE_CODE.test(code)
       ? "the TLS handshake failed: http and https mixed up, or a certificate problem"
-      : causeMessage ?? message;
-  return `couldn't reach ${url} (${reason}${code ? `; ${code}` : ""})`;
+      : code === "ERR_INVALID_URL"
+        ? "the address isn't a valid URL"
+        : undefined;
+  return `couldn't reach ${url} (${reason ? `${reason}; ${code}` : code ?? "unknown error"})`;
 }
 
 /** Why an embed request failed (#158, #170): the embedder's state, or the text it was sent. */
@@ -456,29 +477,35 @@ export async function probeMemoryEmbeddingProvider(
       dimensions: embedding?.length,
     };
   } catch (error) {
-    // A provider's error can quote the request: its key and header values are never shown.
-    // The address's own secret parts too.
-    const known = [resolved.apiKey, ...Object.values(resolved.headers ?? {}), ...addressSecretParts(resolved.baseUrl)]
-      .map((value) => value?.replace(/^Bearer /i, ""))
-      .filter((value): value is string => typeof value === "string" && value.length >= 8)
-      .sort((a, b) => b.length - a.length);
+    // The embedder's own answer (an HTTP error's text) is the one outside text shown: the key and header values,
+    // and the parts of the address that aren't shown, are redacted from it in case it repeats them.
+    const known = [
+      ...[resolved.apiKey, ...Object.values(resolved.headers ?? {})].map((value) => value?.replace(/^Bearer /i, "")).filter((value): value is string => typeof value === "string" && value.length >= 8),
+      ...hiddenAddressParts(resolved.baseUrl).filter((part) => part.length >= 4),
+    ].sort((a, b) => b.length - a.length);
     const redact = (text: string) => {
       const redacted = known.reduce((result, value) => result.split(value).join("[redacted]"), text);
       // An upstream error is cut short (#140 review).
       return redacted.length > 300 ? `${redacted.slice(0, 300)}…` : redacted;
     };
-    const raw = error instanceof Error ? error.message : String(error);
-    // The address and the cause (#411); an enterprise endpoint that isn't registered says why as it is.
-    const message = resolved.unavailable
-      ? maskUrlsInText(raw)
-      : describeEmbedFailure(error, displayEmbeddingUrl(`${trimTrailingSlash(resolved.baseUrl)}/embeddings`), timeoutMs);
+    const requested = `${trimTrailingSlash(resolved.baseUrl)}/embeddings`;
+    let credentialsInAddress = false;
+    try {
+      const parsed = new URL(requested);
+      credentialsInAddress = Boolean(parsed.username || parsed.password);
+    } catch {
+      // Not a URL: the description says so from its code.
+    }
+    // The address and the cause (#411), from our own parts; an enterprise endpoint that isn't registered says
+    // why in our own words.
+    const message = resolved.unavailable ?? describeEmbedFailure(error, displayEmbeddingUrl(requested), timeoutMs, { credentialsInAddress });
     const status = (error as { status?: unknown } | undefined)?.status;
     return {
       providerId: resolved.id,
       model: resolved.model,
       baseUrl: resolved.baseUrl,
       error: redact(message),
-      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(raw)) } : {}),
+      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(error instanceof Error ? error.message : "")) } : {}),
     };
   }
 }

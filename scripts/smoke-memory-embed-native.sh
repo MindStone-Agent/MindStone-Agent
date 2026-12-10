@@ -58,7 +58,7 @@ c.routing = { mode: "mock", defaultAgentId: "default", defaultModel: "mindstone/
 delete c.memory;
 fs.writeFileSync(file, JSON.stringify(c, null, 2) + "\n");'
 
-STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_MISSING="mxbai-embed-large" node scripts/stub-ollama-embed.mjs >"${TEMP_RUNTIME}/stub.out" 2>&1 &
+STUB_PORT="${STUB_PORT}" STUB_LOG="${STUB_LOG}" STUB_MISSING="mxbai-embed-large,moved-embed" STUB_PULL_REDIRECT="moved-embed" node scripts/stub-ollama-embed.mjs >"${TEMP_RUNTIME}/stub.out" 2>&1 &
 stub_pid=$!
 "${NATIVE_ENV[@]}" bash -c 'source scripts/env.sh; exec node --import ./scripts/guard-ollama-default-port.mjs packages/mindstone-gateway/dist/main.js' >"${GATEWAY_LOG}" 2>&1 &
 gateway_pid=$!
@@ -100,6 +100,14 @@ grep -q '^request POST /api/pull mxbai-embed-large' "${STUB_LOG}" || fail "the d
 expect "$(post /admin/memory/check '{"embeddingProvider":"ollama:mxbai-embed-large"}')" 200 "the memory Test after the download"
 [[ "$(field ok)" == true && "$(field dimensions)" == 8 ]] || fail "the Test should pass after the download: $(cat "${BODY}")"
 pass "the download goes to the provider's Ollama, and the Test then passes"
+
+# A download whose answer is a redirect isn't followed from a saved provider address, as its embeds aren't.
+expect "$(post /admin/memory/check '{"embeddingProvider":"ollama:moved-embed"}')" 200 "the memory Test (a model whose download redirects)"
+[[ "$(field missingModel)" == true ]] || fail "moved-embed should be reported missing: $(cat "${BODY}")"
+expect "$(post /admin/memory/pull '{"model":"moved-embed"}')" 200 "downloading a model whose download redirects"
+[[ "$(field ok)" == false ]] || fail "a redirected download should fail: $(cat "${BODY}")"
+if grep -q '^request POST /moved/' "${STUB_LOG}"; then fail "the download followed a redirect from a saved provider address"; fi
+pass "a download isn't redirected away from a saved provider address"
 
 # --- 4. Saved: doctor's probe and a chat turn's indexing embed at the same address.
 expect "$(post /admin/memory/check '{"embeddingProvider":"ollama:nomic-embed-text"}')" 200 "the memory Test (nomic-embed-text)"
@@ -154,30 +162,79 @@ grep -q "^routed http://${PROVIDER_HOST}/v1/embeddings" "${GUARD_LOG}" || fail "
 pass "no request went to Ollama's default port; the embeds went to the provider's address"
 grep -q "^routed http://pull-not-found.local:${STUB_PORT}/v1/embeddings" "${GUARD_LOG}" || fail "the .local provider's embed should have gone through the guard, with no lookup"
 
-# --- 7. An embedder address the host set that carries a secret, in several forms (the last is covered by the
-# gateway's own mask alone). The secret appears in none of the Test's answer, the audit entry and the gateway
-# log. Nothing listens there.
-SECRET="memoryembednativesecret0123456789"
+# --- 7. An embedder address the host set that carries a secret, in 26 forms (the table below: credentials,
+# path tokens, queries and fragments, spelled several ways). No part of a secret appears in the Test's answer,
+# the audit entry or the gateway log; the Test still names the host. Nothing listens there.
 kill "${gateway_pid}" >/dev/null 2>&1 || true
 wait "${gateway_pid}" >/dev/null 2>&1 || true
 gateway_pid=""
-for address in "http://127.0.0.1:${STUB_PORT}/v1?${SECRET}" "smoke-admin:${SECRET}@127.0.0.1:${STUB_PORT}/v1" 'http:\\smoke-user:'"${SECRET}@127.0.0.1:${STUB_PORT}/v1" "http://127.0.0.1:${STUB_PORT}/key/${SECRET}/v1"; do
-  SHAPE_LOG="${TEMP_RUNTIME}/gateway-shape.log"
-  "${NATIVE_ENV[@]}" EMBEDDER_BASE_URL="${address}" bash -c 'source scripts/env.sh; exec node --import ./scripts/guard-ollama-default-port.mjs packages/mindstone-gateway/dist/main.js' >"${SHAPE_LOG}" 2>&1 &
-  gateway_pid=$!
-  for _ in $(seq 1 60); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
-  expect "$(post /admin/memory/check '{"embeddingProvider":"ollama:nomic-embed-text"}')" 200 "the memory Test at a secret-carrying address"
-  [[ "$(field ok)" == false ]] || fail "the Test should fail with nothing listening: $(cat "${BODY}")"
-  tail -1 "${DATA}/admin/audit.jsonl" > "${TEMP_RUNTIME}/audit-last.json"
-  grep -q '"memory_checked"' "${TEMP_RUNTIME}/audit-last.json" || fail "no audit entry for the Test"
-  for where in "${BODY}" "${TEMP_RUNTIME}/audit-last.json" "${SHAPE_LOG}"; do
-    if grep -qF "${SECRET}" "${where}"; then fail "the secret in the address reached $(basename "${where}"): $(grep -F "${SECRET}" "${where}" | head -2)"; fi
-  done
-  grep -q 'memory check of ollama:nomic-embed-text failed' "${SHAPE_LOG}" || fail "the failure wasn't logged"
-  kill "${gateway_pid}" >/dev/null 2>&1 || true
-  wait "${gateway_pid}" >/dev/null 2>&1 || true
-  gateway_pid=""
-done
-pass "the memory Test shows no credentials from the embedder address in its answer, the audit entry or the log"
+PORT="${STUB_PORT}" GATEWAY_PORT="${GATEWAY_PORT}" TEMP_RUNTIME="${TEMP_RUNTIME}" DATA="${DATA}" GUARD_LOG="${GUARD_LOG}" PROVIDER_HOST="${PROVIDER_HOST}" TOKEN="${TOKEN}" ADMIN_TOKEN="${ADMIN_TOKEN}" node <<'NODE' || fail "an embedder address's secret reached what the Test shows, audits or logs"
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const P = process.env.PORT, T = process.env.TEMP_RUNTIME, BASE = `http://127.0.0.1:${process.env.GATEWAY_PORT}`;
+const S = "SECRETTOKEN0123456789abcdef";
+// [name, address, the secrets in it]
+const shapes = [
+  ["userinfo, percent-encoded", `http://smokeuser:p%40${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["IPv6 with userinfo", `http://smokeuser:${S}@[::1]:${P}/v1`, [S, "smokeuser"]],
+  ["fragment with a name", `http://127.0.0.1:${P}/v1#token=${S}`, [S]],
+  ["fragment alone", `http://127.0.0.1:${P}/v1#${S}`, [S]],
+  ["upper-case scheme", `HTTP://smokeuser:${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["one slash, long", `http:/smokeuser:${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["one slash, short", `http:/smokeuser:hunter2@127.0.0.1:${P}/v1`, ["hunter2", "smokeuser"]],
+  ["backslashes, short", `http:\\\\smokeuser:hunter2@127.0.0.1:${P}/v1`, ["hunter2", "smokeuser"]],
+  ["https backslashes, short", `https:\\\\smokeuser:pa55wd@127.0.0.1:${P}/v1`, ["pa55wd", "smokeuser"]],
+  ["a tab in the password", `http://smokeuser:SECRETPARTONE\tSECRETPARTTWO@127.0.0.1:${P}/v1`, ["SECRETPARTONE", "SECRETPARTTWO", "smokeuser"]],
+  ["a line break in the query", `http://127.0.0.1:${P}/v1?k=SECRETPARTONE\nSECRETPARTTWO`, ["SECRETPARTONE", "SECRETPARTTWO"]],
+  ["an apostrophe in the password", `http://smokeuser:abc'${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["a double quote in the password", `http://smokeuser:abc"${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["a < in the password", `http://smokeuser:abc<${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["a space in the password", `http://smokeuser:abc ${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["a short password", `http://smokeuser:hunter2@127.0.0.1:${P}/v1`, ["hunter2", "smokeuser"]],
+  ["a path token, 23 letters", `http://127.0.0.1:${P}/t/abcdefghijklmnopqrstuvw/v1`, ["abcdefghijklmnopqrstuvw"]],
+  ["a path token, 20 digits", `http://127.0.0.1:${P}/t/12345678901234567890/v1`, ["12345678901234567890"]],
+  ["a path token, 15 letters and digits", `http://127.0.0.1:${P}/key/a1b2c3d4e5f6g7h/v1`, ["a1b2c3d4e5f6g7h"]],
+  ["a path token, 33 characters", `http://127.0.0.1:${P}/key/memoryembednativesecret0123456789/v1`, ["memoryembednativesecret0123456789"]],
+  ["a long address, a token after 120 characters", `http://127.0.0.1:${P}/${"a".repeat(120)}/${S}/v1`, ["SECRETTOK", S]],
+  ["no scheme, userinfo", `smokeuser:${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
+  ["no scheme, short", `smokeuser:hunter2@127.0.0.1:${P}/v1`, ["hunter2", "smokeuser"]],
+  ["a bare short query", `http://127.0.0.1:${P}/v1?abc123`, ["abc123"]],
+  ["an @ in the path", `http://127.0.0.1:${P}/v1/@x`, []],
+  ["a query with a model name", `http://127.0.0.1:${P}/v1?model=nomic-embed-text`, []],
+];
+const env = (address) => ({ HOME: `${T}/home`, PATH: process.env.PATH, LANG: "en_US.UTF-8", TERM: "dumb", TMPDIR: `${T}/tmp`,
+  MINDSTONE_AGENT_RUNTIME_DIR: `${T}/runtime`, MINDSTONE_AGENT_GATEWAY_PORT: process.env.GATEWAY_PORT,
+  NATIVE_SMOKE_TOKEN: process.env.TOKEN, NATIVE_SMOKE_ADMIN_TOKEN: process.env.ADMIN_TOKEN,
+  OLLAMA_GUARD_LOG: process.env.GUARD_LOG, OLLAMA_GUARD_ROUTE: `${process.env.PROVIDER_HOST}=127.0.0.1:${P}`, EMBEDDER_BASE_URL: address });
+const headers = { Authorization: `Bearer ${process.env.TOKEN}`, "x-mindstone-admin-token": process.env.ADMIN_TOKEN, "x-mindstone-user-role": "admin", "x-mindstone-user-id": "smoke-admin", "content-type": "application/json" };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+(async () => {
+  let failed = 0;
+  for (const [name, address, secrets] of shapes) {
+    const logFile = `${T}/gateway-shape.log`;
+    const out = fs.openSync(logFile, "w");
+    const gateway = spawn("bash", ["-c", "source scripts/env.sh; exec node --import ./scripts/guard-ollama-default-port.mjs packages/mindstone-gateway/dist/main.js"], { env: env(address), stdio: ["ignore", out, out] });
+    for (let i = 0; i < 60; i += 1) {
+      try { if ((await fetch(`${BASE}/health`)).ok) break; } catch {}
+      await sleep(250);
+    }
+    const answer = await (await fetch(`${BASE}/admin/memory/check`, { method: "POST", headers, body: JSON.stringify({ embeddingProvider: "ollama:nomic-embed-text" }) })).json();
+    gateway.kill();
+    await new Promise((resolve) => gateway.on("exit", resolve));
+    fs.closeSync(out);
+    const audit = JSON.parse(fs.readFileSync(`${process.env.DATA}/admin/audit.jsonl`, "utf8").trim().split("\n").at(-1));
+    const log = fs.readFileSync(logFile, "utf8");
+    const outputs = { answer: JSON.stringify(answer) + String(answer.error), audit: JSON.stringify(audit) + String(audit.url) + String(audit.error), log };
+    const leaks = secrets.flatMap((secret) => Object.entries(outputs).filter(([, text]) => text.includes(secret)).map(([where]) => `${where}`));
+    const named = answer.ok === false && typeof answer.error === "string" && (answer.error.includes("127.0.0.1") || answer.error.includes("[::1]") || answer.error.includes("not shown")) && audit.action === "memory_checked" && /memory check of ollama:nomic-embed-text failed/.test(log);
+    if (leaks.length || !named) {
+      failed += 1;
+      console.error(`FAIL ${name}: ${leaks.length ? `a secret reached ${[...new Set(leaks)].join(", ")}` : "the Test didn't fail naming its address, or wasn't audited or logged"}`);
+    }
+  }
+  process.exit(failed ? 1 : 0);
+})();
+NODE
+pass "the memory Test shows no credentials from the embedder address in its answer, the audit entry or the log (26 forms)"
 
 echo "Memory embeddings on a native install smoke test passed."

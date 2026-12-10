@@ -40,18 +40,22 @@ a timeout doesn't name the address@@no answer from ${url} within@@no answer with
 the cause's code is dropped (a bare reason)@@  const code = failureCode(cause);@@  const code = undefined as string | undefined;@@refused: the address and the cause
 an AggregateError's inner codes aren't read@@  if (Array.isArray(cause.errors)) {@@  if (false && Array.isArray(cause.errors)) {@@describeEmbedFailure: an AggregateError
 TLS failures aren't named@@    : code && TLS_FAILURE_CODE.test(code)@@    : false@@https to a plain-http server
-an HTTP error doesn't name the address and status@@      : `${url} answered HTTP ${failure.status} (${message})`;@@      : message;@@a model the server doesn't have
-a reply that came is reported as unreachable@@  if (failure.unavailable !== true) return `${url} answered, but the reply couldn't be used (${message})`;@@  void 0;@@a reply it couldn't use
-the HTTP status and text aren't returned (the missing-model offer)@@      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(raw)) } : {}),@@      ...({}),@@a model the server doesn't have
-the address isn't masked@@    shown = `${parsed.href.replace("://", `://${userinfo}`)}${query}`;@@    shown = url;@@the memory Test shows no credentials from the embedder address (case 1)
+an HTTP error doesn't name the address and status@@    return answer ? `${url} answered HTTP ${failure.status} (${answer})` : `${url} answered HTTP ${failure.status}`;@@    return answer || message;@@a model the server doesn't have
+a reply that came is reported as unreachable@@  if (failure.unavailable !== true) {@@  if (failure.unavailable === "never") {@@a reply it couldn't use
+the HTTP status and text aren't returned (the missing-model offer)@@      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(error instanceof Error ? error.message : "")) } : {}),@@      ...({}),@@a model the server doesn't have
 an address inside the error's text isn't masked@@  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));@@  return text;@@the memory Test shows no credentials from an address in the embedder's own error
 a key the embedder quotes back isn't redacted@@      const redacted = known.reduce((result, value) => result.split(value).join("[redacted]"), text);@@      const redacted = text;@@the key an embedder quotes back
 a host API key goes to a saved provider address@@      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") } : { followRedirects: false }),@@      apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY"), ...(target.hostSet ? {} : { followRedirects: false }),@@a host API key is never sent to a saved provider address
 a redirect from a saved provider address is followed@@ : { followRedirects: false }),@@ : {}),@@a redirect from a saved provider address isn't followed
 an address the host set gets no key@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: true };@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: false };@@a host API key still goes to an address the host set
-an address that isn't http(s) is shown@@    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;@@    void UNSHOWN_EMBEDDING_ADDRESS;@@the memory Test shows no credentials from the embedder address (case 3)
-a query is kept in the address shown@@    parsed.search = "";@@    parsed.search = parsed.search;@@the memory Test shows no credentials from the embedder address (case 2)
-the address's own secret parts aren't redacted@@...addressSecretParts(resolved.baseUrl)]@@]@@the memory Test shows no credentials from the embedder address (case 4)
+an address that isn't http(s) is shown@@  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;@@  void UNSHOWN_EMBEDDING_ADDRESS;@@the memory Test shows no credentials from the embedder address (case 3)
+the address is shown as written@@  const shown = `${parsed.protocol}//${userinfo}${parsed.host}${path === "/" ? "" : path}`;@@  const shown = url;@@the memory Test shows no credentials from the embedder address (case 1)
+path segments aren't masked@@segment === "" || SHOWN_PATH_SEGMENTS.has(segment) ? segment : "***"@@segment@@the memory Test shows no credentials from the embedder address (case 8)
+the hidden parts of the address aren't redacted from the embedder's answer@@      ...hiddenAddressParts(resolved.baseUrl).filter((part) => part.length >= 4),@@@@the parts of the address that aren't shown are redacted from the embedder's own answer
+the query isn't among the hidden parts@@    ...`${parsed.search.slice(1)}&${parsed.hash.slice(1)}`.split(/[&=;]/),@@@@the parts of the address that aren't shown are redacted from the embedder's own answer
+fetch's message is shown for an unknown error@@code ?? "unknown error"})`;@@code ?? message})`;@@the error is built from our own words
+the default address gets no key@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true }@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: false }@@the default address keeps the host's key
+an address with credentials isn't said to have them@@  if (options.credentialsInAddress) return@@  if (options.credentialsInAddress && message === "\u0000") return@@the memory Test shows no credentials from the embedder address (case 5)
 EOT
 
 survivors=()

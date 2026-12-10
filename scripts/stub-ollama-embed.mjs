@@ -1,6 +1,7 @@
 // A fake Ollama for scripts/smoke-memory-embed-native.sh (#411): no model, loopback only.
 // STUB_PORT: the port. STUB_LOG: one line per request ("request <METHOD> <path> <model>").
 // STUB_MISSING: comma-separated embedding models it doesn't have until /api/pull downloads them.
+// STUB_PULL_REDIRECT: models whose /api/pull answers with a redirect (to /moved/api/pull, which it logs).
 // It lists two chat models and two embedding models, says which is which on /api/show, embeds with
 // 8 dimensions, and streams a download on /api/pull as Ollama does.
 import { appendFileSync } from "node:fs";
@@ -38,6 +39,10 @@ const server = http.createServer((req, res) => {
         data: inputs.map((_, index) => ({ index, embedding: Array.from({ length: 8 }, (__, i) => Math.sin(i + index + 1)) })),
         usage: { prompt_tokens: 4, total_tokens: 4 },
       });
+    }
+    if (req.method === "POST" && req.url === "/api/pull" && (process.env.STUB_PULL_REDIRECT ?? "").split(",").includes(bare(model))) {
+      res.writeHead(307, { location: `http://127.0.0.1:${port}/moved/api/pull` });
+      return res.end();
     }
     if (req.method === "POST" && req.url === "/api/pull") {
       missing.delete(bare(model));

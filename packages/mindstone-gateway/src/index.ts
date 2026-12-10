@@ -6911,6 +6911,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model, stream: true }),
+        // A saved provider address's redirect isn't followed, as for its embeds (#411).
+        redirect: resolved?.followRedirects === false ? "error" : "follow",
         signal: AbortSignal.any([AbortSignal.timeout(OLLAMA_PULL_MS), clientGone.signal]),
       });
       answered = true;

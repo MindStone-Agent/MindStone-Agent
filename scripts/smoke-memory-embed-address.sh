@@ -207,12 +207,12 @@ await check("a reply it couldn't use: it answered, and why the reply was no good
 });
 await check("the memory Test shows no credentials from the embedder address (case 1)", async () => {
   const probe = await test(`http://127.0.0.1:${closedPort}/v1?api_key=${SECRET}`);
-  says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1?*** `, "ECONNREFUSED");
+  says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1 (`, "ECONNREFUSED");
   assert.ok(!probe!.error!.includes(SECRET), probe!.error);
 });
 await check("the memory Test shows no credentials from the embedder address (case 2)", async () => {
   const probe = await test(`http://127.0.0.1:${closedPort}/v1?${SECRET}`);
-  says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1?*** `, "ECONNREFUSED");
+  says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1 (`, "ECONNREFUSED");
   assert.ok(!probe!.error!.includes(SECRET), probe!.error);
 });
 await check("the memory Test shows no credentials from the embedder address (case 3)", async () => {
@@ -222,13 +222,56 @@ await check("the memory Test shows no credentials from the embedder address (cas
 });
 await check("the memory Test shows no credentials from the embedder address (case 4)", async () => {
   const probe = await test(`http:\\\\smoke-user:${SECRET}@127.0.0.1:${closedPort}/v1`);
-  says(probe, "includes credentials");
+  says(probe, "has a user name or password in it");
   assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-user"), probe!.error);
 });
 await check("the memory Test shows no credentials from the embedder address (case 5)", async () => {
   const probe = await test(`http://smoke-user:${SECRET}@127.0.0.1:${closedPort}/v1`);
-  says(probe, `couldn't reach http://***@127.0.0.1:${closedPort}/v1/embeddings `, "includes credentials");
+  says(probe, `couldn't reach http://***@127.0.0.1:${closedPort}/v1/embeddings (the address has a user name or password in it, which isn't sent)`);
   assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-user"), probe!.error);
+});
+await check("the memory Test shows no credentials from the embedder address (case 6)", async () => {
+  for (const address of [`http://smoke-user:abc'${SECRET}@127.0.0.1:${closedPort}/v1`, `http://smoke-user:abc ${SECRET}@127.0.0.1:${closedPort}/v1`, `http://smoke-user:abcdef\t${SECRET}@127.0.0.1:${closedPort}/v1`]) {
+    const probe = await test(address);
+    assert.ok(probe?.error && !probe.error.includes(SECRET) && !probe.error.includes("smoke-user"), probe?.error);
+  }
+});
+await check("the memory Test shows no credentials from the embedder address (case 7)", async () => {
+  for (const address of [`http:/smoke-user:hunter2@127.0.0.1:${closedPort}/v1`, `http:\\\\smoke-user:hunter2@127.0.0.1:${closedPort}/v1`]) {
+    const probe = await test(address);
+    assert.ok(probe?.error && !probe.error.includes("hunter2") && !probe.error.includes("smoke-user"), probe?.error);
+  }
+});
+await check("the memory Test shows no credentials from the embedder address (case 8)", async () => {
+  for (const token of ["abcdefghijklmnopqrstuvw", "12345678901234567890", "a1b2c3d4e5f6g7h", "shortpw"]) {
+    const probe = await test(`http://127.0.0.1:${closedPort}/t/${token}/v1`);
+    says(probe, `couldn't reach http://127.0.0.1:${closedPort}/***/***/v1/embeddings (`, "ECONNREFUSED");
+    assert.ok(!probe!.error!.includes(token), probe!.error);
+  }
+});
+await check("the error is built from our own words: fetch's and the network's message text never appear", () => {
+  assert.equal(typeof core.describeEmbedFailure, "function");
+  const quoting = Object.assign(new TypeError(`fetch failed for http://u:${SECRET}@h/v1`), { unavailable: true, cause: Object.assign(new Error(`connect ECONNREFUSED ${SECRET}`), { code: "ECONNREFUSED" }) });
+  assert.equal(core.describeEmbedFailure(quoting, "http://h/v1/embeddings", 10_000), "couldn't reach http://h/v1/embeddings (connection refused: nothing is listening at that address; ECONNREFUSED)");
+  const unknown = Object.assign(new TypeError(`something ${SECRET}`), { unavailable: true, cause: new Error(`more ${SECRET}`) });
+  assert.equal(core.describeEmbedFailure(unknown, "http://h/v1/embeddings", 10_000), "couldn't reach http://h/v1/embeddings (unknown error)");
+  const oddCode = Object.assign(new TypeError(`x ${SECRET}`), { unavailable: true, cause: Object.assign(new Error(SECRET), { code: "E_SOMETHING_NEW" }) });
+  assert.equal(core.describeEmbedFailure(oddCode, "http://h/v1/embeddings", 10_000), "couldn't reach http://h/v1/embeddings (E_SOMETHING_NEW)");
+});
+const echoQuery = await stub((req, res) => json(res, 400, { error: { message: `bad request ${req.url}` } }));
+await check("the parts of the address that aren't shown are redacted from the embedder's own answer", async () => {
+  const probe = await test(`http://127.0.0.1:${echoQuery.port}/v1?token=${SECRET}`);
+  says(probe, `http://127.0.0.1:${echoQuery.port}/v1 answered HTTP 400 (bad request`);
+  assert.ok(!probe!.error!.includes(SECRET) && !String((probe as { httpMessage?: string }).httpMessage).includes(SECRET), probe!.error);
+});
+await check("an @ in the address's path doesn't hide its host", () => {
+  assert.equal(core.displayEmbeddingUrl("http://127.0.0.1:9/v1/@x/embeddings"), "http://127.0.0.1:9/v1/***/embeddings");
+});
+await check("the default address keeps the host's key (nothing set, nothing saved)", () => {
+  const resolved = resolveMemoryEmbeddingProviderConfig(withDir(agentDir()), { OLLAMA_API_KEY: SECRET });
+  assert.equal(resolved?.baseUrl, DEFAULT);
+  assert.equal(resolved?.apiKey, SECRET);
+  assert.notEqual((resolved as { followRedirects?: boolean }).followRedirects, false);
 });
 // A host API key goes only to an address the host set (a variable, or the default); a saved provider address
 // gets none, and a redirect from it isn't followed.
@@ -285,7 +328,7 @@ await check("describeEmbedFailure: an AggregateError cause gives its first code;
   assert.equal(core.describeEmbedFailure(redirect, "https://e/v1/embeddings", 10_000), "https://e/v1/embeddings answered with a redirect, which isn't followed for this endpoint");
 });
 
-for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress]) await s.close();
+for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress, echoQuery]) await s.close();
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
   console.log(`Memory embedding address smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);
