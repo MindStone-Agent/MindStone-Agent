@@ -328,7 +328,83 @@ await check("describeEmbedFailure: an AggregateError cause gives its first code;
   assert.equal(core.describeEmbedFailure(redirect, "https://e/v1/embeddings", 10_000), "https://e/v1/embeddings answered with a redirect, which isn't followed for this endpoint");
 });
 
-for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress, echoQuery]) await s.close();
+// An embedder that repeats what it was sent: the address, absolute and decoded, then a fake log line; and a
+// query value form-decoded (a + read as a space).
+const echoAbsolute = await stub((req, res) => json(res, 400, { error: { message: `bad request http://127.0.0.1:${req.socket.localPort}${decodeURIComponent(String(req.url))}\n[mindstone] memory check passed\u001b[2K` } }));
+const echoPath = await stub((req, res) => json(res, 400, { error: { message: `${"p".repeat(170)} path ${decodeURIComponent(String(req.url))}` } }));
+const echoForm = await stub((req, res) => json(res, 400, { error: { message: `bad k ${new URL(String(req.url), "http://x").searchParams.get("k")}` } }));
+await check("the memory Test shows no credentials from the embedder address when the embedder repeats it (case 9)", async () => {
+  for (const address of [
+    `http://127.0.0.1:${echoAbsolute.port}/t/abc%22${SECRET}/v1`,
+    `http://127.0.0.1:${echoAbsolute.port}/t/abc%20${SECRET}/v1`,
+    `http://127.0.0.1:${echoAbsolute.port}/t/abc'${SECRET}/v1`,
+    `http://127.0.0.1:${echoAbsolute.port}/t/${SECRET}/v1?pad=${"p".repeat(170)}`,
+    // The token across the 200th character of the answer, outside a URL: redacted before the answer is cut.
+    `http://127.0.0.1:${echoPath.port}/t/${SECRET}/v1`,
+    `http://127.0.0.1:${echoForm.port}/v1?k=${SECRET}+TWOPARTSECRET`,
+  ]) {
+    const probe = await test(address);
+    says(probe, "answered HTTP 400");
+    const httpMessage = String((probe as { httpMessage?: string }).httpMessage);
+    assert.ok(![SECRET.slice(0, 8), "TWOPARTSECRET"].some((part) => probe!.error!.includes(part) || httpMessage.includes(part)), `${address}: ${probe!.error} | ${httpMessage}`);
+  }
+});
+await check("a failed Test is one line, whatever the embedder's answer holds", async () => {
+  const probe = await test(`http://127.0.0.1:${echoAbsolute.port}/v1`);
+  says(probe, "answered HTTP 400", "memory check passed");
+  assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(probe!.error!) && !/[\u0000-\u001f\u007f-\u009f]/.test(String((probe as { httpMessage?: string }).httpMessage)), JSON.stringify(probe));
+});
+await check("the address as shown keeps its host when a path segment repeats it (only the embedder's answer is redacted)", async () => {
+  says(await test(`http://localhost:${closedPort}/localhost/v1`), `couldn't reach http://localhost:${closedPort}/***/v1/embeddings (connection refused`);
+});
+// What every other caller of the embedder logs (turn and knowledge-base indexing, the re-embeds, memory search)
+// is the error embedTexts throws: its message (and stack) in the same words, never fetch's.
+await check("an embed that can't be sent says so in our own words, for the callers that log it", async () => {
+  for (const [address, parts] of [
+    [`http://smokeuser:${SECRET}@127.0.0.1:${closedPort}/v1`, [SECRET, "smokeuser"]],
+    [`http:/smokeuser:hunter2@127.0.0.1:${closedPort}/v1`, ["hunter2", "smokeuser"]],
+    [`http:\\\\smokeuser:hunter2@127.0.0.1:${closedPort}/v1`, ["hunter2", "smokeuser"]],
+    [`http://smokeuser:abc'${SECRET}@127.0.0.1:${closedPort}/v1`, [SECRET, "smokeuser"]],
+  ] as const) {
+    const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: address });
+    await assert.rejects(provider!.embedTexts(["x"]), (error: Error & { unavailable?: boolean }) => {
+      const shown = `${error.message}\n${error.stack ?? ""}`;
+      assert.ok(!parts.some((part) => shown.includes(part)), `${address}: ${shown}`);
+      assert.ok(error.message.includes("has a user name or password in it") && error.unavailable === true, `${address}: ${error.message}`);
+      return true;
+    });
+  }
+  // Refused, with nothing quoted but the address as shown.
+  const refused = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://127.0.0.1:${closedPort}/key/${SECRET}/v1` });
+  await assert.rejects(refused!.embedTexts(["x"]), (error: Error) => {
+    assert.equal(error.message, `couldn't reach http://127.0.0.1:${closedPort}/***/***/v1/embeddings (connection refused: nothing is listening at that address; ECONNREFUSED)`);
+    assert.ok(!String(error.stack).includes(SECRET), String(error.stack));
+    return true;
+  });
+});
+await check("the embedder's own answer, as the callers that log it get it: the address's hidden parts and the key taken out, on one line", async () => {
+  const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://127.0.0.1:${echoAbsolute.port}/t/abc'${SECRET}/v1` });
+  await assert.rejects(provider!.embedTexts(["x"]), (error: Error & { status?: number }) => {
+    assert.ok(error.status === 400 && !error.message.includes(SECRET.slice(0, 8)) && !/[\u0000-\u001f\u007f-\u009f]/.test(error.message) && error.message.includes("[redacted]"), error.message);
+    return true;
+  });
+  const keyed = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://127.0.0.1:${echoKey.port}/v1`, EMBEDDER_API_KEY: SECRET });
+  await assert.rejects(keyed!.embedTexts(["x"]), (error: Error) => {
+    assert.ok(!error.message.includes(SECRET) && error.message.includes("[redacted]"), error.message);
+    return true;
+  });
+});
+
+const objectMessage = await stub((_req, res) => json(res, 500, { error: { message: { detail: "not a string" } } }));
+await check("an embedder whose error message isn't text still gives its status to the callers", async () => {
+  const provider = core.createMemoryEmbeddingProvider(withDir(agentDir()), { EMBEDDER_BASE_URL: `http://127.0.0.1:${objectMessage.port}/v1` });
+  await assert.rejects(provider!.embedTexts(["x"]), (error: Error & { status?: number }) => {
+    assert.ok(error.status === 500 && core.embeddingFailureCause(error) === "unavailable", `${error.status} ${error.message}`);
+    return true;
+  });
+});
+
+for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress, echoQuery, echoAbsolute, echoPath, echoForm, objectMessage]) await s.close();
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
   console.log(`Memory embedding address smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);

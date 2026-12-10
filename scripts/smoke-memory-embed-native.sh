@@ -164,7 +164,9 @@ grep -q "^routed http://pull-not-found.local:${STUB_PORT}/v1/embeddings" "${GUAR
 
 # --- 7. An embedder address the host set that carries a secret, in 26 forms (the table below: credentials,
 # path tokens, queries and fragments, spelled several ways). No part of a secret appears in the Test's answer,
-# the audit entry or the gateway log; the Test still names the host. Nothing listens there.
+# the audit entry or the gateway log; the Test still names the host. Nothing listens there. Each gateway also
+# runs a chat turn, whose recall index update embeds at that address and logs its failure: no part of a secret
+# is in that line either (every caller of the embedder logs the error it gets the same way).
 kill "${gateway_pid}" >/dev/null 2>&1 || true
 wait "${gateway_pid}" >/dev/null 2>&1 || true
 gateway_pid=""
@@ -219,6 +221,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       await sleep(250);
     }
     const answer = await (await fetch(`${BASE}/admin/memory/check`, { method: "POST", headers, body: JSON.stringify({ embeddingProvider: "ollama:nomic-embed-text" }) })).json();
+    const turn = await fetch(`${BASE}/v1/chat/completions`, { method: "POST", headers: { ...headers, "x-mindstone-conversation-id": `native-shape-${shapes.findIndex(([n]) => n === name)}` }, body: JSON.stringify({ model: "mindstone/default", messages: [{ role: "user", content: "Remember that the boat is called KESTREL." }] }) });
+    await turn.text();
+    for (let i = 0; i < 40 && !fs.readFileSync(logFile, "utf8").includes("recall index update failed"); i += 1) await sleep(250);
     gateway.kill();
     await new Promise((resolve) => gateway.on("exit", resolve));
     fs.closeSync(out);
@@ -227,14 +232,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const outputs = { answer: JSON.stringify(answer) + String(answer.error), audit: JSON.stringify(audit) + String(audit.url) + String(audit.error), log };
     const leaks = secrets.flatMap((secret) => Object.entries(outputs).filter(([, text]) => text.includes(secret)).map(([where]) => `${where}`));
     const named = answer.ok === false && typeof answer.error === "string" && (answer.error.includes("127.0.0.1") || answer.error.includes("[::1]") || answer.error.includes("not shown")) && audit.action === "memory_checked" && /memory check of ollama:nomic-embed-text failed/.test(log);
-    if (leaks.length || !named) {
+    const indexed = turn.status === 200 && /\[mindstone\] recall index update failed: /.test(log);
+    if (leaks.length || !named || !indexed) {
       failed += 1;
-      console.error(`FAIL ${name}: ${leaks.length ? `a secret reached ${[...new Set(leaks)].join(", ")}` : "the Test didn't fail naming its address, or wasn't audited or logged"}`);
+      console.error(`FAIL ${name}: ${leaks.length ? `a secret reached ${[...new Set(leaks)].join(", ")}` : !named ? "the Test didn't fail naming its address, or wasn't audited or logged" : `the chat turn (HTTP ${turn.status}) logged no recall index update failure`}`);
     }
   }
   process.exit(failed ? 1 : 0);
 })();
 NODE
-pass "the memory Test shows no credentials from the embedder address in its answer, the audit entry or the log (26 forms)"
+pass "the memory Test and the gateway log show no credentials from the embedder address: the Test's answer, the audit entry, the log, and a chat turn's recall index update (26 forms)"
 
 echo "Memory embeddings on a native install smoke test passed."

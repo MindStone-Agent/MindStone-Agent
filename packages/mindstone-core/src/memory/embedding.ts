@@ -183,6 +183,7 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
   readonly #followRedirects: boolean;
   readonly #unavailable?: string;
   readonly #timeoutMs: number;
+  readonly #known: string[];
 
   constructor(config: MemoryEmbeddingProviderConfig) {
     this.id = config.id;
@@ -194,6 +195,7 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
     this.#unavailable = config.unavailable;
     // A timeout that isn't a positive number (EMBEDDER_TIMEOUT_MS=abc) would abort every request at once.
     this.#timeoutMs = typeof config.timeoutMs === "number" && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0 ? config.timeoutMs : 10_000;
+    this.#known = knownRequestSecrets(config);
   }
 
   async embedTexts(texts: string[]): Promise<number[][]> {
@@ -220,9 +222,13 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
           signal: controller.signal,
         });
       } catch (error) {
-        // Not reached: marked, so the re-embed tells it from a reply it can't use (#158 review).
-        if (error instanceof Error && error.name !== "AbortError") Object.assign(error, { unavailable: true });
-        throw error;
+        if (!(error instanceof Error) || error.name === "AbortError") throw error;
+        // Not reached: marked, so the re-embed tells it from a reply it can't use (#158 review). fetch's own
+        // message (and the stack made with it) can quote the address, credentials and all, and the callers log
+        // it (the recall index update, the re-embeds, knowledge-base indexing, memory search): the error they
+        // get says it in the memory Test's own words (#411). Its cause and name stay, for describeEmbedFailure.
+        const requested = `${this.#baseUrl}/embeddings`;
+        throw Object.assign(new Error(describeEmbedFailure(Object.assign(error, { unavailable: true }), displayEmbeddingUrl(requested), this.#timeoutMs, { credentialsInAddress: hasCredentials(requested) }), { cause: error.cause }), { name: error.name, unavailable: true });
       }
       if (!response.ok) {
         // The status goes with the error (#158): a 429 or a 5xx is the embedder's state, a 400 the text's.
@@ -235,7 +241,10 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
         // A 429's Retry-After, in ms, so a re-embed can wait that long (#158 review).
         const retryAfter = response.headers.get("retry-after");
         const seconds = retryAfter === null ? NaN : /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter) : (Date.parse(retryAfter) - Date.now()) / 1000;
-        throw Object.assign(new Error(message || `embedding request failed with HTTP ${response.status}`), {
+        // The embedder's own answer, which the callers log: what it may repeat of the request (the key, header
+        // values, the parts of the address that aren't shown) taken out, on one line (#411).
+        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";
+        throw Object.assign(new Error(answer || `embedding request failed with HTTP ${response.status}`), {
           status: response.status,
           ...(Number.isFinite(seconds) && seconds >= 0 ? { retryAfterMs: Math.round(seconds * 1000) } : {}),
         });
@@ -290,8 +299,8 @@ export function displayEmbeddingUrl(url: string): string {
 
 /**
  * The parts of an embedding address that aren't shown (user name, password, path segments other than the shown
- * ones, query and fragment, as written and decoded): the probe redacts them from the embedder's own answer,
- * the one outside text it shows, in case a server repeats what it was sent.
+ * ones, query and fragment, as written and decoded): they are redacted from the embedder's own answer, the one
+ * outside text the memory Test shows and the callers of embedTexts log, in case a server repeats what it was sent.
  */
 function hiddenAddressParts(url: string): string[] {
   let parsed: URL;
@@ -313,7 +322,39 @@ function hiddenAddressParts(url: string): string[] {
     ...parsed.pathname.split("/").filter((segment) => segment && !SHOWN_PATH_SEGMENTS.has(segment)),
     ...`${parsed.search.slice(1)}&${parsed.hash.slice(1)}`.split(/[&=;]/),
   ].filter(Boolean);
-  return [...parts, ...parts.map(decode)];
+  // As written, decoded, and form-decoded (a + is a space in a query value).
+  return [...new Set([...parts, ...parts.map(decode), ...parts.map((part) => decode(part.replace(/\+/g, " ")))])];
+}
+
+/**
+ * What a request sends that an embedder's answer may repeat: the key and header values (8 characters or more)
+ * and the parts of the address that aren't shown (4 or more), longest first.
+ */
+function knownRequestSecrets(config: { apiKey?: string; headers?: Record<string, string>; baseUrl: string }): string[] {
+  return [
+    ...[config.apiKey, ...Object.values(config.headers ?? {})].map((value) => value?.replace(/^Bearer /i, "")).filter((value): value is string => typeof value === "string" && value.length >= 8),
+    ...hiddenAddressParts(config.baseUrl).filter((part) => part.length >= 4),
+  ].sort((a, b) => b.length - a.length);
+}
+
+/** `text` with each known value replaced by "[redacted]". */
+function redactKnown(text: string, known: readonly string[]): string {
+  return known.reduce((result, value) => result.split(value).join("[redacted]"), text);
+}
+
+/** Control characters (line breaks, escapes) as single spaces: an embedder's text kept to one log line. */
+function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
+}
+
+/** Whether an address has a user name or password in it (one that isn't a URL has none to tell). */
+function hasCredentials(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return false;
+  }
 }
 
 /** Connection errors (the `code` fetch's error carries in its `cause`), in words a person can act on. */
@@ -363,7 +404,7 @@ function failureCode(value: unknown, depth = 0): string | undefined {
  * - for a connection that failed, the error code mapped to words (refused, DNS, TLS, closed), the code kept;
  *   an unknown one as its code, or "unknown error".
  */
-export function describeEmbedFailure(error: unknown, url: string, timeoutMs: number, options: { credentialsInAddress?: boolean } = {}): string {
+export function describeEmbedFailure(error: unknown, url: string, timeoutMs: number, options: { credentialsInAddress?: boolean; redactAnswer?: (text: string) => string } = {}): string {
   const failure = (error ?? {}) as { name?: unknown; status?: unknown; cause?: unknown; unavailable?: unknown; message?: unknown };
   if (failure.name === "AbortError" || failure.name === "TimeoutError") {
     return `no answer from ${url} within ${Math.round(timeoutMs / 1000)} s (a model that is still loading can take longer)`;
@@ -371,7 +412,9 @@ export function describeEmbedFailure(error: unknown, url: string, timeoutMs: num
   const message = typeof failure.message === "string" ? failure.message : "";
   if (typeof failure.status === "number") {
     // The message is the embedder's answer (its JSON error text), or ours when it gave none.
-    const answer = message === `embedding request failed with HTTP ${failure.status}` ? "" : maskUrlsInText(message).trim().slice(0, 200);
+    // Redacted first (a URL mask stops at a quote or a space, and a cut could split a value), then its URLs
+    // masked, kept to one line, and cut.
+    const answer = message === `embedding request failed with HTTP ${failure.status}` ? "" : oneLine(maskUrlsInText((options.redactAnswer ?? String)(message))).trim().slice(0, 200);
     return answer ? `${url} answered HTTP ${failure.status} (${answer})` : `${url} answered HTTP ${failure.status}`;
   }
   // embedTexts marks a request that never got an answer; anything else came after one.
@@ -479,33 +522,24 @@ export async function probeMemoryEmbeddingProvider(
   } catch (error) {
     // The embedder's own answer (an HTTP error's text) is the one outside text shown: the key and header values,
     // and the parts of the address that aren't shown, are redacted from it in case it repeats them.
-    const known = [
-      ...[resolved.apiKey, ...Object.values(resolved.headers ?? {})].map((value) => value?.replace(/^Bearer /i, "")).filter((value): value is string => typeof value === "string" && value.length >= 8),
-      ...hiddenAddressParts(resolved.baseUrl).filter((part) => part.length >= 4),
-    ].sort((a, b) => b.length - a.length);
-    const redact = (text: string) => {
-      const redacted = known.reduce((result, value) => result.split(value).join("[redacted]"), text);
-      // An upstream error is cut short (#140 review).
-      return redacted.length > 300 ? `${redacted.slice(0, 300)}…` : redacted;
-    };
+    // Only that answer is redacted, before anything else is done to it: our own words and the address as
+    // shown carry none of these values.
+    const known = knownRequestSecrets(resolved);
+    const redactAnswer = (text: string) => redactKnown(text, known);
+    // An upstream error is cut short (#140 review).
+    const cut = (text: string) => (text.length > 300 ? `${text.slice(0, 300)}…` : text);
     const requested = `${trimTrailingSlash(resolved.baseUrl)}/embeddings`;
-    let credentialsInAddress = false;
-    try {
-      const parsed = new URL(requested);
-      credentialsInAddress = Boolean(parsed.username || parsed.password);
-    } catch {
-      // Not a URL: the description says so from its code.
-    }
+    const credentialsInAddress = hasCredentials(requested);
     // The address and the cause (#411), from our own parts; an enterprise endpoint that isn't registered says
     // why in our own words.
-    const message = resolved.unavailable ?? describeEmbedFailure(error, displayEmbeddingUrl(requested), timeoutMs, { credentialsInAddress });
+    const message = resolved.unavailable ?? describeEmbedFailure(error, displayEmbeddingUrl(requested), timeoutMs, { credentialsInAddress, redactAnswer });
     const status = (error as { status?: unknown } | undefined)?.status;
     return {
       providerId: resolved.id,
       model: resolved.model,
       baseUrl: resolved.baseUrl,
-      error: redact(message),
-      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(error instanceof Error ? error.message : "")) } : {}),
+      error: cut(message),
+      ...(typeof status === "number" ? { httpStatus: status, httpMessage: cut(oneLine(maskUrlsInText(redactAnswer(error instanceof Error ? error.message : "")))) } : {}),
     };
   }
 }
