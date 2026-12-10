@@ -9,7 +9,8 @@
  *   directory are set on the gateway host (CONNECTOR_HOST_ONLY_KEYS): an admin write may only point a token file at
  *   the secret the Console stores for that connector, or remove a setting.
  *
- * Microsoft Teams has its own rules (connectors/teams.ts).
+ * Microsoft Teams follows the same host-only rules (its stored secret, secrets/teams-app.secret, is the one value an
+ * admin write may give its token file); connectors/teams.ts adds its own checks on the values.
  */
 
 export const CONNECTOR_STUB_ENV = "MINDSTONE_CONNECTOR_ALLOW_STUB";
@@ -18,7 +19,7 @@ function stubAllowed(): boolean {
   return process.env[CONNECTOR_STUB_ENV] === "1";
 }
 
-/** Each connector's endpoint settings and the one URL each may be (no trailing slash). */
+/** Each connector's endpoint settings and the URL each defaults to (no trailing slash). */
 export const CONNECTOR_ENDPOINTS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   email: { apiBaseUrl: "https://gmail.googleapis.com", tokenUrl: "https://oauth2.googleapis.com/token" },
   calendar: { apiBaseUrl: "https://www.googleapis.com", tokenUrl: "https://oauth2.googleapis.com/token" },
@@ -27,10 +28,56 @@ export const CONNECTOR_ENDPOINTS: Readonly<Record<string, Readonly<Record<string
   discord: { apiBaseUrl: "https://discord.com/api/v10" },
 };
 
+/** Other URLs the service itself documents for a setting: GovSlack's API (docs.slack.dev/govslack). */
+const CONNECTOR_ALTERNATE_ENDPOINTS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  slack: { apiBaseUrl: ["https://slack-gov.com/api"] },
+};
+
 /**
- * The settings of every connector but Microsoft Teams (connectors/teams.ts has its own, narrower check) that an admin
- * write may not change, the one list the Console's admin proxy also enforces, for Teams too (mindstone-console
- * api/server/routes/hostOnlyKeys.js). A value equal to the stored one is not a change, so a client that sends a whole
+ * Operator-only extra endpoints, from the gateway's own environment (never the config file, the admin API or the
+ * Console): `MINDSTONE_CONNECTOR_EXTRA_HOSTS`, entries separated by spaces or commas, each `<connector>=<url>` (the
+ * connector's apiBaseUrl) or `<connector>.<field>=<url>`, for a self-hosted Telegram Bot API server and the like. A URL
+ * must be https (http only on a loopback address), with no credentials, query or fragment; a bad entry is ignored.
+ */
+export const CONNECTOR_EXTRA_HOSTS_ENV = "MINDSTONE_CONNECTOR_EXTRA_HOSTS";
+
+export type ConnectorExtraEndpoints = { allowed: Array<{ connectorId: string; field: string; url: URL }>; problems: Array<{ index: number; reason: string }> };
+
+/** The extra endpoints the environment allows, and each bad entry's place and reason (never its text). */
+export function connectorExtraEndpoints(env: NodeJS.ProcessEnv = process.env): ConnectorExtraEndpoints {
+  const value = env[CONNECTOR_EXTRA_HOSTS_ENV];
+  const out: ConnectorExtraEndpoints = { allowed: [], problems: [] };
+  if (typeof value !== "string" || !value.trim()) return out;
+  value.split(/[\s,]+/).filter(Boolean).forEach((entry, position) => {
+    const problem = (reason: string) => out.problems.push({ index: position + 1, reason });
+    const at = entry.indexOf("=");
+    if (at <= 0) return problem("it is not <connector>=<url>");
+    const [connectorId, field = "apiBaseUrl"] = entry.slice(0, at).split(".");
+    const rules = own(CONNECTOR_ENDPOINTS, connectorId ?? "");
+    if (!rules || !own(rules, field)) return problem("it names no connector endpoint setting");
+    let url: URL;
+    try {
+      url = new URL(entry.slice(at + 1));
+    } catch {
+      return problem("its URL is not an absolute URL");
+    }
+    if (url.username || url.password) return problem("its URL has credentials");
+    if (url.search || url.hash) return problem("its URL has a query or fragment");
+    if (!(url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url)))) return problem("its URL is not https (http only on a loopback address)");
+    out.allowed.push({ connectorId: connectorId!, field, url });
+  });
+  return out;
+}
+
+/** Whether a URL is the same endpoint as an allowed one: scheme, host, port and path (a trailing slash ignored). */
+function sameEndpoint(url: URL, allowed: URL): boolean {
+  return url.protocol === allowed.protocol && url.hostname === allowed.hostname && url.port === allowed.port
+    && url.pathname.replace(/\/+$/, "") === allowed.pathname.replace(/\/+$/, "");
+}
+
+/**
+ * The settings of every connector, Microsoft Teams included, that an admin write may not change, the one list the
+ * Console's admin proxy also enforces (mindstone-console api/server/routes/hostOnlyKeys.js). A value equal to the stored one is not a change, so a client that sends a whole
  * section back saves. The smoke compares this list with a committed copy of the Console's
  * (scripts/fixtures/console-host-only-keys.json): a change here fails until the copy is updated, but a change on the
  * Console side is caught only by the Console's own copy of this list, so update both repos together.
@@ -79,10 +126,13 @@ export function connectorEndpointProblem(connectorId: string, field: string, val
     url = undefined;
   }
   if (url && (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password && isLoopback(url) && stubAllowed()) return undefined;
-  const expected = new URL(want);
-  const ok = url !== undefined && url.protocol === "https:" && !url.username && !url.password && url.port === "" && !url.search && !url.hash
-    && url.hostname === expected.hostname && url.pathname.replace(/\/+$/, "") === expected.pathname.replace(/\/+$/, "");
-  return ok ? undefined : `channels.${connectorId}.${field} may only be ${want}`;
+  if (url && !url.username && !url.password && !url.search && !url.hash) {
+    const documented = [want, ...((own(CONNECTOR_ALTERNATE_ENDPOINTS, connectorId) ?? {})[field] ?? [])].map((text) => new URL(text));
+    if (url.protocol === "https:" && url.port === "" && documented.some((allowed) => sameEndpoint(url!, allowed))) return undefined;
+    const extra = connectorExtraEndpoints().allowed.filter((entry) => entry.connectorId === connectorId && entry.field === field);
+    if (extra.some((entry) => sameEndpoint(url!, entry.url))) return undefined;
+  }
+  return `channels.${connectorId}.${field} may only be ${want}`;
 }
 
 /** The endpoint URL a connector uses for a setting: its default when unset; throws (fails closed) when it isn't allowed. */
@@ -92,7 +142,7 @@ export function connectorEndpoint(connectorId: string, field: string, value: unk
   if (fallback === undefined) throw new Error(`${label}: no endpoint rule for ${connectorId}.${field}`);
   const configured = typeof value === "string" && value.trim() ? value.trim() : undefined;
   const problem = connectorEndpointProblem(connectorId, field, configured);
-  if (problem) throw new Error(`${label} ${field} may only be ${fallback} (a loopback stand-in only with ${CONNECTOR_STUB_ENV}=1 on the gateway host)`);
+  if (problem) throw new Error(`${label} ${field} may only be ${fallback} (another host only through ${CONNECTOR_EXTRA_HOSTS_ENV}, and a loopback stand-in only with ${CONNECTOR_STUB_ENV}=1, both in the gateway's environment)`);
   return configured ?? fallback;
 }
 
@@ -108,12 +158,11 @@ function hostOnlySetting(key: string): boolean {
 }
 
 /**
- * The problems an admin write of one connector's section would bring (Teams has its own check): a host-only setting
+ * The problems an admin write of one connector's section would bring: a host-only setting
  * given a new value (removing one, or a token file the Console stores for this connector, is allowed). Paths and
  * reasons only, never a value.
  */
 export function connectorWriteProblems(connectorId: string, before: unknown, after: unknown): Array<{ path: string; error: string }> {
-  if (connectorId === "teams") return [];
   const was = before && typeof before === "object" && !Array.isArray(before) ? (before as Record<string, unknown>) : {};
   const now = after && typeof after === "object" && !Array.isArray(after) ? (after as Record<string, unknown>) : {};
   const problems: Array<{ path: string; error: string }> = [];

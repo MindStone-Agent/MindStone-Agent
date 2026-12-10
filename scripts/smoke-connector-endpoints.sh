@@ -1,19 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The email, calendar, Telegram, Slack and Discord connectors' service URLs and credential settings (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c). Non-live: a
-# local listener stands where a service's endpoint would be and records every request; no outside host is contacted.
-#   E1 units: each endpoint setting accepts only the service's own URL (a loopback stand-in only with the stub flag),
-#      and an admin write may not set a credential ref or an endpoint (the Console's own token files excepted)
-#   E2 production (no stub flag): an admin write pointing a connector's endpoint at the listener, or naming a gateway
-#      credential as one of its credentials, is refused 422 with or without the advanced-settings permission;
-#      after a restart nothing reaches the listener; a whole section sent back with the host-set values unchanged
-#      saves, and one with a changed value is refused
-#   E3 production: the same settings written on the host (hand-edited) fail at startup, and nothing is sent
-#   E4 with the stub flag (MINDSTONE_CONNECTOR_ALLOW_STUB=1): a connector reaches the listener (the positive control),
-#      but one whose credential setting names a gateway credential doesn't start, and nothing carrying one is sent
-#   Synapse (self-hosted: its server address is a host setting, never pinned) is in E2 and E4.
-#   Binds gateway port base+90 and listener port base+85, serialize per smoke protocol.
+# Connector service URLs and credential settings (fixes a credential-exposure issue reported privately, GHSA-95v5-rhf2-g45c).
+# Non-live: a local listener records every request; no outside host is contacted. E1 units; E2 admin writes;
+# E3 host config without the stub flag; E4 with MINDSTONE_CONNECTOR_ALLOW_STUB=1.
+# Binds gateway port base+90 and listener port base+85; serialize per smoke protocol.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -80,7 +71,9 @@ delete process.env.MINDSTONE_CONNECTOR_ALLOW_STUB;
 assert.deepEqual(writes("telegram", {}, { tokenFile: "secrets/telegram-bot.token", tokenEnv: null, enabled: true }), []);
 assert.deepEqual(writes("slack", {}, { tokenFile: "secrets/slack-bot.token", appTokenFile: "secrets/slack-app.token" }), []);
 assert.deepEqual(writes("telegram", { tokenEnv: "X" }, { tokenEnv: "X" }), [], "unchanged");
-assert.deepEqual(writes("teams", {}, { tokenEnv: "X" }), [], "Teams has its own rules");
+assert.deepEqual(writes("teams", {}, { tokenEnv: "X", tokenUrl: "https://other.example/t", appIdFile: "/etc/hosts" }).map((p) => p.path).sort(), ["channels.teams.appIdFile", "channels.teams.tokenEnv", "channels.teams.tokenUrl"], "Teams follows the same rules");
+assert.deepEqual(writes("teams", {}, { tokenFile: "secrets/teams-app.secret" }), [], "Teams' own stored secret");
+assert.deepEqual(writes("synapse", {}, { tokenFile: "secrets/teams-app.secret" }).map((p) => p.path), ["channels.synapse.tokenFile"], "another connector's Console token file");
 assert.deepEqual(writes("email", {}, { tokenEnv: "A", clientIdFile: "secrets/b", clientSecretEnv: "C", tokenUrl: "https://other.example/t" }).map((p) => p.path).sort(),
   ["channels.email.clientIdFile", "channels.email.clientSecretEnv", "channels.email.tokenEnv", "channels.email.tokenUrl"]);
 assert.deepEqual(writes("telegram", {}, { tokenFile: "secrets/other.token" }).map((p) => p.path), ["channels.telegram.tokenFile"]);
@@ -113,6 +106,28 @@ for (const [label, build] of [["email", gmailProviderFromContext], ["calendar", 
   assert.throws(() => build(ctx({ tokenUrl: "https://other.example/token" })), /tokenUrl may only be/, `${label} tokenUrl`);
   assert.throws(() => build(ctx({ apiBaseUrl: "https://other.example" })), /apiBaseUrl may only be/, `${label} apiBaseUrl`);
 }
+// GovSlack's documented API host is allowed for Slack; another path on it is not.
+assert.equal(problem("slack", "apiBaseUrl", "https://slack-gov.com/api"), undefined, "GovSlack's API");
+assert.ok(problem("slack", "apiBaseUrl", "https://slack-gov.com/other"), "another path on GovSlack");
+assert.ok(problem("telegram", "apiBaseUrl", "https://slack-gov.com/api"), "GovSlack's host for another connector");
+// Operator-only extra endpoints, read from the gateway's environment only: each entry checked, bad ones ignored by
+// place and reason, an allowed one matched exactly (host, port and path).
+const { connectorExtraEndpoints: extra } = await import(`${root}/packages/mindstone-gateway/dist/connectors/endpoints.js`);
+const extraEnv = { MINDSTONE_CONNECTOR_EXTRA_HOSTS: "telegram=https://bot-api.internal.example:8081, slack.apiBaseUrl=https://u:p@x.example/api bogus telegram=http://bot-api.internal.example/x email.tokenUrl=https://tok.internal.example/t?x=1 discord=http://127.0.0.1:9/api" };
+const parsedExtra = extra(extraEnv);
+assert.deepEqual(parsedExtra.allowed.map((e) => `${e.connectorId}.${e.field}=${e.url.href}`), ["telegram.apiBaseUrl=https://bot-api.internal.example:8081/", "discord.apiBaseUrl=http://127.0.0.1:9/api"], "the allowed extra endpoints");
+assert.deepEqual(parsedExtra.problems.map((p) => p.index), [2, 3, 4, 5], "the ignored entries' places");
+assert.ok(!JSON.stringify(parsedExtra.problems).includes("u:p"), "an ignored entry's text is never kept");
+assert.deepEqual(extra({}), { allowed: [], problems: [] }, "unset");
+process.env.MINDSTONE_CONNECTOR_EXTRA_HOSTS = extraEnv.MINDSTONE_CONNECTOR_EXTRA_HOSTS;
+assert.equal(problem("telegram", "apiBaseUrl", "https://bot-api.internal.example:8081"), undefined, "an extra endpoint");
+assert.ok(problem("telegram", "apiBaseUrl", "https://bot-api.internal.example"), "the extra endpoint's host on another port");
+assert.ok(problem("telegram", "apiBaseUrl", "https://bot-api.internal.example:8081/other"), "the extra endpoint's host on another path");
+assert.ok(problem("slack", "apiBaseUrl", "https://x.example/api"), "an ignored entry allows nothing");
+assert.ok(problem("email", "apiBaseUrl", "https://bot-api.internal.example:8081"), "an extra endpoint is the named connector's only");
+// The admin API never sets it: the endpoint setting stays host-only, extra or not.
+assert.deepEqual(writes("telegram", {}, { apiBaseUrl: "https://bot-api.internal.example:8081" }).map((p) => p.path), ["channels.telegram.apiBaseUrl"], "an admin write of an extra endpoint");
+delete process.env.MINDSTONE_CONNECTOR_EXTRA_HOSTS;
 console.log("E1 ok");
 NODE
 
@@ -161,14 +176,13 @@ call() { curl -s -o "${BODY}" -w '%{http_code}' -X "$1" "${ADMIN[@]}" "${BASE}$2
 # nothing_sent <step>: the listener got no request carrying one of the run's credentials (or none at all with "any").
 nothing_sent() {
   if [[ "${2:-}" == any && -s "${REQUESTS}" ]]; then fail "$1" "the listener got a request: $(head -c 300 "${REQUESTS}")"; fi
+  # Every credential seen, each with the stand-ins that got it (never a value).
+  local found="" value
   for value in "${ENDPOINTS_GATEWAY_TOKEN}" "${ENDPOINTS_ADMIN_TOKEN}"; do
-    if grep -qF "${value}" "${REQUESTS}"; then
-      # Which stand-in endpoints got it (the first path segment names the connector), never the value.
-      where="$(VALUE="${value}" node -e 'const lines=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse); console.log([...new Set(lines.filter((l)=>JSON.stringify(l).includes(process.env.VALUE)).map((l)=>l.url.split("/")[1]))].join(", "))' "${REQUESTS}")"
-      fail "$1" "the listener got a request carrying a gateway credential (at the stand-ins for: ${where})"
-    fi
+    grep -qF "${value}" "${REQUESTS}" || continue
+    found+="$(VALUE="${value}" node -e 'const lines=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse); console.log([...new Set(lines.filter((l)=>JSON.stringify(l).includes(process.env.VALUE)).map((l)=>l.url.split("/")[1]))].join(", "))' "${REQUESTS}"), "
   done
-  return 0
+  [[ -z "${found}" ]] || fail "$1" "the listener got a request carrying a gateway credential (at the stand-ins for: ${found%, })"
 }
 # sections <mode>: every connector's section, as JSON. mode refused: settings that must be refused (endpoints at the
 # listener, a gateway credential as each one's secret); mode stub: endpoints at the listener with each one's own credentials.
@@ -254,6 +268,29 @@ for id in email calendar telegram slack discord; do
   grep -q 'may only be' "${status}" || fail E3 "${id}'s error doesn't say why: $(cat "${status}")"
 done
 stop_gateway
+# An extra endpoint set in the gateway's own environment (MINDSTONE_CONNECTOR_EXTRA_HOSTS) is allowed for that connector
+# only, and the startup log says so. The same value in the config file does nothing.
+TG_ONLY="$(node -e 'const L=process.env.LISTENER; console.log(JSON.stringify({ telegram: { enabled: true, tokenEnv: "ENDPOINTS_TELEGRAM", apiBaseUrl: `${L}/telegram`, allowedSenders: [] } }))')"
+host_channels "${TG_ONLY}"
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.MINDSTONE_CONNECTOR_EXTRA_HOSTS = `telegram=${process.env.LISTENER}/telegram`; c.gateway.env = { MINDSTONE_CONNECTOR_EXTRA_HOSTS: `telegram=${process.env.LISTENER}/telegram` }; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+: >"${REQUESTS}"
+start_gateway
+grep -q '/telegram/' "${REQUESTS}" && fail E3 "the extra endpoint was taken from the config file"
+grep -q 'may only be' "${DATA}/connectors/telegram/status.json" 2>/dev/null || fail E3 "Telegram started on an endpoint set in the config file: $(cat "${DATA}/connectors/telegram/status.json" 2>/dev/null)"
+stop_gateway
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.MINDSTONE_CONNECTOR_EXTRA_HOSTS; delete c.gateway.env; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+export MINDSTONE_CONNECTOR_EXTRA_HOSTS="telegram=${LISTENER}/telegram slack=https://u:p@x.example/api"
+: >"${REQUESTS}"
+start_gateway
+for _ in $(seq 1 20); do grep -q '/telegram/' "${REQUESTS}" && break; sleep 0.5; done
+grep -q "/telegram/bot${ENDPOINTS_TELEGRAM}/" "${REQUESTS}" || fail E3 "Telegram didn't use the extra endpoint from the environment"
+nothing_sent "E3 an extra endpoint"
+grep -qF "[mindstone] MINDSTONE_CONNECTOR_EXTRA_HOSTS: channels.telegram.apiBaseUrl may also be ${LISTENER}/telegram" "${LOG_DIR}/gateway.log" || fail E3 "the startup log doesn't name the extra endpoint"
+grep -qF "[mindstone] ERROR: MINDSTONE_CONNECTOR_EXTRA_HOSTS entry 2 is ignored: its URL has credentials" "${LOG_DIR}/gateway.log" || fail E3 "the startup log doesn't name the ignored entry"
+grep -q 'u:p@' "${LOG_DIR}/gateway.log" && fail E3 "an ignored entry's text is in the log"
+stop_gateway
+unset MINDSTONE_CONNECTOR_EXTRA_HOSTS
+host_channels "$(sections stub)"
 
 # --- E4. With the stub flag ---
 export MINDSTONE_CONNECTOR_ALLOW_STUB=1
@@ -286,6 +323,32 @@ for id in telegram discord; do
   grep -q 'credential refused' "${DATA}/connectors/${id}/status.json" 2>/dev/null || fail E4 "${id} started on a copied gateway credential: $(cat "${DATA}/connectors/${id}/status.json" 2>/dev/null)"
 done
 stop_gateway
+# One startup guard per connector, so no other guard can stand in for it: another connector's token file (Telegram
+# and Synapse share one), another connector's token variable (Slack and Discord share one), a gateway credential's
+# variable name holding an unrelated value (email), a link to a gateway credential file (calendar), and Microsoft
+# Teams naming a gateway credential.
+export MINDSTONE_AGENT_GATEWAY_TOKEN="endpoints-default-name-${RAND}"
+(umask 077; printf '%s\n' "${ENDPOINTS_TELEGRAM}" >"${DATA}/secrets/telegram-bot.token")
+ln -sf "${ADMIN_TOKEN_FILE}" "${DATA}/secrets/linked.token"
+guards="$(node -e 'const L=process.env.LISTENER; console.log(JSON.stringify({
+  telegram: { enabled: true, tokenFile: "secrets/telegram-bot.token", apiBaseUrl: `${L}/telegram`, allowedSenders: [] },
+  synapse: { enabled: true, baseUrl: `${L}/synapse`, tokenFile: "secrets/telegram-bot.token", handle: "endpoints-smoke", channels: ["general"], pollMs: 1000 },
+  slack: { enabled: true, tokenEnv: "ENDPOINTS_SLACK", appTokenEnv: "ENDPOINTS_APP", apiBaseUrl: `${L}/slack`, allowedSenders: [] },
+  discord: { enabled: true, tokenEnv: "ENDPOINTS_SLACK", apiBaseUrl: `${L}/discord`, allowedSenders: [], allowedGuilds: [] },
+  email: { enabled: true, tokenEnv: "MINDSTONE_AGENT_GATEWAY_TOKEN", clientIdEnv: "ENDPOINTS_CLIENT_ID", clientSecretEnv: "ENDPOINTS_CLIENT_SECRET", apiBaseUrl: `${L}/email`, tokenUrl: `${L}/email/token`, pollIntervalMs: 60000, allowedSenders: [] },
+  calendar: { enabled: true, tokenEnv: "ENDPOINTS_REFRESH", clientIdEnv: "ENDPOINTS_CLIENT_ID", clientSecretFile: "secrets/linked.token", apiBaseUrl: `${L}/calendar`, tokenUrl: `${L}/calendar/token`, pollIntervalMs: 60000, allowedSenders: [] },
+  teams: { enabled: true, appId: "11111111-2222-3333-4444-5555555555aa", tenantId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", tokenEnv: "ENDPOINTS_GATEWAY_TOKEN", allowedSenders: [] },
+}))')"
+host_channels "${guards}"
+: >"${REQUESTS}"
+start_gateway
+nothing_sent "E4 guards" any
+for id in telegram synapse slack discord email calendar teams; do
+  grep -q 'credential refused' "${DATA}/connectors/${id}/status.json" 2>/dev/null || fail E4 "${id} started past a credential guard: $(cat "${DATA}/connectors/${id}/status.json" 2>/dev/null)"
+done
+stop_gateway
+rm -f "${DATA}/secrets/linked.token"
+unset MINDSTONE_AGENT_GATEWAY_TOKEN
 for value in "${ENDPOINTS_GATEWAY_TOKEN}" "${ENDPOINTS_ADMIN_TOKEN}"; do
   grep -qF "${value}" "${LOG_DIR}/gateway.log" && fail E4 "a gateway credential is in the gateway log"
 done

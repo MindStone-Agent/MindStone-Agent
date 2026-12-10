@@ -7048,7 +7048,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // A connector's service URLs and credential settings are set on the gateway host (fixes a credential-exposure
       // issue reported privately, GHSA-95v5-rhf2-g45c): an admin write may only remove one, or point a token file at
       // the one the Console stores for that connector; a value equal to the stored one is no change, so a whole section
-      // sent back saves. Refused with or without the advanced-settings permission. Microsoft Teams has its own rules.
+      // sent back saves. Refused with or without the advanced-settings permission, for every connector.
       if (section === "channels") {
         const channelsBefore = (current.channels ?? {}) as Record<string, unknown>;
         const channelsAfter = (merged ?? {}) as Record<string, unknown>;
@@ -7500,7 +7500,7 @@ const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["
  * reported privately, GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
  * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
  * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
- * never a value. Microsoft Teams has its own check.
+ * never a value.
  */
 function connectorCredentialProblem(
   connectorId: string,
@@ -10428,7 +10428,8 @@ export async function startConfiguredConnectors(): Promise<void> {
     }
     try {
       const channelConfig = channels[connectorId] ?? {};
-      if (connectorId !== "teams") {
+      {
+        // Every connector, Microsoft Teams included.
         const paths = runtimePathsFromEnv();
         const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
         if (problem) {
