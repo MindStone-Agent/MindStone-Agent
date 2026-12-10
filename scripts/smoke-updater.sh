@@ -76,6 +76,9 @@ case "${args}" in
     cp -RP "${FAKE_CONTAINER}/update-request.json" "${dest}" ;;
   *" exec -T gateway rm -f "*) rm -rf "${FAKE_CONTAINER}/update-request.json" ;;
   *" images -q gateway"*) exit 0 ;;
+  # The Console's database (#453): mongodump answers unless a test says it's missing or fails.
+  *" exec -T mongodb sh -c command -v mongodump"*) [[ ! -e "${FAKE_CONTAINER}/../no-mongodump" ]] || exit 1; echo /usr/bin/mongodump ;;
+  *" exec -T mongodb mongodump "*) [[ ! -e "${FAKE_CONTAINER}/../mongodump-fails" ]] || exit 1; [[ -e "${FAKE_CONTAINER}/../mongodump-empty" ]] || printf 'fake mongodump archive' ;;
   *" volume inspect "*) exit 1 ;;
   *) exit 0 ;;
 esac
@@ -205,6 +208,13 @@ BK="$(field "${S}/status.json" backup)"
 [[ "$(stat -f '%Lp' "${BK}" 2>/dev/null || stat -c '%a' "${BK}")" == 700 ]] || { echo "the backup should be private (700)" >&2; exit 1; }
 grep -q '"outcome": "succeeded"' "${S}/history.jsonl" || { echo "the history should record the update" >&2; exit 1; }
 grep -q "^request /repos/MindStone-Agent/MindStone-Agent/releases/tags/v0.3.0-beta " "${T}/stub.log" || { echo "the release should be asked of the updater's own repo" >&2; exit 1; }
+# The Console's database is in the backup (#453), private, and the status names the version updated from.
+[[ "$(cat "${BK}/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || { echo "the backup should hold the Console's database dump" >&2; exit 1; }
+[[ "$(stat -f '%Lp' "${BK}/mongodb.archive.gz" 2>/dev/null || stat -c '%a' "${BK}/mongodb.archive.gz")" == 600 ]] || { echo "the database dump should be 600" >&2; exit 1; }
+want "${S}/status.json" fromVersion 0.2.0-beta "the version updated from (#453)"
+# macOS (this machine, or the stub's default): the heartbeat carries no linger field.
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if ("linger" in h) process.exit(1)' "${S}/updater.json" \
+  || { echo "a heartbeat off Linux should have no linger field" >&2; exit 1; }
 
 # --- 5. Within the cooldown: refused.
 rm -f "${S}/status.json" "${T}/installs.log"; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"2026-12-06T01:05:00Z"}'
@@ -232,6 +242,44 @@ run
 want "${S}/status.json" state failed "v0.6.0-beta with no installer"
 want_like "${S}/status.json" error "*installer could not be downloaded*" "v0.6.0-beta: the reason"
 [[ -f "${DIR}/updater/last-attempt" && ! -f "${DIR}/updater/last-refused" ]] || { echo "a failure after the backup should start the cooldown and no pause" >&2; exit 1; }
+
+# --- 6c. The Console's database can't be dumped (#453): the update stops before anything changes.
+for case in "no-mongodump|*mongodump isn't in its container*" "mongodump-fails|*(mongodump failed)*" "mongodump-empty|*backup came out empty*"; do
+  flag="${case%%|*}"; why="${case#*|}"
+  touch "${T}/${flag}"
+  fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+  run
+  rm -f "${T}/${flag}"
+  want "${S}/status.json" state failed "${flag}"
+  want_like "${S}/status.json" error "${why}" "${flag}: the reason"
+  [[ ! -f "${T}/installs.log" ]] || { echo "${flag}: nothing should be installed without a database backup" >&2; exit 1; }
+  part="$(field "${S}/status.json" log)"; part="${part%/update.log}"
+  [[ -d "${part}" && ! -e "${part}/files" ]] || { echo "${flag}: the unfinished backup should be taken out, leaving the log: $(ls -a "${part}")" >&2; exit 1; }
+done
+
+# --- 6d. Only the newest BACKUP_KEEP (5) backups are kept, this run's included; a folder that holds only a
+# run's log goes after 7 days (#453).
+for n in 1 2 3 4 5 6; do mkdir -p "${DIR}/backups/20200101T00000${n}Z/files"; done
+mkdir -p "${DIR}/backups/20200101T000000Z-logonly" "${DIR}/backups/29990101T000000Z-recentlog"
+touch -t 202001010000 "${DIR}/backups/20200101T000000Z-logonly"
+fresh; request '{"version":"0.3.0-beta","requestedBy":"admin1","at":"x"}'
+run
+want "${S}/status.json" state succeeded "an update with older backups around"
+kept="$(find "${DIR}/backups" -mindepth 2 -maxdepth 2 -type d -name files | wc -l | tr -d ' ')"
+[[ "${kept}" == 5 ]] || { echo "5 backups should be kept, not ${kept}: $(ls "${DIR}/backups")" >&2; exit 1; }
+[[ -d "$(field "${S}/status.json" backup)/files" ]] || { echo "this run's backup should be one of them" >&2; exit 1; }
+[[ ! -e "${DIR}/backups/20200101T000001Z" && ! -e "${DIR}/backups/20200101T000002Z" && -e "${DIR}/backups/20200101T000006Z" ]] || { echo "the oldest backups should go first: $(ls "${DIR}/backups")" >&2; exit 1; }
+[[ ! -e "${DIR}/backups/20200101T000000Z-logonly" && -e "${DIR}/backups/29990101T000000Z-recentlog" ]] || { echo "only a log folder older than 7 days should go: $(ls "${DIR}/backups")" >&2; exit 1; }
+
+# --- 6e. On Linux the heartbeat says whether this user lingers (#453), as a boolean.
+printf '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo Linux; else exec /usr/bin/uname "$@"; fi\n' > "${T}/bin/uname"
+printf '#!/usr/bin/env bash\necho "${FAKE_LINGER:-no}"\n' > "${T}/bin/loginctl"
+chmod +x "${T}/bin/uname" "${T}/bin/loginctl"
+fresh; run
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (h.linger !== false) process.exit(1)' "${S}/updater.json" || { echo "Linux without lingering: linger should be false: $(cat "${S}/updater.json")" >&2; exit 1; }
+FAKE_LINGER=yes bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1
+node -e 'const h=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if (h.linger !== true) process.exit(1)' "${S}/updater.json" || { echo "Linux with lingering: linger should be true" >&2; exit 1; }
+rm -f "${T}/bin/uname" "${T}/bin/loginctl"
 
 # --- 7. A failed health check: rolled back to the previous refs.
 fresh; touch "${T}/unhealthy"
@@ -310,6 +358,7 @@ for case in "0.1.0-beta|*not newer than the installed v0.2.0-beta*downgrade*|an 
   run
   want "${S}/status.json" state refused "${what} (v${v})"
   want_like "${S}/status.json" error "${why}" "the reason for ${what}"
+  want "${S}/status.json" fromVersion 0.2.0-beta "a refusal names the installed version too (#453)"
   [[ ! -f "${T}/installs.log" ]] || { echo "${what} should install nothing" >&2; exit 1; }
 done
 # The release 0.2.0 ranks above the installed 0.2.0-beta: accepted.
@@ -409,9 +458,47 @@ held_pid=$!
 wait_state running 20 || { rm -f "${T}/hold"; echo "the second held run should say running" >&2; exit 1; }
 kill -9 "${held_pid}" 2>/dev/null || true; wait "${held_pid}" 2>/dev/null || true
 rm -f "${T}/hold"
+[[ "$(sed -n 's/^pid=//p' "${DIR}/updater/.lock/owner" 2>/dev/null)" == "${held_pid}" ]] || { echo "the lock should name the run that holds it (pid ${held_pid}): $(cat "${DIR}/updater/.lock/owner" 2>/dev/null)" >&2; exit 1; }
+# Taken over by the next run at once, not after six hours (#453 review 5).
+run
+want "${S}/status.json" state failed "a run killed in its network phase: the next run takes its lock over at once"
+want_like "${S}/status.json" error "*interrupted*" "the reason says interrupted"
+[[ ! -e "${DIR}/updater/.lock" ]] || { echo "the run that took the lock over should leave none behind" >&2; exit 1; }
+[[ "$(gateway_decision)" == ok ]] || { echo "after an interrupted run is marked failed, a request should be accepted" >&2; exit 1; }
+
+# --- 15. Whose lock it is (#453 review 5). The boot this machine is in, read as the updater reads it.
+if [[ -r /proc/sys/kernel/random/boot_id ]]; then this_boot="$(cat /proc/sys/kernel/random/boot_id)"; else this_boot="$(sysctl -n kern.bootsessionuuid)"; fi
+[[ -n "${this_boot}" ]] || { echo "this machine's boot couldn't be read" >&2; exit 1; }
+busy_status() { printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x"}' > "${S}/status.json"; }
+own_lock() { mkdir -p "${DIR}/updater/.lock"; printf 'pid=%s\nboot=%s\n' "$1" "$2" > "${DIR}/updater/.lock/owner"; }
+# A live run in this boot holds it: left alone, its status untouched, also where ps fails (round 6: a run
+# that ps couldn't read was taken for gone).
+sleep 60 & live_pid=$!
+fresh; busy_status; own_lock "${live_pid}" "${this_boot}"
+run
+want "${S}/status.json" state running "a live run's lock is left alone"
+[[ -d "${DIR}/updater/.lock" ]] || { echo "a live run's lock should stay" >&2; exit 1; }
+mkdir -p "${T}/nops"; printf '#!/bin/sh\nexit 127\n' > "${T}/nops/ps"; chmod +x "${T}/nops/ps"
+PATH="${T}/nops:${PATH}" bash "${UPDATER}" --dir "${DIR}" >>"${T}/updater.log" 2>&1 || { echo "the updater exited non-zero without ps" >&2; exit 1; }
+want "${S}/status.json" state running "a live run's lock is left alone where ps fails"
+# The same live process, but the lock is from an earlier boot: taken over.
+own_lock "${live_pid}" "an-earlier-boot"
+run
+want "${S}/status.json" state failed "a lock from an earlier boot is taken over"
+kill "${live_pid}" 2>/dev/null || true; wait "${live_pid}" 2>/dev/null || true
+# An id no process has: taken over.
+sleep 0 & dead_pid=$!; wait "${dead_pid}" 2>/dev/null || true
+fresh; busy_status; own_lock "${dead_pid}" "${this_boot}"
+run
+want "${S}/status.json" state failed "a lock whose run's id no process has is taken over"
+# A lock that names no run, and is fresh: left alone (an older updater's, or one being taken this instant).
+fresh; busy_status; rm -rf "${DIR}/updater/.lock"; mkdir "${DIR}/updater/.lock"
+run
+want "${S}/status.json" state running "a fresh lock that names no run is left alone"
+# The same lock, over six hours old: taken over, as before.
 touch -t "$(date -v-7H +%Y%m%d%H%M 2>/dev/null || date -d '7 hours ago' +%Y%m%d%H%M)" "${DIR}/updater/.lock"
 run
-want "${S}/status.json" state failed "a run killed in its network phase, once its lock is stale"
-want_like "${S}/status.json" error "*interrupted*" "the reason says interrupted"
+want "${S}/status.json" state failed "a lock that names no run, over six hours old, is taken over"
+rm -f "${S}/status.json"
 
 echo "Host updater smoke test passed."

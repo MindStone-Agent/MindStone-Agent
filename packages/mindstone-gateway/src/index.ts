@@ -51,7 +51,7 @@ import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewi
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
-import { cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
+import { auditFinishedUpdate, cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -4454,7 +4454,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (req.method === "GET" && url.pathname === "/admin/updates") {
     // Release checks (#322): this install's version and the newest release the last check saw.
-    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    const updater = readUpdaterView(paths.dataDir);
+    auditFinishedUpdateRun(paths.dataDir, updater.status);
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/status") {
@@ -8781,6 +8783,25 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
 }
 
 /** Append-only audit of admin writes and refusals, with the deciding user id. Never holds secret values. */
+/** `update_finished` for a run the gateway hasn't audited yet (#453); a failure to audit never fails a read. */
+function auditFinishedUpdateRun(dataDir: string, status: Record<string, unknown> | null): void {
+  try {
+    auditFinishedUpdate(dataDir, status, (entry) =>
+      appendAdminAudit(dataDir, {
+        userId: entry.requestedBy ?? null,
+        action: "update_finished",
+        ...(entry.version ? { version: entry.version } : {}),
+        ...(entry.fromVersion ? { fromVersion: entry.fromVersion } : {}),
+        outcome: entry.outcome,
+        ...(entry.backup ? { backup: entry.backup } : {}),
+        ...(entry.error ? { error: entry.error.slice(0, 200) } : {}),
+      }),
+    );
+  } catch {
+    // The status or the key file couldn't be read or written: the next read tries again.
+  }
+}
+
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
   // Caller-chosen strings (user id, path) are capped so one entry stays small.
@@ -10586,8 +10607,19 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   activeEgressSync = egressSync;
   // Release checks (#322): read-only, off with updates.check false.
   const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
+  // An update's outcome is audited when it finishes (#453), whether or not anyone opens the Updates card:
+  // the updater's status is read once a minute. Only a stack with the status folder mounted has one.
+  const finishedUpdateTimer = process.env.MINDSTONE_UPDATE_STATUS_DIR
+    ? setInterval(() => {
+        const dataDir = runtimePathsFromEnv().dataDir;
+        auditFinishedUpdateRun(dataDir, readUpdaterView(dataDir).status);
+        // A test setting (the update-check smoke) shortens the wait; anything else is once a minute.
+      }, Math.max(500, Number(process.env.MINDSTONE_UPDATE_AUDIT_POLL_MS) || 60_000))
+    : undefined;
+  finishedUpdateTimer?.unref();
   server.on("close", () => {
     updateChecks.stop();
+    if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
   });
