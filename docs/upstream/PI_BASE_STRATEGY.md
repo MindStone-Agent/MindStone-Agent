@@ -53,6 +53,14 @@ git subtree pull --prefix vendor/pi https://github.com/earendil-works/pi main --
 
 Review the resulting diff before merging any MindStone overlay changes.
 
+## Local patches that must survive an update
+
+`vendor/pi` carries these MindStone patches. Each block is marked in the source with its name. After an update, check every one is still in place and run its smoke; the smoke fails if the patch is lost.
+
+| Patch | Files | Smoke |
+|---|---|---|
+| Provider key sources (GHSA-95v5-rhf2-g45c): an optional host policy over which provider key and header values Pi resolves | `packages/coding-agent/src/core/resolve-config-value.ts`, `packages/coding-agent/src/core/provider-composer.ts` | `npm run smoke:provider-key-sources` (the gateway also refuses to load a Pi base without the policy hook) |
+
 ## Fork trigger
 
 Create a MindStone-owned fork only if one of these becomes true:

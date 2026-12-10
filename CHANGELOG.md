@@ -6,6 +6,13 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Security
+- **Providers:** key settings hardened (GHSA-95v5-rhf2-g45c).
+
+### Upgrade notes
+- **Provider keys and headers that start with `!`, or that name a gateway credential, are refused** unless the gateway starts with `MINDSTONE_ALLOW_KEY_COMMANDS=1` in its environment (host-only: no admin route or config sets it). This covers `models.json` (provider `apiKey`, provider, model and `modelOverrides` headers) and stored keys in `auth.json`. A refused provider is not usable, and its turns fail naming the provider and the field. The doctor lists refused providers, and warns while the flag is on. See `docs/operations/ISOLATION.md`.
+- **A native install rebuilds the Pi base after updating** (`npm run build:pi`, as `scripts/install-native.sh` does): the gateway refuses to load a Pi build made before this release. Docker images build both.
+
 ## [0.3.6-beta] - 2026-12-09
 
 Tested with **MindStone Console 0.2.4-beta**.

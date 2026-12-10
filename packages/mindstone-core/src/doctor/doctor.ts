@@ -3,7 +3,7 @@ import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
@@ -28,6 +28,7 @@ import {
   getConnectorVisibilityStatuses,
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
+import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
@@ -85,6 +86,12 @@ export type MindStoneDoctorOptions = {
    * The gateway's doctor passes it; the CLI can't read the gateway's stored secrets, so it doesn't.
    */
   webSearchProbe?: { ok: boolean; error?: string; results?: number };
+  /**
+   * Whether a value is one of the gateway's own credentials (GHSA-95v5-rhf2-g45c). The gateway's doctor
+   * passes it, so a provider value reading a variable that holds one is flagged too; the CLI can't
+   * read the gateway's credentials, so it flags gateway credential variables by name only.
+   */
+  holdsGatewayCredential?: (value: string) => boolean;
 };
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
@@ -777,6 +784,40 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "No custom local/cloud providers in isolated models.json",
       "use onboarding or `mindstone config --section routing` to register Ollama/LM Studio/Ollama Cloud",
     );
+  }
+
+  // Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's Pi agent directory, and the isolated one when routing.pi.agentDir names another.
+  // A relative routing.pi.agentDir is the gateway's: it runs from the project root.
+  const keySourceDirs = [paths.piAgentDir, ...(typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? [resolvePath(paths.root, config.routing.pi.agentDir)] : [])];
+  const refusedKeySources = findRefusedKeySources(keySourceDirs, config, { env, ...(options.holdsGatewayCredential ? { holdsGatewayCredential: options.holdsGatewayCredential } : {}) });
+  if (providerKeySourcesAllowed()) {
+    check(
+      checks,
+      "warn",
+      "provider.keySources",
+      `Provider key and header values starting with "!" or naming a gateway credential are allowed (${PROVIDER_KEY_SOURCES_ENV}=1)`,
+      `set on the gateway host; they are not refused${refusedKeySources.length ? ` (${refusedKeySources.length} in use)` : ""}`,
+    );
+  } else if (refusedKeySources.length === 0) {
+    check(checks, "pass", "provider.keySources", "No provider key or header value starts with \"!\" or names a gateway credential");
+  } else {
+    const seen = new Map<string, number>();
+    for (const source of refusedKeySources) {
+      // One id per line: a provider refused in several fields or folders gets " (2)", " (3)", ...
+      const shownId = printableKeySourceText(source.providerId);
+      const count = (seen.get(shownId) ?? 0) + 1;
+      seen.set(shownId, count);
+      const why = source.reason.kind === "bang"
+        ? 'starts with "!"'
+        : `names ${printableKeySourceText(source.reason.name)}, a gateway credential`;
+      check(
+        checks,
+        "fail",
+        `provider.keySource.${shownId}${count > 1 ? ` (${count})` : ""}`,
+        `Provider ${printableKeySourceText(source.providerId)}: its ${printableKeySourceText(source.field)} ${why}; refused`,
+        `${source.file} in ${printableKeySourceText(source.dir)}; the gateway doesn't use the provider until that value is changed on the gateway host, or the host operator sets ${PROVIDER_KEY_SOURCES_ENV}=1`,
+      );
+    }
   }
 
   const personasDir = personasDirFromConfig(config, paths);

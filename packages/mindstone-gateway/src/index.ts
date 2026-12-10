@@ -32,6 +32,7 @@ import {
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
+import { gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -62,6 +63,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
+import { credentialCandidates } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -4772,7 +4774,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}) });
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
+    const credentialConfigPath = resolveConfigPath(process.env, paths);
+    const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
+    const holdsCredential = (value: string): boolean => holdsGatewayCredential(value, credentialConfig, credentialConfigPath);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -6569,7 +6575,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
-      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && holdsGatewayCredential(envValue.trim(), loaded.config, configPath))) {
+      // Compared as the provider key source policy compares it (whole and word by word), so the gateway never writes a value it would refuse.
+      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && credentialCandidates(envValue).some((part) => holdsGatewayCredential(part, loaded.config, configPath)))) {
         refuseHostCredential();
         return;
       }
@@ -7349,50 +7356,6 @@ function pointsAtSameFile(a: string, b: string): boolean {
   return withLinkTarget(a).some((x) => withLinkTarget(b).some((y) => sameFile(x, y)));
 }
 
-/**
- * Names of the environment variables holding the gateway's own credentials,
- * the defaults included (gateway-auth.ts reads MINDSTONE_AGENT_GATEWAY_TOKEN
- * and _PASSWORD when none is configured).
- */
-function gatewayCredentialEnvNames(config: MindStoneConfig | undefined): string[] {
-  const gateway = config?.gateway as { auth?: { tokenEnv?: unknown; passwordEnv?: unknown }; admin?: { tokenEnv?: unknown } } | undefined;
-  return [gateway?.auth?.tokenEnv, gateway?.auth?.passwordEnv, gateway?.admin?.tokenEnv, "MINDSTONE_AGENT_GATEWAY_TOKEN", "MINDSTONE_AGENT_GATEWAY_PASSWORD"]
-    .filter((name): name is string => typeof name === "string" && name.trim() !== "")
-    .map((name) => name.trim());
-}
-
-/**
- * Whether a value is one of the gateway's own credentials: the credential in
- * use, or what any configured credential file holds (a file another setting
- * takes precedence over is still the gateway's).
- */
-function holdsGatewayCredential(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  if (isGatewayCredentialValue(value, config, configPath)) return true;
-  return hostCredentialFiles(config, configPath).some((file) => {
-    try {
-      const held = readFileSync(file, "utf-8").trim();
-      return held.length > 0 && held === value;
-    } catch {
-      return false;
-    }
-  });
-}
-
-/**
- * Whether a value is the service token or password as the gateway resolves
- * them, or the admin credential (by its digest). Catches a credential copied
- * into a secret or another variable.
- */
-function isGatewayCredentialValue(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  const candidate = value.trim();
-  if (!candidate) return false;
-  const auth = resolveGatewayAuthRequirement({ config: config?.gateway?.auth as Parameters<typeof resolveGatewayAuthRequirement>[0]["config"], configPath });
-  const resolved = auth as { token?: string; password?: string };
-  if ((resolved.token && resolved.token.trim() === candidate) || (resolved.password && resolved.password.trim() === candidate)) return true;
-  const adminDigest = resolveAdminDigest(config, configPath);
-  return Boolean(adminDigest && createHash("sha256").update(candidate).digest().equals(adminDigest));
-}
-
 /** Providers in the isolated models.json for the Console: URL credentials masked, and the key only named, never shown. */
 function registeredProviders(agentDir: string): {
   unreadable: boolean;
@@ -7560,14 +7523,6 @@ function parseProviderRegistration(
     baseUrl,
     ...(models ? { models } : {}),
   };
-}
-
-/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files). */
-function hostCredentialFiles(config: MindStoneConfig | undefined, configPath: string): string[] {
-  const gateway = config?.gateway as { auth?: { tokenFile?: unknown }; admin?: { tokenFile?: unknown } } | undefined;
-  return [gateway?.auth?.tokenFile, gateway?.admin?.tokenFile]
-    .filter((file): file is string => typeof file === "string" && file.trim() !== "")
-    .map((file) => (isAbsolute(file) ? resolvePath(file) : resolvePath(dirname(configPath), file)));
 }
 
 /** A JSON object body, or an error response (then undefined). */

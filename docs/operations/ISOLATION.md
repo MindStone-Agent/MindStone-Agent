@@ -82,6 +82,25 @@ export ANTHROPIC_API_KEY="..."
 
 `.runtime/` is gitignored.
 
+## Provider key sources (`MINDSTONE_ALLOW_KEY_COMMANDS`)
+
+By default the gateway refuses a provider's `apiKey` or header value in `models.json` (provider, model and `modelOverrides` headers), or a stored key in `auth.json`, that:
+
+- starts with `!`; or
+- names one of the gateway's own credentials with `$VAR` or `${VAR}`: the gateway token, password or admin token variable (configured, or the defaults `MINDSTONE_AGENT_GATEWAY_TOKEN` and `MINDSTONE_AGENT_GATEWAY_PASSWORD`), or any variable holding one of those credentials or the gateway's token file's contents (compared whole, and by its space-separated words of 8 characters or more). Other references, such as `$OPENAI_API_KEY`, work as before.
+
+A provider with a refused value is not usable: a turn or a provider Test on it fails with an error naming the provider and the field, never the value, even when a stored key or a key in the gateway's environment would otherwise serve it. It is also left out of the available models, except in three cases that stay listed and fail their turns: a provider signed in with OAuth, a provider whose only refused values are model or `modelOverrides` headers, and a built-in provider refused for its stored key while the gateway's environment has a key for it.
+
+The doctor lists refused providers: the Console's doctor fails a line for each refused value; `mindstone doctor` does too, except for a variable holding a gateway credential under another name, which only the gateway can check.
+
+To allow these values, the host operator starts the gateway with:
+
+```bash
+export MINDSTONE_ALLOW_KEY_COMMANDS=1   # exactly 1
+```
+
+in the gateway's environment (`.runtime/env.local` for a native gateway, the gateway service's environment in Docker). It is host-only: the gateway reads it once when it starts, and no admin API route or config section can set it. While it is on, the doctor shows a warning, "Provider key and header values starting with "!" or naming a gateway credential are allowed (MINDSTONE_ALLOW_KEY_COMMANDS=1)". `mindstone doctor` reports the flag as set in its own environment, the terminal it runs in; the Console's doctor reports the gateway's own.
+
 ## Docker isolation
 
 Docker must use MindStone-Agent-specific named volumes. Do not mount host `~/.pi/agent`.

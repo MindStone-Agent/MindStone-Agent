@@ -1,6 +1,10 @@
 /**
  * Resolve configuration values that may be shell commands, environment variables, or literals.
  * Used by auth-storage.ts and model-registry.ts.
+ *
+ * MindStone patch (provider key sources): this file carries a local patch, the blocks marked
+ * "MindStone patch (provider key sources)". It must survive every vendor/pi update;
+ * `npm run smoke:provider-key-sources` fails if it is lost. See docs/upstream/PI_BASE_STRATEGY.md.
  */
 
 import { execSync, spawnSync } from "child_process";
@@ -112,6 +116,58 @@ function resolveTemplate(parts: TemplatePart[], env?: Record<string, string>): s
 	return resolved;
 }
 
+// MindStone patch (provider key sources): an optional host policy over which values may be resolved.
+// Without one (upstream Pi), every value resolves as before.
+/** What a config value is: one starting with "!", or a reference to an environment variable (and its value). */
+export type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string };
+
+export interface ConfigValuePolicy {
+	/** Whether a value from this source may be resolved. */
+	allows(source: ConfigValueSource): boolean;
+	/** The error for a refused value. It is given the field's description and the source, never the value. */
+	refusal(description: string, source: { kind: "bang" } | { kind: "env"; name: string }): string;
+}
+
+/** A value the host policy refused. Its message names the field, never the value. */
+export class ConfigValueRefusedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ConfigValueRefusedError";
+	}
+}
+
+let configValuePolicy: ConfigValuePolicy | undefined;
+
+/** Install (or, with undefined, remove) the host policy. Process-wide. */
+export function setConfigValuePolicy(policy: ConfigValuePolicy | undefined): void {
+	configValuePolicy = policy;
+}
+
+function refusedConfigValueSource(
+	config: string,
+	env?: Record<string, string>,
+): { kind: "bang" } | { kind: "env"; name: string } | undefined {
+	const policy = configValuePolicy;
+	if (!policy) return undefined;
+	const reference = parseConfigValueReference(config);
+	if (reference.type === "command") return policy.allows({ kind: "bang" }) ? undefined : { kind: "bang" };
+	for (const name of getTemplateEnvVarNames(reference.parts)) {
+		if (!policy.allows({ kind: "env", name, value: resolveEnvConfigValue(name, env) })) return { kind: "env", name };
+	}
+	return undefined;
+}
+
+/** Whether a host policy is installed. */
+export function hasConfigValuePolicy(): boolean {
+	return configValuePolicy !== undefined;
+}
+
+/** Whether the host policy lets this value be resolved (always true without a policy). */
+export function isConfigValueAllowed(config: string, env?: Record<string, string>): boolean {
+	return refusedConfigValueSource(config, env) === undefined;
+}
+// End MindStone patch (provider key sources).
+
 export function getConfigValueEnvVarName(config: string): string | undefined {
 	const reference = parseConfigValueReference(config);
 	if (reference.type !== "template") return undefined;
@@ -143,6 +199,8 @@ export function isConfigValueConfigured(config: string, env?: Record<string, str
  * - Otherwise treats the value as a literal
  */
 export function resolveConfigValue(config: string, env?: Record<string, string>): string | undefined {
+	// MindStone patch (provider key sources): a refused value resolves to nothing.
+	if (refusedConfigValueSource(config, env)) return undefined;
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
 		return executeCommand(reference.config);
@@ -219,6 +277,8 @@ function executeCommand(commandConfig: string): string | undefined {
  * Resolve all header values using the same resolution logic as API keys.
  */
 export function resolveConfigValueUncached(config: string, env?: Record<string, string>): string | undefined {
+	// MindStone patch (provider key sources): a refused value resolves to nothing.
+	if (refusedConfigValueSource(config, env)) return undefined;
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
 		return executeCommandUncached(reference.config);
@@ -227,6 +287,9 @@ export function resolveConfigValueUncached(config: string, env?: Record<string, 
 }
 
 export function resolveConfigValueOrThrow(config: string, description: string, env?: Record<string, string>): string {
+	// MindStone patch (provider key sources): a refused value is an error naming the field, never the value.
+	const refused = refusedConfigValueSource(config, env);
+	if (refused && configValuePolicy) throw new ConfigValueRefusedError(configValuePolicy.refusal(description, refused));
 	const resolvedValue = resolveConfigValueUncached(config, env);
 	if (resolvedValue !== undefined) {
 		return resolvedValue;
