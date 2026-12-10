@@ -1,7 +1,8 @@
 import type { MindStoneConfig } from "../config/index.js";
+import { firstOllamaProvider } from "../decision/model.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { enterpriseEmbeddingEndpoint, isEnterpriseEmbeddingProvider } from "../provider/enterprise.js";
-import { ollamaBaseUrl } from "../provider/local-models.js";
+import { ollamaBaseUrl, readIsolatedModelsConfig } from "../provider/local-models.js";
 import { estimateUsageTokens, recordModelUsage, withUsagePurpose } from "../usage/attribution.js";
 
 export type MemoryEmbeddingProviderConfig = {
@@ -23,7 +24,11 @@ export type MemoryEmbeddingProbeResult = {
   model: string;
   baseUrl: string;
   dimensions?: number;
+  /** What failed, for a person: the address (masked) and the cause (#411). */
   error?: string;
+  /** When the embedder answered with an HTTP error: its status, and its own error text (no address in it). */
+  httpStatus?: number;
+  httpMessage?: string;
 };
 
 export interface MemoryEmbeddingProvider {
@@ -54,6 +59,36 @@ function envValue(env: NodeJS.ProcessEnv, ...names: string[]): string | undefine
   return undefined;
 }
 
+/** The default Ollama embedding address, used when nothing sets one and no Ollama provider is registered. */
+export const DEFAULT_OLLAMA_EMBEDDING_BASE_URL = "http://127.0.0.1:11434/v1";
+
+/**
+ * The address of the first local Ollama provider registered in Pi's models.json (the one guided setup's
+ * provider step saves), with a server root read as /v1, as OLLAMA_BASE_URL is. Ollama Cloud and ollama.com
+ * entries are skipped (firstOllamaProvider). Undefined when there is none, or when models.json can't be read
+ * (readIsolatedModelsConfig gives no providers then; it doesn't throw). Read on each call, as the gateway's
+ * other readers of models.json do, so a provider changed in the Console applies to the next embed.
+ */
+function registeredOllamaBaseUrl(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): string | undefined {
+  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;
+  const found = firstOllamaProvider(readIsolatedModelsConfig(agentDir).config);
+  return found ? ollamaBaseUrl({ OLLAMA_BASE_URL: found.baseUrl }) : undefined;
+}
+
+/**
+ * Where `ollama:` embeddings go (#411), in order: an explicit embedder address (EMBEDDER_BASE_URL,
+ * OLLAMA_EMBEDDER_BASE_URL) as given; OLLAMA_BASE_URL as chat reads it (the stack sets it, #171); the first
+ * local Ollama provider in Pi's models.json (the one the Console's provider step saves: a native install sets
+ * no variable); then DEFAULT_OLLAMA_EMBEDDING_BASE_URL. `hostSet` says whether the gateway host set the address
+ * (a variable, or the default): only such an address gets the host's key.
+ */
+function ollamaEmbeddingTarget(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): { baseUrl: string; hostSet: boolean } {
+  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);
+  if (fromEnv) return { baseUrl: fromEnv, hostSet: true };
+  const registered = registeredOllamaBaseUrl(config, env);
+  return registered ? { baseUrl: registered, hostSet: false } : { baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true };
+}
+
 export function resolveMemoryEmbeddingProviderConfig(
   config?: MindStoneConfig,
   env: NodeJS.ProcessEnv = process.env,
@@ -66,12 +101,15 @@ export function resolveMemoryEmbeddingProviderConfig(
   const model = (modelParts.join(":").trim() || envValue(env, "EMBEDDER_MODEL") || "nomic-embed-text");
 
   if (provider === "ollama") {
+    const target = ollamaEmbeddingTarget(config, env);
     return {
       id: provider,
       model,
-      // OLLAMA_BASE_URL as chat reads it (a server root gets /v1); an explicit embedder address as given.
-      baseUrl: trimTrailingSlash(envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : "http://127.0.0.1:11434/v1")),
-      apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY"),
+      baseUrl: trimTrailingSlash(target.baseUrl),
+      // A host API key goes only to an address the host set. A saved provider address gets none (a local
+      // Ollama's stored key is a placeholder), and a redirect from it isn't followed, so nothing sent to it
+      // goes on to another host.
+      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") } : { followRedirects: false }),
       timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000),
     };
   }
@@ -145,6 +183,7 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
   readonly #followRedirects: boolean;
   readonly #unavailable?: string;
   readonly #timeoutMs: number;
+  readonly #known: string[];
 
   constructor(config: MemoryEmbeddingProviderConfig) {
     this.id = config.id;
@@ -156,6 +195,7 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
     this.#unavailable = config.unavailable;
     // A timeout that isn't a positive number (EMBEDDER_TIMEOUT_MS=abc) would abort every request at once.
     this.#timeoutMs = typeof config.timeoutMs === "number" && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0 ? config.timeoutMs : 10_000;
+    this.#known = knownRequestSecrets(config);
   }
 
   async embedTexts(texts: string[]): Promise<number[][]> {
@@ -182,9 +222,17 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
           signal: controller.signal,
         });
       } catch (error) {
-        // Not reached: marked, so the re-embed tells it from a reply it can't use (#158 review).
-        if (error instanceof Error && error.name !== "AbortError") Object.assign(error, { unavailable: true });
-        throw error;
+        if (!(error instanceof Error) || error.name === "AbortError") throw error;
+        // Not reached: marked, so the re-embed tells it from a reply it can't use (#158 review). The error the
+        // callers get (the recall index update, the re-embeds, knowledge-base indexing, memory search) is a new
+        // one in the memory Test's own wording, with the address shown masked (#411), not fetch's. Its name stays,
+        // and of fetch's cause only what describeEmbedFailure reads: the error code and undici's redirect words,
+        // on a new cause (fetch's own can hold the whole address, as an invalid URL's input).
+        const requested = `${this.#baseUrl}/embeddings`;
+        const code = failureCode(error.cause);
+        const redirected = (error.cause as { message?: unknown } | undefined)?.message === "unexpected redirect";
+        const cause = Object.assign(new Error(redirected ? "unexpected redirect" : "the embed request got no answer"), code ? { code } : {});
+        throw Object.assign(new Error(describeEmbedFailure(Object.assign(error, { unavailable: true }), displayEmbeddingUrl(requested), this.#timeoutMs, { credentialsInAddress: hasCredentials(requested) }), { cause }), { name: error.name, unavailable: true });
       }
       if (!response.ok) {
         // The status goes with the error (#158): a 429 or a 5xx is the embedder's state, a 400 the text's.
@@ -197,12 +245,23 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
         // A 429's Retry-After, in ms, so a re-embed can wait that long (#158 review).
         const retryAfter = response.headers.get("retry-after");
         const seconds = retryAfter === null ? NaN : /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter) : (Date.parse(retryAfter) - Date.now()) / 1000;
-        throw Object.assign(new Error(message || `embedding request failed with HTTP ${response.status}`), {
+        // The embedder's own answer, as the callers get it: the key, header values and the parts of the address
+        // that aren't shown redacted from it, on one line (#411).
+        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";
+        throw Object.assign(new Error(answer || `embedding request failed with HTTP ${response.status}`), {
           status: response.status,
           ...(Number.isFinite(seconds) && seconds >= 0 ? { retryAfterMs: Math.round(seconds * 1000) } : {}),
         });
       }
-      const body = await response.json() as OpenAiEmbeddingResponse;
+      let body: OpenAiEmbeddingResponse;
+      try {
+        body = await response.json() as OpenAiEmbeddingResponse;
+      } catch (error) {
+        // A reply that isn't JSON is said in our own words (JSON.parse's message quotes the reply's first
+        // characters); the name stays, so it is still a reply that couldn't be used (#411).
+        if (error instanceof Error && error.name === "SyntaxError") throw Object.assign(new Error("the reply isn't JSON"), { name: "SyntaxError" });
+        throw error;
+      }
       const data = body.data;
       if (!Array.isArray(data) || data.length !== normalized.length) {
         throw new Error(`embedding response returned ${data?.length ?? 0} vectors for ${normalized.length} inputs`);
@@ -223,6 +282,171 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
       clearTimeout(timeout);
     }
   }
+}
+
+/** What an embedding address that isn't an http(s) URL shows as: nothing of it, since any part could be secret. */
+export const UNSHOWN_EMBEDDING_ADDRESS = "(the embedding address, not shown: it isn't an http or https URL)";
+
+/** Path segments shown as they are; any other segment could be a token and shows as ***. */
+const SHOWN_PATH_SEGMENTS = new Set(["v1", "api", "embeddings", "embed", "tags"]);
+
+/**
+ * An embedding address as a person sees it (#411), built from its parts: the scheme, host and port; ***@ where
+ * it has a user name or password; the path with every segment but v1, api, embeddings, embed and tags shown
+ * as ***; never its query or fragment. Anything that isn't an http(s) URL shows as UNSHOWN_EMBEDDING_ADDRESS.
+ */
+export function displayEmbeddingUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return UNSHOWN_EMBEDDING_ADDRESS;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;
+  const userinfo = parsed.username || parsed.password ? "***@" : "";
+  const path = parsed.pathname.split("/").map((segment) => (segment === "" || SHOWN_PATH_SEGMENTS.has(segment) ? segment : "***")).join("/");
+  const shown = `${parsed.protocol}//${userinfo}${parsed.host}${path === "/" ? "" : path}`;
+  return shown.length > 160 ? `${shown.slice(0, 159)}…` : shown;
+}
+
+/**
+ * The parts of an embedding address that aren't shown (user name, password, path segments other than the shown
+ * ones, query and fragment, as written and decoded): they are redacted from the embedder's own answer, the one
+ * outside text the memory Test shows and the callers of embedTexts get, in case a server repeats what it was sent.
+ */
+function hiddenAddressParts(url: string): string[] {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return [];
+  }
+  const decode = (text: string) => {
+    try {
+      return decodeURIComponent(text);
+    } catch {
+      return text;
+    }
+  };
+  const parts = [
+    parsed.username,
+    parsed.password,
+    ...parsed.pathname.split("/").filter((segment) => segment && !SHOWN_PATH_SEGMENTS.has(segment)),
+    ...`${parsed.search.slice(1)}&${parsed.hash.slice(1)}`.split(/[&=;]/),
+  ].filter(Boolean);
+  // As written, decoded, and form-decoded (a + is a space in a query value).
+  return [...new Set([...parts, ...parts.map(decode), ...parts.map((part) => decode(part.replace(/\+/g, " ")))])];
+}
+
+/**
+ * What a request sends that an embedder's answer may repeat: the key and header values (8 characters or more)
+ * and the parts of the address that aren't shown (4 or more), longest first.
+ */
+function knownRequestSecrets(config: { apiKey?: string; headers?: Record<string, string>; baseUrl: string }): string[] {
+  return [
+    ...[config.apiKey, ...Object.values(config.headers ?? {})].map((value) => value?.replace(/^Bearer /i, "")).filter((value): value is string => typeof value === "string" && value.length >= 8),
+    ...hiddenAddressParts(config.baseUrl).filter((part) => part.length >= 4),
+  ].sort((a, b) => b.length - a.length);
+}
+
+/** `text` with each known value replaced by "[redacted]". */
+function redactKnown(text: string, known: readonly string[]): string {
+  return known.reduce((result, value) => result.split(value).join("[redacted]"), text);
+}
+
+/** Control characters (line breaks, escapes) as single spaces: an embedder's text kept to one log line. */
+function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
+}
+
+/** Whether an address has a user name or password in it (one that isn't a URL has none to tell). */
+function hasCredentials(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return false;
+  }
+}
+
+/** Connection errors (the `code` fetch's error carries in its `cause`), in words a person can act on. */
+const NETWORK_FAILURES: Record<string, string> = {
+  ECONNREFUSED: "connection refused: nothing is listening at that address",
+  ENOTFOUND: "the host name doesn't resolve",
+  EAI_AGAIN: "the host name couldn't be looked up",
+  ETIMEDOUT: "connecting timed out",
+  UND_ERR_CONNECT_TIMEOUT: "connecting timed out",
+  EHOSTUNREACH: "the host is unreachable",
+  ENETUNREACH: "the network is unreachable",
+  ECONNRESET: "the server closed the connection",
+  EPIPE: "the server closed the connection",
+  UND_ERR_SOCKET: "the server closed the connection",
+};
+const TLS_FAILURE_CODE = /SSL|TLS|CERT|EPROTO|SIGNATURE|ISSUER/i;
+// A URL inside the embedder's answer. The lookbehind stops a match restarting inside a run of word
+// characters, so the scan stays linear.
+const URL_IN_TEXT = /(?<![\w.+-])[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/gi;
+/** Every URL in a text shown as displayEmbeddingUrl shows it. */
+function maskUrlsInText(text: string): string {
+  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));
+}
+/** The start of the embedder's own errors about a reply it couldn't use (embedTexts, validateEmbedding). */
+const OWN_REPLY_ERROR = /^embedding response /;
+
+/** The first error code in a fetch failure's cause: its own, an AggregateError's (both address families tried), or a nested cause's. */
+function failureCode(value: unknown, depth = 0): string | undefined {
+  if (!value || typeof value !== "object" || depth > 4) return undefined;
+  const cause = value as { code?: unknown; errors?: unknown; cause?: unknown };
+  if (typeof cause.code === "string" && cause.code) return cause.code;
+  if (Array.isArray(cause.errors)) {
+    for (const inner of cause.errors) {
+      const code = failureCode(inner, depth + 1);
+      if (code) return code;
+    }
+  }
+  return failureCode(cause.cause, depth + 1);
+}
+
+/**
+ * Why an embed request failed, for a person (#411), built only from our own parts, never from fetch's or the
+ * network's message text: the address (as displayEmbeddingUrl shows it), and
+ * - for no answer in time, the seconds;
+ * - for an HTTP error, its status and the embedder's own answer (the server's text, trimmed);
+ * - for a reply that came but couldn't be used, our own reason;
+ * - for a connection that failed, the error code mapped to words (refused, DNS, TLS, closed), the code kept;
+ *   an unknown one as its code, or "unknown error".
+ */
+export function describeEmbedFailure(error: unknown, url: string, timeoutMs: number, options: { credentialsInAddress?: boolean; redactAnswer?: (text: string) => string } = {}): string {
+  const failure = (error ?? {}) as { name?: unknown; status?: unknown; cause?: unknown; unavailable?: unknown; message?: unknown };
+  if (failure.name === "AbortError" || failure.name === "TimeoutError") {
+    return `no answer from ${url} within ${Math.round(timeoutMs / 1000)} s (a model that is still loading can take longer)`;
+  }
+  const message = typeof failure.message === "string" ? failure.message : "";
+  if (typeof failure.status === "number") {
+    // The message is the embedder's answer (its JSON error text), or ours when it gave none.
+    // Redacted first (a URL mask stops at a quote or a space, and a cut could split a value), then its URLs
+    // masked, kept to one line, and cut.
+    const answer = message === `embedding request failed with HTTP ${failure.status}` ? "" : oneLine(maskUrlsInText((options.redactAnswer ?? String)(message))).trim().slice(0, 200);
+    return answer ? `${url} answered HTTP ${failure.status} (${answer})` : `${url} answered HTTP ${failure.status}`;
+  }
+  // embedTexts marks a request that never got an answer; anything else came after one.
+  if (failure.unavailable !== true) {
+    const reason = OWN_REPLY_ERROR.test(message) ? message : failure.name === "SyntaxError" ? "the reply isn't JSON" : "unknown error";
+    return `${url} answered, but the reply couldn't be used (${reason})`;
+  }
+  if (options.credentialsInAddress) return `couldn't reach ${url} (the address has a user name or password in it, which isn't sent)`;
+  const cause = failure.cause as { message?: unknown } | undefined;
+  // Read, never shown: undici's words for a redirect it refused.
+  if (cause?.message === "unexpected redirect") return `${url} answered with a redirect, which isn't followed for this endpoint`;
+  const code = failureCode(cause);
+  const reason = code && NETWORK_FAILURES[code]
+    ? NETWORK_FAILURES[code]
+    : code && TLS_FAILURE_CODE.test(code)
+      ? "the TLS handshake failed: http and https mixed up, or a certificate problem"
+      : code === "ERR_INVALID_URL"
+        ? "the address isn't a valid URL"
+        : undefined;
+  return `couldn't reach ${url} (${reason ? `${reason}; ${code}` : code ?? "unknown error"})`;
 }
 
 /** Why an embed request failed (#158, #170): the embedder's state, or the text it was sent. */
@@ -308,22 +532,26 @@ export async function probeMemoryEmbeddingProvider(
       dimensions: embedding?.length,
     };
   } catch (error) {
-    // A provider's error can quote the request: its key and header values are never shown.
-    const known = [resolved.apiKey, ...Object.values(resolved.headers ?? {})]
-      .map((value) => value?.replace(/^Bearer /i, ""))
-      .filter((value): value is string => typeof value === "string" && value.length >= 8)
-      .sort((a, b) => b.length - a.length);
-    // The request's own timeout names its limit; an upstream error is cut short (#140 review).
-    const aborted = error instanceof Error && error.name === "AbortError";
-    const message = aborted
-      ? `no answer within ${Math.round(timeoutMs / 1000)} s`
-      : error instanceof Error ? error.message : String(error);
-    const redacted = known.reduce((text, value) => text.split(value).join("[redacted]"), message);
+    // The embedder's own answer (an HTTP error's text) is the one outside text shown: the key and header values,
+    // and the parts of the address that aren't shown, are redacted from it in case it repeats them.
+    // Only that answer is redacted, before anything else is done to it: our own words and the address as
+    // shown carry none of these values.
+    const known = knownRequestSecrets(resolved);
+    const redactAnswer = (text: string) => redactKnown(text, known);
+    // An upstream error is cut short (#140 review).
+    const cut = (text: string) => (text.length > 300 ? `${text.slice(0, 300)}…` : text);
+    const requested = `${trimTrailingSlash(resolved.baseUrl)}/embeddings`;
+    const credentialsInAddress = hasCredentials(requested);
+    // The address and the cause (#411), from our own parts; an enterprise endpoint that isn't registered says
+    // why in our own words.
+    const message = resolved.unavailable ?? describeEmbedFailure(error, displayEmbeddingUrl(requested), timeoutMs, { credentialsInAddress, redactAnswer });
+    const status = (error as { status?: unknown } | undefined)?.status;
     return {
       providerId: resolved.id,
       model: resolved.model,
       baseUrl: resolved.baseUrl,
-      error: redacted.length > 300 ? `${redacted.slice(0, 300)}…` : redacted,
+      error: cut(message),
+      ...(typeof status === "number" ? { httpStatus: status, httpMessage: cut(oneLine(maskUrlsInText(redactAnswer(error instanceof Error ? error.message : "")))) } : {}),
     };
   }
 }

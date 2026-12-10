@@ -319,6 +319,8 @@ import {
   stackAddressDoctorHosts,
   stackAddressDoctorResult,
   probeMemoryEmbeddingProvider,
+  displayEmbeddingUrl,
+  DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
   resolveMemoryEmbeddingProviderConfig,
   buildIdentityFormationPrompt,
   isPendingMindStoneIdentity,
@@ -6830,12 +6832,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const candidate: MindStoneConfig = { ...loaded.config, memory: { ...loaded.config?.memory, embeddingProvider: spec } };
+    // The address this check embeds at (#411), masked, for the error, the audit entry and the log.
+    const resolved = resolveMemoryEmbeddingProviderConfig(candidate);
+    const embedUrl = resolved?.baseUrl ? displayEmbeddingUrl(`${resolved.baseUrl}/embeddings`) : undefined;
     const probe = await withTimeout(probeMemoryEmbeddingProvider(candidate, process.env, { timeoutMs: MEMORY_CHECK_EMBED_MS }), MEMORY_CHECK_MS, undefined);
     const ok = Boolean(probe && !probe.error && probe.dimensions);
-    const error = !probe ? `no answer within ${MEMORY_CHECK_MS / 1000} s` : probe.error ?? (probe.dimensions ? undefined : "the provider returned no embedding");
-    const missingModel = !ok && spec.startsWith("ollama:") && /not found|pull/i.test(error ?? "");
+    const failure = !probe
+      ? `no answer${embedUrl ? ` from ${embedUrl}` : ""} within ${MEMORY_CHECK_MS / 1000} s (a model that is still loading can take longer)`
+      : probe.error ?? (probe.dimensions ? undefined : `${embedUrl ?? "the provider"} returned no embedding`);
+    // The text is masked again, as elsewhere in the admin API.
+    const error = failure === undefined ? undefined : maskInlineSecrets(failure);
+    // Ollama's own text for a model it doesn't have (an HTTP error), never the address around it.
+    const missingModel = !ok && spec.startsWith("ollama:") && probe?.httpStatus !== undefined && /not found|pull/i.test(probe.httpMessage ?? "");
     lastMissingOllamaModel = missingModel ? spec.slice("ollama:".length) : undefined;
-    appendAdminAudit(paths.dataDir, { userId, action: "memory_checked", embeddingProvider: spec, ok });
+    appendAdminAudit(paths.dataDir, { userId, action: "memory_checked", embeddingProvider: spec, ok, ...(embedUrl ? { url: maskUrlCredentials(embedUrl) } : {}), ...(error ? { error } : {}) });
+    if (error) console.warn(`[mindstone] memory check of ${spec} failed: ${error}`);
     // Memories another model embedded are embedded again after a switch, and
     // until then found only by their words (#140): the check says how many.
     const index = ok && probe!.providerId && probe!.model
@@ -6871,8 +6882,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(409, { error: "download the model the memory check reported missing: run the check first" }, { reason: "not_checked" });
       return;
     }
-    const resolved = resolveMemoryEmbeddingProviderConfig({ memory: { embeddingProvider: `ollama:${model}` } });
-    const root = (resolved?.baseUrl ?? "http://127.0.0.1:11434/v1").replace(/\/v1$/, "");
+    // The embedding address the check used (#411): with the saved config, so a registered Ollama provider is
+    // read from the agent directory the gateway uses (routing.pi.agentDir when it is set).
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const resolved = resolveMemoryEmbeddingProviderConfig({ ...loaded.config, memory: { ...loaded.config?.memory, embeddingProvider: `ollama:${model}` } });
+    const root = (resolved?.baseUrl ?? DEFAULT_OLLAMA_EMBEDDING_BASE_URL).replace(/\/v1$/, "");
     ollamaPullRunning = true;
     // A client that gives up frees the slot: the download is stopped.
     const clientGone = new AbortController();
@@ -6895,6 +6913,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model, stream: true }),
+        // A saved provider address's redirect isn't followed, as for its embeds (#411).
+        redirect: resolved?.followRedirects === false ? "error" : "follow",
         signal: AbortSignal.any([AbortSignal.timeout(OLLAMA_PULL_MS), clientGone.signal]),
       });
       answered = true;
