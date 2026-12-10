@@ -64,7 +64,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { configIdIssues, gatewayCredentialFiles, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -216,9 +216,18 @@ export {
   TEAMS_MESSAGES_PATH,
   isAllowedTeamsServiceUrl,
   teamsActivityToInbound,
+  teamsChannelConfigIssues,
+  teamsChannelConfigProblems,
+  teamsHostOnlyChanges,
+  teamsTokenUrlProblem,
+  isDocumentedTeamsServiceUrl,
+  TEAMS_SERVICE_URL_HOSTS,
+  ENTRA_TOKEN_HOSTS,
+  TEAMS_STUB_ENV,
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -6967,6 +6976,73 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/admin/connectors/teams/test") {
+    // The Teams connector's own check (#405): a real client-credentials token request to the tenant's Entra
+    // token endpoint with the saved app id and client secret (the connector's probe). It sends the stored
+    // secret to that endpoint, so it needs the advanced-settings permission, like saving the settings. The
+    // answer and the audit carry ok and the connector's fixed detail (an HTTP status and OAuth error code at
+    // most), redacted with the secret and the token; never the secret.
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    if (Object.keys(body).length > 0) {
+      refuse(400, { error: "the body must be empty ({})" }, { reason: "invalid", target: "teams_test" });
+      return;
+    }
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });
+      return;
+    }
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const channelConfig = ((loaded.config?.channels ?? {}) as Record<string, unknown>).teams;
+    if (!channelConfig || typeof channelConfig !== "object" || Array.isArray(channelConfig)) {
+      refuse(409, { error: "Microsoft Teams isn't configured yet: save its settings first" }, { reason: "not_configured", target: "teams_test" });
+      return;
+    }
+    const teamsConfig = channelConfig as Record<string, unknown>;
+    // The client secret's reference may not name a gateway credential or another connector's token (#415 review).
+    const credentialProblem = connectorCredentialProblem("teams", teamsConfig, loaded.config, configPath, paths);
+    if (credentialProblem) {
+      refuse(422, { error: `the Teams client secret reference names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret` }, { reason: "credential_refused", target: "teams_test" });
+      return;
+    }
+    // At most TEAMS_TEST_LIMIT tests a minute: repeated invalid_client answers can get the app throttled by Entra.
+    const now = Date.now();
+    while (teamsTestTimes.length > 0 && now - teamsTestTimes[0]! > TEAMS_TEST_WINDOW_MS) teamsTestTimes.shift();
+    if (teamsTestTimes.length >= TEAMS_TEST_LIMIT) {
+      refuse(429, { error: `Teams was tested ${teamsTestTimes.length} times in the last minute; wait a minute and test again` }, { reason: "rate_limited", target: "teams_test" });
+      return;
+    }
+    teamsTestTimes.push(now);
+    const secrets = new Set<string>();
+    const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
+    const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+    if (resolved?.present) secrets.add(resolved.value);
+    const ctx: ConnectorContext = {
+      config: loaded.config,
+      channelConfig: teamsConfig,
+      credential: resolved?.present ? resolved.value : undefined,
+      registerSecret: (value) => {
+        if (value) secrets.add(value);
+      },
+    };
+    let result: { ok: boolean; detail?: string };
+    try {
+      result = await TEAMS_CONNECTOR_IMPL.probe!(ctx);
+    } catch (error) {
+      result = { ok: false, detail: error instanceof Error ? error.message : String(error) };
+    }
+    let detail = result.detail ?? "";
+    for (const secret of [...secrets].flatMap(credentialForms).sort((a, b) => b.length - a.length)) detail = detail.split(secret).join("***");
+    detail = maskInlineSecrets(detail).slice(0, 500);
+    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true, tokenHost: teamsTokenHost(teamsConfig) });
+    sendJson(res, 200, { ok: true, test: { ok: result.ok === true, detail } });
+    return;
+  }
+
   const sectionMatch = /^\/admin\/config\/([A-Za-z]+)$/.exec(url.pathname);
   if (req.method === "PATCH" && sectionMatch) {
     const section = sectionMatch[1]!;
@@ -7076,6 +7152,44 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
       }
+      // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
+      // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
+      // - Where the client secret and the ids are read from and whose signing keys are trusted are set on the
+      //   gateway host, on or off (#415 review); a new tokenUrl that isn't the tenant's Entra endpoint is refused
+      //   on or off too.
+      // - Other problems are refused while the connector would be on, but only in the fields this write changes
+      //   (or all of them when it turns Teams on), so an unrelated stored problem doesn't block narrowing
+      //   allowedSenders; the rest are warnings. A broken section can always be turned off.
+      let teamsWarnings: string[] = [];
+      if (section === "channels" && changed.some((path) => path === "channels.teams" || path.startsWith("channels.teams."))) {
+        const before = (current.channels as Record<string, unknown> | undefined)?.teams;
+        const teamsSection = (merged as Record<string, unknown> | undefined)?.teams;
+        const hostOnly = teamsHostOnlyChanges(before, teamsSection);
+        if (hostOnly.length > 0) {
+          refuse(422, {
+            error: "where the Teams client secret and ids are read from and whose signing keys are trusted are set on the gateway host",
+            errors: hostOnly.map((field) => ({ path: `channels.teams.${field}`, error: field === "tokenFile" ? "set on the gateway host (from the Console, only secrets/teams-app.secret)" : "set on the gateway host" })),
+          }, { section, reason: "host_only", paths: hostOnly.map((field) => `channels.teams.${field}`) });
+          return;
+        }
+        const problems = teamsChannelConfigProblems(teamsSection);
+        const teamsOn = teamsSectionOn(teamsSection);
+        const wasOn = teamsSectionOn(before);
+        const was = before && typeof before === "object" && !Array.isArray(before) ? (before as Record<string, unknown>) : undefined;
+        const now = teamsSection && typeof teamsSection === "object" && !Array.isArray(teamsSection) ? (teamsSection as Record<string, unknown>) : {};
+        // A field and the settings that can supply it count as one (removing appIdEnv changes "appId").
+        const fieldChanged = (field: string) => !was || field === "" || (Object.hasOwn(TEAMS_FIELD_GROUPS, field) ? TEAMS_FIELD_GROUPS[field]! : [field]).some((key) => JSON.stringify(was[key]) !== JSON.stringify(now[key]));
+        // tokenUrl is refused on or off, but only when this write changes it: a stored one is refused at Test and startup.
+        // The on-or-off rule for tokenUrl stays "this write changes tokenUrl itself"; while Teams is on, a tenant change
+        // that makes it wrong counts too (its field group).
+        const tokenUrlChanged = !was || JSON.stringify(was.tokenUrl) !== JSON.stringify(now.tokenUrl);
+        const refused = problems.filter((problem) => !problem.warning && ((problem.field === "tokenUrl" && tokenUrlChanged) || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
+        if (refused.length > 0) {
+          refuse(422, { error: "the Microsoft Teams settings don't validate", errors: refused.map((problem) => ({ path: `channels.teams${problem.field ? `.${problem.field}` : ""}`, error: problem.error })) }, { section, reason: "teams_invalid" });
+          return;
+        }
+        teamsWarnings = problems.map((problem) => problem.warning ? problem.error : `not valid (${teamsOn ? "not changed by this save" : "Teams is off, so it isn't used"}): ${problem.error}`);
+      }
       // An id already in the host's config that isn't one folder name doesn't block this save (configIdIssues counts
       // only what the write sets or changes), but the admin hears about it (GHSA-95v5-rhf2-g45c).
       const storedIdNote = configIdIssues(next).length > 0 ? [STORED_ID_NOTE] : [];
@@ -7110,7 +7224,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length || storedIdNote.length ? { warnings: [...classificationWarnings, ...storedIdNote] } : {}) });
+      // A patch is one section, so classification's and Teams' warnings never meet; an id note can join either.
+      const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(warnings.length ? { warnings } : {}) });
     });
     return;
   }
@@ -7601,6 +7717,11 @@ function connectorCredentialProblem(
   }
   return undefined;
 }
+
+/** When the Teams Test route ran, for its rate limit (#415 review). */
+const teamsTestTimes: number[] = [];
+const TEAMS_TEST_LIMIT = 5;
+const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
  * A stored secret for a model provider, with the guards every provider key
