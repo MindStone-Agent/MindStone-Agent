@@ -19,6 +19,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **A connector whose token setting is the same as another connector's, or names one of the gateway's own sign-in credentials, no longer starts.** Email and calendar may share one Google credential.
 - **Agent, persona and workflow ids in the config are one folder name each**: no `/` or `\`, no control characters, and not starting with `.` (the default agent, each agent's key, the active persona and workflow, and route rules). Spaces and capital letters are fine, as before. Another value is refused when it is saved. One already in the config file is left as it is: it doesn't stop the Console saving other settings, and it is never used to build a file path. `mindstone doctor` reports it (`config.ids`) and saving a settings section in the Console mentions it; change it, or delete the agent, from the Console, or fix it in the config file on the gateway host. Deleting a whole agent from the Console's settings editor still works.
 - **If the default agent has no IDENTITY.md or USER.md path of its own and either file is a link** (even to a file inside the agents folder), finishing setup now refuses with 409 instead of writing through the link. Set the agent's `identityPath` and `userPath` in the config file on the gateway host.
+- **Certain provider key and header values are refused unless the gateway starts with `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1`; the doctor lists any refused provider.** Native installs: run `npm run build:pi` after updating.
 
 ### Added
 - **The host updater is on by default** (#453). `install-stack.sh` installs it on macOS and Linux unless it is run with `--without-updater`; it still acts only when an Admin presses Update in the Console.
@@ -40,6 +41,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - `scripts/smoke-memory-embed-address.sh` (new, `npm run smoke:memory-embed-address`): the order, the Test reaching a stub at the registered address, and the failure text for each mode, on loopback stubs. `scripts/smoke-memory-embed-native.sh` (new, `smoke:memory-embed-native`): a gateway started with no Ollama variable, the provider set up at a private-network address, and the Test, the download, doctor and a chat turn's indexing all reaching it, with nothing answering on port 11434 (`scripts/guard-ollama-default-port.mjs`, so a developer's own Ollama can't make it pass); then, for host-set addresses in 26 forms, the address shown masked in the Test's answer, its audit entry and the gateway log, a chat turn's indexing line included. `smoke:memory-embed-address-mutation` breaks each rule in a copy of the sources. `smoke-ollama-base-url.sh` now names an empty agent directory, so it doesn't read the developer's own `models.json`.
 - **Memory:** embedding-provider settings hardened (GHSA-mx5g-qpr7-7789).
 - **Connectors and agent settings:** hardened (GHSA-95v5-rhf2-g45c). `npm run smoke:connector-endpoints`, `npm run smoke:agent-dir`, `npm run smoke:connector-endpoints-mutation`.
+- **Providers:** key settings hardened (GHSA-95v5-rhf2-g45c).
 
 ## [0.3.6-beta] - 2026-12-09
 

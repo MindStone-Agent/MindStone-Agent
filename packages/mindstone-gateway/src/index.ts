@@ -32,6 +32,8 @@ import {
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -109,6 +111,7 @@ import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
 export { PiMindStoneProvider } from "./pi-provider.js";
+export { installProviderKeySourcePolicy, providerKeySourceHookProblem } from "./provider-key-sources.js";
 export { probeLearningDecisionModel } from "./memory-learning.js";
 export {
   buildMindStonePiExtensionFactories,
@@ -4781,7 +4784,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}) });
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
+    const credentialConfigPath = resolveConfigPath(process.env, paths);
+    const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
+    const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -6578,7 +6585,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
-      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && holdsGatewayCredential(envValue.trim(), loaded.config, configPath))) {
+      // Compared as the provider key source policy compares it, so the gateway never writes a value it would refuse.
+      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && carriesGatewayCredential(envValue, loaded.config, configPath))) {
         refuseHostCredential();
         return;
       }
@@ -7482,50 +7490,6 @@ function pointsAtSameFile(a: string, b: string): boolean {
   return withLinkTarget(a).some((x) => withLinkTarget(b).some((y) => sameFile(x, y)));
 }
 
-/**
- * Names of the environment variables holding the gateway's own credentials,
- * the defaults included (gateway-auth.ts reads MINDSTONE_AGENT_GATEWAY_TOKEN
- * and _PASSWORD when none is configured).
- */
-function gatewayCredentialEnvNames(config: MindStoneConfig | undefined): string[] {
-  const gateway = config?.gateway as { auth?: { tokenEnv?: unknown; passwordEnv?: unknown }; admin?: { tokenEnv?: unknown } } | undefined;
-  return [gateway?.auth?.tokenEnv, gateway?.auth?.passwordEnv, gateway?.admin?.tokenEnv, "MINDSTONE_AGENT_GATEWAY_TOKEN", "MINDSTONE_AGENT_GATEWAY_PASSWORD"]
-    .filter((name): name is string => typeof name === "string" && name.trim() !== "")
-    .map((name) => name.trim());
-}
-
-/**
- * Whether a value is one of the gateway's own credentials: the credential in
- * use, or what any configured credential file holds (a file another setting
- * takes precedence over is still the gateway's).
- */
-function holdsGatewayCredential(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  if (isGatewayCredentialValue(value, config, configPath)) return true;
-  return hostCredentialFiles(config, configPath).some((file) => {
-    try {
-      const held = readFileSync(file, "utf-8").trim();
-      return held.length > 0 && held === value;
-    } catch {
-      return false;
-    }
-  });
-}
-
-/**
- * Whether a value is the service token or password as the gateway resolves
- * them, or the admin credential (by its digest). Catches a credential copied
- * into a secret or another variable.
- */
-function isGatewayCredentialValue(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  const candidate = value.trim();
-  if (!candidate) return false;
-  const auth = resolveGatewayAuthRequirement({ config: config?.gateway?.auth as Parameters<typeof resolveGatewayAuthRequirement>[0]["config"], configPath });
-  const resolved = auth as { token?: string; password?: string };
-  if ((resolved.token && resolved.token.trim() === candidate) || (resolved.password && resolved.password.trim() === candidate)) return true;
-  const adminDigest = resolveAdminDigest(config, configPath);
-  return Boolean(adminDigest && createHash("sha256").update(candidate).digest().equals(adminDigest));
-}
-
 /** Providers in the isolated models.json for the Console: URL credentials masked, and the key only named, never shown. */
 function registeredProviders(agentDir: string): {
   unreadable: boolean;
@@ -7743,11 +7707,6 @@ function parseProviderRegistration(
     baseUrl,
     ...(models ? { models } : {}),
   };
-}
-
-/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files; core's gatewayCredentialFiles, which the doctor uses too). */
-function hostCredentialFiles(config: MindStoneConfig | undefined, configPath: string): string[] {
-  return gatewayCredentialFiles(config, configPath);
 }
 
 /** A JSON object body, or an error response (then undefined). */
@@ -10723,6 +10682,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   {
     const paths = runtimePathsFromEnv();
     guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a Pi base without the policy hook fails every model call; say why at start.
+    const routingMode = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.mode;
+    if (routingMode === "pi" || routingMode === "pi-session") {
+      const problem = await providerKeySourceHookProblem(paths.root);
+      if (problem) console.error(`[mindstone] ${problem}`);
+    }
   }
   // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
   // checked against the config as it is then; with classification on it has no ticket and is refused.

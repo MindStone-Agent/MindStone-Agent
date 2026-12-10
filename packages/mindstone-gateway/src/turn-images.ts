@@ -255,6 +255,8 @@ export function visionModelDescriber(input: {
   timeoutMs?: number;
   /** Pi's image preparation, so the vision model gets the image resized to its limits. */
   processImage?: PiImageProcessor;
+  /** Why the provider is refused for its key sources (GHSA-95v5-rhf2-g45c), or undefined. */
+  refusal?: (provider: string) => string | undefined;
 }): ((image: TurnImageContent) => Promise<string>) | undefined {
   const name = input.visionModel?.trim();
   if (!name) return undefined;
@@ -264,6 +266,9 @@ export function visionModelDescriber(input: {
     if (slash <= 0) throw new VisionDescribeError("it is not named as provider/model");
     const model = input.registry.find(name.slice(0, slash), name.slice(slash + 1));
     if (!model) throw new VisionDescribeError("no model of that name is set up");
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a refused provider is never used, whatever key would serve it.
+    const refused = input.refusal?.(model.provider);
+    if (refused) throw new VisionDescribeError(refused);
     const configured = input.registry.hasConfiguredAuth
       ? input.registry.hasConfiguredAuth(model)
       : input.registry.getAvailable().some((available) => available.provider === model.provider && available.id === model.id);
