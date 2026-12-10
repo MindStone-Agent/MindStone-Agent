@@ -342,13 +342,16 @@ fresh_install() { PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE
 fresh_install --console-ref 0123456789abcdef0123456789abcdef01234567 >/dev/null 2>&1 || true
 fresh_out="$(fresh_install 2>&1)"
 check "a run after a first install that stopped early doesn't claim an upgrade (#453 review 2)" '[[ -s "${FRESH}/.env" && "${fresh_out}" != *"Upgrading turned on"* ]]'
-# An explicit --with-updater that launchd won't load stops the run, but only after the stack is up and the admin
-# account is set (#453 review 3): a re-run without the flag has nothing left to do.
+# An explicit --with-updater that launchd won't load stops the run after the stack is up, before the admin account;
+# running it again once launchd can load it finishes the install, admin included (#453 review 4).
 EXPL="${TMP_DIR}/explicit-fail"
 expl_rc=0
 PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj LAUNCHCTL_FAIL=1 \
   bash ./install-stack.sh --dir "${EXPL}" --with-updater --admin-email explicit-fail@example.com </dev/null >/dev/null 2>&1 || expl_rc=$?
-check "an explicit --with-updater that won't load fails, after the stack started and the admin was set (#453 review 3)" '[[ "${expl_rc}" != 0 && -e "${TMP_DIR}/started-explproj" && -f "${EXPL}/.admin-created" ]]'
+check "an explicit --with-updater that won't load fails, after the stack started (#453 review 4)" '[[ "${expl_rc}" != 0 && -e "${TMP_DIR}/started-explproj" ]]'
+expl_again="$(PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj \
+  bash ./install-stack.sh --dir "${EXPL}" --with-updater --admin-email explicit-fail@example.com </dev/null 2>&1)"
+check "and running it again once launchd can load it finishes the install, admin and password pointer included (#453 review 4)" '[[ -f "${EXPL}/.admin-created" && "${expl_again}" == *"${EXPL}/admin-password"* && "$(sed -n "s/^MINDSTONE_UPDATER=//p" "${EXPL}/.env")" == on ]]'
 # --- #453: the host updater is on by default. MINDSTONE_UPDATER_CHOSEN is the choice (on/off), MINDSTONE_UPDATER
 # what is in effect (on/off/unavailable). Never chose: on; an old off or no key, upgraded: on, and the summary says so.
 default_out="$(run_installer "${INSTALL}" 2>&1)"

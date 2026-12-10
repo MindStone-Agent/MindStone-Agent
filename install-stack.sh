@@ -528,8 +528,9 @@ PLIST
         return 0
       fi
       mv -f "${plist}.new" "${plist}"
-      ! launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1 || UPDATER_BOOTED_OUT=1
-      launchctl bootout "gui/$(id -u)/${label}" >/dev/null 2>&1 || true
+      if launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1 && launchctl bootout "gui/$(id -u)/${label}" >/dev/null 2>&1; then
+        UPDATER_BOOTED_OUT=1
+      fi
       launchctl bootstrap "gui/$(id -u)" "${plist}" || { agent_failed "launchd did not load the updater (${plist})."; return 1; }
       log "Host updater: launchd agent ${label} (every minute)."
       ;;
@@ -1107,6 +1108,42 @@ MSG
   fi
 
 
+  # The updater's job (#322), after the stack is up. An explicit --with-updater that launchd or systemd won't
+  # load stops the run here, before the admin account and the summary: running it again once it can load, or
+  # without the flag, finishes the install.
+  # When the updater itself runs this installer, its job is left as it is: re-loading it would stop the
+  # update. Only an explicit --with-updater on this run fails when launchd or systemd won't load it. Otherwise
+  # an updater that was on is left as it was (a session without the user's GUI or systemd, such as SSH, su or
+  # cron), and one that wasn't is unavailable, its files taken out and the gateway told.
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
+    log "Run by the host updater: its job is left as it is."
+  elif [[ -n "${updater_left}" ]]; then
+    warn "The host updater couldn't be checked from here (${updater_skip}): it's left as it was."
+  elif [[ "${updater_mode}" == "on" ]]; then
+    if [[ -n "${updater_flag}" ]]; then
+      install_updater_agent
+    elif ! install_updater_agent soft; then
+      updater_upgraded=""
+      if [[ "${previous_updater}" == "on" ]]; then
+        updater_left=1
+        if [[ -n "${UPDATER_BOOTED_OUT}" ]]; then
+          updater_skip="launchd unloaded it to load the new one and couldn't load it again from this session; it loads again at $(id -un)'s next login"
+        else
+          updater_skip="launchd or systemd didn't load it from this session"
+        fi
+      else
+        remove_updater_agent >/dev/null 2>&1 || true
+        updater_mode="unavailable"
+        updater_skip="launchd or systemd didn't load it (see the warning above)"
+        env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
+        # The gateway read "on" when the stack started: it's recreated with what is in effect.
+        dc up -d --no-deps gateway >/dev/null 2>&1 || warn "The gateway couldn't be restarted to learn the updater isn't installed; the next run tells it."
+      fi
+    fi
+  else
+    remove_updater_agent
+  fi
+
   # -------------------------------------------------------------------------
   # The Console's admin account
   local password_file="${INSTALL_DIR}/admin-password" admin_status="${admin_mode}" output existing_role="" other_accounts=0 role=""
@@ -1154,41 +1191,6 @@ MSG
     fi
   fi
   admin_password=""
-
-  # The updater's job (#322), after the stack is up and the admin account is set: an explicit --with-updater
-  # that fails here (the only failure that stops the run) leaves a working stack with its admin.
-  # When the updater itself runs this installer, its job is left as it is: re-loading it would stop the
-  # update. Only an explicit --with-updater on this run fails when launchd or systemd won't load it. Otherwise
-  # an updater that was on is left as it was (a session without the user's GUI or systemd, such as SSH, su or
-  # cron), and one that wasn't is unavailable, its files taken out and the gateway told.
-  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
-    log "Run by the host updater: its job is left as it is."
-  elif [[ -n "${updater_left}" ]]; then
-    warn "The host updater couldn't be checked from here (${updater_skip}): it's left as it was."
-  elif [[ "${updater_mode}" == "on" ]]; then
-    if [[ -n "${updater_flag}" ]]; then
-      install_updater_agent
-    elif ! install_updater_agent soft; then
-      updater_upgraded=""
-      if [[ "${previous_updater}" == "on" ]]; then
-        updater_left=1
-        if [[ -n "${UPDATER_BOOTED_OUT}" ]]; then
-          updater_skip="launchd unloaded it to load the new one and couldn't load it again from this session; it loads again at $(id -un)'s next login"
-        else
-          updater_skip="launchd or systemd didn't load it from this session"
-        fi
-      else
-        remove_updater_agent >/dev/null 2>&1 || true
-        updater_mode="unavailable"
-        updater_skip="launchd or systemd didn't load it (see the warning above)"
-        env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
-        # The gateway read "on" when the stack started: it's recreated with what is in effect.
-        dc up -d --no-deps gateway >/dev/null 2>&1 || warn "The gateway couldn't be restarted to learn the updater isn't installed; the next run tells it."
-      fi
-    fi
-  else
-    remove_updater_agent
-  fi
 
   # -------------------------------------------------------------------------
   # Done
