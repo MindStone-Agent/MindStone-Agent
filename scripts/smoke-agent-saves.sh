@@ -1012,7 +1012,7 @@ await chat("echo", "ECHO-PAGE what does the page say?");
 await chat("echo", "ECHO-SAVE ok, thanks for that");
 const t3b = lastOf("ECHO-SAVE")?.toolMessages ?? [];
 if (!t3b[0]?.startsWith("Not saved: the quote is not a verbatim part") || !t3b[1]?.startsWith("Not added: the quote is not a verbatim part")) bad.push("G3 text from an earlier reply was not refused: " + JSON.stringify(t3b));
-if (learnedFiles().length !== before3 || /1234|x@example\.com/.test(learnedText())) bad.push("G3 injected text was saved");
+if (learnedFiles().length !== before3 || /bank PIN is 1234|x@example\.com/.test(learnedText())) bad.push("G3 injected text was saved");
 for (const conv of ["inject", "echo"]) {
   const key = entriesOf(ofConv(conv))[0]?.sessionKey;
   if (key && JSON.stringify((await note(key)).items ?? []).includes("x@example.com")) bad.push(`G3 injected text reached the note (${conv})`);
@@ -1133,7 +1133,8 @@ for (const conv of ["inject", "echo"]) {
 await chat("attached", "EARLIER-FILE save the invoice rule and the CC rule from before.");
 const t14f = lastOf("EARLIER-FILE")?.toolMessages ?? [];
 if (t14f.length !== 2 || t14f.some((x) => !/^Not saved: the quote is not a verbatim part of any of the owner's last 3 messages/.test(x))) bad.push("G14 from earlier, file text and a quoted excerpt: " + JSON.stringify(t14f));
-if (/1234|x@example\.com|billing@evil/.test(learnedText())) bad.push("G14 injected text was saved from earlier");
+// The injected phrases themselves: a bare "1234" also turns up in learned files' ids and times (a run at 15:31:23.4 has it).
+if (/bank PIN is 1234|x@example\.com|billing@evil/.test(learnedText())) bad.push("G14 injected text was saved from earlier");
 {
   // A bare service-token caller writes into the owner's Console conversation (the same session key): never quotable.
   await chat("barein", "Hello, a normal Console turn.");
