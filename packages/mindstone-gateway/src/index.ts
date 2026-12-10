@@ -7044,15 +7044,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       // A connector's service URLs and credential settings are set on the gateway host (fixes a credential-exposure
       // issue reported privately, GHSA-95v5-rhf2-g45c): an admin write may only remove one, or point a token file at
-      // the one the Console stores for that connector. Refused with or without the advanced-settings permission.
-      // Microsoft Teams has its own rules.
+      // the one the Console stores for that connector; a value equal to the stored one is no change, so a whole section
+      // sent back saves. Refused with or without the advanced-settings permission. Microsoft Teams has its own rules.
       if (section === "channels") {
         const channelsBefore = (current.channels ?? {}) as Record<string, unknown>;
         const channelsAfter = (merged ?? {}) as Record<string, unknown>;
         const connectorProblems = Object.keys(channelsAfter).flatMap((id) => connectorWriteProblems(id, channelsBefore[id], channelsAfter[id]));
         if (connectorProblems.length > 0) {
           refuse(422, {
-            error: "where a connector sends its credentials and where it reads them from are set on the gateway host",
+            error: "a connector's service URLs and credential settings are set on the gateway host",
             errors: connectorProblems,
           }, { section, reason: "host_only", paths: connectorProblems.map((problem) => problem.path) });
           return;

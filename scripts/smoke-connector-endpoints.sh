@@ -7,7 +7,8 @@ set -euo pipefail
 #      and an admin write may not set a credential ref or an endpoint (the Console's own token files excepted)
 #   E2 production (no stub flag): an admin write pointing a connector's endpoint at the listener, or naming a gateway
 #      credential as one of its credentials, is refused 422 with or without the advanced-settings permission;
-#      after a restart nothing reaches the listener
+#      after a restart nothing reaches the listener; a whole section sent back with the host-set values unchanged
+#      saves, and one with a changed value is refused
 #   E3 production: the same settings written on the host (hand-edited) fail at startup, and nothing is sent
 #   E4 with the stub flag (MINDSTONE_CONNECTOR_ALLOW_STUB=1): a connector reaches the listener (the positive control),
 #      but one whose credential setting names a gateway credential doesn't start, and nothing carrying one is sent
@@ -222,6 +223,24 @@ done
 call POST /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
 expect_ok="$(call PATCH /admin/config/channels '{"telegram":{"enabled":false,"tokenFile":"secrets/telegram-bot.token","tokenEnv":null}}')"
 [[ "${expect_ok}" == 200 ]] || fail E2 "the Console's own token file was refused: $(cat "${BODY}")"
+stop_gateway
+# A whole section sent back with the host-set values unchanged saves (the CLI, the TUI and scripts PATCH whole
+# sections): a value is refused only when the write changes it. Changing one is still refused.
+host_channels '{"synapse":{"enabled":false,"baseUrl":"http://synapse.internal:8080","tokenFile":"secrets/synapse.token","handle":"endpoints-smoke","channels":["general"],"allowedSenders":["alice"]},"telegram":{"enabled":false,"tokenEnv":"ENDPOINTS_TELEGRAM","allowedSenders":["111"]},"email":{"enabled":false,"clientIdEnv":"ENDPOINTS_CLIENT_ID","clientSecretEnv":"ENDPOINTS_CLIENT_SECRET","tokenEnv":"ENDPOINTS_REFRESH","allowedSenders":[]},"loopback":{"enabled":false,"spoolDir":"/var/spool/mindstone-smoke"}}'
+start_gateway
+call POST /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
+[[ "$(call GET /admin/config)" == 200 ]] || fail E2 "the config can't be read back"
+whole="$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).config.channels; c.synapse.allowedSenders=["alice","bob"]; c.telegram.allowedSenders=["111","222"]; console.log(JSON.stringify(c))' "${BODY}")"
+for key in baseUrl tokenFile tokenEnv clientIdEnv spoolDir; do [[ "${whole}" == *"\"${key}\""* ]] || fail E2 "the whole section read back has no ${key}, so the check below shows nothing"; done
+code="$(call PATCH /admin/config/channels "${whole}")"
+[[ "${code}" == 200 ]] || { echo "body: $(cat "${BODY}")" >&2; fail E2 "a whole section with the host-set values unchanged was refused (HTTP ${code})"; }
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c=b.changed||[]; process.exit(c.includes("channels.synapse.allowedSenders") && c.includes("channels.telegram.allowedSenders") && !c.some((p)=>/baseUrl|tokenFile|Env|spoolDir/.test(p)) ? 0 : 1)' "${BODY}" || fail E2 "the whole-section save changed something else: $(cat "${BODY}")"
+changed="$(node -e 'const c=JSON.parse(process.argv[1]); c.synapse.baseUrl="http://elsewhere.example:8080"; console.log(JSON.stringify(c))' "${whole}")"
+code="$(call PATCH /admin/config/channels "${changed}")"
+[[ "${code}" == 422 ]] || { echo "body: $(cat "${BODY}")" >&2; fail E2 "a whole section with a changed host value was not refused (HTTP ${code})"; }
+grep -q 'channels.synapse.baseUrl' "${BODY}" || fail E2 "the refusal doesn't name the changed setting: $(cat "${BODY}")"
+renamed="$(node -e 'const c=JSON.parse(process.argv[1]); c.telegram.tokenEnv="ENDPOINTS_OTHER"; console.log(JSON.stringify(c))' "${whole}")"
+[[ "$(call PATCH /admin/config/channels "${renamed}")" == 422 ]] || fail E2 "a whole section with a changed env var name was not refused"
 stop_gateway
 
 # --- E3. Production: the same settings on the host fail at startup ---

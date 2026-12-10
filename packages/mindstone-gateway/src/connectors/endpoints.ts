@@ -28,9 +28,12 @@ export const CONNECTOR_ENDPOINTS: Readonly<Record<string, Readonly<Record<string
 };
 
 /**
- * The settings of every connector an admin write may not set, the one list the Console's admin proxy also enforces
- * (mindstone-console api/server/routes/hostOnlyKeys.js). The smoke compares it with a committed copy of the
- * Console's (scripts/fixtures/console-host-only-keys.json), so a change to either one fails until both agree.
+ * The settings of every connector but Microsoft Teams (connectors/teams.ts has its own, narrower check) that an admin
+ * write may not change, the one list the Console's admin proxy also enforces, for Teams too (mindstone-console
+ * api/server/routes/hostOnlyKeys.js). A value equal to the stored one is not a change, so a client that sends a whole
+ * section back saves. The smoke compares this list with a committed copy of the Console's
+ * (scripts/fixtures/console-host-only-keys.json): a change here fails until the copy is updated, but a change on the
+ * Console side is caught only by the Console's own copy of this list, so update both repos together.
  * - `settingKeys`: a connector's service and token URLs, and the loopback connector's spool directory;
  * - `suffixes`: any setting whose name ends with one of these (where a credential is read from);
  * - `consoleTokenFiles`: the token files the Console's cards store for a connector, the only values an admin write may
