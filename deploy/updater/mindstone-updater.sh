@@ -146,11 +146,13 @@ beat
 # that died (a reboot, a kill) is taken over by the next run at once and marked failed below, instead of
 # holding the Updates card at "Updating" for hours.
 LOCK="${UPD}/.lock"
+# This boot's id: fixed for the whole boot (macOS kern.bootsessionuuid, not kern.boottime, which is worked out
+# from the clock and can move). Empty when it can't be read: then only the process id is judged.
 boot_id() {
   if [[ -r /proc/sys/kernel/random/boot_id ]]; then
     cat /proc/sys/kernel/random/boot_id
   else
-    sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p'
+    sysctl -n kern.bootsessionuuid 2>/dev/null || true
   fi
 }
 BOOT_ID="$(boot_id)"

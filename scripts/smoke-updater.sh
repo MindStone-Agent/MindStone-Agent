@@ -467,7 +467,7 @@ want_like "${S}/status.json" error "*interrupted*" "the reason says interrupted"
 [[ "$(gateway_decision)" == ok ]] || { echo "after an interrupted run is marked failed, a request should be accepted" >&2; exit 1; }
 
 # --- 15. Whose lock it is (#453 review 5). The boot this machine is in, read as the updater reads it.
-if [[ -r /proc/sys/kernel/random/boot_id ]]; then this_boot="$(cat /proc/sys/kernel/random/boot_id)"; else this_boot="$(sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')"; fi
+if [[ -r /proc/sys/kernel/random/boot_id ]]; then this_boot="$(cat /proc/sys/kernel/random/boot_id)"; else this_boot="$(sysctl -n kern.bootsessionuuid)"; fi
 [[ -n "${this_boot}" ]] || { echo "this machine's boot couldn't be read" >&2; exit 1; }
 busy_status() { printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x"}' > "${S}/status.json"; }
 own_lock() { mkdir -p "${DIR}/updater/.lock"; printf 'pid=%s\nboot=%s\n' "$1" "$2" > "${DIR}/updater/.lock/owner"; }
