@@ -2,8 +2,10 @@ import { webToolsSettings } from "../tools/web-config.js";
 import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
+import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
+import { configIdIssues } from "../security/config-ids.js";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
@@ -28,6 +30,7 @@ import {
   getConnectorVisibilityStatuses,
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
+import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
@@ -85,6 +88,12 @@ export type MindStoneDoctorOptions = {
    * The gateway's doctor passes it; the CLI can't read the gateway's stored secrets, so it doesn't.
    */
   webSearchProbe?: { ok: boolean; error?: string; results?: number };
+  /**
+   * Whether a value is one of the gateway's own credentials (GHSA-95v5-rhf2-g45c). The gateway's doctor
+   * passes it, so a provider value reading a variable that holds one is flagged too; the CLI can't
+   * read the gateway's credentials, so it flags gateway credential variables by name only.
+   */
+  holdsGatewayCredential?: (value: string) => boolean;
 };
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
@@ -208,6 +217,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);
   check(checks, existsSync(paths.piSessionDir) ? "pass" : "fail", "pi.sessionDir", "Isolated Pi session directory exists", paths.piSessionDir);
   check(checks, existsSync(paths.dataDir) ? "pass" : "fail", "mindstone.dataDir", "MindStone data directory exists", paths.dataDir);
+  // Secrets stored before the name allow-list (#467): they still work for reads; a new write needs an allowed name.
+  // Names only, never contents. The gateway's own credential files (gateway.auth, gateway.admin) aren't listed: the
+  // secrets route never writes them under any name.
+  {
+    const odd = nonConformingSecretNames(`${paths.dataDir}/secrets`, gatewayCredentialFiles(loadedConfig.config, configPath));
+    if (odd.length > 0) check(checks, "warn", "secrets.names", `${odd.length} stored secret name(s) the secrets route no longer writes: they still work, but a replacement needs a name ending in .secret`, odd.join(", "));
+  }
   check(checks, existsSync(paths.transcriptDir) ? "pass" : "fail", "transcripts.dir", "Transcript directory exists", paths.transcriptDir);
   check(checks, existsSync(paths.vectorDir) ? "pass" : "warn", "vectors.dir", "Vector directory exists", paths.vectorDir);
 
@@ -226,6 +242,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   check(checks, "pass", "config.parse", "Config parses as JSON");
 
   const config = loadedConfig.config;
+  // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): the settings named, never their values.
+  {
+    const idIssues = configIdIssues(config);
+    check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
+  }
   const agentId = configuredAgentId(config);
   const agentConfig = config?.agents?.[agentId];
   if (!agentConfig) {
@@ -777,6 +798,40 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "No custom local/cloud providers in isolated models.json",
       "use onboarding or `mindstone config --section routing` to register Ollama/LM Studio/Ollama Cloud",
     );
+  }
+
+  // Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's Pi agent directory, and the isolated one when routing.pi.agentDir names another.
+  // A relative routing.pi.agentDir is the gateway's: it runs from the project root.
+  const keySourceDirs = [paths.piAgentDir, ...(typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? [resolvePath(paths.root, config.routing.pi.agentDir)] : [])];
+  const refusedKeySources = findRefusedKeySources(keySourceDirs, config, { env, ...(options.holdsGatewayCredential ? { holdsGatewayCredential: options.holdsGatewayCredential } : {}) });
+  if (providerKeySourcesAllowed()) {
+    check(
+      checks,
+      "warn",
+      "provider.keySources",
+      `Provider key sources the gateway would otherwise refuse are allowed (${PROVIDER_KEY_SOURCES_ENV}=1)`,
+      `set on the gateway host; they are not refused${refusedKeySources.length ? ` (${refusedKeySources.length} in use)` : ""}`,
+    );
+  } else if (refusedKeySources.length === 0) {
+    check(checks, "pass", "provider.keySources", "No provider key or header value is refused as a key source");
+  } else {
+    const usedIds = new Set<string>();
+    for (const source of refusedKeySources) {
+      // One id per line, never repeated: a provider refused in several fields or folders gets " (2)", " (3)", ...,
+      // skipping any id already given (a provider whose own id ends that way).
+      const shownId = printableKeySourceText(source.providerId);
+      let id = `provider.keySource.${shownId}`;
+      for (let count = 2; usedIds.has(id); count += 1) id = `provider.keySource.${shownId} (${count})`;
+      usedIds.add(id);
+      const why = "isn't allowed as a key source";
+      check(
+        checks,
+        "fail",
+        id,
+        `Provider ${printableKeySourceText(source.providerId)}: its ${printableKeySourceText(source.field)} ${why}; refused`,
+        `${source.file} in ${printableKeySourceText(source.dir)}; the gateway doesn't use the provider until that value is changed on the gateway host, or the host operator sets ${PROVIDER_KEY_SOURCES_ENV}=1`,
+      );
+    }
   }
 
   const personasDir = personasDirFromConfig(config, paths);

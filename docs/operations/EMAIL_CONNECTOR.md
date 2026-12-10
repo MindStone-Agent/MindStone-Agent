@@ -44,9 +44,10 @@ transport-swap instead of a rewrite:
   refresh token: `clientIdEnv` / `clientSecretEnv` / `refreshTokenEnv` (or
   `*File` variants) — refs only, per #16 credential rules. The connector
   exchanges refresh→access at the token endpoint and retries once on 401.
-  Both `apiBaseUrl` (`https://gmail.googleapis.com`) and `tokenUrl`
-  (`https://oauth2.googleapis.com/token`) are config-swappable so the smoke
-  stub drives the exact live code path.
+  `apiBaseUrl` may only be `https://gmail.googleapis.com` and `tokenUrl` only
+  `https://oauth2.googleapis.com/token` (the defaults). A local stub stands in
+  for them only when the gateway's own environment sets
+  `MINDSTONE_CONNECTOR_ALLOW_STUB=1`, as the smoke does.
   One-time consent (getting the refresh token) is operator-side and
   documented in the live-UAT leg; the connector never runs an OAuth browser
   flow itself.

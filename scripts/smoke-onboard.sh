@@ -100,5 +100,51 @@ if (!user.includes("Clint prefers truthful")) throw new Error("User scaffold con
 if (!existsSync(`${identityPath}.pre-onboarding-placeholder.bak`)) throw new Error("Identity placeholder backup missing");
 if (!existsSync(`${userPath}.pre-onboarding-placeholder.bak`)) throw new Error("User placeholder backup missing");
 
-console.log(`onboard smoke passed: ${result.path}`);
 TS
+
+# Manual setup on an install the setup wizard made with an agent id that isn't one folder name, in both places it writes
+# it (the default agent and the agent's key, with its own files): an id already in the config isn't counted against
+# setup, so the profile, preferences and identity are applied. Prompts answer with each one's default, except: the
+# risk notice and every write are accepted, Manual is chosen, and no model source or embedding provider is set (so
+# nothing is asked of a model server).
+MANUAL_DIR="$TMP_DIR/manual"
+mkdir -p "$MANUAL_DIR"
+MINDSTONE_AGENT_ROOT="$ROOT" MINDSTONE_AGENT_CONFIG="$MANUAL_DIR/config.json" npx tsx <<'TS'
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { runMindStoneOnboardingWizard, type MindStonePrompter, type MindStoneSelectOption } from "./packages/mindstone-core/src/index.ts";
+
+const configPath = process.env.MINDSTONE_AGENT_CONFIG!;
+const folder = resolve(dirname(configPath), "agents/team/a");
+mkdirSync(folder, { recursive: true });
+writeFileSync(resolve(folder, "IDENTITY.md"), "# Default MindStone Agent\n\nThis is a placeholder identity for a newly initialized MindStone-Agent runtime.\nReplace it during onboarding with the agent's real identity.\n");
+writeFileSync(resolve(folder, "USER.md"), "# User Context\n\nThis is placeholder user context for a newly initialized MindStone-Agent runtime.\nReplace it during onboarding with approved user/project context.\n");
+writeFileSync(configPath, `${JSON.stringify({
+  workspace: { root: "." },
+  gateway: { host: "127.0.0.1", port: 18789, auth: { mode: "none" } },
+  routing: { mode: "placeholder", defaultAgentId: "team/a" },
+  agents: { "team/a": { id: "team/a", identityPath: "agents/team/a/IDENTITY.md", userPath: "agents/team/a/USER.md" } },
+}, null, 2)}\n`);
+const choices: Record<string, string> = { "Setup depth": "manual", "Set up a model source now?": "skip", "Embedding provider": "unset" };
+const prompter: MindStonePrompter = {
+  intro: async () => undefined,
+  outro: async () => undefined,
+  note: async () => undefined,
+  confirm: async () => true,
+  select: async <T extends string>({ message, options, initialValue }: { message: string; options: Array<MindStoneSelectOption<T>>; initialValue?: T }): Promise<T> => {
+    const wanted = Object.hasOwn(choices, message) ? choices[message] : (initialValue ?? options[0]!.value);
+    const found = options.find((option) => option.value === wanted);
+    if (!found) throw new Error(`Selection not available for "${message}": ${wanted}`);
+    return found.value;
+  },
+  text: async ({ initialValue }: { message: string; initialValue?: string }) => initialValue ?? "",
+};
+const result = await runMindStoneOnboardingWizard(prompter, { configPath, showHeader: false });
+if (!result.wrote) throw new Error("Manual onboarding with an agent id already in the config did not write the config");
+const config = JSON.parse(readFileSync(configPath, "utf-8")) as any;
+if (!config.onboarding?.profile?.id) throw new Error("Manual onboarding with an agent id already in the config did not apply the profile");
+if (!config.onboarding?.identity?.mode) throw new Error("Manual onboarding with an agent id already in the config did not apply the identity choice");
+if (config.routing?.defaultAgentId !== "team/a" || !config.agents?.["team/a"]) throw new Error("Manual onboarding changed the agent id it was given");
+console.log("manual onboard with an agent id already in the config: ok");
+TS
+echo "onboard smoke passed: $CONFIG"

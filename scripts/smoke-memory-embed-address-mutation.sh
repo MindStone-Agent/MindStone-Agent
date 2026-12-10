@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Mutation check for the memory embedding address and failure text (#411): each rule is broken in a copy of
+# the core sources, and scripts/smoke-memory-embed-address.sh must fail on the check named for it. A mutant
+# that leaves the smoke green, or fails it only some other way (a crash, another check), fails this check.
+# The working tree is never changed: the copy is core's package.json and src in a temporary folder (core
+# imports only Node's own modules, so the copy needs no node_modules). No gateway, no model.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-memory-embed-mutation.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+cd "${PROJECT_ROOT}"
+echo "== Memory embedding address mutation check (#411) =="
+FILE="packages/mindstone-core/src/memory/embedding.ts"
+copy() {
+  rm -rf "${WORK}/core"
+  mkdir -p "${WORK}/core"
+  cp packages/mindstone-core/package.json "${WORK}/core/"
+  cp -R packages/mindstone-core/src "${WORK}/core/src"
+}
+run_smoke() { MEMORY_EMBED_CORE="${WORK}/core/src/index.ts" ./scripts/smoke-memory-embed-address.sh >"${WORK}/smoke.log" 2>&1; }
+
+copy
+run_smoke || { echo "the unmutated copy fails the smoke:"; tail -20 "${WORK}/smoke.log"; exit 1; }
+grep -q '^Memory embedding address smoke test passed.$' "${WORK}/smoke.log" || { echo "the unmutated copy didn't report a pass"; exit 1; }
+echo "unmutated copy: smoke passes"
+
+# name @@ text to find in embedding.ts (exactly once; \n is a line break) @@ replacement @@ a check that must fail (the start of its name)
+MUTANTS=""
+IFS= read -r -d '' MUTANTS <<'EOT' || true
+the registered provider is never read@@  const registered = registeredOllamaBaseUrl(config, env);@@  const registered = undefined as string | undefined;@@native: no variable set
+the registered provider comes before OLLAMA_BASE_URL@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? registeredOllamaBaseUrl(config, env) ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@stack: OLLAMA_BASE_URL set
+the registered provider comes before the explicit embedder address@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@  const fromEnv = registeredOllamaBaseUrl(config, env) ?? envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@EMBEDDER_BASE_URL wins
+a blank OLLAMA_BASE_URL counts as set@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (env.OLLAMA_BASE_URL !== undefined ? ollamaBaseUrl(env) : undefined);@@a blank OLLAMA_BASE_URL is unset
+a registered server root gets no /v1@@  return found ? ollamaBaseUrl({ OLLAMA_BASE_URL: found.baseUrl }) : undefined;@@  return found ? found.baseUrl : undefined;@@a registered server root gets /v1
+routing.pi.agentDir is ignored@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;\n  const found@@  const agentDir = runtimePathsFromEnv(env).piAgentDir;\n  const found@@routing.pi.agentDir is read before
+the environment's agent directory is ignored@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;\n  const found@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv({}).piAgentDir;\n  const found@@the pull route's shape
+Ollama Cloud and ollama.com entries are used@@  const found = firstOllamaProvider(readIsolatedModelsConfig(agentDir).config);@@  const found = Object.entries(readIsolatedModelsConfig(agentDir).config.providers ?? {}).map(([providerId, entry]) => ({ providerId, baseUrl: String(entry.baseUrl ?? "") })).find((entry) => /ollama/i.test(entry.providerId));@@only Ollama Cloud registered
+a timeout doesn't name the address@@no answer from ${url} within@@no answer within@@no answer in time
+the cause's code is dropped (a bare reason)@@  const code = failureCode(cause);@@  const code = undefined as string | undefined;@@refused: the address and the cause
+an AggregateError's inner codes aren't read@@  if (Array.isArray(cause.errors)) {@@  if (false && Array.isArray(cause.errors)) {@@describeEmbedFailure: an AggregateError
+TLS failures aren't named@@    : code && TLS_FAILURE_CODE.test(code)@@    : false@@https to a plain-http server
+an HTTP error doesn't name the address and status@@    return answer ? `${url} answered HTTP ${failure.status} (${answer})` : `${url} answered HTTP ${failure.status}`;@@    return answer || message;@@a model the server doesn't have
+a reply that came is reported as unreachable@@  if (failure.unavailable !== true) {@@  if (failure.unavailable === "never") {@@a reply it couldn't use
+the HTTP status and text aren't returned (the missing-model offer)@@      ...(typeof status === "number" ? { httpStatus: status, httpMessage: cut(oneLine(maskUrlsInText(redactAnswer(error instanceof Error ? error.message : "")))) } : {}),@@      ...({}),@@a model the server doesn't have
+an address inside the error's text isn't masked@@  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));@@  return text;@@an address in the embedder's own error is shown masked
+a key the embedder quotes back isn't redacted@@  return known.reduce((result, value) => result.split(value).join("[redacted]"), text);@@  return text;@@the key an embedder quotes back
+a host API key goes to a saved provider address@@      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") } : { followRedirects: false }),@@      apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY"), ...(target.hostSet ? {} : { followRedirects: false }),@@a host API key is never sent to a saved provider address
+a redirect from a saved provider address is followed@@ : { followRedirects: false }),@@ : {}),@@a redirect from a saved provider address isn't followed
+an address the host set gets no key@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: true };@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: false };@@a host API key still goes to an address the host set
+an address that isn't http(s) is shown@@  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;@@  void UNSHOWN_EMBEDDING_ADDRESS;@@the address is shown masked in the memory Test's error (case 3)
+the address is shown as written@@  const shown = `${parsed.protocol}//${userinfo}${parsed.host}${path === "/" ? "" : path}`;@@  const shown = url;@@the address is shown masked in the memory Test's error (case 1)
+path segments aren't masked@@segment === "" || SHOWN_PATH_SEGMENTS.has(segment) ? segment : "***"@@segment@@the address is shown masked in the memory Test's error (case 8)
+the hidden parts of the address aren't redacted from the embedder's answer@@    ...hiddenAddressParts(config.baseUrl).filter((part) => part.length >= 4),@@@@the parts of the address that aren't shown are redacted from the embedder's own answer
+the query isn't among the hidden parts@@    ...`${parsed.search.slice(1)}&${parsed.hash.slice(1)}`.split(/[&=;]/),@@@@the parts of the address that aren't shown are redacted from the embedder's own answer
+fetch's message is shown for an unknown error@@code ?? "unknown error"})`;@@code ?? message})`;@@the error text is our own wording
+the default address gets no key@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true }@@{ baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: false }@@the default address keeps the host's key
+an address with credentials isn't said to have them@@  if (options.credentialsInAddress) return@@  if (options.credentialsInAddress && message === "\u0000") return@@the address is shown masked in the memory Test's error (case 5)
+embedTexts throws fetch's own message to its callers@@code ? { code } : {});\n        throw Object.assign(new Error(describeEmbedFailure(@@code ? { code } : {});\n        if (requested) throw Object.assign(error, { unavailable: true });\n        throw Object.assign(new Error(describeEmbedFailure(@@an embed that can't be sent fails in our own wording
+the embedder's answer reaches the callers unredacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ?? "";@@embedTexts' error for an HTTP answer
+the embedder's answer is cut before it is redacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ? oneLine(redactKnown(message.slice(0, 200), this.#known)) : "";@@the address is shown masked when the embedder repeats it (case 9)
+the embedder's answer is masked before it is redacted@@        const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";@@        const answer = message ? oneLine(redactKnown(maskUrlsInText(message), this.#known)) : "";@@the address is shown masked when the embedder repeats it (case 9)
+control characters from the embedder are kept@@  return text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");@@  return text;@@a failed Test is one line
+a form-decoded query value isn't among the hidden parts@@...parts.map((part) => decode(part.replace(/\+/g, " ")))@@...[]@@the address is shown masked when the embedder repeats it (case 9)
+the shown address and our own words are redacted too@@      error: cut(message),@@      error: cut(redactAnswer(message)),@@the address as shown keeps its host when a path segment repeats it
+fetch's cause is kept whole@@{ cause }), { name: error.name, unavailable: true });@@{ cause: error.cause }), { name: error.name, unavailable: true });@@an address that isn't a valid URL appears nowhere in embedTexts' error or its cause
+a reply that isn't JSON is passed on in JSON.parse's words@@throw Object.assign(new Error("the reply isn't JSON"), { name: "SyntaxError" });@@throw error;@@a reply that isn't JSON is said in our own wording
+EOT
+
+survivors=()
+total=0
+while IFS= read -r line; do
+  [[ -n "${line}" ]] || continue
+  total=$((total + 1))
+  name="${line%%@@*}"; rest="${line#*@@}"
+  find="${rest%%@@*}"; rest="${rest#*@@}"
+  replace="${rest%%@@*}"; expected="${rest#*@@}"
+  copy
+  if ! FIND="${find}" REPLACE="${replace}" TARGET="${WORK}/core/src/${FILE#packages/mindstone-core/src/}" node -e '
+    const fs = require("fs");
+    const find = process.env.FIND.replace(/\\n/g, "\n"), replace = process.env.REPLACE.replace(/\\n/g, "\n");
+    const text = fs.readFileSync(process.env.TARGET, "utf8");
+    const count = text.split(find).length - 1;
+    if (count !== 1) { console.error(`found ${count} times`); process.exit(1); }
+    fs.writeFileSync(process.env.TARGET, text.replace(find, () => replace));'; then
+    echo "BROKEN ANCHOR: ${name}"; survivors+=("${name} (anchor not found once)"); continue
+  fi
+  if run_smoke; then
+    echo "SURVIVED: ${name}"; survivors+=("${name}")
+  elif grep -qF "FAIL ${expected}" "${WORK}/smoke.log"; then
+    echo "killed: ${name} [$(grep -F "FAIL ${expected}" "${WORK}/smoke.log" | head -1 | cut -c1-110)]"
+  else
+    echo "NOT KILLED BY NAME: ${name} (expected \"FAIL ${expected}\"): $(grep -E '^FAIL|Error' "${WORK}/smoke.log" | head -2 | cut -c1-200)"
+    survivors+=("${name} (not killed by its check)")
+  fi
+done <<< "${MUTANTS}"
+
+if (( ${#survivors[@]} )); then
+  echo "Memory embedding address mutation check failed: ${#survivors[@]} of ${total}: ${survivors[*]}"
+  exit 1
+fi
+echo "Memory embedding address mutation check passed: all ${total} mutants killed by name."

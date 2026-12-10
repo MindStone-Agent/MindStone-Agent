@@ -8,6 +8,7 @@ import {
   type MindStoneConnector,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
+import { connectorEndpoint } from "./endpoints.js";
 
 /**
  * Discord connector MVP (issue #19) on the shared connector framework.
@@ -31,7 +32,6 @@ import {
  * reply chains map to thread lineage via message_reference.
  */
 
-const DEFAULT_API_BASE = "https://discord.com/api/v10";
 const DEFAULT_RECONNECT_MS = 3000;
 
 /** GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15) — nothing else. */
@@ -51,7 +51,8 @@ type DiscordMessage = {
 };
 
 function apiBase(ctx: ConnectorContext): string {
-  const configured = typeof ctx.channelConfig.apiBaseUrl === "string" && ctx.channelConfig.apiBaseUrl.trim() ? ctx.channelConfig.apiBaseUrl.trim() : DEFAULT_API_BASE;
+  // The bot token goes to this URL, so it may only be the service's own (connectors/endpoints.ts).
+  const configured = connectorEndpoint("discord", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "Discord");
   return configured.replace(/\/+$/, "");
 }
 
