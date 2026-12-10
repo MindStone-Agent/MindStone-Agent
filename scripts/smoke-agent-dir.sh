@@ -188,13 +188,8 @@ routing|{"pi":{"additionalSkillPaths":true}}
 routing|{"pi":{"additionalPromptTemplatePaths":true}}
 routing|{"pi":{"additionalThemePaths":true}}
 routing|{"mock":{"captureFile":true}}
-workspace|{"root":true}
-agents|{"default":{"identityPath":true}}
-agents|{"default":{"userPath":true}}
-memory|{"files":{"memoryDir":true}}
-memory|{"files":{"journalsDir":true}}
-memory|{"files":{"logPath":true}}
-memory|{"files":{"indexPath":true}}
+agents|{"switchy":{"id":"switchy","identityPath":true}}
+agents|{"switchy":{"id":"switchy","userPath":true}}
 personas|{"dir":true}
 workflows|{"dir":true}
 skills|{"dir":true}
@@ -208,6 +203,30 @@ tools|{"web":{"search":{"keyFile":"/tmp/x"}}}
 channels|{"loopback":{"inboxDir":{"x":"/tmp/x"}}}
 memory|{"files":{"archiveDir":{"x":"/tmp/x"}}}
 ROWS
+# The same as a switch for the listed settings the host config sets here (the working directory and the file memory's
+# folders), with the host's values taken out first: a listed setting is refused whatever it was before.
+stop_gateway
+cp "${CONFIG}" "${LOG_DIR}/config-before-switch-rows.json"
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.workspace.root; for (const k of ["memoryDir","journalsDir","logPath","indexPath"]) delete c.memory.files[k]; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+start_gateway
+while IFS='|' read -r section body; do
+  [[ -n "${section}" ]] || continue
+  for permission in on off; do
+    advanced "${permission}"
+    code="$(call PATCH "/admin/config/${section}" "${body}")"
+    [[ "${code}" == 422 ]] || { echo "body: $(cat "${BODY}")" >&2; fail A2 "${section} ${body} (nothing set on the host), permission ${permission}: expected HTTP 422, got ${code}"; }
+    grep -q 'only be changed on the gateway host' "${BODY}" || fail A2 "${section} ${body}: the refusal doesn't say it's a host setting: $(cat "${BODY}")"
+  done
+done <<'ROWS'
+workspace|{"root":true}
+memory|{"files":{"memoryDir":true}}
+memory|{"files":{"journalsDir":true}}
+memory|{"files":{"logPath":true}}
+memory|{"files":{"indexPath":true}}
+ROWS
+stop_gateway
+cp "${LOG_DIR}/config-before-switch-rows.json" "${CONFIG}"
+start_gateway
 # The two file settings an admin may write still save (ADMIN_PATH_SETTINGS), and an agent whose id looks like a file
 # setting is still an agent.
 advanced on
