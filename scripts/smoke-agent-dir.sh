@@ -8,7 +8,8 @@ set -euo pipefail
 #      advanced-settings permission; a value sent back unchanged saves; the two file settings an admin may write still save.
 #   A4 id settings the code turns into folder names (the default agent, agent keys, persona and workflow ids) are refused
 #      unless they are one folder name; setup's files and the workflow loader stay in their folders even when the host
-#      config holds such an id; a whole agent entry can still be deleted, its host-set files with it.
+#      config holds such an id, or the agent's folder is a link out of the agents folder; a whole agent entry can still
+#      be deleted, its host-set files with it.
 #   A3 through the routes the Console's admin proxy allows, a stored file and the file settings are refused, and
 #      nothing stored reaches the listener; the host's own settings stay in use.
 # Binds gateway port base+92 and listener port base+96; serialize per smoke protocol.
@@ -235,6 +236,11 @@ ROWS
 [[ "$(cksum <"${CONFIG}")" == "${CONFIG_SUM}" ]] || fail A4 "a refused id was written"
 advanced on
 expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"default"}')" 200 "A4 a plain default agent id"
+# Spaces and capital letters stay allowed, as setup has always taken them.
+expect "$(call PATCH /admin/config/agents '{"My Agent":{"id":"My Agent"}}')" 200 "A4 an agent id with a space and capitals"
+expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"My Agent"}')" 200 "A4 a default agent id with a space and capitals"
+expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"default"}')" 200 "A4 the default agent id back"
+expect "$(call PATCH /admin/config/agents '{"My Agent":null}')" 200 "A4 deleting the agent with a space"
 stop_gateway
 # Set on the host: an agent with its own files, and a default agent id that isn't a folder name (as a hand edit could).
 node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.agents.other={ id: "other", identityPath: "agents/other/IDENTITY.md", userPath: "agents/other/USER.md" }; c.routing.defaultAgentId="../../agentdir-outside"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
@@ -257,6 +263,21 @@ expect "$(call PATCH /admin/config/agents '{"other":{"userPath":"agents/x/USER.m
 expect "$(call PATCH /admin/config/agents '{"other":null}')" 200 "A4 deleting a whole agent"
 node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(c.agents && Object.hasOwn(c.agents,"other") ? 1 : 0)' "${CONFIG}" || fail A4 "the deleted agent is still in the config"
 stop_gateway
+# The default agent with no files of its own (so setup builds the paths from its id), and its folder a link the host made
+# to a folder outside the data folder: finishing setup writes nothing through the link.
+mv "${DATA}/agents/default" "${TEMP_RUNTIME}/agents-default-kept"
+mkdir -p "${TEMP_RUNTIME}/agentdir-linked"
+ln -s "${TEMP_RUNTIME}/agentdir-linked" "${DATA}/agents/default"
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.agents.default.identityPath; delete c.agents.default.userPath; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+start_gateway
+advanced on
+code="$(call POST /admin/onboarding/complete '{"userContext":"agentdir onboarding context"}')"
+[[ -z "$(ls -A "${TEMP_RUNTIME}/agentdir-linked")" ]] || fail A4 "finishing setup wrote through a link out of the agents folder (HTTP ${code})"
+[[ "${code}" != 200 ]] || fail A4 "finishing setup reported success with the agent's folder a link out of the agents folder"
+stop_gateway
+rm "${DATA}/agents/default"
+mv "${TEMP_RUNTIME}/agents-default-kept" "${DATA}/agents/default"
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); Object.assign(c.agents.default, { identityPath: "agents/default/IDENTITY.md", userPath: "agents/default/USER.md" }); fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
 # The two places that build a path from an id refuse one that isn't a folder name, however it got there.
 mkdir -p "${DATA}/workflows" "${TEMP_RUNTIME}/agentdir-wf"
 printf '{"id":"agentdir-wf","name":"x","steps":[{"id":"s","type":"route","route":"default"}]}\n' >"${TEMP_RUNTIME}/agentdir-wf/workflow.json"

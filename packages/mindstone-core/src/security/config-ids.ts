@@ -2,22 +2,23 @@ import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 /**
- * Config settings whose value is an id the code turns into a folder name (GHSA-95v5-rhf2-g45c). Each must be one
- * folder name, the persona loader's rule: letters, digits, `.`, `_` and `-`, not starting with `.`, at most 128
- * characters. So no `/`, no `\` and no `..` path: the folder it names is always inside its parent folder.
+ * Config settings whose value is an id the code turns into a folder name (GHSA-95v5-rhf2-g45c). Each must be one folder
+ * name: not empty, no "/" or "\", no control character, and not starting with "." (so never "." or ".."). The folder it
+ * names is then always one inside its parent folder. Nothing else is refused: spaces, any letter case and any length
+ * stay as setup has always allowed them (the setup wizard takes the agent id as typed).
  * - `routing.defaultAgentId`: setup's IDENTITY.md and USER.md go to `agents/<id>/` when the agent sets no file of its own.
  * - each key of `agents`: the identity-formation check reads `agents/<id>/IDENTITY.md` the same way.
  * - `personas.active` and `personas.routes[].personaId`: `<personas folder>/<id>/`.
  * - `workflows.active` and `workflows.routes[].workflowId`: `<workflows folder>/<id>/workflow.json`.
  */
-export const CONFIG_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+const NOT_ONE_FOLDER_NAME = /[\\/\u0000-\u001f\u007f]/;
 
-/** Whether a value is one folder name under the persona loader's rule (CONFIG_ID). */
+/** Whether a value is one folder name (the rule above). */
 export function isConfigId(value: unknown): value is string {
-  return typeof value === "string" && CONFIG_ID.test(value);
+  return typeof value === "string" && value.length > 0 && !value.startsWith(".") && !NOT_ONE_FOLDER_NAME.test(value);
 }
 
-const ID_RULE = "must be one folder name (letters, digits, \".\", \"_\" and \"-\", not starting with \".\"; at most 128 characters)";
+const ID_RULE = "must be one folder name (no \"/\" or \"\\\", no control characters, not starting with \".\")";
 
 /** What is wrong with the config's id settings (the list above); empty when nothing is. Names the setting, never the value. */
 export function configIdIssues(config: unknown): string[] {

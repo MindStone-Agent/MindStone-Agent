@@ -77,6 +77,8 @@ ids: the active workflow not checked (#467 r3)|packages/mindstone-core/src/secur
 ids: the active persona not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("personas.active", c.personas?.active);|  void 0;
 ids: route rules not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|    if (!Array.isArray(routes)) continue;|    if (true) continue;
 ids: agent keys not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|if (!isConfigId(key)) issues.push(|if (false) issues.push(
+setup's scaffold written through a link out of the agents folder (#467 r3)|packages/mindstone-core/src/wizard/config.ts|    if (!isConfigId(agentId) {PIPE}{PIPE} !isInsideFolder(agentsRoot, path)) throw|    if (!isConfigId(agentId)) throw
+the folder check judged by name only (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  return real !== "" && !real.startsWith("..") && !isAbsolute(real);|  return true;
 setup's scaffold built from any default agent id (#467 r3)|packages/mindstone-core/src/wizard/config.ts|    if (!isConfigId(agentId) {PIPE}{PIPE} !isInsideFolder(agentsRoot, path)) throw|    if (false) throw
 the workflow loader takes any id (#467 r3)|packages/mindstone-core/src/workflow/load.ts|  if (!isConfigId(workflowId)) {|  if (false) {
 doctor: id settings not checked (#467 r3)|packages/mindstone-core/src/doctor/doctor.ts|check(checks, idIssues.length ? "fail" : "pass", "config.ids"|check(checks, "pass", "config.ids"
