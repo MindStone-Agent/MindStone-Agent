@@ -223,10 +223,10 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
         });
       } catch (error) {
         if (!(error instanceof Error) || error.name === "AbortError") throw error;
-        // Not reached: marked, so the re-embed tells it from a reply it can't use (#158 review). fetch's own
-        // message (and the stack made with it) can quote the address, credentials and all, and the callers log
-        // it (the recall index update, the re-embeds, knowledge-base indexing, memory search): the error they
-        // get says it in the memory Test's own words (#411). Its cause and name stay, for describeEmbedFailure.
+        // Not reached: marked, so the re-embed tells it from a reply it can't use (#158 review). The error the
+        // callers get (the recall index update, the re-embeds, knowledge-base indexing, memory search) is a new
+        // one in the memory Test's own wording, with the address shown masked (#411), not fetch's. Its cause and
+        // name stay, for describeEmbedFailure.
         const requested = `${this.#baseUrl}/embeddings`;
         throw Object.assign(new Error(describeEmbedFailure(Object.assign(error, { unavailable: true }), displayEmbeddingUrl(requested), this.#timeoutMs, { credentialsInAddress: hasCredentials(requested) }), { cause: error.cause }), { name: error.name, unavailable: true });
       }
@@ -241,8 +241,8 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
         // A 429's Retry-After, in ms, so a re-embed can wait that long (#158 review).
         const retryAfter = response.headers.get("retry-after");
         const seconds = retryAfter === null ? NaN : /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter) : (Date.parse(retryAfter) - Date.now()) / 1000;
-        // The embedder's own answer, which the callers log: what it may repeat of the request (the key, header
-        // values, the parts of the address that aren't shown) taken out, on one line (#411).
+        // The embedder's own answer, as the callers get it: masked as the memory Test masks it (the key, header
+        // values and the parts of the address that aren't shown), on one line (#411).
         const answer = typeof message === "string" && message ? oneLine(redactKnown(message, this.#known)) : "";
         throw Object.assign(new Error(answer || `embedding request failed with HTTP ${response.status}`), {
           status: response.status,
@@ -300,7 +300,7 @@ export function displayEmbeddingUrl(url: string): string {
 /**
  * The parts of an embedding address that aren't shown (user name, password, path segments other than the shown
  * ones, query and fragment, as written and decoded): they are redacted from the embedder's own answer, the one
- * outside text the memory Test shows and the callers of embedTexts log, in case a server repeats what it was sent.
+ * outside text the memory Test shows and the callers of embedTexts get, in case a server repeats what it was sent.
  */
 function hiddenAddressParts(url: string): string[] {
   let parsed: URL;

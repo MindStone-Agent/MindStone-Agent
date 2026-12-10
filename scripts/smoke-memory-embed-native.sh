@@ -11,8 +11,8 @@
 # The provider's address, 192.168.255.254, belongs to no machine; the guard delivers requests for it to the
 # stub on loopback, so the gateway sees the registered address and the stub receives the request.
 # The step with a provider named pull-not-found.local goes through the guard too, to the stopped stub's port,
-# so nothing is looked up on the network (an mDNS name would be). Last, the Test with an embedder address the
-# host set that carries a secret, in several forms: it appears in none of the answer, the audit entry and the log.
+# so nothing is looked up on the network (an mDNS name would be). Last, the Test with embedder addresses the
+# host set, in several forms: each is shown masked in the answer, the audit entry and the log.
 # Binds gateway port base+125 and the stub on base+126 (offsets no other branch's smoke uses); serialize per smoke protocol. No model, synthetic tokens.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -162,20 +162,20 @@ grep -q "^routed http://${PROVIDER_HOST}/v1/embeddings" "${GUARD_LOG}" || fail "
 pass "no request went to Ollama's default port; the embeds went to the provider's address"
 grep -q "^routed http://pull-not-found.local:${STUB_PORT}/v1/embeddings" "${GUARD_LOG}" || fail "the .local provider's embed should have gone through the guard, with no lookup"
 
-# --- 7. An embedder address the host set that carries a secret, in 26 forms (the table below: credentials,
-# path tokens, queries and fragments, spelled several ways). No part of a secret appears in the Test's answer,
-# the audit entry or the gateway log; the Test still names the host. Nothing listens there. Each gateway also
-# runs a chat turn, whose recall index update embeds at that address and logs its failure: no part of a secret
-# is in that line either (every caller of the embedder logs the error it gets the same way).
+# --- 7. Embedder addresses the host set, in 26 forms (the table below: user names and passwords, path segments,
+# queries and fragments, spelled several ways). Each is shown masked in the Test's answer, the audit entry and
+# the gateway log, and the Test still names the host. Nothing listens there. Each gateway also runs a chat
+# turn, whose recall index update embeds at that address and fails: its line shows the address masked too
+# (every caller of the embedder gets the same error text).
 kill "${gateway_pid}" >/dev/null 2>&1 || true
 wait "${gateway_pid}" >/dev/null 2>&1 || true
 gateway_pid=""
-PORT="${STUB_PORT}" GATEWAY_PORT="${GATEWAY_PORT}" TEMP_RUNTIME="${TEMP_RUNTIME}" DATA="${DATA}" GUARD_LOG="${GUARD_LOG}" PROVIDER_HOST="${PROVIDER_HOST}" TOKEN="${TOKEN}" ADMIN_TOKEN="${ADMIN_TOKEN}" node <<'NODE' || fail "an embedder address's secret reached what the Test shows, audits or logs"
+PORT="${STUB_PORT}" GATEWAY_PORT="${GATEWAY_PORT}" TEMP_RUNTIME="${TEMP_RUNTIME}" DATA="${DATA}" GUARD_LOG="${GUARD_LOG}" PROVIDER_HOST="${PROVIDER_HOST}" TOKEN="${TOKEN}" ADMIN_TOKEN="${ADMIN_TOKEN}" node <<'NODE' || fail "an embedder address wasn't shown masked"
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const P = process.env.PORT, T = process.env.TEMP_RUNTIME, BASE = `http://127.0.0.1:${process.env.GATEWAY_PORT}`;
 const S = "SECRETTOKEN0123456789abcdef";
-// [name, address, the secrets in it]
+// [name, address, the parts the masked address must not show]
 const shapes = [
   ["userinfo, percent-encoded", `http://smokeuser:p%40${S}@127.0.0.1:${P}/v1`, [S, "smokeuser"]],
   ["IPv6 with userinfo", `http://smokeuser:${S}@[::1]:${P}/v1`, [S, "smokeuser"]],
@@ -235,12 +235,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const indexed = turn.status === 200 && /\[mindstone\] recall index update failed: /.test(log);
     if (leaks.length || !named || !indexed) {
       failed += 1;
-      console.error(`FAIL ${name}: ${leaks.length ? `a secret reached ${[...new Set(leaks)].join(", ")}` : !named ? "the Test didn't fail naming its address, or wasn't audited or logged" : `the chat turn (HTTP ${turn.status}) logged no recall index update failure`}`);
+      console.error(`FAIL ${name}: ${leaks.length ? `shown unmasked in ${[...new Set(leaks)].join(", ")}` : !named ? "the Test didn't fail naming its address, or wasn't audited or logged" : `the chat turn (HTTP ${turn.status}) logged no recall index update failure`}`);
     }
   }
   process.exit(failed ? 1 : 0);
 })();
 NODE
-pass "the memory Test and the gateway log show no credentials from the embedder address: the Test's answer, the audit entry, the log, and a chat turn's recall index update (26 forms)"
+pass "the embedder address is shown masked: the Test's answer, the audit entry, the log, and a chat turn's recall index line (26 forms)"
 
 echo "Memory embeddings on a native install smoke test passed."
