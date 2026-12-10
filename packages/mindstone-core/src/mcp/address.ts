@@ -36,6 +36,8 @@ export type McpStackAddressProblem = { index: number; reason: string };
 
 /** Why an address with credentials (userinfo before the host) is refused: an add-on's secret is the server's bearer secret. */
 const CREDENTIALS_REASON = "credentials in the address aren't allowed; use the add-on's bearer secret";
+/** Why an entry the URL parser reads but that isn't written as "http://<host>..." is refused. */
+const NOT_LITERAL_REASON = "it doesn't start with http:// and the host (exactly two slashes)";
 
 /** Why a value can't be a stack address under the deck service's rule, or the URL when it can. */
 function stackUrlOrReason(value: string): URL | string {
@@ -69,8 +71,21 @@ export function mcpStackUrl(env: NodeJS.ProcessEnv = process.env): URL | undefin
  * and checked, and if any entry is malformed or carries credentials, the whole list is refused. No address is
  * accepted, and each bad entry is reported by its place and reason only. The list is split on its commas before an
  * entry is read, so a comma inside a credential can cut it into pieces that each look like an entry; refusing the
- * whole list means no such piece is accepted, shown or looked up, whatever the address's spelling. Duplicates count
- * once. Nothing is narrowed or repaired.
+ * whole list means no such piece is accepted, shown or looked up, in any spelling the URL parser reads as credentials.
+ * Duplicates count once. Nothing is narrowed or repaired.
+ *
+ * Two rules make sure a cut piece is always a bad entry (#414 review, closing pass):
+ * 1. Every entry must start with "http://" exactly (any letter case in the scheme, exactly two slashes, then the
+ *    host). Credentials sit between the "//" and the "@" that ends them, and the URL parser ends an authority at the
+ *    first "/" or "", so no "/" can fall inside them: a piece that a comma cut from inside a credential can't start
+ *    with "http://". It fails this rule, and so does a spelling the parser accepts without "//" ("http:name",
+ *    "http:/name", "http:\name", a tab between the slashes).
+ * 2. The authority, read right after that "http://" (or, for an entry that fails rule 1, after any scheme and the
+ *    slashes, backslashes, tabs and line breaks the parser skips) up to the first "/" or "", may hold no "@", even
+ *    with nothing before it (the parser drops an empty userinfo, but after a comma cut that "@" ended a credential).
+ *    This one names the reason; rule 1 alone already refuses every cut piece.
+ * Residual: a password with a raw "/" in it isn't read as a credential by the parser at all (its authority ends at
+ * the "/"), so the list is refused only as malformed. Never put credentials in the address.
  */
 export function mcpStackUrlList(env: NodeJS.ProcessEnv = process.env): { addresses: McpStackAddress[]; problems: McpStackAddressProblem[] } {
   const value = env[MCP_STACK_URLS_ENV];
@@ -80,13 +95,17 @@ export function mcpStackUrlList(env: NodeJS.ProcessEnv = process.env): { address
   value.split(",").forEach((raw, position) => {
     const entry = raw.trim();
     const problem = (reason: string) => problems.push({ index: position + 1, reason });
-    // Userinfo ("@" in the authority, before any path), with or without a scheme the parser accepts; any other
-    // spelling with credentials is caught below from the parser's own username and password.
-    if (/@/.test((entry.includes("//") ? entry.slice(entry.indexOf("//") + 2) : entry).split(/[/\\]/)[0] ?? "")) return problem(CREDENTIALS_REASON);
     if (!entry) return problem("it is empty");
+    // Rule 2 (above): an "@" in the authority, an empty userinfo included. Never read from the first "//" anywhere in
+    // the entry: that can be in the path ("http:@my-addon//mcp").
+    const literal = /^http:\/\//i.test(entry);
+    const afterScheme = literal ? entry.slice("http://".length) : entry.replace(/^(?:[a-z][a-z0-9+.-]*:)?[/\\\x09\x0a\x0d]*/i, "");
+    if ((afterScheme.split(/[/\\]/)[0] ?? "").includes("@")) return problem(CREDENTIALS_REASON);
     if (entry.includes("*")) return problem("it has a wildcard: each entry is one exact address");
     const url = stackUrlOrReason(entry);
     if (typeof url === "string") return problem(url);
+    // Rule 1 (above): exactly "http://", then the host.
+    if (!literal || /^[/\\]/.test(afterScheme)) return problem(NOT_LITERAL_REASON);
     if (isIP(url.hostname.replace(/^\[|\]$/g, "")) || url.hostname.startsWith("[")) return problem("its host is an IP address, not a stack service name");
     if (!SINGLE_LABEL_HOST.test(url.hostname)) return problem("its host is not a single-label stack service name (no dots)");
     if (!addresses.some((known) => known.url.href === url.href)) addresses.push({ url, label: `stack MCP service ${url.hostname}` });

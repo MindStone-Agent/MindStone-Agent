@@ -287,6 +287,7 @@ function refusedWhole(label, value, want, secrets, hosts = []) {
 }
 const CRED = "credentials in the address aren't allowed; use the add-on's bearer secret";
 const ABS = "it is not an absolute URL";
+const LIT = "it doesn't start with http:// and the host (exactly two slashes)";
 refusedWhole("good and bad entries", "http://localhost:9001/mcp, http://localhost:9002/other,http://mindstone-nothing-404:8080/mcp,, http://u:SECRET-PASS-77@my-addon:8080/mcp ,http://10.0.0.5:8080/mcp,http://*:1/x,user:SECRET-PASS-78@my-addon:8080/mcp,http://u:SECRET/PASS-79@my-addon/mcp",
   { 4: "it is empty", 5: CRED, 6: "its host is an IP address, not a stack service name", 7: "it has a wildcard: each entry is one exact address", 8: CRED, 9: ABS }, ["SECRET", "my-addon", "10.0.0.5", "localhost:9001", "mindstone-nothing-404"], ["localhost", "mindstone-nothing-404", "my-addon"]);
 // A password with a comma in it, cut in two by the list's split, in every spelling the URL parser reads as userinfo
@@ -295,14 +296,20 @@ refusedWhole("a password split by a comma", "http://admin:hunter2,more@my-addon:
 for (const [label, value, want] of [
   ["// with a digits-first password", "http://admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
   ["// with a token as the user", "http://ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp", { 2: CRED }],
-  ["http: with no slash", "http:admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
-  ["http:/ with one slash", "http:/admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
-  ["http: and backslashes", "http:\\\\admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
-  ["http:/ and a tab", "http:/\t/admin:12,34-pass@my-addon:8080/mcp", { 2: CRED }],
-  ["backslashes with a token as the user", "http:\\\\ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp", { 2: CRED }],
-  ["http: with a comma in the user", "http:svc-user,x:pw@my-addon/mcp", { 2: CRED }],
+  ["http: with no slash", "http:admin:12,34-pass@my-addon:8080/mcp", { 1: LIT, 2: CRED }],
+  ["http:/ with one slash", "http:/admin:12,34-pass@my-addon:8080/mcp", { 1: LIT, 2: CRED }],
+  ["http: and backslashes", "http:\\\\admin:12,34-pass@my-addon:8080/mcp", { 1: LIT, 2: CRED }],
+  ["http:/ and a tab", "http:/\t/admin:12,34-pass@my-addon:8080/mcp", { 1: LIT, 2: CRED }],
+  ["backslashes with a token as the user", "http:\\\\ghp_Tok3nPrefixAbc,rest@my-addon:8080/mcp", { 1: LIT, 2: CRED }],
+  ["http: with a comma in the user", "http:svc-user,x:pw@my-addon/mcp", { 1: LIT, 2: CRED }],
+  // An empty userinfo, which the URL parser drops, ended a credential the comma cut ("12,http:" was the password),
+  // and a "//" later in the path must not hide it (#414 review, closing pass).
+  ["an empty userinfo after the cut, // in the path", "http://admin:12,http:@my-addon//mcp", { 2: CRED }],
+  // Middle pieces the parser reads as "http:<name>" are refused too: an entry is written "http://" and the host.
+  ["middle pieces as http:<name>", "http://admin:443,http:s3cr3t-tok3n,HTTP:\t@my-addon/a//b", { 2: LIT, 3: CRED }],
+  ["a token as a middle piece", "http://admin:443,http:s3cr3t-tok3n,more@my-addon:8080/mcp", { 2: LIT, 3: CRED }],
 ]) {
-  refusedWhole(label, value, want, ["admin:", "//admin", "34-pass", "Tok3n", "tok3n", "rest@", "svc-user", "x:pw", "my-addon"], ["admin", "ghp_tok3nprefixabc", "svc-user", "my-addon"]);
+  refusedWhole(label, value, want, ["admin:", "//admin", "34-pass", "Tok3n", "tok3n", "rest@", "svc-user", "x:pw", "my-addon", "s3cr3t"], ["admin", "ghp_tok3nprefixabc", "svc-user", "my-addon", "s3cr3t-tok3n"]);
 }
 // A malformed entry with no credentials refuses the whole list too (the new behaviour, pinned here).
 refusedWhole("one malformed entry beside a good one", "http://my-addon:8080/mcp,http://10.0.0.5/z", { 2: "its host is an IP address, not a stack service name" }, ["my-addon", "10.0.0.5"], ["my-addon", "10.0.0.5"]);
@@ -443,7 +450,8 @@ const body = require("fs").readFileSync(process.argv[1], "utf8");
 const checks = JSON.parse(body).report?.checks ?? [];
 const stack = checks.filter((c) => String(c.id).startsWith("stackMcp."));
 const CRED = "credentials in the address aren\u0027t allowed; use the add-on\u0027s bearer secret";
-const want = [[2, "it is not an absolute URL"], [3, CRED], [5, CRED], [7, CRED]];
+const LIT = "it doesn\u0027t start with http:// and the host (exactly two slashes)";
+const want = [[2, "it is not an absolute URL"], [3, CRED], [4, LIT], [5, CRED], [6, LIT], [7, CRED]];
 const NOT_SHOWN = "nothing from the list is printed: its commas can cut a credential into pieces, and any of them may be part of a secret";
 const title = "MINDSTONE_STACK_MCP_URLS is refused, so no add-on address is accepted until it\u0027s fixed: " + want.map(([i, why]) => `entry ${i} (${why})`).join("; ");
 const ids = ["stackMcp.list", ...want.map(([i]) => `stackMcp.entry.${i}`)];

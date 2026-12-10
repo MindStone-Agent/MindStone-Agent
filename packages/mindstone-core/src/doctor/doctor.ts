@@ -125,12 +125,6 @@ function stackMcpHosts(env: NodeJS.ProcessEnv): string[] {
   return [...new Set(mcpStackUrlList(env).addresses.map((entry) => entry.url.hostname))];
 }
 
-/**
- * A dropped list entry as the doctor shows it: its length, never its text. The list is split on its
- * commas before an entry is read, so a password with a comma in it is cut across two entries, and
- * neither half reads as a credential. The warning's place in the list and its reason say which entry
- * to fix.
- */
 /** What the doctor shows of a bad list entry: nothing of its text, not even its length. */
 const STACK_ENTRY_NOT_SHOWN = "nothing from the list is printed: its commas can cut a credential into pieces, and any of them may be part of a secret";
 
