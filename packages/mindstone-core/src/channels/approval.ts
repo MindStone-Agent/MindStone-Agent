@@ -880,6 +880,12 @@ function withoutPartialOpener(partial: string): string {
 /** Unsettled characters a stream may gain, with nothing in them that could change its last read, before it reads them again. */
 const REREAD_AFTER = 256;
 
+/**
+ * A fence-only line (up to three spaces, then three or more backticks or tildes, then spaces): the only line
+ * that can close a proposal fence held open at the top level (round 9). Linear: each try starts at a line's start.
+ */
+const HELD_FENCE_CLOSER = /(?:^|[\r\n])[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*(?=[\r\n]|$)/;
+
 export class ReplyStreamFilter {
   /** The reply so far, before proposal blocks are taken out. */
   #raw = "";
@@ -1180,13 +1186,14 @@ export class ReplyStreamFilter {
         }
       }
       // A read held on a proposal fence open to the end at the top level stands while the lines since bring no
-      // fence character (nothing in them can close it; the lines inside an open fence change nothing before
-      // it) and no fence name (#416 review: short lines inside an open block parsed the whole stretch again on
-      // every line, 133 to 459 times the reply's length).
+      // fence-only line (the only line that can close it; while it is open the read holds there whatever the
+      // lines inside it say) and no fence name (#416 review: short lines inside an open block parsed the whole
+      // stretch again on every line, 133 to 459 times the reply's length; round 9: a backtick on each line did
+      // too). `added` is whole lines: the reply's complete lines since the held read, each from its line break.
       const held = this.#lastHeld;
       if (held && end === complete.length && held.frozenEnd === this.#frozenEnd && rest.length >= held.length) {
         const added = rest.slice(held.length);
-        if (!/[`~]/.test(added) && !ANY_PROPOSAL_NAME.test(added)) return held.result;
+        if (!HELD_FENCE_CLOSER.test(added) && !ANY_PROPOSAL_NAME.test(added)) return held.result;
       }
       this.#lastHeld = undefined;
       this.#lastRead = undefined;

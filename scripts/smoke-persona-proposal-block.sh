@@ -1178,6 +1178,47 @@ check("blocks in a row, each on its own lines (5, 6, 8 and 12 calendar blocks, w
       ok(!result.text.includes(core.UNREAD_PROPOSAL_NOTE) && !result.text.includes('"operation"'), `${count} calendar blocks, ${how}: ${JSON.stringify(result.text.slice(0, 300))}`);
     }
   }
+  // Round 9 (pass 9 S1): after a list, an ordered list, a one-line quote or a code block, as main records them;
+  // the reply ending at the last block, or going on after it.
+  for (const [before, label, keep] of [
+    ["Plan for the week:\n- Monday: kickoff\n- Tuesday: review", "after a list", "- Tuesday: review"],
+    ["Steps:\n1. Draft\n2. Review", "after an ordered list", "2. Review"],
+    ["> One quoted line.", "after a one-line quote", "> One quoted line."],
+    ["Run this first:\n```bash\nnpm i\n```", "after a code block", "npm i"],
+  ] as const) {
+    for (const count of [5, 6]) {
+      for (const [between, how] of [["\n\n", "empty lines between"], ["\n", "no empty lines"]] as const) {
+        for (const ending of ["", "\n\nI'll add them once you approve."]) {
+          const name = `${count} calendar blocks ${label}, ${how}${ending ? ", then text" : ""}`;
+          const text = `${before}\n\n${Array.from({ length: count }, (_, index) => CALENDAR(index)).join(between)}${ending}`;
+          const result = proposedStreamed(text, name, [keep, ...(ending ? ["I'll add them once you approve."] : [])], Array.from({ length: count }, () => "connector_mutation"));
+          ok(!result.text.includes(core.UNREAD_PROPOSAL_NOTE) && !result.text.includes('"operation"'), `${name}: ${JSON.stringify(result.text.slice(0, 300))}`);
+        }
+        // An indented line after them could join the list above once they are cut: the stream reads it as the
+        // stored reply does (a residual: such a reply is read fail safe).
+        const indented = `${before}\n\n${Array.from({ length: count }, (_, index) => CALENDAR(index)).join(between)}\n\n  An indented note after them.\nMore words.`;
+        const stored = turn(indented).text;
+        for (const size of [1, 2, 7, 100000]) streamed(indented, stored, size, `${count} calendar blocks ${label}, ${how}, then an indented line`);
+      }
+    }
+  }
+  // From the long fuzz (round 9, seed 13, reduced): the fifth block follows a list item, and an indented proposal
+  // fence comes right after it, which joins that item once the block is cut. Settling on the block's line split
+  // the list's reading between two reads. Read without the parser gate: how the indented fence reads is a known
+  // residual (a line right after a cut can read as the item's continuation), not this check's subject.
+  const P = (id: string) => `{"id":"${id}","name":"Wren","voice":"Plain and short."}`;
+  const fuzzed = `<details>\n\`\`\`${FENCE}\n${P("wren")}\n\`\`\`\n</details>\n\n\`\`\`mindstone-memory-proposal\n{"path":"n60.md","content":"x"}\n\`\`\`\n\n- save: \`\`\`mindstone-memory-proposal\n  {"path":"n23.md","content":"x"}\n  \`\`\`\n- and: \`\`\`${FENCE} ${P("wren")}\n\n\`\`\`${FENCE}\n${P("wren")}\n\`\`\`\n    \`\`\`${FENCE}\n    ${P("kite")}\n    \`\`\`\n\nDone.\n`;
+  const fuzzedStored = core.extractActionProposals(fuzzed).text;
+  for (const size of [1, 7, 61, 100000]) streamed(fuzzed, fuzzedStored, size, "the long fuzz's fifth block after a list item, an indented fence after it");
+  // Residual, pinned (round 9): the fifth left unclosed after a list is read fail safe (the line after an unclosed
+  // fence isn't known to start at the margin, so the capped block's line isn't taken); shown equals stored.
+  const open = "```mindstone-calendar-proposal\n" + JSON.stringify({ operation: "create", resource: "event", data: { summary: "Event 4" } });
+  for (const after of ["", "\nMore words."]) {
+    const text = `Plan for the week:\n- Monday: kickoff\n- Tuesday: review\n\n${[0, 1, 2, 3].map(CALENDAR).join("\n\n")}\n\n${open}${after}`;
+    const result = turn(text);
+    ok(result.text.includes(core.UNREAD_PROPOSAL_NOTE), `the fifth left unclosed${after ? ", then text" : ""}: ${JSON.stringify(result.text.slice(-300))}`);
+    for (const size of [1, 7, 100000]) streamed(text, result.text, size, `the fifth left unclosed${after ? ", then text" : ""}`);
+  }
 });
 check("memory blocks in a row (5, 6 and 12): the first is proposed, as on main, and none is shown raw (review S1-2)", () => {
   for (const count of [5, 6, 12]) {

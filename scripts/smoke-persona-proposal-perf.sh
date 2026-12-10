@@ -364,6 +364,9 @@ check("the characters parsed over a whole reply are linear in its length: stored
   console.log(`  characters parsed: ${rows.join("; ")}`);
 });
 
+// A memory proposal as a model may write one: pretty-printed JSON, a step with code on each line (round 9).
+const PRETTY_MEMORY = `Saving your setup notes:\n\n${B}mindstone-memory-proposal\n${JSON.stringify({ path: "notes/setup.md", steps: Array.from({ length: 34 }, (_, index) => `Step ${index + 1}: run \`npm run build:${index}\` and check it`) }, null, 2)}\n${B}\n\nNext paragraph one.\n\nNext paragraph two.\n\nDone.`;
+
 // PM ruling (round 8): the characters the stream parses stay within 16 times the reply's length at every push
 // size, as the stored path does (#416 review S2-1: short lines inside an open block re-read the whole stretch
 // on every line, 133 times the length at 7-character pushes and 459 times at 1).
@@ -374,6 +377,10 @@ check("the characters the stream parses are at most 16 times the reply's length,
     ["12 blocks of 200 JSON lines", Array.from({ length: 12 }, () => `${B}mindstone-memory-proposal\n{\n${Array.from({ length: 200 }, (_, index) => `"k${index}":${index},`).join("\n")}\n"path":"n.md","content":"x"}\n${B}\n\nOk.\n\n`).join("")],
     ["the dense shape, 24 K", prefix(24_000)],
     ["blocks in a row, each on its own lines (12)", `Here:\n\n${Array.from({ length: 12 }, (_, index) => `${B}mindstone-memory-proposal\n{"path":"n${index}.md","content":"x"}\n${B}`).join("\n\n")}\n\nDone.`],
+    // Round 9 (pass 9 S2): a fence character on every line inside the held block.
+    ["12 blocks of 900 lines of a backtick", Array.from({ length: 12 }, () => `${B}mindstone-memory-proposal\n${Array.from({ length: 900 }, () => "`").join("\n")}\n${B}\n\nOk.\n\n`).join("")],
+    ["one block of 1,000 lines of a tilde", `${B}mindstone-memory-proposal\n${Array.from({ length: 1_000 }, () => "~").join("\n")}\n${B}\n\nOk.\n\n`],
+    ["a 1.9 K pretty-printed memory proposal, code on each line", PRETTY_MEMORY],
   ];
   const rows: string[] = [];
   for (const [name, text] of shapes) {
@@ -387,6 +394,16 @@ check("the characters the stream parses are at most 16 times the reply's length,
     }
   }
   console.log(`  streamed: ${rows.join("; ")}`);
+  // The fence-only line that closes a held block, split across pushes ("``", then "`" and its line break): the
+  // stream reads it once the line is complete, and shows the text after the block before the reply ends.
+  const close = PRETTY_MEMORY.indexOf(`\n${B}\n`) + 1;
+  const after = PRETTY_MEMORY.indexOf("Next paragraph two.");
+  const filter = new core.ReplyStreamFilter();
+  filter.push(PRETTY_MEMORY.slice(0, close));
+  filter.push(PRETTY_MEMORY.slice(close, close + 2));
+  filter.push(PRETTY_MEMORY.slice(close + 2, close + 4));
+  for (let at = close + 4; at < after; at += 3) filter.push(PRETTY_MEMORY.slice(at, Math.min(at + 3, after)));
+  if (!filter.shown.includes("Next paragraph one.") || filter.holding) throw new Error(`the split closing line was missed: shown ${JSON.stringify(filter.shown.slice(-200))}`);
 });
 
 if (failures.length) {

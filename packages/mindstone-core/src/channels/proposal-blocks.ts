@@ -918,7 +918,7 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
     ...(capped ? { capped } : {}),
     ...(parsed.openOrdinaryFence && heldAt < 0 ? { openOrdinaryFence: true } : {}),
     // A read capped by its re-parses may still settle before the block that capped it.
-    ...((stream && capped !== "reshape") || capped === "read" ? settle(masked, ...settledOrCappedLine(masked, parsed, heldAt, capped), regions, options.reshapesBefore ?? 0, toOriginal) : {}),
+    ...((stream && capped !== "reshape") || capped === "read" ? settle(masked, ...settledOrCappedLine(masked, parsed, heldAt, capped, stream), regions, options.reshapesBefore ?? 0, toOriginal) : {}),
     ...(stoppedLine !== undefined ? { stoppedLine: toOriginal(stoppedLine), textBeforeStop: masked.slice(0, stoppedLine) } : {}),
     ...(endsWithCut && heldAt < 0 ? { endsWithCut: true } : {}),
     parsedChars,
@@ -1183,25 +1183,41 @@ function settledLine(masked: string, parsed: Parsed, heldAt: number): number {
  * lines, had nowhere to settle and were read fail safe). The second value says the block's line was taken: it
  * may be the start of what is left (every line before it in this read was cut), which settles past those cuts.
  */
-function settledOrCappedLine(masked: string, parsed: Parsed, heldAt: number, capped: Classified["capped"]): [number, boolean] {
+function settledOrCappedLine(masked: string, parsed: Parsed, heldAt: number, capped: Classified["capped"], more: boolean): [number, boolean] {
   const line = settledLine(masked, parsed, heldAt);
   if (capped !== "read" || heldAt < 0 || lineStart(masked, heldAt) !== heldAt) return [line, false];
   if (!/^[^ \t\r\n\uFEFF]/.test(masked.slice(heldAt, heldAt + 1))) return [line, false];
   // Its own fence starts there: only a container that starts before it counts.
   if (parsed.containerRanges.some(([from, to]) => from < heldAt && heldAt < to)) return [line, false];
   if (heldAt > 0 && masked.slice(lineStart(masked, heldAt - 1), heldAt).trim()) return [line, false];
-  // The nearest line above with text is in no list, quote or code block: with the block gone, what follows it
-  // can't join anything above (a list item would take an indented line after it; #416 fuzz). Nothing above
-  // in this read: everything before it was cut, and the line it started on was checked when it settled.
+  // After a list, quote or code block above: what follows the block, with it gone, could join that list (an
+  // item takes an indented line after it; #416 fuzz). So it settles there only when the block is a closed fence
+  // and the first line with text after it starts at the margin (round 9: five or more blocks in a row after a
+  // list read fail safe; main records them). Nothing above in this read: everything before it was cut, and the
+  // line it started on was checked when it settled.
   for (let at = lineStart(masked, Math.max(0, heldAt - 1)); heldAt > 0; at = lineStart(masked, at - 1)) {
     const above = masked.slice(at, lineEnd(masked, at));
     if (above.trim()) {
-      if (/^[ \t]/.test(above) || inRanges(parsed.containerRanges, at)) return [line, false];
+      if ((/^[ \t]/.test(above) || inRanges(parsed.containerRanges, at)) && !marginAfterClosedFence(masked, parsed, heldAt, more)) return [line, false];
       break;
     }
     if (at === 0) break;
   }
   return heldAt >= line ? [heldAt, true] : [line, false];
+}
+
+/**
+ * Whether the block at `heldAt` is a closed fence followed, at its first line with text, by a line at the margin,
+ * which no list above can take as its own (round 9). Text still to come (`more`) with nothing after the fence
+ * yet: not known, so no.
+ */
+function marginAfterClosedFence(masked: string, parsed: Parsed, heldAt: number, more: boolean): boolean {
+  const own = parsed.fences.find((fence) => fence.start === heldAt);
+  if (!own || !own.closed) return false;
+  NON_SPACE.lastIndex = own.end;
+  const next = NON_SPACE.exec(masked)?.index;
+  if (next === undefined) return !more;
+  return next === lineStart(masked, next);
 }
 
 function settle(masked: string, best: number, atBlock: boolean, regions: Array<Region & { original: [number, number] }>, reshapesBefore: number, toOriginal: (at: number) => number): { settle?: Settle } {
