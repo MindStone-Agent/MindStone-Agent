@@ -983,19 +983,33 @@ function paragraphText(line: string): boolean {
  * list, or at a top-level item's line, and the search never passes one. (Disclosed: a line after an item's
  * open code block can read as a continuation.)
  */
-function lineInList(text: string, lineAt: number, line: string, code: Array<[number, number]> = []): boolean {
+function lineInList(text: string, lineAt: number, line: string, code: Array<[number, number]> = [], memo?: Map<number, boolean>): boolean {
+  const known = memo?.get(lineAt);
+  if (known !== undefined) return known;
+  const result = lineInListUncached(text, lineAt, line, code, memo);
+  memo?.set(lineAt, result);
+  return result;
+}
+
+function lineInListUncached(text: string, lineAt: number, line: string, code: Array<[number, number]>, memo?: Map<number, boolean>): boolean {
   if (LIST_ITEM_LINE.test(line)) return true;
   const indent = indentWidthOf(line);
   const blockStart = /^[ \t]*(?:`|~|#|>|<)/.test(line);
   if (indent === 0 && blockStart) return false;
-  let sawBlank = false;
+  // `immediate`: the next line up with text is right above (no empty line between). `lowestAfterBlank`: the
+  // least indent of a line passed that has an empty line above it: one short of an item's content column ends
+  // that item's list there (it can't be a lazy line).
+  let immediate = true;
+  let below = indent;
+  let lowestAfterBlank = Infinity;
   let at = lineAt;
   while (at > 0) {
     const previousStart = lineStart(text, at - 1);
     const previous = text.slice(previousStart, at).replace(/(?:\r\n|\r|\n)$/, "");
     at = previousStart;
     if (!previous.trim()) {
-      sawBlank = true;
+      immediate = false;
+      lowestAfterBlank = Math.min(lowestAfterBlank, below);
       continue;
     }
     // A line of a code block (the parse knows them; a code block is never split by a read): a list marker in it
@@ -1003,19 +1017,24 @@ function lineInList(text: string, lineAt: number, line: string, code: Array<[num
     const inCode = code.find(([from, to]) => previousStart + indentWidthOf(previous) >= from && previousStart < to);
     if (inCode) {
       if (indentWidthOf(text.slice(lineStart(text, inCode[0]), inCode[0] + 1)) === 0) return false;
-      sawBlank = true;
+      immediate = false;
       continue;
     }
-    // Continuing the paragraph above: in a list exactly when that line is.
-    if (!sawBlank && !blockStart && paragraphText(previous)) return lineInList(text, previousStart, previous, code);
+    // Continuing the paragraph right above: in a list exactly when that line is.
+    if (immediate && !blockStart && paragraphText(previous)) return lineInList(text, previousStart, previous, code, memo);
+    immediate = false;
     if (indent === 0) return false;
+    const previousIndent = indentWidthOf(previous);
     if (LIST_ITEM_LINE.test(previous)) {
-      if (indent >= itemContentColumn(previous)) return true;
-      if (indentWidthOf(previous) === 0) return false;
+      const column = itemContentColumn(previous);
+      if (indent >= column) return lowestAfterBlank >= column;
+      if (previousIndent === 0) return false;
+      below = previousIndent;
       continue;
     }
     // A margin line that starts no item ends the search, unless it is a lazy line of an item (the item goes on).
-    if (indentWidthOf(previous) === 0 && !(paragraphText(previous) && lineInList(text, previousStart, previous, code))) return false;
+    if (previousIndent === 0 && !(paragraphText(previous) && lineInList(text, previousStart, previous, code, memo))) return false;
+    below = previousIndent;
   }
   return false;
 }
@@ -1129,6 +1148,9 @@ const SETTLED_AFTER_TEXT = /^(?:\p{L}|\d+(?![\d.)])|[|("'#`~])/u;
  */
 function settledLine(masked: string, parsed: Parsed, heldAt: number): number {
   const limit = heldAt >= 0 ? lineStart(masked, heldAt) : masked.length + 1;
+  // A margin line the cut's list reading (lineInList) puts in a list is never settled: that reading searches
+  // back past such lines, and a read that started at one couldn't see what it found there.
+  const memo = new Map<number, boolean>();
   let best = 0;
   let previousBlank = true;
   let start = 0;
@@ -1142,7 +1164,7 @@ function settledLine(masked: string, parsed: Parsed, heldAt: number): number {
       // Or a top-level list item's first line: the items before it read the same without it, and it
       // starts a list read on its own as it starts an item.
       (parsed.topItemStarts.has(start) ||
-        ((previousBlank ? /^[^ \t\r\n\uFEFF]/.test(line) : SETTLED_AFTER_TEXT.test(line)) && !inRanges(parsed.containerRanges, start)))
+        ((previousBlank ? /^[^ \t\r\n\uFEFF]/.test(line) : SETTLED_AFTER_TEXT.test(line)) && !inRanges(parsed.containerRanges, start) && !lineInList(masked, start, line, parsed.codeRanges, memo)))
     ) {
       best = start;
     }
@@ -1168,6 +1190,17 @@ function settledOrCappedLine(masked: string, parsed: Parsed, heldAt: number, cap
   // Its own fence starts there: only a container that starts before it counts.
   if (parsed.containerRanges.some(([from, to]) => from < heldAt && heldAt < to)) return [line, false];
   if (heldAt > 0 && masked.slice(lineStart(masked, heldAt - 1), heldAt).trim()) return [line, false];
+  // The nearest line above with text is in no list, quote or code block: with the block gone, what follows it
+  // can't join anything above (a list item would take an indented line after it; #416 fuzz). Nothing above
+  // in this read: everything before it was cut, and the line it started on was checked when it settled.
+  for (let at = lineStart(masked, Math.max(0, heldAt - 1)); heldAt > 0; at = lineStart(masked, at - 1)) {
+    const above = masked.slice(at, lineEnd(masked, at));
+    if (above.trim()) {
+      if (/^[ \t]/.test(above) || inRanges(parsed.containerRanges, at)) return [line, false];
+      break;
+    }
+    if (at === 0) break;
+  }
   return heldAt >= line ? [heldAt, true] : [line, false];
 }
 
