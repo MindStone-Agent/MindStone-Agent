@@ -118,7 +118,7 @@ function resolveTemplate(parts: TemplatePart[], env?: Record<string, string>): s
 
 // MindStone patch (provider key sources): an optional host policy over which values may be resolved.
 // Without one (upstream Pi), every value resolves as before.
-/** What a config value is: one starting with "!", or a reference to an environment variable (and its value). */
+/** What a config value is: one parseConfigValueReference doesn't read as a template, or a reference to an environment variable (and its value). */
 export type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string };
 
 export interface ConfigValuePolicy {

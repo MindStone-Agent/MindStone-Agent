@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve as resolvePath } from "node:path";
-import { gatewayCredentialEnvNames, resolveGatewayAuthRequirement, type MindStoneConfig } from "@mindstone-agent/core";
+import { credentialCandidates, gatewayCredentialEnvNames, resolveGatewayAuthRequirement, type MindStoneConfig } from "@mindstone-agent/core";
 import { resolveAdminDigest } from "./admin-api.js";
 
 export { gatewayCredentialEnvNames };
@@ -42,6 +42,51 @@ export function isGatewayCredentialValue(value: string, config: MindStoneConfig 
   if ((resolved.token && resolved.token.trim() === candidate) || (resolved.password && resolved.password.trim() === candidate)) return true;
   const adminDigest = resolveAdminDigest(config, configPath);
   return Boolean(adminDigest && createHash("sha256").update(candidate).digest().equals(adminDigest));
+}
+
+/**
+ * The gateway's own credentials that are held in plain form: the service
+ * token or password in use, the admin token from its variable, and what the
+ * credential files hold. (An admin token given only as a digest isn't here.)
+ */
+export function gatewayCredentialValues(config: MindStoneConfig | undefined, configPath: string): string[] {
+  const values: string[] = [];
+  const auth = resolveGatewayAuthRequirement({ config: config?.gateway?.auth as Parameters<typeof resolveGatewayAuthRequirement>[0]["config"], configPath }) as { token?: string; password?: string };
+  if (auth.token) values.push(auth.token.trim());
+  if (auth.password) values.push(auth.password.trim());
+  const adminEnv = (config?.gateway as { admin?: { tokenEnv?: unknown } } | undefined)?.admin?.tokenEnv;
+  if (typeof adminEnv === "string" && adminEnv.trim()) {
+    const held = process.env[adminEnv.trim()]?.trim();
+    if (held) values.push(held);
+  }
+  for (const file of hostCredentialFiles(config, configPath)) {
+    try {
+      const held = readFileSync(file, "utf-8").trim();
+      if (held) values.push(held);
+    } catch {
+      // Missing or unreadable: nothing held.
+    }
+  }
+  return [...new Set(values.filter((value) => value.length > 0))];
+}
+
+/** The shortest credential looked for inside a longer value. */
+const MIN_CONTAINED_CREDENTIAL = 16;
+
+/**
+ * Whether a value carries one of the gateway's own credentials: it is one
+ * (whole, or one of its words), or it contains one of 16 or more characters,
+ * as it is or base64-encoded.
+ */
+export function carriesGatewayCredential(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
+  if (credentialCandidates(value).some((part) => holdsGatewayCredential(part, config, configPath))) return true;
+  return gatewayCredentialValues(config, configPath)
+    .filter((credential) => credential.length >= MIN_CONTAINED_CREDENTIAL)
+    .some((credential) => {
+      const encoded = Buffer.from(credential, "utf-8");
+      const forms = [credential, encoded.toString("base64"), encoded.toString("base64").replace(/=+$/, ""), encoded.toString("base64url")];
+      return forms.some((form) => value.includes(form));
+    });
 }
 
 /** Absolute paths of the files holding the gateway's own credentials (auth and admin token files). */

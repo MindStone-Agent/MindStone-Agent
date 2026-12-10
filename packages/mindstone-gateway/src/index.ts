@@ -32,7 +32,8 @@ import {
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
-import { gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -63,7 +64,6 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { credentialCandidates } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -110,6 +110,7 @@ import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
 export { PiMindStoneProvider } from "./pi-provider.js";
+export { installProviderKeySourcePolicy, providerKeySourceHookProblem } from "./provider-key-sources.js";
 export { probeLearningDecisionModel } from "./memory-learning.js";
 export {
   buildMindStonePiExtensionFactories,
@@ -4779,7 +4780,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
     const credentialConfigPath = resolveConfigPath(process.env, paths);
     const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
-    const holdsCredential = (value: string): boolean => holdsGatewayCredential(value, credentialConfig, credentialConfigPath);
+    const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
     sendJson(res, 200, {
       ok: true,
@@ -6577,8 +6578,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
-      // Compared as the provider key source policy compares it (whole and word by word), so the gateway never writes a value it would refuse.
-      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && credentialCandidates(envValue).some((part) => holdsGatewayCredential(part, loaded.config, configPath)))) {
+      // Compared as the provider key source policy compares it, so the gateway never writes a value it would refuse.
+      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && carriesGatewayCredential(envValue, loaded.config, configPath))) {
         refuseHostCredential();
         return;
       }
@@ -10491,6 +10492,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   {
     const paths = runtimePathsFromEnv();
     guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a Pi base without the policy hook fails every model call; say why at start.
+    const routingMode = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.mode;
+    if (routingMode === "pi" || routingMode === "pi-session") {
+      const problem = await providerKeySourceHookProblem(paths.root);
+      if (problem) console.error(`[mindstone] ${problem}`);
+    }
   }
   // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
   // checked against the config as it is then; with classification on it has no ticket and is refused.

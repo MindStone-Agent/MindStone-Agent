@@ -3,30 +3,20 @@
 # part of the refusal, and the smoke must fail on it with the named assertion. A mutant that doesn't
 # build or parse is an error here, never a kill. Run it alone: it rewrites source files and the built
 # Pi base for a moment and puts every one back (checked by checksum) when it ends, however it ends.
-#   M1 the gateway's policy allows everything (the guard removed)
+#   M1 the gateway's policy allows everything
 #   M2 the flag check inverted
 #   M3 the doctor skips the isolated directory (PI_CODING_AGENT_DIR)
-#   M4 the policy is not installed by the provider loader (lists, doctor, provider Test)
-#   M5 the policy is not installed by the session loader (chat turns)
-#   M6 the policy no longer refuses a gateway credential variable by name (the turn check still does;
-#      the provider is then offered as available)
-#   M7 the policy no longer refuses a gateway credential copied under another name (likewise)
-#   M8 Pi's resolver ignores the policy (the vendor patch's guard removed)
-#   M9 Pi offers a refused provider as available (the vendor patch's availability check removed)
+#   M4 the provider loader doesn't install the policy
+#   M5 the session loader doesn't install the policy
+#   M6, M7, M13, M15-M18, M22-M25 one part of the gateway credential rule removed (policy, doctor, registration)
+#   M8, M9, M11, M12, M20 one hunk of the vendor patch removed
 #   M10 the flag is read live from the process environment, not once at start
-#   M11 Pi reports a refused key as configured (the vendor patch's auth status check removed)
-#   M12 Pi's resolver stops raising the refusal and falls through to its own error (which quotes the value)
-#   M13 the gateway's doctor no longer compares values with the gateway's credentials
-#   M14 the provider Test no longer says a refused provider is refused (Pi alone says it isn't configured)
-#   M15 a copy of the admin token is no longer recognized (the digest compare removed)
-#   M16 a copy of the gateway token file's contents is no longer recognized
-#   M17 the default gateway credential variable names are no longer refused
-#   M18 a value is no longer compared word by word ("Bearer <token>")
-#   M19 a chat turn on a refused provider no longer says why (the session's refusal check removed)
-#   M20 Pi offers a refused provider as available when a stored key would serve it
+#   M14 the provider Test no longer names a refused provider's field
+#   M19 a chat turn on a refused provider no longer names the field
 #   M21 a model's own refused header refuses only that model, not its provider
-#   M22 the scan reads a header's variable from the process only, not from the provider's stored credential
-#   M23 the admin API's env registration compares a variable's value only whole, not word by word
+#   M26 the CLI sign-in runtime doesn't install the policy
+#   M27 a Pi base without the hook isn't reported for the gateway's start
+#   M28 doctor line ids can repeat
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -43,7 +33,8 @@ PI_RESOLVER="vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"
 PI_COMPOSER="vendor/pi/packages/coding-agent/dist/core/provider-composer.js"
 GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
 GATEWAY_CREDENTIALS="packages/mindstone-gateway/src/gateway-credentials.ts"
-FILES=("${GATEWAY_POLICY}" "${CORE_FLAG}" "${DOCTOR}" "${PROVIDER_LOADER}" "${SESSION_LOADER}" "${GATEWAY_INDEX}" "${GATEWAY_CREDENTIALS}" "${PI_RESOLVER}" "${PI_COMPOSER}")
+CLI_LOGIN="packages/mindstone-cli/src/pi-login.ts"
+FILES=("${GATEWAY_POLICY}" "${CORE_FLAG}" "${DOCTOR}" "${PROVIDER_LOADER}" "${SESSION_LOADER}" "${GATEWAY_INDEX}" "${GATEWAY_CREDENTIALS}" "${CLI_LOGIN}" "${PI_RESOLVER}" "${PI_COMPOSER}")
 
 if [[ ! -f "${PI_RESOLVER}" ]]; then echo "build the Pi base first: npm run build:pi" >&2; exit 1; fi
 for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
@@ -110,7 +101,7 @@ run_mutant() {
 }
 
 mutate "${GATEWAY_POLICY}" "if (providerKeySourcesAllowed()) return true;" "if (providerKeySourcesAllowed() || source.kind.length > 0) return true;"
-run_mutant M1 "markers after the turns"
+run_mutant M1 "p-key is offered as available"
 
 mutate "${CORE_FLAG}" 'process.env[PROVIDER_KEY_SOURCES_ENV] === "1"' 'process.env[PROVIDER_KEY_SOURCES_ENV] !== "1"'
 run_mutant M2 "the doctor says the flag is on"
@@ -120,21 +111,21 @@ run_mutant M3 'the doctor has no refusal for p-key \(API key\) in the isolated d
 
 mutate "${PROVIDER_LOADER}" "  await installProviderKeySourcePolicy(projectRoot);
   const [{ ModelRuntime }" "  const [{ ModelRuntime }"
-run_mutant M4 "markers after the model lists and the doctor alone, before any turn"
+run_mutant M4 "provider loader: it doesn't install the provider key source policy"
 
 mutate "${SESSION_LOADER}" "  await installProviderKeySourcePolicy(projectRoot);
   const [sdk" "  const [sdk"
-run_mutant M5 "markers after turns on a fresh gateway, before any list"
+run_mutant M5 "session loader: it doesn't install the provider key source policy"
 
 mutate "${GATEWAY_POLICY}" "    if (gatewayCredentialEnvNames(config).includes(source.name)) return false;
 " ""
-run_mutant M6 "p-env-password is offered as available"
+run_mutant M6 "p-cred-3 is offered as available"
 
-mutate "${GATEWAY_POLICY}" 'return !credentialCandidates(source.value ?? "").some((part) => holdsGatewayCredential(part, config, configPath));' "return true;"
-run_mutant M7 "p-env-copy is offered as available"
+mutate "${GATEWAY_POLICY}" 'return !(source.value !== undefined && source.value.trim() !== "" && carriesGatewayCredential(source.value, config, configPath));' "return true;"
+run_mutant M7 "p-cred-2 is offered as available"
 
 mutate "${PI_RESOLVER}" "const policy = configValuePolicy;" "const policy = undefined;"
-run_mutant M8 "markers after the turns"
+run_mutant M8 "p-key is offered as available"
 
 mutate "${PI_COMPOSER}" "if (!checked.every((value) => isConfigValueAllowed(value, checkedEnv)))" "if (false)"
 run_mutant M9 "p-key is offered as available"
@@ -153,7 +144,7 @@ mutate "${PI_RESOLVER}" "    if (refused && configValuePolicy)
 run_mutant M12 "the resolver's refusal is not its own error"
 
 mutate "${GATEWAY_INDEX}" ", holdsGatewayCredential: holdsCredential });" " });"
-run_mutant M13 'the doctor has no refusal for p-env-copy'
+run_mutant M13 'the doctor has no refusal for p-cred-2'
 
 mutate "${PROVIDER_LOADER}" "    const refusal = providerKeySourceRefusal(this.#agentDir, provider, modelId);
     if (refusal) return { ok: false, model: id, error: refusal };
@@ -161,16 +152,16 @@ mutate "${PROVIDER_LOADER}" "    const refusal = providerKeySourceRefusal(this.#
 run_mutant M14 "the p-auth Test doesn't say why it is refused"
 
 mutate "${GATEWAY_CREDENTIALS}" 'return Boolean(adminDigest && createHash("sha256").update(candidate).digest().equals(adminDigest));' "return false;"
-run_mutant M15 "the stub received the admin token"
+run_mutant M15 "an admin token known only by its digest isn't recognized"
 
 mutate "${GATEWAY_CREDENTIALS}" "return held.length > 0 && held === value;" "return false;"
-run_mutant M16 "the stub received the token file's contents"
+run_mutant M16 "a refused value reached the provider \(SMOKE_FILE_TOKEN\)"
 
 mutate "${CORE_FLAG}" "...DEFAULT_GATEWAY_CREDENTIAL_ENV]" "]"
-run_mutant M17 "the stub received the default token variable's value"
+run_mutant M17 "a refused value reached the provider \(MINDSTONE_AGENT_GATEWAY_TOKEN\)"
 
 mutate "${CORE_FLAG}" "return [...new Set([whole, ...whole.split(/\\s+/).filter((part) => part.length >= 8)])];" "return [whole];"
-run_mutant M18 "the stub received the service token"
+run_mutant M18 "a refused value reached the provider \(SMOKE_FILE_TOKEN\)"
 
 mutate "${SESSION_LOADER}" "      const refusal = providerKeySourceRefusal(this.#agentDir, explicit.provider, explicit.id);
       if (refusal) throw new PiSessionModelCallFailedError(refusal);
@@ -185,9 +176,26 @@ run_mutant M21 "p-model-header/m2: the turn was answered"
 
 mutate "${CORE_FLAG}" "    if (env) for (const field of fields.slice(start)) field.env = env;
 " ""
-run_mutant M22 "the doctor has no refusal for p-env-stored"
+run_mutant M22 "the doctor has no refusal for p-cred-9"
 
-mutate "${GATEWAY_INDEX}" "credentialCandidates(envValue).some((part) => holdsGatewayCredential(part, loaded.config, configPath))" "holdsGatewayCredential(envValue.trim(), loaded.config, configPath)"
-run_mutant M23 "the SMOKE_BEARER_API_KEY registration was not refused"
+mutate "${GATEWAY_INDEX}" "carriesGatewayCredential(envValue, loaded.config, configPath)" "holdsGatewayCredential(envValue.trim(), loaded.config, configPath)"
+run_mutant M23 "the SMOKE_VAL_8_API_KEY registration was not refused"
 
-echo "== Provider key sources mutation check passed: ${killed} of 23 mutants killed =="
+mutate "${GATEWAY_CREDENTIALS}" "const forms = [credential, encoded.toString(" "const forms = [encoded.toString("
+run_mutant M24 "p-cred-10 is offered as available"
+
+mutate "${GATEWAY_CREDENTIALS}" 'const forms = [credential, encoded.toString("base64"), encoded.toString("base64").replace(/=+$/, ""), encoded.toString("base64url")];' "const forms = [credential];"
+run_mutant M25 "p-cred-11 is offered as available"
+
+mutate "${CLI_LOGIN}" "  await installProviderKeySourcePolicy(projectRoot);
+" ""
+run_mutant M26 "CLI sign-in: it doesn't install the provider key source policy"
+
+mutate "${GATEWAY_POLICY}" '    return typeof resolver.setConfigValuePolicy === "function" ? undefined : MISSING_HOOK;' "    return undefined;"
+run_mutant M27 "a Pi base without the hook isn't reported"
+
+mutate "${DOCTOR}" '      for (let count = 2; usedIds.has(id); count += 1) id = `provider.keySource.${shownId} (${count})`;
+' ""
+run_mutant M28 "the doctor repeats a line id"
+
+echo "== Provider key sources mutation check passed: ${killed} of 28 mutants killed =="

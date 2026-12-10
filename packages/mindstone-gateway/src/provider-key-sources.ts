@@ -2,24 +2,22 @@
  * Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's policy over the
  * provider key and header values in models.json and auth.json.
  *
- * Without MINDSTONE_ALLOW_KEY_COMMANDS=1 in the gateway's environment at
- * start, a value starting with "!" is refused, and so is a `$VAR` reference to
- * a gateway credential: by the variable's name, or by the value it holds (a
- * gateway credential copied under another name). Every other `$VAR` reference
- * is used as before; only gateway credentials are refused by name.
+ * Without MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1 in the gateway's environment at
+ * start, the values core's key-sources.ts describes are refused: by their form,
+ * or for naming a gateway credential (by the variable's name, or by what it holds).
  *
  * The policy is installed in Pi's one resolver (the marked MindStone patch in
  * vendor/pi/.../resolve-config-value.ts), so it covers every file, field and
  * caller in this process. It is installed by the loaders that hand the gateway
- * its Pi modules, before any Pi runtime exists, and a Pi base without the
- * patch is refused rather than run unguarded.
+ * its Pi modules, before any Pi runtime exists; with a Pi base without the
+ * patch, every model call fails (the gateway stays up and logs why at start)
+ * rather than run unguarded.
  */
 
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  credentialCandidates,
   findRefusedKeySources,
   loadMindStoneConfig,
   providerKeySourcesAllowed,
@@ -29,7 +27,7 @@ import {
   runtimePathsFromEnv,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
-import { gatewayCredentialEnvNames, holdsGatewayCredential } from "./gateway-credentials.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames } from "./gateway-credentials.js";
 
 type ConfigValueSource = { kind: "bang" } | { kind: "env"; name: string; value?: string };
 
@@ -74,8 +72,7 @@ export const providerKeySourcePolicy: PiConfigValuePolicy = {
     if (source.kind === "bang") return false;
     const { config, configPath } = currentConfig();
     if (gatewayCredentialEnvNames(config).includes(source.name)) return false;
-    // The value is compared whole and word by word ("Bearer <token>").
-    return !credentialCandidates(source.value ?? "").some((part) => holdsGatewayCredential(part, config, configPath));
+    return !(source.value !== undefined && source.value.trim() !== "" && carriesGatewayCredential(source.value, config, configPath));
   },
   refusal(description, source) {
     const message = refusedKeySourceMessage(description, source);
@@ -92,7 +89,7 @@ function refusedSources(agentDir: string, providerId?: string) {
   if (providerKeySourcesAllowed()) return [];
   const { config, configPath } = currentConfig();
   return findRefusedKeySources([agentDir], config, {
-    holdsGatewayCredential: (value) => holdsGatewayCredential(value, config, configPath),
+    holdsGatewayCredential: (value) => carriesGatewayCredential(value, config, configPath),
     ...(providerId === undefined ? {} : { providerId }),
   });
 }
@@ -115,14 +112,26 @@ export function refusedKeySourceProviders(agentDir: string): Set<string> {
   return new Set(refusedSources(agentDir).map((source) => source.providerId));
 }
 
+/** What a Pi base without the policy hook means: every model call fails until it is rebuilt. */
+const MISSING_HOOK = "the vendored Pi base has no provider key source policy (the MindStone patch in resolve-config-value.ts is missing), so every model call fails until it is rebuilt with npm run build:pi";
+
 /**
  * Install the gateway's policy in the vendored Pi resolver. Throws when the
- * Pi base lacks the policy hook, so no Pi runtime runs in the gateway without it.
+ * Pi base lacks the policy hook, so no Pi runtime runs in the gateway without it
+ * (the gateway stays up; each model call fails with this reason).
  */
 export async function installProviderKeySourcePolicy(projectRoot: string): Promise<void> {
   const resolver = (await import(pathToFileURL(join(projectRoot, RESOLVER_PATH)).href)) as PiResolverModule;
-  if (typeof resolver.setConfigValuePolicy !== "function") {
-    throw new Error("the vendored Pi base has no provider key source policy (the MindStone patch in resolve-config-value.ts is missing); the gateway won't load it");
-  }
+  if (typeof resolver.setConfigValuePolicy !== "function") throw new Error(MISSING_HOOK);
   (resolver.setConfigValuePolicy as (policy: PiConfigValuePolicy) => void)(providerKeySourcePolicy);
+}
+
+/** Why model calls will fail for want of the policy hook, or undefined when the Pi base has it. For the gateway's start. */
+export async function providerKeySourceHookProblem(projectRoot: string): Promise<string | undefined> {
+  try {
+    const resolver = (await import(pathToFileURL(join(projectRoot, RESOLVER_PATH)).href)) as PiResolverModule;
+    return typeof resolver.setConfigValuePolicy === "function" ? undefined : MISSING_HOOK;
+  } catch {
+    return "the vendored Pi base can't be loaded, so every model call fails until it is built with npm run build:pi";
+  }
 }

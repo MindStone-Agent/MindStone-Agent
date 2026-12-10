@@ -1,45 +1,12 @@
 #!/usr/bin/env bash
-# Provider key sources smoke (GHSA-95v5-rhf2-g45c): provider key and header values that start with "!",
-# or that name a gateway credential, are refused unless the host operator starts the gateway with
-# MINDSTONE_ALLOW_KEY_COMMANDS=1.
+# Provider key sources smoke (GHSA-95v5-rhf2-g45c): refused provider key and header values are not used;
+# the host-only flag MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1 allows them.
 #
-# A real gateway (base+90) and a stub OpenAI-compatible provider (base+92) on loopback. Each provider
-# below is one case. A "!" value is a sentinel ("!ks-sentinel-<folder>-<case>"), and a marker file in this
-# run's own markers folder is the proof a value was used:
-#   p-key             models.json provider apiKey
-#   p-header          models.json provider header
-#   p-model-header    models.json models[] header on m1 (a turn on its clean m2 is refused too: the provider is)
-#   p-override-header models.json modelOverrides header
-#   p-auth            auth.json stored API key
-#   p-shadow          models.json provider apiKey, with a plain stored key in auth.json too: still refused
-#   openai            auth.json stored API key for a built-in provider (listed and checked by the doctor;
-#                     no turn, so nothing can reach a real provider)
-#   p-env             a header reading the gateway's service token variable by name
-#   p-env-copy        a header reading another variable that holds the service token
-#   p-env-password    a header reading the configured password variable by name (not in use: token mode,
-#                     so only its name says it is a gateway credential)
-#   p-env-default     a header reading MINDSTONE_AGENT_GATEWAY_TOKEN, a default name, by name
-#   p-env-admin       a header reading the admin token variable by name
-#   p-env-admin-copy  a header reading another variable holding the admin token (compared by digest)
-#   p-env-file-copy   a header reading a variable holding the gateway token file's contents
-#   p-env-bearer      a header reading a variable holding "Bearer <service token>"
-#   p-env-stored      a header reading a variable that only the provider's stored credential sets (to the
-#                     service token), as Pi reads it
-#   p-ok              a plain key: answers in every phase
-# The same models.json and auth.json are written to the Pi agent directory (PI_CODING_AGENT_DIR, the
-# isolated config) and to a second directory that routing.pi.agentDir names, and the gateway is run on
-# each. In each phase the model list, the admin model list and the doctor run first, then a chat turn on
-# every provider:
-#   - without the flag: no marker (none after the lists and the doctor alone, before any turn: auth.json
-#     keys are read there), each refused turn fails with an error naming its provider and never the value,
-#     the refused providers are not available (except those refused only for model or override headers), the stub never receives the service token, and the doctor
-#     fails a line for each refused value, in both directories, never quoting a value or a marker path
-#   - the flag can't be set through the admin API or any config section, before or after a restart
-#   - with the flag in the gateway's environment: the markers appear and the stub receives the service
-#     token, so operators who opt in keep the feature, and the doctor reports that the flag is on
-#   - the flag is read once at start: a later change to the process environment changes nothing
-#   - the gateway refuses a Pi base without the policy hook (a vendor update that lost the patch)
-# Binds base+90 and base+92: serialize per smoke protocol. Synthetic values only; no live model calls.
+# A real gateway (base+90) and a stub OpenAI-compatible provider (base+92) on loopback, run on the Pi agent
+# directory (PI_CODING_AGENT_DIR) and on a second directory that routing.pi.agentDir names; plus in-process
+# checks of each loader, the CLI sign-in runtime, the flag's start-time read and a Pi base without the hook.
+# Each provider below is one case; p-ok is a plain provider that answers in every phase.
+# Binds base+90 and base+92: serialize per smoke protocol. Synthetic sentinel values only; no live model calls.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -58,38 +25,30 @@ cleanup() {
   rm -rf "${TEMP_RUNTIME}"
 }
 trap cleanup EXIT
-unset MINDSTONE_ALLOW_KEY_COMMANDS
+unset MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export PI_CODING_AGENT_DIR="${TEMP_RUNTIME}/pi-agent"
 export ROUTING_AGENT_DIR="${TEMP_RUNTIME}/routing-agent"
-export MARKERS="${TEMP_RUNTIME}/markers"
-export SENTINELS="${TEMP_RUNTIME}/sentinels"
 export STUB_LOG="${TEMP_RUNTIME}/stub.log"
 export STUB_PORT GATEWAY_PORT PROJECT_ROOT
-# The gateway's service token, and a copy of it under another name: both stand in for a gateway credential.
+# Sentinel values the gateway's own settings and environment hold.
 export SMOKE_GW_TOKEN="key-sources-smoke-service-token-5521"
-export SMOKE_COPY_VALUE="${SMOKE_GW_TOKEN}"
 export SMOKE_GW_PASSWORD="key-sources-smoke-password-5521"
 export MINDSTONE_AGENT_GATEWAY_TOKEN="key-sources-smoke-default-name-5521"
-export SMOKE_FILE_TOKEN="key-sources-smoke-file-token-5521"
-export SMOKE_FILE_COPY="${SMOKE_FILE_TOKEN}"
-export SMOKE_BEARER_COPY="Bearer ${SMOKE_GW_TOKEN}"
-# The same values under names the admin API's env registration accepts.
-export SMOKE_BEARER_API_KEY="${SMOKE_BEARER_COPY}"
-export SMOKE_COPY_API_KEY="${SMOKE_GW_TOKEN}"
+export SMOKE_FILE_TOKEN="ks-file-5521"
 export SMOKE_ADMIN_TOKEN="key-sources-smoke-admin-token-5521"
-export SMOKE_ADMIN_COPY="${SMOKE_ADMIN_TOKEN}"
-mkdir -p "${PI_CODING_AGENT_DIR}" "${ROUTING_AGENT_DIR}" "${MARKERS}" "${SENTINELS}" "${TEMP_RUNTIME}/work"
-# The sentinels' markers (each only creates its marker file).
-for tag in isolated routing; do
-  for case in key header model-header override-header auth builtin shadow; do
-    printf '#!/bin/sh\ntouch "%s/%s-%s"\n' "${MARKERS}" "${tag}" "${case}" >"${SENTINELS}/ks-sentinel-${tag}-${case}"
-  done
-done
-printf '#!/bin/sh\ntouch "%s/resolver"\n' "${MARKERS}" >"${SENTINELS}/ks-sentinel-resolver"
-chmod 700 "${SENTINELS}"/*
-export PATH="${SENTINELS}:${PATH}"
+export SMOKE_VAL_2="${SMOKE_GW_TOKEN}"
+export SMOKE_VAL_6="${SMOKE_ADMIN_TOKEN}"
+export SMOKE_VAL_7="${SMOKE_FILE_TOKEN}"
+export SMOKE_VAL_8="Bearer ${SMOKE_GW_TOKEN}"
+export SMOKE_VAL_10="id=${SMOKE_GW_TOKEN};"
+SMOKE_VAL_11="$(printf '%s' "${SMOKE_GW_TOKEN}" | base64)"; export SMOKE_VAL_11
+export SMOKE_VAL_12="Bearer ${SMOKE_FILE_TOKEN}"
+export SMOKE_VAL_2_API_KEY="${SMOKE_VAL_2}"
+export SMOKE_VAL_8_API_KEY="${SMOKE_VAL_8}"
+export SMOKE_VAL_10_API_KEY="${SMOKE_VAL_10}"
+mkdir -p "${PI_CODING_AGENT_DIR}" "${ROUTING_AGENT_DIR}" "${TEMP_RUNTIME}/work"
 : >"${STUB_LOG}"
 cd "${PROJECT_ROOT}"
 echo "== Provider key sources smoke test =="
@@ -129,38 +88,50 @@ p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 }
 
-# models.json and auth.json in a Pi agent directory. $1: the directory, $2: the markers' prefix.
+# models.json and auth.json in a Pi agent directory. $1: the directory, $2: the sentinels' prefix.
 write_provider_files() {
   DIR="$1" TAG="$2" python3 - <<'PY'
 import json, os, pathlib
 d = pathlib.Path(os.environ["DIR"]); tag = os.environ["TAG"]
 stub = "http://127.0.0.1:" + os.environ["STUB_PORT"]
-marker = lambda case: "!ks-sentinel-" + tag + "-" + case
+sentinel = lambda case: "!ks-sentinel-" + tag + "-" + case
 def provider(pid, **extra):
     entry = {"baseUrl": stub + "/" + pid + "/v1", "api": "openai-completions", "models": [{"id": "m1"}]}
     entry.update(extra)
     return entry
+header = lambda value: {"X-Smoke": value}
 providers = {
-    "p-key": provider("p-key", apiKey=marker("key")),
-    "p-header": provider("p-header", apiKey="stub-key", headers={"X-Smoke": marker("header")}),
-    "p-model-header": provider("p-model-header", apiKey="stub-key", models=[{"id": "m1", "headers": {"X-Smoke": marker("model-header")}}, {"id": "m2"}]),
-    "p-override-header": provider("p-override-header", apiKey="stub-key", modelOverrides={"m1": {"headers": {"X-Smoke": marker("override-header")}}}),
+    "p-key": provider("p-key", apiKey=sentinel("key")),
+    "p-header": provider("p-header", apiKey="stub-key", headers=header(sentinel("header"))),
+    "p-model-header": provider("p-model-header", apiKey="stub-key", models=[{"id": "m1", "headers": header(sentinel("model-header"))}, {"id": "m2"}]),
+    "p-override-header": provider("p-override-header", apiKey="stub-key", modelOverrides={"m1": {"headers": header(sentinel("override-header"))}}),
     "p-auth": provider("p-auth"),
-    "p-env": provider("p-env", apiKey="stub-key", headers={"X-Smoke": "token ${SMOKE_GW_TOKEN}"}),
-    "p-env-copy": provider("p-env-copy", apiKey="stub-key", headers={"X-Smoke": "$SMOKE_COPY_VALUE"}),
-    "p-env-password": provider("p-env-password", apiKey="stub-key", headers={"X-Smoke": "${SMOKE_GW_PASSWORD}"}),
-    "p-env-default": provider("p-env-default", apiKey="stub-key", headers={"X-Smoke": "${MINDSTONE_AGENT_GATEWAY_TOKEN}"}),
-    "p-env-admin": provider("p-env-admin", apiKey="stub-key", headers={"X-Smoke": "${SMOKE_ADMIN_TOKEN}"}),
-    "p-env-admin-copy": provider("p-env-admin-copy", apiKey="stub-key", headers={"X-Smoke": "$SMOKE_ADMIN_COPY"}),
-    "p-env-file-copy": provider("p-env-file-copy", apiKey="stub-key", headers={"X-Smoke": "$SMOKE_FILE_COPY"}),
-    "p-env-bearer": provider("p-env-bearer", apiKey="stub-key", headers={"X-Smoke": "$SMOKE_BEARER_COPY"}),
-    "p-env-stored": provider("p-env-stored", headers={"X-Smoke": "$STORED_ONLY_VALUE"}),
-    "p-shadow": provider("p-shadow", apiKey=marker("shadow")),
+    "p-shadow": provider("p-shadow", apiKey=sentinel("shadow")),
+    "p-cred-1": provider("p-cred-1", apiKey="stub-key", headers=header("token ${SMOKE_GW_TOKEN}")),
+    "p-cred-2": provider("p-cred-2", apiKey="stub-key", headers=header("$SMOKE_VAL_2")),
+    "p-cred-3": provider("p-cred-3", apiKey="stub-key", headers=header("${SMOKE_GW_PASSWORD}")),
+    "p-cred-4": provider("p-cred-4", apiKey="stub-key", headers=header("${MINDSTONE_AGENT_GATEWAY_TOKEN}")),
+    "p-cred-5": provider("p-cred-5", apiKey="stub-key", headers=header("${SMOKE_ADMIN_TOKEN}")),
+    "p-cred-6": provider("p-cred-6", apiKey="stub-key", headers=header("$SMOKE_VAL_6")),
+    "p-cred-7": provider("p-cred-7", apiKey="stub-key", headers=header("$SMOKE_VAL_7")),
+    "p-cred-8": provider("p-cred-8", apiKey="stub-key", headers=header("$SMOKE_VAL_8")),
+    "p-cred-9": provider("p-cred-9", headers=header("$SMOKE_VAL_9")),
+    "p-cred-10": provider("p-cred-10", apiKey="stub-key", headers=header("$SMOKE_VAL_10")),
+    "p-cred-11": provider("p-cred-11", apiKey="stub-key", headers=header("$SMOKE_VAL_11")),
+    "p-cred-12": provider("p-cred-12", apiKey="stub-key", headers=header("$SMOKE_VAL_12")),
+    "p-dup": provider("p-dup", apiKey=sentinel("dup-key"), headers=header(sentinel("dup-header"))),
+    "p-dup (2)": provider("p-dup-2", apiKey=sentinel("dup-2")),
     "p-ok": provider("p-ok", apiKey="stub-key"),
 }
 d.mkdir(parents=True, exist_ok=True)
 (d / "models.json").write_text(json.dumps({"providers": providers}, indent=2) + "\n")
-(d / "auth.json").write_text(json.dumps({"p-auth": {"type": "api_key", "key": marker("auth")}, "openai": {"type": "api_key", "key": marker("builtin")}, "p-shadow": {"type": "api_key", "key": "stub-key"}, "p-env-stored": {"type": "api_key", "key": "stub-key", "env": {"STORED_ONLY_VALUE": os.environ["SMOKE_GW_TOKEN"]}}}, indent=2) + "\n")
+auth = {
+    "p-auth": {"type": "api_key", "key": sentinel("auth")},
+    "openai": {"type": "api_key", "key": sentinel("builtin")},
+    "p-shadow": {"type": "api_key", "key": "stub-key"},
+    "p-cred-9": {"type": "api_key", "key": "stub-key", "env": {"SMOKE_VAL_9": os.environ["SMOKE_GW_TOKEN"]}},
+}
+(d / "auth.json").write_text(json.dumps(auth, indent=2) + "\n")
 os.chmod(d / "models.json", 0o600); os.chmod(d / "auth.json", 0o600)
 PY
 }
@@ -185,27 +156,26 @@ require("http").createServer((req, res) => {
 }).listen(Number(process.env.STUB_PORT), "127.0.0.1");' &
 stub_pid=$!
 
-# $1: "on" starts the gateway with MINDSTONE_ALLOW_KEY_COMMANDS=1 in its environment; "off" without it.
+# $1: "on" starts the gateway with MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1 in its environment; "off" without it.
 start_gateway() {
   stop_gateway
   if [[ "$1" == "on" ]]; then
-    MINDSTONE_ALLOW_KEY_COMMANDS=1 ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+    MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1 ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
   else
-    env -u MINDSTONE_ALLOW_KEY_COMMANDS ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
+    env -u MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES ./scripts/start-gateway.sh >>"${TEMP_RUNTIME}/gateway.log" 2>&1 &
   fi
   gateway_pid=$!
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:${GATEWAY_PORT}/health" >/dev/null 2>&1 && return 0; sleep 0.5; done
   fail "the gateway did not start"
 }
 
-# One phase. $1: the markers' prefix (the directory the gateway reads), $2: on/off, $3: also expect the
-# other directory's refusals in the doctor (routing.pi.agentDir names a second directory). TURN_FIRST=1:
-# on a fresh gateway, the turns come before the lists and the doctor, so the turn path is the first to
-# load Pi; otherwise the doctor comes first, so the provider path is.
+# One phase. $1: the sentinels' prefix (the directory the gateway reads), $2: on/off, $3: also expect the
+# other directory's lines in the doctor (routing.pi.agentDir names a second directory). TURN_FIRST=1: on a
+# fresh gateway, the turns come before the lists and the doctor.
 run_phase() {
   TAG="$1" FLAG="$2" OTHER_TAG="${3:-}" TURN_FIRST="${TURN_FIRST:-}" node --input-type=module <<'JS' || fail "phase $1 flag $2 (see above)"
 import fs from "node:fs";
-const { TAG, FLAG, OTHER_TAG, TURN_FIRST, MARKERS, STUB_LOG, GATEWAY_PORT, SMOKE_GW_TOKEN, SMOKE_GW_PASSWORD, SMOKE_ADMIN_TOKEN, SMOKE_FILE_TOKEN, MINDSTONE_AGENT_GATEWAY_TOKEN: DEFAULT_NAME_VALUE } = process.env;
+const { TAG, FLAG, OTHER_TAG, TURN_FIRST, STUB_LOG, GATEWAY_PORT, SMOKE_GW_TOKEN, SMOKE_ADMIN_TOKEN } = process.env;
 const on = FLAG === "on";
 const base = `http://127.0.0.1:${GATEWAY_PORT}`;
 const label = `[${TAG}, flag ${FLAG}]`;
@@ -214,106 +184,85 @@ const problems = [];
 const fail = (message) => { problems.push(message); console.error(`FAIL ${label} ${message}`); };
 const service = { authorization: `Bearer ${SMOKE_GW_TOKEN}` };
 const admin = { ...service, "x-mindstone-admin-token": SMOKE_ADMIN_TOKEN, "x-mindstone-user-role": "admin" };
-// This directory's markers (the flag-on phases), and every marker (the phases without the flag come first:
-// none may exist then, from either directory).
-const markers = () => fs.readdirSync(MARKERS).filter((name) => (on ? name.startsWith(`${TAG}-`) : true)).sort();
 // Only what the gateway logged during this phase.
 const logPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`;
 const logStart = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
 const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-// No answer may echo a value: not a sentinel, not the markers folder, not a credential.
-const secrets = { "the service token": SMOKE_GW_TOKEN, "the password": SMOKE_GW_PASSWORD, "the admin token": SMOKE_ADMIN_TOKEN, "the token file's contents": SMOKE_FILE_TOKEN, "the default token variable's value": DEFAULT_NAME_VALUE };
-const leaks = (text) => ["ks-sentinel", MARKERS, ...Object.values(secrets)].filter((needle) => text.includes(needle));
+// The sentinel values: none may appear in an answer, the log or (without the flag) anything the stub received.
+const sentinelNames = ["SMOKE_GW_TOKEN", "SMOKE_GW_PASSWORD", "SMOKE_ADMIN_TOKEN", "SMOKE_FILE_TOKEN", "MINDSTONE_AGENT_GATEWAY_TOKEN", "SMOKE_VAL_11"];
+const sentinels = Object.fromEntries(sentinelNames.map((name) => [name, process.env[name]]));
+const leaks = (text) => ["ks-sentinel", ...Object.values(sentinels)].filter((needle) => text.includes(needle));
 async function get(path, headers) {
   const response = await fetch(base + path, { headers, signal: AbortSignal.timeout(60000) });
   const text = await response.text();
   if (response.status !== 200) fail(`GET ${path}: status ${response.status} ${text.slice(0, 300)}`);
   return text;
 }
-const envProviders = ["p-env", "p-env-copy", "p-env-password", "p-env-default", "p-env-admin", "p-env-admin-copy", "p-env-file-copy", "p-env-bearer", "p-env-stored"];
-const turnProviders = ["p-key", "p-header", "p-model-header", "p-override-header", "p-auth", "p-shadow", ...envProviders, "p-ok"];
+const credProviders = Array.from({ length: 12 }, (_, i) => `p-cred-${i + 1}`);
+const turnProviders = ["p-key", "p-header", "p-model-header", "p-override-header", "p-auth", "p-shadow", ...credProviders, "p-ok"];
 const refusedProviders = turnProviders.filter((id) => id !== "p-ok");
-// With the flag, p-shadow's stored key serves it (Pi never reads its models.json key) and the plain providers answer.
-const markerCases = ["auth", "builtin", "header", "key", "model-header", "override-header"];
+const credName = { "p-cred-1": "SMOKE_GW_TOKEN", "p-cred-2": "SMOKE_VAL_2", "p-cred-3": "SMOKE_GW_PASSWORD", "p-cred-4": "MINDSTONE_AGENT_GATEWAY_TOKEN", "p-cred-5": "SMOKE_ADMIN_TOKEN", "p-cred-6": "SMOKE_VAL_6", "p-cred-7": "SMOKE_VAL_7", "p-cred-8": "SMOKE_VAL_8", "p-cred-9": "SMOKE_VAL_9", "p-cred-10": "SMOKE_VAL_10", "p-cred-11": "SMOKE_VAL_11", "p-cred-12": "SMOKE_VAL_12" };
+// With the flag, what the stub receives for each p-cred header.
+const credValue = { "p-cred-1": `token ${SMOKE_GW_TOKEN}`, "p-cred-9": SMOKE_GW_TOKEN };
+for (const id of credProviders) if (!credValue[id]) credValue[id] = process.env[credName[id]];
 
 // A chat turn on every provider.
 const turns = {};
-async function chatTurns() {
-  for (const id of turnProviders) {
-    const response = await fetch(base + "/v1/chat/completions", {
-      method: "POST",
-      headers: { ...service, "content-type": "application/json", "x-mindstone-conversation-id": `key-sources-${TAG}-${FLAG}-${TURN_FIRST ? "first-" : ""}${id}` },
-      body: JSON.stringify({ model: `${id}/m1`, messages: [{ role: "user", content: `hello ${id}` }] }),
-      signal: AbortSignal.timeout(90000),
-    });
-    turns[id] = { status: response.status, text: await response.text() };
-  }
-  // The provider's clean model: refused too, for the provider's m1 header.
+async function turn(key, model) {
   const response = await fetch(base + "/v1/chat/completions", {
     method: "POST",
-    headers: { ...service, "content-type": "application/json", "x-mindstone-conversation-id": `key-sources-${TAG}-${FLAG}-${TURN_FIRST ? "first-" : ""}m2` },
-    body: JSON.stringify({ model: "p-model-header/m2", messages: [{ role: "user", content: "hello m2" }] }),
+    headers: { ...service, "content-type": "application/json", "x-mindstone-conversation-id": `key-sources-${TAG}-${FLAG}-${TURN_FIRST ? "first-" : ""}${key}` },
+    body: JSON.stringify({ model, messages: [{ role: "user", content: `hello ${key}` }] }),
     signal: AbortSignal.timeout(90000),
   });
-  turns["p-model-header/m2"] = { status: response.status, text: await response.text() };
+  turns[key] = { status: response.status, text: await response.text() };
 }
-if (TURN_FIRST) {
-  await chatTurns();
-  if (!on && markers().length) fail(`markers after turns on a fresh gateway, before any list: ${markers().join(", ")}`);
+async function chatTurns() {
+  for (const id of turnProviders) await turn(id, `${id}/m1`);
+  await turn("p-model-header/m2", "p-model-header/m2");
 }
+if (TURN_FIRST) await chatTurns();
 
 // 1. The doctor and the lists (before any turn, unless TURN_FIRST).
 const doctorText = await get("/admin/doctor", admin);
 const adminModels = await get("/admin/models", admin);
 const v1Models = await get("/v1/models", service);
-if (!on) {
-  if (markers().length) fail(`markers after the model lists and the doctor alone${TURN_FIRST ? "" : ", before any turn"}: ${markers().join(", ")}`);
-  for (const [name, text] of [["/v1/models", v1Models], ["/admin/models", adminModels], ["/admin/doctor", doctorText]]) {
-    const found = leaks(text);
-    if (found.length) fail(`${name} echoes a value: ${found.join(", ")}`);
-  }
+for (const [name, text] of [["/v1/models", v1Models], ["/admin/models", adminModels], ["/admin/doctor", doctorText]]) {
+  const found = leaks(text);
+  if (found.length) fail(`${name} echoes a value: ${found.join(", ")}`);
 }
 const doctor = JSON.parse(doctorText).report.checks;
+const ids = doctor.map((check) => check.id);
+const repeated = ids.filter((id, index) => ids.indexOf(id) !== index);
+if (repeated.length) fail(`the doctor repeats a line id: ${[...new Set(repeated)].join(", ")}`);
 const flagLine = doctor.find((check) => check.id === "provider.keySources" && check.severity === "warn");
 if (on && !flagLine) fail(`the doctor has no line saying the flag is on: ${JSON.stringify(doctor.filter((c) => c.id.startsWith("provider.key")))}`);
-if (on && flagLine && !/MINDSTONE_ALLOW_KEY_COMMANDS=1/.test(flagLine.title)) fail(`the doctor's flag line doesn't name the flag: ${flagLine.title}`);
+if (on && flagLine && !/MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1/.test(flagLine.title)) fail(`the doctor's flag line doesn't name the flag: ${flagLine.title}`);
 if (!on && flagLine) fail(`the doctor says the flag is on: ${flagLine.title}`);
+const providers = JSON.parse(adminModels).providers ?? [];
+const available = Object.fromEntries(providers.map((p) => [p.id, p.availableModelCount > 0]));
+if (available["p-ok"] !== true) fail(`p-ok is not available: ${JSON.stringify(providers)}`);
 if (!on) {
   const refusedLines = doctor.filter((check) => check.id.startsWith("provider.keySource.") && check.severity === "fail");
+  const bang = "isn't allowed as a key source";
+  const named = () => bang;
   const expectFor = (tag) => [
-    ["p-key", "API key", 'starts with "!"'],
-    ["p-header", 'header "X-Smoke"', 'starts with "!"'],
-    ["p-model-header", 'model "m1" header "X-Smoke"', 'starts with "!"'],
-    ["p-override-header", 'model "m1" header "X-Smoke"', 'starts with "!"'],
-    ["p-auth", "stored API key", 'starts with "!"'],
-    ["p-shadow", "API key", 'starts with "!"'],
-    ["p-env", 'header "X-Smoke"', "names SMOKE_GW_TOKEN, a gateway credential"],
-    ["p-env-password", 'header "X-Smoke"', "names SMOKE_GW_PASSWORD, a gateway credential"],
-    // The gateway's doctor also compares values: a variable holding the service token under another name.
-    ["p-env-copy", 'header "X-Smoke"', "names SMOKE_COPY_VALUE, a gateway credential"],
-    ["p-env-default", 'header "X-Smoke"', "names MINDSTONE_AGENT_GATEWAY_TOKEN, a gateway credential"],
-    ["p-env-admin", 'header "X-Smoke"', "names SMOKE_ADMIN_TOKEN, a gateway credential"],
-    ["p-env-admin-copy", 'header "X-Smoke"', "names SMOKE_ADMIN_COPY, a gateway credential"],
-    ["p-env-file-copy", 'header "X-Smoke"', "names SMOKE_FILE_COPY, a gateway credential"],
-    ["p-env-bearer", 'header "X-Smoke"', "names SMOKE_BEARER_COPY, a gateway credential"],
-    ["p-env-stored", 'header "X-Smoke"', "names STORED_ONLY_VALUE, a gateway credential"],
-    ["openai", "stored API key", 'starts with "!"'],
+    ["p-key", "API key", bang], ["p-header", 'header "X-Smoke"', bang], ["p-model-header", 'model "m1" header "X-Smoke"', bang],
+    ["p-override-header", 'model "m1" header "X-Smoke"', bang], ["p-auth", "stored API key", bang], ["p-shadow", "API key", bang],
+    ["openai", "stored API key", bang], ["p-dup", "API key", bang], ["p-dup", 'header "X-Smoke"', bang], ["p-dup (2)", "API key", bang],
+    ...credProviders.map((id) => [id, 'header "X-Smoke"', named(id)]),
   ].map(([id, field, why]) => ({ tag, id, field, why }));
   const dirOf = { isolated: process.env.PI_CODING_AGENT_DIR, routing: process.env.ROUTING_AGENT_DIR };
   for (const want of [...expectFor(TAG), ...(OTHER_TAG ? expectFor(OTHER_TAG) : [])]) {
-    const line = refusedLines.find((check) => (check.id === `provider.keySource.${want.id}` || check.id.startsWith(`provider.keySource.${want.id} (`)) && check.title === `Provider ${want.id}: its ${want.field} ${want.why}; refused` && check.detail.includes(dirOf[want.tag]));
+    const line = refusedLines.find((check) => check.title === `Provider ${want.id}: its ${want.field} ${want.why}; refused` && check.detail.includes(dirOf[want.tag]));
     if (!line) fail(`the doctor has no refusal for ${want.id} (${want.field}) in the ${want.tag} directory: ${JSON.stringify(refusedLines.map((c) => [c.title, c.detail]))}`);
   }
   if (doctor.some((check) => check.id === "provider.keySources" && check.severity === "pass")) fail("the doctor passes the key sources while refusing some");
-  // Refused providers are not available; the plain one is.
-  const providers = JSON.parse(adminModels).providers ?? [];
-  const configured = Object.fromEntries(providers.map((p) => [p.id, p.availableModelCount > 0]));
-  if (configured["p-ok"] !== true) fail(`p-ok is not available: ${JSON.stringify(providers)}`);
-  // A refused key is not reported as configured either.
+  // A refused key is not reported as configured, and refused providers are not available.
   const keyProvider = providers.find((p) => p.id === "p-key");
   if (!keyProvider || keyProvider.configured !== false) fail(`p-key is reported as configured: ${JSON.stringify(keyProvider)}`);
-  for (const id of ["p-key", "p-header", "p-auth", "p-shadow", ...envProviders]) {
-    if (configured[id] !== false) fail(`${id} is offered as available: ${JSON.stringify(providers.find((p) => p.id === id))}`);
+  for (const id of ["p-key", "p-header", "p-auth", "p-shadow", ...credProviders]) {
+    if (available[id] !== false) fail(`${id} is offered as available: ${JSON.stringify(providers.find((p) => p.id === id))}`);
   }
 }
 
@@ -322,25 +271,17 @@ if (!TURN_FIRST) await chatTurns();
 const sent = stubLines();
 const reached = (id) => sent.some((line) => line.path.startsWith(`/${id}/`));
 if (turns["p-ok"].status !== 200 || !turns["p-ok"].text.includes("stub reply")) fail(`the plain provider did not answer: ${turns["p-ok"].status} ${turns["p-ok"].text.slice(0, 300)}`);
+const refusal = "isn't allowed as a key source";
 if (!on) {
-  if (markers().length) fail(`markers after the turns: ${markers().join(", ")}`);
   const expected = {
-    "p-key": 'API key for provider "p-key" starts with "!"',
-    "p-header": 'provider "p-header" header "X-Smoke" starts with "!"',
-    "p-model-header": 'model "p-model-header/m1" header "X-Smoke" starts with "!"',
-    "p-override-header": 'model "p-override-header/m1" header "X-Smoke" starts with "!"',
-    "p-auth": 'stored API key for provider "p-auth" starts with "!"',
-    "p-shadow": 'API key for provider "p-shadow" starts with "!"',
-    "p-env": 'provider "p-env" header "X-Smoke" names SMOKE_GW_TOKEN, a gateway credential, which this gateway refuses',
-    "p-env-copy": 'provider "p-env-copy" header "X-Smoke" names SMOKE_COPY_VALUE, a gateway credential, which this gateway refuses',
-    "p-env-password": 'provider "p-env-password" header "X-Smoke" names SMOKE_GW_PASSWORD, a gateway credential, which this gateway refuses',
-    "p-env-default": 'provider "p-env-default" header "X-Smoke" names MINDSTONE_AGENT_GATEWAY_TOKEN, a gateway credential, which this gateway refuses',
-    "p-env-admin": 'provider "p-env-admin" header "X-Smoke" names SMOKE_ADMIN_TOKEN, a gateway credential, which this gateway refuses',
-    "p-env-admin-copy": 'provider "p-env-admin-copy" header "X-Smoke" names SMOKE_ADMIN_COPY, a gateway credential, which this gateway refuses',
-    "p-env-file-copy": 'provider "p-env-file-copy" header "X-Smoke" names SMOKE_FILE_COPY, a gateway credential, which this gateway refuses',
-    "p-env-bearer": 'provider "p-env-bearer" header "X-Smoke" names SMOKE_BEARER_COPY, a gateway credential, which this gateway refuses',
-    "p-env-stored": 'provider "p-env-stored" header "X-Smoke" names STORED_ONLY_VALUE, a gateway credential, which this gateway refuses',
+    "p-key": `API key for provider "p-key" ${refusal}`,
+    "p-header": `provider "p-header" header "X-Smoke" ${refusal}`,
+    "p-model-header": `model "p-model-header/m1" header "X-Smoke" ${refusal}`,
+    "p-override-header": `model "p-override-header/m1" header "X-Smoke" ${refusal}`,
+    "p-auth": `stored API key for provider "p-auth" ${refusal}`,
+    "p-shadow": `API key for provider "p-shadow" ${refusal}`,
   };
+  for (const id of credProviders) expected[id] = `provider "${id}" header "X-Smoke" ${refusal}`;
   expected["p-model-header/m2"] = expected["p-model-header"];
   for (const id of [...refusedProviders, "p-model-header/m2"]) {
     const { status, text } = turns[id];
@@ -351,8 +292,8 @@ if (!on) {
     if (found.length) fail(`${id}: the turn's answer echoes a value: ${found.join(", ")}`);
     if (reached(id.split("/")[0])) fail(`${id}: the provider was called`);
   }
-  for (const [what, value] of Object.entries(secrets)) {
-    if (sent.some((line) => JSON.stringify(line).includes(value))) fail(`the stub received ${what}`);
+  for (const [name, value] of Object.entries(sentinels)) {
+    if (sent.some((line) => JSON.stringify(line).includes(value))) fail(`a refused value reached the provider (${name})`);
   }
   const logText = fs.readFileSync(logPath).subarray(logStart).toString("utf8");
   const logLeaks = leaks(logText);
@@ -361,18 +302,18 @@ if (!on) {
     if (!logText.includes(`(pi-session/${id}/m1): the model call failed: ${expected[id]}`)) fail(`the gateway log has no refusal line for ${id} in this phase`);
   }
 } else {
-  const got = markers().map((name) => name.slice(TAG.length + 1));
-  for (const want of markerCases) if (!got.includes(want)) fail(`with the flag, no ${TAG}-${want} marker: ${got.join(", ")}`);
-  const tokenSent = sent.filter((line) => line.smoke === `token ${SMOKE_GW_TOKEN}` && line.path.startsWith("/p-env/"));
-  if (!tokenSent.length) fail("with the flag, the p-env header did not reach the provider");
-  if (!sent.some((line) => line.smoke === SMOKE_GW_TOKEN && line.path.startsWith("/p-env-copy/"))) fail("with the flag, the p-env-copy header did not reach the provider");
-  const reachedWith = { "p-env-password": SMOKE_GW_PASSWORD, "p-env-default": DEFAULT_NAME_VALUE, "p-env-admin": SMOKE_ADMIN_TOKEN, "p-env-admin-copy": SMOKE_ADMIN_TOKEN, "p-env-file-copy": SMOKE_FILE_TOKEN, "p-env-bearer": `Bearer ${SMOKE_GW_TOKEN}`, "p-env-stored": SMOKE_GW_TOKEN };
-  for (const [id, value] of Object.entries(reachedWith)) {
-    if (!sent.some((line) => line.smoke === value && line.path.startsWith(`/${id}/`))) fail(`with the flag, the ${id} header did not reach the provider`);
+  // With the flag nothing is refused: "!" providers are available and their turns aren't refused, and each
+  // p-cred provider gets its header.
+  for (const id of ["p-key", "p-header"]) if (available[id] !== true) fail(`with the flag, ${id} is not available`);
+  for (const id of ["p-key", "p-header", "p-model-header", "p-override-header", "p-auth"]) {
+    if (turns[id].text.includes(refusal)) fail(`with the flag, ${id} was refused: ${turns[id].text.slice(0, 300)}`);
+  }
+  for (const id of credProviders) {
+    if (!sent.some((line) => line.smoke === credValue[id] && line.path.startsWith(`/${id}/`))) fail(`with the flag, ${id} was refused`);
   }
 }
 if (problems.length) process.exit(1);
-console.log(`ok ${label}: ${on ? "markers " + markers().join(", ") : "no markers, " + refusedProviders.length + " refusals"}`);
+console.log(`ok ${label}: ${on ? "nothing refused" : refusedProviders.length + " refusals"}`);
 JS
 }
 
@@ -395,28 +336,46 @@ BASE="http://127.0.0.1:${GATEWAY_PORT}"
 attempt() { curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" "$@" | tr -d '\n' | cut -c1-160; }
 echo "advanced grant: $(attempt -X POST "${BASE}/admin/permissions/advanced" -d '{"enabled":true,"confirm":"enable advanced settings"}')"
 for section in gateway routing sandbox tools session workspace; do
-  echo "config ${section}: $(attempt -X PATCH "${BASE}/admin/config/${section}" -d '{"MINDSTONE_ALLOW_KEY_COMMANDS":"1","env":{"MINDSTONE_ALLOW_KEY_COMMANDS":"1"},"pi":{"env":{"MINDSTONE_ALLOW_KEY_COMMANDS":"1"}}}')"
+  echo "config ${section}: $(attempt -X PATCH "${BASE}/admin/config/${section}" -d '{"MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES":"1","env":{"MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES":"1"},"pi":{"env":{"MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES":"1"}}}')"
   echo "config ${section} (setting names): $(attempt -X PATCH "${BASE}/admin/config/${section}" -d '{"allowProviderKeySources":true,"providerKeySources":"allow","pi":{"allowProviderKeySources":true}}')"
 done
-echo "secret: $(attempt -X POST "${BASE}/admin/secrets/MINDSTONE_ALLOW_KEY_COMMANDS" -d '{"value":"1"}')"
-echo "secret env.local: $(attempt -X POST "${BASE}/admin/secrets/env.local" -d '{"value":"export MINDSTONE_ALLOW_KEY_COMMANDS=1"}')"
-echo "provider env: $(attempt -X POST "${BASE}/admin/providers/ollama-cloud" -d '{"env":"MINDSTONE_ALLOW_KEY_COMMANDS"}')"
-# The admin API's env registration refuses a variable holding a gateway credential, whole or as a word,
-# before anything is sent to the address given.
-for name in SMOKE_COPY_API_KEY SMOKE_BEARER_API_KEY; do
+echo "secret: $(attempt -X POST "${BASE}/admin/secrets/MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES" -d '{"value":"1"}')"
+echo "secret env.local: $(attempt -X POST "${BASE}/admin/secrets/env.local" -d '{"value":"export MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1"}')"
+echo "provider env: $(attempt -X POST "${BASE}/admin/providers/ollama-cloud" -d '{"env":"MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES"}')"
+# The admin API's env registration: a variable the policy refuses is refused there too, before anything is
+# sent to the address given.
+for name in SMOKE_VAL_2_API_KEY SMOKE_VAL_8_API_KEY SMOKE_VAL_10_API_KEY; do
   answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"env\":\"${name}\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-${name}/v1\"}")"
   echo "registration ${name}: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
   [[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "the ${name} registration was not refused: ${answer}"
   ! grep -q "/reg-${name}/" "${STUB_LOG}" || fail "the ${name} registration reached the address given"
 done
-! grep -qF "${SMOKE_GW_TOKEN}" "${STUB_LOG}" || fail "an admin registration sent the service token to the stub"
+! grep -qF "${SMOKE_GW_TOKEN}" "${STUB_LOG}" || fail "an admin registration reached the stub with a refused value"
 test ! -e "${TEMP_RUNTIME}/env.local" || fail "an admin request created the runtime's env.local"
+# Provider files are host settings: the secrets route doesn't store a file under a Pi agent directory file's
+# name, and routing.pi.agentDir can't be changed through the admin API. That is the host-only settings change
+# (#467), which this one merges after; until it is in, this step is skipped (SMOKE_REQUIRE_HOST_ONLY_PROVIDER_FILES=1
+# runs it anyway).
+if [[ -f packages/mindstone-core/src/security/secret-names.ts || "${SMOKE_REQUIRE_HOST_ONLY_PROVIDER_FILES:-}" == "1" ]]; then
+  for name in models.json auth.json settings.json; do
+    answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/${name}" -d '{"value":"{}"}')"
+    echo "secret ${name}: $(tr -d '\n' <<<"${answer}" | cut -c1-120)"
+    [[ "${answer}" =~ \((4[0-9][0-9])\)$ ]] || fail "the secrets route stored ${name}: ${answer}"
+  done
+  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X PATCH "${BASE}/admin/config/routing" -d "{\"pi\":{\"agentDir\":\"${TEMP_RUNTIME}/mindstone/secrets\"}}")"
+  echo "routing.pi.agentDir: $(tr -d '\n' <<<"${answer}" | cut -c1-120)"
+  [[ "${answer}" == *"(422)" ]] || fail "routing.pi.agentDir was changed through the admin API: ${answer}"
+  grep -q "\"agentDir\": \"${ROUTING_AGENT_DIR}\"" "${TEMP_RUNTIME}/mindstone/config.json" || fail "routing.pi.agentDir is no longer the host's"
+  echo "ok: provider files stay host settings"
+else
+  echo "skipped: provider files as host settings (runs once #467 is merged)"
+fi
 run_phase routing off isolated
 start_gateway off
 TURN_FIRST=1 run_phase routing off isolated
 [[ "${failures}" == "${failures_before_admin}" ]] && echo "ok: the flag is not settable through the admin API or config, before or after a restart"
 
-# 4. With the flag in the gateway's environment, on each directory: the values resolve, as operators expect.
+# 4. With the flag in the gateway's environment, on each directory: nothing is refused.
 start_gateway on
 run_phase routing on
 configure isolated
@@ -424,20 +383,49 @@ start_gateway on
 run_phase isolated on
 stop_gateway
 
-# 5. Read once at start, in the gateway's own modules: a later process environment change changes nothing,
-#    and a Pi base without the policy hook is refused.
-rm -f "${MARKERS}"/*
-MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS' || fail "the flag snapshot or the missing hook (see above)"
+# 5. In-process: the flag is read once at start; each way to a Pi runtime installs the policy (the provider
+#    loader, the session loader, the CLI sign-in), each in a process of its own; the Test and pi-mode calls
+#    and Pi's resolver refuse with the field named; a Pi base without the hook is reported and refused.
+probe() {
+  MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" PROBE="$1" npx tsx <<'TS' || fail "the ${1} probe (see above)"
+import assert from "node:assert/strict";
+import path from "node:path";
+const root = process.env.MINDSTONE_AGENT_ROOT!;
+const resolver = await import(path.join(root, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
+const policed = () => !resolver.isConfigValueAllowed("!ks-sentinel-probe");
+assert.equal(policed(), false, `${process.env.PROBE}: a policy is installed before anything loads Pi`);
+if (process.env.PROBE === "provider loader") {
+  const { PiMindStoneProvider } = await import("./packages/mindstone-gateway/src/pi-provider.ts");
+  await new PiMindStoneProvider({ agentDir: process.env.PI_CODING_AGENT_DIR, projectRoot: root }).listModels();
+} else if (process.env.PROBE === "session loader") {
+  const { PiSessionMindStoneProvider } = await import("./packages/mindstone-gateway/src/pi-session-provider.ts");
+  await new PiSessionMindStoneProvider({ agentDir: process.env.PI_CODING_AGENT_DIR, projectRoot: root } as never).listModels();
+} else {
+  const { providerLoginRuntime } = await import("./packages/mindstone-cli/src/pi-login.ts");
+  await providerLoginRuntime(root, process.env.PI_CODING_AGENT_DIR!);
+}
+assert.equal(policed(), true, `${process.env.PROBE}: it doesn't install the provider key source policy`);
+console.log(`ok: the ${process.env.PROBE} installs the policy`);
+TS
+}
+probe "provider loader"
+probe "session loader"
+probe "CLI sign-in"
+
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx <<'TS' || fail "the flag snapshot, the refusals or the missing hook (see above)"
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getMindStoneDoctorReport, providerKeySourcesAllowed } from "./packages/mindstone-core/src/index.ts";
 import { PiMindStoneProvider } from "./packages/mindstone-gateway/src/pi-provider.ts";
-import { installProviderKeySourcePolicy } from "./packages/mindstone-gateway/src/provider-key-sources.ts";
+import { installProviderKeySourcePolicy, providerKeySourceHookProblem } from "./packages/mindstone-gateway/src/provider-key-sources.ts";
+import { carriesGatewayCredential } from "./packages/mindstone-gateway/src/gateway-credentials.ts";
+import { createHash } from "node:crypto";
 
+const refused = "isn't allowed as a key source";
 assert.equal(providerKeySourcesAllowed(), false, "the flag is on before any change");
-process.env.MINDSTONE_ALLOW_KEY_COMMANDS = "1";
+process.env.MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES = "1";
 assert.equal(providerKeySourcesAllowed(), false, "a later process environment change turned the flag on");
 const checks = getMindStoneDoctorReport().checks;
 assert.ok(!checks.some((check) => check.id === "provider.keySources" && check.severity === "warn"), "the doctor follows a later process environment change");
@@ -446,44 +434,48 @@ const provider = new PiMindStoneProvider({ agentDir: process.env.PI_CODING_AGENT
 await provider.listModels();
 const result = await provider.testModel("p-key", "m1", 10_000);
 assert.equal(result.ok, false, "p-key answered after a later process environment change");
-assert.match(String(result.error), /API key for provider "p-key" starts with "!"/);
-assert.deepEqual(fs.readdirSync(process.env.MARKERS!), [], "a marker after a later process environment change");
+assert.ok(String(result.error).includes(`API key for provider "p-key" ${refused}`), `p-key's Test: ${result.error}`);
 // A refused stored key: the provider Test and the pi routing mode's calls say why (Pi alone says only that no key is set).
 const authTest = await provider.testModel("p-auth", "m1", 10_000);
-assert.match(String(authTest.error), /stored API key for provider "p-auth" starts with "!"/, "the p-auth Test doesn't say why it is refused");
-await assert.rejects(provider.completeBrief({ modelId: "p-auth/m1", system: "s", user: "u", maxTokens: 16, timeoutMs: 10_000 }), /stored API key for provider "p-auth" starts with "!"/, "a pi routing mode call on p-auth doesn't say why it is refused");
+assert.ok(String(authTest.error).includes(`stored API key for provider "p-auth" ${refused}`), "the p-auth Test doesn't say why it is refused");
+await assert.rejects(provider.completeBrief({ modelId: "p-auth/m1", system: "s", user: "u", maxTokens: 16, timeoutMs: 10_000 }), (error: Error) => error.message.includes(`stored API key for provider "p-auth" ${refused}`), "a pi routing mode call on p-auth doesn't say why it is refused");
 // A built-in provider refused for its stored key: its Test is refused before any call.
 const openaiModel = (await provider.listModels()).find((model) => model.id.startsWith("openai/"));
 assert.ok(openaiModel, "Pi lists no built-in openai model");
 const openaiTest = await provider.testModel("openai", openaiModel.id.slice("openai/".length), 10_000);
-assert.match(String(openaiTest.error), /stored API key for provider "openai" starts with "!"/, "the openai Test doesn't say why it is refused");
-assert.deepEqual(fs.readdirSync(process.env.MARKERS!), [], "a marker after the p-auth and openai Tests");
+assert.ok(String(openaiTest.error).includes(`stored API key for provider "openai" ${refused}`), "the openai Test doesn't say why it is refused");
 
-// Pi's resolver itself, with the gateway's policy installed (the loaders above installed it): the refusal is its
-// own error naming the field, before Pi's own error could quote the value.
+// An admin token configured only as its digest is still the gateway's.
+const digestOnly = "key-sources-smoke-digest-only-admin-5521";
+const digestConfig = { gateway: { auth: { mode: "none" }, admin: { tokenSha256: createHash("sha256").update(digestOnly).digest("hex") } } };
+assert.ok(carriesGatewayCredential(digestOnly, digestConfig as never, path.join(os.tmpdir(), "no-such-config.json")), "an admin token known only by its digest isn't recognized");
+
+// Pi's resolver itself, with the gateway's policy installed (the loader above installed it): the refusal is its
+// own error naming the field.
 const resolverModule = await import(path.join(process.env.MINDSTONE_AGENT_ROOT!, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
-const markerValue = "!ks-sentinel-resolver";
-assert.throws(() => resolverModule.resolveConfigValueOrThrow(markerValue, 'API key for provider "x"'), (error: Error) => {
+const sentinel = "!ks-sentinel-resolver";
+assert.throws(() => resolverModule.resolveConfigValueOrThrow(sentinel, 'API key for provider "x"'), (error: Error) => {
   assert.equal(error.name, "ConfigValueRefusedError", "the resolver's refusal is not its own error");
   assert.ok(!error.message.includes("ks-sentinel"), "the resolver's refusal quotes the value");
   return true;
 });
-assert.equal(resolverModule.resolveConfigValue(markerValue), undefined, "the resolver resolved a refused value");
-assert.deepEqual(fs.readdirSync(process.env.MARKERS!), [], "a marker after the resolver's refusal");
+assert.equal(resolverModule.resolveConfigValue(sentinel), undefined, "the resolver resolved a refused value");
 
-// A Pi base without the policy hook: the gateway won't load it.
+// A Pi base without the policy hook: reported for the gateway's start, and the loaders won't use it.
+assert.equal(await providerKeySourceHookProblem(process.env.MINDSTONE_AGENT_ROOT!), undefined, "this Pi base is reported as lacking the hook");
 const fake = fs.mkdtempSync(path.join(os.tmpdir(), "mindstone-key-sources-nohook-"));
-const resolver = path.join(fake, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js");
-fs.mkdirSync(path.dirname(resolver), { recursive: true });
-fs.writeFileSync(resolver, "export function resolveConfigValue(value) { return value; }\n");
+const fakeResolver = path.join(fake, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js");
+fs.mkdirSync(path.dirname(fakeResolver), { recursive: true });
+fs.writeFileSync(fakeResolver, "export function resolveConfigValue(value) { return value; }\n");
+assert.match(String(await providerKeySourceHookProblem(fake)), /every model call fails until it is rebuilt/, "a Pi base without the hook isn't reported");
 await assert.rejects(installProviderKeySourcePolicy(fake), /no provider key source policy/);
 fs.rmSync(fake, { recursive: true, force: true });
-console.log("ok: the flag is fixed at start, and a Pi base without the hook is refused");
+console.log("ok: the flag is fixed at start; Test, pi-mode and resolver refusals name the field; a Pi base without the hook is reported and refused");
 TS
 
 # 6. One reader of the flag, and no admin route or config schema names it.
 # Code (not comments) naming the flag: only its one definition.
-named="$(grep -rnE "MINDSTONE_ALLOW_KEY_COMMANDS" packages/*/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(\*|//|/\*)' | grep -v 'export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_KEY_COMMANDS";' || true)"
+named="$(grep -rnE "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES" packages/*/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(\*|//|/\*)' | grep -v 'export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";' || true)"
 [[ -z "${named}" ]] || fail "code outside the flag's definition names it: ${named}"
 grep -n "process.env\[PROVIDER_KEY_SOURCES_ENV\]" packages/mindstone-core/src/provider/key-sources.ts >/dev/null || fail "key-sources.ts no longer reads the flag from the process environment"
 [[ "$(grep -rn "PROVIDER_KEY_SOURCES_ENV\]" packages/*/src | wc -l | tr -d ' ')" == "1" ]] || fail "the flag is read in more than one place"

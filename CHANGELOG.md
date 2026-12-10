@@ -12,6 +12,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **Before every update, the Console's database is backed up too**, along with the settings, secrets and the agent's data, and the newest 5 backups are kept. If the database can't be backed up, the update doesn't start.
 - **On Linux, the installer keeps the updater running after you log out** when it can (it says when it turns that on), and tells you the one command when it can't.
 - **The installer's closing summary gives your release's own commands** for updating and uninstalling, never the unreleased `main` branch's.
+- **Certain provider key and header values are refused unless the gateway starts with `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1`; the doctor lists any refused provider.** Native installs: run `npm run build:pi` after updating.
 
 ### Added
 - **The host updater is on by default** (#453). `install-stack.sh` installs it on macOS and Linux unless it is run with `--without-updater`; it still acts only when an Admin presses Update in the Console.
@@ -26,12 +27,8 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 - **The installer's summary gives the installed release's own commands** (#453, Hearth): update and uninstall use that release's `install-stack.sh` with its `--ref`/`--console-ref` (the commit for a branch install), and say the updater's state (on, off by choice, or not installed and why). It printed `main`'s installer with no ref, which installs unreleased code the updater then refuses as a branch. `install-stack.ps1`'s summary does the same (that release's `install-stack.ps1` with `-Ref`/`-ConsoleRef`). The printed delete now takes the `updater` and `backups` folders too.
 - Tests: `scripts/smoke-docker-stack.sh` (the default, the choice remembered, the old-off upgrade, unsupported machines, Linux with and without a systemd user session and lingering, a local-checkout install, the pinned summary; every installer run now has a scratch HOME and stubbed launchctl, systemctl and loginctl), `scripts/smoke-updater.sh` (the dump, its two stops and the unfinished backup taken out, retention, the linger heartbeat, `fromVersion`), `scripts/smoke-update-check.sh` (`updater.mode`, `updater.linger`, `update_finished` once per run, with and without a card read), `scripts/smoke-update-customer-path.sh` (a default install's first Update end to end, with the `update_finished` row the gateway's code writes from that run's status; an old off upgraded), and the new `scripts/smoke-updater-db-backup.sh` (`npm run smoke:updater-db-backup`: a dump made the updater's way restores into a fresh database with the documented command, and a known document reads back; needs Docker).
 
-### Security
+### Fixed
 - **Providers:** key settings hardened (GHSA-95v5-rhf2-g45c).
-
-### Upgrade notes
-- **Provider keys and headers that start with `!`, or that name a gateway credential, are refused** unless the gateway starts with `MINDSTONE_ALLOW_KEY_COMMANDS=1` in its environment (host-only: no admin route or config sets it). This covers `models.json` (provider `apiKey`, provider, model and `modelOverrides` headers) and stored keys in `auth.json`. A refused provider is not usable, and its turns fail naming the provider and the field. The doctor lists refused providers, and warns while the flag is on. See `docs/operations/ISOLATION.md`.
-- **A native install rebuilds the Pi base after updating** (`npm run build:pi`, as `scripts/install-native.sh` does): the gateway refuses to load a Pi build made before this release. Docker images build both.
 
 ## [0.3.6-beta] - 2026-12-09
 

@@ -795,25 +795,25 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       checks,
       "warn",
       "provider.keySources",
-      `Provider key and header values starting with "!" or naming a gateway credential are allowed (${PROVIDER_KEY_SOURCES_ENV}=1)`,
+      `Provider key sources the gateway would otherwise refuse are allowed (${PROVIDER_KEY_SOURCES_ENV}=1)`,
       `set on the gateway host; they are not refused${refusedKeySources.length ? ` (${refusedKeySources.length} in use)` : ""}`,
     );
   } else if (refusedKeySources.length === 0) {
-    check(checks, "pass", "provider.keySources", "No provider key or header value starts with \"!\" or names a gateway credential");
+    check(checks, "pass", "provider.keySources", "No provider key or header value is refused as a key source");
   } else {
-    const seen = new Map<string, number>();
+    const usedIds = new Set<string>();
     for (const source of refusedKeySources) {
-      // One id per line: a provider refused in several fields or folders gets " (2)", " (3)", ...
+      // One id per line, never repeated: a provider refused in several fields or folders gets " (2)", " (3)", ...,
+      // skipping any id already given (a provider whose own id ends that way).
       const shownId = printableKeySourceText(source.providerId);
-      const count = (seen.get(shownId) ?? 0) + 1;
-      seen.set(shownId, count);
-      const why = source.reason.kind === "bang"
-        ? 'starts with "!"'
-        : `names ${printableKeySourceText(source.reason.name)}, a gateway credential`;
+      let id = `provider.keySource.${shownId}`;
+      for (let count = 2; usedIds.has(id); count += 1) id = `provider.keySource.${shownId} (${count})`;
+      usedIds.add(id);
+      const why = "isn't allowed as a key source";
       check(
         checks,
         "fail",
-        `provider.keySource.${shownId}${count > 1 ? ` (${count})` : ""}`,
+        id,
         `Provider ${printableKeySourceText(source.providerId)}: its ${printableKeySourceText(source.field)} ${why}; refused`,
         `${source.file} in ${printableKeySourceText(source.dir)}; the gateway doesn't use the provider until that value is changed on the gateway host, or the host operator sets ${PROVIDER_KEY_SOURCES_ENV}=1`,
       );

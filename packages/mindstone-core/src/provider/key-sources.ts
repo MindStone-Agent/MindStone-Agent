@@ -1,9 +1,9 @@
 /**
  * Provider key sources (GHSA-95v5-rhf2-g45c).
  *
- * A provider's `apiKey` or header value in models.json, or a stored key in
- * auth.json, that starts with "!" or names a gateway credential is refused
- * unless the host operator starts the gateway with MINDSTONE_ALLOW_KEY_COMMANDS=1.
+ * Certain provider `apiKey` and header values in models.json, and stored keys
+ * in auth.json, are refused as key sources unless the host operator starts the
+ * gateway with MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1.
  *
  * The flag is read once, when this module loads (the gateway's start): nothing
  * the gateway does later, and nothing sent to it, changes it. No admin route
@@ -15,11 +15,11 @@ import { join, resolve } from "node:path";
 import type { MindStoneConfig } from "../config/types.js";
 
 /** The host-only environment variable that allows the values this module refuses. */
-export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_KEY_COMMANDS";
+export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";
 
 const ALLOWED_AT_START = process.env[PROVIDER_KEY_SOURCES_ENV] === "1";
 
-/** Whether the host operator started this process with MINDSTONE_ALLOW_KEY_COMMANDS=1. Fixed at start. */
+/** Whether the host operator started this process with MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1. Fixed at start. */
 export function providerKeySourcesAllowed(): boolean {
   return ALLOWED_AT_START;
 }
@@ -61,7 +61,7 @@ const ENV_NAME_PREFIX = /^[A-Za-z_][A-Za-z0-9_]*/;
 /**
  * The environment variable names a Pi config value reads, parsed as Pi's
  * resolve-config-value.ts does: "$$" and "$!" are escapes, "${NAME}" and
- * "$NAME" are references. A value starting with "!" names none.
+ * "$NAME" are references. A value refused for its form names none.
  */
 export function configValueEnvNames(value: string): string[] {
   if (value.startsWith("!")) return [];
@@ -97,7 +97,7 @@ export function configValueEnvNames(value: string): string[] {
   return names;
 }
 
-/** Whether the value starts with "!". */
+/** Whether the value is refused for its form. */
 export function isBangKeySource(value: string): boolean {
   return value.startsWith("!");
 }
@@ -112,7 +112,7 @@ export type RefusedKeySource = {
   field: string;
   /** For a model's own header: the model it applies to. */
   modelId?: string;
-  /** Starts with "!", or names a gateway credential (the variable). */
+  /** Refused for its form, or for naming a gateway credential (the variable). */
   reason: { kind: "bang" } | { kind: "gateway_credential"; name: string };
 };
 
@@ -187,7 +187,7 @@ function authJsonFields(auth: Record<string, unknown>): FieldValue[] {
 
 /**
  * The provider key and header values in these Pi agent directories (models.json
- * and auth.json) that the gateway refuses without the flag: starting with "!",
+ * and auth.json) that the gateway refuses without the flag: by their form,
  * or naming a gateway credential's variable. With
  * `holdsGatewayCredential`, also a reference to another variable that holds a
  * gateway credential (the gateway passes it; the doctor reads no values).
@@ -243,9 +243,7 @@ export function refusedKeySourceDescription(source: Pick<RefusedKeySource, "prov
   return `provider "${source.providerId}" ${source.field}`;
 }
 
-/** The error for a refused value: names the field and, for a reference, the variable; never the value. */
-export function refusedKeySourceMessage(description: string, source: { kind: "bang" } | { kind: "env" | "gateway_credential"; name: string }): string {
-  return "name" in source
-    ? `${printableKeySourceText(description)} names ${printableKeySourceText(source.name)}, a gateway credential, which this gateway refuses; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`
-    : `${printableKeySourceText(description)} starts with "!", which this gateway refuses; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
+/** The error for a refused value: names the field, never the value. */
+export function refusedKeySourceMessage(description: string, _source?: unknown): string {
+  return `${printableKeySourceText(description)} isn't allowed as a key source; the host operator can allow it with ${PROVIDER_KEY_SOURCES_ENV}=1`;
 }
