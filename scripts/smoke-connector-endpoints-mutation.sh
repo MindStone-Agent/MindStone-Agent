@@ -68,14 +68,14 @@ the mock provider's capture file writable from the admin API|packages/mindstone-
 a setting named as a file or folder writable unless listed|packages/mindstone-gateway/src/index.ts|  if (!isSetting(leaf) {PIPE}{PIPE} !PATH_SETTING_NAME.test(segments[leaf]!)) return false;|  if (true) return false;
 a switch named like a file setting refused|packages/mindstone-gateway/src/index.ts|  return location(configValueAt(current, path)) {PIPE}{PIPE} location(configValueAt(next, path));|  return true;
 a location written as an object under a setting named as a file or folder accepted (#467 r3)|packages/mindstone-gateway/src/index.ts|  for (let index = 1; index < segments.length - 1; index += 1) {|  for (let index = 1; index < 1; index += 1) {
-memory.files refused as if it were a location (#467 r3)|packages/mindstone-gateway/src/index.ts|&& !SETTING_GROUPS_NAMED_LIKE_PATHS.has(|&& !new Set<string>().has(
-an agent's id read as a setting name (#467 r3)|packages/mindstone-gateway/src/index.ts|  const isSetting = (index: number) => index > 0 && !(named && index === 1);|  const isSetting = (index: number) => index > 0;
+memory.files refused as if it were a location (#467 r3)|packages/mindstone-gateway/src/index.ts|&& !SETTING_GROUPS_NAMED_LIKE_PATHS.has(|&& !new Set().has(
+an agent's id read as a setting name (#467 r3)|packages/mindstone-gateway/src/index.ts|index > 0 && !(named && index === 1);|index > 0;
 deleting a whole agent refused for its host-set files (#467 r3)|packages/mindstone-gateway/src/index.ts|    if (configValueAt(current, entry) !== undefined && configValueAt(next, entry) === undefined) return false;|    if (false) return false;
 ids: not checked when the config is validated (#467 r3)|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configIdIssues(config));|  void configIdIssues;
 ids: the default agent id not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("routing.defaultAgentId", c.routing?.defaultAgentId);|  void one;
 ids: the active workflow not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("workflows.active", c.workflows?.active);|  void 0;
 ids: the active persona not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("personas.active", c.personas?.active);|  void 0;
-ids: route rules not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|    if (!Array.isArray(routes)) continue;|    if (true) continue;
+ids: route rules not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|    if (!Array.isArray(routes)) continue;|    if (!Array.isArray(routes) {PIPE}{PIPE} routes.length >= 0) continue;
 ids: agent keys not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|if (!isConfigId(key)) issues.push(|if (false) issues.push(
 setup's scaffold written through a link out of the agents folder (#467 r3)|packages/mindstone-core/src/wizard/config.ts|    if (!isConfigId(agentId) {PIPE}{PIPE} !isInsideFolder(agentsRoot, path)) throw|    if (!isConfigId(agentId)) throw
 the folder check judged by name only (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  return real !== "" && !real.startsWith("..") && !isAbsolute(real);|  return true;
