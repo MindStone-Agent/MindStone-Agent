@@ -189,7 +189,7 @@ Whichever you pick, an announcement never arrives as the agent's own message (Ae
 
 **Q7. Reply window.** When a User replies without quoting or naming an agent, how long after an agent-started message should the reply go to that agent rather than the User's default agent? Illustrative: 30 minutes.
 
-**Q8. US government clouds (GCC High, DoD).** Not settled yet, and it decides whether option 2 in section 5 (the agent creating the 1:1 conversation) is available to federal customers at all: does `POST /v3/conversations` against a GCC High or DoD `serviceUrl` behave as it does in the commercial cloud, and does Microsoft publish the same throttling there? Until that's checked against Microsoft's sovereign-cloud documentation (and, ideally, a government tenant), agent-started messages are commercial-cloud only, and the Console says so (Aegis).
+**Q8. US government clouds (GCC High, DoD).** Not settled yet, and it decides whether option 2 in section 5 (the agent creating the 1:1 conversation) is available to federal customers at all: does `POST /v3/conversations` against a GCC High or DoD `serviceUrl` behave as it does in the commercial cloud, and does Microsoft publish the same throttling there? Until that's checked against Microsoft's sovereign-cloud documentation (and, ideally, a government tenant), agent-started messages are commercial-cloud only, and the Console says so (Aegis). The connector itself doesn't support GCC High or DoD yet either (#415 review): they need other token, scope, issuer and signing-key hosts, and a cloud setting that switches all four is on the README's roadmap.
 
 ## 10. Testing, when it's built
 

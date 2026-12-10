@@ -759,9 +759,9 @@ ADMIN=(-H "Authorization: Bearer ${DECKS_SMOKE_TOKEN}" -H "x-mindstone-admin-tok
 post() { curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1"; }
 expect() { [[ "$1" == "$2" ]] || fail "$3: expected $2, got $1: $(head -c 600 "${BODY}")"; }
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings"
-expect "$(post /admin/secrets/decks.token '{"value":"DECKS-SERVER-TOKEN-7731"}')" 200 "storing the deck server's token"
-expect "$(post /admin/mcp/servers/other '{"url":"http://127.0.0.1:'"${DECKS_PORT}"'/other","secret":"decks.token"}')" 400 "another plain-http address on this machine, without the opt-in"
-expect "$(post /admin/mcp/servers/decks '{"url":"'"${DECKS_URL}"'","secret":"decks.token"}')" 200 "adding the stack's deck server"
+expect "$(post /admin/secrets/decks.secret '{"value":"DECKS-SERVER-TOKEN-7731"}')" 200 "storing the deck server's token"
+expect "$(post /admin/mcp/servers/other '{"url":"http://127.0.0.1:'"${DECKS_PORT}"'/other","secret":"decks.secret"}')" 400 "another plain-http address on this machine, without the opt-in"
+expect "$(post /admin/mcp/servers/decks '{"url":"'"${DECKS_URL}"'","secret":"decks.secret"}')" 200 "adding the stack's deck server"
 expect "$(post /admin/mcp/servers/decks/discover '{}')" 200 "listing the deck server's tools"
 HASH="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const t=(b.tools||[]).find((t)=>t.name==="build_deck"); if(!t||t.unusable||t.schemaTooLarge||!t.schemaHash){console.error(JSON.stringify(b).slice(0,600));process.exit(1)} process.stdout.write(t.schemaHash)' "${BODY}")" || fail "build_deck is not listed as a tool that can be allowed"
 expect "$(post /admin/mcp/servers/decks/tools '{"name":"build_deck","schemaHash":"'"${HASH}"'"}')" 200 "allowing build_deck with its hash"
@@ -778,7 +778,7 @@ const turn = () => {
   mcpExtensionFactory({
     paths: { dataDir: process.env.DATA },
     allowPrivateHosts: false,
-    readSecret: (name) => (name === "decks.token" ? "DECKS-SERVER-TOKEN-7731" : undefined),
+    readSecret: (name) => (name === "decks.secret" ? "DECKS-SERVER-TOKEN-7731" : undefined),
     callTool: (target, ...rest) => { called.push(target.url); return mcpCallTool(target, ...rest); },
     storeFile: (file) => { stored.push(file); return { ok: true, line: `[${file.name}](/api/mindstone/files/${"0".repeat(32)}/x)` }; },
   })({ registerTool: (t) => tools.set(t.name, t) });

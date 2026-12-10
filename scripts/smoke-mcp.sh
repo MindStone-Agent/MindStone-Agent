@@ -172,15 +172,15 @@ expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable ad
 
 # A token is the name of a stored secret, never a value.
 expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","token":"'"${SERVER_TOKEN}"'"}')" 400 "a token sent as a value"
-expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","secret":"mcp.token"}')" 400 "a secret that isn't stored"
-expect "$(post /admin/secrets/mcp.token '{"value":"'"${SERVER_TOKEN}"'"}')" 200 "storing the server's token"
-expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp?key=1","secret":"mcp.token"}')" 400 "an address with a query"
-expect "$(post /admin/mcp/servers/stub '{"url":"http://example.com/mcp","secret":"mcp.token"}')" 400 "plain http to another machine"
+expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","secret":"mcp-stub.token"}')" 400 "a secret that isn't stored"
+expect "$(post /admin/secrets/mcp-stub.token '{"value":"'"${SERVER_TOKEN}"'"}')" 200 "storing the server's token"
+expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp?key=1","secret":"mcp-stub.token"}')" 400 "an address with a query"
+expect "$(post /admin/mcp/servers/stub '{"url":"http://example.com/mcp","secret":"mcp-stub.token"}')" 400 "plain http to another machine"
 expect "$(post /admin/mcp/servers/Bad_Id '{"url":"'"${STUB}"'/mcp"}')" 404 "a server id outside the pattern"
 # A secret that is the gateway's own credential is never sent to an MCP server.
 printf '%s' "${MCP_SMOKE_ADMIN_TOKEN}" >"${DATA}/secrets/gw.copy"; chmod 600 "${DATA}/secrets/gw.copy"
 expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","secret":"gw.copy"}')" 422 "a secret holding the gateway's admin token"
-expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","secret":"mcp.token"}')" 200 "adding the server"
+expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","secret":"mcp-stub.token"}')" 200 "adding the server"
 is server.tools '[]' "a new server has no allowed tools"
 audit_has '"action":"mcp_server_added"'
 
@@ -788,14 +788,14 @@ const names = mcpToolsToRegister({ dataDir: process.env.DATA }).map((entry) => e
 if (names !== "mcp_stub_a_b,mcp_stub_big,mcp_stub_breakout,mcp_stub_hang,mcp_stub_never") { console.error("FAIL after removing echo the tools are " + names); process.exit(1); }'
 
 # A redirect is an error: the token only reaches the address that was configured.
-expect "$(post /admin/mcp/servers/redir '{"url":"'"${STUB}"'/redir","secret":"mcp.token"}')" 200 "adding a server whose address redirects"
+expect "$(post /admin/mcp/servers/redir '{"url":"'"${STUB}"'/redir","secret":"mcp-stub.token"}')" 200 "adding a server whose address redirects"
 : >"${STUB_LOG}"
 expect "$(post /admin/mcp/servers/redir/discover '{}')" 424 "discovering through a redirect"
 [[ "$(grep -c '"url":"/mcp"' "${STUB_LOG}" || true)" == "0" ]] || { echo "FAIL the client followed a redirect: $(cat "${STUB_LOG}")" >&2; exit 1; }
 expect "$(del /admin/mcp/servers/redir)" 200 "removing that server"
 
 # At most 30 tools a server: the 31st is refused.
-expect "$(post /admin/mcp/servers/many '{"url":"'"${STUB}"'/many","secret":"mcp.token"}')" 200 "adding a server with 31 tools"
+expect "$(post /admin/mcp/servers/many '{"url":"'"${STUB}"'/many","secret":"mcp-stub.token"}')" 200 "adding a server with 31 tools"
 expect "$(post /admin/mcp/servers/many/discover '{}')" 200 "listing 31 tools"
 cp "${BODY}" "${TEMP_RUNTIME}/many.json"
 for i in $(seq 0 30); do
@@ -806,15 +806,15 @@ done
 expect "$(del /admin/mcp/servers/many)" 200 "removing that server"
 
 # A new address is a different server: what was allowed doesn't follow it.
-expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","secret":"mcp.token"}')" 200 "saving the same address again"
+expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/mcp","secret":"mcp-stub.token"}')" 200 "saving the same address again"
 [[ "$(field server.tools | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).length))')" == "5" ]] || { echo "FAIL saving the same address should keep the allowed tools" >&2; exit 1; }
-expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/other","secret":"mcp.token"}')" 200 "changing the address"
+expect "$(post /admin/mcp/servers/stub '{"url":"'"${STUB}"'/other","secret":"mcp-stub.token"}')" 200 "changing the address"
 is server.tools '[]' "a changed address drops the allowed tools"
 
 # No token value anywhere the Console or the audit can show it.
 expect "$(get /admin/mcp)" 200 "the MCP list"
 grep -q "${SERVER_TOKEN}" "${BODY}" && { echo "FAIL GET /admin/mcp showed the token" >&2; exit 1; }
-grep -Eq '"secret": ?"mcp.token"' "${BODY}" || { echo "FAIL GET /admin/mcp should name the stored secret" >&2; exit 1; }
+grep -Eq '"secret": ?"mcp-stub.token"' "${BODY}" || { echo "FAIL GET /admin/mcp should name the stored secret" >&2; exit 1; }
 grep -q "${SERVER_TOKEN}" "${DATA}/admin/audit.jsonl" && { echo "FAIL the audit log holds the token" >&2; exit 1; }
 [[ "$(node -e 'console.log((require("fs").statSync(process.argv[1]).mode & 0o777).toString(8))' "${DATA}/mcp/servers.json")" == "600" ]] || { echo "FAIL servers.json is not 0600" >&2; exit 1; }
 

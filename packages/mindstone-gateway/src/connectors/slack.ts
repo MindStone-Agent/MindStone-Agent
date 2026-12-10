@@ -10,6 +10,7 @@ import {
   type MindStoneConnector,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
+import { connectorEndpoint } from "./endpoints.js";
 
 /**
  * Slack connector MVP (issue #18) on the shared connector framework.
@@ -30,7 +31,6 @@ import {
  * are never processed (which also satisfies "no broad workspace access").
  */
 
-const DEFAULT_API_BASE = "https://slack.com/api";
 const DEFAULT_RECONNECT_MS = 3000;
 
 type SlackEvent = {
@@ -46,7 +46,8 @@ type SlackEvent = {
 };
 
 function apiBase(ctx: ConnectorContext): string {
-  const configured = typeof ctx.channelConfig.apiBaseUrl === "string" && ctx.channelConfig.apiBaseUrl.trim() ? ctx.channelConfig.apiBaseUrl.trim() : DEFAULT_API_BASE;
+  // The bot token goes to this URL, so it may only be the service's own (connectors/endpoints.ts).
+  const configured = connectorEndpoint("slack", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "Slack");
   return configured.replace(/\/+$/, "");
 }
 

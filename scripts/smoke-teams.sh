@@ -51,6 +51,8 @@ export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export MINDSTONE_AGENT_GATEWAY_TOKEN="teams-smoke-gateway-${RAND}"
 export STUB_TEAMS_PORT="${STUB_PORT}"
+# The local stub may stand in for Microsoft only with this flag in the gateway's own environment (#415 review).
+export MINDSTONE_TEAMS_ALLOW_STUB=1
 export TEAMS_SMOKE_APP_ID="11111111-2222-3333-4444-555555555555"
 export TEAMS_SMOKE_APP_PASSWORD="teams-smoke-secret-${RAND}"
 export TEAMS_SMOKE_TENANT_ID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -125,13 +127,24 @@ assert.equal(teamsActivityToInbound({ ...base, from: { id: "29:x" }, text: "hi",
 assert.equal(teamsActivityToInbound({ ...base, text: "hi", conversation: { id: "a:dm1", conversationType: "weird" } })!.chatType, undefined, "unknown conversation type stays unknown");
 assert.equal(teamsActivityToInbound({ ...base, from: { id: "29:u", aadObjectId: "0F0F-ABC" }, text: "hi", conversation: { id: "a:dm1" } })!.senderId, "0f0f-abc", "object ids are lower-cased");
 
-// Config URLs that would carry the secret or the bot token must be https (http only to loopback).
-process.env.UNIT_TEAMS_APP_ID = "app-1";
+// Config URLs that would carry the secret or the bot token: the tenant's Entra token endpoint, https elsewhere
+// (a loopback stub only with the stub flag).
+process.env.UNIT_TEAMS_APP_ID = "22222222-3333-4444-5555-666666666666";
 process.env.UNIT_TEAMS_TENANT = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const unitSection = { appIdEnv: "UNIT_TEAMS_APP_ID", tenantIdEnv: "UNIT_TEAMS_TENANT" };
 const send = (extra: Record<string, unknown>) =>
   TEAMS_CONNECTOR.sendOutbound({ config: {}, channelConfig: { ...unitSection, ...extra }, credential: "unit-secret" } as never, { text: "x", chatId: "a:none" });
-await assert.rejects(send({ tokenUrl: "http://login.example/token" }), /tokenUrl must be https/);
+await assert.rejects(send({ tokenUrl: "http://login.example/token" }), /tokenUrl must be the tenant's Microsoft Entra token endpoint/);
+await assert.rejects(send({ tokenUrl: "https://other.example/t" }), /tokenUrl must be the tenant's Microsoft Entra token endpoint/);
+// The app id is a GUID even from a ref: a file or variable can't carry anything else out as client_id.
+process.env.UNIT_TEAMS_NOT_A_GUID = "some-other-value-0123456789";
+await assert.rejects(send({ appIdEnv: "UNIT_TEAMS_NOT_A_GUID" }), /app id must be the app \(client\) GUID/);
+// Without the stub flag, no loopback stand-in for Microsoft.
+delete process.env.MINDSTONE_TEAMS_ALLOW_STUB;
+await assert.rejects(send({ tokenUrl: "http://127.0.0.1:1/t" }), /tokenUrl must be the tenant's Microsoft Entra token endpoint/);
+await assert.rejects(send({ openIdMetadataUrl: "http://127.0.0.1:1/meta" }), /openIdMetadataUrl may only be/);
+await assert.rejects(send({ allowedServiceUrls: ["http://127.0.0.1:1/teams/"] }), /not an https URL/);
+process.env.MINDSTONE_TEAMS_ALLOW_STUB = "1";
 await assert.rejects(send({ openIdMetadataUrl: "http://login.example/meta" }), /openIdMetadataUrl may only be/);
 await assert.rejects(send({ allowedServiceUrls: ["http://smba.example/"] }), /not an https URL/);
 await assert.rejects(send({ allowedServiceUrls: [] }), /non-empty list/);
