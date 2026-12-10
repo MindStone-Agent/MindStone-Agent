@@ -36,7 +36,8 @@ Adding a built-in persona is adding a folder there; its skills.json may list onl
 owner's turns carry their catalog lines too (about 400 characters each), as does any persona without a skills.json
 (no list means every skill). With skills on demand, the gateway's default, that's one line per skill; `mindstone chat`
 and routes without skills on demand (mock, and an install still on the placeholder route) put each skill's full text
-in the prompt, and past the 24,000-character budget some are listed by name only: on a fresh install that's `qa`, and
+in the prompt, and past the 24,000-character budget some are listed by name only: on a fresh install that's
+`findings-writeup`, `market-research`, `meeting-notes`, `policy-gap-review`, `proposal-writer` and `qa`, and
 `mindstone doctor` and the Skills page say so. An admin can uninstall any of them, and it stays uninstalled.
 
 | Persona | Id | Skills |
@@ -53,9 +54,10 @@ proposals and scopes of work with marked blanks instead of invented figures, sal
 **Personal Assistant:** says exactly what works today. Email works through the Gmail connector: new mail reaches the
 agent as it arrives, and every reply waits for approval; the agent can't search the mailbox or email someone new.
 Calendar works through the Google Calendar connector: the agent proposes an event and it's applied when the owner
-approves it; it can't read the calendar in a chat. Both connectors are set up on the gateway host for now
-([EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md), [CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md)), not in the Console; a
-Console card for them is coming, and so are Microsoft 365 mail and calendar. Both are smoke-tested against stub
+approves it; it can't read the calendar in a chat. Both connectors are set up on the gateway host for now, not in
+the Console: the steps are in [LIVE_UAT_RUNBOOK.md](LIVE_UAT_RUNBOOK.md) (its email and calendar parts), and the
+settings in [EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md) and [CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md). A Console
+card for them is coming, and so are Microsoft 365 mail and calendar. Both are smoke-tested against stub
 servers, not yet validated against live Gmail and Google Calendar. Meeting notes come from a transcript or notes the
 owner gives: nothing joins or records a meeting (the Teams connector is a design, not live). There are no timed
 reminders until scheduled tasks ship. It also builds .pptx decks with the deck service.
