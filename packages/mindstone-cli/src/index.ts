@@ -5,9 +5,8 @@ import { homedir, hostname } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import { makeTerminalPrompter } from "./terminal-prompter.js";
-import { piLoginInteraction, type PiLoginInteraction } from "./pi-login.js";
+import { piLoginInteraction, providerLoginRuntime } from "./pi-login.js";
 import { createInterface } from "node:readline/promises";
-import { pathToFileURL } from "node:url";
 import {
   classificationPiResourceOverrides,
   classificationPolicyFor,
@@ -179,18 +178,6 @@ async function discoverPiModels(): Promise<{ models: MindStoneModelInfo[]; provi
 }
 
 
-type PiModelRuntimeModule = {
-  ModelRuntime: {
-    create(options: { authPath: string; modelsPath: string | null; allowModelNetwork?: boolean }): Promise<{
-      login(providerId: string, type: "oauth" | "api_key", interaction: PiLoginInteraction): Promise<unknown>;
-    }>;
-  };
-};
-
-async function importFromProject<T>(projectRoot: string, relativePath: string): Promise<T> {
-  return import(pathToFileURL(join(projectRoot, relativePath)).href) as Promise<T>;
-}
-
 function openAuthUrl(url: string): boolean {
   if (!url) return false;
   try {
@@ -213,12 +200,8 @@ async function runProviderOAuthLogin(prompter: MindStonePrompter, providerId: st
   const authPath = join(paths.piAgentDir, "auth.json");
   mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
 
-  const { ModelRuntime } = await importFromProject<PiModelRuntimeModule>(
-    paths.root,
-    "vendor/pi/packages/coding-agent/dist/core/model-runtime.js",
-  );
-  const modelsPath = join(paths.piAgentDir, "models.json");
-  const runtime = await ModelRuntime.create({ authPath, modelsPath: existsSync(modelsPath) ? modelsPath : null, allowModelNetwork: false });
+  // Under the gateway's provider key source policy (GHSA-95v5-rhf2-g45c), like every other Pi runtime.
+  const runtime = await providerLoginRuntime(paths.root, paths.piAgentDir);
 
   await prompter.note(
     [

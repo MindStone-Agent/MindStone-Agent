@@ -66,8 +66,11 @@ proposed; the constraint is enforced at apply.
 
 Same three-REF Google OAuth shape as Gmail (`tokenEnv` = refresh token,
 `clientIdEnv`, `clientSecretEnv`; one Google Cloud project can serve both
-connectors, with Calendar scope added at consent time). `apiBaseUrl` /
-`tokenUrl` are config-swappable so the smoke drives the exact live path
+connectors, with Calendar scope added at consent time). `apiBaseUrl` may only
+be `https://www.googleapis.com` and `tokenUrl` only
+`https://oauth2.googleapis.com/token` (the defaults); a local stub stands in
+only when the gateway's environment sets `MINDSTONE_CONNECTOR_ALLOW_STUB=1`, so
+the smoke drives the exact live path
 against `scripts/stub-gcal-server.mjs`. Calls: events list
 (timeMin/timeMax/singleEvents/orderBy), insert, patch — on
 `channels.calendar.calendarId` (default `primary`).

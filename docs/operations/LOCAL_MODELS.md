@@ -18,6 +18,14 @@ mode 0600) and routes through the normal `pi-session` path — there is no separ
 `models.json` or an entry in the isolated `auth.json`; keyless local servers get a
 placeholder key (for example `ollama`), which local servers ignore.
 
+### Provider key and header values
+
+The gateway refuses certain provider key and header values in `models.json` and `auth.json` as key
+sources, unless the host operator starts it with `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1` (see
+[ISOLATION.md](ISOLATION.md#provider-key-sources-mindstone_allow_provider_key_sources)). A provider with a
+refused value is not usable: turns and provider Tests on it fail with an error naming the provider and
+the field, and the doctor lists it.
+
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
 During onboarding choose **"Use a local model (Ollama / LM Studio / OpenAI-compatible)"**,
@@ -147,6 +155,10 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   `env: OLLAMA_API_KEY`, or `none`). Key material is never printed.
 - A malformed `models.json` is reported as a warning and is never overwritten by setup
   flows.
+- A provider key or header value the gateway refuses (see above) is a failed doctor check
+  (`provider.keySource.<provider>`) naming the provider, the field and the file, never the value.
+  The Console's doctor flags every one; `mindstone doctor` flags those it can check from the terminal.
+  With `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1` the doctor shows a warning that the flag is on instead.
 
 ## Smoke coverage
 
@@ -155,6 +167,7 @@ npm run smoke:config-pi-models     # models.json merge/permissions/sanitization 
 npm run smoke:onboard-model-setup  # onboarding lanes incl. local lane against a live stub endpoint
 npm run smoke:local-route          # fresh runtime -> wizard-equivalent registration -> real chat turn
                                    # through pi-session against a local OpenAI-compatible endpoint
+npm run smoke:provider-key-sources # refused key and header values, the flag, the doctor lines
 ```
 
 ## Decision models (tev1, nimble)

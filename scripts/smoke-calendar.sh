@@ -38,6 +38,8 @@ cleanup() {
 trap cleanup EXIT
 
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+# The local stub may stand in for the service only with this flag in the gateway's own environment.
+export MINDSTONE_CONNECTOR_ALLOW_STUB=1
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export STUB_GCAL_PORT="${STUB_PORT}"
 export CAL_SMOKE_REFRESH_TOKEN="stub-gcal-refresh-token"

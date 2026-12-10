@@ -32,6 +32,8 @@ import {
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
 import { memoryToolsForTurn } from "./memory-tools.js";
 import { kbSearchToolsForTurn } from "./kb-search-tool.js";
@@ -51,7 +53,7 @@ import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewi
 import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
 import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
-import { cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
+import { auditFinishedUpdate, cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
@@ -62,6 +64,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
+import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -108,6 +111,7 @@ import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
 export { PiMindStoneProvider } from "./pi-provider.js";
+export { installProviderKeySourcePolicy, providerKeySourceHookProblem } from "./provider-key-sources.js";
 export { probeLearningDecisionModel } from "./memory-learning.js";
 export {
   buildMindStonePiExtensionFactories,
@@ -163,6 +167,8 @@ export { PiSessionAgentRunner } from "./pi-session-runner.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
+export { CONNECTOR_ENDPOINTS, CONNECTOR_STUB_ENV, CONSOLE_TOKEN_FILES, connectorEndpointProblem, connectorWriteProblems } from "./connectors/endpoints.js";
+import { connectorWriteProblems } from "./connectors/endpoints.js";
 export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegram.js";
 export { SLACK_CONNECTOR, slackEventToInbound } from "./connectors/slack.js";
 export { DISCORD_CONNECTOR, DISCORD_LEAST_PRIVILEGE_INTENTS, discordMessageToInbound } from "./connectors/discord.js";
@@ -210,9 +216,18 @@ export {
   TEAMS_MESSAGES_PATH,
   isAllowedTeamsServiceUrl,
   teamsActivityToInbound,
+  teamsChannelConfigIssues,
+  teamsChannelConfigProblems,
+  teamsHostOnlyChanges,
+  teamsTokenUrlProblem,
+  isDocumentedTeamsServiceUrl,
+  TEAMS_SERVICE_URL_HOSTS,
+  ENTRA_TOKEN_HOSTS,
+  TEAMS_STUB_ENV,
   verifyBotFrameworkJwt,
   type TeamsActivity,
 } from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -2611,6 +2626,8 @@ function pendingIdentityFormation(config: MindStoneConfig | undefined, configPat
   // Read the file where the scaffold writer puts it (the default path when
   // identityPath is unset), not through the identity loader, which needs both
   // files configured.
+  // The default file is built from the agent's id: only one folder name is read that way (GHSA-95v5-rhf2-g45c).
+  if (!config.agents[agentId]?.identityPath && !isConfigId(agentId)) return undefined;
   const identityPath = config.agents[agentId]?.identityPath ?? `agents/${agentId}/IDENTITY.md`;
   const resolvedIdentity = isAbsolute(identityPath) ? identityPath : resolvePath(dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json")), identityPath);
   let identity: string | undefined;
@@ -4244,7 +4261,7 @@ async function handlePriceTableRequest(
     const next = { ...current, usage: nextUsage } as MindStoneConfig;
     let issues: string[];
     try {
-      issues = validateMindStoneConfig(next);
+      issues = validateMindStoneConfig(next, { before: current });
     } catch {
       issues = ["the new config has a value of the wrong type"];
     }
@@ -4339,7 +4356,7 @@ async function handleShellToolsRequest(
     const next = applyShellToolsMode(current, mode);
     let issues: string[];
     try {
-      issues = validateMindStoneConfig(next);
+      issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks turning tools off
     } catch {
       issues = ["the new config has a value of the wrong type"];
     }
@@ -4454,7 +4471,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
   }
   if (req.method === "GET" && url.pathname === "/admin/updates") {
     // Release checks (#322): this install's version and the newest release the last check saw.
-    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    const updater = readUpdaterView(paths.dataDir);
+    auditFinishedUpdateRun(paths.dataDir, updater.status);
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/status") {
@@ -4774,7 +4793,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}) });
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
+    const credentialConfigPath = resolveConfigPath(process.env, paths);
+    const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
+    const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -6571,7 +6594,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
-      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && holdsGatewayCredential(envValue.trim(), loaded.config, configPath))) {
+      // Compared as the provider key source policy compares it, so the gateway never writes a value it would refuse.
+      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && carriesGatewayCredential(envValue, loaded.config, configPath))) {
         refuseHostCredential();
         return;
       }
@@ -6689,7 +6713,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           identity: { mode: "defer", selectedAt: now, ...config.onboarding?.identity },
         },
       };
-      const issues = validateMindStoneConfig(next);
+      const issues = validateMindStoneConfig(next, { before: config });
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { reason: "invalid" });
         return;
@@ -6952,6 +6976,73 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/admin/connectors/teams/test") {
+    // The Teams connector's own check (#405): a real client-credentials token request to the tenant's Entra
+    // token endpoint with the saved app id and client secret (the connector's probe). It sends the stored
+    // secret to that endpoint, so it needs the advanced-settings permission, like saving the settings. The
+    // answer and the audit carry ok and the connector's fixed detail (an HTTP status and OAuth error code at
+    // most), redacted with the secret and the token; never the secret.
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    if (Object.keys(body).length > 0) {
+      refuse(400, { error: "the body must be empty ({})" }, { reason: "invalid", target: "teams_test" });
+      return;
+    }
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });
+      return;
+    }
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const channelConfig = ((loaded.config?.channels ?? {}) as Record<string, unknown>).teams;
+    if (!channelConfig || typeof channelConfig !== "object" || Array.isArray(channelConfig)) {
+      refuse(409, { error: "Microsoft Teams isn't configured yet: save its settings first" }, { reason: "not_configured", target: "teams_test" });
+      return;
+    }
+    const teamsConfig = channelConfig as Record<string, unknown>;
+    // The client secret's reference may not name a gateway credential or another connector's token (#415 review).
+    const credentialProblem = connectorCredentialProblem("teams", teamsConfig, loaded.config, configPath, paths);
+    if (credentialProblem) {
+      refuse(422, { error: `the Teams client secret reference names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret` }, { reason: "credential_refused", target: "teams_test" });
+      return;
+    }
+    // At most TEAMS_TEST_LIMIT tests a minute: repeated invalid_client answers can get the app throttled by Entra.
+    const now = Date.now();
+    while (teamsTestTimes.length > 0 && now - teamsTestTimes[0]! > TEAMS_TEST_WINDOW_MS) teamsTestTimes.shift();
+    if (teamsTestTimes.length >= TEAMS_TEST_LIMIT) {
+      refuse(429, { error: `Teams was tested ${teamsTestTimes.length} times in the last minute; wait a minute and test again` }, { reason: "rate_limited", target: "teams_test" });
+      return;
+    }
+    teamsTestTimes.push(now);
+    const secrets = new Set<string>();
+    const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
+    const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+    if (resolved?.present) secrets.add(resolved.value);
+    const ctx: ConnectorContext = {
+      config: loaded.config,
+      channelConfig: teamsConfig,
+      credential: resolved?.present ? resolved.value : undefined,
+      registerSecret: (value) => {
+        if (value) secrets.add(value);
+      },
+    };
+    let result: { ok: boolean; detail?: string };
+    try {
+      result = await TEAMS_CONNECTOR_IMPL.probe!(ctx);
+    } catch (error) {
+      result = { ok: false, detail: error instanceof Error ? error.message : String(error) };
+    }
+    let detail = result.detail ?? "";
+    for (const secret of [...secrets].flatMap(credentialForms).sort((a, b) => b.length - a.length)) detail = detail.split(secret).join("***");
+    detail = maskInlineSecrets(detail).slice(0, 500);
+    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true, tokenHost: teamsTokenHost(teamsConfig) });
+    sendJson(res, 200, { ok: true, test: { ok: result.ok === true, detail } });
+    return;
+  }
+
   const sectionMatch = /^\/admin\/config\/([A-Za-z]+)$/.exec(url.pathname);
   if (req.method === "PATCH" && sectionMatch) {
     const section = sectionMatch[1]!;
@@ -7009,12 +7100,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const next = { ...current, [section]: merged } as MindStoneConfig;
       // Gateway auth and the admin credential are set on the gateway host,
       // never from the Console, even with the permission: a change there can
-      // open the gateway or lock everyone out (#38 review).
-      const hostOnly = changed.filter((path) => /^gateway\.(auth|admin)(\.|$)/.test(path));
+      // open the gateway or lock everyone out (#38 review). So is every setting whose value is a file or
+      // folder on the gateway host (hostOnlyConfigChange). A value sent back unchanged isn't a change.
+      const hostOnly = changed.filter((path) => hostOnlyConfigChange(path, current, next));
       const nextAuth = resolveGatewayAuthRequirement({ config: next.gateway?.auth, configPath });
       if (hostOnly.length > 0 || !nextAuth.enabled || nextAuth.mode === "misconfigured") {
         refuse(422, {
-          error: "gateway auth and the admin credential can only be changed on the gateway host",
+          error: "this setting can only be changed on the gateway host",
           errors: hostOnly.map((path) => ({ path, error: "set on the gateway host" })),
         }, { section, reason: "host_only", paths: hostOnly });
         return;
@@ -7052,13 +7144,70 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       let issues: string[];
       try {
-        issues = validateMindStoneConfig(next);
+        issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks an unrelated save
       } catch {
         issues = ["the new config has a value of the wrong type"];
       }
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
+      }
+      // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
+      // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
+      // - Where the client secret and the ids are read from and whose signing keys are trusted are set on the
+      //   gateway host, on or off (#415 review); a new tokenUrl that isn't the tenant's Entra endpoint is refused
+      //   on or off too.
+      // - Other problems are refused while the connector would be on, but only in the fields this write changes
+      //   (or all of them when it turns Teams on), so an unrelated stored problem doesn't block narrowing
+      //   allowedSenders; the rest are warnings. A broken section can always be turned off.
+      let teamsWarnings: string[] = [];
+      if (section === "channels" && changed.some((path) => path === "channels.teams" || path.startsWith("channels.teams."))) {
+        const before = (current.channels as Record<string, unknown> | undefined)?.teams;
+        const teamsSection = (merged as Record<string, unknown> | undefined)?.teams;
+        const hostOnly = teamsHostOnlyChanges(before, teamsSection);
+        if (hostOnly.length > 0) {
+          refuse(422, {
+            error: "where the Teams client secret and ids are read from and whose signing keys are trusted are set on the gateway host",
+            errors: hostOnly.map((field) => ({ path: `channels.teams.${field}`, error: field === "tokenFile" ? "set on the gateway host (from the Console, only secrets/teams-app.secret)" : "set on the gateway host" })),
+          }, { section, reason: "host_only", paths: hostOnly.map((field) => `channels.teams.${field}`) });
+          return;
+        }
+        const problems = teamsChannelConfigProblems(teamsSection);
+        const teamsOn = teamsSectionOn(teamsSection);
+        const wasOn = teamsSectionOn(before);
+        const was = before && typeof before === "object" && !Array.isArray(before) ? (before as Record<string, unknown>) : undefined;
+        const now = teamsSection && typeof teamsSection === "object" && !Array.isArray(teamsSection) ? (teamsSection as Record<string, unknown>) : {};
+        // A field and the settings that can supply it count as one (removing appIdEnv changes "appId").
+        const fieldChanged = (field: string) => !was || field === "" || (Object.hasOwn(TEAMS_FIELD_GROUPS, field) ? TEAMS_FIELD_GROUPS[field]! : [field]).some((key) => JSON.stringify(was[key]) !== JSON.stringify(now[key]));
+        // tokenUrl is refused on or off, but only when this write changes it: a stored one is refused at Test and startup.
+        // The on-or-off rule for tokenUrl stays "this write changes tokenUrl itself"; while Teams is on, a tenant change
+        // that makes it wrong counts too (its field group).
+        const tokenUrlChanged = !was || JSON.stringify(was.tokenUrl) !== JSON.stringify(now.tokenUrl);
+        const refused = problems.filter((problem) => !problem.warning && ((problem.field === "tokenUrl" && tokenUrlChanged) || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
+        if (refused.length > 0) {
+          refuse(422, { error: "the Microsoft Teams settings don't validate", errors: refused.map((problem) => ({ path: `channels.teams${problem.field ? `.${problem.field}` : ""}`, error: problem.error })) }, { section, reason: "teams_invalid" });
+          return;
+        }
+        teamsWarnings = problems.map((problem) => problem.warning ? problem.error : `not valid (${teamsOn ? "not changed by this save" : "Teams is off, so it isn't used"}): ${problem.error}`);
+      }
+      // An id already in the host's config that isn't one folder name doesn't block this save (configIdIssues counts
+      // only what the write sets or changes), but the admin hears about it (GHSA-95v5-rhf2-g45c).
+      const storedIdNote = configIdIssues(next).length > 0 ? [STORED_ID_NOTE] : [];
+      // A connector's service URLs and credential settings are set on the gateway host (GHSA-95v5-rhf2-g45c): an admin
+      // write may only remove one, or point a token file at the one the Console stores for that connector; a value
+      // equal to the stored one is no change, so a whole section sent back saves. Refused with or without the
+      // advanced-settings permission, for every connector.
+      if (section === "channels") {
+        const channelsBefore = (current.channels ?? {}) as Record<string, unknown>;
+        const channelsAfter = (merged ?? {}) as Record<string, unknown>;
+        const connectorProblems = Object.keys(channelsAfter).flatMap((id) => connectorWriteProblems(id, channelsBefore[id], channelsAfter[id]));
+        if (connectorProblems.length > 0) {
+          refuse(422, {
+            error: "a connector's service URLs and credential settings are set on the gateway host",
+            errors: connectorProblems,
+          }, { section, reason: "host_only", paths: connectorProblems.map((problem) => problem.path) });
+          return;
+        }
       }
       const advanced = changed.filter((path) => isAdvancedChange(path, next, current));
       if (advanced.length > 0 && !readAdminPermissions(paths.dataDir).advancedSettings) {
@@ -7075,7 +7224,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(classificationWarnings.length ? { warnings: classificationWarnings } : {}) });
+      // A patch is one section, so classification's and Teams' warnings never meet; an id note can join either.
+      const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(warnings.length ? { warnings } : {}) });
     });
     return;
   }
@@ -7201,6 +7352,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // covers (#78 review). So the file is created exclusively, and if a
         // protected file that was missing now exists, this name reached it:
         // it's removed and refused, whatever the folding or link chain.
+        // A new file takes only an allowed name (secretNameAllowed): checked after the guards above, so their own
+        // refusals still answer first. A file already stored under another name can still be read, and replaced
+        // under the rules above.
+        if (!secretNameAllowed(name)) {
+          refuse(422, { error: "secret names end in .secret (lower-case letters, digits and dashes before it), or are a name the Console's cards use" }, { reason: "name_not_allowed", secret: name });
+          return;
+        }
         const missing = [...hostCredentials, ...connectorFiles.read].filter((file) => !existsSync(file));
         if (!createFileExclusive(target, value, 0o600)) {
           sendJson(res, 409, { ok: false, error: "a secret with this name was created meanwhile; try again" });
@@ -7242,6 +7400,85 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+/** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
+const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a file path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
+
+/**
+ * Config settings that are set on the gateway host only, refused in admin writes with or without the advanced-settings
+ * permission (a value sent back unchanged isn't a change). GHSA-95v5-rhf2-g45c.
+ * - Gateway auth and the admin credential.
+ * - Every setting whose value is a file or folder on the gateway host. The ones the gateway, the agent runtime and the
+ *   loaders read today are listed (HOST_ONLY_CONFIG_PATH), refused whatever the value, a switch or an object included.
+ *   Any other setting named as a file or folder (PATH_SETTING_NAME) whose value is text, a list or an object is
+ *   host-only too, so one added later is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
+ */
+const HOST_ONLY_CONFIG_PATH = new RegExp([
+  /^gateway\.(auth|admin)(\.|$)/,
+  /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
+  /^routing\.mock\.captureFile(\.|$)/,
+  /^workspace\.root(\.|$)/,
+  /^agents\..+\.(identityPath|userPath)(\.|$)/,
+  /^memory\.files\.(memoryDir|journalsDir|logPath|indexPath)(\.|$)/,
+  /^(personas|workflows|skills|knowledgebases|packs)\.dir(\.|$)/,
+  /^channels\.loopback\.spoolDir(\.|$)/,
+].map((pattern) => pattern.source).join("|"));
+
+/** A setting named as a file or folder: dir, root, path, file, or a name ending in Dir, Root, Path, File, Directory or Folder (plural too). */
+const PATH_SETTING_NAME = /^(dirs?|roots?|paths?|files?|director(y|ies)|folders?)$|[a-z0-9](Dirs?|Roots?|Paths?|Files?|Director(y|ies)|Folders?)$/;
+
+/** Sections whose next key is a name someone chose (an agent's id, a connector's id), not a setting. */
+const NAMED_ENTRY_SECTIONS = new Set(["agents", "channels"]);
+
+/** Settings named like a folder that hold other settings, not a location: `memory.files` (the file memory's switches and paths). */
+const SETTING_GROUPS_NAMED_LIKE_PATHS = new Set(["memory.files"]);
+
+/**
+ * The file settings an admin write may change, each with why it is safe. Nothing else named as a file or folder is.
+ * - A connector's credential file (`channels.<id>.<name>File`): the connector check refuses every value but the stored
+ *   secret the Console's card writes for it (CONSOLE_TOKEN_FILES), each a name on the secrets route's allow-list.
+ * - The Brave key (`tools.web.search.tokenFile`): validated as `secrets/<name>` (webToolsConfigIssues), and read at each
+ *   call through readProviderSecret's guards, so never a gateway credential or a connector's token.
+ */
+const ADMIN_PATH_SETTINGS: readonly RegExp[] = [/^channels\.[^.]+\.[A-Za-z]*File$/, /^tools\.web\.search\.tokenFile$/];
+
+/** The value at a dotted path (a path from changedPaths), or undefined. */
+function configValueAt(root: unknown, path: string): unknown {
+  let value = root;
+  for (const key of path.split(".")) {
+    if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, key)) return undefined;
+    value = (value as Record<string, unknown>)[key];
+  }
+  return value;
+}
+
+/**
+ * Whether an admin write may not make this change (a path from changedPaths, in the config before and after the write):
+ * - a listed host-only setting, or anything nested under one;
+ * - a setting named as a file or folder (the setting itself, or a setting it is nested under, so an object written in
+ *   place of text counts too) whose value is anything but a switch or a number, a removal included, unless
+ *   ADMIN_PATH_SETTINGS lists it. A name an admin chose for an entry (an agent's or a connector's id) is not a setting.
+ * Removing a whole agent or connector entry removes its host-set settings with it, and that is allowed: what is
+ * refused is changing or removing one of them on its own.
+ */
+function hostOnlyConfigChange(path: string, current: unknown, next: unknown): boolean {
+  const segments = path.split(".");
+  const named = NAMED_ENTRY_SECTIONS.has(segments[0]!);
+  if (named && segments.length > 2) {
+    const entry = segments.slice(0, 2).join(".");
+    if (configValueAt(current, entry) !== undefined && configValueAt(next, entry) === undefined) return false;
+  }
+  if (HOST_ONLY_CONFIG_PATH.test(path)) return true;
+  if (ADMIN_PATH_SETTINGS.some((pattern) => pattern.test(path))) return false;
+  const isSetting = (index: number) => index > 0 && !(named && index === 1);
+  // A setting it is nested under: always an object on one side, so a location written as an object.
+  for (let index = 1; index < segments.length - 1; index += 1) {
+    if (isSetting(index) && PATH_SETTING_NAME.test(segments[index]!) && !SETTING_GROUPS_NAMED_LIKE_PATHS.has(segments.slice(0, index + 1).join("."))) return true;
+  }
+  const leaf = segments.length - 1;
+  if (!isSetting(leaf) || !PATH_SETTING_NAME.test(segments[leaf]!)) return false;
+  const location = (value: unknown) => value !== undefined && typeof value !== "boolean" && typeof value !== "number";
+  return location(configValueAt(current, path)) || location(configValueAt(next, path));
+}
 
 /** Admin writes run one at a time, so each reads the config and permission it writes against. */
 let adminWriteChain: Promise<void> = Promise.resolve();
@@ -7369,50 +7606,6 @@ function pointsAtSameFile(a: string, b: string): boolean {
   return withLinkTarget(a).some((x) => withLinkTarget(b).some((y) => sameFile(x, y)));
 }
 
-/**
- * Names of the environment variables holding the gateway's own credentials,
- * the defaults included (gateway-auth.ts reads MINDSTONE_AGENT_GATEWAY_TOKEN
- * and _PASSWORD when none is configured).
- */
-function gatewayCredentialEnvNames(config: MindStoneConfig | undefined): string[] {
-  const gateway = config?.gateway as { auth?: { tokenEnv?: unknown; passwordEnv?: unknown }; admin?: { tokenEnv?: unknown } } | undefined;
-  return [gateway?.auth?.tokenEnv, gateway?.auth?.passwordEnv, gateway?.admin?.tokenEnv, "MINDSTONE_AGENT_GATEWAY_TOKEN", "MINDSTONE_AGENT_GATEWAY_PASSWORD"]
-    .filter((name): name is string => typeof name === "string" && name.trim() !== "")
-    .map((name) => name.trim());
-}
-
-/**
- * Whether a value is one of the gateway's own credentials: the credential in
- * use, or what any configured credential file holds (a file another setting
- * takes precedence over is still the gateway's).
- */
-function holdsGatewayCredential(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  if (isGatewayCredentialValue(value, config, configPath)) return true;
-  return hostCredentialFiles(config, configPath).some((file) => {
-    try {
-      const held = readFileSync(file, "utf-8").trim();
-      return held.length > 0 && held === value;
-    } catch {
-      return false;
-    }
-  });
-}
-
-/**
- * Whether a value is the service token or password as the gateway resolves
- * them, or the admin credential (by its digest). Catches a credential copied
- * into a secret or another variable.
- */
-function isGatewayCredentialValue(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  const candidate = value.trim();
-  if (!candidate) return false;
-  const auth = resolveGatewayAuthRequirement({ config: config?.gateway?.auth as Parameters<typeof resolveGatewayAuthRequirement>[0]["config"], configPath });
-  const resolved = auth as { token?: string; password?: string };
-  if ((resolved.token && resolved.token.trim() === candidate) || (resolved.password && resolved.password.trim() === candidate)) return true;
-  const adminDigest = resolveAdminDigest(config, configPath);
-  return Boolean(adminDigest && createHash("sha256").update(candidate).digest().equals(adminDigest));
-}
-
 /** Providers in the isolated models.json for the Console: URL credentials masked, and the key only named, never shown. */
 function registeredProviders(agentDir: string): {
   unreadable: boolean;
@@ -7474,6 +7667,61 @@ function mcpAdminView(registry: McpRegistry): { servers: Array<Record<string, un
 
 /** How long the Console's provider Test waits: inside the Console proxy's 15 s timeout. */
 const PROVIDER_TEST_MS = 12_000;
+
+/** Connectors that may share one OAuth credential (one Google Cloud project can serve both, CALENDAR_CONNECTOR.md). */
+const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["email", "calendar"])];
+
+/**
+ * Why a connector's credential settings are refused at startup, or undefined (GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
+ * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
+ * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
+ * never a value.
+ */
+function connectorCredentialProblem(
+  connectorId: string,
+  channelConfig: Record<string, unknown>,
+  config: MindStoneConfig | undefined,
+  configPath: string,
+  paths: MindStoneRuntimePaths,
+): string | undefined {
+  const gatewayEnvs = gatewayCredentialEnvNames(config);
+  const hostFiles = hostCredentialFiles(config, configPath);
+  for (const [key, raw] of Object.entries(channelConfig)) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const value = raw.trim();
+    if (/Env$/.test(key)) {
+      if (gatewayEnvs.includes(value)) return "a gateway credential";
+      const held = process.env[value]?.trim();
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+    } else if (/File$/.test(key)) {
+      const file = resolveConnectorSecretPath(value, paths);
+      if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";
+      let held = "";
+      try {
+        if (lstatSync(file).isFile()) held = readFileSync(file, "utf-8").trim();
+      } catch {
+        // Missing: the connector reports it as unresolved.
+      }
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+    }
+  }
+  const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
+  const fileRef = typeof channelConfig.tokenFile === "string" ? channelConfig.tokenFile.trim() : "";
+  const file = fileRef ? resolveConnectorSecretPath(fileRef, paths) : undefined;
+  for (const [id, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+    if (id === connectorId || !section || typeof section !== "object" || Array.isArray(section)) continue;
+    if (SHARED_CREDENTIAL_GROUPS.some((group) => group.has(id) && group.has(connectorId))) continue;
+    const other = section as Record<string, unknown>;
+    if (env && typeof other.tokenEnv === "string" && other.tokenEnv.trim() === env) return "another connector's token";
+    if (file && connectorTokenFiles({ channels: { [id]: other } } as MindStoneConfig, configPath, paths).all.some((held) => pointsAtSameFile(held, file))) return "another connector's token";
+  }
+  return undefined;
+}
+
+/** When the Teams Test route ran, for its rate limit (#415 review). */
+const teamsTestTimes: number[] = [];
+const TEAMS_TEST_LIMIT = 5;
+const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
  * A stored secret for a model provider, with the guards every provider key
@@ -7580,14 +7828,6 @@ function parseProviderRegistration(
     baseUrl,
     ...(models ? { models } : {}),
   };
-}
-
-/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files). */
-function hostCredentialFiles(config: MindStoneConfig | undefined, configPath: string): string[] {
-  const gateway = config?.gateway as { auth?: { tokenFile?: unknown }; admin?: { tokenFile?: unknown } } | undefined;
-  return [gateway?.auth?.tokenFile, gateway?.admin?.tokenFile]
-    .filter((file): file is string => typeof file === "string" && file.trim() !== "")
-    .map((file) => (isAbsolute(file) ? resolvePath(file) : resolvePath(dirname(configPath), file)));
 }
 
 /** A JSON object body, or an error response (then undefined). */
@@ -8781,6 +9021,25 @@ async function seedDefaultPersonasAtStart(): Promise<void> {
 }
 
 /** Append-only audit of admin writes and refusals, with the deciding user id. Never holds secret values. */
+/** `update_finished` for a run the gateway hasn't audited yet (#453); a failure to audit never fails a read. */
+function auditFinishedUpdateRun(dataDir: string, status: Record<string, unknown> | null): void {
+  try {
+    auditFinishedUpdate(dataDir, status, (entry) =>
+      appendAdminAudit(dataDir, {
+        userId: entry.requestedBy ?? null,
+        action: "update_finished",
+        ...(entry.version ? { version: entry.version } : {}),
+        ...(entry.fromVersion ? { fromVersion: entry.fromVersion } : {}),
+        outcome: entry.outcome,
+        ...(entry.backup ? { backup: entry.backup } : {}),
+        ...(entry.error ? { error: entry.error.slice(0, 200) } : {}),
+      }),
+    );
+  } catch {
+    // The status or the key file couldn't be read or written: the next read tries again.
+  }
+}
+
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
   // Caller-chosen strings (user id, path) are capped so one entry stays small.
@@ -10360,6 +10619,15 @@ export async function startConfiguredConnectors(): Promise<void> {
     }
     try {
       const channelConfig = channels[connectorId] ?? {};
+      {
+        // Every connector, Microsoft Teams included.
+        const paths = runtimePathsFromEnv();
+        const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
+        if (problem) {
+          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused: a credential setting names ${problem}`, updatedAt: new Date().toISOString() });
+          continue;
+        }
+      }
       const ref = connectorCredentialRefFromChannelConfig(channelConfig);
       let credential: string | undefined;
       if (ref) {
@@ -10535,6 +10803,12 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   {
     const paths = runtimePathsFromEnv();
     guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a Pi base without the policy hook fails every model call; say why at start.
+    const routingMode = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.mode;
+    if (routingMode === "pi" || routingMode === "pi-session") {
+      const problem = await providerKeySourceHookProblem(paths.root);
+      if (problem) console.error(`[mindstone] ${problem}`);
+    }
   }
   // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
   // checked against the config as it is then; with classification on it has no ticket and is refused.
@@ -10586,8 +10860,19 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   activeEgressSync = egressSync;
   // Release checks (#322): read-only, off with updates.check false.
   const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
+  // An update's outcome is audited when it finishes (#453), whether or not anyone opens the Updates card:
+  // the updater's status is read once a minute. Only a stack with the status folder mounted has one.
+  const finishedUpdateTimer = process.env.MINDSTONE_UPDATE_STATUS_DIR
+    ? setInterval(() => {
+        const dataDir = runtimePathsFromEnv().dataDir;
+        auditFinishedUpdateRun(dataDir, readUpdaterView(dataDir).status);
+        // A test setting (the update-check smoke) shortens the wait; anything else is once a minute.
+      }, Math.max(500, Number(process.env.MINDSTONE_UPDATE_AUDIT_POLL_MS) || 60_000))
+    : undefined;
+  finishedUpdateTimer?.unref();
   server.on("close", () => {
     updateChecks.stop();
+    if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
   });

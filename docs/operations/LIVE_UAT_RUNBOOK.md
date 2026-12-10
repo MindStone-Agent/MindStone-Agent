@@ -231,7 +231,7 @@ good: say the word and the sprint's commits push.
 
   ```bash
   mkdir -p "<dataDir>/secrets"
-  (umask 077 && printf '%s\n' '<token>' > "<dataDir>/secrets/synapse.token")
+  (umask 077 && printf '%s\n' '<token>' > "<dataDir>/secrets/synapse.secret")
   ```
 
   ```jsonc
@@ -239,7 +239,7 @@ good: say the word and the sprint's commits push.
   {
     "enabled": true,
     "baseUrl": "https://synapse.example",      // required; no default; the FINAL https URL (redirects are refused)
-    "tokenFile": "secrets/synapse.token",       // required; relative = under the runtime data dir; mode 600 or stricter
+    "tokenFile": "secrets/synapse.secret",       // required; relative = under the runtime data dir; mode 600 or stricter
     "handle": "assistant",                      // required; the agent's own handle (mentions, own-post detection)
     "channels": ["general"],                    // required; the channel slugs to poll
     "mentionsOnly": true,                       // default true: only messages that @-mention the handle

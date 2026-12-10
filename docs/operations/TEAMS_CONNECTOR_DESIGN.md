@@ -324,11 +324,12 @@ What shipped, against the stages in §7:
    (`chatId`, text, reply id), so the reference (serviceUrl, tenant, bot id) lives in the cache
    above, keyed by conversation id, and `sendOutbound` looks it up and re-checks the tenant and the
    allowlist at send time. Still no token in either.
-7. **https only for the URLs that carry secrets, and the key source pinned.** `tokenUrl` and
-   `allowedServiceUrls` must be https; plain http is accepted only to a loopback address (the
-   local stub). `openIdMetadataUrl`, which decides which keys are trusted, is not a way to switch
-   validation off: it may only be `https://login.botframework.com/…` or a loopback address, and
-   anything else is refused at startup.
+7. **The URLs that carry secrets, and the key source, pinned.** `tokenUrl` may only be the tenant's
+   Microsoft Entra token endpoint (#415 review), and `allowedServiceUrls` must be https.
+   `openIdMetadataUrl`, which decides which keys are trusted, is not a way to switch validation off:
+   it may only be `https://login.botframework.com/…`, and anything else is refused at startup. A
+   loopback stand-in for any of them (the local stub) is accepted only when the gateway's environment
+   sets `MINDSTONE_TEAMS_ALLOW_STUB=1`.
 8. **Managed identity and scope stamping (tenant design W1) not in this change.** The
    `identity: "managed"` outbound path and the `tenantId`/`agentId` scope on connector turns
    (`MICROSOFT_TENANT_INTEGRATION_DESIGN.md` D2, D4) remain to do; this change is the #20 secret-ref

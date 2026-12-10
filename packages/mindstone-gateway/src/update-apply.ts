@@ -28,6 +28,14 @@ export type UpdaterView = {
   status: Record<string, unknown> | null;
   /** A request is waiting for the updater to pick it up. */
   pending: { version: string; requestedBy: string; at: string } | null;
+  /**
+   * What the installer left the host updater as (#453, MINDSTONE_UPDATER from the stack's .env): on, off (the
+   * Admin chose --without-updater), or unavailable (the machine can't run it), so the Updates card can tell
+   * them from "on but not checking in". Null on a stack the installer didn't make.
+   */
+  mode: "on" | "off" | "unavailable" | null;
+  /** Present, and false, only when the updater's heartbeat says this Linux user doesn't linger (#453). */
+  linger?: false;
 };
 
 export function updateRequestPath(dataDir: string): string {
@@ -57,7 +65,7 @@ function cleanStatus(raw: unknown): Record<string, unknown> | null {
   const state = text(source.state, 40);
   if (!state || !STATE_NAMES.has(state)) return null;
   const out: Record<string, unknown> = { state };
-  for (const key of ["version", "requestedBy", "startedAt", "finishedAt", "backup", "log", "error", "fromRef", "toRef", "fromConsoleRef", "toConsoleRef"]) {
+  for (const key of ["version", "fromVersion", "requestedBy", "startedAt", "finishedAt", "backup", "log", "error", "fromRef", "toRef", "fromConsoleRef", "toConsoleRef"]) {
     const value = text(source[key]);
     if (value !== undefined) out[key] = value;
   }
@@ -70,12 +78,63 @@ export function readUpdaterView(dataDir: string, now: () => number = Date.now): 
   const pending = pendingRaw && typeof pendingRaw.version === "string" && typeof pendingRaw.requestedBy === "string" && typeof pendingRaw.at === "string"
     ? { version: pendingRaw.version, requestedBy: pendingRaw.requestedBy, at: pendingRaw.at }
     : null;
-  if (!dir) return { installed: false, lastSeen: null, status: null, pending };
-  const heartbeat = readJsonFile(join(dir, "updater.json")) as { lastSeen?: unknown } | null;
+  const modeValue = process.env.MINDSTONE_UPDATER?.trim();
+  const mode = modeValue === "on" || modeValue === "off" || modeValue === "unavailable" ? modeValue : null;
+  if (!dir) return { installed: false, lastSeen: null, status: null, pending, mode };
+  const heartbeat = readJsonFile(join(dir, "updater.json")) as { lastSeen?: unknown; linger?: unknown } | null;
   const lastSeen = typeof heartbeat?.lastSeen === "string" ? heartbeat.lastSeen.slice(0, 40) : null;
   const seenAt = lastSeen ? Date.parse(lastSeen) : NaN;
-  const installed = Number.isFinite(seenAt) && now() - seenAt < UPDATER_FRESH_MS && seenAt <= now() + 60_000;
-  return { installed, lastSeen, status: cleanStatus(readJsonFile(join(dir, "status.json"))), pending };
+  // An updater turned off or unavailable isn't one, whatever its last heartbeat (#453): a heartbeat written
+  // before --without-updater stays fresh for a few minutes, and a request then would wait for nothing.
+  const installed = mode !== "off" && mode !== "unavailable" && Number.isFinite(seenAt) && now() - seenAt < UPDATER_FRESH_MS && seenAt <= now() + 60_000;
+  return {
+    installed,
+    lastSeen,
+    status: cleanStatus(readJsonFile(join(dir, "status.json"))),
+    pending,
+    mode,
+    // Only an explicit false: a macOS heartbeat has no such field, and its absence never means "doesn't linger".
+    ...(heartbeat?.linger === false ? { linger: false as const } : {}),
+  };
+}
+
+/** The states a run ends in: an update request's outcome. */
+const FINISHED_STATES = new Set(["succeeded", "rolled_back", "rollback_failed", "failed", "refused", "rejected"]);
+
+/**
+ * The audit of an update's outcome (#453): `update_finished`, once per run, when the gateway first sees the
+ * updater's finished status. The run is keyed by its version and finish time, kept in
+ * `<dataDir>/admin/update-finished.key`, so reading the status again never audits it twice. The fields are
+ * the updater's own, already cut short by cleanStatus. Returns whether it audited.
+ */
+export function auditFinishedUpdate(
+  dataDir: string,
+  status: Record<string, unknown> | null,
+  audit: (entry: { requestedBy?: string; version?: string; fromVersion?: string; outcome: string; backup?: string; error?: string }) => void,
+): boolean {
+  const state = typeof status?.state === "string" ? status.state : undefined;
+  if (!status || !state || !FINISHED_STATES.has(state) || typeof status.finishedAt !== "string") return false;
+  const key = `${String(status.version ?? "")}|${status.finishedAt}`;
+  const file = join(dataDir, "admin", "update-finished.key");
+  try {
+    if (readFileSync(file, "utf8").trim() === key) return false;
+  } catch {
+    // No run audited yet.
+  }
+  const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+  audit({
+    requestedBy: text(status.requestedBy),
+    version: text(status.version),
+    fromVersion: text(status.fromVersion),
+    outcome: state,
+    backup: text(status.backup),
+    error: text(status.error),
+  });
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(temporary, `${key}\n`, { mode: 0o600 });
+  renameSync(temporary, file);
+  return true;
 }
 
 export type ApplyDecision = { ok: true } | { ok: false; status: number; error: string; reason: string };
