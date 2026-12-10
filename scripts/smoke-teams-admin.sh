@@ -265,6 +265,12 @@ expect "$(call PATCH /admin/config/channels "${wider}")" 200 G3
 expect "$(call PATCH /admin/config/channels '{"teams":{"tenantId":"bbbbbbbb-cccc-dddd-eeee-ffffffffffff"}}')" 422 G3
 body_check 'b.errors.some((e) => e.path === "channels.teams.tokenUrl")' G3 "a tenant change that makes the stored tokenUrl wrong isn't refused naming tokenUrl"
 expect "$(call PATCH /admin/config/channels "${narrower}")" 200 G3
+# The on-or-off tokenUrl rule stays "this write changes tokenUrl itself": turning Teams off in the same write as a
+# tenant change saves, with tokenUrl as a warning (a broken section can always be turned off); putting the tenant
+# back while turning Teams on again saves.
+expect "$(call PATCH /admin/config/channels '{"teams":{"enabled":false,"tenantId":"bbbbbbbb-cccc-dddd-eeee-ffffffffffff"}}')" 200 G3
+body_check 'Array.isArray(b.warnings) && b.warnings.some((w) => /tokenUrl/.test(w))' G3 "a tenant change with Teams turned off isn't a tokenUrl warning"
+expect "$(call PATCH /admin/config/channels "$(node -e 'console.log(JSON.stringify({ teams: { enabled: true, tenantId: process.env.TENANT_ID } }))')")" 200 G3
 host_stub_urls
 
 # --- G4. The test route ---
