@@ -10,14 +10,17 @@
 # the gateway): a developer's own Ollama can't make a wrong address pass, and no request reaches a real model.
 # The provider's address, 192.168.255.254, belongs to no machine; the guard delivers requests for it to the
 # stub on loopback, so the gateway sees the registered address and the stub receives the request.
-# Binds gateway port base+90 and the stub on base+92; serialize per smoke protocol. No model, synthetic tokens.
+# The step with a provider named pull-not-found.local goes through the guard too, to the stopped stub's port,
+# so nothing is looked up on the network (an mDNS name would be). Last, the Test with an embedder address the
+# host set that carries a secret, in several forms: it appears in none of the answer, the audit entry and the log.
+# Binds gateway port base+125 and the stub on base+126 (offsets no other branch's smoke uses); serialize per smoke protocol. No model, synthetic tokens.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-memory-embed-native.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
-GATEWAY_PORT="$((SMOKE_PORT_BASE + 90))"
-STUB_PORT="$((SMOKE_PORT_BASE + 92))"
+GATEWAY_PORT="$((SMOKE_PORT_BASE + 125))"
+STUB_PORT="$((SMOKE_PORT_BASE + 126))"
 PROVIDER_HOST="192.168.255.254:${STUB_PORT}"
 PROVIDER_URL="http://${PROVIDER_HOST}/v1"
 cleanup() {
@@ -42,7 +45,7 @@ ADMIN_TOKEN="memory-embed-native-smoke-admin-token"
 NATIVE_ENV=(env -i HOME="${TEMP_RUNTIME}/home" PATH="${PATH}" LANG=en_US.UTF-8 TERM=dumb TMPDIR="${TEMP_RUNTIME}/tmp"
   MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}/runtime" MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
   NATIVE_SMOKE_TOKEN="${TOKEN}" NATIVE_SMOKE_ADMIN_TOKEN="${ADMIN_TOKEN}"
-  OLLAMA_GUARD_LOG="${GUARD_LOG}" OLLAMA_GUARD_ROUTE="${PROVIDER_HOST}=127.0.0.1:${STUB_PORT}")
+  OLLAMA_GUARD_LOG="${GUARD_LOG}" OLLAMA_GUARD_ROUTE="${PROVIDER_HOST}=127.0.0.1:${STUB_PORT},pull-not-found.local:${STUB_PORT}=127.0.0.1:${STUB_PORT}")
 mkdir -p "${TEMP_RUNTIME}/home" "${TEMP_RUNTIME}/tmp"
 "${NATIVE_ENV[@]}" bash -c './scripts/init-runtime.sh' >"${TEMP_RUNTIME}/init.log" 2>&1
 DATA="${TEMP_RUNTIME}/runtime/mindstone"
@@ -149,5 +152,32 @@ pass "the missing-model offer reads Ollama's answer, not the address (a host nam
 if grep -q '^blocked ' "${GUARD_LOG}"; then fail "a request went to Ollama's default port: $(grep '^blocked ' "${GUARD_LOG}" | head -3)"; fi
 grep -q "^routed http://${PROVIDER_HOST}/v1/embeddings" "${GUARD_LOG}" || fail "the embeds should have gone to the provider's address"
 pass "no request went to Ollama's default port; the embeds went to the provider's address"
+grep -q "^routed http://pull-not-found.local:${STUB_PORT}/v1/embeddings" "${GUARD_LOG}" || fail "the .local provider's embed should have gone through the guard, with no lookup"
+
+# --- 7. An embedder address the host set that carries a secret, in several forms (the last is covered by the
+# gateway's own mask alone). The secret appears in none of the Test's answer, the audit entry and the gateway
+# log. Nothing listens there.
+SECRET="memoryembednativesecret0123456789"
+kill "${gateway_pid}" >/dev/null 2>&1 || true
+wait "${gateway_pid}" >/dev/null 2>&1 || true
+gateway_pid=""
+for address in "http://127.0.0.1:${STUB_PORT}/v1?${SECRET}" "smoke-admin:${SECRET}@127.0.0.1:${STUB_PORT}/v1" 'http:\\smoke-user:'"${SECRET}@127.0.0.1:${STUB_PORT}/v1" "http://127.0.0.1:${STUB_PORT}/key/${SECRET}/v1"; do
+  SHAPE_LOG="${TEMP_RUNTIME}/gateway-shape.log"
+  "${NATIVE_ENV[@]}" EMBEDDER_BASE_URL="${address}" bash -c 'source scripts/env.sh; exec node --import ./scripts/guard-ollama-default-port.mjs packages/mindstone-gateway/dist/main.js' >"${SHAPE_LOG}" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 1 60); do curl -sf "${BASE}/health" >/dev/null 2>&1 && break; sleep 0.5; done
+  expect "$(post /admin/memory/check '{"embeddingProvider":"ollama:nomic-embed-text"}')" 200 "the memory Test at a secret-carrying address"
+  [[ "$(field ok)" == false ]] || fail "the Test should fail with nothing listening: $(cat "${BODY}")"
+  tail -1 "${DATA}/admin/audit.jsonl" > "${TEMP_RUNTIME}/audit-last.json"
+  grep -q '"memory_checked"' "${TEMP_RUNTIME}/audit-last.json" || fail "no audit entry for the Test"
+  for where in "${BODY}" "${TEMP_RUNTIME}/audit-last.json" "${SHAPE_LOG}"; do
+    if grep -qF "${SECRET}" "${where}"; then fail "the secret in the address reached $(basename "${where}"): $(grep -F "${SECRET}" "${where}" | head -2)"; fi
+  done
+  grep -q 'memory check of ollama:nomic-embed-text failed' "${SHAPE_LOG}" || fail "the failure wasn't logged"
+  kill "${gateway_pid}" >/dev/null 2>&1 || true
+  wait "${gateway_pid}" >/dev/null 2>&1 || true
+  gateway_pid=""
+done
+pass "the memory Test shows no credentials from the embedder address in its answer, the audit entry or the log"
 
 echo "Memory embeddings on a native install smoke test passed."

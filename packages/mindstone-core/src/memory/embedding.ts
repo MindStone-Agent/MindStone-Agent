@@ -77,15 +77,16 @@ function registeredOllamaBaseUrl(config: MindStoneConfig | undefined, env: NodeJ
 
 /**
  * Where `ollama:` embeddings go (#411), in order: an explicit embedder address (EMBEDDER_BASE_URL,
- * OLLAMA_EMBEDDER_BASE_URL) as given; OLLAMA_BASE_URL as chat reads it (the stack sets it, #171); the Ollama
- * provider registered in setup (a native install sets no variable, so memory follows the provider chat uses);
- * then DEFAULT_OLLAMA_EMBEDDING_BASE_URL.
+ * OLLAMA_EMBEDDER_BASE_URL) as given; OLLAMA_BASE_URL as chat reads it (the stack sets it, #171); the first
+ * local Ollama provider in Pi's models.json (the one the Console's provider step saves: a native install sets
+ * no variable); then DEFAULT_OLLAMA_EMBEDDING_BASE_URL. `hostSet` says whether the gateway host set the address
+ * (a variable, or the default): only such an address gets the host's key.
  */
-function ollamaEmbeddingBaseUrl(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): string {
-  return envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL")
-    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)
-    ?? registeredOllamaBaseUrl(config, env)
-    ?? DEFAULT_OLLAMA_EMBEDDING_BASE_URL;
+function ollamaEmbeddingTarget(config: MindStoneConfig | undefined, env: NodeJS.ProcessEnv): { baseUrl: string; hostSet: boolean } {
+  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);
+  if (fromEnv) return { baseUrl: fromEnv, hostSet: true };
+  const registered = registeredOllamaBaseUrl(config, env);
+  return registered ? { baseUrl: registered, hostSet: false } : { baseUrl: DEFAULT_OLLAMA_EMBEDDING_BASE_URL, hostSet: true };
 }
 
 export function resolveMemoryEmbeddingProviderConfig(
@@ -100,11 +101,15 @@ export function resolveMemoryEmbeddingProviderConfig(
   const model = (modelParts.join(":").trim() || envValue(env, "EMBEDDER_MODEL") || "nomic-embed-text");
 
   if (provider === "ollama") {
+    const target = ollamaEmbeddingTarget(config, env);
     return {
       id: provider,
       model,
-      baseUrl: trimTrailingSlash(ollamaEmbeddingBaseUrl(config, env)),
-      apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY"),
+      baseUrl: trimTrailingSlash(target.baseUrl),
+      // A host API key goes only to an address the host set. A saved provider address gets none (a local
+      // Ollama's stored key is a placeholder), and a redirect from it isn't followed, so nothing sent to it
+      // goes on to another host.
+      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") } : { followRedirects: false }),
       timeoutMs: Number(envValue(env, "EMBEDDER_TIMEOUT_MS") ?? 10_000),
     };
   }
@@ -258,26 +263,47 @@ export class OpenAiCompatibleEmbeddingProvider implements MemoryEmbeddingProvide
   }
 }
 
+/** What an embedding address that isn't an http(s) URL shows as: nothing of it, since any part could be secret. */
+export const UNSHOWN_EMBEDDING_ADDRESS = "(the embedding address, not shown: it isn't an http or https URL)";
+
 /**
- * An embedding address as a person sees it (#411): credentials and query values masked, the fragment dropped,
- * cut short past 160 characters. A registered provider's address can't carry credentials, but an
+ * An embedding address as a person sees it (#411): an http(s) URL with its credentials and its whole query
+ * masked and its fragment dropped, cut short past 160 characters; anything else (a scheme left off, another
+ * scheme) as UNSHOWN_EMBEDDING_ADDRESS. A saved provider address can't carry credentials, but an
  * EMBEDDER_BASE_URL can.
  */
 export function displayEmbeddingUrl(url: string): string {
   let shown: string;
   try {
     const parsed = new URL(url);
+    // Only an http(s) address is shown.
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;
     const userinfo = parsed.username || parsed.password ? "***@" : "";
+    // The whole query is masked.
+    const query = parsed.search ? "?***" : "";
     parsed.username = "";
     parsed.password = "";
-    for (const key of [...new Set(parsed.searchParams.keys())]) parsed.searchParams.set(key, "***");
+    parsed.search = "";
     parsed.hash = "";
-    shown = parsed.href.replace("://", `://${userinfo}`);
+    shown = `${parsed.href.replace("://", `://${userinfo}`)}${query}`;
   } catch {
-    // Not a URL: whatever could be userinfo or a query is masked.
-    shown = url.replace(/\/\/[^/?#\s]*@/, "//***@").replace(/[?#][\s\S]*$/, "?***");
+    return UNSHOWN_EMBEDDING_ADDRESS;
   }
   return shown.length > 160 ? `${shown.slice(0, 159)}…` : shown;
+}
+
+/**
+ * The parts of an embedding address that may be secret: what comes before its last "@", and its query and
+ * fragment, each split into pieces. The probe redacts them wherever they appear in its error.
+ */
+function addressSecretParts(url: string): string[] {
+  const queryAt = url.search(/[?#]/);
+  const head = queryAt < 0 ? url : url.slice(0, queryAt);
+  const at = head.lastIndexOf("@");
+  return [
+    ...(at < 0 ? [] : head.slice(0, at).split(/[:/\\]/)),
+    ...(queryAt < 0 ? [] : url.slice(queryAt + 1).split(/[?#&=;]/)),
+  ];
 }
 
 /** Connection errors (the `code` fetch's error carries in its `cause`), in words a person can act on. */
@@ -431,7 +457,8 @@ export async function probeMemoryEmbeddingProvider(
     };
   } catch (error) {
     // A provider's error can quote the request: its key and header values are never shown.
-    const known = [resolved.apiKey, ...Object.values(resolved.headers ?? {})]
+    // The address's own secret parts too.
+    const known = [resolved.apiKey, ...Object.values(resolved.headers ?? {}), ...addressSecretParts(resolved.baseUrl)]
       .map((value) => value?.replace(/^Bearer /i, ""))
       .filter((value): value is string => typeof value === "string" && value.length >= 8)
       .sort((a, b) => b.length - a.length);

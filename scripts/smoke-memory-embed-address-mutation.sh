@@ -28,10 +28,10 @@ echo "unmutated copy: smoke passes"
 # name @@ text to find in embedding.ts (exactly once; \n is a line break) @@ replacement @@ a check that must fail (the start of its name)
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
-the registered provider is never read@@    ?? registeredOllamaBaseUrl(config, env)\n@@\n@@native: no variable set
-the registered provider comes before OLLAMA_BASE_URL@@    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)\n    ?? registeredOllamaBaseUrl(config, env)@@    ?? registeredOllamaBaseUrl(config, env)\n    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)@@stack: OLLAMA_BASE_URL set
-the registered provider comes before the explicit embedder address@@  return envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL")\n@@  return registeredOllamaBaseUrl(config, env) ?? envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL")\n@@EMBEDDER_BASE_URL wins
-a blank OLLAMA_BASE_URL counts as set@@    ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined)@@    ?? (env.OLLAMA_BASE_URL !== undefined ? ollamaBaseUrl(env) : undefined)@@a blank OLLAMA_BASE_URL is unset
+the registered provider is never read@@  const registered = registeredOllamaBaseUrl(config, env);@@  const registered = undefined as string | undefined;@@native: no variable set
+the registered provider comes before OLLAMA_BASE_URL@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? registeredOllamaBaseUrl(config, env) ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@stack: OLLAMA_BASE_URL set
+the registered provider comes before the explicit embedder address@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@  const fromEnv = registeredOllamaBaseUrl(config, env) ?? envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@EMBEDDER_BASE_URL wins
+a blank OLLAMA_BASE_URL counts as set@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (envValue(env, "OLLAMA_BASE_URL") ? ollamaBaseUrl(env) : undefined);@@  const fromEnv = envValue(env, "EMBEDDER_BASE_URL", "OLLAMA_EMBEDDER_BASE_URL") ?? (env.OLLAMA_BASE_URL !== undefined ? ollamaBaseUrl(env) : undefined);@@a blank OLLAMA_BASE_URL is unset
 a registered server root gets no /v1@@  return found ? ollamaBaseUrl({ OLLAMA_BASE_URL: found.baseUrl }) : undefined;@@  return found ? found.baseUrl : undefined;@@a registered server root gets /v1
 routing.pi.agentDir is ignored@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;\n  const found@@  const agentDir = runtimePathsFromEnv(env).piAgentDir;\n  const found@@routing.pi.agentDir is read before
 the environment's agent directory is ignored@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv(env).piAgentDir;\n  const found@@  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv({}).piAgentDir;\n  const found@@the pull route's shape
@@ -43,9 +43,15 @@ TLS failures aren't named@@    : code && TLS_FAILURE_CODE.test(code)@@    : fals
 an HTTP error doesn't name the address and status@@      : `${url} answered HTTP ${failure.status} (${message})`;@@      : message;@@a model the server doesn't have
 a reply that came is reported as unreachable@@  if (failure.unavailable !== true) return `${url} answered, but the reply couldn't be used (${message})`;@@  void 0;@@a reply it couldn't use
 the HTTP status and text aren't returned (the missing-model offer)@@      ...(typeof status === "number" ? { httpStatus: status, httpMessage: redact(maskUrlsInText(raw)) } : {}),@@      ...({}),@@a model the server doesn't have
-the address isn't masked@@    shown = parsed.href.replace("://", `://${userinfo}`);@@    shown = url;@@a query's values in the address are masked
-an address inside the error's text isn't masked@@  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));@@  return text;@@credentials in the address are masked
+the address isn't masked@@    shown = `${parsed.href.replace("://", `://${userinfo}`)}${query}`;@@    shown = url;@@the memory Test shows no credentials from the embedder address (case 1)
+an address inside the error's text isn't masked@@  return text.replace(URL_IN_TEXT, (found) => displayEmbeddingUrl(found));@@  return text;@@the memory Test shows no credentials from an address in the embedder's own error
 a key the embedder quotes back isn't redacted@@      const redacted = known.reduce((result, value) => result.split(value).join("[redacted]"), text);@@      const redacted = text;@@the key an embedder quotes back
+a host API key goes to a saved provider address@@      ...(target.hostSet ? { apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY") } : { followRedirects: false }),@@      apiKey: envValue(env, "EMBEDDER_API_KEY", "OLLAMA_API_KEY"), ...(target.hostSet ? {} : { followRedirects: false }),@@a host API key is never sent to a saved provider address
+a redirect from a saved provider address is followed@@ : { followRedirects: false }),@@ : {}),@@a redirect from a saved provider address isn't followed
+an address the host set gets no key@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: true };@@  if (fromEnv) return { baseUrl: fromEnv, hostSet: false };@@a host API key still goes to an address the host set
+an address that isn't http(s) is shown@@    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return UNSHOWN_EMBEDDING_ADDRESS;@@    void UNSHOWN_EMBEDDING_ADDRESS;@@the memory Test shows no credentials from the embedder address (case 3)
+a query is kept in the address shown@@    parsed.search = "";@@    parsed.search = parsed.search;@@the memory Test shows no credentials from the embedder address (case 2)
+the address's own secret parts aren't redacted@@...addressSecretParts(resolved.baseUrl)]@@]@@the memory Test shows no credentials from the embedder address (case 4)
 EOT
 
 survivors=()

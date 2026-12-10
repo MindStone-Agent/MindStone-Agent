@@ -6,7 +6,7 @@
 #     saves it), then http://127.0.0.1:11434/v1. A native install sets no variable, so memory follows the
 #     provider chat uses; the stack sets OLLAMA_BASE_URL, so it is unchanged.
 #   - The memory Test (probeMemoryEmbeddingProvider) embeds at that address: the stub receives the request.
-#   - A failed embed names the address (credentials masked) and the cause: refused, DNS, TLS, a dropped
+#   - A failed embed names the address (no credentials from it are shown) and the cause: refused, DNS, TLS, a dropped
 #     connection, a timeout in seconds, an HTTP status with the embedder's text, a reply it couldn't use.
 #     Never a bare "fetch failed".
 # Nothing on port 11434 answers (scripts/guard-ollama-default-port.mjs). MEMORY_EMBED_CORE=<path to a core
@@ -205,16 +205,69 @@ await check("an HTTP 500 page: the address and the status", async () => {
 await check("a reply it couldn't use: it answered, and why the reply was no good", async () => {
   says(await test(`http://127.0.0.1:${empty.port}/v1`), `http://127.0.0.1:${empty.port}/v1/embeddings answered, but the reply couldn't be used (embedding response returned 0 vectors for 1 inputs)`);
 });
-await check("a query's values in the address are masked", async () => {
+await check("the memory Test shows no credentials from the embedder address (case 1)", async () => {
   const probe = await test(`http://127.0.0.1:${closedPort}/v1?api_key=${SECRET}`);
-  // The embed path is appended to the address as given, so it lands in the query, and is masked with it.
-  says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1?api_key=*** `, "ECONNREFUSED");
+  says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1?*** `, "ECONNREFUSED");
   assert.ok(!probe!.error!.includes(SECRET), probe!.error);
 });
-await check("credentials in the address are masked, also where fetch quotes the address it refuses", async () => {
+await check("the memory Test shows no credentials from the embedder address (case 2)", async () => {
+  const probe = await test(`http://127.0.0.1:${closedPort}/v1?${SECRET}`);
+  says(probe, `couldn't reach http://127.0.0.1:${closedPort}/v1?*** `, "ECONNREFUSED");
+  assert.ok(!probe!.error!.includes(SECRET), probe!.error);
+});
+await check("the memory Test shows no credentials from the embedder address (case 3)", async () => {
+  const probe = await test(`smoke-admin:${SECRET}@127.0.0.1:${closedPort}/v1`);
+  says(probe, core.UNSHOWN_EMBEDDING_ADDRESS ?? "(the embedding address, not shown");
+  assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-admin"), probe!.error);
+});
+await check("the memory Test shows no credentials from the embedder address (case 4)", async () => {
+  const probe = await test(`http:\\\\smoke-user:${SECRET}@127.0.0.1:${closedPort}/v1`);
+  says(probe, "includes credentials");
+  assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-user"), probe!.error);
+});
+await check("the memory Test shows no credentials from the embedder address (case 5)", async () => {
   const probe = await test(`http://smoke-user:${SECRET}@127.0.0.1:${closedPort}/v1`);
   says(probe, `couldn't reach http://***@127.0.0.1:${closedPort}/v1/embeddings `, "includes credentials");
   assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("smoke-user"), probe!.error);
+});
+// A host API key goes only to an address the host set (a variable, or the default); a saved provider address
+// gets none, and a redirect from it isn't followed.
+const heard: Array<{ url: string; authorization?: string }> = [];
+const keyStub = await stub((req, res) => {
+  heard.push({ url: String(req.url), authorization: req.headers.authorization });
+  if (req.url === "/moved/v1/embeddings") {
+    res.writeHead(307, { location: `http://127.0.0.1:${ok.port}/v1/embeddings` });
+    res.end();
+    return;
+  }
+  embeds(res);
+});
+await check("a host API key is never sent to a saved provider address", async () => {
+  heard.length = 0;
+  const probe = await probeMemoryEmbeddingProvider(withDir(registered([["ollama", `http://127.0.0.1:${keyStub.port}/v1`]])), { OLLAMA_API_KEY: SECRET, EMBEDDER_API_KEY: `${SECRET}-2` });
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(heard.length, 1, JSON.stringify(heard));
+  assert.equal(heard[0]!.authorization, undefined, `the saved address got an authorization header`);
+});
+await check("a host API key still goes to an address the host set (OLLAMA_BASE_URL), as before", async () => {
+  heard.length = 0;
+  const probe = await probeMemoryEmbeddingProvider(withDir(agentDir()), { OLLAMA_BASE_URL: `http://127.0.0.1:${keyStub.port}/v1`, OLLAMA_API_KEY: SECRET });
+  assert.equal(probe?.error, undefined, `the Test said: ${probe?.error}`);
+  assert.equal(heard[0]?.authorization, `Bearer ${SECRET}`, JSON.stringify(heard));
+});
+await check("a redirect from a saved provider address isn't followed", async () => {
+  heard.length = 0;
+  ok.requests.length = 0;
+  const probe = await probeMemoryEmbeddingProvider(withDir(registered([["ollama", `http://127.0.0.1:${keyStub.port}/moved/v1`]])), {});
+  assert.ok(probe?.error && /redirect/.test(probe.error), `the Test said: ${probe?.error}`);
+  assert.deepEqual(ok.requests, [], "the redirect was followed");
+});
+
+const quotesAddress = await stub((_req, res) => json(res, 502, { error: { message: `upstream http://relay-user:${SECRET}-relay@10.0.0.9:8080/v1 refused it` } }));
+await check("the memory Test shows no credentials from an address in the embedder's own error", async () => {
+  const probe = await test(`http://127.0.0.1:${quotesAddress.port}/v1`);
+  says(probe, "answered HTTP 502", "http://***@10.0.0.9:8080/v1");
+  assert.ok(!probe!.error!.includes(SECRET) && !probe!.error!.includes("relay-user") && !String((probe as { httpMessage?: string }).httpMessage).includes(SECRET), probe!.error);
 });
 await check("the key an embedder quotes back is still redacted", async () => {
   const probe = await test(`http://127.0.0.1:${echoKey.port}/v1`, { EMBEDDER_API_KEY: SECRET });
@@ -232,7 +285,7 @@ await check("describeEmbedFailure: an AggregateError cause gives its first code;
   assert.equal(core.describeEmbedFailure(redirect, "https://e/v1/embeddings", 10_000), "https://e/v1/embeddings answered with a redirect, which isn't followed for this endpoint");
 });
 
-for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey]) await s.close();
+for (const s of [ok, slow, reset, missing, htmlError, empty, echoKey, keyStub, quotesAddress]) await s.close();
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
   console.log(`Memory embedding address smoke failed: ${failures.length} check(s): ${failures.join("; ")}`);
