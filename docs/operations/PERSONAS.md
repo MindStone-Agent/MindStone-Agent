@@ -134,10 +134,14 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   in an indented code block or in another fenced block is an example, left
   as written, never proposed and with no note. A block is cut out (with its
   indent and line break when it is its lines' whole text) and leaves a
-  paragraph break: an empty line after the text before it, or, in a list, a
-  hard line break (two spaces) on the line before, so a tight list stays
-  tight. The rest of the reply shows as CommonMark shows it with each block
-  replaced that way.
+  paragraph break: an empty line after the text before it, or, where the
+  block is in a list that goes on after it, a hard line break (two spaces)
+  on the line before, so a tight list stays tight. "In a list" follows where
+  CommonMark puts the line (an item's line, a continuation or lazy line of
+  an item, or an item's content column), so an indented top-level block
+  doesn't make a heading or a table. A list item that is only a block goes
+  with its marker. The rest of the reply shows as CommonMark shows it with
+  each block replaced that way.
   What is streamed is always the start of what is stored.
 - Departures from CommonMark are allowed for two reasons (PM ruling): (a)
   CommonMark alone would show real proposal JSON raw: the ticket's shape
@@ -145,16 +149,18 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   a bare fence with the kind on its first line, JSON on the fence's info
   line, doubled openers, a block whose JSON ends before more text, an opener
   on a quote's lazy line, a block in an HTML block (shown as literal text),
-  and a proposal fence indented under a list item with its JSON back at the
-  margin on the next line (D9; CommonMark shows the JSON as a paragraph);
+  and a proposal fence in a list item with nothing in it whose JSON comes
+  after that list, at the margin or an outer item's indent, empty lines
+  between or not (D9; CommonMark shows the JSON as a paragraph);
   (b) our own removal of a block changes how the remaining text
   pairs: a fence-only line right after a block's JSON is its closing fence
   where, with the block cut, CommonMark would pair that line wrongly. Example:
   `Here it is: ```mindstone-persona-proposal {...}`, a lone fence, `Now run:`
   and a bash block; cut the block and the lone fence pairs with the bash
   block's, putting `Now run:` in a code box, so the lone fence is taken as the
-  block's close. A proposal name mentioned inside a code line (`grep
-  '```mindstone-persona-proposal' notes.md`) doesn't count as a fence. A body
+  block's close. A proposal name inside a code line (`grep -n
+  '```mindstone-persona-proposal {' notes.md`) counts as a fence only with a
+  JSON object that parses after it. A body
   that isn't whole JSON, or a field the persona doesn't
   have, is refused and said.
 - A persona block written in text is decided by content: JSON with the
@@ -170,7 +176,9 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   rest shows as written (raw JSON included), and it ends with "(I couldn't
   read a proposal in that reply; ask me again.)". That happens to a reply of
   more than about 24,000 characters with a block after that point, five or
-  more blocks in one sub-list, or a block after a long sub-list or quote. Past 16 blocks the reply is
+  more blocks in one sub-list (blocks in a row at the top level are all
+  read), or a block after a long sub-list or quote. A line still being
+  written past 8,000 characters is held whole until it ends. Past 16 blocks the reply is
   cut at the 17th, and the rest of it, text included, isn't shown or stored;
   it ends with "(This reply was too long to show in full; ask me to
   continue.)". While a block is held back for more than a second, the Console
@@ -182,7 +190,10 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   card. A code block left open by mistake before a real block shows it as
   code too: the user sees the raw JSON; no card, no note. An opener inside a
   link reference definition's title (not displayed) is read as text. Two
-  lists with only a block between them become one loose list.
+  lists with only a block between them become one loose list. A same-line
+  block in a table row ends the table there, and one on a quote's lazy line
+  moves the text after it out of the quote (the paragraph break the rule
+  puts there).
 - `new.skills` (up to 3), `new.workflows` (up to 3), `new.privateKnowledgebases`
   (up to 2, each up to 5 markdown text sources): each becomes **its own
   approval card**, linked to the persona's card.

@@ -812,6 +812,15 @@ function partStart(text: string): string {
 }
 
 /**
+ * The longest line still being written that the stream shows as it arrives (PM ruling, round 8). A longer one
+ * is held until its line break, then read with the complete lines, so a push never works on more of an open
+ * line than this. Chosen from measurement: the longest single line in the replies we have is 1,440 characters
+ * (the ticket's reply: a whole persona proposal on one line), and the eval sets' longest is 1,416; 8,000 is
+ * over five times that.
+ */
+export const OPEN_LINE_LIMIT = 8_000;
+
+/**
  * What may be shown of the line the model is still writing (#209, #416): a line that may yet open a
  * fence is held whole (indented, or after a byte-order mark, too); a proposal fence opened on it with
  * its JSON after it holds the line from the fence on; otherwise a tail that may yet open a proposal
@@ -819,6 +828,9 @@ function partStart(text: string): string {
  */
 function shownOfPartialLine(partial: string): string {
   if (/^[ \t\uFEFF]*(?:[`~]|$)/.test(partial)) return "";
+  // A bare list marker (digits too: they may be one), or one followed by a fence character: a block may follow, and a block that is the item's
+  // whole text takes the marker with it (#416 review P15), so the line waits until it has other text.
+  if (/^[ \t\uFEFF]*(?:[-*+]|\d{1,9}[.)]?)(?:[ \t]+(?:[`~]|$)|$)/.test(partial)) return "";
   // No backtick or tilde: nothing in it can open a fence (and the patterns below are slow on long runs of spaces).
   if (!/[`~]/.test(partial)) return partial;
   const withBody = PARTIAL_OPENER_WITH_BODY.exec(partial);
@@ -893,6 +905,11 @@ export class ReplyStreamFilter {
   #readableOf = 0;
   /** The last full read of unsettled lines that didn't settle: its frozen end, how long those lines were, and its result. */
   #lastRead: { frozenEnd: number; length: number; result: { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } } | undefined;
+  /**
+   * The last read held on a proposal fence open to the end at the top level (#416 review S2-1): only a line with
+   * a fence character can close it, so the read stands while the lines since have none.
+   */
+  #lastHeld: { frozenEnd: number; length: number; result: { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } } | undefined;
   /** What goes between the text so far and the next text. */
   #join = "";
   /** The current part has text: whitespace before a part's first text is dropped. */
@@ -1070,9 +1087,13 @@ export class ReplyStreamFilter {
       this.#readResult = this.#read(complete);
     }
     const read = this.#readResult;
-    const partialShown = read.held ? "" : read.openOrdinaryFence ? partial : shownOfPartialLine(partial);
+    // A line still being written past OPEN_LINE_LIMIT is held whole until it ends (PM ruling, round 8): what
+    // a push does with it stays bounded, however long one line grows. The complete line is read as usual.
+    const partialShown = read.held || partial.length > OPEN_LINE_LIMIT ? "" : read.openOrdinaryFence ? partial : shownOfPartialLine(partial);
     // After a block cut with its lines (at the end of the complete lines), the line break after it goes with it.
-    const text = lastBreak >= 0 ? (read.held ? read.text : `${read.text}${read.endsWithCut ? "" : separator}${partialShown}`) : partialShown;
+    // The line right after a block cut at the end of the complete lines waits until it is complete: it decides
+    // the break the cut leaves (listGoesOn, #416 review S2-2).
+    const text = lastBreak >= 0 ? (read.held ? read.text : read.endsWithCut ? read.text : `${read.text}${separator}${partialShown}`) : partialShown;
     // A note the runtime adds is never shown as the model writes it: the stored reply has the
     // runtime's own notes only (#307). A last paragraph that may still become one is held until
     // a blank line or the end of the reply decides it.
@@ -1099,6 +1120,7 @@ export class ReplyStreamFilter {
       this.#readable = undefined;
       this.#readableOf = 0;
       this.#lastRead = undefined;
+      this.#lastHeld = undefined;
     }
     if (this.#capped) return { text: this.#frozenText, held: true };
     // Proposals are read only up to `readableEnd` (as in the stored reply); a fence name after it, and the
@@ -1120,8 +1142,11 @@ export class ReplyStreamFilter {
         // (the parsing over a stretch stays under twice its length), up to STREAM_SETTLE_TRY_LIMIT (the most
         // a push parses): a long code block or quote no longer stops the stream settling after it.
         const last = lineStartOf(rest, rest.length);
-        if (rest.length >= this.#nextFreezeTry && rest.length <= STREAM_SETTLE_TRY_LIMIT && rest.trim()) {
-          this.#nextFreezeTry = Math.max(rest.length + 1_000, rest.length * 2);
+        if (rest.length >= this.#nextFreezeTry && rest.length <= STREAM_SETTLE_TRY_LIMIT + 1_000 && rest.trim()) {
+          // Geometric, its last try at STREAM_SETTLE_TRY_LIMIT (or the line that passes it, up to 1,000
+          // characters more), then none (#416 review: doubling from about 8,400 skipped past the limit, so the
+          // last try came at 8,400, not 12,000).
+          this.#nextFreezeTry = rest.length >= STREAM_SETTLE_TRY_LIMIT ? Infinity : Math.min(Math.max(rest.length + 1_000, rest.length * 2), STREAM_SETTLE_TRY_LIMIT);
           const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
           if (read.settle) this.#freeze(read.settle, complete);
         }
@@ -1129,8 +1154,19 @@ export class ReplyStreamFilter {
         if (end === complete.length && /^[ \t]*(?:`{3,}|~{3,})[ \t]*$/.test(rest.slice(last))) return { text: shown.slice(0, shown.length - (rest.length - last)), held: true };
         return { text: `${shown}${tail}` };
       }
-      // A fence name in more unsettled text than a read may parse: held until the reply ends.
-      if (rest.length > STREAM_UNSETTLED_LIMIT) return this.#hold();
+      // A fence name in more unsettled text than a read may parse: held until the reply ends, after one last
+      // try to settle within STREAM_SETTLE_TRY_LIMIT (#416 review S2-5: a long code block that ended after the
+      // last scheduled try, then a block, held everything after it).
+      if (rest.length > STREAM_UNSETTLED_LIMIT) {
+        if (rest.length <= STREAM_SETTLE_TRY_LIMIT + 1_000) {
+          const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
+          if (read.settle) {
+            this.#freeze(read.settle, complete);
+            continue;
+          }
+        }
+        return this.#hold();
+      }
       // The last read decided everything in its lines, and the lines since can't change it: no fence
       // character (no code block opens or closes), brace or fence name in them, no line at the margin
       // (where a line could settle) and no setext underline. Its text stands with those lines after it,
@@ -1143,6 +1179,16 @@ export class ReplyStreamFilter {
           return { ...last.result, text: `${last.result.text}${added}` };
         }
       }
+      // A read held on a proposal fence open to the end at the top level stands while the lines since bring no
+      // fence character (nothing in them can close it; the lines inside an open fence change nothing before
+      // it) and no fence name (#416 review: short lines inside an open block parsed the whole stretch again on
+      // every line, 133 to 459 times the reply's length).
+      const held = this.#lastHeld;
+      if (held && end === complete.length && held.frozenEnd === this.#frozenEnd && rest.length >= held.length) {
+        const added = rest.slice(held.length);
+        if (!/[`~]/.test(added) && !ANY_PROPOSAL_NAME.test(added)) return held.result;
+      }
+      this.#lastHeld = undefined;
       this.#lastRead = undefined;
       const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
       const text = `${this.#frozenText}${read.text}`;
@@ -1157,6 +1203,7 @@ export class ReplyStreamFilter {
       const result = { text: `${text}${after}`, ...(read.held ? { held: true } : {}), ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}), ...(read.endsWithCut && end === complete.length ? { endsWithCut: true } : {}) };
       // A held block or a cut at the end waits on the next line, so only a read with neither is reused.
       if (!read.settle && !read.held && !result.endsWithCut && end === complete.length) this.#lastRead = { frozenEnd: this.#frozenEnd, length: rest.length, result };
+      if (!read.settle && read.held && read.heldOpenFence && !read.capped && end === complete.length) this.#lastHeld = { frozenEnd: this.#frozenEnd, length: rest.length, result };
       return result;
     }
     return this.#hold();

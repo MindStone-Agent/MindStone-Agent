@@ -23,7 +23,8 @@
 // The approvals note, the fail-safe note and the 17th-block note are not part of the comparison.
 import { micromark, parse, postprocess, preprocess } from "micromark";
 
-// An opener that would start a block in text: JSON or nothing after the name (a mention inside a line isn't one).
+// An opener that could start a block in text: a brace or nothing after the name. In a code block it counts as a
+// fence of its own kind only with a JSON object that parses after it (wronglyPaired).
 const KIND = /(?<![`~])(`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-[a-z]+-proposal(?![A-Za-z0-9_-])[ \t]*(?:\{|\r?$)/i;
 const NOTES = /\n*\((?:Waiting for your approval|I couldn't read a proposal|This reply was too long)[^\n]*\)\s*$/;
 
@@ -67,7 +68,8 @@ export function spanProblem(original: string, span: [number, number], earlier: A
     const blockEnd = token.end.offset;
     if (token.start.offset <= from && blockEnd === to && /^[ \t]*(?:`{3,}|~{3,})[^\r\n]*mindstone-[a-z]+-proposal/i.test(reply.slice(lineStartOf(reply, from)))) return undefined;
   }
-  let body = reply.slice(start, end).replace(/^(?:\r\n|\r|\n)/, "");
+  // A bare list marker before the opener goes with a block that is its item's whole text (#416 review P15).
+  let body = reply.slice(start, end).replace(/^(?:\r\n|\r|\n)/, "").replace(/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?=`{3,}|~{3,})/, "");
   const opener = /^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?(?:mindstone-[a-z]+-proposal)?/i;
   const lines = body.split(/\r\n|\r|\n/);
   const kept: string[] = [];
@@ -115,12 +117,25 @@ export function referenceCut(reply: string, spans: Array<[number, number]>): str
     const afterAt = textAfter ? end + afterMatch!.index : le;
     // The line break ending the block's line (a line feed after the last line).
     const nl = /^(?:\r\n|\r|\n)/.exec(text.slice(le))?.[0] ?? "\n";
-    // In a list: the block's line starts with a list marker or an indent (the reference's own definition).
-    const blockInList = /^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(text.slice(ls, start)) || /^[ \t]/.test(text.slice(ls, start + 1));
+    // In a list, as CommonMark reads the reply then (micromark's list ranges, not a rule about lines: #416
+    // review S2-2, so this checks the classifier's line rule instead of copying it). A bare list marker before
+    // the block isn't text: the item is only the block, so the marker goes with it, and then whether the line
+    // before is in a list decides; or it stays before the text after the block.
+    const lists = listRanges(text);
+    const inList = (at: number) => lists.some(([listFrom, listTo]) => at >= listFrom && at < listTo);
+    // (The classifier's span takes the marker; one before the span is the same reading.)
+    const bareMarker = /^[ \t]*(?:[-*+]|\d{1,9}[.)])$/.test(kept) || (!kept.trim() && /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?=`{3,}|~{3,})/.test(text.slice(start, end0)));
+    const previousLineStart = ls > 0 ? lineStartOf(text, ls - (text.startsWith("\r\n", ls - 2) ? 2 : 1)) : -1;
+    const firstText = (lineAt: number) => lineAt + (/^[ \t]*/.exec(text.slice(lineAt))?.[0].length ?? 0);
+    const blockInList = bareMarker ? previousLineStart >= 0 && inList(firstText(previousLineStart)) : inList(start);
     let from: number;
     let to: number;
     let put: string;
-    if (kept.trim()) {
+    if (bareMarker && textAfter) {
+      from = ls + kept.length;
+      to = afterAt;
+      put = " ";
+    } else if (kept.trim() && !bareMarker) {
       from = ls + kept.length;
       to = afterAt;
       put = blockInList ? (textAfter ? `  ${nl}` : "  ") : textAfter ? `${nl}${nl}` : nl;
@@ -132,7 +147,17 @@ export function referenceCut(reply: string, spans: Array<[number, number]>): str
       if (ls > 0) {
         const previousStart = lineStartOf(text, ls - (text.startsWith("\r\n", ls - 2) ? 2 : 1));
         const previous = text.slice(previousStart, ls).replace(/(?:\r\n|\r|\n)$/, "");
-        if (previous.trim() && blockInList) {
+        // The list goes on after the block: with the block replaced by an empty line (so a paragraph line after
+        // it can't join the item's text as a lazy line), CommonMark still reads the next line in a list. Then a
+        // hard break keeps the list tight, unless that line could underline a heading; else the break is a
+        // paragraph's.
+        const nextAt = to;
+        const next = nextAt < text.length ? text.slice(nextAt, lineEndOf(text, nextAt)) : "";
+        const broken = `${text.slice(0, ls)}${nl}${text.slice(nextAt)}`;
+        const brokenLists = listRanges(broken);
+        const nextFirst = ls + nl.length + (/^[ \t]*/.exec(next)?.[0].length ?? 0);
+        const listGoesOn = textAfter || !next.trim() || (!/^[ \t]*(?:=+|-+)[ \t]*$/.test(next) && brokenLists.some(([listFrom, listTo]) => nextFirst >= listFrom && nextFirst < listTo));
+        if (previous.trim() && blockInList && listGoesOn) {
           if (!/ {2}$/.test(previous)) {
             from = previousStart + previous.length;
             put = `  ${text.slice(from, ls)}`;
@@ -144,6 +169,15 @@ export function referenceCut(reply: string, spans: Array<[number, number]>): str
     delta += put.length - (to - from);
   }
   return text;
+}
+
+/** The lists micromark reads in `md`, as [start, end) offsets (the reference's own reading of lists). */
+export function listRanges(md: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  for (const [kind, token] of postprocess(parse().document().write(preprocess()(md, undefined, true)))) {
+    if (kind === "enter" && (token.type === "listOrdered" || token.type === "listUnordered")) ranges.push([token.start.offset, token.end.offset]);
+  }
+  return ranges;
 }
 
 /** The reply with each span cut out literally (no break): for where fences pair, which a break doesn't change. */
@@ -185,12 +219,20 @@ export function wronglyPaired(md: string, at: number): boolean | undefined {
     }
     const content = md.slice(contentStart, fences === 2 ? contentEnd : token.end.offset);
     const run = /(`{3,}|~{3,})/.exec(md.slice(token.start.offset, contentStart))?.[1] ?? "";
-    const ownKind = content.split(/\r\n|\r|\n/).some((line) => {
+    let ownKind = false;
+    let lineAt = 0;
+    for (const line of content.split(/\r\n|\r|\n/)) {
+      const at = lineAt;
+      lineAt += line.length + (content.startsWith("\r\n", at + line.length) ? 2 : 1);
       const fence = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(\S.*)?$/.exec(line);
-      if (fence?.[2] && fence[1]![0] === run[0] && fence[1]!.length >= run.length) return true;
+      if (fence?.[2] && fence[1]![0] === run[0] && fence[1]!.length >= run.length) { ownKind = true; break; }
       const opener = KIND.exec(line);
-      return Boolean(opener && opener[1]![0] === run[0] && opener[1]!.length >= run.length);
-    });
+      if (!opener || opener[1]![0] !== run[0] || opener[1]!.length < run.length) continue;
+      // Only a block written in text: a JSON object that parses after the name, on its line or from the next
+      // (#416 review N1: a name in a code line isn't one).
+      const after = opener[0].endsWith("{") ? line.slice(opener.index + opener[0].length - 1) : content.slice(at + line.length).trimStart();
+      if (jsonAtStart(after)) { ownKind = true; break; }
+    }
     return fences < 2 || !content.trim() || ownKind;
   }
   return undefined;
@@ -201,9 +243,11 @@ function withoutTakenFence(text: string, [spanStart, end]: [number, number]): [n
   // Not the line break a cut in a list starts with (the hard break goes on the line before).
   let start = spanStart;
   while (start < end && /[\r\n]/.test(text[start]!)) start += 1;
+  // Nor a bare list marker the block took with it (#416 review P15).
+  start += /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?=`{3,}|~{3,})/.exec(text.slice(start, end))?.[0].length ?? 0;
   const firstLineStart = lineStartOf(text, start);
   // A real fence (its opener starts its line) closes with its own fence.
-  if (!text.slice(firstLineStart, start).trim() && /^[ \t]*(`{3,}|~{3,})/.test(text.slice(start))) return undefined;
+  if (/^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?$/.test(text.slice(firstLineStart, start)) && /^[ \t]*(`{3,}|~{3,})/.test(text.slice(start))) return undefined;
   let last = end;
   while (last > start && /[\r\n]/.test(text[last - 1]!)) last -= 1;
   const lastLineStart = lineStartOf(text, last);
@@ -211,6 +255,30 @@ function withoutTakenFence(text: string, [spanStart, end]: [number, number]): [n
   let before = lastLineStart - 1;
   if (text[before] === "\n" && text[before - 1] === "\r") before -= 1;
   return [spanStart, before];
+}
+
+/** Whether `text` starts with a JSON object that parses. */
+function jsonAtStart(text: string): boolean {
+  if (!text.startsWith("{")) return false;
+  let depth = 0;
+  let inString = false;
+  for (let index = 0; index < Math.min(text.length, 65_536); index += 1) {
+    const char = text[index]!;
+    if (inString) {
+      if (char === "\\") index += 1;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === "{") depth += 1;
+    else if (char === "}" && (depth -= 1) === 0) {
+      try {
+        JSON.parse(text.slice(0, index + 1));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
 }
 
 export function ruleB(reply: string, stored: string, spans: Array<[number, number]>): { ok: true } | { ok: false; why: string } {
@@ -282,6 +350,14 @@ export function* ruleBCorpus(seed: number, count: number): Generator<string> {
     () => `<details>\n${B}${name()}\n${persona()}\n${B}\n</details>`, () => `Use ${B}${name()} {"id":"x"} like that.`, () => "Plain words here, a line of prose.",
     () => "- list item\n- another", () => "> quoted words", () => "Title\n===", () => "    indented code", () => "Now run:",
     () => `~~~text\nUse ~~~${name()} for the other form.\n~~~`, () => `~~~~${name()} ${persona()}\n~~~~`, () => `${B}js\nconst a = 1;\n${B}`,
+    // The round-8 review's shapes (#416 review S2-2): text after a same-line block in a list item, top-level
+    // blocks indented one to three spaces, setext underlines and rules after a block, a table, a block as a
+    // list item's whole text, an item that goes on after a block, and a lazy line.
+    () => `- Save: ${B}mindstone-memory-proposal ${memory()} done\n- next`, () => `- Save: ${B}${name()} ${persona()} done`,
+    () => `${pick([" ", "  ", "   "])}${B}mindstone-memory-proposal\n${memory()}\n${B}`, () => `${pick([" ", "  "])}Here: ${B}${name()} ${persona()}`,
+    () => pick(["---", "===", "  ---", "***"]), () => "| a | b |\n|---|---|", () => "| 1 | 2 |",
+    () => `- ${B}mindstone-memory-proposal\n  ${memory()}\n  ${B}`, () => `1. ${B}${name()} ${persona()}`,
+    () => `- Title\n  ${B}mindstone-memory-proposal\n  ${memory()}\n  ${B}\n  more of the item`, () => `- item\nlazy line ${B}${name()} ${persona()} after`,
   ];
   for (let index = 0; index < count; index += 1) {
     let reply = Array.from({ length: 1 + Math.floor(random() * 6) }, () => pick(pieces)()).map((piece, at) => (at ? pick(["\n", "\n\n"]) : "") + piece).join("");

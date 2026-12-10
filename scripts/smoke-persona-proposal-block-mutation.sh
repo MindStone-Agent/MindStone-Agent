@@ -2,8 +2,9 @@
 # Mutation check for the persona proposal block guards (#416, scripts/smoke-persona-proposal-block.sh): each guard is
 # broken in a copy of the tree, the copy is built, and the smoke must fail on the check named for that mutant (a
 # failure on some other check, or a crash, does not count as a kill). Every mutant must build: a mutant that doesn't
-# compile is a failure of this check, never a kill. The working tree is never changed: mutants are built in a
-# temporary copy that links node_modules and vendor. No ports.
+# compile is a failure of this check, never a kill. A kill is a FAIL on the named check that isn't a crash (an
+# exception thrown inside it). The working tree is never changed: mutants are built in a temporary copy, with
+# node_modules copied (cloned where the file system can), never linked; vendor isn't needed. No ports.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -13,16 +14,10 @@ cd "${PROJECT_ROOT}"
 echo "== Persona proposal block mutation check (#416) =="
 
 rsync -a --exclude node_modules --exclude vendor --exclude .git ./ "${WORK}/tree/"
-ln -s "${PROJECT_ROOT}/vendor" "${WORK}/tree/vendor"
-mkdir -p "${WORK}/tree/node_modules"
-for entry in node_modules/* node_modules/.bin node_modules/.package-lock.json; do
-  [[ -e "${entry}" ]] || continue
-  name="$(basename "${entry}")"
-  [[ "${name}" == "@mindstone-agent" ]] && continue
-  ln -s "${PROJECT_ROOT}/${entry}" "${WORK}/tree/node_modules/${name}"
-done
-mkdir -p "${WORK}/tree/node_modules/@mindstone-agent"
-for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg}" "${WORK}/tree/node_modules/@mindstone-agent/${pkg}"; done
+# A copy, never a link (the workspace links inside are relative, so in the copy they reach the copy's packages):
+# an APFS clone (cp -c), a reflink, or a plain copy, whichever the file system takes.
+cp -Rc node_modules "${WORK}/tree/node_modules" 2>/dev/null || cp -R --reflink=auto node_modules "${WORK}/tree/node_modules" 2>/dev/null || cp -R node_modules "${WORK}/tree/node_modules"
+[[ ! -L "${WORK}/tree/node_modules" && -L "${WORK}/tree/node_modules/@mindstone-agent/core" && "$(readlink "${WORK}/tree/node_modules/@mindstone-agent/core")" == ../../packages/mindstone-core ]] || { echo "the copied node_modules isn't a copy with relative workspace links"; exit 1; }
 
 # --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
 build() { (cd "${WORK}/tree" && npx tsc -b packages/mindstone-core packages/mindstone-gateway --force >"${WORK}/build.log" 2>&1); }
@@ -125,6 +120,23 @@ no deep-nesting guard|fail safe: a fence name after deep nesting (a quote 40 dee
 a fence name past the readable part is read|fail safe: a fence name past CLASSIFY_LIMIT: nothing proposed, the rest shown as written, the owner's note|packages/mindstone-core/src/channels/proposal-blocks.ts|  if (read.stoppedAt !== undefined {PIPE}{PIPE} ANY_PROPOSAL_NAME.test(tail)) {|  if (read.stoppedAt !== undefined) {
 more re-parses per read|fail safe: five blocks with no settled line between (a sub-list): the rest shown as written, the note|packages/mindstone-core/src/channels/proposal-blocks.ts|const READ_RESHAPES = 4;|const READ_RESHAPES = 40;
 the cut's line break is shown again when the next line arrives|a block cut with its lines at the end of what has arrived: the line break after it isn't shown again when the next line comes|packages/mindstone-core/src/channels/approval.ts|${read.endsWithCut ? "" : separator}|${separator}
+text after a block on a list item loses its first characters (the review's seeded mutLT)|a same-line block on a list item with text after it keeps that text, whole|packages/mindstone-core/src/channels/proposal-blocks.ts|lineInList(text, ls, text.slice(ls, region.start), parsed.codeRanges)) return put([keptEnd, textAfter ? afterAt : lineEndNoCr,|lineInList(text, ls, text.slice(ls, region.start), parsed.codeRanges)) return put([keptEnd, textAfter ? afterAt + Math.min(5, lineEndNoCr - afterAt) : lineEndNoCr,
+a capped read never settles on the capped block's line (S1-2)|blocks in a row, each on its own lines|packages/mindstone-core/src/channels/proposal-blocks.ts|if (capped !== "read" {PIPE}{PIPE} heldAt < 0 {PIPE}{PIPE} lineStart(masked, heldAt) !== heldAt) return [line, false];|if (capped !== "read" {PIPE}{PIPE} heldAt >= 0) return [line, false];
+a capped block at the start of what a read has left doesn't settle (S1-2, no empty lines between)|blocks in a row, each on its own lines|packages/mindstone-core/src/channels/proposal-blocks.ts|if (!best && !atBlock) return {};|if (!best) return {};
+a held open fence is reused after a fence line arrives (S2-1)|a long code block or quote, then prose, then a block|packages/mindstone-core/src/channels/approval.ts|if (!/[`~]/.test(added) && !ANY_PROPOSAL_NAME.test(added)) return held.result;|if (!ANY_PROPOSAL_NAME.test(added)) return held.result;
+the settle schedule's last try lands before 12,000 again (S2-5)|a long code block ending between 8,400 and 12,000 characters|packages/mindstone-core/src/channels/approval.ts|this.#nextFreezeTry = rest.length >= STREAM_SETTLE_TRY_LIMIT ? Infinity : Math.min(Math.max(rest.length + 1_000, rest.length * 2), STREAM_SETTLE_TRY_LIMIT);|this.#nextFreezeTry = Math.max(rest.length + 1_000, rest.length * 2) > STREAM_SETTLE_TRY_LIMIT ? Infinity : Math.max(rest.length + 1_000, rest.length * 2);
+no try to settle before holding on a fence name (S2-5)|a long code block ending between 8,400 and 12,000 characters|packages/mindstone-core/src/channels/approval.ts|if (rest.length <= STREAM_SETTLE_TRY_LIMIT + 1_000) {|if (rest.length < 0) {
+a proposal name in a code line counts with no JSON after it (S2-3)|a proposal name in a code line followed by a brace|packages/mindstone-core/src/channels/proposal-blocks.ts|if (end < 0) continue;|if (end < 0) return true;
+D9 refuses an empty line between the fence and its JSON again (S2-4)|D9, the near misses|packages/mindstone-core/src/channels/proposal-blocks.ts|if (masked[jsonStart] !== "{" {PIPE}{PIPE} jsonStart < holding[1]) return undefined;|if (masked[jsonStart] !== "{" {PIPE}{PIPE} jsonStart < holding[1] {PIPE}{PIPE} /\n[ \t]*\n/.test(masked.slice(fence.end, jsonStart))) return undefined;
+D9 reads the outermost list holding the fence (S2-4)|D9, the near misses|packages/mindstone-core/src/channels/proposal-blocks.ts|(!holding {PIPE}{PIPE} range[0] >= holding[0])|(!holding {PIPE}{PIPE} range[0] <= holding[0])
+D9 skips the persona shape test (nit 1)|D9, the near misses|packages/mindstone-core/src/channels/proposal-blocks.ts|if (!textFormIsBlock(fence.kind, json, false)) return undefined;|void textFormIsBlock;
+any indent means in a list again (S2-2)|the break a cut leaves follows the block's place|packages/mindstone-core/src/channels/proposal-blocks.ts|if (LIST_ITEM_LINE.test(line)) return true;|if (LIST_ITEM_LINE.test(line) {PIPE}{PIPE} /^[ \t]/.test(line)) return true;
+a lazy line isn't read as in its item (S2-2)|the break a cut leaves follows the block's place|packages/mindstone-core/src/channels/proposal-blocks.ts|if (!sawBlank && !blockStart && paragraphText(previous)) return lineInList(text, previousStart, previous, code);|void paragraphText;
+a list always goes on after a block (S2-2)|the break a cut leaves follows the block's place|packages/mindstone-core/src/channels/proposal-blocks.ts|function listGoesOn(text: string, blockLineAt: number, nextAt: number, textAfter: boolean, code: Array<[number, number]>): boolean {|function listGoesOn(text: string, blockLineAt: number, nextAt: number, textAfter: boolean, code: Array<[number, number]>): boolean {{NL}  if (code) return true;
+a bare list marker stays when its block goes (P15)|the break a cut leaves follows the block's place|packages/mindstone-core/src/channels/proposal-blocks.ts|const bareMarker = kept.trim() !== "" && LIST_ITEM_LINE.test(kept) && !kept.replace(LIST_ITEM_LINE, "").trim();|const bareMarker = kept === "\u0000" && LIST_ITEM_LINE.test(kept);
+a held block's bare marker is shown before the block decides (P15)|a block on a list item's line that later lines change|packages/mindstone-core/src/channels/proposal-blocks.ts|return LIST_ITEM_LINE.test(line) && !line.replace(LIST_ITEM_LINE, "").trim() ? text.slice(0, ls) : text;|return line === "\u0000" ? text.slice(0, ls) : text;
+a bare list marker on the open line is shown (P15)|the break a cut leaves follows the block's place|packages/mindstone-core/src/channels/approval.ts|d{1,9}[.)]?)(?:[ \t]+(?:[`~]{PIPE}$){PIPE}$)/.test(partial)) return "";|d{1,9}[.)]?)(?:[ \t]+(?:[`~]{PIPE}$){PIPE}$)/.test(partial + "\u0000")) return "";
+an open line past OPEN_LINE_LIMIT is shown as it grows (PM ruling, round 8)|a line still being written past OPEN_LINE_LIMIT|packages/mindstone-core/src/channels/approval.ts|read.held {PIPE}{PIPE} partial.length > OPEN_LINE_LIMIT ? "" :|read.held {PIPE}{PIPE} partial.length < 0 ? "" :
 EOT
 
 killed=0
@@ -146,7 +158,7 @@ PY
   if run_smoke; then
     survived+=("${name}")
     echo "SURVIVED: ${name}"
-  elif grep -qF "FAIL ${expect}:" "${WORK}/smoke.log"; then
+  elif grep -F "FAIL ${expect}:" "${WORK}/smoke.log" | grep -qv ": CRASH "; then
     killed=$((killed + 1))
     echo "killed: ${name} [FAIL ${expect}]"
   else

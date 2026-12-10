@@ -11,11 +11,15 @@ import { hasPersonaProposalShape } from "../persona/create.js";
  *   read from its content, or from the info line after the kind; doubled openers at its start are one.
  * - In a blockquote (on a line with its own `>`), in an indented code block or in another fenced block it
  *   is an example: left exactly as written, never proposed.
- * - A block is cut out and leaves a paragraph break (PM ruling, round 6): a block that is its lines' whole
- *   text goes with its indent and the line break that ends it; text before or after it on its line stays;
- *   where text comes before it, an empty line separates that text from what follows, or, in a list, a hard
- *   line break (two spaces) ends the line before, so a tight list stays tight (`cleanCut`). The rest of the
- *   reply is read, and shown, as CommonMark reads the reply with each block replaced that way.
+ * - A block is cut out and leaves a paragraph break (PM ruling, round 6; the paragraph-break seam: `cleanCut`,
+ *   `lineInList`, `listGoesOn`): a block that is its lines' whole text goes with its indent and the line break
+ *   that ends it, and a bare list marker before it (an item that is only the block); text before or after it
+ *   on its line stays; where text comes before it, an empty line separates that text from what follows, or,
+ *   where the block is in a list that goes on after it, a hard line break (two spaces) ends the line before,
+ *   so a tight list stays tight. "In a list" is read from the lines as CommonMark places them (an item's
+ *   line, a continuation or lazy line of an item's paragraph, or an item's content column), the same in every
+ *   read. The rest of the reply is read, and shown, as CommonMark reads the reply with each block replaced
+ *   that way; scripts/persona-proposal-rule-b.mts checks it against micromark's own list reading.
  *
  * Departures from CommonMark (PM ruling), each allowed for one of two reasons and tested:
  * (a) CommonMark alone would show real proposal JSON raw (a paragraph, quote text or a code box with the
@@ -41,7 +45,7 @@ import { hasPersonaProposalShape } from "../persona/create.js";
  *   cutting the block leaves CommonMark pairing that line wrongly: the code block it would open is empty,
  *   never closed, or holds a fence line of its own kind it can't hold (a fence line with an info string, or
  *   a proposal opener with JSON or nothing after its name, after a run of the same character at least as
- *   long; a name mentioned inside a code line isn't one, #416 review N1). Worked example, D7f:
+ *   long; a name in a code line counts only with a JSON object that parses after it, #416 review N1). Worked example, D7f:
  *   `Here it is: ```mindstone-persona-proposal {...}` then ```` ``` ````, `Now run:` and a ```` ```bash ````
  *   block: with the block cut, the lone fence would pair with the bash block's fence and put `Now run:` in
  *   a code box; taken as the block's close, `Now run:` stays text and the bash block stays code. Not after a
@@ -52,11 +56,15 @@ import { hasPersonaProposalShape } from "../persona/create.js";
  *   in the quote) is read at the quote's parent level: the Console shows it as quote text.
  * - HTML blocks (a), PM ruling: the Console and the connectors show HTML as literal text, so a block in one
  *   is read as in text.
- * - D9 (a), PM ruling: a proposal fence indented under a list item with nothing in it, its JSON on the next
- *   line back at the margin (no empty line between). CommonMark ends the item, and the fence with it, at the
- *   JSON, and shows the JSON as a paragraph after an empty code box: raw JSON, no card. The JSON is read as
- *   the block's body, and the block ends after it as D6 and D7 say (`marginJson`). This is the shape main
- *   proposed; the rest of the reply then renders as it would without the block.
+ * - D9 (a), PM ruling: a proposal fence in a list item with nothing in it, whose JSON comes after the list
+ *   that holds it, at the margin or at an outer item's indent, with or without empty lines between.
+ *   CommonMark ends the item, and the fence with it, before the JSON, and shows the JSON as a paragraph after
+ *   an empty code box: raw JSON, no card. The JSON is read as the block's body (a persona's only with the
+ *   shape), and the block ends after it as D6 and D7 say (`marginJson`). Main proposed these shapes; the
+ *   rest of the reply then renders as it would without the block.
+ * Seams (#421 PM stop rule): the departures live in their own functions (D7: `endAfterJson`, `opensOwnKind`;
+ * D9: `marginJson`; D1/D2/D4/D5: the text-form readers), and the paragraph break in `cleanCut`, each with
+ * its own named checks in scripts/smoke-persona-proposal-block.sh, so any of them can be taken out alone.
  *
  * Cost (#416 review: a denial-of-service fix): a reply with no proposal fence name isn't parsed at all.
  * Otherwise only its first CLASSIFY_LIMIT characters, before any deeply nested line (DEEP_NESTING), are
@@ -74,19 +82,19 @@ const KIND_INFO_WITH_JSON = new RegExp(`^(?:[A-Za-z0-9_+-]+[ \\t]+)?mindstone-($
 /** A proposal opener in text, not right after another backtick or tilde. */
 const TEXT_OPENER = new RegExp(`(?<![\`~])(?:\`{3,}|~{3,})${NAME}(${PROPOSAL_KINDS})-proposal(?![A-Za-z0-9_-])`, "gi");
 /**
- * A proposal opener in a code line that would start a block written in text (JSON or nothing after it), its
- * fence run captured: for "does this code block hold a fence of its own kind" (D7). A mention of the name
- * inside a line (`grep '```mindstone-persona-proposal' notes.md`) isn't one (#416 review).
+ * A proposal opener in a code line that could start a block written in text (a brace or nothing after it),
+ * its fence run captured: for "does this code block hold a fence of its own kind" (D7). `opensOwnKind` counts
+ * one only with a JSON object that parses after it (#416 review: a name in a code line isn't one).
  */
 const ANY_OPENER = new RegExp(`(?<![\`~])(\`{3,}|~{3,})${NAME}(?:${PROPOSAL_KINDS})-proposal(?![A-Za-z0-9_-])[ \\t]*(?:\\{|\\r?$)`, "gi");
 /** A line that opens a proposal fence (optionally with its JSON after it): the second of a doubled opener. */
 const OPENER_LINE = new RegExp(`^[ \\t]*(?:\`{3,}|~{3,})${NAME}(${PROPOSAL_KINDS})-proposal(?:[ \\t]*\\{.*|[ \\t]*)\\r?$`, "i");
 /**
- * Openers at the end of a line's text, all of them (D5). It starts only where a run of spaces starts and
- * reads a fence run only from its start (the lookbehinds), so a long run of either is scanned once (#416 review: every pattern on the streaming
- * path is checked for linear time on adversarial input, `smoke:persona-proposal-perf`).
+ * One opener, read at its fence run's start (sticky): `stripTrailingOpeners` finds each trailing opener's run
+ * from the end by index and reads it once (#416 review: a one-pattern form, `(?:opener)+$`, restarted at every
+ * opener of a run and was quadratic on a run of them followed by words).
  */
-const TRAILING_OPENER = new RegExp(`(?<![ \\t])(?:[ \\t]*(?<![\`~])(?:\`{3,}|~{3,})${NAME}(?:${PROPOSAL_KINDS})-proposal)+[ \\t]*$`, "i");
+const LAST_OPENER = new RegExp(`(?:\`{3,}|~{3,})${NAME}(?:${PROPOSAL_KINDS})-proposal`, "iy");
 /** Fence runs (and the spaces between them) at the start of a line's rest. */
 const LEADING_FENCE_RUNS = /^[ \t]*(?:(?:`{3,}|~{3,})[ \t]*)*/;
 /** A line that is only a fence run, at any indent (D7). */
@@ -114,7 +122,7 @@ export const ANY_PROPOSAL_NAME = new RegExp(`mindstone-(?:${PROPOSAL_KINDS})-pro
  * The patterns built at load time, by name, for `smoke:persona-proposal-perf`, which times every pattern on
  * the streaming path on adversarial input (#416 PM ruling). Pattern literals it finds in the source itself.
  */
-export const PROPOSAL_PATTERNS: Readonly<Record<string, RegExp>> = { KIND_INFO, KIND_INFO_WITH_JSON, TEXT_OPENER, ANY_OPENER, OPENER_LINE, TRAILING_OPENER, ANY_PROPOSAL_NAME };
+export const PROPOSAL_PATTERNS: Readonly<Record<string, RegExp>> = { KIND_INFO, KIND_INFO_WITH_JSON, TEXT_OPENER, ANY_OPENER, OPENER_LINE, LAST_OPENER, ANY_PROPOSAL_NAME };
 /**
  * Nesting micromark parses in superlinear time (#416 review: 100,000 `>` took 8.5 s): a quote 33 deep,
  * a list marker indented 64 columns, or 256 `[` in a row. Text from the first line with one is never
@@ -156,6 +164,8 @@ type Parsed = {
   quoteRanges: Array<[number, number]>;
   /** Containers a stream can't settle inside: quotes, lists, code, HTML blocks, real fences. */
   containerRanges: Array<[number, number]>;
+  /** HTML blocks: shown as literal text, so a line in one is in no list (the paragraph-break cut). */
+  htmlRanges: Array<[number, number]>;
   /** Lists, at any depth: a block cut from inside one leaves a hard line break, not an empty line (PM ruling). */
   listRanges: Array<[number, number]>;
   /** An ordinary fence still open at the end of the text, at the top level: the stream's line being written is its content. */
@@ -188,7 +198,28 @@ export function jsonObjectEnd(text: string): number {
 /** Any openers at the end of `text` taken off: they and the one after them are one block (D5). */
 export function stripTrailingOpeners(text: string): string {
   if (!ANY_PROPOSAL_NAME.test(text)) return text;
-  return text.replace(TRAILING_OPENER, "");
+  // By index, one opener at a time from the end: each character is looked at a bounded number of times.
+  let end = text.length;
+  for (;;) {
+    // A trailing opener's fence run is the last run of backticks or tildes before `end` (nothing after a run,
+    // up to the end of the name, has either). Scanned back by hand: `lastIndexOf` of a character the text
+    // lacks would scan all of it on every step.
+    let last = end - 1;
+    while (last >= 0 && text[last] !== "`" && text[last] !== "~") last -= 1;
+    if (last < 0) break;
+    let start = last;
+    while (start > 0 && text[start - 1] === text[last]) start -= 1;
+    // Right after the other fence character it isn't an opener (as TEXT_OPENER reads it).
+    if (start > 0 && (text[start - 1] === "`" || text[start - 1] === "~")) break;
+    LAST_OPENER.lastIndex = start;
+    if (!LAST_OPENER.test(text)) break;
+    let after = LAST_OPENER.lastIndex;
+    while (after < end && (text[after] === " " || text[after] === "\t")) after += 1;
+    if (after !== end) break;
+    end = start;
+    while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end -= 1;
+  }
+  return end === text.length ? text : text.slice(0, end);
 }
 
 /** `text` without the given characters at its end: a loop, not `/[…]+$/`, which is quadratic on long runs. */
@@ -248,6 +279,7 @@ function parseReply(text: string): Parsed {
   const codeRanges: Array<[number, number]> = [];
   const quoteRanges: Array<[number, number]> = [];
   const containerRanges: Array<[number, number]> = [];
+  const htmlRanges: Array<[number, number]> = [];
   const listRanges: Array<[number, number]> = [];
   let quoteDepth = 0;
   let listDepth = 0;
@@ -288,6 +320,7 @@ function parseReply(text: string): Parsed {
     if (token.type === "htmlFlow") {
       // Shown as literal text (PM ruling): read as text, but not a place a stream can settle in.
       containerRanges.push([start, end]);
+      htmlRanges.push([start, end]);
       continue;
     }
     if (token.type !== "codeFenced") continue;
@@ -344,7 +377,7 @@ function parseReply(text: string): Parsed {
       if (!closed && !info.trim() && contentStart >= textEnd) fences.push({ start, end, kind: "", bodyStart: end, bodyEnd: end, closed, withJson: false });
     }
   }
-  return { fences, codeRanges, quoteRanges, containerRanges, listRanges, openOrdinaryFence, ordinaryFences, topItemStarts };
+  return { fences, codeRanges, quoteRanges, containerRanges, htmlRanges, listRanges, openOrdinaryFence, ordinaryFences, topItemStarts };
 }
 
 /**
@@ -355,13 +388,32 @@ function parseReply(text: string): Parsed {
  */
 function opensOwnKind(openerLine: string, content: string): boolean {
   const run = /(`{3,}|~{3,})/.exec(openerLine)?.[1] ?? "";
-  const lines = content.split(/\r\n|\r|\n/);
-  for (const line of lines) {
+  // Openers checked for JSON after them, at most: past that, CommonMark's pairing stands (a bound on the work
+  // a crafted code block can cause; a real one holds a few at most).
+  let candidates = 16;
+  let offset = 0;
+  for (const line of content.split(/\r\n|\r|\n/)) {
+    const lineAt = offset;
+    offset += line.length;
+    offset += content.startsWith("\r\n", offset) ? 2 : 1;
     const fence = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(\S.*)?$/.exec(line);
     if (fence?.[2] && fence[1]![0] === run[0] && fence[1]!.length >= run.length) return true;
     ANY_OPENER.lastIndex = 0;
     for (let match = ANY_OPENER.exec(line); match; match = ANY_OPENER.exec(line)) {
-      if (match[1]![0] === run[0] && match[1]!.length >= run.length) return true;
+      if (match[1]![0] !== run[0] || match[1]!.length < run.length) continue;
+      // Only a block written in text counts: a JSON object that parses after the name, on its line (D1) or
+      // from the next line (D2). The name in a code line (`grep -n '```mindstone-persona-proposal {' notes.md`,
+      // `# open it with ```mindstone-persona-proposal`) isn't one (#416 review N1).
+      if (candidates-- <= 0) return false;
+      const from = match[0].endsWith("{") ? line.slice(match.index + match[0].length - 1) : content.slice(lineAt + line.length, lineAt + line.length + 8_192).trimStart();
+      const end = from.startsWith("{") ? jsonObjectEnd(from.slice(0, 8_192)) : -1;
+      if (end < 0) continue;
+      try {
+        JSON.parse(from.slice(0, end));
+        return true;
+      } catch {
+        // Not JSON: a mention.
+      }
     }
   }
   return false;
@@ -424,27 +476,35 @@ function endAfterJson(text: string, jsonEnd: number, stream: boolean, parsed: Pa
 }
 
 /**
- * D9 (a), #416 PM ruling: a proposal fence in a list item with nothing in it, which its item ends at the next
- * line because that line, the JSON, is back at the margin. CommonMark shows the fence as an empty code box and
- * the JSON as a paragraph after the list (raw JSON, no card), so the JSON is read as the block's body, and
- * the block ends after it as D6/D7 say. Only with no empty line between: after one, the JSON is a paragraph
- * of its own. `"hold"` while a stream hasn't seen the JSON's end, or the line after it.
+ * D9 (a), #416 PM ruling: a proposal fence in a list item with nothing in it, whose item (the innermost list
+ * holding it) ends before its JSON: the JSON comes after that list, at the margin or at an outer item's
+ * indent, with or without empty lines between. CommonMark shows the fence as an empty code box and the JSON
+ * as a paragraph (raw JSON, no card), so the JSON is read as the block's body, and the block ends after it as
+ * D6/D7 say. Not when CommonMark shows the JSON as code or quote (an example), and a persona's only with the
+ * shape, as every text form (PM ruling). `"hold"` while a stream hasn't seen the JSON's end, or the line after
+ * it.
  */
 function marginJson(masked: string, fence: Parsed["fences"][number], bodyStart: number, stream: boolean, parsed: Parsed): Region | "hold" | undefined {
   if (fence.end >= masked.length || masked.slice(bodyStart, fence.bodyEnd).trim()) return undefined;
-  if (!inRanges(parsed.listRanges, fence.start)) return undefined;
+  // The innermost list holding the fence (#416 review: the outermost one missed JSON at an outer item's indent).
+  let holding: [number, number] | undefined;
+  for (const range of parsed.listRanges) if (fence.start >= range[0] && fence.start < range[1] && (!holding || range[0] >= holding[0])) holding = range;
+  if (!holding) return undefined;
   NON_SPACE.lastIndex = fence.end;
   const jsonStart = NON_SPACE.exec(masked)?.index ?? masked.length;
   if (jsonStart >= masked.length) return stream ? "hold" : undefined;
-  if (masked[jsonStart] !== "{" || /(?:\r\n|\r|\n)[ \t]*(?:\r\n|\r|\n)/.test(masked.slice(lineEnd(masked, fence.start), jsonStart))) return undefined;
-  // Back at the margin: not in the list any more.
-  if (inRanges(parsed.listRanges, jsonStart)) return undefined;
+  // Past the list that holds the fence; empty lines between change nothing (#416 review: main read those too).
+  if (masked[jsonStart] !== "{" || jsonStart < holding[1]) return undefined;
+  if (isExample(parsed, masked, jsonStart)) return undefined;
   const end = jsonObjectEnd(masked.slice(jsonStart));
   if (end < 0) return stream ? "hold" : undefined;
+  const json = masked.slice(jsonStart, jsonStart + end);
+  // A persona's JSON only with a persona's shape (#416 review nit 1), as D1, D2 and D4 read it.
+  if (!textFormIsBlock(fence.kind, json, false)) return undefined;
   const after = endAfterJson(masked, jsonStart + end, stream, parsed);
   if (!after) return "hold";
   if (after.words) return undefined;
-  return { start: fence.start, end: after.end, block: { kind: fence.kind, body: masked.slice(jsonStart, jsonStart + end) } };
+  return { start: fence.start, end: after.end, block: { kind: fence.kind, body: json } };
 }
 
 function personaShaped(json: string): boolean {
@@ -474,6 +534,8 @@ type Classified = {
   /** What was taken out of the text: [start, end) of each region, in the text read (#416 PM rule (b), for its test). */
   spans: Array<[number, number]>;
   held?: boolean;
+  /** Held on a proposal fence open to the end at the top level: only a line with a fence character can decide it. */
+  heldOpenFence?: boolean;
   /** Stopped at a limit: RESHAPE_LIMIT for the whole reply, or this read's READ_RESHAPES. */
   capped?: "reshape" | "read";
   openOrdinaryFence?: boolean;
@@ -660,6 +722,8 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
   let endsWithCut = false;
   let cursor = 0;
   let heldAt = -1;
+  // Held on a proposal fence open to the end at the top level (no list or quote around it).
+  let heldOpenFence = false;
   let capped: Classified["capped"];
   let readReshapes = 0;
   let parsed = parseReply(masked);
@@ -694,7 +758,11 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
       }
       const bodyStart = bodyOffset(masked, fence.bodyStart, fence.bodyEnd);
       const open = !fence.closed;
-      if (stream && open && fence.end >= masked.length) { heldAt = fence.start; break; }
+      if (stream && open && fence.end >= masked.length) {
+        heldAt = fence.start;
+        heldOpenFence = !parsed.containerRanges.some(([from, to]) => from < fence.start && fence.start < to);
+        break;
+      }
       // D9: a list item's proposal fence with nothing in it, ended by its item at JSON back at the margin.
       const margin = open && !fence.withJson ? marginJson(masked, fence, bodyStart, stream, parsed) : undefined;
       if (margin === "hold") { heldAt = fence.start; break; }
@@ -842,14 +910,15 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
   const stoppedLine = heldAt >= 0 ? lineStart(masked, heldAt) : undefined;
   return {
     // Held: the text before the block it waits on, without openers or spaces at its end.
-    text: heldAt >= 0 ? trimEndOf(stripTrailingOpeners(masked.slice(0, heldAt)), " \t\uFEFF").replace(/(?:\r\n|\r|\n)$/, "") : masked,
+    text: heldAt >= 0 ? withoutBareMarker(trimEndOf(stripTrailingOpeners(masked.slice(0, heldAt)), " \t\uFEFF")).replace(/(?:\r\n|\r|\n)$/, "") : masked,
     blocks: regions.flatMap((region) => (region.block ? [region.block] : [])),
     spans: regions.map((region) => region.original),
     ...(heldAt >= 0 ? { held: true } : {}),
+    ...(heldAt >= 0 && heldOpenFence ? { heldOpenFence: true } : {}),
     ...(capped ? { capped } : {}),
     ...(parsed.openOrdinaryFence && heldAt < 0 ? { openOrdinaryFence: true } : {}),
     // A read capped by its re-parses may still settle before the block that capped it.
-    ...((stream && capped !== "reshape") || capped === "read" ? settle(masked, settledLine(masked, parsed, heldAt), regions, options.reshapesBefore ?? 0, toOriginal) : {}),
+    ...((stream && capped !== "reshape") || capped === "read" ? settle(masked, ...settledOrCappedLine(masked, parsed, heldAt, capped), regions, options.reshapesBefore ?? 0, toOriginal) : {}),
     ...(stoppedLine !== undefined ? { stoppedLine: toOriginal(stoppedLine), textBeforeStop: masked.slice(0, stoppedLine) } : {}),
     ...(endsWithCut && heldAt < 0 ? { endsWithCut: true } : {}),
     parsedChars,
@@ -867,6 +936,117 @@ function classify(replyText: string, options: ClassifyOptions): Classified {
  *   start, nothing. Decided from those two lines alone, so every read decides alike.
  * Returns the cut's start and end and the text put in its place.
  */
+/** Text before a held block without a bare list marker on its last line: the block may take it (cleanCut). */
+function withoutBareMarker(text: string): string {
+  const ls = lineStart(text, text.length);
+  const line = text.slice(ls);
+  return LIST_ITEM_LINE.test(line) && !line.replace(LIST_ITEM_LINE, "").trim() ? text.slice(0, ls) : text;
+}
+
+/** Columns of a line's indent (a tab to the next multiple of four). */
+function indentWidthOf(line: string): number {
+  let width = 0;
+  for (const char of line) {
+    if (char === " ") width += 1;
+    else if (char === "\t") width += 4 - (width % 4);
+    else break;
+  }
+  return width;
+}
+
+/** The column a list item's content starts at: its indent, its marker, and one to four spaces after it (one if more). */
+function itemContentColumn(line: string): number {
+  const match = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]*)/.exec(line);
+  if (!match) return 0;
+  const before = indentWidthOf(match[1]!) + match[2]!.length;
+  const spaces = indentWidthOf(`${" ".repeat(before)}${match[3]}`) - before;
+  return before + (spaces >= 1 && spaces <= 4 ? spaces : 1);
+}
+
+/** A line's text after its indent and any list marker is paragraph text: not a fence, heading, quote, HTML line or rule. */
+function paragraphText(line: string): boolean {
+  const content = line.replace(LIST_ITEM_LINE, "").replace(/^[ \t]+/, "");
+  return content !== "" && !/^(?:`{3,}|~{3,}|#|>|<)/.test(content) && !/^(?:[-*_][ \t]*){3,}$/.test(content);
+}
+
+/**
+ * Whether a line is in a list, read from the lines themselves (#416 review S2-2), as CommonMark places it:
+ * - it starts a list item (at any indent);
+ * - it continues a paragraph that is in a list (no empty line between, the line above paragraph text in a
+ *   list): a lazy or continuation line, whatever its indent; a fence, heading, quote or HTML line at the
+ *   margin starts a block instead;
+ * - otherwise (after an empty line, or a line that starts a block) it is in the item above it whose content
+ *   column its indent reaches; an item line further in is a deeper one, and a margin line that starts no item
+ *   ends the search. An indent short of the content column, after a paragraph, is the paragraph's (one to three
+ *   spaces mean nothing there), and a hard break would join paragraphs or make a heading or a table.
+ * Read from lines, not from a parse, so every read decides alike: a read starts at a margin line outside any
+ * list, or at a top-level item's line, and the search never passes one. (Disclosed: a line after an item's
+ * open code block can read as a continuation.)
+ */
+function lineInList(text: string, lineAt: number, line: string, code: Array<[number, number]> = []): boolean {
+  if (LIST_ITEM_LINE.test(line)) return true;
+  const indent = indentWidthOf(line);
+  const blockStart = /^[ \t]*(?:`|~|#|>|<)/.test(line);
+  if (indent === 0 && blockStart) return false;
+  let sawBlank = false;
+  let at = lineAt;
+  while (at > 0) {
+    const previousStart = lineStart(text, at - 1);
+    const previous = text.slice(previousStart, at).replace(/(?:\r\n|\r|\n)$/, "");
+    at = previousStart;
+    if (!previous.trim()) {
+      sawBlank = true;
+      continue;
+    }
+    // A line of a code block (the parse knows them; a code block is never split by a read): a list marker in it
+    // isn't one. A code block at the margin ended any list above it.
+    const inCode = code.find(([from, to]) => previousStart + indentWidthOf(previous) >= from && previousStart < to);
+    if (inCode) {
+      if (indentWidthOf(text.slice(lineStart(text, inCode[0]), inCode[0] + 1)) === 0) return false;
+      sawBlank = true;
+      continue;
+    }
+    // Continuing the paragraph above: in a list exactly when that line is.
+    if (!sawBlank && !blockStart && paragraphText(previous)) return lineInList(text, previousStart, previous, code);
+    if (indent === 0) return false;
+    if (LIST_ITEM_LINE.test(previous)) {
+      if (indent >= itemContentColumn(previous)) return true;
+      if (indentWidthOf(previous) === 0) return false;
+      continue;
+    }
+    // A margin line that starts no item ends the search, unless it is a lazy line of an item (the item goes on).
+    if (indentWidthOf(previous) === 0 && !(paragraphText(previous) && lineInList(text, previousStart, previous, code))) return false;
+  }
+  return false;
+}
+
+/**
+ * After a block in a list taken with its lines: whether the list goes on at the next line, so a hard line break
+ * keeps it tight (#416 review S2-2). Not when the next line is at the margin and starts no item: the block ended
+ * the list there, and after a hard break that line would join the item's text (a lazy line); and not when it
+ * could underline a heading (`---`, `===`): after a hard break it would make the item's text one (P21). An
+ * empty line keeps both as they were. With no next line yet, or an empty one, the list goes on: a stream decides
+ * again when the line arrives (it shows the line after a cut only once it is complete).
+ */
+function listGoesOn(text: string, blockLineAt: number, nextAt: number, textAfter: boolean, code: Array<[number, number]>): boolean {
+  if (textAfter || nextAt >= text.length) return true;
+  const next = text.slice(nextAt, lineEnd(text, nextAt)).replace(/\r$/, "");
+  if (!next.trim()) return true;
+  if (/^[ \t]*(?:=+|-+)[ \t]*$/.test(next)) return false;
+  // Read as if the block's lines were an empty line: the next line is in a list only as an item, or at an item's
+  // content column (a paragraph line further left, after the block, isn't).
+  return lineInList(`${text.slice(0, blockLineAt)}\n${text.slice(nextAt)}`, blockLineAt + 1, next, code);
+}
+
+/**
+ * The paragraph break a cut leaves (PM rulings, round 6; the seam for the paragraph-break cut, #416): where the
+ * block was, an empty line, or in a list a hard line break (two spaces) so a tight list stays tight. Text before
+ * the block on its line keeps the break after it; a block that is its lines' whole text takes them and the
+ * line break that ends them: none after an empty line, else an empty line, or a hard break when the block is in
+ * a list. A bare list marker before the block goes with it (an empty item shows an empty bullet, or after a
+ * paragraph turns it into a heading), and then the line before says whether the break is a list's; or the
+ * marker stays before the text after the block on its line.
+ */
 function cleanCut(text: string, whole: Region, parsed: Parsed): [number, number, string, number?] | undefined {
   // A region that runs into the next line's start (a fence ended by its container) ends at its own line's end.
   let regionEnd = whole.end;
@@ -881,10 +1061,9 @@ function cleanCut(text: string, whole: Region, parsed: Parsed): [number, number,
   NON_SPACE.lastIndex = region.end;
   const afterAt = NON_SPACE.exec(text)?.index ?? text.length;
   const textAfter = afterAt < lineEndNoCr;
-  // In a list: the block's line starts with a list marker or an indent. Read from the line itself, not the
-  // parse, so every read decides alike whatever its bounds (a parse of a piece can see an empty list item where
-  // the whole reply sees a setext heading).
-  const inList = LIST_ITEM_LINE.test(text.slice(ls, region.start)) || /^[ \t]/.test(text.slice(ls, region.start + 1));
+  // A bare list marker before it ("- ```…"): the block is the item's first content, so the marker goes with a
+  // block that is its line's whole text, and stays before text after it on its line (#416 review P15).
+  const bareMarker = kept.trim() !== "" && LIST_ITEM_LINE.test(kept) && !kept.replace(LIST_ITEM_LINE, "").trim();
   // The reply's own line break (a CRLF reply gets CRLF): the one ending this line, the same in every read
   // whatever its bounds. A stream doesn't have it yet while the line is its last: "" asks it to wait for it
   // (the stored reply's last line, with none after it, gets a line feed).
@@ -892,20 +1071,27 @@ function cleanCut(text: string, whole: Region, parsed: Parsed): [number, number,
   const nl = known || "\n";
   // A break whose line ending isn't known yet: undefined (a stream waits for the line's end).
   const put = (cut: [number, number, string, number?]): [number, number, string, number?] | undefined => (!known && cut[2].includes("\n") ? undefined : cut);
-  if (kept.trim()) {
-    // Text before it on its line.
+  if (bareMarker && textAfter) {
+    // "- ```…{…} done": the item is "- done".
+    return put([ls + kept.length, afterAt, " "]);
+  }
+  if (kept.trim() && !bareMarker) {
+    // Text before it on its line: the break goes between that text and what follows (paragraphBreak).
     const keptEnd = ls + kept.length;
-    if (inList) return put([keptEnd, textAfter ? afterAt : lineEndNoCr, textAfter ? `  ${nl}` : "  "]);
+    if (!inRanges(parsed.htmlRanges, region.start) && lineInList(text, ls, text.slice(ls, region.start), parsed.codeRanges)) return put([keptEnd, textAfter ? afterAt : lineEndNoCr, textAfter ? `  ${nl}` : "  "]);
     return put([keptEnd, textAfter ? afterAt : lineEndNoCr, textAfter ? `${nl}${nl}` : nl]);
   }
-  // From its line's start: the line before decides the break.
+  // From its line's start (a bare marker too): the line before decides the break.
   const breakLength = le >= text.length ? 0 : text[le] === "\r" && text[le + 1] === "\n" ? 2 : 1;
   const end = textAfter ? afterAt : le + breakLength;
   if (ls > 0) {
     const previousStart = lineStart(text, ls - 1);
     const previousLine = text.slice(previousStart, ls).replace(/(?:\r\n|\r|\n)$/, "");
     if (!previousLine.trim()) return put([ls, end, ""]);
-    if (inList) {
+    // In a list, a hard line break: the block's own line decides, or for a bare-marker item that goes whole, the
+    // line before (with its only item gone, a list after a paragraph is gone too, P15).
+    // (A line in an HTML block is literal text: in no list.)
+    if (!inRanges(parsed.htmlRanges, bareMarker ? previousStart : region.start) && (bareMarker ? lineInList(text, previousStart, previousLine, parsed.codeRanges) : lineInList(text, ls, text.slice(ls, region.start + 1), parsed.codeRanges)) && listGoesOn(text, ls, end, textAfter, parsed.codeRanges)) {
       // A hard line break at the end of the line before (unless it has one): the list stays tight.
       if (/ {2}$/.test(previousLine)) return [ls, end, ""];
       // The cut takes the block's lines; the caller puts two spaces at the line before's end.
@@ -967,10 +1153,29 @@ function settledLine(masked: string, parsed: Parsed, heldAt: number): number {
   return best;
 }
 
-function settle(masked: string, best: number, regions: Array<Region & { original: [number, number] }>, reshapesBefore: number, toOriginal: (at: number) => number): { settle?: Settle } {
-  if (!best) return {};
-  // The regions cut before the settled line.
+/**
+ * Where a read settles: its settled line (settledLine), or, for a read stopped by its re-parse limit at a block
+ * that starts its own line at the margin, after an empty line or at the start of what this read has left,
+ * inside no container, that block's line. Its cut leaves the lines before it as they are (cleanCut takes only
+ * its own lines), so the next read can start there (#416 review: five or more blocks in a row, each on its own
+ * lines, had nowhere to settle and were read fail safe). The second value says the block's line was taken: it
+ * may be the start of what is left (every line before it in this read was cut), which settles past those cuts.
+ */
+function settledOrCappedLine(masked: string, parsed: Parsed, heldAt: number, capped: Classified["capped"]): [number, boolean] {
+  const line = settledLine(masked, parsed, heldAt);
+  if (capped !== "read" || heldAt < 0 || lineStart(masked, heldAt) !== heldAt) return [line, false];
+  if (!/^[^ \t\r\n\uFEFF]/.test(masked.slice(heldAt, heldAt + 1))) return [line, false];
+  // Its own fence starts there: only a container that starts before it counts.
+  if (parsed.containerRanges.some(([from, to]) => from < heldAt && heldAt < to)) return [line, false];
+  if (heldAt > 0 && masked.slice(lineStart(masked, heldAt - 1), heldAt).trim()) return [line, false];
+  return heldAt >= line ? [heldAt, true] : [line, false];
+}
+
+function settle(masked: string, best: number, atBlock: boolean, regions: Array<Region & { original: [number, number] }>, reshapesBefore: number, toOriginal: (at: number) => number): { settle?: Settle } {
+  if (!best && !atBlock) return {};
+  // The regions cut before the settled line (at a block at the start of what is left: past the cuts there).
   const original = toOriginal(best);
+  if (original <= 0) return {};
   const before = regions.filter((region) => region.original[0] < original);
   return {
     settle: {

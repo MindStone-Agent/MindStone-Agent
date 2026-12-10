@@ -24,7 +24,7 @@ trap 'rm -rf "${BASE}"' EXIT
 cd "${PROJECT_ROOT}"
 echo "== Persona proposal block cost smoke test (#416) =="
 git archive "${BASE_REF}" package.json tsconfig.base.json packages/mindstone-core/package.json packages/mindstone-core/tsconfig.json packages/mindstone-core/src | tar -x -C "${BASE}" || { echo "FAIL: can't extract ${BASE_REF} to compare against"; exit 1; }
-ln -s "${PROJECT_ROOT}/node_modules" "${BASE}/node_modules"
+# No node_modules for the baseline: its core imports only Node's own modules (never a link to ours).
 export PERF_BASE_CORE="${BASE}/packages/mindstone-core/src/index.ts"
 export PERF_BASE_REF="${BASE_REF}"
 
@@ -34,6 +34,7 @@ import { parse, postprocess, preprocess } from "micromark";
 const loaded = await import(process.env.PERF_BASE_CORE!);
 const base: typeof core = (loaded.ReplyStreamFilter ? loaded : loaded.default) as typeof core;
 if (!base?.ReplyStreamFilter) throw new Error(`${process.env.PERF_BASE_REF}'s core didn't load`);
+const blocks: any = await import("./packages/mindstone-core/src/channels/proposal-blocks.ts");
 
 const failures: string[] = [];
 function check(name: string, test: () => void): void {
@@ -47,14 +48,19 @@ function check(name: string, test: () => void): void {
   }
 }
 
-// The reference machine's calibration parse took 71 ms; slower machines get up to twice the fixed bounds.
+const cpu = () => {
+  const usage = process.threadCpuUsage();
+  return (usage.user + usage.system) / 1000;
+};
+// The reference machine's calibration parse took 71 ms of CPU; slower machines get up to twice the fixed bounds.
+// CPU time, as every timing here (#416 review: wall clock read 1.14 at load 30, loosening every bound).
 function calibration(): number {
   const doc = Array.from({ length: 2000 }, (_, index) => `Line ${index} with *some* words, a [link](x) and \`code\`.`).join("\n");
   const times: number[] = [];
   for (let run = 0; run < 7; run += 1) {
-    const start = performance.now();
+    const start = cpu();
     postprocess(parse().document().write(preprocess()(doc, undefined, true)));
-    times.push(performance.now() - start);
+    times.push(cpu() - start);
   }
   return times.sort((a, b) => a - b)[3]!;
 }
@@ -62,10 +68,6 @@ const scale = Math.min(2, Math.max(1, calibration() / 71));
 // PM ruling: a push 15 ms of CPU, a stored read 150 ms (the confirmed worst cases, 12 ms and about 120 ms, with headroom).
 const PUSH_MS = 15 * scale;
 const READ_MS = 150 * scale;
-const cpu = () => {
-  const usage = process.threadCpuUsage();
-  return (usage.user + usage.system) / 1000;
-};
 console.log(`machine scale ${scale.toFixed(2)} (fixed bounds: a push ${PUSH_MS.toFixed(1)} ms, a read ${READ_MS.toFixed(1)} ms); compared against ${process.env.PERF_BASE_REF}`);
 
 type Core = typeof core;
@@ -147,6 +149,32 @@ bounded("a 300-deep nested list with no proposal, read once", Array.from({ lengt
 // The deep-nesting guard itself (#421 review of 3dfbc77a, S1-1): `> > >` quotes, which the old guard took 2^depth on.
 bounded("a 30-deep quote written with spaces (> > > ...), no proposal, streamed", `Quote:\n\n${"> ".repeat(30)}deep\n\nThanks.`);
 bounded("a 32-deep quote written with spaces (> > > ...), no proposal, streamed", `Quote:\n\n${"> ".repeat(32)}deep\n\nThanks.`);
+// A run of openers on one line, then words (#416 review round 8: `(?:opener)+$` was quadratic on it): under
+// OPEN_LINE_LIMIT the line is read as it arrives, past it held whole until it ends (PM ruling).
+bounded("a 7.9 K line of openers, then words, streamed (under the open-line limit)", `Intro.\n\nHere ${"```mindstone-memory-proposal".repeat(270)} ${"word ".repeat(40)}\n\nDone.`);
+bounded("a 30 K line of openers, then words, streamed (past the open-line limit)", `Intro.\n\nHere ${"```mindstone-memory-proposal".repeat(1000)} ${"word ".repeat(40)}\n\nDone.`);
+check("stripping trailing openers is linear: a run of openers then a word, 32 K then 64 K characters, and a run of openers alone", () => {
+  for (const [name, make] of [
+    ["openers then a word", (size: number) => `Here ${"```mindstone-memory-proposal".repeat(Math.round(size / 28))} word`],
+    ["openers alone", (size: number) => `Here ${"```mindstone-memory-proposal ".repeat(Math.round(size / 29))}`],
+    ["backticks then a word", (size: number) => `Here ${"`".repeat(size)} word mindstone-memory-proposal`],
+  ] as const) {
+    const time = (text: string) => {
+      let best = Infinity;
+      for (let run = 0; run < 3; run += 1) {
+        const start = cpu();
+        blocks.stripTrailingOpeners(text);
+        best = Math.min(best, cpu() - start);
+      }
+      return best;
+    };
+    const small = time(make(32_000));
+    const large = time(make(64_000));
+    console.log(`  ${name}: ${ms(small)} -> ${ms(large)}`);
+    if (large > 5 * scale) throw new Error(`${name}: ${ms(large)} at 64 K`);
+    if (large >= 1 && large / Math.max(small, 0.25) > 2.5) throw new Error(`${name}: doubling took ${(large / Math.max(small, 0.25)).toFixed(2)} times the time`);
+  }
+});
 bounded("50 lines of a 32-deep quote written with spaces, then a block, read", `${Array.from({ length: 50 }, () => `${"> ".repeat(32)}x`).join("\n")}\n\n${B}mindstone-memory-proposal\n${MEMORY}\n${B}`, { streamed: false });
 // The reviewer's slowest ordinary-shaped read (h/budget.mts): three sections, each a 6 K sub-list with 4 blocks.
 const sections = (size: number) => Array.from({ length: 3 }, (_, section) => {
@@ -215,7 +243,6 @@ check("adversarial nestings: 40 seeded replies, no push over the bound, no read 
 
 // Scaling (PM ruling): doubling the input at most 2.5 times the work. Retried once, so one slow sample
 // isn't a failure; a superlinear cost fails both times.
-const blocks: any = await import("./packages/mindstone-core/src/channels/proposal-blocks.ts");
 function scaling(name: string, make: (size: number) => string, size: number, options: { streamed?: boolean } = {}): void {
   check(`scaling: ${name}, ${size.toLocaleString("en-US")} then ${(2 * size).toLocaleString("en-US")} characters`, () => {
     const sample = () => {
@@ -335,6 +362,31 @@ check("the characters parsed over a whole reply are linear in its length: stored
     if (stored > 16 * text.length || streamed > 16 * text.length) throw new Error(`more than 16 times the reply's length parsed: ${rows.at(-1)}`);
   }
   console.log(`  characters parsed: ${rows.join("; ")}`);
+});
+
+// PM ruling (round 8): the characters the stream parses stay within 16 times the reply's length at every push
+// size, as the stored path does (#416 review S2-1: short lines inside an open block re-read the whole stretch
+// on every line, 133 times the length at 7-character pushes and 459 times at 1).
+check("the characters the stream parses are at most 16 times the reply's length, at pushes of 1, 7, 64, 512 and 4,096 characters", () => {
+  const shapes: Array<[string, string]> = [
+    ["12 blocks of 900 short lines, each closed, then a line", Array.from({ length: 12 }, () => `${B}mindstone-memory-proposal\n${Array.from({ length: 900 }, () => "a").join("\n")}\n${B}\n\nOk.\n\n`).join("")],
+    ["one block of 900 short lines", `${B}mindstone-memory-proposal\n${Array.from({ length: 900 }, () => "a").join("\n")}\n${B}\n\nOk.\n\n`],
+    ["12 blocks of 200 JSON lines", Array.from({ length: 12 }, () => `${B}mindstone-memory-proposal\n{\n${Array.from({ length: 200 }, (_, index) => `"k${index}":${index},`).join("\n")}\n"path":"n.md","content":"x"}\n${B}\n\nOk.\n\n`).join("")],
+    ["the dense shape, 24 K", prefix(24_000)],
+    ["blocks in a row, each on its own lines (12)", `Here:\n\n${Array.from({ length: 12 }, (_, index) => `${B}mindstone-memory-proposal\n{"path":"n${index}.md","content":"x"}\n${B}`).join("\n\n")}\n\nDone.`],
+  ];
+  const rows: string[] = [];
+  for (const [name, text] of shapes) {
+    for (const size of [1, 7, 64, 512, 4_096]) {
+      const parsed = parsedBy(() => {
+        const filter = new core.ReplyStreamFilter();
+        for (let at = 0; at < text.length; at += size) filter.push(text.slice(at, at + size));
+      });
+      rows.push(`${name} @${size}: ${(parsed / text.length).toFixed(2)}x`);
+      if (parsed > 16 * text.length) throw new Error(`${name} at ${size}-character pushes: ${parsed} characters parsed for ${text.length} (${(parsed / text.length).toFixed(1)}x)`);
+    }
+  }
+  console.log(`  streamed: ${rows.join("; ")}`);
 });
 
 if (failures.length) {

@@ -9,7 +9,8 @@
 // `PROPOSAL_PATTERNS` or `GATEWAY_NOTE_PATTERNS`, or the check fails naming it.
 //
 // Each pattern runs (all matches for a global one) on long runs of every character it names and of every
-// pair of them, each ended by a character none of them matches, and on spaced and tabbed quotes 30, 60 and
+// pair of them, each ended by a character none of them matches, on runs of whole tokens it could repeat as
+// a group (an opener, a quote or list marker, a fence) ended by a word, and on spaced and tabbed quotes 30, 60 and
 // 120 deep, at two sizes. The slower of the two must stay under a fixed bound, and the larger size must take
 // at most 2.5 times the smaller where it takes a millisecond or more (a quadratic pattern takes 4 times). An exponential one is caught first, at
 // small depths, before it can stall the check.
@@ -118,6 +119,11 @@ export function adversarialInputs(re: RegExp): Array<[string, (size: number) => 
     inputs.push([`"> " quotes ${depth} deep`, lines("> ")]);
     inputs.push([`">\\t" quotes ${depth} deep`, lines(">\t")]);
     inputs.push([`" >" quotes ${depth} deep`, lines(" >")]);
+  }
+  // Runs of whole tokens a pattern can repeat as a group, then a word (#416 review: `(?:opener)+$` restarted at
+  // every opener of a run and was quadratic, which no run of one or two characters shows).
+  for (const token of ["```mindstone-memory-proposal", "~~~ js mindstone-persona-proposal", " ```mindstone-skill-proposal {", "```mindstone-memory-proposal ", "> ", "- ", "1. ", "```", "``` x", "mindstone-memory-proposal"]) {
+    inputs.push([`a run of ${JSON.stringify(token)}, then a word`, (size) => `${token.repeat(Math.max(1, Math.ceil(size / token.length)))} x`]);
   }
   inputs.push(["spaces, then a proposal opener", (size) => `${" ".repeat(size)}\`\`\`mindstone-persona-proposal`]);
   inputs.push(["backticks, then most of a name", (size) => `${"`".repeat(size)}mindstone-persona-x`]);
