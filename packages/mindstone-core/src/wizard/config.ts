@@ -41,6 +41,7 @@ import {
   type MindStoneSelectedProfile,
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
+import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -253,6 +254,9 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
       issues.push(`routing.${key} must be a model named as provider/model (one line, at most 200 characters)`);
     }
   }
+
+  // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
+  issues.push(...configIdIssues(config));
 
   // The usage price table and retention (#323).
   issues.push(...usageConfigIssues(config.usage));
@@ -2065,10 +2069,19 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
 } {
   const agentId = config.routing?.defaultAgentId ?? "default";
   const agent = config.agents?.[agentId];
+  // A file the agent's own settings name is the host's choice. The default one is built from the agent's id, so it
+  // must stay in the agents folder next to the config (GHSA-95v5-rhf2-g45c): one folder name, and inside that folder
+  // once links are followed. Anything else throws, and nothing is written.
+  const agentsRoot = resolvePathRelativeToConfig("agents", configPath);
+  const fromId = (file: string): string => {
+    const path = resolvePathRelativeToConfig(`agents/${agentId}/${file}`, configPath);
+    if (!isConfigId(agentId) || !isInsideFolder(agentsRoot, path)) throw new Error("the default agent's id isn't one folder name in the agents folder");
+    return path;
+  };
   return {
     agentId,
-    identityPath: resolvePathRelativeToConfig(agent?.identityPath ?? `agents/${agentId}/IDENTITY.md`, configPath),
-    userPath: resolvePathRelativeToConfig(agent?.userPath ?? `agents/${agentId}/USER.md`, configPath),
+    identityPath: agent?.identityPath ? resolvePathRelativeToConfig(agent.identityPath, configPath) : fromId("IDENTITY.md"),
+    userPath: agent?.userPath ? resolvePathRelativeToConfig(agent.userPath, configPath) : fromId("USER.md"),
   };
 }
 
