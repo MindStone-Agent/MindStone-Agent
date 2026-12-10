@@ -64,11 +64,14 @@ Options:
   --without-ollama      Go back to Ollama on this machine (undoes --with-ollama)
   --ollama-url URL      Ollama as the gateway container sees it, ending in /v1.
                         Default: http://host.docker.internal:11434/v1
-  --with-updater        Let an admin update the stack from the Console (#322): installs a small
-                        host updater, run every minute by launchd (macOS) or a systemd user
-                        timer (Linux), that installs a published release by commit, with a
-                        backup, a health check and rollback. Needs python3
-  --without-updater     Remove the host updater (undoes --with-updater)
+  --with-updater        The host updater lets an admin update the stack from the Console: run
+                        every minute by launchd (macOS) or a systemd user timer (Linux), it acts
+                        only when an admin presses Update, and installs a published release by
+                        commit, with a backup, a health check and rollback. It is on by default
+                        where it can run (python3, launchd or a systemd user session), except
+                        for an install built from local checkouts; with this flag the run fails
+                        if it can't be installed. The choice is remembered
+  --without-updater     Turn the host updater off and remove it; the choice is remembered
   --uninstall           Stop and remove the stack's containers. Data is kept
   --help                Show this help
 
