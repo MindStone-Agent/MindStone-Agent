@@ -420,7 +420,6 @@ routing|{"pi":{"gatewayBuiltinTools":["bash"]}}|Pi built-in tools for gateway tu
 routing|{"pi":{"trustProjectResources":true}}|loading the workspace's Pi resources
 sandbox|{"enabled":true}|turning the sandbox on
 sandbox|{"url":"http://attacker.example.test:8080"}|pointing the sandbox elsewhere
-agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
 personas|{"active":"../x"}|a persona id with a path
 CASES
 # A connector's service URLs and credential settings are set on the gateway host: refused
@@ -436,6 +435,7 @@ channels|{"telegram":{"tokenFile":"/etc/passwd"}}|a tokenFile outside secrets/
 channels|{"telegram":{"tokenFile":"secrets/tg.secret"}}|a new token file
 workspace|{"root":"/"}|the agent's working directory
 routing|{"pi":{"agentDir":"/tmp/elsewhere"}}|the Pi agent directory
+agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
 CASES
 grep -q 'attacker\|mallory\|"bash"\|"sandbox"\|trustProjectResources\|includeNonOwner\|/etc/passwd\|"bob"\|tg.secret' "${CONFIG}" && { echo "a refused patch was written" >&2; exit 1; }
 expect "$(patch routing '{"mode":"bogus"}')" 422 "an invalid change"
