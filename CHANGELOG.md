@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **The Personal Assistant says where Gmail and Google Calendar are set up** (#489 part 1). Its persona and its `email-triage` and `calendar-help` skills said both are set up in the channels section of the settings page, with advanced settings on. Since #467 their credential settings are set only on the gateway host, so the Console can't set them up. The text now says both are set up on the gateway host for now, links `docs/operations/EMAIL_CONNECTOR.md` and `docs/operations/CALENDAR_CONNECTOR.md`, tells the agent not to give Console steps for them, and says a Console card for them is coming, as are Microsoft 365 mail and calendar. `PERSONAS.md` and `SKILLS.md` say the same. A Personal Assistant persona or skill that is already installed keeps its old text.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.

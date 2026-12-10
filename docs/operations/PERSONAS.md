@@ -53,11 +53,12 @@ proposals and scopes of work with marked blanks instead of invented figures, sal
 **Personal Assistant:** says exactly what works today. Email works through the Gmail connector: new mail reaches the
 agent as it arrives, and every reply waits for approval; the agent can't search the mailbox or email someone new.
 Calendar works through the Google Calendar connector: the agent proposes an event and it's applied when the owner
-approves it; it can't read the calendar in a chat. Both connectors are set up in the channels section of the
-MindStone settings page, with advanced settings on, and both are smoke-tested against stub servers, not yet validated
-against live Gmail and Google Calendar. Meeting notes come from a transcript or notes the owner gives: nothing joins
-or records a meeting (the Teams connector is a design, not live). There are no timed reminders until scheduled tasks
-ship. It also builds .pptx decks with the deck service.
+approves it; it can't read the calendar in a chat. Both connectors are set up on the gateway host for now
+([EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md), [CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md)), not in the Console; a
+Console card for them is coming, and so are Microsoft 365 mail and calendar. Both are smoke-tested against stub
+servers, not yet validated against live Gmail and Google Calendar. Meeting notes come from a transcript or notes the
+owner gives: nothing joins or records a meeting (the Teams connector is a design, not live). There are no timed
+reminders until scheduled tasks ship. It also builds .pptx decks with the deck service.
 
 Both are also base personas in guided setup's persona step (`business_development_specialist`,
 `personal_assistant` in `packages/mindstone-core/src/profile/definitions.ts`, returned by `GET /admin/status` as

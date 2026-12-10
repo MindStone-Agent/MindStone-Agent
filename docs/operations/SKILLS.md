@@ -24,8 +24,8 @@ from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 | `proposal-writer` | Business Development Specialist: proposals and scopes of work (scope, deliverables, assumptions, exclusions, timeline) with marked blanks for every price and date the owner hasn't given. | about 2,500 characters | about 470 characters |
 | `deck-review` | Business Development Specialist: reviews a sales deck from its text or slide screenshots, or outlines one. | about 1,800 characters | about 400 characters |
 | `deck-builder` | Both personas: builds a .pptx with the deck service's `build_deck` tool, on the slide master when there is one; without it, says the deck service isn't turned on and gives the outline. | about 1,900 characters | about 380 characters |
-| `email-triage` | Personal Assistant: summaries, commitments and draft replies for mail the email connector brings in or the owner pastes; every reply waits for approval. | about 2,900 characters | about 400 characters |
-| `calendar-help` | Personal Assistant: proposes Google Calendar events to create or change (applied after approval) and plans from an agenda the owner gives. | about 2,900 characters | about 390 characters |
+| `email-triage` | Personal Assistant: summaries, commitments and draft replies for mail the email connector brings in or the owner pastes; every reply waits for approval. | about 3,600 characters | about 400 characters |
+| `calendar-help` | Personal Assistant: proposes Google Calendar events to create or change (applied after approval) and plans from an agenda the owner gives. | about 3,300 characters | about 390 characters |
 | `meeting-notes` | Personal Assistant: notes (summary, decisions, action items with owners and dates, open questions) from a transcript or notes the owner gives. | about 2,100 characters | about 440 characters |
 | `deliverable-tracker` | Personal Assistant: saves the deliverables the owner asks to track, lists them back from memory, and plans one with `todo`. | about 2,300 characters | about 420 characters |
 | `assessment-plan` | Scopes a security assessment as a plan: assets, methods, rules of engagement, authorization, deliverables. Suggested by the Security Assessment Analyst base persona. | about 3,300 characters | about 460 characters |
@@ -60,9 +60,12 @@ chat; meeting notes come only from a transcript or notes the owner gives, since
 nothing joins or records a meeting (the Teams connector is a design, not live);
 and there are no timed reminders until scheduled tasks ship. Each skill says
 how to set up its connector when it isn't there: Gmail and Google Calendar are
-set up in the channels section of the MindStone settings page, with advanced
-settings on. The email and calendar connectors are smoke-tested against stub
-servers; live Gmail and Google Calendar haven't been validated yet.
+set up on the gateway host for now ([EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md),
+[CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md)), not in the Console, and the
+skill says not to give Console steps for them; a Console card for them is
+coming, and so are Microsoft 365 mail and calendar. The email and calendar
+connectors are smoke-tested against stub servers; live Gmail and Google
+Calendar haven't been validated yet.
 
 The tool-use eval has 29 cases for them (`skill-bizdev-*`, `skill-deck-builder-*`, `skill-pa-*`): a
 request that matches a skill expects `skill_load` with that skill's id (the
