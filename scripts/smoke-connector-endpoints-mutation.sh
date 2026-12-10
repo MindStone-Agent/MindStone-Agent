@@ -71,16 +71,23 @@ a location written as an object under a setting named as a file or folder accept
 memory.files refused as if it were a location (#467 r3)|packages/mindstone-gateway/src/index.ts|&& !SETTING_GROUPS_NAMED_LIKE_PATHS.has(|&& !new Set().has(
 an agent's id read as a setting name (#467 r3)|packages/mindstone-gateway/src/index.ts|index > 0 && !(named && index === 1);|index > 0;
 deleting a whole agent refused for its host-set files (#467 r3)|packages/mindstone-gateway/src/index.ts|    if (configValueAt(current, entry) !== undefined && configValueAt(next, entry) === undefined) return false;|    if (false) return false;
-ids: not checked when the config is validated (#467 r3)|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configIdIssues(config));|  void configIdIssues;
-ids: the default agent id not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("routing.defaultAgentId", c.routing?.defaultAgentId);|  void one;
-ids: the active workflow not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("workflows.active", c.workflows?.active);|  void 0;
-ids: the active persona not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("personas.active", c.personas?.active);|  void 0;
+ids: not checked when the config is validated (#467 r3)|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configIdIssues(config, options.before));|  void configIdIssues;
+ids: the default agent id not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("routing.defaultAgentId", c.routing?.defaultAgentId, (value) => value === b.routing?.defaultAgentId);|  void one;
+ids: the active workflow not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("workflows.active", c.workflows?.active, (value) => value === b.workflows?.active);|  void 0;
+ids: the active persona not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("personas.active", c.personas?.active, (value) => value === b.personas?.active);|  void 0;
 ids: route rules not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|    if (!Array.isArray(routes)) continue;|    if (!Array.isArray(routes) {PIPE}{PIPE} routes.length >= 0) continue;
-ids: agent keys not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|if (!isConfigId(key)) issues.push(|if (false) issues.push(
+ids: agent keys not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|if (!isConfigId(key) && (checkAll {PIPE}{PIPE} !Object.hasOwn(had, key))) issues.push(|if (false) issues.push(
 setup's scaffold written through a link out of the agents folder (#467 r3)|packages/mindstone-core/src/wizard/config.ts|    if (!isConfigId(agentId) {PIPE}{PIPE} !isInsideFolder(agentsRoot, path)) throw|    if (!isConfigId(agentId)) throw
 the folder check judged by name only (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  return real !== "" && !real.startsWith("..") && !isAbsolute(real);|  return true;
 setup's scaffold built from any default agent id (#467 r3)|packages/mindstone-core/src/wizard/config.ts|    if (!isConfigId(agentId) {PIPE}{PIPE} !isInsideFolder(agentsRoot, path)) throw|    if (false) throw
 the workflow loader takes any id (#467 r3)|packages/mindstone-core/src/workflow/load.ts|  if (!isConfigId(workflowId)) {|  if (false) {
+ids: one already in the config blocks a save that doesn't set it (#467 r4)|packages/mindstone-core/src/security/config-ids.ts|(checkAll {PIPE}{PIPE} !kept(value))|true
+ids: an agent key already in the config blocks a save (#467 r4)|packages/mindstone-core/src/security/config-ids.ts|(checkAll {PIPE}{PIPE} !Object.hasOwn(had, key))|true
+ids: a section save checks every id in the config (#467 r4)|packages/mindstone-gateway/src/index.ts|        issues = validateMindStoneConfig(next, { before: current });|        issues = validateMindStoneConfig(next);
+ids: turning shell tools off checks every id in the config (#467 r4)|packages/mindstone-gateway/src/index.ts|      issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks turning tools off|      issues = validateMindStoneConfig(next); // an id already in the config never blocks turning tools off
+ids: a save doesn't mention a bad id already in the config (#467 r4)|packages/mindstone-gateway/src/index.ts|configIdIssues(next).length > 0 ? [STORED_ID_NOTE] : []|[]
+setup's scaffold written through a link at the agent's file or its backup (#467 r4)|packages/mindstone-core/src/wizard/config.ts|      if (link) throw new Error("the default agent's files are links, which are never written through");|      void link;
+setup's scaffold creating a missing file through a link (#467 r4)|packages/mindstone-core/src/wizard/config.ts|existsSync(path) ? { encoding: "utf-8" } : { encoding: "utf-8", flag: "wx" }|{ encoding: "utf-8" }
 doctor: id settings not checked (#467 r3)|packages/mindstone-core/src/doctor/doctor.ts|check(checks, idIssues.length ? "fail" : "pass", "config.ids"|check(checks, "pass", "config.ids"
 the Brave key's allowance covers every tools setting|packages/mindstone-gateway/src/index.ts|/^tools\.web\.search\.tokenFile$/]|/^tools\./]
 the connector token files' allowance covers every connector setting|packages/mindstone-gateway/src/index.ts|[/^channels\.[^.]+\.[A-Za-z]*File$/,|[/^channels\./,

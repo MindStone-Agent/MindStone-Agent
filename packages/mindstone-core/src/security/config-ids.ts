@@ -20,30 +20,44 @@ export function isConfigId(value: unknown): value is string {
 
 const ID_RULE = "must be one folder name (no \"/\" or \"\\\", no control characters, not starting with \".\")";
 
-/** What is wrong with the config's id settings (the list above); empty when nothing is. Names the setting, never the value. */
-export function configIdIssues(config: unknown): string[] {
+type IdSettings = {
+  routing?: { defaultAgentId?: unknown };
+  agents?: unknown;
+  personas?: { active?: unknown; routes?: unknown };
+  workflows?: { active?: unknown; routes?: unknown };
+};
+
+/** The ids a route list's rules name in this field. */
+function routeIds(routes: unknown, field: string): unknown[] {
+  return Array.isArray(routes) ? routes.map((rule) => (rule && typeof rule === "object" && !Array.isArray(rule) ? (rule as Record<string, unknown>)[field] : undefined)) : [];
+}
+
+/**
+ * What is wrong with the config's id settings (the list above); empty when nothing is. Names the setting, never the
+ * value. With `before` (the config a write starts from), only an id the write sets or changes counts: one already in
+ * the config stays as it is (the doctor reports it, and each place that builds a path from it refuses it), so it never
+ * blocks an unrelated save, and changing it to a good one, or removing it, saves.
+ */
+export function configIdIssues(config: unknown, before?: unknown): string[] {
   const issues: string[] = [];
-  const c = (config ?? {}) as {
-    routing?: { defaultAgentId?: unknown };
-    agents?: unknown;
-    personas?: { active?: unknown; routes?: unknown };
-    workflows?: { active?: unknown; routes?: unknown };
+  const c = (config ?? {}) as IdSettings;
+  const b = (before ?? {}) as IdSettings;
+  const checkAll = before === undefined;
+  const one = (label: string, value: unknown, kept: (value: unknown) => boolean) => {
+    if (value !== undefined && !isConfigId(value) && (checkAll || !kept(value))) issues.push(`${label} ${ID_RULE}`);
   };
-  const one = (label: string, value: unknown) => {
-    if (value !== undefined && !isConfigId(value)) issues.push(`${label} ${ID_RULE}`);
-  };
-  one("routing.defaultAgentId", c.routing?.defaultAgentId);
+  one("routing.defaultAgentId", c.routing?.defaultAgentId, (value) => value === b.routing?.defaultAgentId);
   if (c.agents && typeof c.agents === "object" && !Array.isArray(c.agents)) {
-    for (const key of Object.keys(c.agents)) if (!isConfigId(key)) issues.push(`an agent's id (a key of agents) ${ID_RULE}`);
+    const had = b.agents && typeof b.agents === "object" && !Array.isArray(b.agents) ? (b.agents as object) : {};
+    for (const key of Object.keys(c.agents)) if (!isConfigId(key) && (checkAll || !Object.hasOwn(had, key))) issues.push(`an agent's id (a key of agents) ${ID_RULE}`);
   }
-  one("personas.active", c.personas?.active);
-  one("workflows.active", c.workflows?.active);
+  one("personas.active", c.personas?.active, (value) => value === b.personas?.active);
+  one("workflows.active", c.workflows?.active, (value) => value === b.workflows?.active);
   for (const [section, field] of [["personas", "personaId"], ["workflows", "workflowId"]] as const) {
     const routes = c[section]?.routes;
     if (!Array.isArray(routes)) continue;
-    routes.forEach((rule, index) => {
-      if (rule && typeof rule === "object" && !Array.isArray(rule)) one(`${section}.routes[${index}].${field}`, (rule as Record<string, unknown>)[field]);
-    });
+    const was = routeIds(b[section]?.routes, field);
+    routeIds(routes, field).forEach((value, index) => one(`${section}.routes[${index}].${field}`, value, (id) => was.includes(id)));
   }
   return issues;
 }
