@@ -1,0 +1,28 @@
+{
+  "settingKeys": [
+    "apiBaseUrl",
+    "baseUrl",
+    "openIdMetadataUrl",
+    "spoolDir",
+    "tokenUrl"
+  ],
+  "suffixes": [
+    "Env",
+    "File"
+  ],
+  "consoleTokenFiles": {
+    "discord": {
+      "tokenFile": "secrets/discord-bot.token"
+    },
+    "slack": {
+      "appTokenFile": "secrets/slack-app.token",
+      "tokenFile": "secrets/slack-bot.token"
+    },
+    "teams": {
+      "tokenFile": "secrets/teams-app.secret"
+    },
+    "telegram": {
+      "tokenFile": "secrets/telegram-bot.token"
+    }
+  }
+}

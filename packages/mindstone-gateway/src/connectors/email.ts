@@ -14,6 +14,7 @@ import {
   type MindStoneConnector,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
+import { connectorEndpoint } from "./endpoints.js";
 
 /**
  * Email connector MVP (issue #21), Gmail-first on the #16 framework via a
@@ -36,8 +37,6 @@ import {
  * code path against a local stub.
  */
 
-const DEFAULT_API_BASE = "https://gmail.googleapis.com";
-const DEFAULT_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_QUERY = "is:unread newer_than:7d";
 const DEFAULT_MAX_BODY_CHARS = 8000;
@@ -401,8 +400,10 @@ function resolveExtraCredential(ctx: ConnectorContext, envKey: string, fileKey: 
 
 export function gmailProviderFromContext(ctx: ConnectorContext): GmailProvider {
   if (!ctx.credential) throw new Error("email refresh token is not resolved (configure tokenEnv or tokenFile)");
-  const apiBaseUrl = (typeof ctx.channelConfig.apiBaseUrl === "string" && ctx.channelConfig.apiBaseUrl.trim() ? ctx.channelConfig.apiBaseUrl.trim() : DEFAULT_API_BASE).replace(/\/+$/, "");
-  const tokenUrl = typeof ctx.channelConfig.tokenUrl === "string" && ctx.channelConfig.tokenUrl.trim() ? ctx.channelConfig.tokenUrl.trim() : DEFAULT_TOKEN_URL;
+  // The access token goes to apiBaseUrl and the client secret and refresh token to tokenUrl, so each may only be
+  // Google's own (connectors/endpoints.ts).
+  const apiBaseUrl = connectorEndpoint("email", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "email").replace(/\/+$/, "");
+  const tokenUrl = connectorEndpoint("email", "tokenUrl", ctx.channelConfig.tokenUrl, "email");
   return new GmailProvider({
     apiBaseUrl,
     tokenUrl,
