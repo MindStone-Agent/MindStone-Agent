@@ -482,7 +482,7 @@ install_updater_agent() {
   # in places: refuse the characters those would change.
   local p
   for p in "${INSTALL_DIR}" "${docker_dir}"; do
-    [[ "${p}" != *[%\$\"\\\`]* && "${p}" != *$'\n'* ]] || fail "--with-updater can't use a path with % \$ \" \\ or a backquote in it: ${p}"
+    [[ "${p}" != *[%\$\"\\\`]* && "${p}" != *$'\n'* ]] || { agent_failed "the host updater can't use a path with % \$ \" \\ or a backquote in it: ${p}"; return 1; }
   done
   [[ -f "${INSTALL_DIR}/updater/updater.conf" ]] || cat > "${INSTALL_DIR}/updater/updater.conf" <<'CONF'
 # The host updater's settings (#322). It installs releases of MindStone-Agent/MindStone-Agent and
@@ -1121,7 +1121,17 @@ MSG
     warn "The host updater couldn't be checked from here (${updater_skip}): it's left as it was."
   elif [[ "${updater_mode}" == "on" ]]; then
     if [[ -n "${updater_flag}" ]]; then
-      install_updater_agent
+      if ! install_updater_agent soft; then
+        # The choice stays recorded; what is in effect is put right first (#453 review 5): an updater that was on
+        # is left as it was, one that wasn't is unavailable, its files taken out and the gateway told. So a run
+        # again without the flag never takes it for one that was on.
+        if [[ "${previous_updater}" != "on" ]]; then
+          remove_updater_agent >/dev/null 2>&1 || true
+          env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
+          dc up -d --no-deps gateway >/dev/null 2>&1 || true
+        fi
+        fail "--with-updater: launchd or systemd didn't load the host updater (see the warning above). The admin account isn't set up yet: run the installer again once it can load, or without --with-updater, to finish the install."
+      fi
     elif ! install_updater_agent soft; then
       updater_upgraded=""
       if [[ "${previous_updater}" == "on" ]]; then

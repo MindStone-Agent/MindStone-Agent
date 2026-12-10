@@ -458,9 +458,45 @@ held_pid=$!
 wait_state running 20 || { rm -f "${T}/hold"; echo "the second held run should say running" >&2; exit 1; }
 kill -9 "${held_pid}" 2>/dev/null || true; wait "${held_pid}" 2>/dev/null || true
 rm -f "${T}/hold"
+[[ "$(sed -n 's/^pid=//p' "${DIR}/updater/.lock/owner" 2>/dev/null)" == "${held_pid}" ]] || { echo "the lock should name the run that holds it (pid ${held_pid}): $(cat "${DIR}/updater/.lock/owner" 2>/dev/null)" >&2; exit 1; }
+# Taken over by the next run at once, not after six hours (#453 review 5).
+run
+want "${S}/status.json" state failed "a run killed in its network phase: the next run takes its lock over at once"
+want_like "${S}/status.json" error "*interrupted*" "the reason says interrupted"
+[[ ! -e "${DIR}/updater/.lock" ]] || { echo "the run that took the lock over should leave none behind" >&2; exit 1; }
+[[ "$(gateway_decision)" == ok ]] || { echo "after an interrupted run is marked failed, a request should be accepted" >&2; exit 1; }
+
+# --- 15. Whose lock it is (#453 review 5). The boot this machine is in, read as the updater reads it.
+if [[ -r /proc/sys/kernel/random/boot_id ]]; then this_boot="$(cat /proc/sys/kernel/random/boot_id)"; else this_boot="$(sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')"; fi
+[[ -n "${this_boot}" ]] || { echo "this machine's boot couldn't be read" >&2; exit 1; }
+busy_status() { printf '%s' '{"state":"running","version":"0.3.0-beta","backup":"/x"}' > "${S}/status.json"; }
+own_lock() { mkdir -p "${DIR}/updater/.lock"; printf 'pid=%s\nboot=%s\n' "$1" "$2" > "${DIR}/updater/.lock/owner"; }
+# A live updater run in this boot holds it: left alone, its status untouched.
+(exec -a mindstone-updater.sh sleep 60) & live_pid=$!
+sleep 0.3
+fresh; busy_status; own_lock "${live_pid}" "${this_boot}"
+run
+want "${S}/status.json" state running "a live run's lock is left alone"
+[[ -d "${DIR}/updater/.lock" ]] || { echo "a live run's lock should stay" >&2; exit 1; }
+# The same live process, but the lock is from an earlier boot: taken over.
+own_lock "${live_pid}" "an-earlier-boot"
+run
+want "${S}/status.json" state failed "a lock from an earlier boot is taken over"
+kill "${live_pid}" 2>/dev/null || true; wait "${live_pid}" 2>/dev/null || true
+# Its id now belongs to another program (not the updater): taken over.
+sleep 60 & other_pid=$!
+fresh; busy_status; own_lock "${other_pid}" "${this_boot}"
+run
+want "${S}/status.json" state failed "a lock whose id is now another program's is taken over"
+kill "${other_pid}" 2>/dev/null || true; wait "${other_pid}" 2>/dev/null || true
+# A lock that names no run, and is fresh: left alone (an older updater's, or one being taken this instant).
+fresh; busy_status; rm -rf "${DIR}/updater/.lock"; mkdir "${DIR}/updater/.lock"
+run
+want "${S}/status.json" state running "a fresh lock that names no run is left alone"
+# The same lock, over six hours old: taken over, as before.
 touch -t "$(date -v-7H +%Y%m%d%H%M 2>/dev/null || date -d '7 hours ago' +%Y%m%d%H%M)" "${DIR}/updater/.lock"
 run
-want "${S}/status.json" state failed "a run killed in its network phase, once its lock is stale"
-want_like "${S}/status.json" error "*interrupted*" "the reason says interrupted"
+want "${S}/status.json" state failed "a lock that names no run, over six hours old, is taken over"
+rm -f "${S}/status.json"
 
 echo "Host updater smoke test passed."

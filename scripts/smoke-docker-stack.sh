@@ -349,9 +349,17 @@ expl_rc=0
 PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj LAUNCHCTL_FAIL=1 \
   bash ./install-stack.sh --dir "${EXPL}" --with-updater --admin-email explicit-fail@example.com </dev/null >/dev/null 2>&1 || expl_rc=$?
 check "an explicit --with-updater that won't load fails, after the stack started (#453 review 4)" '[[ "${expl_rc}" != 0 && -e "${TMP_DIR}/started-explproj" ]]'
+check "and what it leaves in effect is unavailable, the choice kept and no plist left (#453 review 5)" '[[ "$(sed -n "s/^MINDSTONE_UPDATER=//p" "${EXPL}/.env")" == unavailable && "$(sed -n "s/^MINDSTONE_UPDATER_CHOSEN=//p" "${EXPL}/.env")" == on && ! -e "${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-explproj.plist" ]]'
 expl_again="$(PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj \
   bash ./install-stack.sh --dir "${EXPL}" --with-updater --admin-email explicit-fail@example.com </dev/null 2>&1)"
 check "and running it again once launchd can load it finishes the install, admin and password pointer included (#453 review 4)" '[[ -f "${EXPL}/.admin-created" && "${expl_again}" == *"${EXPL}/admin-password"* && "$(sed -n "s/^MINDSTONE_UPDATER=//p" "${EXPL}/.env")" == on ]]'
+# The same failure, then a run again without the flag that still can't load it: never taken for one that was on.
+EXPL2="${TMP_DIR}/explicit-fail-noflag"
+PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj2 LAUNCHCTL_FAIL=1 \
+  bash ./install-stack.sh --dir "${EXPL2}" --with-updater --admin-email explicit-fail2@example.com </dev/null >/dev/null 2>&1 || true
+expl_noflag="$(PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=explproj2 LAUNCHCTL_FAIL=1 \
+  bash ./install-stack.sh --dir "${EXPL2}" --admin-email explicit-fail2@example.com </dev/null 2>&1)" || true
+check "a run again without the flag, still unable to load it, doesn't call it left as it was: unavailable (#453 review 5)" '[[ "$(sed -n "s/^MINDSTONE_UPDATER=//p" "${EXPL2}/.env")" == unavailable && "${expl_noflag}" != *"left as it was"* && "${expl_noflag}" == *"launchd or systemd didn'"'"'t load it"* && -f "${EXPL2}/.admin-created" ]]'
 # --- #453: the host updater is on by default. MINDSTONE_UPDATER_CHOSEN is the choice (on/off), MINDSTONE_UPDATER
 # what is in effect (on/off/unavailable). Never chose: on; an old off or no key, upgraded: on, and the summary says so.
 default_out="$(run_installer "${INSTALL}" 2>&1)"

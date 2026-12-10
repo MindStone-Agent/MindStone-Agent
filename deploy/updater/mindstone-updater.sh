@@ -142,17 +142,44 @@ beat() {
 }
 beat
 
-# --- 2. One run at a time.
+# --- 2. One run at a time. The lock names its run (process id) and the boot it ran in (#453 review 5), so a run
+# that died (a reboot, a kill) is taken over by the next run at once and marked failed below, instead of
+# holding the Updates card at "Updating" for hours.
 LOCK="${UPD}/.lock"
+boot_id() {
+  if [[ -r /proc/sys/kernel/random/boot_id ]]; then
+    cat /proc/sys/kernel/random/boot_id
+  else
+    sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p'
+  fi
+}
+BOOT_ID="$(boot_id)"
+# True when the lock's run is gone: it was taken in an earlier boot, or no process with its id is this updater
+# (an id the system has since given to something else counts as gone). A lock that names no run (an older
+# updater's, or one this instant between taking it and naming itself) is never judged here.
+lock_owner_gone() {
+  local pid boot
+  [[ -f "${LOCK}/owner" ]] || return 1
+  pid="$(sed -n 's/^pid=//p' "${LOCK}/owner" | head -n 1)"
+  boot="$(sed -n 's/^boot=//p' "${LOCK}/owner" | head -n 1)"
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+  if [[ -n "${boot}" && -n "${BOOT_ID}" && "${boot}" != "${BOOT_ID}" ]]; then return 0; fi
+  ps -p "${pid}" -o command= 2>/dev/null | grep -q 'mindstone-updater' && return 1
+  return 0
+}
 if ! mkdir "${LOCK}" 2>/dev/null; then
-  # A lock older than six hours is from a run that died (a reboot mid-update): take it over.
-  if [[ -n "$(find "${LOCK}" -maxdepth 0 -mmin +360 2>/dev/null)" ]]; then
+  if lock_owner_gone; then
+    rm -rf "${LOCK}" && mkdir "${LOCK}" || exit 0
+    log "took over the lock of a run that is gone"
+  # Any lock older than six hours (one that names no run, or a run that hung) is taken over, as before.
+  elif [[ -n "$(find "${LOCK}" -maxdepth 0 -mmin +360 2>/dev/null)" ]]; then
     rm -rf "${LOCK}" && mkdir "${LOCK}" || exit 0
     log "took over a stale lock"
   else
     exit 0
   fi
 fi
+printf 'pid=%s\nboot=%s\n' "$$" "${BOOT_ID}" > "${LOCK}/owner"
 HEARTBEAT_PID=""
 trap 'rm -rf "${LOCK}"; [[ -z "${HEARTBEAT_PID}" ]] || kill "${HEARTBEAT_PID}" 2>/dev/null || true' EXIT
 
@@ -396,7 +423,8 @@ date +%s > "${LAST}"
 STARTED_BACKUP=1
 # A run can take longer than the gateway waits for a heartbeat (a rebuild, then up to HEALTH_TIMEOUT_SECONDS):
 # it keeps beating once a minute until it ends (#453), so the Updates card never takes it for silent.
-( while sleep 60; do beat; done ) >/dev/null 2>&1 &
+# It stops on its own if this run is killed outright, so a dead run never looks alive.
+( while sleep 60 && kill -0 "$$" 2>/dev/null; do beat; done ) >/dev/null 2>&1 &
 HEARTBEAT_PID=$!
 touch "${LOCK}" 2>/dev/null || true
 mkdir -p "${BK}/files"
