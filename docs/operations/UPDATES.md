@@ -66,17 +66,20 @@ Both endpoints are admin-only, behind the same credential and role as the rest o
 
 ## Updating from the Console (host updater)
 
-An admin can install a newer release from the Console's MindStone settings > Updates, once the install has the host updater. Install it with the stack installer:
+An Admin can install a newer release from the Console's MindStone settings > Updates. **The host updater is on by default** (#453): `install-stack.sh` installs it on macOS and Linux unless you run it with `--without-updater`. **It never acts on its own: it only applies an Admin's request from the Console.**
 
-```bash
-install-stack.sh --with-updater
-```
+- **Turning it off:** run the installer with `--without-updater`. The choice is remembered (`MINDSTONE_UPDATER_CHOSEN=off` in `.env`), and so is `--with-updater` (`on`), so a later run keeps it. `MINDSTONE_UPDATER` says what is in effect: `on`, `off` or `unavailable`.
+- **Upgrading an install made by 0.3.6-beta or earlier:** an install whose installer left the updater off without you choosing (`MINDSTONE_UPDATER=off`, or no `MINDSTONE_UPDATER` at all from the oldest installers, and no choice recorded) counts as never having chosen. **Upgrading turns on the host updater, which only acts when an Admin presses Update. To keep it off, run the installer with `--without-updater`.** The installer's summary says so when it happens.
+- **Where it can't run:** without `python3`, launchd (macOS) or a systemd user session (Linux), an explicit `--with-updater` fails. Otherwise an updater that is already on is left exactly as it was (the run may come from a shell without that user's session, such as `su` or cron), and the summary says it couldn't check it. One that wasn't on is `unavailable`: the installer installs the stack without it, says why, and records no choice, so a later run tries again. A launchd job that is already loaded with the same plist is left alone. If launchd or systemd won't load it (an install over SSH with no GUI session, say), an updater that was on is left as it was (a launchd job this run unloaded to load a changed plist loads again at the user's next login, and the summary says so), and one that wasn't is `unavailable`, its plist or units taken out and the gateway told. Only an explicit `--with-updater` on that run fails, after putting `MINDSTONE_UPDATER` right (left as it was if it was on, otherwise `unavailable`, its plist or units taken out; the choice stays `on`): after the stack is up, before the admin account and the summary, so running the installer again once it can load (or without the flag) finishes the install. An install built from local checkouts (`--source`, `--console-source`) has it off unless you choose it, because the updater doesn't update such an install.
+- **The release checks are separate:** `updates.check: false` (gateway config) stops the gateway checking for releases on its own. It doesn't remove the updater.
 
 It installs a small script, `<dir>/updater/mindstone-updater.sh`, that runs every minute as your user:
 - **macOS:** a launchd agent (`~/Library/LaunchAgents/com.mindstone.mindstone-updater-<project>.plist`).
-- **Linux:** a systemd user timer (`mindstone-updater-<project>.timer`). To keep it running while you are logged out, run `loginctl enable-linger $USER`.
+- **Linux:** a systemd user timer (`mindstone-updater-<project>.timer`). A user timer runs only while that user is logged in, unless lingering is on. The installer turns lingering on for the install user when it can without a password (`loginctl enable-linger`), and the summary says so, because it changes how that user's services run after logout (`loginctl disable-linger <user>` undoes it). It does this once per user: `~/.config/mindstone/linger-set` (under `$XDG_CONFIG_HOME` when that is set) records it, and if lingering is turned off later, no installer run turns it on again, in any install folder. When it can't, the summary says **Update now** works only while that user is logged in, and gives the command (`sudo loginctl enable-linger <user>`). The Console's Updates card gives the same warning.
 
-It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without-updater` (or `--uninstall`) removes it. Windows (`install-stack.ps1`) has no updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): `-WithUpdater` there says so and installs without it.
+It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without-updater` (or `--uninstall`) removes it. Windows (`install-stack.ps1`) has no updater yet ([#357](https://github.com/MindStone-Agent/MindStone-Agent/issues/357)): `-WithUpdater` there says so and installs without it, and the Updates card shows the PowerShell command instead.
+
+**The installer's summary** says which applies: the updater is on (and acts only when an Admin presses Update), it is off by your choice, it isn't installed and why, or it was left as it was because this run couldn't check it. Its update and uninstall commands are the installed release's own installer, pinned to that release, never `main`'s.
 
 ### What an update does
 
@@ -95,7 +98,11 @@ It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without
    - the MindStone Console release its notes name is checked and resolved the same way.
 
    The install then uses those two commits, so a tag moved later can't change what was installed.
-5. **It backs up first.** Into `<dir>/backups/<time>/` (mode 700) it copies `.env`, `gateway.env`, `console.env`, `search.env`, `compose.yml`, `compose.override.yml`, `librechat.yaml` and `updater.conf`, plus the gateway's data volumes (`gateway-runtime`, `pi-agent`) as tar files.
+5. **It backs up first.** Into `<dir>/backups/<time>/` (mode 700) it copies `.env`, `gateway.env`, `console.env`, `search.env`, `compose.yml`, `compose.override.yml`, `librechat.yaml` and `updater.conf`, plus the gateway's data volumes (`gateway-runtime`, `pi-agent`) as tar files, and **the Console's database** as `mongodb.archive.gz` (`mongodump --archive --gzip` inside the `mongodb` container, #453). An update never runs without the database backup: if `mongodump` is missing, fails, or writes nothing, the update stops before anything changes, and the unfinished backup is taken out again. **Only the newest 5 backups are kept** (`BACKUP_KEEP` in `updater.conf`); a folder that holds only a stopped run's log goes after 7 days. To restore the database from a backup (the stack running):
+
+   ```bash
+   cd <dir> && docker compose exec -T mongodb mongorestore --archive --gzip --drop < backups/<time>/mongodb.archive.gz
+   ```
 6. **It installs and checks health.** It runs that release's own `install-stack.sh` with both commits, then waits up to `HEALTH_TIMEOUT_SECONDS` (600) for the gateway's `/health` and the Console's login page.
 7. **It rolls back on failure.** If the install fails or the health check doesn't pass, it runs the previous version's installer with the previous refs (from `.env`) and checks again.
 
@@ -103,9 +110,10 @@ It needs `python3`, `curl` and `docker` on the host. `install-stack.sh --without
 
 It writes its status to `<dir>/data/update-status/status.json`. The states are `running`, `succeeded`, `rolling_back`, `rolled_back`, `rollback_failed`, `failed`, `refused` and `rejected`.
 - **Backup and log:** a status from an update that started (`running` onwards) names the backup folder and the log. `failed`, `refused` and `rejected` before that carry only the reason.
+- **Heartbeat:** the updater writes `updater.json` every run, and once a minute while an update runs, so the gateway never takes a long update for a silent updater.
 - **Interruptions:** a run that died (a reboot, a kill) leaves `running`. The next run marks it `failed`, so the Console can ask again.
 - **History:** every outcome is appended to `history.jsonl` in the same folder.
-- **An install by hand:** `install-stack.sh` run by hand clears a finished status (a refusal, a failure, an update) and the 5-minute pause after a refusal, since the stack is then what that run installed, so the Updates card shows no stale line. It leaves the 30-minute cooldown after an attempt in place. The updater takes its lock for a moment every minute; if the run by hand ends just then (or a run that died left its lock, which is taken over after six hours), the old line stays until the next update request, or until the installer is run again. A run under way is left alone, nothing is touched while the updater holds its lock, and the history is kept.
+- **An install by hand:** `install-stack.sh` run by hand clears a finished status (a refusal, a failure, an update) and the 5-minute pause after a refusal, since the stack is then what that run installed, so the Updates card shows no stale line. It leaves the 30-minute cooldown after an attempt in place. The updater takes its lock for a moment every minute; if the run by hand ends just then (or a run that died left its lock: the next run takes it over at once when no process has that run's id or the machine has restarted since; if another of your processes has since taken its id, or the lock was left by an updater from before #453, after six hours, counted from when that run last touched the lock), the old line stays until the next update request, or until the installer is run again. A run under way is left alone, nothing is touched while the updater holds its lock, and the history is kept.
 
 An install built from local checkouts (`--source`, `--console-source`) isn't updated by the updater (`failed`, with the reason). Update it with `install-stack.sh`.
 
@@ -130,6 +138,7 @@ The updater's settings (`<dir>/updater/updater.conf`, `KEY=VALUE`):
 | `COOLDOWN_MINUTES` | `30` | Minutes after an attempt before another is taken. |
 | `HEALTH_TIMEOUT_SECONDS` | `600` | How long the new version has to come up (at most 3600). |
 | `REFUSED_PAUSE_MINUTES` | `5` | Minutes after a refused or early-failed request before another is taken. |
+| `BACKUP_KEEP` | `5` | How many backups are kept, the newest first (at least 1). |
 
 ## Coming
 

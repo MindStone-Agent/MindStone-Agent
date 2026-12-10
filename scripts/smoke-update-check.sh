@@ -296,8 +296,64 @@ expect "$(apply '{"version":"9.3.0-beta"}')" 409 "apply while an update is under
 printf '%s' '{"state":"pwned","version":"x"}' > "${STATUS}/status.json"
 expect "$(get /admin/updates)" 200 "updates with an unknown state"
 want updater.status null "a status of an unknown state is not shown"
+# #453: the installer's choice reaches the card. No MINDSTONE_UPDATER (a stack the installer didn't make): null.
+want updater.mode null "no MINDSTONE_UPDATER: no mode (#453)"
 stop_gateway
-unset MINDSTONE_UPDATE_STATUS_DIR
+export MINDSTONE_UPDATER=off
+start_gateway
+expect "$(get /admin/updates)" 200 "updates with MINDSTONE_UPDATER=off"
+want updater.mode off "the installer's choice, from MINDSTONE_UPDATER (#453)"
+# A heartbeat still fresh after --without-updater isn't an updater (#453 review): no button, apply refused.
+heartbeat 1
+expect "$(get /admin/updates)" 200 "updates, off, with a fresh heartbeat"
+want updater.installed false "turned off: not installed, whatever the heartbeat (#453)"
+expect "$(apply '{"version":"9.3.0-beta"}')" 409 "apply while turned off"
+# Lingering (#453): passed on only when the heartbeat says false. macOS writes no field; true says nothing.
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ lastSeen: new Date().toISOString(), linger: false }))' "${STATUS}/updater.json"
+expect "$(get /admin/updates)" 200 "updates with linger false"
+want updater.linger false "a Linux user who doesn't linger (#453)"
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ lastSeen: new Date().toISOString(), linger: true }))' "${STATUS}/updater.json"
+expect "$(get /admin/updates)" 200 "updates with linger true"
+want updater.linger undefined "linger true says nothing (#453)"
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ lastSeen: new Date().toISOString(), linger: "false" }))' "${STATUS}/updater.json"
+expect "$(get /admin/updates)" 200 "updates with a string linger"
+want updater.linger undefined "only a real false counts, never a string (#453)"
+heartbeat 1
+expect "$(get /admin/updates)" 200 "updates with a heartbeat without linger (macOS)"
+want updater.linger undefined "no field, no warning (#453)"
+# update_finished (#453): once per finished run, with the updater's own fields; a run still going isn't one.
+finished_count() { grep -c '"action":"update_finished"' "${DATA}/admin/audit.jsonl" || true; }
+before="$(finished_count)"
+printf '%s' '{"state":"running","version":"9.3.0-beta","requestedBy":"admin1","startedAt":"2026-12-09T21:59:00Z"}' > "${STATUS}/status.json"
+expect "$(get /admin/updates)" 200 "updates while a run is going"
+[[ "$(finished_count)" == "${before}" ]] || { echo "a run still going should not be audited as finished" >&2; exit 1; }
+printf '%s' '{"state":"succeeded","version":"9.3.0-beta","fromVersion":"9.2.0","requestedBy":"admin1","finishedAt":"2026-12-09T22:00:00Z","backup":"/x/backups/2"}' > "${STATUS}/status.json"
+expect "$(get /admin/updates)" 200 "updates after a run finished"
+want updater.status.fromVersion 9.2.0 "the version updated from is passed on (#453)"
+expect "$(get /admin/updates)" 200 "updates read again"
+[[ "$(finished_count)" == "$(( before + 1 ))" ]] || { echo "a finished run should be audited exactly once, not $(( $(finished_count) - before )) times" >&2; exit 1; }
+want_last_audit '"userId":"admin1","action":"update_finished","version":"9.3.0-beta","fromVersion":"9.2.0","outcome":"succeeded","backup":"/x/backups/2"' "update_finished carries who asked, both versions, the outcome and the backup (#453)"
+printf '%s' '{"state":"refused","version":"9.4.0-beta","requestedBy":"admin1","finishedAt":"2026-12-09T23:00:00Z","error":"a request was refused less than 5 minutes ago"}' > "${STATUS}/status.json"
+expect "$(get /admin/updates)" 200 "updates after the next run"
+[[ "$(finished_count)" == "$(( before + 2 ))" ]] || { echo "the next finished run should be audited too" >&2; exit 1; }
+want_last_audit '"outcome":"refused"' "a refusal is an outcome too (#453)"
+stop_gateway
+# The once-a-minute check audits a run even when nobody reads the card (shortened here to 1 s).
+MINDSTONE_UPDATE_AUDIT_POLL_MS=1000 start_gateway
+printf '%s' '{"state":"rolled_back","version":"9.5.0-beta","requestedBy":"admin1","finishedAt":"2026-12-10T01:00:00Z"}' > "${STATUS}/status.json"
+for _ in $(seq 1 20); do grep -q '"outcome":"rolled_back"' "${DATA}/admin/audit.jsonl" && break; sleep 0.5; done
+grep -q '"action":"update_finished","version":"9.5.0-beta","outcome":"rolled_back"' "${DATA}/admin/audit.jsonl" \
+  || { echo "a finished run should be audited with no one reading the card: $(tail -2 "${DATA}/admin/audit.jsonl")" >&2; exit 1; }
+stop_gateway
+# A machine that can't run it (#453 review): unavailable, and never installed.
+export MINDSTONE_UPDATER=unavailable
+start_gateway
+heartbeat 1
+expect "$(get /admin/updates)" 200 "updates with MINDSTONE_UPDATER=unavailable"
+want updater.mode unavailable "a machine that can't run it (#453)"
+want updater.installed false "unavailable: not installed, whatever the heartbeat (#453)"
+stop_gateway
+unset MINDSTONE_UPDATE_STATUS_DIR MINDSTONE_UPDATER
 
 # Which installer made the install (#357): install-stack.ps1 writes ps1 to .env, compose passes it in, and the
 # Updates view reports it, so the Console shows the PowerShell command; anything else is unknown.

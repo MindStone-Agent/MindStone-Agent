@@ -154,3 +154,5 @@ Give an internal server, or an internal model endpoint, by its fully qualified n
 ## 8. Data and backups
 
 Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`, and `console-src`, the Console's source at its ref, which the next run fetches again) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.
+
+**Updates.** The host updater is on by default on macOS and Linux (`--without-updater` turns it off, and the choice is remembered). It never acts on its own: it only applies an Admin's request from the Console's Updates card. Before each update it backs up the settings, secrets, the gateway's volumes and the Console's database into `backups/` in the install folder, keeping the newest 5. On Linux it needs lingering to run while its user is logged out: the installer turns it on when it can and says so, or says how. See [UPDATES.md](UPDATES.md).
