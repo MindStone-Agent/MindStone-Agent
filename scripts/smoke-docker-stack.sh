@@ -208,7 +208,7 @@ echo "launchctl $*" >>"${JOBS_LOG}"
 touch "${LAUNCHD_LOADED}"
 case "$1" in
   bootstrap) [[ "${LAUNCHCTL_FAIL:-0}" != 1 ]] || exit 1; basename "$3" .plist >>"${LAUNCHD_LOADED}" ;;
-  bootout) l="${2##*/}"; grep -qx "${l}" "${LAUNCHD_LOADED}" || exit 3; grep -vx "${l}" "${LAUNCHD_LOADED}" >"${LAUNCHD_LOADED}.t"; mv "${LAUNCHD_LOADED}.t" "${LAUNCHD_LOADED}" ;;
+  bootout) l="${2##*/}"; [[ "${BOOTOUT_FAIL:-0}" != 1 ]] || exit 5; grep -qx "${l}" "${LAUNCHD_LOADED}" || exit 3; grep -vx "${l}" "${LAUNCHD_LOADED}" >"${LAUNCHD_LOADED}.t"; mv "${LAUNCHD_LOADED}.t" "${LAUNCHD_LOADED}" ;;
   print) grep -qx "${2##*/}" "${LAUNCHD_LOADED}" ;;
 esac
 SH
@@ -413,6 +413,11 @@ run_installer "${INSTALL}" >/dev/null 2>&1
 printf '<!-- older -->\n' >>"${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist"
 booted_out="$(LAUNCHCTL_FAIL=1 run_installer "${INSTALL}" 2>&1)"
 check "an updater unloaded to load a new plist, and not loaded again: the summary says when it loads (#453 review 3)" '[[ "$(value .env MINDSTONE_UPDATER)" == on && "${booted_out}" == *"the host updater is on, but launchd unloaded it to load the new one and couldn'"'"'t load it again from this session; it loads again at $(id -un)'"'"'s next login"* && "${booted_out}" != *"left as it was"* ]]'
+run_installer "${INSTALL}" >/dev/null 2>&1
+# The unload itself fails (the old job stays loaded), then the load: that is left as it was, not unloaded.
+printf '<!-- older -->\n' >>"${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist"
+stuck_out="$(BOOTOUT_FAIL=1 LAUNCHCTL_FAIL=1 run_installer "${INSTALL}" 2>&1)"
+check "when launchd won't even unload the old job, the summary says left as it was, not unloaded (#453 review 4)" '[[ "${stuck_out}" == *"left as it was: this run couldn'"'"'t check it (launchd or systemd didn'"'"'t load it from this session)"* && "${stuck_out}" != *"loads again at"* ]]'
 run_installer "${INSTALL}" >/dev/null 2>&1
 # Linux: lingering turned on when allowed, said so; turned off by the user later, never turned on again.
 : >"${JOBS_LOG}"; rm -f "${LINGER_STATE}"
