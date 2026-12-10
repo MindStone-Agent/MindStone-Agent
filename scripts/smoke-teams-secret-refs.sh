@@ -125,10 +125,11 @@ for on in false true; do
   done
 done
 expect "$(call POST /admin/secrets/teams-app.secret "{\"value\":\"${TEAMS_SECRET}\"}")" 200 R1
-# The tenant's own Entra endpoint, and the stored secret by its own file, are what the Console may save.
+# The tenant's own Entra endpoint is a tokenUrl the connector accepts. Like every connector's token URL, it is set on
+# the gateway host (written to the config here, not through the admin API), and with the stored secret by its own file
+# Test reads it without refusing it.
 entra_extra="{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token\"}"
-entra_patch="{\"teams\":$(teams_json false "${entra_extra}")}"
-expect "$(call PATCH /admin/config/channels "${entra_patch}")" 200 R1
+set_teams "$(teams_json false "${entra_extra}")"
 # R2: a loopback tokenUrl or openIdMetadataUrl in the host config is refused at Test without the stub flag.
 for extra in "{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"${LISTENER}/t\"}" "{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"${LISTENER}/t\",\"openIdMetadataUrl\":\"${LISTENER}/meta\"}"; do
   for on in false true; do
@@ -166,8 +167,14 @@ done
 appid_extra="{\"tokenFile\":\"secrets/teams-app.secret\",\"tokenUrl\":\"${LISTENER}/t\"}"
 set_teams "$(node -e 'const t = JSON.parse(process.argv[1]); delete t.appId; console.log(JSON.stringify({ ...t, appIdEnv: "REFS_GATEWAY_TOKEN" }))' "$(teams_json true "${appid_extra}")")"
 : >"${REQUESTS}"
-expect "$(call POST /admin/connectors/teams/test '{}')" 200 "R3 a gateway credential as the app id"
-node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(b.test && b.test.ok === false && /app id must be/.test(b.test.detail) ? 0 : 1)' "${BODY}" || fail R3 "a non-GUID app id from a ref passed Test: $(cat "${BODY}")"
+# Refused either way: Test answers that the app id isn't a GUID, or, where every connector's credential settings are
+# checked before Test runs (MindStone-Agent#467), that the setting names a gateway credential.
+code="$(call POST /admin/connectors/teams/test '{}')"
+case "${code}" in
+  200) node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(b.test && b.test.ok === false && /app id must be/.test(b.test.detail) ? 0 : 1)' "${BODY}" || fail R3 "a non-GUID app id from a ref passed Test: $(cat "${BODY}")" ;;
+  422) node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(/gateway credential/.test(b.error) ? 0 : 1)' "${BODY}" || fail R3 "the refusal doesn't say why: $(cat "${BODY}")" ;;
+  *) fail R3 "a gateway credential as the app id: expected HTTP 200 or 422, got ${code}" ;;
+esac
 grep -qF "client_id=${REFS_GATEWAY_TOKEN}" "${REQUESTS}" && fail R3 "a gateway credential went out as client_id"
 nothing_sent "R3 a gateway credential as the app id"
 # A secret file holding a gateway credential's value is refused at Test.
