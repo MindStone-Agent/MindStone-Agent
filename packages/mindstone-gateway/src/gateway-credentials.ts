@@ -74,19 +74,30 @@ export function gatewayCredentialValues(config: MindStoneConfig | undefined, con
 const MIN_CONTAINED_CREDENTIAL = 16;
 
 /**
+ * A credential's base64 at each of the three byte alignments (only the
+ * characters it alone determines), and the same in base64url.
+ */
+function base64Forms(credential: string): string[] {
+  const forms: string[] = [];
+  for (let shift = 0; shift < 3; shift += 1) {
+    const encoded = Buffer.from("\0".repeat(shift) + credential, "utf-8").toString("base64");
+    const core = encoded.slice(Math.ceil((shift * 4) / 3), encoded.length - 4);
+    if (core.length >= 16) forms.push(core, core.replace(/\+/g, "-").replace(/\//g, "_"));
+  }
+  return forms;
+}
+
+/**
  * Whether a value carries one of the gateway's own credentials: it is one
  * (whole, or one of its words), or it contains one of 16 or more characters,
- * as it is or base64-encoded.
+ * as it is or base64-encoded (at any alignment, with or without line breaks).
  */
 export function carriesGatewayCredential(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
   if (credentialCandidates(value).some((part) => holdsGatewayCredential(part, config, configPath))) return true;
+  const compact = value.replace(/\s+/g, "");
   return gatewayCredentialValues(config, configPath)
     .filter((credential) => credential.length >= MIN_CONTAINED_CREDENTIAL)
-    .some((credential) => {
-      const encoded = Buffer.from(credential, "utf-8");
-      const forms = [credential, encoded.toString("base64"), encoded.toString("base64").replace(/=+$/, ""), encoded.toString("base64url")];
-      return forms.some((form) => value.includes(form));
-    });
+    .some((credential) => value.includes(credential) || base64Forms(credential).some((form) => compact.includes(form)));
 }
 
 /** Absolute paths of the files holding the gateway's own credentials (auth and admin token files). */

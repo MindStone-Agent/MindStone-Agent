@@ -17,6 +17,9 @@
 #   M26 the CLI sign-in runtime doesn't install the policy
 #   M27 a Pi base without the hook isn't reported for the gateway's start
 #   M28 doctor line ids can repeat
+#   M29 the gateway doesn't log a Pi base without the hook at start
+#   M30-M33 one part of the contained-credential check removed (the admin token from its variable, the
+#       base64url form, the other alignments, values with line breaks)
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -181,10 +184,10 @@ run_mutant M22 "the doctor has no refusal for p-cred-9"
 mutate "${GATEWAY_INDEX}" "carriesGatewayCredential(envValue, loaded.config, configPath)" "holdsGatewayCredential(envValue.trim(), loaded.config, configPath)"
 run_mutant M23 "the SMOKE_VAL_8_API_KEY registration was not refused"
 
-mutate "${GATEWAY_CREDENTIALS}" "const forms = [credential, encoded.toString(" "const forms = [encoded.toString("
+mutate "${GATEWAY_CREDENTIALS}" "value.includes(credential) || base64Forms(credential)" "base64Forms(credential)"
 run_mutant M24 "p-cred-10 is offered as available"
 
-mutate "${GATEWAY_CREDENTIALS}" 'const forms = [credential, encoded.toString("base64"), encoded.toString("base64").replace(/=+$/, ""), encoded.toString("base64url")];' "const forms = [credential];"
+mutate "${GATEWAY_CREDENTIALS}" " || base64Forms(credential).some((form) => compact.includes(form))" ""
 run_mutant M25 "p-cred-11 is offered as available"
 
 mutate "${CLI_LOGIN}" "  await installProviderKeySourcePolicy(projectRoot);
@@ -198,4 +201,20 @@ mutate "${DOCTOR}" '      for (let count = 2; usedIds.has(id); count += 1) id = 
 ' ""
 run_mutant M28 "the doctor repeats a line id"
 
-echo "== Provider key sources mutation check passed: ${killed} of 28 mutants killed =="
+mutate "${GATEWAY_INDEX}" '      if (problem) console.error(`[mindstone] ${problem}`);' "      void problem;"
+run_mutant M29 "the gateway didn't log the missing hook at start"
+
+mutate "${GATEWAY_CREDENTIALS}" "    const held = process.env[adminEnv.trim()]?.trim();
+    if (held) values.push(held);" "    const held = process.env[adminEnv.trim()]?.trim();"
+run_mutant M30 "p-cred-14 is offered as available"
+
+mutate "${GATEWAY_CREDENTIALS}" 'if (core.length >= 16) forms.push(core, core.replace(/\+/g, "-").replace(/\//g, "_"));' "if (core.length >= 16) forms.push(core);"
+run_mutant M31 "p-cred-15 is offered as available"
+
+mutate "${GATEWAY_CREDENTIALS}" "for (let shift = 0; shift < 3; shift += 1) {" "for (let shift = 0; shift < 1; shift += 1) {"
+run_mutant M32 "p-cred-13 is offered as available"
+
+mutate "${GATEWAY_CREDENTIALS}" "  const compact = value.replace(/\s+/g, \"\");" "  const compact = value;"
+run_mutant M33 "a value with line breaks isn't recognized"
+
+echo "== Provider key sources mutation check passed: ${killed} of 33 mutants killed =="

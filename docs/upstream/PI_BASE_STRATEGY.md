@@ -59,7 +59,7 @@ Review the resulting diff before merging any MindStone overlay changes.
 
 | Patch | Files | Smoke |
 |---|---|---|
-| Provider key sources (GHSA-95v5-rhf2-g45c): an optional host policy over which provider key and header values Pi resolves | `packages/coding-agent/src/core/resolve-config-value.ts`, `packages/coding-agent/src/core/provider-composer.ts` | `npm run smoke:provider-key-sources` (the gateway also refuses to load a Pi base without the policy hook) |
+| Provider key sources (GHSA-95v5-rhf2-g45c): an optional host policy over which provider key and header values Pi resolves | `packages/coding-agent/src/core/resolve-config-value.ts`, `packages/coding-agent/src/core/provider-composer.ts` | `npm run smoke:provider-key-sources` (with a Pi base without the policy hook, the gateway logs why at start and every model call fails until it is rebuilt) |
 
 ## Fork trigger
 

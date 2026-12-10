@@ -33,7 +33,7 @@ export ROUTING_AGENT_DIR="${TEMP_RUNTIME}/routing-agent"
 export STUB_LOG="${TEMP_RUNTIME}/stub.log"
 export STUB_PORT GATEWAY_PORT PROJECT_ROOT
 # Sentinel values the gateway's own settings and environment hold.
-export SMOKE_GW_TOKEN="key-sources-smoke-service-token-5521"
+export SMOKE_GW_TOKEN="key-sources-smoke-service-token-5521-???~~~"
 export SMOKE_GW_PASSWORD="key-sources-smoke-password-5521"
 export MINDSTONE_AGENT_GATEWAY_TOKEN="key-sources-smoke-default-name-5521"
 export SMOKE_FILE_TOKEN="ks-file-5521"
@@ -45,6 +45,9 @@ export SMOKE_VAL_8="Bearer ${SMOKE_GW_TOKEN}"
 export SMOKE_VAL_10="id=${SMOKE_GW_TOKEN};"
 SMOKE_VAL_11="$(printf '%s' "${SMOKE_GW_TOKEN}" | base64)"; export SMOKE_VAL_11
 export SMOKE_VAL_12="Bearer ${SMOKE_FILE_TOKEN}"
+SMOKE_VAL_13="Basic $(printf '%s' "user:${SMOKE_GW_TOKEN}" | base64)"; export SMOKE_VAL_13
+export SMOKE_VAL_14="adm:${SMOKE_ADMIN_TOKEN}"
+SMOKE_VAL_15="$(node -e 'process.stdout.write(Buffer.from("ab" + process.env.SMOKE_GW_TOKEN).toString("base64url"))')"; export SMOKE_VAL_15
 export SMOKE_VAL_2_API_KEY="${SMOKE_VAL_2}"
 export SMOKE_VAL_8_API_KEY="${SMOKE_VAL_8}"
 export SMOKE_VAL_10_API_KEY="${SMOKE_VAL_10}"
@@ -119,6 +122,9 @@ providers = {
     "p-cred-10": provider("p-cred-10", apiKey="stub-key", headers=header("$SMOKE_VAL_10")),
     "p-cred-11": provider("p-cred-11", apiKey="stub-key", headers=header("$SMOKE_VAL_11")),
     "p-cred-12": provider("p-cred-12", apiKey="stub-key", headers=header("$SMOKE_VAL_12")),
+    "p-cred-13": provider("p-cred-13", apiKey="stub-key", headers=header("$SMOKE_VAL_13")),
+    "p-cred-14": provider("p-cred-14", apiKey="stub-key", headers=header("$SMOKE_VAL_14")),
+    "p-cred-15": provider("p-cred-15", apiKey="stub-key", headers=header("$SMOKE_VAL_15")),
     "p-dup": provider("p-dup", apiKey=sentinel("dup-key"), headers=header(sentinel("dup-header"))),
     "p-dup (2)": provider("p-dup-2", apiKey=sentinel("dup-2")),
     "p-ok": provider("p-ok", apiKey="stub-key"),
@@ -189,7 +195,7 @@ const logPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/gateway.log`;
 const logStart = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
 const stubLines = () => fs.readFileSync(STUB_LOG, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 // The sentinel values: none may appear in an answer, the log or (without the flag) anything the stub received.
-const sentinelNames = ["SMOKE_GW_TOKEN", "SMOKE_GW_PASSWORD", "SMOKE_ADMIN_TOKEN", "SMOKE_FILE_TOKEN", "MINDSTONE_AGENT_GATEWAY_TOKEN", "SMOKE_VAL_11"];
+const sentinelNames = ["SMOKE_GW_TOKEN", "SMOKE_GW_PASSWORD", "SMOKE_ADMIN_TOKEN", "SMOKE_FILE_TOKEN", "MINDSTONE_AGENT_GATEWAY_TOKEN", "SMOKE_VAL_11", "SMOKE_VAL_13", "SMOKE_VAL_15"];
 const sentinels = Object.fromEntries(sentinelNames.map((name) => [name, process.env[name]]));
 const leaks = (text) => ["ks-sentinel", ...Object.values(sentinels)].filter((needle) => text.includes(needle));
 async function get(path, headers) {
@@ -198,10 +204,10 @@ async function get(path, headers) {
   if (response.status !== 200) fail(`GET ${path}: status ${response.status} ${text.slice(0, 300)}`);
   return text;
 }
-const credProviders = Array.from({ length: 12 }, (_, i) => `p-cred-${i + 1}`);
+const credProviders = Array.from({ length: 15 }, (_, i) => `p-cred-${i + 1}`);
 const turnProviders = ["p-key", "p-header", "p-model-header", "p-override-header", "p-auth", "p-shadow", ...credProviders, "p-ok"];
 const refusedProviders = turnProviders.filter((id) => id !== "p-ok");
-const credName = { "p-cred-1": "SMOKE_GW_TOKEN", "p-cred-2": "SMOKE_VAL_2", "p-cred-3": "SMOKE_GW_PASSWORD", "p-cred-4": "MINDSTONE_AGENT_GATEWAY_TOKEN", "p-cred-5": "SMOKE_ADMIN_TOKEN", "p-cred-6": "SMOKE_VAL_6", "p-cred-7": "SMOKE_VAL_7", "p-cred-8": "SMOKE_VAL_8", "p-cred-9": "SMOKE_VAL_9", "p-cred-10": "SMOKE_VAL_10", "p-cred-11": "SMOKE_VAL_11", "p-cred-12": "SMOKE_VAL_12" };
+const credName = { "p-cred-1": "SMOKE_GW_TOKEN", "p-cred-2": "SMOKE_VAL_2", "p-cred-3": "SMOKE_GW_PASSWORD", "p-cred-4": "MINDSTONE_AGENT_GATEWAY_TOKEN", "p-cred-5": "SMOKE_ADMIN_TOKEN", "p-cred-6": "SMOKE_VAL_6", "p-cred-7": "SMOKE_VAL_7", "p-cred-8": "SMOKE_VAL_8", "p-cred-9": "SMOKE_VAL_9", "p-cred-10": "SMOKE_VAL_10", "p-cred-11": "SMOKE_VAL_11", "p-cred-12": "SMOKE_VAL_12", "p-cred-13": "SMOKE_VAL_13", "p-cred-14": "SMOKE_VAL_14", "p-cred-15": "SMOKE_VAL_15" };
 // With the flag, what the stub receives for each p-cred header.
 const credValue = { "p-cred-1": `token ${SMOKE_GW_TOKEN}`, "p-cred-9": SMOKE_GW_TOKEN };
 for (const id of credProviders) if (!credValue[id]) credValue[id] = process.env[credName[id]];
@@ -302,8 +308,8 @@ if (!on) {
     if (!logText.includes(`(pi-session/${id}/m1): the model call failed: ${expected[id]}`)) fail(`the gateway log has no refusal line for ${id} in this phase`);
   }
 } else {
-  // With the flag nothing is refused: "!" providers are available and their turns aren't refused, and each
-  // p-cred provider gets its header.
+  // With the flag nothing is refused: the providers refused above are available, their turns aren't
+  // refused, and each p-cred provider gets its header.
   for (const id of ["p-key", "p-header"]) if (available[id] !== true) fail(`with the flag, ${id} is not available`);
   for (const id of ["p-key", "p-header", "p-model-header", "p-override-header", "p-auth"]) {
     if (turns[id].text.includes(refusal)) fail(`with the flag, ${id} was refused: ${turns[id].text.slice(0, 300)}`);
@@ -450,6 +456,12 @@ const digestOnly = "key-sources-smoke-digest-only-admin-5521";
 const digestConfig = { gateway: { auth: { mode: "none" }, admin: { tokenSha256: createHash("sha256").update(digestOnly).digest("hex") } } };
 assert.ok(carriesGatewayCredential(digestOnly, digestConfig as never, path.join(os.tmpdir(), "no-such-config.json")), "an admin token known only by its digest isn't recognized");
 
+// The same value with line breaks in it is still the gateway's.
+const wrapped = (Buffer.from(`x:${process.env.SMOKE_GW_TOKEN}`).toString("base64").match(/.{1,20}/g) ?? []).join("\n");
+const smokeConfigPath = path.join(process.env.MINDSTONE_AGENT_RUNTIME_DIR!, "mindstone", "config.json");
+const smokeConfig = JSON.parse(fs.readFileSync(smokeConfigPath, "utf8"));
+assert.ok(carriesGatewayCredential(wrapped, smokeConfig, smokeConfigPath), "a value with line breaks isn't recognized");
+
 // Pi's resolver itself, with the gateway's policy installed (the loader above installed it): the refusal is its
 // own error naming the field.
 const resolverModule = await import(path.join(process.env.MINDSTONE_AGENT_ROOT!, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js"));
@@ -473,7 +485,35 @@ fs.rmSync(fake, { recursive: true, force: true });
 console.log("ok: the flag is fixed at start; Test, pi-mode and resolver refusals name the field; a Pi base without the hook is reported and refused");
 TS
 
-# 6. One reader of the flag, and no admin route or config schema names it.
+# 6. A gateway on a Pi base without the policy hook logs why at start (in-process, on a root holding only such a
+#    resolver; the gateway is closed at once).
+MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" START_PORT="$((SMOKE_PORT_BASE + 93))" npx tsx <<'TS' || fail "the start-time report (see above)"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+const fake = fs.mkdtempSync(path.join(os.tmpdir(), "mindstone-key-sources-nohook-start-"));
+const fakeResolver = path.join(fake, "vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js");
+fs.mkdirSync(path.dirname(fakeResolver), { recursive: true });
+fs.writeFileSync(fakeResolver, "export function resolveConfigValue(value) { return value; }\n");
+const logged: string[] = [];
+const original = console.error;
+console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+process.env.MINDSTONE_AGENT_ROOT = fake;
+try {
+  const { startGateway } = await import("./packages/mindstone-gateway/src/index.ts");
+  const gateway = await startGateway({ host: "127.0.0.1", port: Number(process.env.START_PORT) });
+  await gateway.close();
+} finally {
+  console.error = original;
+  fs.rmSync(fake, { recursive: true, force: true });
+}
+assert.ok(logged.some((line) => line.includes("[mindstone] the vendored Pi base has no provider key source policy")), `the gateway didn't log the missing hook at start: ${JSON.stringify(logged).slice(0, 400)}`);
+console.log("ok: a gateway on a Pi base without the hook logs why at start");
+process.exit(0);
+TS
+
+# 8. One reader of the flag, and no admin route or config schema names it.
 # Code (not comments) naming the flag: only its one definition.
 named="$(grep -rnE "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES" packages/*/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(\*|//|/\*)' | grep -v 'export const PROVIDER_KEY_SOURCES_ENV = "MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES";' || true)"
 [[ -z "${named}" ]] || fail "code outside the flag's definition names it: ${named}"
