@@ -7257,7 +7257,7 @@ function normalizeConfirmation(value: unknown): string | undefined {
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
 /** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
-const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
+const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a file path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
 
 /**
  * Config settings that are set on the gateway host only, refused in admin writes with or without the advanced-settings

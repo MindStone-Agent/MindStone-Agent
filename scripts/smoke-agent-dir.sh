@@ -321,6 +321,8 @@ expect "$(call PATCH /admin/config/memory '{"autoRecall":true}')" 200 "A4 the un
 stop_gateway
 # The default agent with no files of its own (so setup builds the paths from its id), and its folder a link the host made
 # to a folder outside the data folder: finishing setup writes nothing through the link.
+# The setup cases below start from a config holding only the default agent as the host made it, so each stands alone.
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.routing.defaultAgentId="default"; for (const k of Object.keys(c.agents)) if (k !== "default") delete c.agents[k]; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
 # Each setup case below starts from the agent's files as the host made them (placeholders setup replaces).
 cp "${DATA}/agents/default/IDENTITY.md" "${TEMP_RUNTIME}/identity-as-made"
 cp "${DATA}/agents/default/USER.md" "${TEMP_RUNTIME}/user-as-made"

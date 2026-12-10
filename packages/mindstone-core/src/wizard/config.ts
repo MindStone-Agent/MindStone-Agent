@@ -2487,6 +2487,8 @@ export async function runMindStoneOnboardingWizard(
       ].join("\n"),
       "Manual setup",
     );
+    // The config as it was before setup, so an id already in it isn't counted against setup (configIdIssues).
+    const manualBefore = loadMindStoneConfig(configPath).config ?? {};
     configResult = await runMindStoneConfigWizard(prompter, {
       ...options,
       configPath,
@@ -2498,7 +2500,7 @@ export async function runMindStoneOnboardingWizard(
       applyOnboardingPreferences(applySelectedProfile(configResult.config, selectedProfile), selectedPreferences),
       selectedIdentity,
     );
-    const issues = validateMindStoneConfig(profiledConfig);
+    const issues = validateMindStoneConfig(profiledConfig, { before: manualBefore });
     if (issues.length > 0) {
       await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
       throw new Error("MindStone config validation failed");

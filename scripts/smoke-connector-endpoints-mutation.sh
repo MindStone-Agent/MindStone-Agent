@@ -28,11 +28,14 @@ for pkg in core gateway cli pi-adapter; do ln -s "../../packages/mindstone-${pkg
 # --force: a file put back by rsync keeps its old time, so an incremental build would keep the last mutant's output.
 build() { (cd "${WORK}/tree" && npm run build:mindstone -- --force >"${WORK}/build.log" 2>&1); }
 run_smoke() {
-  # Both smokes, the second only when the first passes; a pass is each smoke's own last line, not only its exit code.
+  # Each smoke in turn, the next only when the one before passes; a pass is each smoke's own last line, not only its exit code.
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-connector-endpoints.sh >"${WORK}/smoke.log" 2>&1) || return 1
   grep -q "^Connector endpoints smoke test passed.$" "${WORK}/smoke.log" || return 1
   (cd "${WORK}/tree" && SMOKE_SKIP_BUILD=1 ./scripts/smoke-agent-dir.sh >>"${WORK}/smoke.log" 2>&1) || return 1
-  grep -q "^Agent directory and secret names smoke test passed.$" "${WORK}/smoke.log"
+  grep -q "^Agent directory and secret names smoke test passed.$" "${WORK}/smoke.log" || return 1
+  # Setup on the host keeps an id already in the config out of its own check (#467 review, closing check).
+  (cd "${WORK}/tree" && ./scripts/smoke-onboard.sh >>"${WORK}/smoke.log" 2>&1) || { echo "FAIL O1: smoke-onboard" >>"${WORK}/smoke.log"; return 1; }
+  grep -q "^onboard smoke passed: " "${WORK}/smoke.log"
 }
 
 build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
@@ -88,6 +91,7 @@ ids: turning shell tools off checks every id in the config (#467 r4)|packages/mi
 ids: a save doesn't mention a bad id already in the config (#467 r4)|packages/mindstone-gateway/src/index.ts|configIdIssues(next).length > 0 ? [STORED_ID_NOTE] : []|configIdIssues(next).length > 999 ? [STORED_ID_NOTE] : []
 setup's scaffold written through a link at the agent's file or its backup (#467 r4)|packages/mindstone-core/src/wizard/config.ts|      if (link) throw new Error("the default agent's files are links, which are never written through");|      void link;
 setup's scaffold creating a missing file through a link (#467 r4)|packages/mindstone-core/src/wizard/config.ts|existsSync(path) ? { encoding: "utf-8" } : { encoding: "utf-8", flag: "wx" }|{ encoding: "utf-8" }
+manual setup checks every id already in the config (#467 closing check)|packages/mindstone-core/src/wizard/config.ts|    const issues = validateMindStoneConfig(profiledConfig, { before: manualBefore });|    const issues = validateMindStoneConfig(profiledConfig);
 doctor: id settings not checked (#467 r3)|packages/mindstone-core/src/doctor/doctor.ts|check(checks, idIssues.length ? "fail" : "pass", "config.ids"|check(checks, "pass", "config.ids"
 the Brave key's allowance covers every tools setting|packages/mindstone-gateway/src/index.ts|/^tools\.web\.search\.tokenFile$/]|/^tools\./]
 the connector token files' allowance covers every connector setting|packages/mindstone-gateway/src/index.ts|[/^channels\.[^.]+\.[A-Za-z]*File$/,|[/^channels\./,
@@ -149,7 +153,7 @@ PY
   else
     killed=$((killed + 1))
     # Which checks failed (E*, A*), and the first failure.
-    echo "killed: ${name} [$(grep -oE '^FAIL [EA][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
+    echo "killed: ${name} [$(grep -oE '^FAIL [EAO][0-9]+' "${WORK}/smoke.log" | sort -u | cut -c6- | tr '\n' ' ')] ($(grep -m1 -E '^FAIL' "${WORK}/smoke.log" | cut -c1-140))"
   fi
 done <<<"${MUTANTS}"
 rsync -a "${PROJECT_ROOT}/packages/" "${WORK}/tree/packages/" --exclude node_modules --exclude dist
