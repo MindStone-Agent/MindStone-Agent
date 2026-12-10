@@ -25,6 +25,7 @@ export * from "./security/gateway-auth.js";
 export * from "./security/stack-address.js";
 export * from "./security/egress-allow.js";
 export * from "./security/secret-names.js";
+export * from "./security/config-ids.js";
 export * from "./status/index.js";
 export * from "./doctor/index.js";
 export * from "./lifecycle/index.js";

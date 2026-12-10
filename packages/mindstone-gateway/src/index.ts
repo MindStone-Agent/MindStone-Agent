@@ -62,7 +62,7 @@ import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
 import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
-import { gatewayCredentialFiles, secretNameAllowed } from "@mindstone-agent/core";
+import { gatewayCredentialFiles, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import {
   classificationNoticeText,
   classificationPolicyFor,
@@ -2612,6 +2612,8 @@ function pendingIdentityFormation(config: MindStoneConfig | undefined, configPat
   // Read the file where the scaffold writer puts it (the default path when
   // identityPath is unset), not through the identity loader, which needs both
   // files configured.
+  // The default file is built from the agent's id: only one folder name is read that way (GHSA-95v5-rhf2-g45c).
+  if (!config.agents[agentId]?.identityPath && !isConfigId(agentId)) return undefined;
   const identityPath = config.agents[agentId]?.identityPath ?? `agents/${agentId}/IDENTITY.md`;
   const resolvedIdentity = isAbsolute(identityPath) ? identityPath : resolvePath(dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json")), identityPath);
   let identity: string | undefined;
@@ -6996,7 +6998,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       // never from the Console, even with the permission: a change there can
       // open the gateway or lock everyone out (#38 review). So is every setting whose value is a file or
       // folder on the gateway host (hostOnlyConfigChange). A value sent back unchanged isn't a change.
-      const hostOnly = changed.filter((path) => hostOnlyConfigChange(path, configValueAt(current, path), configValueAt(next, path)));
+      const hostOnly = changed.filter((path) => hostOnlyConfigChange(path, current, next));
       const nextAuth = resolveGatewayAuthRequirement({ config: next.gateway?.auth, configPath });
       if (hostOnly.length > 0 || !nextAuth.enabled || nextAuth.mode === "misconfigured") {
         refuse(422, {
@@ -7046,10 +7048,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
       }
-      // A connector's service URLs and credential settings are set on the gateway host (GHSA-95v5-rhf2-g45c): an
-      // admin write may only remove one, or point a token file at
-      // the one the Console stores for that connector; a value equal to the stored one is no change, so a whole section
-      // sent back saves. Refused with or without the advanced-settings permission, for every connector.
+      // A connector's service URLs and credential settings are set on the gateway host (GHSA-95v5-rhf2-g45c): an admin
+      // write may only remove one, or point a token file at the one the Console stores for that connector; a value
+      // equal to the stored one is no change, so a whole section sent back saves. Refused with or without the
+      // advanced-settings permission, for every connector.
       if (section === "channels") {
         const channelsBefore = (current.channels ?? {}) as Record<string, unknown>;
         const channelsAfter = (merged ?? {}) as Record<string, unknown>;
@@ -7275,6 +7277,12 @@ const HOST_ONLY_CONFIG_PATH = new RegExp([
 /** A setting named as a file or folder: dir, root, path, file, or a name ending in Dir, Root, Path, File, Directory or Folder (plural too). */
 const PATH_SETTING_NAME = /^(dirs?|roots?|paths?|files?|director(y|ies)|folders?)$|[a-z0-9](Dirs?|Roots?|Paths?|Files?|Director(y|ies)|Folders?)$/;
 
+/** Sections whose next key is a name someone chose (an agent's id, a connector's id), not a setting. */
+const NAMED_ENTRY_SECTIONS = new Set(["agents", "channels"]);
+
+/** Settings named like a folder that hold other settings, not a location: `memory.files` (the file memory's switches and paths). */
+const SETTING_GROUPS_NAMED_LIKE_PATHS = new Set(["memory.files"]);
+
 /**
  * The file settings an admin write may change, each with why it is safe. Nothing else named as a file or folder is.
  * - A connector's credential file (`channels.<id>.<name>File`): the connector check refuses every value but the stored
@@ -7295,15 +7303,32 @@ function configValueAt(root: unknown, path: string): unknown {
 }
 
 /**
- * Whether an admin write may not make this change (a path from changedPaths, with its value before and after): a listed
- * host-only setting, or a setting named as a file or folder whose value, before or after, is anything but a switch or a
- * number (a removal included), unless ADMIN_PATH_SETTINGS lists it.
+ * Whether an admin write may not make this change (a path from changedPaths, in the config before and after the write):
+ * - a listed host-only setting, or anything nested under one;
+ * - a setting named as a file or folder (the setting itself, or a setting it is nested under, so an object written in
+ *   place of text counts too) whose value is anything but a switch or a number, a removal included, unless
+ *   ADMIN_PATH_SETTINGS lists it. A name an admin chose for an entry (an agent's or a connector's id) is not a setting.
+ * Removing a whole agent or connector entry removes its host-set settings with it, and that is allowed: what is
+ * refused is changing or removing one of them on its own.
  */
-function hostOnlyConfigChange(path: string, before: unknown, after: unknown): boolean {
+function hostOnlyConfigChange(path: string, current: unknown, next: unknown): boolean {
+  const segments = path.split(".");
+  const named = NAMED_ENTRY_SECTIONS.has(segments[0]!);
+  if (named && segments.length > 2) {
+    const entry = segments.slice(0, 2).join(".");
+    if (configValueAt(current, entry) !== undefined && configValueAt(next, entry) === undefined) return false;
+  }
   if (HOST_ONLY_CONFIG_PATH.test(path)) return true;
   if (ADMIN_PATH_SETTINGS.some((pattern) => pattern.test(path))) return false;
+  const isSetting = (index: number) => index > 0 && !(named && index === 1);
+  // A setting it is nested under: always an object on one side, so a location written as an object.
+  for (let index = 1; index < segments.length - 1; index += 1) {
+    if (isSetting(index) && PATH_SETTING_NAME.test(segments[index]!) && !SETTING_GROUPS_NAMED_LIKE_PATHS.has(segments.slice(0, index + 1).join("."))) return true;
+  }
+  const leaf = segments.length - 1;
+  if (!isSetting(leaf) || !PATH_SETTING_NAME.test(segments[leaf]!)) return false;
   const location = (value: unknown) => value !== undefined && typeof value !== "boolean" && typeof value !== "number";
-  return PATH_SETTING_NAME.test(path.slice(path.lastIndexOf(".") + 1)) && (location(before) || location(after));
+  return location(configValueAt(current, path)) || location(configValueAt(next, path));
 }
 
 /** Admin writes run one at a time, so each reads the config and permission it writes against. */

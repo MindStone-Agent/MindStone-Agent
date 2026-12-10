@@ -65,8 +65,21 @@ the memory index file writable from the admin API|packages/mindstone-gateway/src
 the personas folder writable from the admin API|packages/mindstone-gateway/src/index.ts|/^(personas{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packs)\.dir(|/^(personasX{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packs)\.dir(
 the packs folder writable from the admin API|packages/mindstone-gateway/src/index.ts|/^(personas{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packs)\.dir(|/^(personas{PIPE}workflows{PIPE}skills{PIPE}knowledgebases{PIPE}packsX)\.dir(
 the mock provider's capture file writable from the admin API|packages/mindstone-gateway/src/index.ts|/^routing\.mock\.captureFile(|/^routing\.mock\.captureFileX(
-a setting named as a file or folder writable unless listed|packages/mindstone-gateway/src/index.ts|  return PATH_SETTING_NAME.test(path.slice(|  return false && PATH_SETTING_NAME.test(path.slice(
-a switch named like a file setting refused|packages/mindstone-gateway/src/index.ts|(location(before) {PIPE}{PIPE} location(after))|true
+a setting named as a file or folder writable unless listed|packages/mindstone-gateway/src/index.ts|  if (!isSetting(leaf) {PIPE}{PIPE} !PATH_SETTING_NAME.test(segments[leaf]!)) return false;|  if (true) return false;
+a switch named like a file setting refused|packages/mindstone-gateway/src/index.ts|  return location(configValueAt(current, path)) {PIPE}{PIPE} location(configValueAt(next, path));|  return true;
+a location written as an object under a setting named as a file or folder accepted (#467 r3)|packages/mindstone-gateway/src/index.ts|  for (let index = 1; index < segments.length - 1; index += 1) {|  for (let index = 1; index < 1; index += 1) {
+memory.files refused as if it were a location (#467 r3)|packages/mindstone-gateway/src/index.ts|&& !SETTING_GROUPS_NAMED_LIKE_PATHS.has(|&& !new Set<string>().has(
+an agent's id read as a setting name (#467 r3)|packages/mindstone-gateway/src/index.ts|  const isSetting = (index: number) => index > 0 && !(named && index === 1);|  const isSetting = (index: number) => index > 0;
+deleting a whole agent refused for its host-set files (#467 r3)|packages/mindstone-gateway/src/index.ts|    if (configValueAt(current, entry) !== undefined && configValueAt(next, entry) === undefined) return false;|    if (false) return false;
+ids: not checked when the config is validated (#467 r3)|packages/mindstone-core/src/wizard/config.ts|  issues.push(...configIdIssues(config));|  void configIdIssues;
+ids: the default agent id not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("routing.defaultAgentId", c.routing?.defaultAgentId);|  void one;
+ids: the active workflow not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("workflows.active", c.workflows?.active);|  void 0;
+ids: the active persona not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|  one("personas.active", c.personas?.active);|  void 0;
+ids: route rules not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|    if (!Array.isArray(routes)) continue;|    if (true) continue;
+ids: agent keys not checked (#467 r3)|packages/mindstone-core/src/security/config-ids.ts|if (!isConfigId(key)) issues.push(|if (false) issues.push(
+setup's scaffold built from any default agent id (#467 r3)|packages/mindstone-core/src/wizard/config.ts|    if (!isConfigId(agentId) {PIPE}{PIPE} !isInsideFolder(agentsRoot, path)) throw|    if (false) throw
+the workflow loader takes any id (#467 r3)|packages/mindstone-core/src/workflow/load.ts|  if (!isConfigId(workflowId)) {|  if (false) {
+doctor: id settings not checked (#467 r3)|packages/mindstone-core/src/doctor/doctor.ts|check(checks, idIssues.length ? "fail" : "pass", "config.ids"|check(checks, "pass", "config.ids"
 the Brave key's allowance covers every tools setting|packages/mindstone-gateway/src/index.ts|/^tools\.web\.search\.tokenFile$/]|/^tools\./]
 the connector token files' allowance covers every connector setting|packages/mindstone-gateway/src/index.ts|[/^channels\.[^.]+\.[A-Za-z]*File$/,|[/^channels\./,
 the doctor names the gateway's own token file|packages/mindstone-core/src/doctor/doctor.ts|nonConformingSecretNames(`${paths.dataDir}/secrets`, gatewayCredentialFiles(loadedConfig.config, configPath))|nonConformingSecretNames(`${paths.dataDir}/secrets`)

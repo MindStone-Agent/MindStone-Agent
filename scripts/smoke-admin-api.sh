@@ -420,8 +420,9 @@ routing|{"pi":{"gatewayBuiltinTools":["bash"]}}|Pi built-in tools for gateway tu
 routing|{"pi":{"trustProjectResources":true}}|loading the workspace's Pi resources
 sandbox|{"enabled":true}|turning the sandbox on
 sandbox|{"url":"http://attacker.example.test:8080"}|pointing the sandbox elsewhere
-personas|{"active":"../x"}|a persona id with a path
 CASES
+# An id the code turns into a folder name: refused whether or not the permission is on (the config doesn't validate).
+expect "$(patch personas '{"active":"../x"}')" 422 "a persona id with a path"
 # A connector's service URLs and credential settings are set on the gateway host: refused
 # with or without the permission (GHSA-95v5-rhf2-g45c;
 # smoke:connector-endpoints has the rest).

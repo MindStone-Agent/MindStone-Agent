@@ -6,6 +6,9 @@ set -euo pipefail
 #      older file, never its contents, and leaves out the gateway's own credential file.
 #   A2 every setting whose value is a file or folder on the gateway host is refused in admin writes, with or without the
 #      advanced-settings permission; a value sent back unchanged saves; the two file settings an admin may write still save.
+#   A4 id settings the code turns into folder names (the default agent, agent keys, persona and workflow ids) are refused
+#      unless they are one folder name; setup's files and the workflow loader stay in their folders even when the host
+#      config holds such an id; a whole agent entry can still be deleted, its host-set files with it.
 #   A3 through the routes the Console's admin proxy allows, a stored file and the file settings are refused, and
 #      nothing stored reaches the listener; the host's own settings stay in use.
 # Binds gateway port base+92 and listener port base+96; serialize per smoke protocol.
@@ -182,6 +185,8 @@ channels|{"loopback":{"inboxDir":"/tmp/x"}}
 memory|{"files":{"archiveDir":"/tmp/x"}}
 skills|{"extraPaths":["/tmp/x"]}
 tools|{"web":{"search":{"keyFile":"/tmp/x"}}}
+channels|{"loopback":{"inboxDir":{"x":"/tmp/x"}}}
+memory|{"files":{"archiveDir":{"x":"/tmp/x"}}}
 ROWS
 # The two file settings an admin may write still save (ADMIN_PATH_SETTINGS), and an agent whose id looks like a file
 # setting is still an agent.
@@ -189,6 +194,7 @@ advanced on
 expect "$(call PATCH /admin/config/tools '{"web":{"search":{"provider":"brave","tokenFile":"secrets/web-search-brave"}}}')" 200 "A2 the Brave key as a stored secret"
 expect "$(call PATCH /admin/config/channels '{"telegram":{"enabled":false,"tokenFile":"secrets/telegram-bot.token"}}')" 200 "A2 the Telegram card's token file"
 expect "$(call PATCH /admin/config/agents '{"myRoot":{"id":"myRoot","description":"an agent"}}')" 200 "A2 an agent named myRoot"
+expect "$(call PATCH /admin/config/agents '{"emptyRoot":{}}')" 200 "A2 an empty agent named emptyRoot"
 # A switch whose name ends like a file setting is a switch.
 expect "$(call PATCH /admin/config/memory '{"files":{"includeMemoryFiles":false}}')" 200 "A2 memory.files.includeMemoryFiles, a switch"
 stop_gateway
@@ -204,6 +210,67 @@ expect "$(call PATCH /admin/config/routing '{"pi":{"agentDir":null}}')" 422 "A2 
 stop_gateway
 node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); delete c.routing.pi; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
 echo "A2 ok"
+
+# --- A4. Id settings: one folder name each ---
+start_gateway
+CONFIG_SUM="$(cksum <"${CONFIG}")"
+while IFS='|' read -r section body; do
+  [[ -n "${section}" ]] || continue
+  advanced on
+  code="$(call PATCH "/admin/config/${section}" "${body}")"
+  [[ "${code}" == 422 ]] || { echo "body: $(cat "${BODY}")" >&2; fail A4 "${section} ${body}, permission on: expected HTTP 422, got ${code}"; }
+  grep -q 'must be one folder name' "${BODY}" || fail A4 "${section} ${body}: the refusal doesn't name the rule: $(cat "${BODY}")"
+  advanced off
+  code="$(call PATCH "/admin/config/${section}" "${body}")"
+  [[ "${code}" == 422 || "${code}" == 403 ]] || { echo "body: $(cat "${BODY}")" >&2; fail A4 "${section} ${body}, permission off: expected HTTP 403 or 422, got ${code}"; }
+done <<'ROWS'
+routing|{"defaultAgentId":"../../agentdir-outside"}
+routing|{"defaultAgentId":"a/b"}
+workflows|{"active":"../../agentdir-outside-wf"}
+workflows|{"routes":[{"workflowId":"../x"}]}
+personas|{"active":"../x"}
+personas|{"routes":[{"personaId":"a/b"}]}
+agents|{"a/b":{"id":"x"}}
+ROWS
+[[ "$(cksum <"${CONFIG}")" == "${CONFIG_SUM}" ]] || fail A4 "a refused id was written"
+advanced on
+expect "$(call PATCH /admin/config/routing '{"defaultAgentId":"default"}')" 200 "A4 a plain default agent id"
+stop_gateway
+# Set on the host: an agent with its own files, and a default agent id that isn't a folder name (as a hand edit could).
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.agents.other={ id: "other", identityPath: "agents/other/IDENTITY.md", userPath: "agents/other/USER.md" }; c.routing.defaultAgentId="../../agentdir-outside"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+start_gateway
+advanced on
+# The doctor names the setting.
+[[ "$(call GET /admin/doctor)" == 200 ]] || fail A4 "the doctor can't be read"
+node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c=(b.report?.checks??[]).find((x)=>x.id==="config.ids"); process.exit(c && c.severity==="fail" && /routing\.defaultAgentId/.test(c.detail??"") ? 0 : 1)' "${BODY}" || fail A4 "the doctor doesn't name the default agent id: $(head -c 300 "${BODY}")"
+# Finishing setup writes nothing outside the data folder.
+call POST /admin/onboarding/complete '{"userContext":"agentdir onboarding context"}' >/dev/null
+[[ ! -e "${TEMP_RUNTIME}/agentdir-outside" ]] || fail A4 "finishing setup wrote outside the data folder"
+stop_gateway
+node -e 'const fs=require("fs"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); c.routing.defaultAgentId="default"; fs.writeFileSync(process.argv[1], JSON.stringify(c,null,2)+"\n");' "${CONFIG}"
+start_gateway
+advanced on
+# The agent's own files are host settings: changed or removed alone, refused; the whole agent deleted, as the Console's
+# settings editor sends it, saves.
+expect "$(call PATCH /admin/config/agents '{"other":{"identityPath":null}}')" 422 "A4 removing an agent's identityPath alone"
+expect "$(call PATCH /admin/config/agents '{"other":{"userPath":"agents/x/USER.md"}}')" 422 "A4 changing an agent's userPath"
+expect "$(call PATCH /admin/config/agents '{"other":null}')" 200 "A4 deleting a whole agent"
+node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(c.agents && Object.hasOwn(c.agents,"other") ? 1 : 0)' "${CONFIG}" || fail A4 "the deleted agent is still in the config"
+stop_gateway
+# The two places that build a path from an id refuse one that isn't a folder name, however it got there.
+mkdir -p "${DATA}/workflows" "${TEMP_RUNTIME}/agentdir-wf"
+printf '{"id":"agentdir-wf","name":"x","steps":[{"id":"s","type":"route","route":"default"}]}\n' >"${TEMP_RUNTIME}/agentdir-wf/workflow.json"
+CORE="${PROJECT_ROOT}/packages/mindstone-core/dist/index.js" node --input-type=module -e '
+const core = await import(process.env.CORE);
+const data = process.env.DATA;
+let threw = false;
+try { core.writeOnboardingIdentityScaffold({ config: { routing: { defaultAgentId: "../../agentdir-unit" }, agents: {} }, configPath: `${data}/config.json`, userContext: "x" }); } catch { threw = true; }
+const fs = await import("node:fs");
+if (!threw || fs.existsSync(`${data}/../agentdir-unit`)) { console.error("FAIL A4: the setup scaffold wrote from an id that is not a folder name"); process.exit(1); }
+const wf = core.loadMindStoneWorkflow(`${data}/workflows`, "../../agentdir-wf");
+if (wf.ok || !/isn.t a folder name/.test(wf.error)) { console.error("FAIL A4: the workflow loader read a workflow outside its folder: " + JSON.stringify(wf).slice(0, 200)); process.exit(1); }
+' || exit 1
+echo "A4 ok"
 
 # --- A3. Through the routes the Console's admin proxy allows, as an admin with the permission ---
 # Host setup: a model in the gateway's own agent directory, at the listener, so a turn reaches it, and a plain value

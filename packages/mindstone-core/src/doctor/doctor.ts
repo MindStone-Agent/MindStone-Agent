@@ -3,6 +3,7 @@ import { kbSearchSettings } from "../tools/kb-search-config.js";
 import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
 import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
+import { configIdIssues } from "../security/config-ids.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
@@ -234,6 +235,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   check(checks, "pass", "config.parse", "Config parses as JSON");
 
   const config = loadedConfig.config;
+  // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): the settings named, never their values.
+  {
+    const idIssues = configIdIssues(config);
+    check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
+  }
   const agentId = configuredAgentId(config);
   const agentConfig = config?.agents?.[agentId];
   if (!agentConfig) {
