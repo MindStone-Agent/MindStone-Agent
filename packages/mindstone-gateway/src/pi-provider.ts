@@ -9,6 +9,7 @@ import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { recordPiModelCall } from "./usage-ledger.js";
 import { guardModelRuntime } from "./classification-runtime.js";
+import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 
 type PiModel = {
   id: string;
@@ -80,6 +81,8 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
 }
 
 async function loadPiProviderModules(projectRoot: string): Promise<PiProviderModules> {
+  // Provider key sources (GHSA-95v5-rhf2-g45c): the policy is in place before any Pi runtime exists.
+  await installProviderKeySourcePolicy(projectRoot);
   const [{ ModelRuntime }, { ModelRegistry }, { AuthStorage, FileAuthStorageBackend }] = await Promise.all([
     importFromProject<{ ModelRuntime: PiProviderModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
     importFromProject<{ ModelRegistry: PiProviderModules["ModelRegistry"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-registry.js"),
@@ -370,7 +373,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       console.warn(`[mindstone] Pi has no model "${requestModelId}"; using the configured default`);
       return this.#resolvePiModel(undefined);
     }
-    const available = registry.getAvailable();
+    // Provider key sources (GHSA-95v5-rhf2-g45c): never a refused provider's model.
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    const available = registry.getAvailable().filter((model) => !refused.has(model.provider));
     if (available.length > 0) {
       console.warn(`[mindstone] no configured Pi model resolved; using the first available one, ${available[0].provider}/${available[0].id}`);
       return available[0];
@@ -388,6 +393,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const piModel = registry.find(provider, modelId);
     if (!piModel) return { ok: false, error: `${provider}/${modelId} isn't a registered model` };
     const id = `${provider}/${modelId}`;
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+    const refusal = providerKeySourceRefusal(this.#agentDir, provider, modelId);
+    if (refusal) return { ok: false, model: id, error: refusal };
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) return { ok: false, model: id, error: auth.error };
     // A provider's error can quote the request; its own key, header values
@@ -443,6 +451,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
   async completeBrief(input: { modelId?: string; system: string; user: string; maxTokens: number; timeoutMs: number; signal?: AbortSignal }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"] }> {
     const { runtime, registry } = await this.#load();
     const piModel = await this.#resolvePiModel(input.modelId);
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+    const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+    if (refusal) throw new Error(refusal);
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
     const controller = new AbortController();
@@ -498,6 +509,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       const slash = input.model.indexOf("/");
       const piModel = slash > 0 ? registry.find(input.model.slice(0, slash), input.model.slice(slash + 1)) : undefined;
       if (!piModel) throw new BackgroundModelMissingError(input.model);
+      // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+      const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+      if (refusal) throw new Error(refusal);
       const auth = await registry.getApiKeyAndHeaders(piModel);
       if (!auth.ok) throw new Error(auth.error);
       return { runtime, piModel, auth };
@@ -567,6 +581,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const classificationCheck = request.metadata?.[CLASSIFICATION_MODEL_CHECK_METADATA_KEY];
     if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${piModel.provider}/${piModel.id}`, rewound: false });
     // Checked first for a clear error; the runtime resolves the same auth for the call.
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+    const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+    if (refusal) throw new Error(refusal);
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
 
@@ -592,7 +609,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
           text,
           request: imagesRequest,
           modelReadsImages: modelReadsImages(piModel),
-          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(processImage ? { processImage } : {}) }),
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, refusal: (provider) => providerKeySourceRefusal(this.#agentDir, provider), ...(processImage ? { processImage } : {}) }),
           ...(processImage ? { normalize: piImageNormalizer(processImage, piModel) } : {}),
         });
         messages.push({ role: "user", content: turn.images.length > 0 ? [{ type: "text", text: turn.text }, ...turn.images] : turn.text, timestamp: now });
