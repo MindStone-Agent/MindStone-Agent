@@ -133,11 +133,14 @@ record() { json_append "${HISTORY_FILE}" "at=$(now)" "$@"; }
 
 # --- 1. Heartbeat, every run. On Linux it says whether this user lingers (#453): without lingering, a systemd
 # user timer runs only while the user is logged in, and the Updates card says so. macOS has no such field.
-heartbeat=("lastSeen=$(now)" "updaterVersion=${UPDATER_VERSION}" "repo=${REPO}")
-if [[ "$(uname -s)" == "Linux" ]]; then
-  if [[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" == "yes" ]]; then heartbeat+=("linger:=true"); else heartbeat+=("linger:=false"); fi
-fi
-json_write "${STATUS_DIR}/updater.json" "${heartbeat[@]}"
+beat() {
+  local heartbeat=("lastSeen=$(now)" "updaterVersion=${UPDATER_VERSION}" "repo=${REPO}")
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    if [[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" == "yes" ]]; then heartbeat+=("linger:=true"); else heartbeat+=("linger:=false"); fi
+  fi
+  json_write "${STATUS_DIR}/updater.json" "${heartbeat[@]}"
+}
+beat
 
 # --- 2. One run at a time.
 LOCK="${UPD}/.lock"
@@ -150,7 +153,8 @@ if ! mkdir "${LOCK}" 2>/dev/null; then
     exit 0
   fi
 fi
-trap 'rm -rf "${LOCK}"' EXIT
+HEARTBEAT_PID=""
+trap 'rm -rf "${LOCK}"; [[ -z "${HEARTBEAT_PID}" ]] || kill "${HEARTBEAT_PID}" 2>/dev/null || true' EXIT
 
 # A status still busy while this run holds the lock is from a run that died (a reboot, a kill):
 # it is marked failed, so the Console can ask again.
@@ -390,6 +394,10 @@ log "updating to v${VERSION} (${TARGET_SHA}), Console v${CONSOLE_VERSION} (${TAR
 # attempt for the cooldown.
 date +%s > "${LAST}"
 STARTED_BACKUP=1
+# A run can take longer than the gateway waits for a heartbeat (a rebuild, then up to HEALTH_TIMEOUT_SECONDS):
+# it keeps beating once a minute until it ends (#453), so the Updates card never takes it for silent.
+( while sleep 60; do beat; done ) >/dev/null 2>&1 &
+HEARTBEAT_PID=$!
 touch "${LOCK}" 2>/dev/null || true
 mkdir -p "${BK}/files"
 # A backup that couldn't be finished is taken out again, leaving only the run's log (#453): it must never

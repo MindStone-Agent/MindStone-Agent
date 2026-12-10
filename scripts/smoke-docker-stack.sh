@@ -132,7 +132,10 @@ arg() { printf '%s' "$*" | sed -n "s/.*$1: '\([^']*\)'.*/\1/p"; }
 case "$*" in
   info*) exit 0 ;;
   # What .env tells compose when the stack starts (#453: the updater's mode must be final by then).
-  *" up -d "*) d="$(printf '%s\n' "$@" | awk 'p { print; exit } $0 == "--project-directory" { p = 1 }')"; grep '^MINDSTONE_UPDATER=' "${d}/.env" >"$(dirname "${CALLS}")/env-at-up" 2>/dev/null ;;
+  *" up -d "*) d="$(printf '%s\n' "$@" | awk 'p { print; exit } $0 == "--project-directory" { p = 1 }')"; grep '^MINDSTONE_UPDATER=' "${d}/.env" >"$(dirname "${CALLS}")/env-at-up" 2>/dev/null
+    # A started stack has its volumes: what the installer reads to tell an upgrade from a first run (#453).
+    : >"$(dirname "${CALLS}")/started-$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "${d}/.env" | tail -n 1)" ;;
+  "volume inspect "*) v="${@: -1}"; [[ -e "$(dirname "${CALLS}")/started-${v%_gateway-runtime}" ]] || exit 1 ;;
   "compose version --short") echo "${STUB_COMPOSE_VERSION:-2.33.1}" ;;
   ps\ *) exit 0 ;;
   *mongosh*"findOne({ email:"*)
@@ -224,6 +227,7 @@ value() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "${INSTALL}/
 creates() { grep -c "create-user" "${CALLS}" 2>/dev/null || true; }
 
 first_out="$(run_installer "${INSTALL}" --admin-email Owner@Example.com 2>&1)"
+check "a first install doesn't claim to have upgraded anything (#453)" '[[ "${first_out}" != *"Upgrading turned on"* ]]'
 check "prints the Console address" '[[ "${first_out}" == *"Open http://localhost:27990"* ]]'
 check "prints the password file, not the password" '[[ "${first_out}" == *"${INSTALL}/admin-password"* ]]'
 check "install dir is 700 and carries the marker" '[[ "$(mode "${INSTALL}")" == 700 && -f "${INSTALL}/.mindstone-stack" ]]'
@@ -320,6 +324,13 @@ run_installer "${INSTALL}" >/dev/null 2>&1
 check "a bare re-run of an install from before #461 pins its tags to their commits (#461)" '[[ "$(value .env MINDSTONE_REF)" == "${MSA_TAG_SHA}" && "$(value .env MINDSTONE_REF_NAME)" == v9.9.9 && "$(value .env CONSOLE_REF)" == "${TAG_SHA}" && "$(value .env CONSOLE_REF_NAME)" == v-smoke ]]'
 run_installer "${INSTALL}" --ref main --console-ref "${MAIN_SHA}" >/dev/null 2>&1
 
+# A first install that stopped early (a Console commit GitHub doesn't have) leaves a .env but never started the
+# stack: the next run is a first install too, not an upgrade (#453 review 2).
+FRESH="${TMP_DIR}/fresh-after-fail"
+fresh_install() { PATH="${STUB}:${PATH}" MINDSTONE_REF="" CONSOLE_REF="" CONSOLE_PORT=27990 MINDSTONE_GATEWAY_PORT=27991 MINDSTONE_PROJECT=freshproj bash ./install-stack.sh --dir "${FRESH}" "$@" </dev/null; }
+fresh_install --console-ref 0123456789abcdef0123456789abcdef01234567 >/dev/null 2>&1 || true
+fresh_out="$(fresh_install 2>&1)"
+check "a run after a first install that stopped early doesn't claim an upgrade (#453 review 2)" '[[ -s "${FRESH}/.env" && "${fresh_out}" != *"Upgrading turned on"* ]]'
 # --- #453: the host updater is on by default. MINDSTONE_UPDATER_CHOSEN is the choice (on/off), MINDSTONE_UPDATER
 # what is in effect (on/off/unavailable). Never chose: on; an old off or no key, upgraded: on, and the summary says so.
 default_out="$(run_installer "${INSTALL}" 2>&1)"
@@ -338,6 +349,8 @@ check "a bare re-run keeps the choice: still off (#453)" '[[ "$(value .env MINDS
 sed -i.bak -e "/^MINDSTONE_UPDATER_CHOSEN=/d" "${INSTALL}/.env" && rm -f "${INSTALL}/.env.bak"
 upgraded_out="$(run_installer "${INSTALL}" 2>&1)"
 check "an old off with no choice recorded counts as never chose: an upgrade turns it on and says so (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == on ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env" && [[ "${upgraded_out}" == *"Upgrading turned on the host updater, which only acts when an Admin presses"*"Update. To keep it off, run the installer with --without-updater."* ]]'
+second_out="$(run_installer "${INSTALL}" 2>&1)"
+check "the next run on that install: still on, still no choice, and it doesn't claim to turn it on again (#453, Gauge)" '[[ "$(value .env MINDSTONE_UPDATER)" == on ]] && ! grep -q "^MINDSTONE_UPDATER_CHOSEN=" "${INSTALL}/.env" && [[ "${second_out}" != *"Upgrading turned on"* ]]'
 # An install from an installer that never wrote the key (v0.2.0-beta and earlier): the same, said the same way.
 sed -i.bak -e "/^MINDSTONE_UPDATER=/d" -e "/^MINDSTONE_UPDATER_CHOSEN=/d" "${INSTALL}/.env" && rm -f "${INSTALL}/.env.bak"
 nokey_out="$(run_installer "${INSTALL}" 2>&1)"
@@ -360,15 +373,19 @@ check "an updater that wasn't on, where it can't run: unavailable, with the reas
 # launchd won't load it (an install over SSH with no GUI session): unavailable, and its plist taken out.
 launchd_out="$(LAUNCHCTL_FAIL=1 run_installer "${INSTALL}" 2>&1)"
 check "when launchd won't load it, the default is unavailable and leaves no plist behind (#453 review)" '[[ "$(value .env MINDSTONE_UPDATER)" == unavailable && ! -e "${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist" && "${launchd_out}" == *"launchd or systemd didn'"'"'t load it"* ]]'
-check "and the gateway is told before the stack starts: .env says unavailable when compose runs (#453 review)" 'grep -q "MINDSTONE_UPDATER=unavailable" "${TMP_DIR}/env-at-up"'
+check "and the gateway is recreated, so it reports unavailable (#453 review)" 'grep -q "up -d --no-deps gateway" "${CALLS}"'
 run_installer "${INSTALL}" >/dev/null 2>&1
 check "a later run on a machine that can run it turns it on (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == on ]]'
+# An updater that is on, and launchd won't load it from this session (SSH, su, cron): left as it was, plist kept.
+left_load_out="$(LAUNCHCTL_FAIL=1 run_installer "${INSTALL}" 2>&1)"
+check "an updater already on is left as it was when launchd won't load it from this session (#453 review 2)" '[[ "$(value .env MINDSTONE_UPDATER)" == on && -f "${HOME}/Library/LaunchAgents/com.mindstone.mindstone-updater-smoketest.plist" && "${left_load_out}" == *"left as it was: this run couldn'"'"'t check it (launchd or systemd didn'"'"'t load it from this session)"* ]]'
+run_installer "${INSTALL}" >/dev/null 2>&1
 # Linux: lingering turned on when allowed, said so; turned off by the user later, never turned on again.
 : >"${JOBS_LOG}"; rm -f "${LINGER_STATE}"
 nolinger_out="$(UNAME_S=Linux run_installer "${INSTALL}" 2>&1)"
 check "Linux, lingering not allowed: on, and the summary says it runs only while logged in, with the fix (#453)" '[[ "$(value .env MINDSTONE_UPDATER)" == on && -f "${HOME}/.config/systemd/user/mindstone-updater-smoketest.timer" ]] && [[ "${nolinger_out}" == *"runs only while $(id -un) is logged in"*"sudo loginctl enable-linger $(id -un)"* ]] && grep -q "loginctl --no-ask-password enable-linger" "${JOBS_LOG}"'
 linger_out="$(UNAME_S=Linux LINGER_ALLOW=1 run_installer "${INSTALL}" 2>&1)"
-check "Linux, lingering allowed: turned on, and the summary says so and how to undo it (#453)" '[[ "${linger_out}" == *"Lingering is now on for $(id -un) (loginctl enable-linger)"*"loginctl disable-linger $(id -un)"* && "$(value .env MINDSTONE_LINGER_SET)" == 1 ]]'
+check "Linux, lingering allowed: turned on, and the summary says so and how to undo it, recorded for this user (#453)" '[[ "${linger_out}" == *"Lingering is now on for $(id -un) (loginctl enable-linger)"*"loginctl disable-linger $(id -un)"* && -e "${HOME}/.config/mindstone/linger-set" ]]'
 again_out="$(UNAME_S=Linux run_installer "${INSTALL}" 2>&1)"
 check "Linux, lingering already on: nothing said about it (#453)" '[[ "${again_out}" != *"Lingering is now on"* && "${again_out}" != *"runs only while"* ]]'
 rm -f "${LINGER_STATE}"; : >"${JOBS_LOG}"
@@ -442,6 +459,7 @@ run_installer "${INSTALL}" >/dev/null 2>&1
 check "a re-run keeps the checkouts" '[[ "$(value .env MINDSTONE_BUILD_CONTEXT)" == "${phys_msa}" && "$(value .env CONSOLE_BUILD_CONTEXT)" == "${phys_console}" ]]'
 check "a re-run with the saved checkouts is still local on both halves (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "both" ]]'
 gh_out="$(run_installer "${INSTALL}" --from-github 2>&1)"
+check "going back to GitHub from local checkouts turns the updater on without calling it an upgrade (#453 review 2)" '[[ "$(value .env MINDSTONE_UPDATER)" == on && "${gh_out}" != *"Upgrading turned on"* ]]'
 check "from a checkout without --source, the log names the GitHub repository and warns it isn't this checkout" '[[ "${gh_out}" == *"MindStone-Agent:    github.com/MindStone-Agent/MindStone-Agent at main"* && "${gh_out}" == *"installs from GitHub"*"--source ${ROOT_PHYS}"* ]]'
 check "--from-github goes back to GitHub (the Console as a clone at its ref)" '! grep -qE "^MINDSTONE_BUILD_CONTEXT=" "${INSTALL}/.env" && [[ "$(value .env CONSOLE_BUILD_CONTEXT)" == "${INSTALL}/console-src" && "$(cat "${INSTALL}/librechat.yaml")" == "${CLONE_YAML_MAIN}" ]] && [[ "${gh_out}" == *"curl -fsSL"*"install-stack.sh | bash"* ]]'
 check "--from-github is no longer a local source (#375)" '[[ "$(value .env MINDSTONE_LOCAL_SOURCE)" == "0" ]]'

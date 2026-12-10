@@ -358,6 +358,7 @@ for case in "0.1.0-beta|*not newer than the installed v0.2.0-beta*downgrade*|an 
   run
   want "${S}/status.json" state refused "${what} (v${v})"
   want_like "${S}/status.json" error "${why}" "the reason for ${what}"
+  want "${S}/status.json" fromVersion 0.2.0-beta "a refusal names the installed version too (#453)"
   [[ ! -f "${T}/installs.log" ]] || { echo "${what} should install nothing" >&2; exit 1; }
 done
 # The release 0.2.0 ranks above the installed 0.2.0-beta: accepted.

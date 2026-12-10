@@ -52,6 +52,8 @@ release_msa() { # release_msa VERSION FILES_FROM (a git rev of this repo, or "wo
   for f in install-stack.sh deploy/updater/mindstone-updater.sh deploy/docker/compose.yml; do
     if [[ "$2" == worktree ]]; then cp "${ROOT}/${f}" "${FAKE_MSA}/${f}"; else git -C "${ROOT}" show "$2:${f}" >"${FAKE_MSA}/${f}"; fi
   done
+  # Each release's updater is told apart by a last line, so a case can see which copy an install runs.
+  printf '# release v%s\n' "$1" >>"${FAKE_MSA}/deploy/updater/mindstone-updater.sh"
   printf '{"name":"mindstone-agent","version":"%s"}\n' "$1" >"${FAKE_MSA}/package.json"
   fgit "${FAKE_MSA}" add -A && fgit "${FAKE_MSA}" commit -q -m "v$1" && fgit "${FAKE_MSA}" tag -a "v$1" -m "v$1"
 }
@@ -141,7 +143,8 @@ case " \$* " in
   " ps "*) echo "127.0.0.1:${GW_PORT}->19789/tcp, 127.0.0.1:${CON_PORT}->3080/tcp" ;;
   *" cp gateway:"*) [[ -f "${T}/container/update-request.json" ]] || exit 1; cp "${T}/container/update-request.json" "\${@: -1}" ;;
   *" exec -T gateway rm -f "*) rm -f "${T}/container/update-request.json" ;;
-  *" volume inspect "*) exit 1 ;;
+  *" up -d "*) d="\$(printf '%s\n' "\$@" | awk 'p { print; exit } \$0 == "--project-directory" { p = 1 }')"; : >"${T}/started-\$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "\${d}/.env" | tail -n 1)" ;;
+  " volume inspect "*) v="\${@: -1}"; [[ -e "${T}/started-\${v%_gateway-runtime}" ]] || exit 1 ;;
   *" exec -T mongodb sh -c command -v mongodump"*) echo /usr/bin/mongodump ;;
   *" exec -T mongodb mongodump "*) printf 'fake mongodump archive' ;;
   *mongosh*countDocuments*) echo "OK:1" ;;
@@ -186,9 +189,10 @@ expect_update() { # expect_update DIR VERSION WHAT
 # anything else is checked, so on code from before #461 this case fails at the press, with the customer's error.
 A="${T}/a"
 install_release "${A}" custa v0.3.0-beta
-cmp -s "${A}/updater/mindstone-updater.sh" "${ROOT}/deploy/updater/mindstone-updater.sh" || fail "A: the updater copy should be the release's"
+[[ "$(tail -n 1 "${A}/updater/mindstone-updater.sh")" == "# release v0.3.0-beta" ]] || fail "A: the updater copy should be the release's"
 press_update "${A}" 0.4.0-beta
 expect_update "${A}" 0.4.0-beta "A. fresh install at the previous release, Update to the next"
+[[ "$(tail -n 1 "${A}/updater/mindstone-updater.sh")" == "# release v0.4.0-beta" ]] || fail "A: an update from the Console should bring the new release's updater (#453 review 2)"
 
 # --- B. An install made before #461: refused as on 0.3.5-beta; after the one-time step, Update works.
 B="${T}/b"
@@ -201,7 +205,7 @@ echo "ok: B. before #461, Update is refused ('pins no commit')"
 # The one-time step: the new release's install command, with --with-updater.
 install_release "${B}" custb v0.3.0-beta
 [[ "$(value "${B}" MINDSTONE_REF)" == "$(msa_sha 0.3.0-beta)" ]] || fail "B: the one-time step should pin the install to v0.3.0-beta's commit"
-cmp -s "${B}/updater/mindstone-updater.sh" "${ROOT}/deploy/updater/mindstone-updater.sh" || fail "B: the one-time step should refresh the updater copy"
+[[ "$(tail -n 1 "${B}/updater/mindstone-updater.sh")" == "# release v0.3.0-beta" ]] || fail "B: the one-time step should refresh the updater copy"
 [[ ! -f "${B}/data/update-status/status.json" ]] || fail "B: the one-time step should clear the old refusal, so the Updates card doesn't show it: $(cat "${B}/data/update-status/status.json")"
 # The old updater's refusal started its 30-minute cooldown. A real Admin's next Update is for a later
 # release, days on, so the stamp is moved back an hour here rather than waiting.
@@ -229,10 +233,11 @@ install_release "${D}" custd v0.3.0-beta -
 grep -q "The host" "${T}/last-install.log" && grep -q "updater acts only when an Admin presses Update there." "${T}/last-install.log" || fail "D: the summary should say the updater acts only when an Admin presses Update"
 press_update "${D}" 0.4.0-beta
 expect_update "${D}" 0.4.0-beta "D. a default install: the first Update, end to end"
+[[ "$(tail -n 1 "${D}/updater/mindstone-updater.sh")" == "# release v0.4.0-beta" ]] || fail "D: an update from the Console should bring the new release's updater, not keep the old one"
 [[ "$(cat "$(state "${D}" backup)/mongodb.archive.gz" 2>/dev/null)" == "fake mongodump archive" ]] || fail "D: the backup should hold the Console's database dump"
 [[ "$(state "${D}" fromVersion)" == 0.3.0-beta ]] || fail "D: the status should name the version updated from"
 # The update_finished audit row the gateway writes from this run's own status file (the gateway's code, built).
-[[ -f "${ROOT}/packages/mindstone-gateway/dist/update-apply.js" ]] || (cd "${ROOT}" && npm run --silent build:mindstone >/dev/null)
+(cd "${ROOT}" && npm run --silent build:mindstone >/dev/null) || fail "the gateway couldn't be built for the audit check"
 audit_row="$(node --input-type=module -e '
 const { auditFinishedUpdate } = await import(process.argv[1]);
 const { readFileSync, mkdtempSync } = await import("node:fs");
