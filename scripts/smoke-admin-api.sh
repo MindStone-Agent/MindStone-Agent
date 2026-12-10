@@ -14,7 +14,7 @@ TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-admin-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 26))"
 stop_gateway() { if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi; }
-cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT:-0}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done; fi; stop_gateway; if [[ -n "${fake_pid:-}" ]]; then kill "${fake_pid}" >/dev/null 2>&1 || true; fi; rm -rf "${TEMP_RUNTIME}"; }
+cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT:-0}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done; fi; stop_gateway; for pid in "${fake_pid:-}" "${hang_pid:-}" "${embed_pid:-}"; do if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; fi; done; rm -rf "${TEMP_RUNTIME}"; }
 trap cleanup EXIT
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
@@ -1259,6 +1259,23 @@ grep -q 'timed out after 8 s' "${BODY}" || { echo "the hanging probe should be r
 grep -q 'SENTINEL-DOCKEY-12ab' "${BODY}" && { echo "a doctor detail showed a secret" >&2; exit 1; }
 grep -q 'apiKey=\*\*\*' "${BODY}" || { echo "the doctor detail with a secret should be there, masked: $(head -c 600 "${BODY}")" >&2; exit 1; }
 kill "${hang_pid}" 2>/dev/null || true
+# Doctor shows the embedder address as the memory Test does (#471): the host and a masked path, nothing of the
+# path's other segments, the query, the fragment or the user name and password, on its passing and warning lines.
+EMBED_PORT="$((GATEWAY_PORT + 3))"
+EMBED_PORT="${EMBED_PORT}" node -e 'require("http").createServer((req, res) => { req.resume(); req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }] })); }); }).listen(Number(process.env.EMBED_PORT), "127.0.0.1")' &
+embed_pid=$!
+node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.readFileSync(f,"utf8")); c.memory=c.memory||{}; c.memory.embeddingProvider="openai-compatible:doc-model"; fs.writeFileSync(f, JSON.stringify(c,null,2))' "${CONFIG}"
+stop_gateway
+EMBEDDER_BASE_URL="http://127.0.0.1:${EMBED_PORT}/u/hunter22/key/doctoken0123456789abcdef/v1?api_key=DOCSECRET0123456789&pw=s3cr3t#frag=f7agpass" start_gateway
+expect "$(get /admin/doctor)" 200 "doctor with a host-set embedder address with a path, query and fragment"
+node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const live=r.checks.find((c)=>c.id==="memory.embedding.live"); if(!live||live.severity!=="pass"||!live.detail.endsWith("@ http://127.0.0.1:"+process.argv[2]+"/***/***/***/***/v1")){console.error("doctor live line: "+JSON.stringify(live));process.exit(1)}' "${BODY}" "${EMBED_PORT}" || exit 1
+for part in hunter22 doctoken0123456789abcdef DOCSECRET0123456789 api_key s3cr3t f7agpass; do grep -qF "${part}" "${BODY}" && { echo "doctor showed the embedder address unmasked (${part}): $(grep -o '"detail": *"[^"]*dimensions[^"]*"' "${BODY}")" >&2; exit 1; }; done
+stop_gateway
+EMBEDDER_BASE_URL="http://docuser:DOCPASS0123456789@127.0.0.1:${EMBED_PORT}/v1" start_gateway
+expect "$(get /admin/doctor)" 200 "doctor with an embedder address with userinfo"
+node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const live=r.checks.find((c)=>c.id==="memory.embedding.live"); if(!live||live.severity!=="warn"){console.error("doctor live line: "+JSON.stringify(live));process.exit(1)}' "${BODY}" || exit 1
+for part in docuser DOCPASS0123456789; do grep -qF "${part}" "${BODY}" && { echo "doctor showed the embedder address unmasked (${part})" >&2; exit 1; }; done
+kill "${embed_pid}" 2>/dev/null || true
 cp "${TEMP_RUNTIME}/config.before-doctor.json" "${CONFIG}"
 stop_gateway
 start_gateway
