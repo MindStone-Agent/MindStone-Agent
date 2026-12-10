@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { formatMindStoneChannelCatalog } from "../channels/index.js";
 import { resolveContextManagementPolicy, type ContextManagementMode } from "../context/index.js";
@@ -41,6 +41,7 @@ import {
   type MindStoneSelectedProfile,
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
+import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -219,7 +220,11 @@ export function formatConfigChangeSummary(before: MindStoneConfig, after: MindSt
   return changed.map((key) => `~ ${key}`).join("\n");
 }
 
-export function validateMindStoneConfig(config: MindStoneConfig): string[] {
+/**
+ * What is wrong with a config; empty when nothing is. `before` is the config a write starts from: with it, an id setting
+ * already in the config isn't counted against the write (configIdIssues).
+ */
+export function validateMindStoneConfig(config: MindStoneConfig, options: { before?: unknown } = {}): string[] {
   const issues: string[] = [];
   const port = config.gateway?.port;
   if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
@@ -253,6 +258,9 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
       issues.push(`routing.${key} must be a model named as provider/model (one line, at most 200 characters)`);
     }
   }
+
+  // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
+  issues.push(...configIdIssues(config, options.before));
 
   // The usage price table and retention (#323).
   issues.push(...usageConfigIssues(config.usage));
@@ -1659,7 +1667,7 @@ export async function runMindStoneConfigWizard(
     after = next;
   }
 
-  const issues = validateMindStoneConfig(after);
+  const issues = validateMindStoneConfig(after, { before });
   if (issues.length > 0) {
     await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
     throw new Error("MindStone config validation failed");
@@ -2065,10 +2073,29 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
 } {
   const agentId = config.routing?.defaultAgentId ?? "default";
   const agent = config.agents?.[agentId];
+  // A file the agent's own settings name is the host's choice. The default one is built from the agent's id, so it
+  // must stay in the agents folder next to the config (GHSA-95v5-rhf2-g45c): one folder name, and inside that folder
+  // once links are followed. Anything else throws, and nothing is written.
+  const agentsRoot = resolvePathRelativeToConfig("agents", configPath);
+  const fromId = (file: string): string => {
+    const path = resolvePathRelativeToConfig(`agents/${agentId}/${file}`, configPath);
+    if (!isConfigId(agentId) || !isInsideFolder(agentsRoot, path)) throw new Error("the default agent's id isn't one folder name in the agents folder");
+    // A link there, even one to nothing, is never written through (the folder check can't follow a link to nothing).
+    for (const at of [path, `${path}.pre-onboarding-placeholder.bak`]) {
+      let link = false;
+      try {
+        link = lstatSync(at).isSymbolicLink();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (link) throw new Error("the default agent's files are links, which are never written through");
+    }
+    return path;
+  };
   return {
     agentId,
-    identityPath: resolvePathRelativeToConfig(agent?.identityPath ?? `agents/${agentId}/IDENTITY.md`, configPath),
-    userPath: resolvePathRelativeToConfig(agent?.userPath ?? `agents/${agentId}/USER.md`, configPath),
+    identityPath: agent?.identityPath ? resolvePathRelativeToConfig(agent.identityPath, configPath) : fromId("IDENTITY.md"),
+    userPath: agent?.userPath ? resolvePathRelativeToConfig(agent.userPath, configPath) : fromId("USER.md"),
   };
 }
 
@@ -2092,7 +2119,8 @@ function writeScaffoldIfMissingOrPlaceholder(path: string, body: string, replace
   if (existsSync(path) && replacePlaceholder) {
     writeFileSync(`${path}.pre-onboarding-placeholder.bak`, readFileSync(path, "utf-8"), "utf-8");
   }
-  writeFileSync(path, `${body.trimEnd()}\n`, "utf-8");
+  // A missing file is created, never reached through a link (O_EXCL refuses any link, one to nothing included).
+  writeFileSync(path, `${body.trimEnd()}\n`, existsSync(path) ? { encoding: "utf-8" } : { encoding: "utf-8", flag: "wx" });
   return true;
 }
 
@@ -2438,7 +2466,7 @@ export async function runMindStoneOnboardingWizard(
       if (backgroundDecisionModel) after = { ...after, routing: { ...after.routing, backgroundDecisionModel } };
     }
     await prompter.note(formatConfigSummary(after), loaded.exists ? "QuickStart existing/defaulted config" : "QuickStart config");
-    const issues = validateMindStoneConfig(after);
+    const issues = validateMindStoneConfig(after, { before });
     if (issues.length > 0) {
       await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
       throw new Error("MindStone config validation failed");
@@ -2459,6 +2487,8 @@ export async function runMindStoneOnboardingWizard(
       ].join("\n"),
       "Manual setup",
     );
+    // The config as it was before setup, so an id already in it isn't counted against setup (configIdIssues).
+    const manualBefore = loadMindStoneConfig(configPath).config ?? {};
     configResult = await runMindStoneConfigWizard(prompter, {
       ...options,
       configPath,
@@ -2470,7 +2500,7 @@ export async function runMindStoneOnboardingWizard(
       applyOnboardingPreferences(applySelectedProfile(configResult.config, selectedProfile), selectedPreferences),
       selectedIdentity,
     );
-    const issues = validateMindStoneConfig(profiledConfig);
+    const issues = validateMindStoneConfig(profiledConfig, { before: manualBefore });
     if (issues.length > 0) {
       await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
       throw new Error("MindStone config validation failed");

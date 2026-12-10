@@ -33,6 +33,8 @@ cleanup() {
 trap cleanup EXIT
 
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
+# The local stub may stand in for the service only with this flag in the gateway's own environment.
+export MINDSTONE_CONNECTOR_ALLOW_STUB=1
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
 export STUB_TELEGRAM_PORT="${STUB_PORT}"
 export TELEGRAM_SMOKE_TOKEN="stub-token"
@@ -272,8 +274,9 @@ if grep -q 'stub-token' <<<"${STATUS_JSON}"; then
   exit 1
 fi
 
-# --- 4. A malformed API base URL: the fetch error quotes the URL, which holds
-#        the token; the stored error and the log must not (#95).
+# --- 4. A malformed API base URL: it is refused before any request (only Telegram's own URL, or a loopback
+#        stand-in with the stub flag, is accepted), and the stored error and the log never hold the token (#95).
+#        The masking of a fetch error that quotes the token is checked on the queue above.
 node <<'NODE'
 const { readFileSync, writeFileSync } = require("node:fs");
 const configPath = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
@@ -290,12 +293,12 @@ if grep -q 'SENTINEL-TG-TOKEN-95' "${RUNTIME_DATA}/connectors/telegram/status.js
   echo "the connector's stored error contains the bot token: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2
   exit 1
 fi
-grep -q 'bot\*\*\*' "${RUNTIME_DATA}/connectors/telegram/status.json" || { echo "the error should keep its shape with the token masked: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2; exit 1; }
+grep -q 'apiBaseUrl may only be https://api.telegram.org' "${RUNTIME_DATA}/connectors/telegram/status.json" || { echo "the malformed URL should be refused by the endpoint rule: $(cat "${RUNTIME_DATA}/connectors/telegram/status.json")" >&2; exit 1; }
 kill "${gateway_pid}" >/dev/null 2>&1 || true
 wait "${gateway_pid}" >/dev/null 2>&1 || true
 unset gateway_pid
 # The start failure is logged, so "not in the log" below is about a line that exists.
-grep -q 'connector telegram: failed to start: .*bot\*\*\*' /tmp/mindstone-agent-telegram-gateway3.log || { echo "the start failure should be logged with the token masked: $(cat /tmp/mindstone-agent-telegram-gateway3.log)" >&2; exit 1; }
+grep -q 'connector telegram: failed to start: Telegram apiBaseUrl may only be' /tmp/mindstone-agent-telegram-gateway3.log || { echo "the start failure should be logged: $(cat /tmp/mindstone-agent-telegram-gateway3.log)" >&2; exit 1; }
 if grep -q 'SENTINEL-TG-TOKEN-95' /tmp/mindstone-agent-telegram-gateway3.log; then
   echo "the gateway log contains the bot token" >&2
   exit 1

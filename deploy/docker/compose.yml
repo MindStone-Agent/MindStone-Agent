@@ -63,6 +63,9 @@ services:
       # Which installer made the install (#357, written to .env by install-stack.sh or install-stack.ps1): the
       # Console's Updates card shows that installer's update command. Empty for a stack started another way.
       MINDSTONE_INSTALLER: ${MINDSTONE_INSTALLER:-}
+      # Whether the installer turned the host updater on or off (#453), so the Updates card can tell
+      # "turned off" from "on but not checking in". Empty on a stack the installer didn't make.
+      MINDSTONE_UPDATER: ${MINDSTONE_UPDATER:-}
       # Which half the installer built from a local checkout (#375): both, msa, console, or 0 (none).
       MINDSTONE_LOCAL_SOURCE: ${MINDSTONE_LOCAL_SOURCE:-}
     extra_hosts:

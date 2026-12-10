@@ -14,7 +14,7 @@ TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-admin-smoke.XXXXXX")"
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 26))"
 stop_gateway() { if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi; }
-cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT:-0}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done; fi; stop_gateway; if [[ -n "${fake_pid:-}" ]]; then kill "${fake_pid}" >/dev/null 2>&1 || true; fi; rm -rf "${TEMP_RUNTIME}"; }
+cleanup() { if [[ -n "${sup_pid:-}" ]]; then kill "${sup_pid}" >/dev/null 2>&1 || true; for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT:-0}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done; fi; stop_gateway; for pid in "${fake_pid:-}" "${hang_pid:-}" "${embed_pid:-}"; do if [[ -n "${pid}" ]]; then kill "${pid}" >/dev/null 2>&1 || true; fi; done; rm -rf "${TEMP_RUNTIME}"; }
 trap cleanup EXIT
 export MINDSTONE_AGENT_RUNTIME_DIR="${TEMP_RUNTIME}"
 export MINDSTONE_AGENT_GATEWAY_PORT="${GATEWAY_PORT}"
@@ -127,7 +127,7 @@ MINDSTONE_AGENT_ROOT="${PROJECT_ROOT}" npx tsx -e '
 import assert from "node:assert/strict";
 import { resolveConnectorSecretPath } from "'"${PROJECT_ROOT}"'/packages/mindstone-core/src/index.ts";
 const paths = { dataDir: "/data" } as never;
-assert.equal(resolveConnectorSecretPath(" secrets/tg.token\n", paths), "/data/secrets/tg.token");
+assert.equal(resolveConnectorSecretPath(" secrets/tg.secret\n", paths), "/data/secrets/tg.secret");
 assert.equal(resolveConnectorSecretPath("/abs/x.token", paths), "/abs/x.token");
 console.log("secret path rule ok");'
 
@@ -396,8 +396,6 @@ while IFS='|' read -r section body label; do
   [[ -n "${section}" ]] || continue
   expect "$(patch "${section}" "${body}")" 403 "${label} without the permission"
 done <<'CASES'
-channels|{"telegram":{"tokenEnv":"HOME"}}|an env reference
-channels|{"telegram":{"apiBaseUrl":"https://attacker.example.test"}}|a connector URL
 channels|{"telegram":{"allowedSenders":["*"]}}|a wildcard sender
 channels|{"telegram":{"allowedChats":null}}|removing a chat allowlist
 channels|{"telegram":{"ownerSenders":["mallory"]}}|who counts as the owner
@@ -406,8 +404,6 @@ channels|{"telegram":{"ownerChannels":[]}}|clearing the owner channels
 channels|{"telegram":{"toolSenders":["outsider"]}}|who keeps the agent's tools
 channels|{"telegram":{"toolChannels":["general"]}}|which channels keep the agent's tools
 channels|{"telegram":{"toolChannels":[]}}|clearing the tool channels (tools in every channel)
-channels|{"telegram":{"tokenFile":"/etc/passwd"}}|a tokenFile outside secrets/
-channels|{"telegram":{"tokenFile":"secrets/tg.token"}}|a new token file
 channels|{"telegram":{"allowedSenders":["alice","bob"]}}|adding a sender
 channels|{"telegram":{"enabled":true}}|enabling a channel
 channels|{"attackerbot":{"enabled":false,"allowedSenders":["mallory"]}}|creating a channel with senders
@@ -424,11 +420,25 @@ routing|{"pi":{"gatewayBuiltinTools":["bash"]}}|Pi built-in tools for gateway tu
 routing|{"pi":{"trustProjectResources":true}}|loading the workspace's Pi resources
 sandbox|{"enabled":true}|turning the sandbox on
 sandbox|{"url":"http://attacker.example.test:8080"}|pointing the sandbox elsewhere
-agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
-personas|{"active":"../x"}|a persona id with a path
-workspace|{"root":"/"}|workspace
 CASES
-grep -q 'attacker\|mallory\|"bash"\|"sandbox"\|trustProjectResources\|includeNonOwner\|/etc/passwd\|"bob"\|tg.token' "${CONFIG}" && { echo "a refused patch was written" >&2; exit 1; }
+# An id the code turns into a folder name: refused whether or not the permission is on (the config doesn't validate).
+expect "$(patch personas '{"active":"../x"}')" 422 "a persona id with a path"
+# A connector's service URLs and credential settings are set on the gateway host: refused
+# with or without the permission (GHSA-95v5-rhf2-g45c;
+# smoke:connector-endpoints has the rest).
+while IFS='|' read -r section body label; do
+  [[ -n "${section}" ]] || continue
+  expect "$(patch "${section}" "${body}")" 422 "${label}, set on the gateway host only"
+done <<'CASES'
+channels|{"telegram":{"tokenEnv":"HOME"}}|an env reference
+channels|{"discord":{"enabled":false,"apiBaseUrl":"https://other.example.test"}}|a connector URL
+channels|{"telegram":{"tokenFile":"/etc/passwd"}}|a tokenFile outside secrets/
+channels|{"telegram":{"tokenFile":"secrets/tg.secret"}}|a new token file
+workspace|{"root":"/"}|the agent's working directory
+routing|{"pi":{"agentDir":"/tmp/elsewhere"}}|the Pi agent directory
+agents|{"default":{"identityPath":"/etc/passwd"}}|a path setting
+CASES
+grep -q 'attacker\|mallory\|"bash"\|"sandbox"\|trustProjectResources\|includeNonOwner\|/etc/passwd\|"bob"\|tg.secret' "${CONFIG}" && { echo "a refused patch was written" >&2; exit 1; }
 expect "$(patch routing '{"mode":"bogus"}')" 422 "an invalid change"
 grep -q '"bogus"' "${CONFIG}" && { echo "an invalid patch was written" >&2; exit 1; }
 # Malformed patches.
@@ -555,17 +565,17 @@ expect "$(post /admin/secrets/unrelated.key '{"value":"UNRELATED-1"}')" 200 "a n
 # A two-hop dangling chain from a connector's file: its end can't be planted,
 # and a link on the way is an existing name (#78).
 SECRETS_DIR="${TEMP_RUNTIME}/mindstone/secrets"
-ln -s hop.link "${SECRETS_DIR}/applink" && ln -s chain.end "${SECRETS_DIR}/hop.link"
-expect "$(post /admin/secrets/chain.end '{"value":"PLANTED-CHAIN"}')" 403 "planting the end of a connector's two-hop dangling chain"
-[[ -e "${SECRETS_DIR}/chain.end" ]] && { echo "the end of a connector's link chain was planted" >&2; exit 1; }
+ln -s hop.link "${SECRETS_DIR}/applink" && ln -s chain-end.secret "${SECRETS_DIR}/hop.link"
+expect "$(post /admin/secrets/chain-end.secret '{"value":"PLANTED-CHAIN"}')" 403 "planting the end of a connector's two-hop dangling chain"
+[[ -e "${SECRETS_DIR}/chain-end.secret" ]] && { echo "the end of a connector's link chain was planted" >&2; exit 1; }
 expect "$(post /admin/secrets/hop.link '{"value":"PLANTED-HOP"}')" 403 "writing through a link in a connector's chain"
 rm -f "${SECRETS_DIR}/applink" "${SECRETS_DIR}/hop.link"
-expect "$(post /admin/secrets/tg.token '{"value":"SECRET-VALUE-4412"}')" 200 "storing a secret"
-expect "$(post /admin/secrets/tg.token '{"value":"SECRET-VALUE-9999"}')" 403 "replacing an existing secret without the permission"
+expect "$(post /admin/secrets/tg.secret '{"value":"SECRET-VALUE-4412"}')" 200 "storing a secret"
+expect "$(post /admin/secrets/tg.secret '{"value":"SECRET-VALUE-9999"}')" 403 "replacing an existing secret without the permission"
 expect "$(post /admin/secrets/gateway-token '{"value":"HIJACK-9999"}')" 422 "writing the gateway's own token file"
 [[ -e "${TEMP_RUNTIME}/mindstone/secrets/gateway-token" ]] && { echo "the gateway token file was written from the Console" >&2; exit 1; }
 grep -q 'SECRET-VALUE-4412' "${BODY}" && { echo "the secret was echoed back" >&2; exit 1; }
-SECRET_FILE="${TEMP_RUNTIME}/mindstone/secrets/tg.token"
+SECRET_FILE="${TEMP_RUNTIME}/mindstone/secrets/tg.secret"
 [[ "$(cat "${SECRET_FILE}")" == "SECRET-VALUE-4412" ]] || { echo "the secret was not stored" >&2; exit 1; }
 [[ "$(mode_of "${SECRET_FILE}")" == "600" ]] || { echo "the secret file is not 0600" >&2; exit 1; }
 [[ "$(mode_of "$(dirname "${SECRET_FILE}")")" == "700" ]] || { echo "the secrets directory is not 0700" >&2; exit 1; }
@@ -582,11 +592,11 @@ p.write_text(json.dumps(c, indent=2, ensure_ascii=False))
 PY2
 }
 set_host_token_file "secrets/gwlink"
-ln -s gwtarget "${SECRETS_DIR}/gwlink"
-expect "$(post /admin/secrets/gwtarget '{"value":"HIJACK-LINK"}')" 422 "planting the gateway token through a dangling link"
+ln -s gwtarget.secret "${SECRETS_DIR}/gwlink"
+expect "$(post /admin/secrets/gwtarget.secret '{"value":"HIJACK-LINK"}')" 422 "planting the gateway token through a dangling link"
 regrant
-expect "$(post /admin/secrets/gwtarget '{"value":"HIJACK-LINK"}')" 422 "planting the gateway token through a dangling link, with the permission"
-[[ -e "${SECRETS_DIR}/gwtarget" ]] && { echo "the gateway token was planted through a link" >&2; exit 1; }
+expect "$(post /admin/secrets/gwtarget.secret '{"value":"HIJACK-LINK"}')" 422 "planting the gateway token through a dangling link, with the permission"
+[[ -e "${SECRETS_DIR}/gwtarget.secret" ]] && { echo "the gateway token was planted through a link" >&2; exit 1; }
 rm -f "${SECRETS_DIR}/gwlink"
 # An existing gateway token file can't be replaced, even with the permission (#79 review).
 set_host_token_file "secrets/gateway-token"
@@ -602,10 +612,10 @@ expect "$(post /admin/secrets/x1h '{"value":"HIJACK-CHAIN"}')" 422 "replacing a 
 rm -f "${SECRETS_DIR}/gw1h" "${SECRETS_DIR}/x1h"
 set_host_token_file "secrets/gateway-token"
 FOLD_PROBE="${TEMP_RUNTIME}/fold-probe"
-mkdir -p "${FOLD_PROBE}" && touch "${FOLD_PROBE}/gateway-ßecret" "${FOLD_PROBE}/gateway-ſecret-long"
-if [[ -e "${FOLD_PROBE}/gateway-ssecret" ]]; then
-  set_host_token_file "secrets/gateway-ßecret"
-  expect "$(post /admin/secrets/gateway-ssecret '{"value":"HIJACK-FOLD"}')" 422 "planting the gateway token under the folded spelling ß → ss"
+mkdir -p "${FOLD_PROBE}" && touch "${FOLD_PROBE}/gateway-ßecret.secret" "${FOLD_PROBE}/gateway-ſecret-long.secret"
+if [[ -e "${FOLD_PROBE}/gateway-ssecret.secret" ]]; then
+  set_host_token_file "secrets/gateway-ßecret.secret"
+  expect "$(post /admin/secrets/gateway-ssecret.secret '{"value":"HIJACK-FOLD"}')" 422 "planting the gateway token under the folded spelling ß → ss"
   ls "${SECRETS_DIR}" | grep -qi 'gateway-s' && { echo "a folded gateway token name was left behind" >&2; exit 1; }
   # One hop plus a fold: the host's link names "hopß", the Console's link is "hopss".
   set_host_token_file "secrets/gwf"
@@ -616,9 +626,9 @@ if [[ -e "${FOLD_PROBE}/gateway-ssecret" ]]; then
 else
   echo "this filesystem doesn't fold ß to ss; the folding check is skipped"
 fi
-if [[ -e "${FOLD_PROBE}/gateway-secret-long" ]]; then
-  set_host_token_file "secrets/gateway-ſecret"
-  expect "$(post /admin/secrets/gateway-secret '{"value":"HIJACK-FOLD-2"}')" 422 "planting the gateway token under the folded spelling ſ → s"
+if [[ -e "${FOLD_PROBE}/gateway-secret-long.secret" ]]; then
+  set_host_token_file "secrets/gateway-ſecret.secret"
+  expect "$(post /admin/secrets/gateway-secret.secret '{"value":"HIJACK-FOLD-2"}')" 422 "planting the gateway token under the folded spelling ſ → s"
 else
   echo "this filesystem doesn't fold ſ to s; that folding check is skipped"
 fi
@@ -962,8 +972,8 @@ del() { curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${ADMIN[@]}" "${BASE}$
 mkdir -p "${SECRETS}"
 [[ -e "${SECRETS}/gateway-token" ]] || printf 'GW-TOKEN-SENTINEL-88\n' > "${SECRETS}/gateway-token"
 printf 'CONNECTOR-TOKEN-88\n' > "${SECRETS}/example"
-expect "$(post /admin/secrets/del.me '{"value":"DELETE-ME-SENTINEL-88"}')" 200 "storing a secret to delete"
-ln -sfn del.me "${SECRETS}/lnk"
+expect "$(post /admin/secrets/del-me.secret '{"value":"DELETE-ME-SENTINEL-88"}')" 200 "storing a secret to delete"
+ln -sfn del-me.secret "${SECRETS}/lnk"
 ln -f "${SECRETS}/gateway-token" "${SECRETS}/hardlink"
 mkdir -p "${SECRETS}/adir"
 expect "$(get /admin/secrets)" 200 "listing secrets"
@@ -972,7 +982,7 @@ node -e '
 const b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 const by = Object.fromEntries(b.secrets.map((s) => [s.name, s]));
 const fail = (m) => { console.error(m + ": " + JSON.stringify(b.secrets)); process.exit(1); };
-if (!by["del.me"] || by["del.me"].kind !== "file" || typeof by["del.me"].modifiedAt !== "string" || by["del.me"].tokenFile !== "secrets/del.me") fail("a stored secret should be listed as a file");
+if (!by["del-me.secret"] || by["del-me.secret"].kind !== "file" || typeof by["del-me.secret"].modifiedAt !== "string" || by["del-me.secret"].tokenFile !== "secrets/del-me.secret") fail("a stored secret should be listed as a file");
 // Only these fields, per entry: no value, and no size (the length of a secret says something about it, #92).
 const allowed = new Set(["name", "kind", "modifiedAt", "tokenFile", "usedBy", "gatewayCredential"]);
 for (const entry of b.secrets) for (const key of Object.keys(entry)) if (!allowed.has(key)) fail(`an unexpected field ${key} in the secrets list`);
@@ -981,13 +991,13 @@ if (!by.lnk || by.lnk.kind !== "link" || "size" in by.lnk) fail("a link should b
 if (!by.adir || by.adir.kind !== "other") fail("a directory should be listed as other");
 if (!by.example || JSON.stringify(by.example.usedBy) !== JSON.stringify(["telegram"])) fail("the connector token should list its connector");
 if (!by["gateway-token"] || by["gateway-token"].gatewayCredential !== true) fail("the gateway token file should be marked");
-if (by["del.me"].gatewayCredential !== false || by["del.me"].usedBy.length !== 0) fail("an unused secret should be marked unused");' "${BODY}" || exit 1
+if (by["del-me.secret"].gatewayCredential !== false || by["del-me.secret"].usedBy.length !== 0) fail("an unused secret should be marked unused");' "${BODY}" || exit 1
 # Without the permission: refused, nothing removed.
 printf '{"advancedSettings":false}\n' > "${PERMS}"
-expect "$(del /admin/secrets/del.me)" 403 "deleting without the permission"
-[[ -f "${SECRETS}/del.me" ]] || { echo "a refused delete removed the secret" >&2; exit 1; }
+expect "$(del /admin/secrets/del-me.secret)" 403 "deleting without the permission"
+[[ -f "${SECRETS}/del-me.secret" ]] || { echo "a refused delete removed the secret" >&2; exit 1; }
 # Writes name the deciding user.
-expect "$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${AUTH[@]}" "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}/admin/secrets/del.me")" 400 "a delete without a user id"
+expect "$(curl -s -o "${BODY}" -w '%{http_code}' -X DELETE "${AUTH[@]}" "${ADMIN_TOK[@]}" -H 'x-mindstone-user-role: admin' "${BASE}/admin/secrets/del-me.secret")" 400 "a delete without a user id"
 expect "$(post /admin/permissions/advanced '{"enabled":true,"confirm":"enable advanced settings"}')" 200 "granting advanced settings for deletes"
 # The gateway's own credential files, under any name that reaches them, and host-made links: refused.
 expect "$(del /admin/secrets/gateway-token)" 422 "deleting the gateway token file"
@@ -996,7 +1006,7 @@ expect "$(del /admin/secrets/GATEWAY-TOKEN)" 422 "deleting the gateway token fil
 expect "$(del /admin/secrets/hardlink)" 422 "deleting a hard link to the gateway token"
 [[ -f "${SECRETS}/hardlink" && -f "${SECRETS}/gateway-token" ]] || { echo "a refused hard-link delete removed a file" >&2; exit 1; }
 expect "$(del /admin/secrets/lnk)" 422 "deleting a host-made link"
-[[ -L "${SECRETS}/lnk" && -f "${SECRETS}/del.me" ]] || { echo "a refused link delete removed the link or its target" >&2; exit 1; }
+[[ -L "${SECRETS}/lnk" && -f "${SECRETS}/del-me.secret" ]] || { echo "a refused link delete removed the link or its target" >&2; exit 1; }
 expect "$(del /admin/secrets/adir)" 422 "deleting a directory"
 [[ -d "${SECRETS}/adir" ]] || { echo "a directory was removed" >&2; exit 1; }
 expect "$(del /admin/secrets/no.such)" 404 "deleting a secret that isn't there"
@@ -1007,9 +1017,9 @@ for bad in '..%2Fconfig.json' '%2E%2E' 'a%2Fb' '%ZZ'; do
 done
 [[ -f "${TEMP_RUNTIME}/mindstone/config.json" ]] || { echo "a traversal delete removed the config" >&2; exit 1; }
 # Allowed: an unused secret, and a connector's token (the answer names the connector).
-expect "$(del /admin/secrets/del.me)" 200 "deleting a stored secret"
-[[ ! -e "${SECRETS}/del.me" ]] || { echo "the secret is still there" >&2; exit 1; }
-grep -q '"userId":"smoke-admin","action":"secret_deleted","secret":"del.me"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the delete was not audited with its user" >&2; exit 1; }
+expect "$(del /admin/secrets/del-me.secret)" 200 "deleting a stored secret"
+[[ ! -e "${SECRETS}/del-me.secret" ]] || { echo "the secret is still there" >&2; exit 1; }
+grep -q '"userId":"smoke-admin","action":"secret_deleted","secret":"del-me.secret"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the delete was not audited with its user" >&2; exit 1; }
 expect "$(del /admin/secrets/example)" 200 "deleting a connector's token"
 node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(JSON.stringify(b.usedBy)==="[\"telegram\"]"?0:1)' "${BODY}" || { echo "the answer should name the connector: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"reason":"host_only","secret":"GATEWAY-TOKEN"' "${TEMP_RUNTIME}/mindstone/admin/audit.jsonl" || { echo "the refused host-credential delete was not audited" >&2; exit 1; }
@@ -1249,6 +1259,23 @@ grep -q 'timed out after 8 s' "${BODY}" || { echo "the hanging probe should be r
 grep -q 'SENTINEL-DOCKEY-12ab' "${BODY}" && { echo "a doctor detail showed a secret" >&2; exit 1; }
 grep -q 'apiKey=\*\*\*' "${BODY}" || { echo "the doctor detail with a secret should be there, masked: $(head -c 600 "${BODY}")" >&2; exit 1; }
 kill "${hang_pid}" 2>/dev/null || true
+# Doctor shows the embedder address as the memory Test does (#471): the host and a masked path, nothing of the
+# path's other segments, the query, the fragment or the user name and password, on its passing and warning lines.
+EMBED_PORT="$((GATEWAY_PORT + 3))"
+EMBED_PORT="${EMBED_PORT}" node -e 'require("http").createServer((req, res) => { req.resume(); req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }] })); }); }).listen(Number(process.env.EMBED_PORT), "127.0.0.1")' &
+embed_pid=$!
+node -e 'const f=process.argv[1]; const fs=require("fs"); const c=JSON.parse(fs.readFileSync(f,"utf8")); c.memory=c.memory||{}; c.memory.embeddingProvider="openai-compatible:doc-model"; fs.writeFileSync(f, JSON.stringify(c,null,2))' "${CONFIG}"
+stop_gateway
+EMBEDDER_BASE_URL="http://127.0.0.1:${EMBED_PORT}/u/hunter22/key/doctoken0123456789abcdef/v1?api_key=DOCSECRET0123456789&pw=s3cr3t#frag=f7agpass" start_gateway
+expect "$(get /admin/doctor)" 200 "doctor with a host-set embedder address with a path, query and fragment"
+node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const live=r.checks.find((c)=>c.id==="memory.embedding.live"); if(!live||live.severity!=="pass"||!live.detail.endsWith("@ http://127.0.0.1:"+process.argv[2]+"/***/***/***/***/v1")){console.error("doctor live line: "+JSON.stringify(live));process.exit(1)}' "${BODY}" "${EMBED_PORT}" || exit 1
+for part in hunter22 doctoken0123456789abcdef DOCSECRET0123456789 api_key s3cr3t f7agpass; do grep -qF "${part}" "${BODY}" && { echo "doctor showed the embedder address unmasked (${part}): $(grep -o '"detail": *"[^"]*dimensions[^"]*"' "${BODY}")" >&2; exit 1; }; done
+stop_gateway
+EMBEDDER_BASE_URL="http://docuser:DOCPASS0123456789@127.0.0.1:${EMBED_PORT}/v1" start_gateway
+expect "$(get /admin/doctor)" 200 "doctor with an embedder address with userinfo"
+node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).report; const live=r.checks.find((c)=>c.id==="memory.embedding.live"); if(!live||live.severity!=="warn"){console.error("doctor live line: "+JSON.stringify(live));process.exit(1)}' "${BODY}" || exit 1
+for part in docuser DOCPASS0123456789; do grep -qF "${part}" "${BODY}" && { echo "doctor showed the embedder address unmasked (${part})" >&2; exit 1; }; done
+kill "${embed_pid}" 2>/dev/null || true
 cp "${TEMP_RUNTIME}/config.before-doctor.json" "${CONFIG}"
 stop_gateway
 start_gateway

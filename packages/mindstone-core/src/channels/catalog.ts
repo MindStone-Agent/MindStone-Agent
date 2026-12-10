@@ -229,7 +229,7 @@ export function getMindStoneChannelCatalog(config?: MindStoneConfig): MindStoneC
       enabled: channelConfigured(config, "teams"),
       capabilities: { chatTypes: ["direct", "group", "channel"] },
       summary: "Gateway-owned Teams connector via the Activity protocol (Azure Bot Service POSTs activities to /api/messages) on the shared connector framework.",
-      setup: "Configure channels.teams with REFS (appIdEnv, tokenEnv = client secret, tenantIdEnv) + allowedSenders (Entra object ids); needs a single-tenant Entra app, an Azure Bot with the Teams channel, and a PUBLIC HTTPS endpoint proxied to the Gateway's /api/messages. See docs/operations/TEAMS_CONNECTOR_DESIGN.md.",
+      setup: "Set it up in the Console (Settings > Microsoft Teams), or configure channels.teams with the app id and tenant id (plain GUIDs, or refs appIdEnv/tenantIdEnv), the client secret as a ref (tokenEnv/tokenFile) + allowedSenders (Entra object ids); needs a single-tenant Entra app, an Azure Bot with the Teams channel, and a PUBLIC HTTPS endpoint proxied to the Gateway's /api/messages. See docs/operations/TEAMS_SETUP.md.",
       notes: [
         "First connector with a PUBLIC inbound HTTPS endpoint (no long-poll/socket mode exists for Teams)",
         "Every request needs a valid Bot Connector JWT (signature, issuer, audience = app id, expiry, serviceurl claim); refusals are counted as rejectedCount",

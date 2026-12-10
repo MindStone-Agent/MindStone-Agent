@@ -9,7 +9,8 @@ Slack, Discord, email, …) implements, plus the **loopback** reference connecto
 | Ticket requirement | Framework surface |
 |---|---|
 | Setup wizard | `setup: ConnectorSetupAdapter` (configure/disable; collects REFS + policy, never raw secrets) |
-| Credential storage | `tokenEnv` / `tokenFile` REFS in `config.channels.<id>`; `resolveConnectorCredential` (env wins, file fallback, 0600 warning); `maskCredential` for display — raw secrets never enter config or status |
+| Credential storage | `tokenEnv` / `tokenFile` REFS in `config.channels.<id>`; `resolveConnectorCredential` (env wins, file fallback, 0600 warning); `maskCredential` for display — raw secrets never enter config or status. Every `…Env` and `…File` setting is set on the gateway host: the admin API refuses a new value (`422`), except the token file the Console stores for a connector (`secrets/telegram-bot.token`, `secrets/slack-bot.token`, `secrets/slack-app.token`, `secrets/discord-bot.token`). The Console's admin proxy refuses the same settings, from the same list (`connectors/endpoints.ts` `CONNECTOR_HOST_ONLY_KEYS`). A connector doesn't start when one of them names one of the gateway's own credentials, or (outside email and calendar, which may share one Google credential) another connector's token. |
+| API and token addresses | A connector's API and token addresses (`apiBaseUrl`, `baseUrl`, `tokenUrl`, `openIdMetadataUrl`) and its `…Env` and `…File` settings are set on the gateway host (`CONNECTOR_HOST_ONLY_KEYS` in `connectors/endpoints.ts`), as is the loopback connector's `spoolDir`. The Microsoft Teams card's **Service URLs** list (`allowedServiceUrls`) isn't one of them: the card still saves it. `apiBaseUrl` (and `tokenUrl` for email and calendar) may only be the service's own: `https://api.telegram.org`, `https://slack.com/api`, `https://discord.com/api/v10`, `https://gmail.googleapis.com`, `https://www.googleapis.com`, `https://oauth2.googleapis.com/token`. A local stub stands in only when the gateway's environment sets `MINDSTONE_CONNECTOR_ALLOW_STUB=1` (the smokes do). These, Synapse's `baseUrl` and the loopback connector's `spoolDir` are set on the gateway host: the admin API refuses any new value (`422`). Microsoft Teams' `tokenUrl` and `openIdMetadataUrl` are set on the gateway host too, and its stored secret (`secrets/teams-app.secret`) is the one value an admin write may give its token file. Slack also accepts GovSlack's `https://slack-gov.com/api`. Another host (a self-hosted Telegram Bot API server, for example) is allowed only through `MINDSTONE_CONNECTOR_EXTRA_HOSTS` in the gateway's own environment: entries separated by spaces or commas, each `<connector>=<url>` (its `apiBaseUrl`) or `<connector>.<field>=<url>` (nothing more after the field); https only (http only on a loopback address), no credentials, query or fragment. The gateway logs the extra endpoints it allows, and each entry it ignores by place and reason. It can't be set in the config file, the admin API or the Console. |
 | Allowlist/pairing | `allowedSenders` / `allowedChats` / `pairedSenders`; `evaluateConnectorAccess` **fails closed** (no policy ⇒ deny; no senderId ⇒ deny) |
 | Inbound listener | `startInbound(ctx, onMessage) → handle.stop()`; normalized `ConnectorInboundMessage` |
 | Outbound send | `sendOutbound(ctx, message)` — called by the delivery-queue worker; throw to retry |
@@ -103,6 +104,28 @@ conversation. Reply-only: no proactive first contact.
   // optional: "allowedServiceUrls": ["https://smba.trafficmanager.net/"]
 }
 ```
+
+The app id and tenant id are identifiers, not secrets, so they can also be plain values (#405):
+`"appId": "<GUID>"` and `"tenantId": "<GUID>"`, which is what the Console saves, with the client
+secret stored through `POST /admin/secrets` and referenced as `tokenFile`. Set each one either way,
+not both: the connector refuses to start when both are set. The Console's setup (Settings >
+Microsoft Teams, or the connector step) and the Microsoft side are in
+[TEAMS_SETUP.md](TEAMS_SETUP.md). A Console save of `channels.teams` is checked when it is written
+(`PATCH /admin/config/channels`) the way the connector reads it: GUIDs, lower-case object ids with no
+`*` (in `allowedSenders`, `ownerSenders`, `toolSenders` and `pairedSenders`), the app id, tenant id and
+client secret present, and `allowedServiceUrls` entries that are https on a documented Teams Bot
+Connector host (public, GCC; GCC High and DoD are not supported yet). A problem in a field the save
+changes is refused (`422`) while the connector is on, and the rest come back as `warnings`.
+`tokenEnv`, `tokenFile` (except `secrets/teams-app.secret`), the id refs (`appIdEnv`, `appIdFile`, `tenantIdEnv`, `tenantIdFile`) and `openIdMetadataUrl` are set on the
+gateway host only. So is `tokenUrl`: the admin API refuses any new value (`422`; `tokenUrl` is in
+`CONNECTOR_HOST_ONLY_KEYS.settingKeys` in `connectors/endpoints.ts`, applied to every connector by
+`connectorWriteProblems`), and set on the host it may only be the tenant's
+Entra token endpoint (`teamsTokenUrlProblem`, checked at Test and at startup); a local stub stands
+in for Microsoft only with `MINDSTONE_TEAMS_ALLOW_STUB=1` in the gateway's environment
+([TEAMS_SETUP.md](TEAMS_SETUP.md#settings-that-stay-on-the-gateway-host)). `POST
+/admin/connectors/teams/test` runs the connector's own check, a client-credentials token request to
+the tenant's Entra endpoint, every time (never a cached token), at most 5 a minute (`npm run
+smoke:teams-admin`, `npm run smoke:teams-secret-refs`).
 
 `ownerChannels` names one Teams thread, not a whole channel: a channel conversation id carries
 `;messageid=<root post>`. A refused sender is dropped and counted (`deniedCount`) with no reply and

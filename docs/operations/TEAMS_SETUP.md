@@ -1,0 +1,618 @@
+# Setting up Microsoft Teams
+
+This is the Admin's guide to connecting MindStone to Microsoft Teams ([#405](https://github.com/MindStone-Agent/MindStone-Agent/issues/405)). The MindStone side is
+done in the Console: **Settings > Microsoft Teams**, or the connector step of guided setup, plus one
+file on the gateway host if you keep the client secret out of the browser. The Microsoft side is done
+in the Microsoft Entra admin center, the Azure portal and the Teams admin center, and nothing in
+MindStone creates or changes anything there.
+
+The connector itself, and why it works the way it does, is in
+[TEAMS_CONNECTOR_DESIGN.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/TEAMS_CONNECTOR_DESIGN.md) and [CONNECTORS.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/CONNECTORS.md). Its state
+today: tested against a local stub of Microsoft's Bot Connector, not yet in a real tenant (the live
+test is [#405](https://github.com/MindStone-Agent/MindStone-Agent/issues/405) part 2). It answers messages; it doesn't start conversations. Replies are plain text with
+basic markdown: there are no cards or buttons in Teams (see [Using it in Teams](#using-it-in-teams)).
+
+Each Microsoft step below cites the Microsoft Learn page it follows (read on 2026-12-08 and
+2026-12-10). Microsoft renames menus from time to time, and its own pages sometimes use
+different labels for the same setting (this guide notes the ones we found). When a label here doesn't
+match what you see, the cited page is the one to follow.
+
+## What you need
+
+- **A Microsoft 365 tenant** and people in it with the roles in the table below.
+- **An Azure subscription** to create the Azure Bot resource in.
+- **A public host name with HTTPS** that reaches the MindStone gateway host, for one path only:
+  `/api/messages`. Microsoft's servers send each message there. The reverse proxy that serves it runs
+  on the gateway host itself, because the gateway listens on `127.0.0.1` only (step 7).
+- **Outbound HTTPS from the gateway host** to three Microsoft hosts (step 7, "Outbound access").
+- **Teams users to test with**, each with a license that includes Teams (step 9).
+
+| Step | Who can do it | Source |
+|---|---|---|
+| 1, 2. Register the app and add a client secret | At least **Application Developer** in Microsoft Entra ID | [Register an app](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) |
+| 3. Read the tenant ID | Whoever registered the app (step 1), from the app's **Overview** page; or at least **Global Reader**, for the Entra admin center path | [Register an app and create a service principal](https://learn.microsoft.com/en-us/entra/identity-platform/howto-create-service-principal-portal); [How to find your tenant ID](https://learn.microsoft.com/en-us/entra/fundamentals/how-to-find-tenant) |
+| 4 to 6. Create and configure the Azure Bot | **Contributor** on the subscription, or on the resource group you create it in | [Azure Bot Service security FAQ](https://learn.microsoft.com/en-us/azure/bot-service/security-faq?view=azure-bot-service-4.0) |
+| 8. Change the Teams custom app settings and setup policies, upload an app for the organization | **Teams Administrator** | [Manage your apps](https://learn.microsoft.com/en-us/microsoftteams/manage-apps); [Manage custom app policies and settings](https://learn.microsoft.com/en-us/microsoftteams/teams-custom-app-policies-and-settings) |
+| 8. Upload the app for yourself | A user whose setup policy allows custom app upload | [Upload your custom app](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/deploy-and-publish/apps-upload) |
+| 9. Read people's object IDs | Any member user, unless your tenant restricts reading other users | [Default user permissions](https://learn.microsoft.com/en-us/entra/fundamentals/users-default-permissions); [Find tenant ID, domain name, user object ID](https://learn.microsoft.com/en-us/partner-center/account-settings/find-ids-and-domain-names) |
+| 9. Assign Teams licenses to test users | At least **License Administrator** or **User Administrator** | [Assign licenses to users](https://learn.microsoft.com/en-us/microsoft-365/admin/manage/assign-licenses-to-users) |
+| 10, 11 and "Removing it": MindStone | A Console Admin with advanced settings on, and shell access to the gateway host for the file route | This repository |
+
+## 1. Register a single-tenant app in Microsoft Entra ID
+
+The app registration is the bot's identity.
+
+1. Sign in to the [Microsoft Entra admin center](https://entra.microsoft.com) as at least an
+   Application Developer and go to **Entra ID > App registrations > New registration**.
+2. Give it a name (people can see it), and under **Supported account types** choose
+   **Single tenant only - &lt;your tenant&gt;**. MindStone accepts messages from your own tenant only.
+3. Select **Register**. On the app's **Overview** page, copy the **Application (client) ID**: this is
+   the **App ID** in the Console.
+
+Source: [Register an app in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app).
+
+## 2. Create a client secret
+
+1. In the app registration, go to **Certificates & secrets > Client secrets > New client secret**.
+2. Add a description and choose an expiry. Secrets last at most 24 months, and Microsoft recommends
+   less than 12. Put the expiry date in your calendar: when it passes, Teams stops working until you
+   store a new secret.
+3. Select **Add** and copy the secret's **Value** at once into a password manager. Microsoft never
+   shows it again after you leave the page.
+
+You give it to MindStone in step 10.
+
+**Client secrets and production.** MindStone's Teams connector supports a client secret only today;
+certificate and federated credentials are planned ([#480](https://github.com/MindStone-Agent/MindStone-Agent/issues/480)). For production, Microsoft recommends a
+certificate or a federated credential instead: its page says client secrets "are less secure than
+certificate or federated credentials and therefore should **not be used** in production
+environments". Until then, keep the secret's expiry short, let MindStone keep it only in the gateway host's secret
+file (step 10; both routes put it there), keep your own copy in your password manager, and rotate it
+before it expires.
+
+Source: [Add and manage app credentials](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials).
+
+## 3. Find your tenant ID
+
+On the app registration's **Overview** page from step 1, copy **Directory (tenant) ID**. Or sign in to
+the Microsoft Entra admin center as at least a Global Reader, go to **Entra ID > Overview >
+Properties** and copy **Tenant ID**. This is the **Tenant ID** in the Console, and you enter it again
+when you create the Azure Bot (step 4), whose **Configuration** page shows it afterwards as **App
+Tenant ID**. Activities from any other tenant are refused.
+
+Sources: [Register an app and create a service principal](https://learn.microsoft.com/en-us/entra/identity-platform/howto-create-service-principal-portal) ("On the app's overview page, copy the Directory (tenant) ID value");
+[How to find your tenant ID](https://learn.microsoft.com/en-us/entra/fundamentals/how-to-find-tenant);
+[Create an Azure Bot resource](https://learn.microsoft.com/en-us/azure/bot-service/abs-quickstart?view=azure-bot-service-4.0) ("To get your app or tenant ID").
+
+## 4. Create the Azure Bot resource with that app
+
+You need the **Contributor** role on the subscription (to create a new resource group) or on an
+existing resource group (to create the bot in it).
+
+1. In the [Azure portal](https://portal.azure.com), select **Create a resource**, search for `bot`,
+   choose the **Azure Bot** card, and select **Create**.
+2. Under **Project details**:
+   - **Subscription**: the one that will hold the bot.
+   - **Resource group**: we suggest a new one used only for this bot, so removing it later is one
+     deletion (see [Removing it](#removing-it)).
+   - **Data residency**: global or local. Microsoft says "the local data residency feature is
+     available for resources in the "westeurope" and "centralindia" region"
+     ([Create an Azure Bot resource](https://learn.microsoft.com/en-us/azure/bot-service/abs-quickstart?view=azure-bot-service-4.0)).
+   - **Pricing tier**, if the form asks: Microsoft lists Microsoft Teams as a standard channel, and its
+     [pricing page](https://azure.microsoft.com/en-us/pricing/details/bot-services/) lists unlimited
+     standard-channel messages on the S1 tier in every region, and on the Free tier only in some (the
+     page shows the Free tier as N/A in the others, US Government among them); the tiers differ in
+     premium-channel messages, which this connector doesn't use. Check that page, for your region,
+     before you choose.
+3. Under **Microsoft App ID**, choose the **single-tenant** app type and **use the existing app
+   registration** from step 1 (its app ID and your tenant ID). Microsoft deprecated creating new
+   multi-tenant bots after July 31, 2025, and MindStone doesn't use them.
+4. Select **Review + create**, then **Create**, then **Go to resource**.
+
+Sources: [Create an Azure Bot resource](https://learn.microsoft.com/en-us/azure/bot-service/abs-quickstart?view=azure-bot-service-4.0);
+the role is from the [Azure Bot Service security FAQ](https://learn.microsoft.com/en-us/azure/bot-service/security-faq?view=azure-bot-service-4.0).
+
+## 5. Set the messaging endpoint
+
+In the Azure Bot resource, open **Configuration** and set **Messaging endpoint** to:
+
+```
+https://<your public host>/api/messages
+```
+
+Select **Apply**. Microsoft's Bot Connector sends every Teams message for the bot to this address.
+
+Source: [Configure bot settings](https://learn.microsoft.com/en-us/azure/bot-service/bot-service-manage-settings?view=azure-bot-service-4.0).
+
+## 6. Turn on the Microsoft Teams channel
+
+In the Azure Bot resource, open **Channels** and select **Microsoft Teams**. Read and accept the
+terms, choose your cloud environment on the **Messaging** tab, and select **Apply**.
+
+If your tenant is in GCC, Teams sends messages from GCC's Bot Connector host. In the Console, open
+**Advanced** and list that cloud's host under **Service URLs**:
+
+| Cloud | Service URL to list |
+|---|---|
+| Public (default) | `https://smba.trafficmanager.net/` |
+| GCC | `https://smba.infra.gcc.teams.microsoft.com/` |
+
+List the host's root, as above. Microsoft's proactive-messaging page gives these hosts with a `/teams`
+path, but the service URL in each incoming message carries a region path (`/amer/`, `/emea/` and
+others) and an entry matches only URLs under its own path, so an entry with a path refuses replies
+from other regions. The gateway saves one with a warning, and the card shows that warning under
+"The gateway saved them with these notes".
+
+With nothing listed, the connector allows `https://smba.trafficmanager.net/` (the public cloud).
+The gateway accepts only https URLs on these hosts, with no port, query or fragment, because replies
+carry the bot's token to whatever URL is listed.
+
+**GCC High and DoD are not supported yet.** Those clouds need other Microsoft hosts for the token
+(`login.microsoftonline.us`), the token's scope and issuer (`api.botframework.us`) and the signing keys
+(`login.botframework.azure.us`), and the connector uses the commercial cloud's. Their replies would also
+come from other Bot Connector hosts, which **Service URLs** doesn't accept yet. A setting that switches
+these for a cloud is on the roadmap.
+
+Sources: [Connect a bot to Microsoft Teams](https://learn.microsoft.com/en-us/azure/bot-service/channel-connect-teams?view=azure-bot-service-4.0);
+the service URLs are from [Send proactive messages](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/send-proactive-messages);
+the GCC High and DoD hosts are from [Deploy bots to Azure Government and Office 365 GCC High](https://learn.microsoft.com/en-us/azure/bot-service/how-to-deploy-gov-cloud-high?view=azure-bot-service-4.0).
+
+## 7. Expose only `/api/messages` through a reverse proxy on the gateway host
+
+Microsoft's servers must reach `https://<your public host>/api/messages`, and that request must arrive
+at the MindStone gateway. Nothing else on the gateway should be reachable from the internet.
+
+**Which host serves it: the gateway host.** The gateway listens on `127.0.0.1` only, so the reverse
+proxy that terminates HTTPS runs on the same machine as the gateway and forwards to it there:
+
+| Install | Gateway address on the host | Notes |
+|---|---|---|
+| Docker stack | `127.0.0.1:19789` (or the port `MINDSTONE_GATEWAY_PORT` sets) | The Console is on `127.0.0.1:3080` ([STACK_DEPLOYMENT.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/STACK_DEPLOYMENT.md) section 3). |
+| Native install | `127.0.0.1:19789` (or the port you chose: [README](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/README.md), "Using another port") | Run the proxy on the machine where `mindstone gateway` runs. |
+
+Microsoft doesn't publish a fixed list of addresses its service connects from, so you can't limit
+`/api/messages` to Microsoft's IP addresses
+([Azure Bot Service security FAQ](https://learn.microsoft.com/en-us/azure/bot-service/security-faq?view=azure-bot-service-4.0)).
+The gateway checks every request itself (below).
+
+**Before you start, for the certificate.** To obtain a public certificate by itself, Caddy needs,
+among other things, the host name's DNS A/AAAA records pointing at the gateway host and ports 80 and
+443 open to it from outside ([Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https)). So: create the DNS
+record, open 80 and 443 in the host's firewall (and any cloud firewall in front of it), then start the
+proxy.
+
+### Option A: the bot on its own host name (Caddy)
+
+A Caddy path matcher without a wildcard matches the whole path (not a prefix), without the query
+string and without regard to letter case. So only a `POST` to `/api/messages` reaches the gateway, and
+every other request gets `404`. Caddy also cleans and decodes the path before matching. The gateway
+resolves `.` and `..` segments and then serves only `/api/messages`; a request Caddy matches in another
+spelling (other letter case, `%2F` for the slash, a doubled slash) gets the gateway's own sign-in check
+([Caddy request matchers](https://caddyserver.com/docs/caddyfile/matchers),
+[handle](https://caddyserver.com/docs/caddyfile/directives/handle),
+[log](https://caddyserver.com/docs/caddyfile/directives/log)):
+
+```
+teams.example.com {
+    # Microsoft's Bot Connector POSTs here; this is the only request served.
+    @teams {
+        method POST
+        path /api/messages
+    }
+    handle @teams {
+        reverse_proxy 127.0.0.1:19789
+    }
+    handle {
+        respond 404
+    }
+    # This block turns on access logs (leave it out if you don't want them).
+    # Caddy writes the Authorization header as REDACTED by default; the filter
+    # removes it entirely, in case log_credentials is ever turned on.
+    log {
+        format filter {
+            request>headers>Authorization delete
+        }
+    }
+}
+```
+
+### Option B: sharing the Console's host name (Caddy)
+
+The Console has its own `GET /api/messages`, so route only `POST /api/messages` to the gateway and send
+everything else, that `GET` included, to the Console:
+
+```
+console.example.com {
+    @teams {
+        method POST
+        path /api/messages
+    }
+    handle @teams {
+        reverse_proxy 127.0.0.1:19789
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3080
+    }
+    # This block turns on access logs (leave it out if you don't want them).
+    # Caddy writes the Authorization header as REDACTED by default; the filter
+    # removes it entirely, in case log_credentials is ever turned on.
+    log {
+        format filter {
+            request>headers>Authorization delete
+        }
+    }
+}
+```
+
+The messaging endpoint in step 5 is then `https://console.example.com/api/messages`. The Console's own
+settings for its public address are in [STACK_DEPLOYMENT.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/STACK_DEPLOYMENT.md) section 3.
+
+### Rate limiting
+
+Anyone on the internet can send requests to the path, and each one costs the gateway a token check, so
+rate-limit it at the proxy if you can. Caddy's standard build has no rate-limit directive
+([Caddyfile directives](https://caddyserver.com/docs/caddyfile/directives)). nginx has one built in.
+An nginx example for Option A, with your own certificate files; the rate is an example to adjust to
+your traffic:
+
+```nginx
+# In the http block:
+limit_req_zone $binary_remote_addr zone=teams:10m rate=10r/s;
+
+server {
+    listen 443 ssl;
+    server_name teams.example.com;
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location = /api/messages {
+        limit_except POST { deny all; }
+        limit_req zone=teams burst=20 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:19789;
+    }
+    location / {
+        return 404;
+    }
+}
+```
+
+nginx's default access log format doesn't include the `Authorization` header; if you define your own
+format, leave it out
+([limit_except](https://nginx.org/en/docs/http/ngx_http_core_module.html#limit_except),
+[limit_req](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html),
+[log format](https://nginx.org/en/docs/http/ngx_http_log_module.html)).
+
+### What the gateway does at that path
+
+Every request needs a valid Bot Connector token, from your tenant, naming an allowed service URL.
+Anything else is refused and counted as **rejected** on the Console's status panel, with the latest
+reason. The path is served only while the connector runs; before it starts (or when it failed to
+start) the gateway's own authentication answers instead.
+
+This is separate from people reaching the Console in a browser, which is
+[STACK_DEPLOYMENT.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/STACK_DEPLOYMENT.md) section 3 today and browser access ([#389](https://github.com/MindStone-Agent/MindStone-Agent/issues/389)) later. Keep the
+two apart: send only `POST /api/messages` to the gateway, and don't expose the gateway's other paths.
+
+### Outbound access
+
+The connector makes HTTPS requests (port 443) from the gateway host to:
+
+| Host | Why | When |
+|---|---|---|
+| `login.microsoftonline.com` | The bot's token, from your tenant's Entra token endpoint | At startup, before replies (the token is kept until shortly before it expires), and on every **Test** |
+| `login.botframework.com` | Microsoft's signing keys, to check the token on each incoming request | At startup; again when a request arrives and the keys are more than a day old; and at most every 5 minutes when a request names a key it doesn't know. Keys more than two days old aren't trusted. |
+| `smba.trafficmanager.net` (or `smba.infra.gcc.teams.microsoft.com` in GCC) | Sending each reply to the conversation | For every reply |
+
+If the first two can't be reached, the connector doesn't start, and the status panel shows the error.
+If the third can't be reached, replies are retried and then given up ([CONNECTORS.md](https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations/CONNECTORS.md), "Delivery
+queue"). The connector doesn't follow redirects. On a network with an outbound allow-list, allow these
+three hosts. In the Docker stack, the sandbox's egress allow-list doesn't apply to the gateway: it is
+the host's or the network's firewall that has to allow them.
+
+Microsoft's own firewall list for Azure Bot Service is wider (it also names `*.botframework.com` and
+the Windows sign-in hosts) because it covers its SDKs and other channels
+([Azure Bot Service security FAQ](https://learn.microsoft.com/en-us/azure/bot-service/security-faq?view=azure-bot-service-4.0)).
+The three hosts above are what this connector uses.
+
+## 8. Install the app in Teams
+
+People can't chat with an Azure bot until it is part of a Teams app.
+
+1. **Make the app package.** In the [Developer Portal for Teams](https://dev.teams.microsoft.com),
+   select **Apps > + New app**, give it a name and select **Add**. Fill in the basic information and
+   icons, then under **Configure > App features** add a **Bot** and identify it by the app ID from step
+   1 (in the manifest, `bots[].botId` must be the bot's Microsoft App ID). Choose the scopes you want:
+   `personal` (1:1 chats), `groupChat` and `team`. Then either **Publish to org** from the Developer
+   Portal, or download the app package (a zip of `manifest.json` and a color and an outline icon).
+   In GCC the Developer Portal runs only as an app inside Teams, not as a website; it isn't available
+   in GCC High, DoD or Teams operated by 21Vianet.
+2. **Allow custom apps (Teams Administrator).** In the [Teams admin center](https://admin.teams.microsoft.com):
+   - **Org-wide:** **Teams apps > Manage apps**, then **Actions > Org-wide app settings**, and under
+     **Custom apps** turn the setting on, then **Save**. Microsoft's pages use two labels for it:
+     **Let users install and use available apps by default**
+     ([Manage your apps](https://learn.microsoft.com/en-us/microsoftteams/manage-apps)) and
+     **Let users interact with custom apps in preview**
+     ([Manage custom app policies and settings](https://learn.microsoft.com/en-us/microsoftteams/teams-custom-app-policies-and-settings)).
+     Microsoft says these settings take effect after a few hours.
+   - **Per user (only for the one-person upload below):** **Teams apps > Setup policies**, **Add** a
+     policy (or select one and **Edit**), turn on **Upload custom apps**, **Save**, and assign the
+     policy to the people who will upload. A new policy, rather than editing the global one, keeps
+     the change to those people and is easy to remove.
+   - **Per team (only to upload into a team):** the team's **Allow members to upload custom apps**
+     setting, unless the person uploading is a team owner.
+3. **Upload it.**
+   - For a quick test by one person: in Teams, **Apps > Manage your apps > Upload an app > Upload a
+     custom app**, choose the zip, and select **Add**. This needs the settings above. Custom app upload
+     isn't available in GCC High, DoD or Teams operated by 21Vianet.
+   - For your organization: a Teams Administrator uploads the zip in the Teams admin center,
+     **Teams apps > Manage apps > Upload new app** (or **Actions > Upload new app**). Microsoft says
+     it is available to people after a few hours.
+4. **Install it for people (optional).** An admin can preinstall the app so users don't have to add
+   it. If your tenant uses app centric management: **Teams apps > Manage apps**, select the app,
+   **Edit installs** (or **Users and groups > Installs > Install app**). Otherwise: **Teams apps >
+   Setup policies**, edit a policy, and under **Installed apps** select **Add apps**. Policy changes
+   can take a few hours. Microsoft is moving installs to app centric management: once it is generally
+   available, installs through setup policies become read-only, with no new additions.
+
+Sources: [Developer Portal for Teams](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/build-and-test/teams-developer-portal),
+[Manage apps with Developer Portal](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/build-and-test/manage-your-apps-in-developer-portal),
+[the manifest's bots object](https://learn.microsoft.com/en-us/microsoft-365/extensibility/schema/root-bots),
+[Package your app](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/build-and-test/apps-package),
+[Upload your custom app](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/deploy-and-publish/apps-upload),
+[Manage your apps](https://learn.microsoft.com/en-us/microsoftteams/manage-apps),
+[Manage custom app policies and settings](https://learn.microsoft.com/en-us/microsoftteams/teams-custom-app-policies-and-settings),
+[Preinstall Teams apps](https://learn.microsoft.com/en-us/microsoftteams/install-teams-apps),
+[App setup policies](https://learn.microsoft.com/en-us/microsoftteams/teams-app-setup-policies).
+
+## 9. Find the people allowed to use it, and set up test users
+
+MindStone answers only the people you list, by their Microsoft Entra **object ID** (a GUID). Email
+addresses and user principal names don't work: a Teams message carries the object ID, not the
+address.
+
+For each person: in the [Azure portal](https://portal.azure.com), **Microsoft Entra ID > Users**,
+search for them, select their name, and copy **Object ID** from the **Basic info** section of their
+profile.
+
+In the Console, put your own object ID under **Owners** (an owner's 1:1 chat gets the owner's
+context, as on the other connectors) and anyone else under **Others allowed**. Messages from anyone
+not listed get no reply and are counted as **denied**.
+
+**To test it,** use at least three Teams users: an owner, a person under **Others allowed**, and a
+person you don't list (to see **denied** work). Each needs a Teams license: Microsoft says that,
+except for joining meetings anonymously, "each user in your organization must have a Teams license
+before they can use Teams" ([Manage user access to Teams](https://learn.microsoft.com/en-us/microsoftteams/user-access)).
+Licenses are assigned in the Microsoft 365 admin center (**Users > Active users**, the user, **Licenses
+and Apps**) by at least a License Administrator or User Administrator
+([Assign licenses to users](https://learn.microsoft.com/en-us/microsoft-365/admin/manage/assign-licenses-to-users)).
+
+Source: [Find tenant ID, domain name, user object ID](https://learn.microsoft.com/en-us/partner-center/account-settings/find-ids-and-domain-names).
+
+## 10. Give MindStone the client secret
+
+The gateway reads the client secret from one file: `secrets/teams-app.secret` under its data folder.
+There are two ways to put it there.
+
+### Route 1: write the file on the gateway host (keeps the secret out of the browser)
+
+Where the file lives:
+
+| Install | Data folder | The secret file |
+|---|---|---|
+| Docker stack | `/home/node/.mindstone-agent/data` inside the `gateway` container (the stack's `gateway-runtime` volume) | `/home/node/.mindstone-agent/data/secrets/teams-app.secret` |
+| Native install | `<checkout>/.runtime/mindstone`, unless `MINDSTONE_AGENT_DATA_DIR` says otherwise | `<data folder>/secrets/teams-app.secret` |
+
+What the gateway needs:
+
+- The file holds the secret's value. Spaces and line breaks around it are ignored. An empty file
+  counts as missing.
+- Owned by the user the gateway runs as (`node`, uid 1000, in the Docker image), mode `600`, in a
+  `secrets` folder with mode `700`. The gateway still reads a file that others can read, but warns
+  about it ("chmod 600 recommended") in the Console's system details (**Settings**, **Show
+  configuration, system details, secrets and restart**) and in `mindstone status --json` (in the
+  Docker stack, `docker compose exec gateway ./scripts/mindstone status --json`).
+
+Write it without the secret appearing on screen or in your shell history. In a terminal on the gateway
+host (not a chat window or a shared screen):
+
+```bash
+# Docker stack: run from the install folder (~/.mindstone-stack unless you chose another).
+cd ~/.mindstone-stack
+docker compose exec gateway sh -c 'umask 077; mkdir -p /home/node/.mindstone-agent/data/secrets; stty -echo; head -n 1 > /home/node/.mindstone-agent/data/secrets/teams-app.secret; stty echo; echo'
+```
+
+Paste the secret and press Enter; nothing is shown while you paste. Then check, without printing the
+file:
+
+```bash
+docker compose exec gateway ls -ld /home/node/.mindstone-agent/data/secrets /home/node/.mindstone-agent/data/secrets/teams-app.secret
+```
+
+The folder should show `drwx------ ... node node` and the file `-rw------- ... node node`.
+
+On a native install, run the same idea as the user who runs the gateway:
+
+```bash
+mkdir -p -m 700 <data folder>/secrets
+(umask 077; stty -echo; head -n 1 > <data folder>/secrets/teams-app.secret; stty echo; echo)
+ls -ld <data folder>/secrets <data folder>/secrets/teams-app.secret
+```
+
+**Then point the config at the file.** The Microsoft Teams card can't do this step: it records the
+secret file only when you type a secret into it. Without a secret typed, it saves only when the config
+already names one. So add the reference first, with Teams off:
+
+- **From the Console:** **Settings**, turn **Advanced settings** on, open **Show configuration, system
+  details, secrets and restart**, then **Configuration**, and choose the `channels` section. Add this
+  key (keep everything else as it is; if a `teams` key exists, add only `tokenFile` to it) and save:
+
+  ```json
+  "teams": { "enabled": false, "tokenFile": "secrets/teams-app.secret" }
+  ```
+
+  This is the one value for the secret's location that the Console may save.
+- **Or on a native install,** add the same key under `channels` in `<data folder>/config.json`.
+
+Reload Settings. The card's **Client secret** line now reads "A client secret is set." Leave the
+field empty in step 11.
+
+### Route 2: paste it into the Console
+
+In the Microsoft Teams card, paste the secret into **Client secret** and save (step 11). The Console
+sends it to the gateway, which stores it as `secrets/teams-app.secret` (mode `600`, folder `700`) and
+points the config at it. The field is emptied as it is sent, and the secret is never shown again.
+
+### What the card's secret line tells you
+
+"A client secret is set." means the config names a secret file. It doesn't open the file, so it says
+the same when the file is missing, empty or holds an old value. (When the config names only an
+environment variable, the line reads "The client secret is set on the gateway host." instead.)
+**Test** (step 11) is what checks that the secret works: it reads the file and asks Entra for a token.
+
+### If the config also names an environment variable
+
+`tokenEnv` (an environment variable holding the secret) is set on the gateway host only. When both
+`tokenEnv` and `tokenFile` are set and the variable has a value, **the variable wins** and the file is
+ignored; the file is used only when the variable is unset or empty. When you save a typed secret in
+the card, the card removes `tokenEnv` so the stored file is the one used.
+
+### Changing the secret
+
+Create a new secret in Entra (step 2), then either rewrite the file (Route 1) or paste the new one into
+the card (Route 2). **Test** uses the new secret at once; the running connector uses it from the
+gateway's next restart. Restart, check that Teams still answers, then delete the old secret in Entra.
+
+## 11. Save, test, restart
+
+In the Console (advanced settings on), on the **Microsoft Teams** card:
+
+1. Enter the **App ID**, **Tenant ID**, **Owners** and **Others allowed** (and **Client secret** if
+   you use Route 2), and select **Save Teams settings**.
+   - **The first save turns Teams on** when there was no Teams section yet (Route 2). After that, the
+     **Teams is on** switch decides, so with Route 1, whose section was saved with Teams off, the save
+     keeps it off.
+   - Either way, nothing runs with the new settings until the gateway restarts.
+2. Select **Test the app ID and secret**. The gateway asks your tenant's Entra token endpoint for a
+   Bot Connector token with the saved app ID and secret: the same request the connector makes before
+   it replies. A pass means the app ID, secret and tenant ID belong together; it doesn't check the
+   Azure Bot, the messaging endpoint or the proxy. Test is limited to 5 a minute. If it fails, fix
+   the setting it names before you restart, or turn the switch off.
+3. With Route 1, turn on **Teams is on**.
+4. Restart the gateway: **Settings, Advanced, Restart the gateway**, when the Console offers it, or on
+   the gateway host.
+5. **Check the endpoint from outside, before anyone messages the bot:**
+
+   ```bash
+   curl -i -X POST https://<your public host>/api/messages
+   ```
+
+   While the connector runs, it answers `401` with the body `{"error":"unauthorized"}`. **This check
+   is itself counted:** the status panel then shows "Rejected (refused before they became messages):
+   1 (latest: missing bearer token)". That one is yours, not a fault. A `401` whose body has
+   `"ok":false` comes from the gateway's own sign-in check: the request reached the gateway, but the
+   connector isn't running (see the status panel's last error). On an install with gateway auth off,
+   the gateway answers that case with a `404` whose body has `"ok":false` instead. A timeout, a
+   certificate error or any other `404` means the proxy or DNS isn't right yet (step 7).
+6. Send the bot a message in Teams (a 1:1 chat is simplest; see the @mention rule below for group
+   chats and channels).
+
+### Reading the status panel
+
+The counts start from zero each time the gateway starts.
+
+- **Inbound messages**: text messages that passed every check on the request (token, tenant, service
+  URL). This includes messages from people you haven't allowed and, if the Teams app is given
+  resource-specific consent, group and channel messages that don't mention the bot (they get no
+  reply).
+- **Denied (sender not allowed)**: of those, the ones from someone not under **Owners** or **Others
+  allowed**. A denied message is counted in both **Inbound** and **Denied**, and gets no reply.
+- **Rejected (refused before they became messages)**: requests to `/api/messages` that failed the
+  checks, with the latest reason. Read the reason, not only the count:
+
+  | Latest reason | What it usually means |
+  |---|---|
+  | `missing bearer token`, `token malformed`, `body is not an activity` | Not from Microsoft: your own curl check, or someone probing the public path. |
+  | `token audience is not this bot` | The App ID in the Console isn't the Azure Bot's app ID (steps 1 and 4). |
+  | `activity tenant is not the configured tenant` | The Tenant ID in the Console is wrong (step 3). |
+  | `activity serviceUrl is not allowlisted` | **Service URLs** is missing your cloud's host, or lists an entry with a path (step 6). |
+  | `token signing key unknown` | A token not signed by Microsoft, or the gateway can't reach `login.botframework.com` to refresh Microsoft's keys (step 7, "Outbound access"). |
+
+  A rising count with one of the setting reasons while people send real messages means a setting is
+  wrong. A few `missing bearer token` refusals mean someone sent a request without a token.
+- **Last error**: why the connector failed to start or a reply failed.
+
+If nothing arrives at all ("Nothing has reached /api/messages since the gateway started"), check the
+messaging endpoint (step 5), the DNS record and the proxy (step 7).
+
+## Using it in Teams
+
+- **1:1 chats** get a reply to every text message from an allowed person. A message with only an
+  image or a file gets no reply: the connector reads text only.
+- **Group chats and channels need an @mention.** Microsoft delivers a message in a group chat or
+  channel to a bot only when it is @mentioned, unless the Teams app is given resource-specific consent
+  to receive all messages, which step 8 doesn't add
+  ([Channel and group conversations](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/channel-and-group-conversations)).
+  By default the gateway also replies there only to a mention. Posting without one gets silence; that
+  is expected, not a fault.
+- **Replies are plain text with basic markdown.** The connector sends no Adaptive Cards and no buttons.
+  When a turn puts something up for approval, the owner's reply ends with "(Waiting for your approval:
+  open Approvals in the MindStone Console.)", and the approval is done in the Console. Approvals and
+  proposals as Teams cards are coming ([#429](https://github.com/MindStone-Agent/MindStone-Agent/issues/429), connector parity).
+- **It only replies.** It never starts a conversation, so a person has to message the bot first.
+- **While the endpoint is down** (the proxy stopped, DNS wrong, the gateway restarting or not
+  running), messages sent to the bot never reach MindStone, and it has no way to fetch them later: it
+  answers only what arrives at `/api/messages`. Don't count on Microsoft delivering them again; ask
+  people to send them again once the endpoint is back. A reply that is already queued when the
+  gateway restarts is still sent, because the connector remembers where each conversation's replies
+  go.
+
+## Settings that stay on the gateway host
+
+These can't be set from the Console, neither the Teams card nor the settings editor. The gateway
+refuses a new value (`422`), with or without advanced settings. Removing one from the Console is
+allowed, and values already in the config keep working. Set them in the gateway's config on the host.
+
+- **Where the client secret, app ID and tenant ID are read from:** `tokenEnv`, `tokenFile`,
+  `appIdEnv`, `appIdFile`, `tenantIdEnv` and `tenantIdFile`. The one exception is pointing `tokenFile`
+  at the file the Console stores, `secrets/teams-app.secret` (step 10). The card clears the app ID and
+  tenant ID settings set on the host when you save IDs in it, and says so first.
+- **The token endpoint, `tokenUrl`:** any new value. It is normally left unset. Set on the host, it may
+  only be the tenant's Microsoft Entra endpoint,
+  `https://login.microsoftonline.com/<tenant id>/oauth2/v2.0/token`; anything else stops Test and the
+  connector.
+- **The signing keys' address, `openIdMetadataUrl`:** set on the host only, and only
+  `https://login.botframework.com/...`.
+
+The gateway's refusal calls these "service URLs and credential settings". For Teams that means the
+token and signing-key addresses (`tokenUrl`, `openIdMetadataUrl`) and the `…Env` and `…File`
+settings above. The card's **Service URLs** list (`allowedServiceUrls`) isn't affected: the card still
+saves it (step 6), https on a Teams Bot Connector host only, and each host's root. An entry with a
+path is saved with a warning.
+
+Also:
+
+- Test and the connector at startup refuse a client secret setting that names one of the gateway's own
+  credentials, or another connector's token.
+- A local stand-in for Microsoft (a loopback token endpoint, signing keys or service URL) is accepted
+  only when the gateway's own environment sets `MINDSTONE_TEAMS_ALLOW_STUB=1`, as the smoke tests do;
+  never set it on a real install.
+
+## Removing it
+
+Work from MindStone outwards, so nothing keeps sending to a bot that is gone.
+
+| Remove | How | Who | Source |
+|---|---|---|---|
+| Teams in MindStone | On the card, turn **Teams is on** off. To remove the section, set `"teams": null` in the `channels` section of the settings editor and save. Restart the gateway. | Console Admin (turning it off needs no advanced settings; turn them on to edit the section) | This repository |
+| The stored secret | Console: **Show configuration, system details, secrets and restart**, the stored secrets list, delete `teams-app.secret`. Or delete the file on the gateway host. | Console Admin with advanced settings, or the host's operator | This repository |
+| What MindStone kept from Teams | After removing the section and restarting, delete the `connectors/teams` folder under the data folder (in the Docker stack, `/home/node/.mindstone-agent/data/connectors/teams` in the `gateway` container). It holds the conversation list and the reply queue, which keeps the text of recent replies. Teams conversations already in MindStone's transcripts and memory, and approval records from Teams turns, are not removed by these steps. | The host's operator | This repository |
+| The public endpoint | Remove the proxy's site block (or the `@teams` route) and reload the proxy. Remove the DNS record if you made one for the bot. | The host's operator | Step 7 |
+| The app, for one person | In Teams, **Apps > Manage your apps**, the bin icon at the app's scope, **Remove**. Microsoft says: "You can't remove personal bot activity entirely. If you remove the app and add it again, new communication with the bot appends to the previous conversation with it." | That person | [Upload your custom app](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/deploy-and-publish/apps-upload) |
+| The app, in the org catalog | Teams admin center, the app's details page, **More commands > Actions > Delete**. | Teams Administrator | [Manage custom app policies and settings](https://learn.microsoft.com/en-us/microsoftteams/teams-custom-app-policies-and-settings) |
+| Custom app settings you changed | Unassign and delete the setup policy you created; set the org-wide custom app setting back if you turned it on for this. | Teams Administrator | Same page |
+| The Developer Portal app | Delete it in the Developer Portal. Microsoft says the app's **Administrator** owner role can delete the app. | An Administrator owner of the app | [Manage apps with Developer Portal](https://learn.microsoft.com/en-us/microsoftteams/platform/concepts/build-and-test/manage-your-apps-in-developer-portal) |
+| The Azure Bot | Select the resource, **Delete**, confirm. Or, if it has its own resource group: first open the group and check that it holds nothing but the bot and what Azure created with it, then select **Delete resource group** and type its name. Deleting a resource group can't be undone. | Permission to delete it (for a group, the `Microsoft.Resources/subscriptions/resourceGroups/delete` action) | [Delete resource groups and resources](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/delete-resource-group) |
+| The client secret | In the app registration, **Certificates & secrets > Client secrets**, delete it. Then delete it from your password manager. Deleting the app registration (next row) also ends its use. | An owner of the app registration (owners manage their apps' credentials) | [Default user permissions](https://learn.microsoft.com/en-us/entra/fundamentals/users-default-permissions) |
+| The app registration | **Entra ID > App registrations**, the app, **Overview > Delete**. It can be restored for 30 days. To remove it now: the **Deleted applications** tab, the app, **Delete permanently**, **Yes**. | Delete: at least Cloud Application Administrator, or an owner of the app (members can "Delete owned applications"). Delete permanently: Application Administrator, Cloud Application Administrator, Hybrid Identity Administrator or Application Owner. | [Remove a registered app](https://learn.microsoft.com/en-us/entra/identity-platform/howto-remove-app); [Restore or remove a deleted app](https://learn.microsoft.com/en-us/entra/identity-platform/howto-restore-app); [Default user permissions](https://learn.microsoft.com/en-us/entra/fundamentals/users-default-permissions) |
+| Test users and licenses you created | Unassign the licenses in the Microsoft 365 admin center (**Users > Active users**, the user, **Licenses and Apps**), then delete the users (**Entra ID > Users**, the user, **Delete user**; restorable for 30 days). | Unassigning: at least License Administrator or User Administrator. Deleting users: at least User Administrator. | [Assign licenses to users](https://learn.microsoft.com/en-us/microsoft-365/admin/manage/assign-licenses-to-users); [Create, invite, and delete users](https://learn.microsoft.com/en-us/entra/fundamentals/how-to-create-delete-users) |
