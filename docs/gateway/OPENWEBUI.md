@@ -39,7 +39,7 @@ If OpenWebUI requires streaming for a specific feature, expect that path to need
 Run everything from the MindStone-Agent repo:
 
 ```bash
-cd /Users/clint/Projects/MindStone-Agent
+cd /path/to/MindStone-Agent
 ```
 
 MindStone-Agent must use the project-local runtime under `.runtime/`. Do not use global Pi state or global `~/.pi/agent` for this validation.

@@ -1,4 +1,8 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { MindStonePrompter } from "@mindstone-agent/core";
+import { installProviderKeySourcePolicy } from "@mindstone-agent/gateway";
 
 /** Pi 0.87 login (#127): one prompt/notify interaction for api-key and OAuth flows. */
 export type PiAuthPrompt = { signal?: AbortSignal } & (
@@ -70,4 +74,25 @@ export function piLoginInteraction(
       });
     },
   };
+}
+
+/** The Pi runtime a CLI sign-in uses. */
+export type PiLoginRuntime = {
+  login(providerId: string, type: "oauth" | "api_key", interaction: PiLoginInteraction): Promise<unknown>;
+};
+
+type PiModelRuntimeModule = {
+  ModelRuntime: { create(options: { authPath: string; modelsPath: string | null; allowModelNetwork?: boolean }): Promise<PiLoginRuntime> };
+};
+
+/**
+ * The Pi runtime `mindstone auth login` signs in with: this install's agent
+ * directory, under the gateway's provider key source policy
+ * (GHSA-95v5-rhf2-g45c), installed before Pi reads a provider's values.
+ */
+export async function providerLoginRuntime(projectRoot: string, piAgentDir: string): Promise<PiLoginRuntime> {
+  await installProviderKeySourcePolicy(projectRoot);
+  const { ModelRuntime } = (await import(pathToFileURL(join(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js")).href)) as PiModelRuntimeModule;
+  const modelsPath = join(piAgentDir, "models.json");
+  return ModelRuntime.create({ authPath: join(piAgentDir, "auth.json"), modelsPath: existsSync(modelsPath) ? modelsPath : null, allowModelNetwork: false });
 }

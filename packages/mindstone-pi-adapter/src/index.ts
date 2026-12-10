@@ -1,6 +1,9 @@
 import {
   appendTranscriptEntry,
+  classificationPolicyFor,
+  labelEntry,
   createLocalMemoryRecallProvider,
+  createMemoryTools,
   createMemoryEmbeddingProvider,
   discoverFileMemoryDocuments,
   discoverMindStoneSkills,
@@ -15,6 +18,7 @@ import {
   recallMindStoneMemory,
   resolveConfigPath,
   runMindStoneConfigWizard,
+  ollamaDecisionSetupOptions,
   runtimePathsFromEnv,
   skillsDirFromConfig,
   buildMindStoneSkillsPrompt,
@@ -135,25 +139,6 @@ const EMPTY_PARAMETERS_SCHEMA = {
   additionalProperties: false,
 };
 
-const MEMORY_SEARCH_PARAMETERS_SCHEMA = {
-  type: "object",
-  properties: {
-    query: { type: "string", description: "Memory search query." },
-    limit: { type: "number", description: "Maximum hits to return. Defaults to 5; maximum 20." },
-  },
-  required: ["query"],
-  additionalProperties: false,
-};
-
-const MEMORY_READ_PARAMETERS_SCHEMA = {
-  type: "object",
-  properties: {
-    id: { type: "string", description: "Memory document id, title, absolute path, or runtime-relative path." },
-  },
-  required: ["id"],
-  additionalProperties: false,
-};
-
 const TRANSCRIPT_STATUS_PARAMETERS_SCHEMA = {
   type: "object",
   properties: {
@@ -197,11 +182,6 @@ function formatMemoryHit(hit: MemoryHit, index: number): string {
     `   score=${hit.score.toFixed(3)}${providerScore}${recallMode}`,
     `   ${truncateSnippet(hit.text)}`,
   ].join("\n");
-}
-
-function resolveLimit(value: unknown, fallback = 5): number {
-  const parsed = typeof value === "number" ? value : typeof value === "string" ? Number.parseInt(value, 10) : Number.NaN;
-  return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.floor(parsed), 20) : fallback;
 }
 
 function loadedRuntimeConfig() {
@@ -423,10 +403,11 @@ async function buildPiAdapterRecallContext(event: PiBeforeAgentStartEvent): Prom
  * agent proposes is held for the owner's approval; nothing installs itself.
  */
 export function buildPiAdapterSkillsContext(): { text: string; details: Record<string, unknown> } {
-  // The same section the gateway and core chat put in the owner's prompt (#104).
+  // The same section core chat puts in the owner's prompt (#104), in full: the adapter has no skill_load, so it
+  // never gets the catalog form the gateway's pi-session turns load from (#342 item 5).
   const { config } = defaultAgentAndSession();
-  const skills = buildMindStoneSkillsPrompt(skillsDirFromConfig(config, runtimePathsFromEnv()));
-  return { text: skills.promptText, details: { installed: skills.installed, inPrompt: skills.inPrompt.length, listedOnly: skills.listedOnly.length } };
+  const skills = buildMindStoneSkillsPrompt(skillsDirFromConfig(config, runtimePathsFromEnv()), { loadOnDemand: false });
+  return { text: skills.promptText, details: { installed: skills.installed, mode: skills.mode, inPrompt: skills.inPrompt.length, listedOnly: skills.listedOnly.length } };
 }
 
 async function injectPiAdapterPromptContext(event: PiBeforeAgentStartEvent): Promise<PiBeforeAgentStartResult | undefined> {
@@ -446,8 +427,12 @@ function detailKeys(value: unknown): string[] | undefined {
 }
 
 function appendPiAdapterLifecycleMarker(input: { text: string; metadata: Record<string, unknown> }): void {
-  const { agentId, sessionKey } = defaultAgentAndSession();
+  const { agentId, sessionKey, config } = defaultAgentAndSession();
+  // A writer outside the gateway labels at `hostLevel` when classification is on (#324 PR 2, §2.3).
+  const policy = classificationPolicyFor(config).policy;
+  const label = labelEntry(policy, { text: input.text, floor: policy.hostLevel });
   appendTranscriptEntry({
+    ...(label ? { classification: label } : {}),
     sessionKey,
     agentId,
     role: "event",
@@ -546,46 +531,6 @@ function memoryStatusText(): string {
 function discoverReadableMemoryDocuments(): MemoryDocument[] {
   const { paths, loaded } = loadedRuntimeConfig();
   return discoverFileMemoryDocuments({ config: loaded.config, paths });
-}
-
-function documentMatchesId(document: MemoryDocument, id: string): boolean {
-  const normalized = id.trim();
-  if (!normalized) return false;
-  const relativePath = typeof document.metadata?.relativePath === "string" ? document.metadata.relativePath : undefined;
-  return [document.id, document.path, relativePath, document.title]
-    .filter((value): value is string => Boolean(value))
-    .some((value) => value === normalized || value.endsWith(`/${normalized}`));
-}
-
-function memoryReadMessage(id: string): { text: string; details: Record<string, unknown> } {
-  const documents = discoverReadableMemoryDocuments();
-  const document = documents.find((candidate) => documentMatchesId(candidate, id));
-  if (!document) {
-    return {
-      text: `No MindStone memory document matched '${id}'. Search memory first, then read by id or runtime-relative path.`,
-      details: { found: false, id, documents: documents.length },
-    };
-  }
-  const relativePath = typeof document.metadata?.relativePath === "string" ? document.metadata.relativePath : undefined;
-  return {
-    text: [
-      `MindStone memory document: ${document.title ?? document.id}`,
-      `ID: ${document.id}`,
-      relativePath ? `Path: ${relativePath}` : document.path ? `Path: ${document.path}` : undefined,
-      `Kind: ${document.kind}`,
-      "",
-      document.text.trim(),
-    ].filter((line): line is string => Boolean(line)).join("\n"),
-    details: {
-      found: true,
-      id: document.id,
-      title: document.title,
-      path: document.path,
-      relativePath,
-      kind: document.kind,
-      chars: document.text.length,
-    },
-  };
 }
 
 async function memorySearchMessage(query: string, limit: number): Promise<{ text: string; details: Record<string, unknown> }> {
@@ -702,7 +647,8 @@ function parseConfigWizardCommandArgs(args: string): { sections?: MindStoneConfi
 async function runConfigWizardCommand(args: string, ctx: PiCommandContext): Promise<void> {
   try {
     const parsed = parseConfigWizardCommandArgs(args);
-    const result = await runMindStoneConfigWizard(piPrompter(ctx), parsed);
+    // The decision model's default (#317 phase 2): tev1 when the local Ollama lists it.
+    const result = await runMindStoneConfigWizard(piPrompter(ctx), { ...(await ollamaDecisionSetupOptions()), ...parsed });
     ctx.ui.notify(
       [
         result.wrote ? "MindStone-Agent config updated." : "MindStone-Agent config unchanged.",
@@ -750,35 +696,11 @@ export default function mindstoneAgentPiAdapter(pi: PiExtensionApi): void {
     },
   });
 
-  pi.registerTool({
-    name: "mindstone_memory_search",
-    label: "MindStone Memory Search",
-    description: "Search MindStone-Agent memory from the isolated runtime. This is read-only and does not mutate memory files or indexes.",
-    promptSnippet: "Search MindStone-Agent structured memory, journals, LOG, transcripts, or SQLite memory index",
-    promptGuidelines: ["Use mindstone_memory_search when prior MindStone context may help answer the current request."],
-    parameters: MEMORY_SEARCH_PARAMETERS_SCHEMA,
-    execute: async (_toolCallId, params) => {
-      const query = typeof params.query === "string" ? params.query.trim() : "";
-      if (!query) return textToolResult("query is required", { error: "missing_query" });
-      const { text, details } = await memorySearchMessage(query, resolveLimit(params.limit));
-      return textToolResult(text, details);
-    },
-  });
-
-  pi.registerTool({
-    name: "mindstone_memory_read",
-    label: "MindStone Memory Read",
-    description: "Read a discovered MindStone-Agent memory document by id, title, absolute path, or runtime-relative path. Does not read arbitrary filesystem paths.",
-    promptSnippet: "Read a discovered MindStone-Agent memory document by id or runtime-relative path",
-    promptGuidelines: ["Use mindstone_memory_read after mindstone_memory_search when more exact memory detail is needed."],
-    parameters: MEMORY_READ_PARAMETERS_SCHEMA,
-    execute: async (_toolCallId, params) => {
-      const id = typeof params.id === "string" ? params.id.trim() : "";
-      if (!id) return textToolResult("id is required", { error: "missing_id" });
-      const { text, details } = memoryReadMessage(id);
-      return textToolResult(text, details);
-    },
-  });
+  // mindstone_memory_search / mindstone_memory_read: the shared definitions in core (#120), which the
+  // gateway also gives an owner's pi-session turn. Memory comes from this runtime, resolved per call.
+  for (const tool of createMemoryTools({ provider: resolveMemoryRecallProvider, documents: discoverReadableMemoryDocuments })) {
+    pi.registerTool(tool);
+  }
 
   pi.registerTool({
     name: "mindstone_transcript_status",

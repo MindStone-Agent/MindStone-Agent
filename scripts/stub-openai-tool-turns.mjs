@@ -2,6 +2,8 @@
 // check what a connector posts when a turn has text between tool calls.
 // Serves GET /v1/models and POST /v1/chat/completions (SSE and JSON).
 // Prints {"port": N} on stdout once listening; keeps running until killed.
+// Also serves the decision routes (/v1/systemone, /api/show, /api/tags; scripts/stub-systemone.mjs) for a
+// "tev1..." decision model: every yes/no is no (so learning keeps nothing) and the probe answers.
 //
 // The reply depends on the latest user message and on how many tool results
 // follow it:
@@ -11,6 +13,7 @@
 //   Q-HANG      : waits STUB_OPENAI_HANG_MS (default 8000) before answering "LATE-ANSWER"
 //   Q-SLOW      : waits STUB_OPENAI_SLOW_MS (default 5000) before answering "SLOW-ANSWER"
 //   Q-EMPTY     : an empty answer, no tool calls (a turn with no text at all)
+//   Q-UNAVAILABLE: HTTP 503 (an error a client would retry)
 //   Q-ECHO      : "ECHO-SENTINEL as you asked" (a plain turn that echoes what it was asked to)
 //   Q-TOOLREPLY : "TOOLREPLY-SENTINEL done" (a reply written by a turn with tools)
 //   Delegation (#177): a parent trigger P-* calls the delegate tool, then answers "<trigger>-DONE";
@@ -21,9 +24,21 @@
 //   C-FAIL: HTTP 400   C-EMPTY: an empty answer   C-HANG: waits STUB_OPENAI_HANG_MS before "CHILD-LATE"
 //   Network proposals (#220): Q-NETWORK asks for PyPI.org with a mindstone-network-proposal block;
 //   Q-NETWORK-WILD asks for a wildcard (never proposed); Q-NETWORK-NPM asks for registry.npmjs.org
+//   Memory tools (#120): "M-CALL <tool> <json arguments>" calls that tool with those arguments, then answers
+//   "M-CALL-DONE" (a turn without the tool gets Pi's tool error back, and answers the same)
+//   Tool-use eval (#342): "M-MULTI <json list of {name, arguments}>" calls all of those tools in one
+//   message, then answers "M-CALL-DONE"; "M-SILENT <tool> <json arguments>" calls that tool, then answers
+//   with no text at all; "M-SEQ <json list of {name, arguments}>" makes one of those calls a round, in order,
+//   then answers "M-CALL-DONE"
+//   Usage (#323): Q-USAGE-CACHED answers "USAGE-CACHED-OK" with usage that has 40 cached prompt tokens and
+//   12 reasoning tokens (prompt 100, completion 30); Q-USAGE-NONE answers "USAGE-NONE-OK" with no usage
+//   at all, so the gateway estimates the counts.
+//   POST /v1/embeddings: a 16-number vector a text (a hashed bag of words), with usage prompt_tokens
+//   7 per input; each request is recorded as { embeddings: n, sentinels }.
 //   anything else: "STUB-TOOL-TURNS-OK"
 import { appendFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { handleOllamaDecisionRoutes, defaultAnswer, learningNeeds } from "./stub-systemone.mjs";
 
 const RECORD = process.env.STUB_OPENAI_RECORD;
 // Comma-separated strings; the record says which ones each request carried anywhere.
@@ -51,6 +66,28 @@ function plan(messages) {
   const toolResults = messages.slice(lastUser + 1).filter((message) => message?.role === "tool").length;
   const call = (n) => ({ id: `call_${n}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: "README.md" }) } });
   const delegateCall = (n, agent, task) => ({ id: `call_d${n}`, type: "function", function: { name: "delegate", arguments: JSON.stringify({ agent, task }) } });
+  // "M-SEQ <json list of {name, arguments}>": one of those calls a round, in order, then "M-CALL-DONE".
+  const seqCall = /^M-SEQ (\[[\s\S]*\])$/.exec(userText.trim());
+  if (seqCall) {
+    const list = JSON.parse(seqCall[1]);
+    if (toolResults < list.length) return { content: "", toolCalls: [{ id: `call_sq${toolResults + 1}`, type: "function", function: { name: list[toolResults].name, arguments: JSON.stringify(list[toolResults].arguments ?? {}) } }] };
+    return { content: "M-CALL-DONE" };
+  }
+  const multiCall = /^M-MULTI (\[[\s\S]*\])$/.exec(userText.trim());
+  if (multiCall) {
+    if (toolResults === 0) return { content: "", toolCalls: JSON.parse(multiCall[1]).map((call, n) => ({ id: `call_mm${n + 1}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) } })) };
+    return { content: "M-CALL-DONE" };
+  }
+  const silentCall = /^M-SILENT (\S+) (\{[\s\S]*\})$/.exec(userText.trim());
+  if (silentCall) {
+    if (toolResults === 0) return { content: "", toolCalls: [{ id: "call_s1", type: "function", function: { name: silentCall[1], arguments: silentCall[2] } }] };
+    return { content: "" };
+  }
+  const memoryCall = /^M-CALL (\S+) (\{[\s\S]*\})$/.exec(userText.trim());
+  if (memoryCall) {
+    if (toolResults === 0) return { content: "", toolCalls: [{ id: "call_m1", type: "function", function: { name: memoryCall[1], arguments: memoryCall[2] } }] };
+    return { content: "M-CALL-DONE" };
+  }
   const parents = {
     "P-ONE": [["helper", "C-ECHO please answer"]],
     "P-FOUR": [["helper", "C-SLOW one"], ["helper", "C-SLOW two"], ["helper", "C-SLOW three"], ["helper", "C-SLOW four"]],
@@ -82,6 +119,7 @@ function plan(messages) {
   if (userText.includes("Q-NETWORK-NPM")) return { content: "NETWORK-NPM-ASKED\n```mindstone-network-proposal\n{\"domain\":\"registry.npmjs.org\",\"reason\":\"npm packages\"}\n```" };
   if (userText.includes("Q-NETWORK-WILD")) return { content: "NETWORK-WILD-ASKED\n```mindstone-network-proposal\n{\"domain\":\"*.pythonhosted.org\",\"reason\":\"package files\"}\n```" };
   if (userText.includes("Q-NETWORK")) return { content: "NETWORK-ASKED I need PyPI to install the packages.\n```mindstone-network-proposal\n{\"domain\":\"PyPI.org.\",\"reason\":\"install the report's packages\"}\n```" };
+  if (userText.includes("Q-UNAVAILABLE")) return { error: 503 };
   if (userText.includes("Q-EMPTY")) return { content: "" };
   if (userText.includes("Q-ECHO")) return { content: "ECHO-SENTINEL as you asked" };
   if (userText.includes("Q-TOOLREPLY")) return { content: "TOOLREPLY-SENTINEL done" };
@@ -95,18 +133,48 @@ function plan(messages) {
     if (toolResults === 0) return { content: "INTERMEDIATE-NF", toolCalls: [call(1)] };
     return { content: "" };
   }
+  if (userText.includes("Q-USAGE-CACHED")) return { content: "USAGE-CACHED-OK", usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130, prompt_tokens_details: { cached_tokens: 40 }, completion_tokens_details: { reasoning_tokens: 12 } } };
+  if (userText.includes("Q-USAGE-NONE")) return { content: "USAGE-NONE-OK", usage: null };
   return { content: "STUB-TOOL-TURNS-OK" };
 }
 
+function embed(text) {
+  const vector = new Array(16).fill(0);
+  for (const word of String(text).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+    let hash = 0;
+    for (const char of word) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+    vector[hash % 16] += 1;
+  }
+  const norm = Math.hypot(...vector) || 1;
+  return vector.map((value) => value / norm);
+}
+
 const server = createServer((req, res) => {
-  let body = "";
+  const chunks = [];
   req.on("data", (chunk) => {
-    body += chunk;
+    chunks.push(chunk);
   });
   req.on("end", () => {
+    // Buffers joined, so a multi-byte character split across chunks stays whole and the raw length is measured.
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString("utf-8");
+    if (handleOllamaDecisionRoutes(req, raw, res, { needs: learningNeeds, answer: (ctx) => (ctx.question.type === "noul" ? { noul: 0.05 } : defaultAnswer(ctx)) })) return;
     if (req.method === "GET" && req.url?.startsWith("/v1/models")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", owned_by: "stub" }] }));
+      return;
+    }
+    if (req.method === "POST" && req.url?.startsWith("/v1/embeddings")) {
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        // empty body
+      }
+      const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input ?? ""];
+      if (RECORD) appendFileSync(RECORD, `${JSON.stringify({ embeddings: inputs.length, sentinels: SENTINELS.filter((sentinel) => body.includes(sentinel)), startedAt: Date.now() })}\n`);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "list", model: parsed.model ?? "stub-embed", data: inputs.map((text, index) => ({ object: "embedding", index, embedding: embed(text) })), usage: { prompt_tokens: 7 * inputs.length, total_tokens: 7 * inputs.length } }));
       return;
     }
     if (req.method === "POST" && req.url?.startsWith("/v1/chat/completions")) {
@@ -156,7 +224,7 @@ const server = createServer((req, res) => {
       const created = Math.floor(Date.now() / 1000);
       const model = typeof parsed.model === "string" ? parsed.model : "stub-model";
       const finish = step.toolCalls ? "tool_calls" : "stop";
-      const usage = { prompt_tokens: 8, completion_tokens: 6, total_tokens: 14 };
+      const usage = step.usage === null ? undefined : step.usage ?? { prompt_tokens: 8, completion_tokens: 6, total_tokens: 14 };
       if (parsed.stream) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
         const base = { id: "chatcmpl-tools", object: "chat.completion.chunk", created, model };
@@ -169,7 +237,7 @@ const server = createServer((req, res) => {
           });
         }
         chunks.push({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }] });
-        chunks.push({ ...base, choices: [], usage });
+        if (usage) chunks.push({ ...base, choices: [], usage });
         for (const chunk of chunks) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
@@ -182,7 +250,7 @@ const server = createServer((req, res) => {
         created,
         model,
         choices: [{ index: 0, message: { role: "assistant", content: step.content, ...(step.toolCalls ? { tool_calls: step.toolCalls } : {}) }, finish_reason: finish }],
-        usage,
+        ...(usage ? { usage } : {}),
       }));
       return;
     }

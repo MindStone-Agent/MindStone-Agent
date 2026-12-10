@@ -12,6 +12,7 @@ import {
   adminPermissionsPath,
   adminStatus,
   changedPaths,
+  agentDescriptionErrors,
   configEtag,
   decideAdminAccess,
   EDITABLE_SECTIONS,
@@ -25,27 +26,93 @@ import {
   maskConfig,
   maskInlineSecrets,
   mergeConfigPatch,
+  withoutMemorySkip,
   type AdminPermissions,
 } from "./admin-api.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
+import { carriesGatewayCredential, gatewayCredentialEnvNames, holdsGatewayCredential, hostCredentialFiles } from "./gateway-credentials.js";
+import { providerKeySourceHookProblem } from "./provider-key-sources.js";
 import { PiSessionAgentRunner } from "./pi-session-runner.js";
+import { memoryToolsForTurn } from "./memory-tools.js";
+import { kbSearchToolsForTurn } from "./kb-search-tool.js";
+import { probeWebSearch, webToolsForTurn } from "./web-tools.js";
+import { agentSaveToolsForTurn } from "./agent-saves.js";
+import { MemoryLearningQueue, learningSourceAllowed, learningTurnHasOutsideText, learningTurnSignals, memoryLearningEligible, probeLearningDecisionModel } from "./memory-learning.js";
+import { WorkingNoteMaintainer } from "./working-note.js";
+import { DecisionModelGate } from "./decision-model.js";
+import { recallCheckEventText, recallCheckForTurn } from "./recall-check.js";
+import { ExperientialWeightingQueue, countMemoryRead, memoryFeedbackToolForTurn } from "./experiential-weighting.js";
+import { workingNoteRewindChange } from "./working-note-rewind.js";
+import { todoForConsole, todoPromptFor, todoToolsForTurn } from "./todo-tool.js";
+import { skillLoadToolsForTurn, skillsCatalogForTurn } from "./skill-tool.js";
 import { DELEGATE_CHILD_METADATA_KEY, DELEGATE_TOOLS_METADATA_KEY, createDelegateTool, delegateAgentsForTurn, delegateChildSessionKey, delegationLimits, type DelegateChildOutcome, delegateParentSessionKey } from "./delegate.js";
 import { turnImagesFromContent, turnImagesMetadata } from "./turn-images.js";
-import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, type PiSessionRewindRequest } from "./pi-session-executor.js";
-import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
+import { PiSessionModelCallFailedError, PiSessionModelNoTextError, PiSessionRewindRequiredError, PI_SESSION_ALL_TEXT_METADATA_KEY, PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY, PI_SESSION_REWIND_METADATA_KEY, PI_SESSION_STOPPED_REPLY_METADATA_KEY, piSessionUserTextHash, type PiSessionRewindRequest } from "./pi-session-executor.js";
+import { ATTACHMENT_NOT_READ_NOTE, IMAGE_ATTACHED_NOTE, IMAGE_NOT_READ_NOTE, conversationEntries, conversationTextHash, pathWithEntryIds, readConversationPath, turnsTakenBack, writeConversationPath } from "./console-conversation-path.js";
 import { startEgressAllowSync, type EgressAllowSync } from "./egress-allow-sync.js";
+import { checkForUpdates, gatewayVersion, startUpdateChecks, updatesSettings, updatesView } from "./update-check.js";
+import { auditFinishedUpdate, cancelUpdateRequest, decideApply, readUpdaterView, writeUpdateRequest } from "./update-apply.js";
 import { mcpExtensionFactory } from "./mcp-extension.js";
 import { FILE_ID, contentDisposition, fileMarkdownLink, formatSize, readStoredFile, removeStoredFile, storeFileBytes, storeFileStream } from "./file-store.js";
 import { pipeline } from "node:stream";
 import { SANDBOX_SHARE_MAX_BYTES, SANDBOX_TOOL_NAMES, sandboxToolNames, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { GatewayRunManager } from "./run-manager.js";
+import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
+import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks } from "@mindstone-agent/core";
+import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
+import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
+import {
+  classificationNoticeText,
+  classificationPolicyFor,
+  classificationResponseField,
+  classifyTurn,
+  labelEntry,
+  levelName,
+  lowerConversationLevelForRewind,
+  noticeSurfaceOf,
+  recordTurnClassification,
+  rotatedSessionKey,
+  withConversationClassificationLock,
+  classificationModelCheck,
+  ClassificationModelCheckError,
+  dropConversationRaise,
+  handoffLevelFor,
+  withClassificationScope,
+  withClassificationExempt,
+  isClassificationRefusal,
+  classificationPiResourceOverrides,
+  setClassificationConfigSource,
+  backgroundClassification,
+  raiseConversationLevel,
+  readConversationSidecar,
+  sidecarLevel,
+  maxLevel,
+  recordContentLevels,
+  lookupContentLevel,
+  buildTurnLedger,
+  preflightTurn,
+  detectClassified,
+  maskDetectorHits,
+  policyDetectorOptions,
+  appendClassificationEvent,
+  conversationHmac,
+  type ClassificationCallScope,
+  type PolicyTicket,
+  CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
+  type PreflightOutcome,
+  type TurnClassification,
+} from "@mindstone-agent/core";
+import { classifyBrief, pickedLevel, resetClassificationSession, rewindHashes, routeTargetFits, titleWithoutModel, withoutClientClassification } from "./classification-gate.js";
 import { WEBCHAT_UI_HTML } from "./webchat-ui.js";
 
 export { MockMindStoneProvider } from "./mock-provider.js";
 export { PiMindStoneProvider } from "./pi-provider.js";
+export { installProviderKeySourcePolicy, providerKeySourceHookProblem } from "./provider-key-sources.js";
+export { probeLearningDecisionModel } from "./memory-learning.js";
 export {
   buildMindStonePiExtensionFactories,
   createMindStoneCompactionSafeguardExtension,
@@ -100,6 +167,8 @@ export { PiSessionAgentRunner } from "./pi-session-runner.js";
 export { SANDBOX_TOOL_NAMES, SANDBOX_WORKSPACE_ROOT, assertSandboxTools, createSandboxOperations, createSandboxToolDefinitions, readSandboxToken, sandboxToolNames, sandboxWorkdirForSession, type PiSessionSandboxOptions } from "./sandbox-tools.js";
 export { GatewayRunManager } from "./run-manager.js";
 export { LOOPBACK_CONNECTOR } from "./connectors/loopback.js";
+export { CONNECTOR_ENDPOINTS, CONNECTOR_STUB_ENV, CONSOLE_TOKEN_FILES, connectorEndpointProblem, connectorWriteProblems } from "./connectors/endpoints.js";
+import { connectorWriteProblems } from "./connectors/endpoints.js";
 export { TELEGRAM_CONNECTOR, telegramUpdateToInbound } from "./connectors/telegram.js";
 export { SLACK_CONNECTOR, slackEventToInbound } from "./connectors/slack.js";
 export { DISCORD_CONNECTOR, DISCORD_LEAST_PRIVILEGE_INTENTS, discordMessageToInbound } from "./connectors/discord.js";
@@ -141,6 +210,24 @@ export {
   mutationFromOutbound,
   validateCalendarMutation,
 } from "./connectors/calendar.js";
+export {
+  TEAMS_CONNECTOR,
+  BotFrameworkKeys,
+  TEAMS_MESSAGES_PATH,
+  isAllowedTeamsServiceUrl,
+  teamsActivityToInbound,
+  teamsChannelConfigIssues,
+  teamsChannelConfigProblems,
+  teamsHostOnlyChanges,
+  teamsTokenUrlProblem,
+  isDocumentedTeamsServiceUrl,
+  TEAMS_SERVICE_URL_HOSTS,
+  ENTRA_TOKEN_HOSTS,
+  TEAMS_STUB_ENV,
+  verifyBotFrameworkJwt,
+  type TeamsActivity,
+} from "./connectors/teams.js";
+import { TEAMS_CONNECTOR as TEAMS_CONNECTOR_IMPL, TEAMS_FIELD_GROUPS, teamsChannelConfigProblems, teamsHostOnlyChanges, teamsSectionOn, teamsTokenHost } from "./connectors/teams.js";
 import "./connectors/loopback.js";
 import "./connectors/telegram.js";
 import "./connectors/slack.js";
@@ -148,6 +235,7 @@ import "./connectors/discord.js";
 import "./connectors/synapse.js";
 import "./connectors/email.js";
 import "./connectors/calendar.js";
+import "./connectors/teams.js";
 import {
   loadMindStonePersona,
   loadRoutePersonaContextById,
@@ -172,6 +260,7 @@ import {
   runMindStoneWorkflow,
   resolveAgentModelId,
   appendTranscriptEntry,
+  handoffSessionKey as coreHandoffSessionKey,
   buildPromptWindow,
   createSqliteMemoryRecallProvider,
   selectMemoryRecallProvider,
@@ -180,6 +269,45 @@ import {
   KB_EMBED_LIMITS,
   KB_REEMBED_LIMITS,
   indexSqliteMemoryTurn,
+  indexSqliteMemorySources,
+  listLearnedMemories,
+  undoLearnedMemory,
+  restoreLearnedMemory,
+  isLearnedMemoryFileId,
+  LEARNED_LIST_MAX_LIMIT,
+  addWorkingNotePending,
+  isWorkingNoteSessionKey,
+  peekWorkingNote,
+  readWorkingNote,
+  revertTodoForRewind,
+  clearTodo,
+  todoSettings,
+  renderWorkingNote,
+  retractWorkingNoteSources,
+  workingNoteSettings,
+  memoryLearningSettings,
+  experientialWeightingSettings,
+  resolveWeightableMemories,
+  mayWeighMemory,
+  consoleUserOwnerKey,
+  consoleSessionKeyPart,
+  weightingCallerKey,
+  adminMayManageMemory,
+  learnedMemoryOwnerKey,
+  INSTALL_OWNER_KEY,
+  memoryOwnerKeyOfSession,
+  readExperientialFields,
+  recentWeightChanges,
+  recordLastRecalled,
+  readLastRecalled,
+  setMemoryWeightSettings,
+  isHalfLifeDays,
+  ExperientialStoreError,
+  implicitLearningOn,
+  workingNoteFile,
+  DECISION_NOT_CALIBRATED,
+  workingNoteUpdateDue,
+  MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
   reembedSqliteMemoryOtherModel,
   MEMORY_EMBED_SKIP_AFTER,
   memoryEmbeddingSpec,
@@ -206,6 +334,8 @@ import {
   stackAddressDoctorHosts,
   stackAddressDoctorResult,
   probeMemoryEmbeddingProvider,
+  displayEmbeddingUrl,
+  DEFAULT_OLLAMA_EMBEDDING_BASE_URL,
   resolveMemoryEmbeddingProviderConfig,
   buildIdentityFormationPrompt,
   isPendingMindStoneIdentity,
@@ -216,6 +346,9 @@ import {
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
+  CONNECTOR_APPROVALS_NOTE,
+  CONSOLE_APPROVALS_NOTE,
+  TERMINAL_APPROVALS_NOTE,
   ReplyStreamFilter,
   configuredConnectorIds,
   connectorAccessPolicyFromChannelConfig,
@@ -236,6 +369,7 @@ import {
   CONNECTOR_NO_ANSWER_REPLY,
   writeConnectorRuntimeStatus as writeConnectorRuntimeStatusUnredacted,
   type ConnectorContext,
+  type ConnectorHttpRoute,
   type ConnectorInboundHandle,
   type ConnectorOutboundMessage,
   type ConnectorInboundMessage,
@@ -313,9 +447,15 @@ import {
   loadMindStoneSkillArtifact,
   parseSkillProposal,
   buildMindStoneSkillsPrompt,
+  skillsLoadOnDemand,
   skillDraftsDir,
   skillsDirFromConfig,
+  seedDefaultMindStoneSkills,
+  seedDefaultMindStonePersonas,
   uninstallMindStoneSkill,
+  readDisabledMindStoneSkills,
+  setMindStoneSkillDisabled,
+  skillOutlineMarkdown,
   validateSkillId,
   isRealDirectory,
   readablePersonaKnowledgebasesDir,
@@ -359,6 +499,9 @@ import {
   mindStoneKbStatus,
   workflowIdsInUse,
   sandboxEgressAllowList,
+  usageConfigIssues,
+  priceTableSourceIssues,
+  priceTableForDisplay,
 } from "@mindstone-agent/core";
 
 export type GatewayOptions = {
@@ -418,7 +561,9 @@ export type ReplyStreamEvent =
   | { type: "text"; text: string }
   | { type: "break"; failed: boolean }
   /** The agent started running a tool, or the tool finished (`failed`: it ended in an error). */
-  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean; label?: string };
+  | { type: "tool"; name: string; phase: "start" | "end"; failed?: boolean; label?: string }
+  /** A gateway line about the turn, said before the reply starts (a classification route, #324 PR 2). Not part of the reply. */
+  | { type: "status"; text: string };
 
 /**
  * The line a client is shown when the model calls a tool. It says what is
@@ -490,8 +635,26 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
   };
 }
 
-/** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens. */
-const APPROVALS_NOTE = "(Waiting for your approval on the [Approvals](/mindstone/approvals) page.)";
+/** What a Console reply ends with when the turn put something up for approval: the gateway's own line, with a link the Console opens (core owns the string, #307). */
+const APPROVALS_NOTE = CONSOLE_APPROVALS_NOTE;
+
+/**
+ * The line an owner's reply ends with when the turn put something up for
+ * approval, by surface (#298): the Console's has a link it opens; a connector's
+ * (the owner may be on a phone) and the gateway's webchat's say where without
+ * one. A connector whose replies wait for approval, an App Engine run (an
+ * app's call, not a chat), a scoped run and anyone else's turn: none.
+ */
+function approvalsNoteFor(source: { substrate?: string } | undefined, audience: RouteAudience, scope: Record<string, string> | undefined, repliesHeldForApproval?: boolean): string | undefined {
+  const substrate = source?.substrate;
+  // The Console's surface keeps its own line, whoever the turn is (#272).
+  if (substrate === "openai") return APPROVALS_NOTE;
+  if (audience !== "owner" || scope) return undefined;
+  // A connector whose replies wait for approval (email by default): the owner is in Approvals already.
+  if (substrate?.startsWith("connector:")) return repliesHeldForApproval ? undefined : CONNECTOR_APPROVALS_NOTE;
+  if (substrate === "gateway-rpc" || substrate === "gateway-rest") return TERMINAL_APPROVALS_NOTE;
+  return undefined;
+}
 
 /** The `code` of a failed route whose model never answered (PiSessionModelCallFailedError). */
 const MODEL_CALL_FAILED_CODE = "model_call_failed";
@@ -604,6 +767,8 @@ async function runDelegateChild(input: {
 }): Promise<DelegateChildOutcome> {
   const { parent } = input;
   const childSessionKey = delegateChildSessionKey(parent.sessionKey, input.agentId);
+  // The task is written by the parent model: labelled like any message (the parent's floor is PR 7's).
+  const taskLabel = labelEntry(classificationPolicyFor(parent.config).policy, { text: input.task });
   appendTranscriptEntry({
     sessionKey: childSessionKey,
     agentId: input.agentId,
@@ -612,6 +777,7 @@ async function runDelegateChild(input: {
     // The asking turn's source, so persona rules read the child as they read its parent.
     source: parent.source ?? gatewayTranscriptSource({ substrate: "delegate", channel: "delegate", chatType: "internal", senderId: parent.agentId }),
     metadata: { delegatedBy: parent.agentId, parentRunId: parent.runId, ownerTurn: parent.audience === "owner", ...(parent.scope ? { scope: parent.scope } : {}) },
+    ...(taskLabel ? { classification: taskLabel } : {}),
   });
   let childRunId: string | undefined;
   const abort = (): void => {
@@ -620,7 +786,8 @@ async function runDelegateChild(input: {
   input.signal.addEventListener("abort", abort, { once: true });
   let outcome: DelegateChildOutcome;
   try {
-    const routed = await runConfiguredRoute({
+    // The child's model calls are delegate_child rows linked to the asking turn's run (#323).
+    const routed = await withUsageAttribution({ parentRunId: parent.runId }, () => runConfiguredRoute({
       sessionKey: childSessionKey,
       agentId: input.agentId,
       audience: parent.audience,
@@ -638,10 +805,15 @@ async function runDelegateChild(input: {
         childRunId = id;
         if (input.signal.aborted) runManager.abort(id);
       },
-    });
-    const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown };
+    }));
+    const body = (routed.body ?? {}) as { entry?: { text?: unknown }; delegateProposalsDropped?: unknown; classification?: { outcome?: unknown; level?: unknown } };
     const text = typeof body.entry?.text === "string" ? body.entry.text : "";
     if (!routed.routed) outcome = { ok: false, reason: "no model route is set up" };
+    // Refused by data classification: the entry is the gateway's notice, never the child's answer (§5.5).
+    else if (classificationRefused(routed.body)) {
+      const policy = classificationPolicyFor(parent.config).policy;
+      outcome = { ok: false, reason: `its model isn't cleared for ${levelName(policy.order, typeof body.classification?.level === "string" ? body.classification.level : policy.order.top)} data` };
+    }
     // A child whose model finished and wrote nothing is a failed turn since #302 (reason no_text): said plainly.
     else if (routed.status !== 200 && modelReturnedNoText(routed.body)) outcome = { ok: false, reason: "it gave no answer" };
     else if (routed.status !== 200) outcome = { ok: false, reason: parent.audience === "owner" ? `its turn failed${modelCallFailed(routed.body) ? ` (${routingFailureMessage(routed.body, "owner").slice(0, 300)})` : ""}` : "its turn failed" };
@@ -897,6 +1069,8 @@ function resolveProvider(config: MindStoneConfig | undefined): MindStoneModelPro
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       // A turn the gateway runs gets the gateway's own setting, never the terminal's (#49).
       builtinTools: config?.routing?.pi?.gatewayBuiltinTools,
       // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
@@ -1083,6 +1257,14 @@ export function piSessionRunnerOptions(
     // The workspace's .pi resources are the terminal's opt-in only (#49 review): never a gateway turn's.
     trustProjectResources: false,
   };
+  // Data classification on (#324 PR 3, §3.1): no turn loads Pi's discovered extensions (arbitrary code
+  // with network and model access) or context files (AGENTS.md and the like, unlabelled system prompt).
+  // MindStone's own extension factories still load.
+  if (classificationPolicyFor(config).enabled) {
+    options.noDiscoveredExtensions = true;
+    options.additionalExtensionPaths = [];
+    options.noContextFiles = true;
+  }
   // Sandbox mode (#218): the owner's built-ins run in the sandbox; no other turn gets any.
   const sandbox = config?.sandbox?.enabled === true ? gatewaySandboxOptions(config) : undefined;
   if (sandbox) options.builtinTools = [];
@@ -1132,6 +1314,8 @@ async function appendAutoCompactTranscriptEvent(input: {
   runner?: AgentRunner;
   model?: MindStoneModelInfo;
   signal?: AbortSignal;
+  /** The session's classification level, recorded in the handoff when classification is on (#324 PR 2). */
+  classificationLevel?: string;
 }): Promise<TranscriptEntry> {
   const metadata: Record<string, unknown> = { ...input.event };
   let text = input.event.event === "auto_compact_required"
@@ -1147,6 +1331,7 @@ async function appendAutoCompactTranscriptEvent(input: {
         entries: input.entries,
         source: input.source,
         runId: input.runId,
+        ...(input.classificationLevel ? { classificationLevel: input.classificationLevel } : {}),
       });
       const compaction = resolveRoutingMode(input.config) === "pi-session" && input.runner?.compact && input.model
         ? await input.runner.compact({
@@ -1340,7 +1525,7 @@ function openAiUsage(usage: unknown): Record<string, number> | undefined {
   return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: count(record.totalTokens) || prompt + completion };
 }
 
-async function conversationTitle(config: MindStoneConfig | undefined, agentId: string, source: string): Promise<{ title: string; usage?: unknown }> {
+async function conversationTitle(config: MindStoneConfig | undefined, agentId: string, source: string, modelId?: string): Promise<{ title: string; usage?: unknown }> {
   const mode = resolveRoutingMode(config);
   if (mode === "mock") {
     // Smoke tests: a fixed shape from the text, so a test can tell it from a routed reply.
@@ -1348,13 +1533,14 @@ async function conversationTitle(config: MindStoneConfig | undefined, agentId: s
   }
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
-  const answer = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
-    modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
+  const answer = await withUsagePurpose("title", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+    // A classification route names the cleared model (#324 PR 3); otherwise the agent's.
+    modelId: modelId ?? resolveAgentModelId({ config, agentId, requested: undefined }),
     system: TITLE_INSTRUCTION,
     user: source,
     maxTokens: TITLE_MAX_TOKENS,
     timeoutMs: TITLE_TIMEOUT_MS,
-  });
+  }));
   return { title: cleanTitle(answer.text), usage: answer.usage };
 }
 
@@ -1411,7 +1597,7 @@ export function summarySourceText(messages: unknown[], options: { includeSystem?
   return dropped > 0 ? `(the ${dropped} oldest entr${dropped === 1 ? "y was" : "ies were"} left out for length)\n\n${body}` : body;
 }
 
-async function conversationSummary(config: MindStoneConfig | undefined, agentId: string, source: string, maxTokens: number, signal?: AbortSignal): Promise<{ text: string; usage?: unknown }> {
+async function conversationSummary(config: MindStoneConfig | undefined, agentId: string, source: string, maxTokens: number, signal?: AbortSignal, modelId?: string): Promise<{ text: string; usage?: unknown }> {
   const mode = resolveRoutingMode(config);
   if (mode === "mock") {
     // Smoke tests: a fixed shape, so a test can tell it from a routed reply.
@@ -1419,14 +1605,15 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
   }
   if (mode !== "pi" && mode !== "pi-session") throw new Error("no model provider is configured");
   const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
-  const answer = await new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
-    modelId: resolveAgentModelId({ config, agentId, requested: undefined }),
+  const answer = await withUsagePurpose("summary", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+    // A classification route names the cleared model (#324 PR 3); otherwise the agent's.
+    modelId: modelId ?? resolveAgentModelId({ config, agentId, requested: undefined }),
     system: SUMMARY_INSTRUCTION,
     user: source,
     maxTokens,
     timeoutMs: SUMMARY_TIMEOUT_MS,
     signal,
-  });
+  }));
   return { text: answer.text.trim(), usage: answer.usage };
 }
 
@@ -1459,20 +1646,41 @@ function mayAddressAgent(config: MindStoneConfig | undefined, agentId: string, a
  * at a time, so a new chat can recall what an earlier one said without a
  * manual backfill. A failed update is logged and retried with the next turn,
  * since unembedded chunks are picked up then.
- * - Only while automatic recall is on: with it off, chats aren't indexed or
- *   sent to the embedder (#106 review). `mindstone memory backfill` indexes
- *   earlier chats on request.
+ * - On every install whose vector store is the sqlite index, whatever
+ *   autoRecall says (#317): with recall off, a turn is still indexed and,
+ *   with an embedder configured, embedded, so the memory search tool finds
+ *   it. With no embedder (memory skipped), its words are indexed only.
+ * - After the reply, never ahead of it: the update starts on a later tick.
+ * - Without a session key, memory files only (a memory file the gateway wrote, indexMemoryNow).
  */
 let recallIndexTail: Promise<void> = Promise.resolve();
 let recallIndexFailedAt = 0;
 
-function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey: string): void {
-  if (config?.memory?.vectorStore !== "sqlite-vec" || !isAutoRecallEnabled(config)) return;
-  const transcriptFile = transcriptPathForSession(sessionKey);
+/** Waits before retrying a turn update that found the index locked (a rebuild running), in milliseconds (1, 3 and 10 s). */
+const RECALL_INDEX_BUSY_RETRY_DELAYS_MS = [1_000, 3_000, 10_000];
+const isDatabaseBusy = (error: unknown) => /database is locked|SQLITE_BUSY/i.test(error instanceof Error ? error.message : String(error));
+
+function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey?: string): void {
+  if (config?.memory?.vectorStore !== "sqlite-vec") return;
+  const transcriptFile = sessionKey === undefined ? undefined : transcriptPathForSession(sessionKey);
   recallIndexTail = recallIndexTail
     .then(async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
       // Only the turn's own chunks here: this is what the next turn waits for (#157).
-      const indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0 });
+      // A short lock wait: the update runs on the gateway's thread (#317 review). If the index is
+      // locked (a rebuild in another process), retry a few times with a delay that doesn't hold the
+      // event loop; the next session turn, a backfill or a rebuild covers what still fails.
+      let indexed: Awaited<ReturnType<typeof indexSqliteMemoryTurn>>;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          indexed = await indexSqliteMemoryTurn({ transcriptFile, config, otherModelLimit: 0, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+          break;
+        } catch (error) {
+          const delay = RECALL_INDEX_BUSY_RETRY_DELAYS_MS[attempt];
+          if (!isDatabaseBusy(error) || delay === undefined) throw error;
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        }
+      }
       if (indexed.chunksRejected > 0) {
         console.warn(`[mindstone] the embedding model refused ${indexed.chunksRejected} memory chunks in this turn's index update; they are found by their words until embedded, and after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart one is skipped, and tried again a day later (see mindstone memory status) (#170)`);
       }
@@ -1486,6 +1694,224 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey: strin
 }
 
 /**
+ * A memory file the gateway just wrote (an approved memory write, the identity
+ * scaffold, USER.md through the admin API) is found by its words as soon as
+ * this returns (#317); its vector follows on the index queue. One entry point
+ * (core's indexSqliteMemorySources) for every writer. A file edited on disk
+ * outside the gateway is indexed by the next turn's update, and `mindstone
+ * doctor` counts what isn't (`mindstone memory rebuild` builds it all again).
+ * Never fails the write it follows: a failure is logged.
+ */
+function indexMemoryNow(config: MindStoneConfig | undefined): void {
+  if (config?.memory?.vectorStore !== "sqlite-vec") return;
+  try {
+    indexSqliteMemorySources({ config, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+  } catch (error) {
+    console.warn(`[mindstone] indexing a memory file failed; the next turn's update indexes it: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  queueRecallIndex(config);
+}
+
+/**
+ * A learned memory just undone (#317 phase 2) leaves the recall index at once, through the same
+ * entry point that indexed it. Throws: the undo is taken back when this fails.
+ */
+function unindexMemoryFiles(config: MindStoneConfig | undefined, files: string[]): void {
+  if (config?.memory?.vectorStore !== "sqlite-vec") return;
+  const result = indexSqliteMemorySources({ config, removedFiles: files, busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS });
+  // Nothing removed means the index still holds it under some other id: a failure, not an undo.
+  if (result.sourcesRemoved === 0) throw new Error("the index held no source for the undone memory");
+}
+
+/**
+ * The decision model (#317 phase 2, decision-model.ts): one gate for learning and the working note. It
+ * validates a model before its first decision (a chat, cloud or remote model is refused) and runs each
+ * Definition over Ollama's /v1/systemone.
+ */
+const decisionGate = new DecisionModelGate();
+
+/**
+ * Decision-model status for the admin read routes: the model, whether it is refused (by config or by the
+ * gate's probe), and its calibration state, which is "not calibrated" until a calibration exists.
+ */
+function decisionModelStatus(config: MindStoneConfig | undefined): Record<string, unknown> {
+  const settings = memoryLearningSettings(config);
+  const refused = settings.refused ?? decisionGate.refusal(settings.decision);
+  return {
+    ...(settings.decisionModel ? { name: settings.decisionModel } : {}),
+    calibrated: false,
+    calibration: DECISION_NOT_CALIBRATED,
+    ...(refused ? { refused: { reason: refused.reason, ...(refused.fix ? { fix: refused.fix } : {}) } } : {}),
+  };
+}
+
+/** The gate's own state for doctor, when the doctor's probe can't finish in time. */
+function decisionGateDoctorState(config: MindStoneConfig | undefined): { ok: boolean; refused?: boolean; error?: string; fix?: string; notChecked?: boolean; fromGateway?: boolean; calibrated: false } {
+  const settings = memoryLearningSettings(config);
+  const held = decisionGate.refusal(settings.decision);
+  if (held) return { ok: false, refused: true, error: held.reason, ...(held.fix ? { fix: held.fix } : {}), calibrated: false };
+  if (decisionGate.validated(settings.decision)) return { ok: true, fromGateway: true, calibrated: false };
+  return { ok: false, notChecked: true, calibrated: false };
+}
+
+/** Conversations whose working-note queue already logged passing its ceiling in this process (logged once each). */
+const workingNoteCeilingLogged = new Set<string>();
+
+/** Whether the working note's background maintainer may ask its decision model: on (implicit learning included), and the model not refused (by config or the gate). */
+function workingNoteOn(config: MindStoneConfig | undefined): boolean {
+  const settings = workingNoteSettings(config);
+  return settings.on && !decisionGate.refusal(settings.decision);
+}
+
+/**
+ * Whether the note's background maintainer is on in the config whatever the decision model's state: implicit
+ * learning on, learning and the note not turned off, and a decision model set. Recording trusted owner messages
+ * follows this; retraction also runs whenever a note file exists, so a refusal held for a while never skips one;
+ * only asking the model waits for the refusal to lift. Placement in the prompt depends on neither.
+ */
+function workingNoteConfiguredOn(config: MindStoneConfig | undefined): boolean {
+  const decisionModel = config?.routing?.backgroundDecisionModel;
+  return implicitLearningOn(config) && config?.memory?.learning?.enabled !== false && config?.memory?.workingNote?.enabled !== false && typeof decisionModel === "string" && decisionModel.trim() !== "";
+}
+
+/**
+ * Whether a conversation's note is placed in its turns' prompts: whenever one exists and the note isn't switched
+ * off (memory.workingNote.enabled false). Independent of implicit learning and the decision model, so a note
+ * written another way (the agent's own tool, PR B) works with the background maintainer off.
+ */
+function workingNotePlacementOn(config: MindStoneConfig | undefined): boolean {
+  return config?.memory?.workingNote?.enabled !== false;
+}
+
+/**
+ * Learning from the owner's turns (#317 phase 2, memory-learning.ts): after the reply, one queue for
+ * the gateway. The decision goes to the decision model (decisionGate); the writer is called by exact
+ * name; the learned file is indexed at once.
+ */
+const memoryLearning = new MemoryLearningQueue({
+  decide: decisionGate.decide,
+  call: async (input) => {
+    const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+    return new PiMindStoneProvider({ agentDir }).completeExact(input);
+  },
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  indexWritten: (config) => indexMemoryNow(config),
+  // The config as it is now: learning turned off since the turn was queued makes no call.
+  liveConfig: () => loadGatewayConfig().config,
+});
+
+/**
+ * The automatic use check (#199 part 1, opt-in; experiential-weighting.ts): after an owner's reply, one decision per
+ * memory auto-recall injected, through the decision gate. Off unless memory.experientialWeighting.enabled.
+ */
+const experientialWeighting = new ExperientialWeightingQueue({
+  decide: decisionGate.decide,
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  liveConfig: () => loadGatewayConfig().config,
+});
+
+/** How many of a memory's latest weight changes the admin read routes show. */
+const WEIGHT_CHANGES_SHOWN = 10;
+/** One answer for a memory that doesn't exist and one the asking admin may not weight, so neither says the other exists. */
+const NO_WEIGHABLE_MEMORY = "no memory you can weight has that id (it may not exist, it may not be weighable, or it may come from someone else's conversations)";
+
+/** A weight-log entry as the admin routes show it: source, changes (deltas or values), time, reason. Never text. */
+function weightChangeView(entry: { ts: string; source: string; changes: Record<string, unknown>; reason?: string }): Record<string, unknown> {
+  // No turn id: it names a turn of a conversation; the log file keeps it.
+  return { at: entry.ts, source: entry.source, changes: entry.changes, ...(entry.reason ? { reason: entry.reason } : {}) };
+}
+
+/**
+ * Records each memory auto-recall injected into a completed turn, its rank, similarity and score (#188 follow-up), on a
+ * later tick, so the turn never waits on it, and swallowing any failure (an unreadable sidecar, a full disk): the record
+ * is a convenience, the turn is not. Only the owner's own turn records (no non-owner, tenant or scoped run, no delegated
+ * child), and only memories its trusted caller may weight (recordLastRecalled). Only auto-recall calls this; the
+ * agent's memory search never does.
+ */
+function scheduleLastRecalled(
+  hits: ReadonlyArray<{ id: string; sourceId?: string; kind: string; score: number; metadata?: Record<string, unknown> }>,
+  turn: { config?: MindStoneConfig; callerKey: string; audience: RouteAudience; scoped: boolean; delegateChild: boolean },
+): void {
+  if (turn.audience !== "owner" || turn.scoped || turn.delegateChild) return;
+  // Every chunk goes on: recordLastRecalled keeps one per memory, the best rank.
+  const recalled = hits.map((hit) => ({ memoryId: hit.sourceId || hit.id, kind: hit.kind, rank: hit.metadata?.scriRank, similarity: hit.metadata?.providerScore, score: hit.score }));
+  setImmediate(() => {
+    try {
+      recordLastRecalled(recalled, { callerKey: turn.callerKey, config: turn.config });
+    } catch (error) {
+      console.warn(`[mindstone] the memories' last recall was not recorded: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+}
+
+/** The id of the turn's newest user entry (the owner's current message), if any. */
+function currentTurnOwnerEntryId(entries: readonly TranscriptEntry[]): string | undefined {
+  const id = [...entries].reverse().find((entry) => entry.role === "user")?.id;
+  return typeof id === "string" && id ? id : undefined;
+}
+
+/**
+ * How an injected memory ranked (#188, read-only, on the memory_recall_injected event): its raw similarity, the
+ * authority factor (final score over similarity, as the recall-usage log has it), its recency boost and half-life, the
+ * counts the ranker read, and its final SCRI rank among the turn's candidates.
+ */
+function recallHitRankingFields(hit: { score: number; metadata?: Record<string, unknown> }): Record<string, unknown> {
+  const meta = hit.metadata ?? {};
+  const similarity = typeof meta.providerScore === "number" ? meta.providerScore : undefined;
+  const scri = meta.scri as { recencyBoost?: number; usageBoost?: number; preventedBoost?: number } | undefined;
+  const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? Number(value) : undefined);
+  return {
+    ranking: {
+      ...(similarity !== undefined ? { similarity } : {}),
+      authorityFactor: similarity !== undefined && similarity > 0 ? hit.score / similarity : null,
+      ...(typeof scri?.recencyBoost === "number" ? { recencyFactor: scri.recencyBoost } : {}),
+      ...(typeof meta.scriRank === "number" ? { rank: meta.scriRank } : {}),
+      hits: num(meta.hits) ?? 0,
+      prevented: num(meta.prevented) ?? 0,
+      ...(typeof meta.last_applied === "string" && meta.last_applied !== "null" ? { lastApplied: meta.last_applied } : {}),
+      ...(num(meta.half_life_days) !== undefined ? { halfLifeDays: num(meta.half_life_days) } : {}),
+    },
+  };
+}
+
+/**
+ * The working note (#317 phase 2, PR 2; working-note.ts): one maintainer for the gateway, a sibling of
+ * the learning queue with the same timeouts and backoff, called by exact name.
+ */
+const workingNoteMaintainer = new WorkingNoteMaintainer({
+  decide: decisionGate.decide,
+  call: async (input) => {
+    const agentDir = input.config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+    return new PiMindStoneProvider({ agentDir }).completeExact(input);
+  },
+  appendEvent: (input) => {
+    appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: input.text, runId: input.runId, source: input.source, metadata: input.metadata });
+  },
+  readEntries: (sessionKey) => readTranscriptEntries(sessionKey),
+  // The config as it is now: a note or learning turned off since the turn queued its update makes no call.
+  liveConfig: () => loadGatewayConfig().config,
+});
+
+/**
+ * The conversation's working note as placed in the prompt, on the owner's own unscoped pi-session turn
+ * with the note on. Fails open: a note that can't be read is left out and logged, never the turn.
+ */
+function workingNotePromptFor(config: MindStoneConfig | undefined, sessionKey: string, eligible: boolean): { promptText: string } | undefined {
+  if (!eligible || !workingNotePlacementOn(config)) return undefined;
+  try {
+    const text = renderWorkingNote(readWorkingNote(sessionKey));
+    return text ? { promptText: text } : undefined;
+  } catch (error) {
+    console.warn(`[mindstone] the working note was left out of this turn: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+/**
  * After a switch of embedding model, a turn's index update is followed by a
  * run that embeds up to MEMORY_REEMBED_PER_TURN of another model's chunks
  * again, off the update the next turn waits for (#157): a few a request, and
@@ -1494,8 +1920,8 @@ function queueRecallIndex(config: MindStoneConfig | undefined, sessionKey: strin
  * that ends while one runs starts none); on a gateway that is always
  * answering, a run waits for a gap. Before each request (after any wait for
  * turns) the config is read again, and the run stops if the embedder (its
- * model, address or key), the vector store or automatic recall changed
- * meanwhile, and chunks removed or rewritten meanwhile aren't sent (#157 review). A failed run is logged and left for
+ * model, address or key) or the vector store changed meanwhile (automatic
+ * recall no longer counts: memory is embedded with it off too, #317), and chunks removed or rewritten meanwhile aren't sent (#157 review). A failed run is logged and left for
  * a minute (the chunks keep word match meanwhile).
  */
 let memoryReembedRunning = false;
@@ -1503,10 +1929,14 @@ let memoryReembedFailedAt = 0;
 
 class MemoryReembedStopped extends Error {}
 
+/** The usage attribution of background work no turn owns (#323). */
+const SYSTEM_USAGE: UsageAttribution = { userId: "system", audience: "system" };
+
 function queueMemoryReembed(config: MindStoneConfig | undefined): void {
   if (memoryReembedRunning || (memoryReembedFailedAt && Date.now() - memoryReembedFailedAt < 60_000)) return;
   memoryReembedRunning = true;
-  void (async () => {
+  // Background work for no one turn: counted as the system's, never the turn that started it (#323).
+  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     const provider = createMemoryEmbeddingProvider(config);
     if (!provider) return;
     // The embedder as resolved, address and key included: a registered endpoint
@@ -1515,12 +1945,12 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
     const result = await reembedSqliteMemoryOtherModel({
       config,
       provider,
+      busyTimeoutMs: MEMORY_GATEWAY_BUSY_TIMEOUT_MS,
       beforeBatch: async () => {
         await waitWhileTurnsRun(() => turnsInFlight.values());
         const current = loadGatewayConfig().config;
         if (
           current?.memory?.vectorStore !== "sqlite-vec"
-          || !isAutoRecallEnabled(current)
           || JSON.stringify(resolveMemoryEmbeddingProviderConfig(current) ?? null) !== embedderAtStart
         ) {
           throw new MemoryReembedStopped();
@@ -1531,7 +1961,7 @@ function queueMemoryReembed(config: MindStoneConfig | undefined): void {
       console.warn(`[mindstone] the embedding model refused ${result.chunksRejected} memory chunks while embedding them again; after ${MEMORY_EMBED_SKIP_AFTER} refusals at least 10 minutes apart a chunk is skipped, and tried again a day later (see mindstone memory status) (#170)`);
     }
     memoryReembedFailedAt = 0;
-  })()
+  })(), { replace: true })
     .catch((error: unknown) => {
       // A run the config overtook isn't a failure: the next turn starts one for the new config.
       if (error instanceof MemoryReembedStopped) return;
@@ -1585,7 +2015,8 @@ function noteKbReembedReset(): void {
 function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
   if (kbReembedRunning) return;
   kbReembedRunning = true;
-  void (async () => {
+  // Background work for no one turn: counted as the system's, never the turn that started it (#323).
+  void withUsageAttribution(SYSTEM_USAGE, () => (async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (config?.knowledgebases?.recall?.enabled === false || !isAutoRecallEnabled(config)) return;
     const embedder = createMemoryEmbeddingProvider(config, process.env, { timeoutMs: KB_EMBED_LIMITS.requestTimeoutMs });
@@ -1637,7 +2068,7 @@ function queueKnowledgebaseReembed(config: MindStoneConfig | undefined): void {
     } else if (result.deferred === 0 && kbReembedResets === resetsAtStart) {
       kbReembedClean = { spec, at: Date.now() };
     }
-  })()
+  })(), { replace: true })
     .catch((error: unknown) => {
       console.warn(`[mindstone] knowledge base re-embed failed: ${error instanceof Error ? error.message : String(error)}`);
     })
@@ -1719,6 +2150,34 @@ function forwardedUser(req: IncomingMessage): { userId?: string; userRole?: stri
  *   owner sessions, and without a conversation id gets its own session
  *   rather than the owner's main one.
  */
+/**
+ * Marks a turn the Console sent for its logged-in admin (#342 PR B): the forwarded user id and the admin role
+ * headers. A symbol value: a request's JSON metadata can't hold one, so no caller can mark its own turn, and
+ * metadata written as JSON leaves it out. Only such a turn is offered the agent's save tools.
+ */
+const CONSOLE_OWNER_METADATA_KEY = "mindstoneConsoleOwner";
+const CONSOLE_OWNER_TOKEN = Symbol("mindstone-console-owner");
+
+function isConsoleOwnerTurn(metadata: Record<string, unknown> | undefined): boolean {
+  return metadata?.[CONSOLE_OWNER_METADATA_KEY] === CONSOLE_OWNER_TOKEN;
+}
+
+/**
+ * The Console admin's forwarded user id on such a turn (#188), held in an instance of a class only this module makes,
+ * so a request's JSON metadata can't name it. Experiential weighting reads who the turn is for from it, never from the
+ * session key (a caller can choose metadata.sessionKey).
+ */
+const CONSOLE_OWNER_USER_METADATA_KEY = "mindstoneConsoleOwnerUser";
+class ConsoleOwnerUser {
+  constructor(readonly userId: string) {}
+}
+
+/** Who a turn is for, for experiential weighting: the Console admin it was sent for, else the install owner. */
+function weightingCallerKeyOfTurn(metadata: Record<string, unknown> | undefined): string {
+  const user = metadata?.[CONSOLE_OWNER_USER_METADATA_KEY];
+  return weightingCallerKey(isConsoleOwnerTurn(metadata) && user instanceof ConsoleOwnerUser ? user.userId : undefined);
+}
+
 function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>, config: MindStoneConfig | undefined, channel: string):
   | { error: string }
   | {
@@ -1734,11 +2193,17 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
   const forwarded = forwardedUser(req);
   const roleHeaderSent = req.headers["x-mindstone-user-role"] !== undefined;
   const audience: RouteAudience = requestAudience(req);
-  const requestMetadata = requestBodyMetadata(input.metadata) ?? {};
+  const requestMetadata = withoutClientClassification(requestBodyMetadata(input.metadata), classificationPolicyFor(config).enabled) ?? {};
   const metadata0 = audience === "owner"
     ? requestMetadata
     : Object.fromEntries(Object.entries(requestMetadata).filter(([key]) => key !== "sessionKey" && key !== "agentId"));
-  const metadata: Record<string, unknown> = { ...metadata0, ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}), ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}) };
+  const metadata: Record<string, unknown> = {
+    ...Object.fromEntries(Object.entries(metadata0).filter(([key]) => key !== CONSOLE_OWNER_METADATA_KEY && key !== CONSOLE_OWNER_USER_METADATA_KEY)),
+    ...(forwarded.userRole ? { userRole: forwarded.userRole } : {}),
+    ...(forwarded.conversationId ? { conversationId: forwarded.conversationId } : {}),
+    // The Console's logged-in admin (#342 PR B): both headers, never the body.
+    ...(audience === "owner" && forwarded.userId && forwarded.userRole?.toLowerCase() === "admin" ? { [CONSOLE_OWNER_METADATA_KEY]: CONSOLE_OWNER_TOKEN, [CONSOLE_OWNER_USER_METADATA_KEY]: new ConsoleOwnerUser(forwarded.userId) } : {}),
+  };
   const model = typeof input.model === "string" ? input.model : "mindstone/default";
   const agentId = agentIdFromModel(config, model, metadata.agentId, audience);
   if (audience !== "owner" && !forwarded.userId) return { error: "a Console user's turn needs x-mindstone-user-id" };
@@ -1760,6 +2225,20 @@ function consoleTurnCaller(req: IncomingMessage, input: Record<string, unknown>,
     senderId,
   });
   return { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey };
+}
+
+/**
+ * The conversation a turn with no conversation id is counted under (#323): the owner's session key, or for
+ * anyone else a hash of it, since a non-admin's report never shows a session key.
+ */
+function usageConversationOfSession(sessionKey: string, audience: RouteAudience): string {
+  return audience === "owner" ? sessionKey : `session:${createHash("sha256").update(sessionKey).digest("hex").slice(0, 24)}`;
+}
+
+/** Who a Console-facing request's model calls count against (#323): the forwarded user, else the owner. */
+function consoleUsageAttribution(caller: { forwarded: ReturnType<typeof forwardedUser>; audience: RouteAudience; agentId: string }): UsageAttribution {
+  // Never the body's `user`: a caller could name any Console user, whose report would then show these calls.
+  return { userId: caller.forwarded.userId ?? "owner", audience: caller.audience, agentId: caller.agentId };
 }
 
 /**
@@ -1883,10 +2362,8 @@ function transcriptTextFromOpenAiContent(content: unknown): string | undefined {
  * filename stays within filesystem limits.
  */
 export function consoleConversationSessionKey(userId: string, conversationId: string): string {
-  const part = (value: string) => {
-    const encoded = encodeURIComponent(value);
-    return encoded.length > 64 ? `h-${createHash("sha256").update(value).digest("hex").slice(0, 32)}` : encoded;
-  };
+  // Core's consoleSessionKeyPart (#188): the owner rule of experiential weighting reads the user part back the same way.
+  const part = consoleSessionKeyPart;
   // A long non-owner id is hashed after its prefix, so the key still says
   // whose it is (the recall index reads it, #106 review).
   const user = userId.startsWith("non-owner:") && encodeURIComponent(userId).length > 64
@@ -1895,9 +2372,9 @@ export function consoleConversationSessionKey(userId: string, conversationId: st
   return ["agent", "console", "console", user, part(conversationId)].join(":");
 }
 
-/** The session a handoff was written from (its "- Session: …" line), if any. */
+/** The session a handoff was written from (its "- Session: …" line), if any (core's, #324 PR 2: CLI chat checks it too). */
 export function handoffSessionKey(text: string): string | undefined {
-  return /^- Session: (.+)$/m.exec(text)?.[1]?.trim();
+  return coreHandoffSessionKey(text);
 }
 
 /**
@@ -2149,6 +2626,8 @@ function pendingIdentityFormation(config: MindStoneConfig | undefined, configPat
   // Read the file where the scaffold writer puts it (the default path when
   // identityPath is unset), not through the identity loader, which needs both
   // files configured.
+  // The default file is built from the agent's id: only one folder name is read that way (GHSA-95v5-rhf2-g45c).
+  if (!config.agents[agentId]?.identityPath && !isConfigId(agentId)) return undefined;
   const identityPath = config.agents[agentId]?.identityPath ?? `agents/${agentId}/IDENTITY.md`;
   const resolvedIdentity = isAbsolute(identityPath) ? identityPath : resolvePath(dirname(configPath ?? join(runtimePathsFromEnv().dataDir, "config.json")), identityPath);
   let identity: string | undefined;
@@ -2186,6 +2665,104 @@ function releaseIdentityFormation(agentId: string): void {
 }
 
 /**
+ * A turn data classification refused at preflight (#324 PR 2, §3.2, §4.3): no model is asked and
+ * nothing reaches the Pi session. The gateway writes the reply itself: a transcript event (never an
+ * assistant entry, so no model reads its own refusal), returned as the turn's entry so every surface
+ * shows its text; and one leak-monitoring event.
+ */
+function refuseClassifiedTurn(params: {
+  input: { sessionKey: string; agentId: string; scope?: Record<string, string>; rotationBase?: string };
+  classified: TurnClassification;
+  outcome: Extract<PreflightOutcome, { outcome: "refuse" }>;
+  entries: TranscriptEntry[];
+  source: TranscriptEntry["source"];
+  provider: string;
+  surface: string;
+  runId?: string;
+}): { routed: true; status: number; body: unknown } {
+  const { input, classified, outcome } = params;
+  recordTurnClassification({ classified, entries: params.entries, sessionKey: input.sessionKey, ...(params.runId ? { runId: params.runId } : {}), surface: params.surface, ...(params.source?.senderId ? { senderId: params.source.senderId } : {}), ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+  recordClassifiedContent(classified, params.entries, params.source);
+  const field = classificationResponseField(outcome);
+  const entry = appendTranscriptEntry({
+    sessionKey: input.sessionKey,
+    agentId: input.agentId,
+    role: "event",
+    text: classificationNoticeText(classified.loaded.policy, outcome, noticeSurfaceOf(params.source?.substrate)),
+    source: params.source,
+    ...(params.runId ? { runId: params.runId } : {}),
+    metadata: { event: "classification_decision", ...field, why: outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
+    classification: { level: outcome.level, by: "inherited", ...(outcome.reasons.length ? { reasons: [...outcome.reasons] } : {}) },
+  });
+  return {
+    routed: true,
+    status: 200,
+    body: { ok: true, ...(params.runId ? { runId: params.runId } : {}), provider: params.provider, model: outcome.requestedModel, classification: field, entry },
+  };
+}
+
+/**
+ * Remembers the levels of a classified turn's labelled text by hash, for its user (#324 PR 3, M6/M7):
+ * a title or summary request that resends these messages under another session key is judged at the
+ * level they were stored at. Never fails the turn.
+ */
+function recordClassifiedContent(classified: TurnClassification, entries: readonly TranscriptEntry[], source: TranscriptEntry["source"], extra: readonly { text: string; level: string }[] = []): void {
+  try {
+    const policy = classified.loaded.policy;
+    const items = [
+      ...entries.filter((entry) => entry.role !== "event" && entry.classification && typeof entry.text === "string" && entry.text.trim()).map((entry) => ({ hash: conversationTextHash(entry.text!), level: entry.classification!.level })),
+      ...extra.filter((item) => item.text.trim()).map((item) => ({ hash: conversationTextHash(item.text), level: item.level })),
+    ];
+    recordContentLevels(policy, source?.senderId ?? "owner", items);
+  } catch (error) {
+    console.warn(`[mindstone] the classified content index could not be updated: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** A title or summary classification routed or refused (#324 PR 3, M6/M7): one leak-monitoring event. */
+function recordBriefRefusal(classified: { outcome: PreflightOutcome }, sessionKey: string, purpose: "title" | "summary", audience: RouteAudience, userKey: string): void {
+  const outcome = classified.outcome;
+  if (outcome.outcome === "allow") return;
+  try {
+    appendClassificationEvent({
+      flow: "model_call",
+      outcome: outcome.outcome,
+      level: outcome.level,
+      reasons: [...outcome.reasons],
+      labelSources: ["inherited"],
+      destination: { kind: "model", id: outcome.outcome === "refuse" ? outcome.requestedModel : outcome.model },
+      ...(outcome.outcome === "route" ? { requestedModel: outcome.requestedModel } : {}),
+      purpose,
+      actor: { audience, agentId: "default", surface: "openai", senderId: userKey },
+      conversation: conversationHmac(sessionKey),
+      ruleId: outcome.ruleId,
+    });
+  } catch (error) {
+    console.warn(`[mindstone] a classification event could not be written: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** The ticket a preflight outcome carries (none for a refusal). */
+function ticketOfOutcome(outcome: PreflightOutcome): PolicyTicket | undefined {
+  return outcome.outcome === "refuse" ? undefined : outcome.ticket;
+}
+
+/**
+ * A data-classification problem as the admin API shows it (#324): core quotes the offending value
+ * ("…, got <value>"), which may be one the config masks (a misplaced secret), so that part is left out,
+ * and anything else that reads like a credential is masked.
+ */
+function classificationIssueText(issue: string): string {
+  return maskInlineSecrets(issue.replace(/([,;] got )[\s\S]*?(?=\. Fix: |$)/, "$1a value that isn't shown"));
+}
+
+/** True for a route result that data classification refused (the entry is the gateway's notice, not a reply). */
+function classificationRefused(body: unknown): boolean {
+  const field = (body as { classification?: { outcome?: unknown } } | undefined)?.classification;
+  return field?.outcome === "refuse";
+}
+
+/**
  * When each turn being answered now started: a background KB re-embed waits
  * while any runs (#156 review), unless it has run so long it may never end (#158).
  */
@@ -2195,7 +2772,18 @@ async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUnc
   const turn = Symbol("turn");
   turnsInFlight.set(turn, Date.now());
   try {
-    return await runConfiguredRouteUncounted(input);
+    // The usage ledger (#323): every model call this turn makes, however deep (a tool round, a
+    // recall embedding, a delegated child), is counted against this turn. A delegated child keeps
+    // its parent's user and conversation, and runDelegateChild has set the parent run it links to.
+    // A top-level turn takes only the caller's user and conversation from where it was asked, so no
+    // other turn's run is ever inherited. The run id and persona are filled in once known.
+    const inherited = currentUsageAttribution();
+    const child = isDelegateChildRun(input.metadata);
+    const conversationId = typeof input.metadata?.conversationId === "string" ? input.metadata.conversationId : undefined;
+    const attribution: UsageAttribution = child
+      ? { userId: inherited.userId, audience: input.audience, conversationId: inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), parentRunId: inherited.parentRunId, agentId: input.agentId, sessionKey: input.sessionKey }
+      : { userId: inherited.userId, audience: input.audience, conversationId: conversationId ?? inherited.conversationId ?? usageConversationOfSession(input.sessionKey, input.audience), agentId: input.agentId, sessionKey: input.sessionKey };
+    return await withUsageAttribution(attribution, () => runConfiguredRouteUncounted(input), { replace: true });
   } finally {
     turnsInFlight.delete(turn);
   }
@@ -2204,6 +2792,13 @@ async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUnc
 async function runConfiguredRouteUncounted(input: {
   sessionKey: string;
   agentId: string;
+  /**
+   * The reply is held for the owner's approval before it is sent (a connector
+   * whose send policy is approval_required, #21): no line saying where a
+   * proposal waits (#298). The owner decides in Approvals anyway, and a reply
+   * that was only a proposal block stays empty, so no send card is made of it.
+   */
+  repliesHeldForApproval?: boolean;
   /**
    * Who the turn answers (#61, #70). "owner": the owner's own surfaces
    * (webchat, REST, OpenAI endpoints, agent-only App Engine runs), verified
@@ -2246,6 +2841,13 @@ async function runConfiguredRouteUncounted(input: {
    * as they are. Set only by the gateway, for a child.
    */
   componentBounds?: MindStoneTurnComponents;
+  /**
+   * A connector conversation's session key before a classification level reset rotated it (#324 PR 2):
+   * recorded with the conversation's level, so a reset knows which conversation to move.
+   */
+  rotationBase?: string;
+  /** Told the turn's classification level and the model it runs on, once preflight allows it (#324 PR 2): a stopped reply's label. */
+  onClassified?: (decided: { level: string; reasons: readonly string[]; model: string; requestedModel: string }) => void;
 }): Promise<{
   routed: boolean;
   status: number;
@@ -2254,7 +2856,7 @@ async function runConfiguredRouteUncounted(input: {
   const provider = resolveProvider(input.config);
   if (!provider) return { routed: false, status: 501, body: undefined };
 
-  const model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
+  let model = resolveRouteModel(input.config, input.agentId, input.metadata, input.audience);
   const entries = readTranscriptEntries(input.sessionKey);
   const currentHandoff = readCurrentHandoff();
   // The handoff is the verbatim tail of an owner session: never replayed into
@@ -2274,12 +2876,86 @@ async function runConfiguredRouteUncounted(input: {
       }
     : undefined;
   const source = [...entries].reverse().find((entry) => entry.source)?.source;
+
+  // Data classification preflight (#324 PR 2, §3.2): the turn's required content against the model it
+  // would run on, before anything is asked. Off (no `classification` block, or `enabled: false`), this
+  // is skipped and the turn runs exactly as before.
+  const classification = classificationPolicyFor(input.config);
+  const delegateChildTurn = isDelegateChildRun(input.metadata);
+  // Set when the session settles this turn's rewind (an edit or a regenerate that stood). A rewind the
+  // session undoes (an empty or failed reply) never calls onRewound, so nothing taken back is retracted (#355).
+  // If the undo itself fails, the session stays on the new branch but onRewound is still not called: the note
+  // keeps those items (a kept item, never a wrongful retraction).
+  let rewindSettled = false;
+  // The working note's retraction for this turn's settled rewind, set once the turn knows its owner context. A
+  // stopped turn that showed text keeps its rewind (the session settles it) but ends by throwing, so the catch
+  // runs this too (#359); a rewind the session undoes never settles, so nothing is retracted.
+  let retractWorkingNoteForSettledRewind: (() => boolean) | undefined;
+  const askedRewind = input.metadata?.[PI_SESSION_REWIND_METADATA_KEY];
+  const rewindRequest: unknown =
+    typeof askedRewind === "object" && askedRewind !== null
+      ? {
+          ...(askedRewind as PiSessionRewindRequest),
+          onRewound: (droppedUserTurns: number) => {
+            rewindSettled = true;
+            (askedRewind as PiSessionRewindRequest).onRewound?.(droppedUserTurns);
+          },
+        }
+      : askedRewind;
+  const classificationSurface = source?.substrate ?? "gateway";
+  // What this turn's raise is marked with: a rewind that settles in this turn keeps it.
+  const raiseToken = randomUUID();
+  // The user message Pi takes as the prompt (the newest with text): the raise a later rewind can take back.
+  const latestUserEntry = [...entries].reverse().find((entry) => entry.role === "user" && Boolean(entry.text?.trim()));
+  // One turn at a time per conversation decides and records its level, so a concurrent turn never
+  // reads a level that is about to rise. A level that can't be recorded throws: nothing is sent.
+  // Off, none of this runs.
+  const classified: TurnClassification | undefined = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
+    const decided = await classifyTurn({
+      loaded: classification,
+      sessionKey: input.sessionKey,
+      history: resolveRoutingMode(input.config) === "pi-session" ? "session" : "transcript",
+      entries,
+      handoffText: handoffReplay?.text,
+      connectorContext: input.connectorContext,
+      model: model.id,
+      actor: { audience: input.audience, ...(currentUsageAttribution().userId ? { userId: currentUsageAttribution().userId } : {}), agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: delegateChildTurn },
+      purpose: "chat_reply",
+      fits: (candidate) => routeTargetFits({ config: input.config, model: candidate, entries, reservedTokens: resolveReservedPromptTokens(input.metadata, input.audience) }),
+      rewind: resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined,
+    });
+    // Recorded before the model is asked: a turn that fails part-way may already be in the session.
+    if (decided && decided.outcome.outcome !== "refuse") {
+      recordTurnClassification({
+        classified: decided,
+        entries,
+        sessionKey: input.sessionKey,
+        ...(latestUserEntry?.text ? { userTextHash: piSessionUserTextHash(latestUserEntry.text) } : {}),
+        raiseToken,
+        surface: classificationSurface,
+        ...(source?.senderId ? { senderId: source.senderId } : {}),
+        ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}),
+      });
+    }
+    return decided;
+  });
+  if (classified?.outcome.outcome === "refuse") {
+    return refuseClassifiedTurn({ input, classified, outcome: classified.outcome, entries, source, provider: provider.id, surface: classificationSurface });
+  }
+  // A route runs this turn on the cleared model; the agent's model setting is left as it is (§3.2).
+  const requestedModelId = model.id;
+  if (classified?.outcome.outcome === "route") model = { ...model, id: classified.outcome.model };
+  const routeNotice = classified ? classificationNoticeText(classification.policy, classified.outcome, noticeSurfaceOf(source?.substrate)) : undefined;
+  if (classified) input.onClassified?.({ level: classified.ledger.level, reasons: classified.ledger.reasons, model: model.id, requestedModel: requestedModelId });
+
   const run = runManager.start({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     metadata: { provider: provider.id, model: model.id },
   });
   input.onRunStarted?.(run.id);
+  // The turn's run, and who asked when the caller didn't say (a connector's sender, from the turn's source).
+  updateUsageAttribution({ runId: run.id, ...(currentUsageAttribution().userId ? {} : { userId: usageUserFromSource(source) }) });
 
   const workflowOutcome = runMindStoneWorkflow({
     config: input.config,
@@ -2303,7 +2979,85 @@ async function runConfiguredRouteUncounted(input: {
     });
   }
 
+  // This turn's user message (the newest user entry): the plan's snapshots name it, and a rewind takes them back with it.
+  const turnUserEntry = [...entries].reverse().find((entry) => entry.role === "user");
+  const turnUserEntryId = typeof turnUserEntry?.id === "string" && turnUserEntry.id ? turnUserEntry.id : undefined;
+  // The user messages an edit or a regenerate in this turn takes back (#342 item 3): the plan in the prompt leaves
+  // out what their turns wrote, and when the rewind settles (onRewound, below) those versions go.
+  const todoTakenBack = resolveRoutingMode(input.config) === "pi-session" && rewindRequest !== undefined && turnUserEntry ? workingNoteRewindChange(entries, turnUserEntry, rewindRequest, { ownerWordsOnly: false }).retracted : [];
+  // The scope every model call of this turn runs in (#324 PR 3, §3.1): the ticket preflight minted and
+  // the turn's level, read again on each call (a concurrent turn may raise the conversation). The guarded
+  // Pi runtime checks each call's actual model against it; it closes when the turn ends, so a call made
+  // after that (a cache-warming timer) has no ticket.
+  const callScope: ClassificationCallScope | undefined = classified
+    ? {
+        loaded: classification,
+        ...(ticketOfOutcome(classified.outcome) ? { ticket: ticketOfOutcome(classified.outcome) } : {}),
+        level: () => {
+          // A turn cleared only by its rewind runs once the session has moved (or not at all): the
+          // taken-back messages' raises, not yet dropped (that happens as the rewind settles), don't count.
+          const takenBack = classified.rewindRequired ? rewindHashes(rewindRequest) : undefined;
+          const now = classified.history === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey), takenBack) : undefined;
+          return maxLevel(classification.policy.order, [classified.ledger.level, ...(now ? [now.level] : [])], classification.policy.defaultLevel);
+        },
+        reasons: classified.ledger.reasons,
+        purpose: "chat_reply",
+        sessionKey: input.sessionKey,
+      }
+    : undefined;
+  const inCallScope = <T,>(fn: () => T): T => (callScope ? withClassificationScope(callScope, fn) : fn());
+  // The rewind this turn carries, with classification's part added (§3.3): a rewind that settles drops
+  // the taken-back messages' raises; one the decision needed and didn't get stops the turn unsent.
+  let turnMetadata = rewindRequest !== askedRewind ? { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: rewindRequest } : input.metadata;
   try {
+    if (classified) {
+      const hashes = resolveRoutingMode(input.config) === "pi-session" ? rewindHashes(rewindRequest) : undefined;
+      if (hashes && typeof rewindRequest === "object" && rewindRequest !== null) {
+        const asked = rewindRequest as PiSessionRewindRequest;
+        const wrapped: PiSessionRewindRequest = {
+          ...asked,
+          ...(classified.rewindRequired ? { mustRewind: true } : {}),
+          onRewound: (droppedUserTurns) => {
+            try {
+              lowerConversationLevelForRewind({ sessionKey: input.sessionKey, takenBack: hashes.takenBack, kept: hashes.kept, runId: raiseToken });
+            } catch (error) {
+              // Not lowered: the conversation stays at the higher level, which is safe.
+              console.warn(`[mindstone] the conversation's classification level was not lowered after a rewind: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            asked.onRewound?.(droppedUserTurns);
+          },
+        };
+        turnMetadata = { ...input.metadata, [PI_SESSION_REWIND_METADATA_KEY]: wrapped };
+      }
+      // The last check, made by the Pi provider with the model it actually resolved, just before it sends.
+      turnMetadata = { ...turnMetadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey, ...(hashes ? { rewind: hashes } : {}) }) };
+      // A route is said before the reply starts, beside it, as a tool line is (§4.3).
+      if (classified.outcome.outcome === "route" && routeNotice && !delegateChildTurn) input.onReplyStream?.({ type: "status", text: routeNotice });
+    }
+    // The plan's part of the rewind (#342 item 3): only a rewind that settles (onRewound, which fires when the
+    // session keeps it, not when it is undone after an empty or failed reply) takes the plan back.
+    if (todoTakenBack.length > 0) {
+      const current = turnMetadata?.[PI_SESSION_REWIND_METADATA_KEY];
+      if (current && typeof current === "object") {
+        const asked = current as PiSessionRewindRequest;
+        const takenBack = todoTakenBack;
+        turnMetadata = {
+          ...turnMetadata,
+          [PI_SESSION_REWIND_METADATA_KEY]: {
+            ...asked,
+            onRewound: (droppedUserTurns: number) => {
+              try {
+                const removed = revertTodoForRewind({ sessionKey: input.sessionKey, takenBack, runId: run.id });
+                if (removed > 0) appendTranscriptEntry({ sessionKey: input.sessionKey, agentId: input.agentId, role: "event", text: `Plan: ${removed} earlier version(s) taken back with the messages.`, runId: run.id, source, metadata: { event: "todo_update", outcome: "rewound", removed } });
+              } catch (error) {
+                console.warn(`[mindstone] the plan was not taken back after a rewind: ${error instanceof Error ? error.message : String(error)}`);
+              }
+              asked.onRewound?.(droppedUserTurns);
+            },
+          } satisfies PiSessionRewindRequest,
+        };
+      }
+    }
     // A turn indexed a moment ago is findable now: recall waits (briefly) for
     // the index updates already queued (#106).
     if ((input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config)) {
@@ -2336,6 +3090,7 @@ async function runConfiguredRouteUncounted(input: {
           sourceChannel: source?.channel,
           sourceSubstrate: source?.substrate,
         });
+    if (!personaResult.error && personaResult.resolution?.personaId) updateUsageAttribution({ personaId: personaResult.resolution.personaId });
     // The answering persona's skills and knowledge bases (#125).
     // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
     // step from the task's words, so nothing is worked out again for it.
@@ -2365,7 +3120,141 @@ async function runConfiguredRouteUncounted(input: {
           }),
         })
       : undefined;
-    const { route, streamEvents } = await runGatewayRunner({
+    // The memory tools (#120): an owner's own unscoped turn only (memory-tools.ts). A delegated child
+    // runs with its parent's audience and scope, so a non-owner's or tenant's child gets none either.
+    // The owner's own unscoped pi-session turn (#317 phase 2): it may be learned from, and it carries the working note.
+    const ownerLearningTurn = memoryLearningEligible({ mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild });
+    // The working note's retraction for a settled rewind (#201, #359), shared by the reply path and the catch: the
+    // taken-back owner messages leave the note's queue and an item made only from them closes. Returns whether a
+    // regenerate's citations moved to this turn's entry.
+    let workingNoteRetractionRan = false;
+    retractWorkingNoteForSettledRewind = ownerLearningTurn
+      ? () => {
+          // Once a turn: a failure after the reply path already retracted must not retract again.
+          if (!rewindSettled || workingNoteRetractionRan) return false;
+          workingNoteRetractionRan = true;
+          // The note is touched only when it is on in the config or already has a file (as on the reply path).
+          if (!workingNoteConfiguredOn(input.config) && !existsSync(workingNoteFile(input.sessionKey))) return false;
+          const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
+          if (!userEntry) return false;
+          const ownerWordsOnly = learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry);
+          const change = workingNoteRewindChange(entries, userEntry, input.metadata?.[PI_SESSION_REWIND_METADATA_KEY], { retracted: readWorkingNote(input.sessionKey).retracted, ownerWordsOnly });
+          const droppedIds = change.retracted;
+          if (!droppedIds.length && !change.moved) return false;
+          const retracted = retractWorkingNoteSources(input.sessionKey, change);
+          if (retracted.removedPending || retracted.closed.length || retracted.movedSources || droppedIds.length || change.moved) {
+            appendTranscriptEntry({
+              sessionKey: input.sessionKey,
+              agentId: input.agentId,
+              role: "event",
+              text: `Working note: ${retracted.closed.length} item(s) closed and ${retracted.removedPending} waiting message(s) removed after messages were taken back.`,
+              runId: run.id,
+              source,
+              metadata: { event: "working_note_update", outcome: "retracted", calibration: DECISION_NOT_CALIBRATED, ops: { closed: retracted.closed, removedPending: retracted.removedPending, movedSources: retracted.movedSources }, takenBackEntryIds: droppedIds, ...(change.moved ? { movedFrom: change.moved.from, movedTo: change.moved.to } : {}), ...(change.legacyPath ? { legacyPath: true } : {}), itemIds: retracted.state.items.map((item) => item.id) },
+            });
+          }
+          // Not queued again only when the old copy was waiting (its place is taken) or already read into an item.
+          return retracted.movedSources > 0;
+        }
+      : undefined;
+    // Skills on demand (#342 item 5): one decision for the skills block's form and the skill_load tool.
+    const skillsDir = skillsDirFromConfig(input.config);
+    const skillsCatalog = skillsCatalogForTurn({ config: input.config, toolsAllowed });
+    const turnTools = [
+      ...(delegateTool ? [delegateTool] : []),
+      ...memoryToolsForTurn({
+        config: input.config,
+        audience: input.audience,
+        scope: input.scope,
+        agentId: input.agentId,
+        // Experiential weighting (#188): a memory the agent reads is a use (hits +1, last_applied), capped, owner rule.
+        onRead: (documentId) => {
+          countMemoryRead({ config: input.config, sessionKey: input.sessionKey, callerKey: weightingCallerKeyOfTurn(input.metadata), documentId, ...(currentTurnOwnerEntryId(entries) ? { turnId: currentTurnOwnerEntryId(entries)! } : {}) });
+        },
+      }),
+      // kb_search (#342 item 7): the knowledge bases this turn's recall would use, for the audiences KB recall serves.
+      ...kbSearchToolsForTurn({
+        config: input.config,
+        audience: input.audience,
+        ...((input.recallScope ?? input.scope) ? { scope: input.recallScope ?? input.scope } : {}),
+        components: turnComponents,
+        ...(classified ? { classified } : {}),
+      }),
+      // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
+      ...webToolsForTurn({
+        config: input.config,
+        audience: input.audience,
+        scope: input.scope,
+        ...(classified ? { classified } : {}),
+        sessionKey: input.sessionKey,
+        surface: classificationSurface,
+        runId: run.id,
+        delegateChild,
+        readSecret: (name) => {
+          // Read at call time with the same guards as a provider key: the config may have changed since.
+          const paths = runtimePathsFromEnv();
+          const configPath = resolveConfigPath(process.env, paths);
+          const loaded = loadMindStoneConfig(configPath);
+          if (loaded.error) return { error: "the config can't be read" };
+          const read = readProviderSecret(name, loaded.config, configPath, paths);
+          return "error" in read ? { error: String(read.error) } : { value: read.value };
+        },
+      }),
+      // The agent saves what it is told (#342 PR B): the owner's own trusted turn only (agent-saves.ts).
+      ...agentSaveToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        entries,
+        rewindRequested: rewindRequest !== undefined,
+        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+        indexWritten: (config) => indexMemoryNow(config),
+      }),
+      // The agent's memory_feedback (#188): the same turns as the save tools (experiential-weighting.ts).
+      ...memoryFeedbackToolForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        entries,
+        rewindRequested: rewindRequest !== undefined,
+        consoleOwner: isConsoleOwnerTurn(input.metadata),
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        source,
+      }, {
+        callerKey: weightingCallerKeyOfTurn(input.metadata),
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+      }),
+      // The conversation's plan (#342 item 3): the todo tool (todo-tool.ts).
+      ...todoToolsForTurn({
+        config: input.config,
+        mode: resolveRoutingMode(input.config),
+        audience: input.audience,
+        scope: input.scope,
+        delegateChild,
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        runId: run.id,
+        ...(turnUserEntryId ? { entryId: turnUserEntryId } : {}),
+        source,
+      }, {
+        appendEvent: (event) => appendTranscriptEntry({ sessionKey: event.sessionKey, agentId: event.agentId, role: "event", text: event.text, runId: event.runId, source: event.source, metadata: event.metadata }),
+      }),
+      // skill_load (#342 item 5): the turns whose skills block is the catalog, while they have a skill to load (skill-tool.ts).
+      ...skillLoadToolsForTurn({ config: input.config, toolsAllowed, skillsDir, only: turnComponents.skills }),
+    ];
+    const { route, streamEvents } = await inCallScope(() => runGatewayRunner({
       runner,
       streamOptions,
       onReplyStream: input.onReplyStream,
@@ -2406,6 +3295,8 @@ async function runConfiguredRouteUncounted(input: {
           scope: input.recallScope ?? input.scope,
           // A tenant run never gets the owner's chats, whatever its scope holds (#106 review).
           excludeOwnerTranscripts: input.audience !== "owner",
+          // The recall check (#317 PR C): off unless opted into; the owner's own turn only, never a delegated child's.
+          check: recallCheckForTurn({ config: input.config, audience: input.audience, delegateChild }, { gate: decisionGate }),
         },
         invariants: {
           enabled: input.config?.memory?.invariants?.enabled !== false,
@@ -2423,17 +3314,22 @@ async function runConfiguredRouteUncounted(input: {
         },
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
-        skills: { enabled: toolsAllowed, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
+        // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
+        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog },
+        // The conversation's working note (#201), after the stable prefix and before recall.
+        workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
+        // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
+        todoPlan: todoPromptFor({ config: input.config, mode: resolveRoutingMode(input.config), audience: input.audience, scope: input.scope, delegateChild, sessionKey: input.sessionKey }, todoTakenBack),
         signal: run.abortController.signal,
-        // The tool is a function in the metadata: the executor adds it; metadata written as JSON leaves it out.
-        metadata: delegateTool ? { ...input.metadata, [DELEGATE_TOOLS_METADATA_KEY]: () => [delegateTool] } : input.metadata,
+        // The tools are a function in the metadata: the executor adds them; metadata written as JSON leaves it out.
+        metadata: turnTools.length > 0 ? { ...turnMetadata, [DELEGATE_TOOLS_METADATA_KEY]: () => turnTools } : turnMetadata,
         runContext: {
           runId: run.id,
           surface: source?.substrate ?? "gateway",
           metadata: input.metadata,
         },
       },
-    });
+    }));
 
     // A model that finished and returned nothing gave no answer (#260): a failed turn, as when its call
     // failed (#147), so nothing empty is stored. The Pi session decides for itself (it knows a turn
@@ -2514,14 +3410,15 @@ async function runConfiguredRouteUncounted(input: {
         metadata: route.promptWindow.pruneEvent,
       });
     }
-    if (route.promptWindow.autoCompactEvent) {
-      await appendAutoCompactTranscriptEvent({
+    const autoCompactEvent = route.promptWindow.autoCompactEvent;
+    if (autoCompactEvent) {
+      await inCallScope(() => appendAutoCompactTranscriptEvent({
         sessionKey: input.sessionKey,
         agentId: input.agentId,
         // A non-owner session never writes the shared handoff file (#61).
         event: input.audience === "owner"
-          ? route.promptWindow.autoCompactEvent
-          : { ...route.promptWindow.autoCompactEvent, emergencyAutoHandoff: false },
+          ? autoCompactEvent
+          : { ...autoCompactEvent, emergencyAutoHandoff: false },
         entries: route.promptWindow.entries,
         runId: run.id,
         source,
@@ -2529,7 +3426,9 @@ async function runConfiguredRouteUncounted(input: {
         runner,
         model,
         signal: run.abortController.signal,
-      });
+        // The handoff's tail is copied from the transcript (refused and taken-back messages included): its level covers them.
+        ...(classified ? { classificationLevel: handoffLevelFor(classified.loaded.policy, classified.fullLedger.level, route.promptWindow.entries) } : {}),
+      }));
     }
 
     if (route.invariants && route.invariants.total > 0) {
@@ -2595,11 +3494,31 @@ async function runConfiguredRouteUncounted(input: {
             providerScore: typeof hit.metadata?.providerScore === "number" ? hit.metadata.providerScore : undefined,
             recallMode: typeof hit.metadata?.recallMode === "string" ? hit.metadata.recallMode : undefined,
             scri: hit.metadata?.scri,
+            // Experiential weighting, read-only (#188): how this memory ranked and why.
+            ...recallHitRankingFields(hit),
             // Proof of what was injected and where it came from, without its text (#106).
             sha256: createHash("sha256").update(hit.text ?? "").digest("hex"),
             source: typeof hit.metadata?.sessionKey === "string" ? hit.metadata.sessionKey : hit.kind,
           })),
         },
+      });
+    }
+    // Each injected memory's latest recall (#188 follow-up): after this turn's own work, never in its way.
+    if (route.memoryRecall?.hits.length) {
+      scheduleLastRecalled(route.memoryRecall.hits, { config: input.config, callerKey: weightingCallerKeyOfTurn(input.metadata), audience: input.audience, scoped: Boolean(input.scope), delegateChild });
+    }
+
+    if (route.memoryRecall?.check) {
+      // The recall check's record (#317 PR C): counts, the Definition's hash and "not calibrated"; never a memory's text.
+      const check = route.memoryRecall.check;
+      appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: recallCheckEventText(check),
+        runId: run.id,
+        source,
+        metadata: { event: "memory_recall_check", purpose: "recall_relevance", ...check },
       });
     }
 
@@ -2636,8 +3555,8 @@ async function runConfiguredRouteUncounted(input: {
       allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE),
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
-      // The Console's surface (chat completions and /v1/responses): its replies can carry a link the Console opens.
-      approvalsNote: source?.substrate === "openai" ? APPROVALS_NOTE : undefined,
+      // Where to decide a recorded proposal, said by the surface (#272, #298).
+      approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
     });
 
     // Which of the answering persona's components were in play (#125). A
@@ -2657,14 +3576,21 @@ async function runConfiguredRouteUncounted(input: {
             : undefined,
         )
       : undefined;
+    // The route note is the gateway's own, after the reply, like the approvals note (§4.3). A delegated
+    // child's reply goes to its parent model, not to a person: no note there.
+    const replyNote = classified?.outcome.outcome === "route" && routeNotice && !delegateChild ? routeNotice : undefined;
     const assistantEntry = appendTranscriptEntry({
       sessionKey: input.sessionKey,
       agentId: input.agentId,
       role: "assistant",
-      text: proposalDiscipline.text,
+      text: replyNote ? (proposalDiscipline.text ? `${proposalDiscipline.text}\n\n${replyNote}` : replyNote) : proposalDiscipline.text,
       content: proposalDiscipline.content,
       source,
       runId: run.id,
+      // A reply written from the turn's context is at the turn's level, with the model it ran on (§2.3, §3.2).
+      ...(classified
+        ? { classification: { level: classified.ledger.level, by: "inherited" as const, ...(classified.ledger.reasons.length ? { reasons: [...classified.ledger.reasons] } : {}), model: model.id, ...(classified.outcome.outcome === "route" ? { requestedModel: requestedModelId } : {}) } }
+        : {}),
       metadata: {
         event: "assistant_response",
         // How many proposal blocks the reply carried: a connector tells a
@@ -2693,8 +3619,96 @@ async function runConfiguredRouteUncounted(input: {
       },
     });
     runManager.complete(run.id);
+    if (classified) recordClassifiedContent(classified, entries, source, [{ text: assistantEntry.text ?? "", level: classified.ledger.level }]);
     queueRecallIndex(input.config, input.sessionKey);
     if (input.audience === "owner") queueKnowledgebaseReembed(input.config);
+    // Learning from the turn (#317 phase 2): the owner's own unscoped pi-session turn, after its reply.
+    if (ownerLearningTurn) {
+      const userEntry = [...entries].reverse().find((entry) => entry.role === "user");
+      const signals = learningTurnSignals(route.result.raw);
+      // Only the Console and the gateway's chat APIs; never someone else's words as the owner's message
+      // (an email's thread, a channel's quoted history); never a turn that rewound (an edit or a regenerate).
+      const ownerWordsOnly = Boolean(userEntry && learningSourceAllowed(userEntry.source) && !learningTurnHasOutsideText(entries, userEntry));
+      const trustedOwnerMessage = ownerWordsOnly && !signals.rewound;
+      // The working note (#201): the same gate decides which owner messages it may read. Fails open. Retraction
+      // runs whenever the note is on in the config or a note file exists (a refused decision model never skips it);
+      // only asking the decision model waits for a refusal to lift.
+      const noteConfigured = workingNoteConfiguredOn(input.config);
+      if (noteConfigured || existsSync(workingNoteFile(input.sessionKey))) {
+        try {
+          // An edit or a regenerate that settled: the taken-back owner messages (named by entry id in the
+          // conversation's path; by hash for a path from before ids) leave the note's queue, and an item made only
+          // from them closes. A regenerate of a trusted message moves its citations to this turn's entry instead.
+          // The edited message itself is read like any other (learning still skips it).
+          const movedToThisTurn = retractWorkingNoteForSettledRewind?.() ?? false;
+          let noteState: ReturnType<typeof readWorkingNote>;
+          // A regenerate's message that took its earlier copy's place (queued, or cited by an item): not queued again.
+          // Owner messages are recorded whenever the note is on in the config, refused model or not: a refusal can
+          // clear with no config change (models.json fixed, the provider added), and they are read once it does.
+          // While nothing reads them the queue is capped at its ceiling, and that is logged once per conversation.
+          if (!noteConfigured) {
+            noteState = readWorkingNote(input.sessionKey);
+          } else if (ownerWordsOnly && userEntry && !movedToThisTurn) {
+            const added = addWorkingNotePending(input.sessionKey, userEntry.id);
+            noteState = added.state;
+            if (added.dropped && !workingNoteCeilingLogged.has(input.sessionKey)) {
+              workingNoteCeilingLogged.add(input.sessionKey);
+              console.warn(`[mindstone] the working note's queue passed its ceiling: the oldest unread owner messages are dropped as new ones arrive (they stay recallable; logged once per conversation)`);
+            }
+          } else {
+            noteState = readWorkingNote(input.sessionKey);
+          }
+          const due = workingNoteUpdateDue({
+            pending: noteState.pending,
+            prunedEntryIds: route.promptWindow.pruneEvent?.prunedEntryIds,
+          });
+          if (due && noteConfigured && workingNoteOn(input.config)) {
+            // Data classification (#324 PR 3, M11): the decision model and the writer must be cleared for the conversation.
+            const noteSettings = workingNoteSettings(input.config);
+            const noteClassification = classified ? backgroundClassification({ classified, models: [noteSettings.decisionModel, noteSettings.writerModel ?? route.result.model?.id], purpose: "working_note", sessionKey: input.sessionKey, memoryCap: true }) : undefined;
+            workingNoteMaintainer.enqueue({ config: input.config, sessionKey: input.sessionKey, agentId: input.agentId, runId: run.id, source, chatModel: route.result.model?.id, ...(noteClassification ? { classification: noteClassification } : {}) });
+          }
+        } catch (error) {
+          console.warn(`[mindstone] the working note was not updated after this turn: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (userEntry && trustedOwnerMessage) {
+        memoryLearning.enqueue({
+          config: input.config,
+          sessionKey: input.sessionKey,
+          agentId: input.agentId,
+          runId: run.id,
+          userEntry,
+          assistantEntry,
+          recalledMemoryIds: route.memoryRecall?.hits.map((hit) => hit.id) ?? [],
+          // The model the executor actually ran on: it can differ from the configured one (#317 review).
+          chatModel: route.result.model?.id,
+          source,
+          // Data classification (#324 PR 3, M8): skipped above memory.maxLevel or what its models are cleared for.
+          ...(classified ? { classification: backgroundClassification({ classified, models: [memoryLearningSettings(input.config).decisionModel, memoryLearningSettings(input.config).writerModel ?? route.result.model?.id], purpose: "memory_decision", sessionKey: input.sessionKey, memoryCap: true }) } : {}),
+        });
+      }
+    }
+    // The automatic use check (#199 part 1, opt-in): the owner's own unscoped turn from the Console or the chat APIs,
+    // not a delegated child's, with memories injected; queued after the reply (experiential-weighting.ts).
+    if (input.audience === "owner" && !input.scope && !delegateChild && route.memoryRecall?.hits.length) {
+      const weighUser = [...entries].reverse().find((entry) => entry.role === "user");
+      if (weighUser && learningSourceAllowed(weighUser.source) && !learningTurnHasOutsideText(entries, weighUser)) {
+        const weighSettings = experientialWeightingSettings(input.config);
+        experientialWeighting.enqueue({
+          config: input.config,
+          sessionKey: input.sessionKey,
+          agentId: input.agentId,
+          runId: run.id,
+          userEntry: weighUser,
+          assistantEntry,
+          callerKey: weightingCallerKeyOfTurn(input.metadata),
+          injected: route.memoryRecall.hits,
+          source,
+          ...(classified && weighSettings.on ? { classification: backgroundClassification({ classified, models: [weighSettings.decisionModel], purpose: "experiential_weighting", sessionKey: input.sessionKey, memoryCap: true }) } : {}),
+        });
+      }
+    }
 
     return {
       routed: true,
@@ -2705,6 +3719,7 @@ async function runConfiguredRouteUncounted(input: {
         provider: provider.id,
         model: model.id,
         runner: route.runner,
+        ...(classified ? { classification: classificationResponseField(classified.outcome) } : {}),
         ...(delegateChild && "dropped" in proposalDiscipline && proposalDiscipline.dropped ? { delegateProposalsDropped: true } : {}),
         // The identity files' paths on the host are the owner's to see; anyone else gets the rest.
         identityContext: input.audience === "owner" ? route.identityContext : withoutHostPaths(route.identityContext),
@@ -2748,6 +3763,45 @@ async function runConfiguredRouteUncounted(input: {
     };
   } catch (error) {
     runManager.fail(run.id);
+    // A stopped edit or regenerate that showed text keeps its rewind, and the turn ends here (#359): the working
+    // note retracts the taken-back messages as a completed turn does. A rewind the session undid never settled.
+    if (rewindSettled && retractWorkingNoteForSettledRewind) {
+      try {
+        retractWorkingNoteForSettledRewind();
+      } catch (noteError) {
+        console.warn(`[mindstone] the working note was not updated after a stopped turn's rewind: ${noteError instanceof Error ? noteError.message : String(noteError)}`);
+      }
+    }
+    // The turn was cleared only on the conversation as an edit would leave it, and the session didn't
+    // move: nothing was sent, and the user is told as for any refusal (#324 PR 2, §3.3).
+    // A model call the guarded runtime refused mid-turn (§3.4 M3, M4): Pi falling back to an uncleared
+    // model, its compaction on one, or a request carrying data the model isn't cleared for (the payload
+    // backstop). Nothing was sent by that call; the conversation is raised to what the call carried, so
+    // the next turn routes or refuses with a notice instead of tripping the same check again.
+    // Only when the turn failed because of the refusal: a refusal Pi swallowed (a threshold compaction,
+    // a cache-warming call) leaves `refused` set, and a later, unrelated failure is reported as itself.
+    if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof PiSessionRewindRequiredError) && !(error instanceof ClassificationModelCheckError)) {
+      const stopped = callScope.refused;
+      try {
+        if (stopped.why === "payload") raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons, surface: classificationSurface, ...(input.rotationBase ? { rotationBase: input.rotationBase } : {}) });
+      } catch (raiseError) {
+        console.warn(`[mindstone] the conversation's classification level could not be raised after a stopped call: ${raiseError instanceof Error ? raiseError.message : String(raiseError)}`);
+      }
+      const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: stopped.model, why: "uncleared", level: stopped.level, reasons: stopped.reasons.length ? stopped.reasons : [...classified.fullLedger.reasons], ruleId: stopped.why === "payload" ? "backstop.payload" : `runtime.${stopped.why}` };
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+    }
+    if (classified && (error instanceof PiSessionRewindRequiredError || error instanceof ClassificationModelCheckError)) {
+      // The model check names the model the turn would actually have reached and the level it found.
+      const checked = error instanceof ClassificationModelCheckError ? error : undefined;
+      // Nothing was sent: the raise this turn recorded before the run goes too.
+      try {
+        dropConversationRaise({ sessionKey: input.sessionKey, runId: raiseToken });
+      } catch (dropError) {
+        console.warn(`[mindstone] a refused turn's classification raise could not be removed: ${dropError instanceof Error ? dropError.message : String(dropError)}`);
+      }
+      const refusal: PreflightOutcome = { outcome: "refuse", requestedModel: checked?.model ?? requestedModelId, why: "uncleared", level: checked?.level ?? classified.fullLedger.level, reasons: classified.fullLedger.reasons, ruleId: checked ? "model_check" : classified.outcome.ruleId };
+      return refuseClassifiedTurn({ input, classified: { ...classified, outcome: refusal }, outcome: refusal, entries, source, provider: provider.id, surface: classificationSurface, runId: run.id });
+    }
     // A model that never answered (#147): the provider's words are kept with credentials masked, then cut.
     const modelFailed = error instanceof PiSessionModelCallFailedError;
     const text = modelFailed ? maskInlineSecrets(error.message).slice(0, 520) : error instanceof Error ? error.message : String(error);
@@ -2763,6 +3817,9 @@ async function runConfiguredRouteUncounted(input: {
     });
     const noText = error instanceof PiSessionModelNoTextError;
     return { routed: true, status: 500, body: { ok: false, runId: run.id, error: entry.text, ...(modelFailed ? { code: MODEL_CALL_FAILED_CODE } : {}), ...(noText ? { reason: MODEL_NO_TEXT_REASON } : {}), entry } };
+  } finally {
+    // The turn is over: a model call still made under its scope (a cache-warming timer) has no ticket.
+    if (callScope) callScope.closed = true;
   }
 }
 
@@ -2812,6 +3869,8 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
+    // An injected entry is at `injectLevel`, raised by detectors (§2.3).
+    const injectedLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: labelMessage(params.label, message), floor: classificationPolicyFor(loadedConfig.config).policy.injectLevel });
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -2819,6 +3878,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       text: labelMessage(params.label, message),
       source,
       metadata: { source: "gateway-rpc", method: "chat.inject", threadId: stringParam(params.threadId) },
+      ...(injectedLabel ? { classification: injectedLabel } : {}),
     });
     return { status: 200, body: rpcSuccess(id, { ok: true, entry }) };
   }
@@ -2832,6 +3892,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
+    const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -2839,6 +3900,7 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
       text: message,
       source,
       metadata: { source: "gateway-rpc", method: "chat.send", threadId: stringParam(params.threadId) },
+      ...(userLabel ? { classification: userLabel } : {}),
     });
     const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path });
     if (routed.routed) {
@@ -3081,19 +4143,337 @@ function handleGatewayUpgrade(req: IncomingMessage, socket: Socket): void {
   attachGatewayRpcWebSocket(socket);
 }
 
+/**
+ * The masked config without the usage price table (#323). The table is read and saved whole through
+ * /admin/usage/prices, unmasked (a price source is a citation, refused at write when it holds a
+ * credential). Sent here masked, a whole-section round trip would write masked text back over other
+ * entries' sources, since a merge patch replaces a list whole.
+ */
+function withoutPriceTable(masked: unknown): unknown {
+  if (!masked || typeof masked !== "object" || Array.isArray(masked)) return masked;
+  const config = masked as Record<string, unknown>;
+  const usage = config.usage;
+  if (!usage || typeof usage !== "object" || Array.isArray(usage) || !("prices" in usage)) return masked;
+  const { prices: _prices, ...rest } = usage as Record<string, unknown>;
+  return { ...config, usage: rest };
+}
+
+type PriceEntry = { model?: unknown } & Record<string, unknown>;
+
+/** A strong etag for the price table alone, so other config edits don't conflict with it. */
+function priceTableEtag(prices: unknown[]): string {
+  return `"${createHash("sha256").update(JSON.stringify(prices)).digest("hex").slice(0, 32)}"`;
+}
+
+function priceTableOf(config: unknown): unknown[] {
+  const usage = (config as { usage?: { prices?: unknown } } | undefined)?.usage;
+  return Array.isArray(usage?.prices) ? usage.prices : [];
+}
+
+/** How a save changes the table, by model: added, changed (any field), removed. Counts only, for the audit. */
+function priceTableChanges(before: unknown[], after: unknown[]): { added: number; changed: number; removed: number } {
+  const byModel = (list: unknown[]) => {
+    const map = new Map<string, string>();
+    for (const entry of list) {
+      const model = (entry as PriceEntry | null)?.model;
+      if (typeof model === "string") map.set(model, JSON.stringify(entry));
+    }
+    return map;
+  };
+  const was = byModel(before);
+  const now = byModel(after);
+  let added = 0;
+  let changed = 0;
+  let removed = 0;
+  for (const [model, text] of now) {
+    if (!was.has(model)) added += 1;
+    else if (was.get(model) !== text) changed += 1;
+  }
+  for (const model of was.keys()) if (!now.has(model)) removed += 1;
+  return { added, changed, removed };
+}
+
+/**
+ * GET /admin/usage/prices: `{ ok, prices, etag }`, the table as stored (a price source is a citation,
+ * shown as written, except one stored before the credential check that holds a credential: hidden). PUT /admin/usage/prices `{ prices }`: replaces the table whole, with the strong
+ * etag the GET gave as If-Match (428 without one, with `*` or a weak one; 412 when the table changed
+ * since), checked entry by entry (422, a source holding a credential included), audited with counts.
+ */
+async function handlePriceTableRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  where: { configPath: string; dataDir: string; userId: string | undefined },
+): Promise<void> {
+  if (req.method === "GET") {
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const prices = priceTableOf(loaded.config);
+    // The etag is the stored table's; a stored source that holds a credential is shown hidden, so a save
+    // of the table as shown replaces it.
+    const etag = priceTableEtag(prices);
+    res.setHeader("ETag", etag);
+    sendJson(res, 200, { ok: true, prices: priceTableForDisplay(prices), etag });
+    return;
+  }
+  if (req.method !== "PUT") {
+    sendJson(res, 405, { ok: false, error: "the price table is read with GET and saved with PUT" });
+    return;
+  }
+  if (!where.userId) {
+    sendJson(res, 400, { ok: false, error: "saving the price table needs x-mindstone-user-id" });
+    return;
+  }
+  const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : "";
+  if (!/^"[0-9a-f]{32}"$/.test(ifMatch)) {
+    sendJson(res, 428, { ok: false, error: "saving the price table needs the etag it was read with (If-Match)" });
+    return;
+  }
+  const body = await readAdminBody(req, res);
+  if (!body) return;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== "prices" || !Array.isArray(body.prices)) {
+    sendJson(res, 400, { ok: false, error: "the body must be exactly { prices: [...] }" });
+    return;
+  }
+  const nextPrices = body.prices as unknown[];
+  await withAdminWriteLock(() => {
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const current = (loaded.config ?? {}) as Record<string, unknown>;
+    const before = priceTableOf(current);
+    if (ifMatch !== priceTableEtag(before)) {
+      sendJson(res, 412, { ok: false, error: "the price table changed since you read it; reload and try again" });
+      return;
+    }
+    const usage = current.usage && typeof current.usage === "object" && !Array.isArray(current.usage) ? (current.usage as Record<string, unknown>) : {};
+    const nextUsage = { ...usage, prices: nextPrices };
+    const priceIssues = [...usageConfigIssues(nextUsage), ...priceTableSourceIssues(nextPrices, before)];
+    if (priceIssues.length > 0) {
+      sendJson(res, 422, { ok: false, error: "the price table doesn't validate", errors: priceIssues.map((issue) => ({ error: issue })) });
+      return;
+    }
+    const next = { ...current, usage: nextUsage } as MindStoneConfig;
+    let issues: string[];
+    try {
+      issues = validateMindStoneConfig(next, { before: current });
+    } catch {
+      issues = ["the new config has a value of the wrong type"];
+    }
+    if (issues.length > 0) {
+      sendJson(res, 422, { ok: false, error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) });
+      return;
+    }
+    const counts = priceTableChanges(before, nextPrices);
+    const nextText = `${JSON.stringify(next, null, 2)}\n`;
+    const configTarget = realConfigPath(where.configPath);
+    writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
+    appendAdminAudit(where.dataDir, { userId: where.userId, action: "usage_prices_saved", ...counts, entries: nextPrices.length });
+    sendJson(res, 200, { ok: true, etag: priceTableEtag(nextPrices), ...counts });
+  });
+}
+
+/**
+ * Whether this gateway can run sandbox turns: the sandbox's token file is set in its environment and
+ * readable (the Docker stack sets MINDSTONE_SANDBOX_TOKEN_FILE). Without it, sandbox turns are refused,
+ * so "In the sandbox" isn't offered. The doctor's sandbox.token check reads the same file.
+ */
+function sandboxAvailability(): { available: boolean; reason?: string } {
+  const tokenFile = process.env.MINDSTONE_SANDBOX_TOKEN_FILE || "";
+  if (!tokenFile) return { available: false, reason: "this install has no sandbox: it comes with the Docker stack" };
+  try {
+    if (readFileSync(tokenFile, "utf8").trim().length < 32) return { available: false, reason: "the sandbox's token is too short" };
+  } catch {
+    return { available: false, reason: "the sandbox's token can't be read" };
+  }
+  return { available: true };
+}
+
+/**
+ * Shell tools for the agent (admin only, through the Console's admin proxy): GET /admin/tools/shell
+ * answers `{ ok, mode, tools, terminalTools, carryOver, sandbox: { available, reason? } }`.
+ * PUT /admin/tools/shell `{ mode: "off" | "sandbox" | "server" }` writes sandbox.enabled and
+ * routing.pi.gatewayBuiltinTools together (core applyShellToolsMode). Every change needs the
+ * advanced-settings permission (so does each of those settings through PATCH /admin/config), and is
+ * audited as `shell_tools_changed` with the mode before and after. "sandbox" is refused (409) when this
+ * gateway has no usable sandbox. Gateway turns read the config each turn, so no restart is needed.
+ */
+async function handleShellToolsRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  where: { configPath: string; dataDir: string; userId: string | undefined },
+): Promise<void> {
+  const view = (config: MindStoneConfig | undefined) => ({ ok: true, ...shellToolsView(config), sandbox: sandboxAvailability() });
+  if (req.method === "GET") {
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    sendJson(res, 200, view(loaded.config));
+    return;
+  }
+  if (req.method !== "PUT") {
+    sendJson(res, 405, { ok: false, error: "shell tools are read with GET and set with PUT" });
+    return;
+  }
+  const refuse = (status: number, body: Record<string, unknown>, audit: Record<string, unknown>) => {
+    appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "refused", status, target: "shell_tools", ...audit });
+    sendJson(res, status, { ok: false, ...body });
+  };
+  const body = await readAdminBody(req, res);
+  if (!body) return;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== "mode" || !isShellToolsMode(body.mode)) {
+    refuse(400, { error: 'the body must be exactly { mode: "off" | "sandbox" | "server" }' }, { reason: "invalid" });
+    return;
+  }
+  const mode = body.mode;
+  await withAdminWriteLock(() => {
+    if (!readAdminPermissions(where.dataDir).advancedSettings) {
+      refuse(403, { error: "changing shell tools needs the advanced-settings permission", code: "advanced", errors: [{ path: "tools.shell", error: "needs the advanced-settings permission" }] }, { reason: "advanced", mode });
+      return;
+    }
+    const loaded = loadMindStoneConfig(where.configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const current = (loaded.config ?? {}) as MindStoneConfig;
+    const before = shellToolsView(current).mode;
+    if (mode === "sandbox") {
+      const sandbox = sandboxAvailability();
+      if (!sandbox.available) {
+        refuse(409, { error: `shell tools can't run in the sandbox: ${sandbox.reason}` }, { reason: "no_sandbox", mode });
+        return;
+      }
+    }
+    const next = applyShellToolsMode(current, mode);
+    let issues: string[];
+    try {
+      issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks turning tools off
+    } catch {
+      issues = ["the new config has a value of the wrong type"];
+    }
+    if (issues.length > 0) {
+      refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { reason: "invalid_config", mode });
+      return;
+    }
+    const nextText = `${JSON.stringify(next, null, 2)}\n`;
+    const configTarget = realConfigPath(where.configPath);
+    writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
+    appendAdminAudit(where.dataDir, { userId: where.userId ?? null, action: "shell_tools_changed", from: before, to: mode });
+    sendJson(res, 200, view(next));
+  });
+}
+
 /** The Console's admin API (#38, P2): status, masked config, section patches, secrets, the advanced permission. */
 async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const paths = runtimePathsFromEnv();
   const configPath = resolveConfigPath(process.env, paths);
   const gateConfig = loadMindStoneConfig(configPath);
-  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
   const userId = forwardedUser(req).userId;
+  // A conversation's plan (#342 item 3): every Console user reads and clears their own conversation's plan only.
+  // The admin credential is still required (the Console server holds it and forwards who asks); any role passes.
+  // The key is rebuilt from the forwarded user and the conversation id, as a chat turn builds it, so no one can
+  // name another user's conversation; one with no plan, someone else's and one that doesn't exist all get the same 404.
+  {
+    const planPath = /^\/admin\/conversations\/([^/]+)\/plan$/.exec(url.pathname);
+    if (planPath) {
+      const planGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+      if (!planGate.allowed) {
+        sendJson(res, planGate.status, { ok: false, error: planGate.error });
+        return;
+      }
+      let conversationId: string;
+      try {
+        conversationId = decodeURIComponent(planPath[1]!);
+      } catch {
+        conversationId = "";
+      }
+      if (!userId || !/^[^\u0000-\u001F\u007F]{1,256}$/.test(conversationId)) {
+        sendJson(res, 400, { ok: false, error: "a plan needs x-mindstone-user-id and a conversation id" });
+        return;
+      }
+      // Keyed as a chat turn is (requestAudience): the owner by role header "admin", or with no role header at all.
+      const sessionKey = consoleConversationSessionKey(requestAudience(req) === "owner" ? userId : `non-owner:${userId}`, conversationId);
+      const notFound = () => sendJson(res, 404, { ok: false, error: "no plan for that conversation" });
+      if (req.method === "GET") {
+        // Off (tools.todo.enabled false), no plan is shown, as none is placed in a prompt.
+        if (!todoSettings(gateConfig.config).enabled) return notFound();
+        const plan = todoForConsole(gateConfig.config, sessionKey, paths);
+        if (!plan.exists || plan.corrupt || plan.items.length === 0) return notFound();
+        sendJson(res, 200, { ok: true, items: plan.items, counts: plan.counts, ...(plan.updatedAt ? { updatedAt: plan.updatedAt } : {}) });
+        return;
+      }
+      if (req.method === "DELETE") {
+        // Clearing always clears what there is, the tool on or off, so a Clear never looks done while a plan stays.
+        // Nothing to clear (no file) is the same 404 as GET's.
+        if (!clearTodo(sessionKey, paths)) return notFound();
+        sendJson(res, 200, { ok: true, cleared: true });
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: "GET or DELETE" });
+      return;
+    }
+  }
+  // The usage report (#323): every Console user sees their own usage and cost, an admin everyone's.
+  // The admin credential is still required (the Console server holds it and forwards who asks); any
+  // role passes the gate, and a non-admin is held to their own rows server side.
+  if (url.pathname === "/admin/usage" || url.pathname.startsWith("/admin/usage/")) {
+    const usageGate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers, anyRole: true });
+    if (!usageGate.allowed) {
+      sendJson(res, usageGate.status, { ok: false, error: usageGate.error });
+      return;
+    }
+    if (!usageGate.admin && !userId) {
+      sendJson(res, 400, { ok: false, error: "a non-admin's usage needs x-mindstone-user-id" });
+      return;
+    }
+    // The price table (#323): read and saved whole, unmasked, by admins only (the Console reaches it
+    // through its admin proxy, which needs the config read or write permission). No advanced permission.
+    if (url.pathname === "/admin/usage/prices") {
+      if (!usageGate.admin) {
+        sendJson(res, 403, { ok: false, error: "the price table is for admins" });
+        return;
+      }
+      await handlePriceTableRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
+      return;
+    }
+    handleUsageAdminRequest({
+      method: req.method,
+      url,
+      res,
+      config: gateConfig.config,
+      viewer: usageGate.admin ? { admin: true, ...(userId ? { userId } : {}) } : { admin: false, userId: userId! },
+      sendJson,
+      audit: (event) => appendAdminAudit(paths.dataDir, { userId: userId ?? null, ...event }),
+    });
+    return;
+  }
+  const gate = decideAdminAccess({ config: gateConfig.config, configPath, headers: req.headers });
   if (!gate.allowed) {
     // Only callers past the admin credential are audited: a 404 means there is
     // no admin API, and auditing 401s would let any service-token holder grow
     // the log (#38 review).
     if (gate.status === 403) appendAdminAudit(paths.dataDir, { userId: userId ?? null, action: "refused", status: gate.status, method: req.method, path: url.pathname });
     sendJson(res, gate.status, { ok: false, error: gate.error });
+    return;
+  }
+  if (url.pathname === "/admin/tools/shell") {
+    await handleShellToolsRequest(req, res, { configPath, dataDir: paths.dataDir, userId });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/updates") {
+    // Release checks (#322): this install's version and the newest release the last check saw.
+    const updater = readUpdaterView(paths.dataDir);
+    auditFinishedUpdateRun(paths.dataDir, updater.status);
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/status") {
@@ -3117,11 +4497,157 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const etag = configEtag(readConfigText(configPath));
     res.setHeader("ETag", etag);
-    sendJson(res, 200, { ok: true, etag, config: maskConfig(gateConfig.config ?? {}) });
+    sendJson(res, 200, { ok: true, etag, config: withoutPriceTable(maskConfig(gateConfig.config ?? {})) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/config/classification") {
+    // The classification block as stored, with what the gateway makes of it (#324): whether it is on,
+    // whether it validates (and why not), whether it fails open, and the doctor's lines.
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const raw = (gateConfig.config as { classification?: unknown } | undefined)?.classification;
+    const resolved = resolveClassificationPolicy(raw);
+    const etag = configEtag(readConfigText(configPath));
+    res.setHeader("ETag", etag);
+    sendJson(res, 200, {
+      ok: true,
+      etag,
+      classification: raw === undefined ? null : maskConfig(raw, "classification"),
+      enabled: resolved.ok ? resolved.policy.enabled : (typeof raw === "object" && raw !== null && (raw as { enabled?: unknown }).enabled === true),
+      valid: resolved.ok,
+      // Problems quote config values: masked like any other text that could hold a credential.
+      errors: resolved.errors.map((issue) => classificationIssueText(issue)),
+      warnings: resolved.warnings.map((issue) => classificationIssueText(issue)),
+      ...(resolved.ok ? { failsOpen: classificationFailsOpen(resolved.policy), levels: resolved.policy.order.levels.map((level) => ({ id: level.id, name: level.name })) } : {}),
+      doctor: classificationDoctorChecks({
+        raw,
+        agentModels: Object.fromEntries(Object.keys(gateConfig.config?.agents ?? {}).map((id) => [id, resolveAgentModelId({ config: gateConfig.config, agentId: id })])),
+      }).map((check) => {
+        if (!check.detail) return check;
+        // The invalid-config line is rebuilt from the problems themselves, each without its value; the fix text kept.
+        if (check.id === "classification.config" && !resolved.ok) {
+          const fix = check.detail.lastIndexOf(". Fix: ");
+          return { ...check, detail: `${resolved.errors.map((issue) => classificationIssueText(issue)).join("; ")}${fix >= 0 ? check.detail.slice(fix) : ""}` };
+        }
+        return { ...check, detail: maskInlineSecrets(check.detail) };
+      }),
+    });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/permissions") {
     sendJson(res, 200, { ok: true, permissions: readAdminPermissions(paths.dataDir) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/memory/learned") {
+    // "What I learned" (#317 phase 2): memories learned from the owner's chats and still in memory,
+    // newest first. ?limit= (1 to 100, default 20) and ?before=<the previous page's last id>.
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const limitParam = url.searchParams.get("limit");
+    const before = url.searchParams.get("before") ?? undefined;
+    const limit = limitParam === null ? undefined : Number(limitParam);
+    if ((limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > LEARNED_LIST_MAX_LIMIT)) || (before !== undefined && !isLearnedMemoryFileId(before))) {
+      sendJson(res, 400, { ok: false, error: `limit is a whole number from 1 to ${LEARNED_LIST_MAX_LIMIT}; before is a learned memory id` });
+      return;
+    }
+    // The owner rule (#188): a learned memory comes from one person's conversations, so each admin lists only their own.
+    // The install's own (the install owner's sessions, or no session recorded) are every admin's; a Console user's
+    // own conversations are theirs alone.
+    const viewerKey = userId ? consoleUserOwnerKey(userId) : undefined;
+    const ownerOf = new Map<string, "you" | "install">();
+    const page = listLearnedMemories({
+      config: gateConfig.config,
+      paths,
+      limit,
+      before,
+      include: ({ sessionKey, id }) => {
+        const owner = learnedMemoryOwnerKey(sessionKey);
+        if (owner === INSTALL_OWNER_KEY) ownerOf.set(id, "install");
+        else if (viewerKey !== undefined && owner === viewerKey) ownerOf.set(id, "you");
+        else return false;
+        return true;
+      },
+    });
+    // Experiential weighting, read-only (#188): each item's ranker fields (from its front matter) and its latest weight changes.
+    const changes = recentWeightChanges(page.items.map((item) => item.memoryId), { limit: WEIGHT_CHANGES_SHOWN, paths });
+    const lastRecalled = readLastRecalled(page.items.map((item) => item.memoryId), { paths });
+    const items = page.items.map((item) => ({
+      ...item,
+      owner: ownerOf.get(item.id) ?? "install",
+      weights: { ...item.weights, ...(lastRecalled.has(item.memoryId) ? { lastRecalled: lastRecalled.get(item.memoryId) } : {}) },
+      recentWeightChanges: (changes.get(item.memoryId) ?? []).map(weightChangeView),
+    }));
+    sendJson(res, 200, { ok: true, items, ...(page.next ? { next: page.next } : {}), decisionModel: decisionModelStatus(gateConfig.config) });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/memory/weights") {
+    // One memory's experiential weighting (#188), read-only: the fields SCRI ranking reads and its latest weight changes.
+    // ?id=<memory or chunk id>. Only a memory the asking admin may weight: a shared memory file or local document, or a
+    // chat-derived memory from their own conversations. Anything else is the same 404 as no such memory.
+    if (gateConfig.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const id = url.searchParams.get("id") ?? "";
+    if (!userId) {
+      sendJson(res, 400, { ok: false, error: "reading a memory's weights needs x-mindstone-user-id" });
+      return;
+    }
+    if (!id || id.length > 1024 || /[\u0000-\u001f]/.test(id)) {
+      sendJson(res, 400, { ok: false, error: "id is a memory's or chunk's id" });
+      return;
+    }
+    const memory = resolveWeightableMemories([id], { config: gateConfig.config, paths }).get(id);
+    if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
+      sendJson(res, 404, { ok: false, error: NO_WEIGHABLE_MEMORY });
+      return;
+    }
+    const last = readLastRecalled([memory.memoryId], { paths }).get(memory.memoryId);
+    const fields = { ...readExperientialFields(memory, { paths }), ...(last ? { lastRecalled: last } : {}) };
+    sendJson(res, 200, {
+      ok: true,
+      memoryId: memory.memoryId,
+      class: memory.class,
+      store: memory.store,
+      weights: fields,
+      recentWeightChanges: (recentWeightChanges([memory.memoryId], { limit: WEIGHT_CHANGES_SHOWN, paths }).get(memory.memoryId) ?? []).map(weightChangeView),
+    });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/admin/memory/working-note") {
+    // The working note of one conversation (#317 phase 2, PR 2; #201), by its session key: the items
+    // with their citations, and how many owner messages wait for the next update.
+    const sessionKey = url.searchParams.get("sessionKey");
+    if (!isWorkingNoteSessionKey(sessionKey)) {
+      sendJson(res, 400, { ok: false, error: "sessionKey is a conversation's session key (one line, at most 512 characters)" });
+      return;
+    }
+    // Read only: a corrupt file is reported, never moved (the turn and maintainer paths set it aside).
+    let peek: ReturnType<typeof peekWorkingNote>;
+    try {
+      peek = peekWorkingNote(sessionKey, paths);
+    } catch {
+      sendJson(res, 503, { ok: false, error: "the working note could not be read" });
+      return;
+    }
+    const state = peek.state;
+    sendJson(res, 200, {
+      ok: true,
+      sessionKey,
+      exists: peek.exists,
+      ...(peek.corrupt ? { corrupt: true } : {}),
+      enabled: workingNotePlacementOn(gateConfig.config),
+      backgroundUpdates: workingNoteOn(gateConfig.config),
+      implicitLearning: implicitLearningOn(gateConfig.config),
+      decisionModel: decisionModelStatus(gateConfig.config),
+      items: state.items,
+      pending: state.pending.length,
+      ...(state.updatedAt ? { updatedAt: state.updatedAt } : {}),
+    });
     return;
   }
   // Files out (#219): a file the agent stored, as an attachment, never shown inline. Admins only for
@@ -3236,7 +4762,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const timedOut = `timed out after ${DOCTOR_PROBE_MS / 1000} s`;
     // The stack addresses are checked here, without waiting on the doctor's child process.
     const stackAddressChecks = Promise.all(stackAddressDoctorHosts().map(async ({ host, label }) => [host, await stackAddressDoctorResult(host, label)] as const));
-    const [providerDiscovery, embeddingProbe] = await Promise.all([
+    const [providerDiscovery, embeddingProbe, learningProbe, webSearchProbe] = await Promise.all([
       withTimeout(
         (async () => {
           try {
@@ -3253,9 +4779,25 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       gateConfig.config?.memory?.embeddingProvider
         ? withTimeout(probeMemoryEmbeddingProvider(gateConfig.config), DOCTOR_PROBE_MS, { providerId: String(gateConfig.config.memory.embeddingProvider), model: "", baseUrl: "", error: timedOut })
         : Promise.resolve(undefined),
+      // The background decision model (#317 phase 2), capped like the others.
+      // Its probe can take up to 120 s cold, more than this answer can wait: on a timeout the report gives the
+      // gateway's own validation state (validated, or a refusal it holds), else "not checked yet".
+      withTimeout(probeLearningDecisionModel(gateConfig.config, { agentDir, timeoutMs: DOCTOR_PROBE_MS }), DOCTOR_PROBE_MS, decisionGateDoctorState(gateConfig.config)),
+      // The web search provider (#342), capped like the others.
+      withTimeout(probeWebSearch(gateConfig.config, (name) => {
+        const configPath = resolveConfigPath(process.env, paths);
+        const loaded = loadMindStoneConfig(configPath);
+        if (loaded.error) return { error: "the config can't be read" };
+        const read = readProviderSecret(name, loaded.config, configPath, paths);
+        return "error" in read ? { error: String(read.error) } : { value: read.value };
+      }), DOCTOR_PROBE_MS, { ok: false, error: timedOut }),
     ]);
     const stackAddressResults = Object.fromEntries(await stackAddressChecks);
-    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, stackAddressResults });
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider value reading a variable that holds a gateway credential is flagged too.
+    const credentialConfigPath = resolveConfigPath(process.env, paths);
+    const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
+    const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
+    const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential });
     sendJson(res, 200, {
       ok: true,
       report: {
@@ -3321,12 +4863,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     // The Skill Builder (#104): built-in, installed and draft skills. Errors
     // name paths relative to the skills directory, never the host's.
     const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
-    // Which installed skills the owner's prompt holds in full; the rest are
-    // over the budget, or left out by the active persona's list (#125).
+    // Which installed skills the owner's prompt holds within the budget (their full text, or with skills on
+    // demand their catalog line); the rest are over the budget, or left out by the active persona's list (#125).
     const activePersonaId = gateConfig.config?.personas?.active;
     const activePersona = activePersonaId ? loadMindStonePersona(personasDirFromConfig(gateConfig.config, paths), activePersonaId) : undefined;
     const personaSkills = activePersona?.ok && activePersona.persona.skills.length ? activePersona.persona.skills : undefined;
-    const inPrompt = new Set(buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills }).inPrompt);
+    // Measured as an owner's gateway turn measures it (#342 item 5): with skills on demand, the catalog line.
+    const loadOnDemand = skillsLoadOnDemand(gateConfig.config);
+    const measured = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand });
+    const inPrompt = new Set(measured.inPrompt);
+    // Past the budget (listed short, and with skills on demand still loadable), as opposed to left out by the
+    // persona's list or disabled: the Console says which.
+    const overBudget = new Set(measured.listedOnly);
+    // Disabled skills (#287) stay installed and listed, marked, and are never in the prompt.
+    // A list of them that can't be read counts every installed skill as disabled (fail closed).
+    const disabledList = readDisabledMindStoneSkills(skillsDir);
     const skills = discoverMindStoneSkills(skillsDir).map((skill) => ({
       id: skill.id,
       label: skill.label,
@@ -3334,9 +4885,11 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       version: skill.version,
       source: skill.source,
       ...(skill.source === "installed" && !skill.error ? { inPrompt: inPrompt.has(skill.id) } : {}),
+      ...(skill.source === "installed" && !skill.error && overBudget.has(skill.id) ? { overBudget: true } : {}),
+      ...(skill.source === "installed" && (!disabledList.ok || disabledList.ids.has(skill.id)) ? { disabled: true } : {}),
       ...(skill.error ? { error: publicSkillText(skill.error, skillsDir) } : {}),
     }));
-    sendJson(res, 200, { ok: true, skills });
+    sendJson(res, 200, { ok: true, skills, loadOnDemand, ...(disabledList.ok ? {} : { disabledListError: publicSkillText(disabledList.error, skillsDir) }) });
     return;
   }
   const skillReadMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})$/.exec(url.pathname);
@@ -3360,7 +4913,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 404, { ok: false, error: publicSkillText(loaded.error, skillsDir) });
       return;
     }
-    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown: loaded.skill.skillMarkdown ?? "" } });
+    // `outline`: SKILL.md is only the outline the fields make, so an editor sends no instructions
+    // and the draft gets a fresh outline from the edited fields (#287), as the prompt compares it.
+    const skillMarkdown = loaded.skill.skillMarkdown ?? "";
+    const outline = skillMarkdown.trim() === skillOutlineMarkdown(loaded.skill.artifact).trim();
+    const disabledList = loaded.skill.source === "installed" ? readDisabledMindStoneSkills(skillsDir) : undefined;
+    const disabled = disabledList ? !disabledList.ok || disabledList.ids.has(id) : false;
+    sendJson(res, 200, { ok: true, skill: { ...loaded.skill.artifact, source: loaded.skill.source, skillMarkdown, outline, ...(disabled ? { disabled: true } : {}) } });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/personas") {
@@ -3393,6 +4952,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         personaMarkdown: persona.personaMarkdown,
         ...(persona.safetyMarkdown ? { safetyMarkdown: persona.safetyMarkdown } : {}),
         skills: persona.skills,
+        // Listed skills an admin has disabled (#287): kept in the list, left out of its turns.
+        disabledSkills: disabledSkillsAmong(skillsDirFromConfig(gateConfig.config, paths), persona.skills),
         workflows: persona.workflows,
         knowledgebases: persona.knowledgebases,
         privateKnowledgebases: privateDir ? adminKnowledgebaseList(privateDir, kbEmbedder(gateConfig.config), true) : [],
@@ -3416,8 +4977,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       sendJson(res, 404, { ok: false, error: `no workflow named "${id}" that loads` });
       return;
     }
-    // In the shape PATCH takes, so the editor can send back what it read.
-    sendJson(res, 200, { ok: true, id, workflow: workflowForEditing(loaded.workflow, id) });
+    // In the shape PATCH takes, so the editor can send back what it read. Step skills an admin
+    // has disabled (#287) are named beside it: such a step loads none of them.
+    const stepSkills = [...new Set(loaded.workflow.steps.flatMap((step) => step.skills ?? []))];
+    sendJson(res, 200, { ok: true, id, workflow: workflowForEditing(loaded.workflow, id), disabledSkills: disabledSkillsAmong(skillsDirFromConfig(gateConfig.config, paths), stepSkills) });
     return;
   }
   if (req.method === "GET" && url.pathname === "/admin/knowledgebases") {
@@ -3544,6 +5107,78 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     sendJson(res, status, { ok: false, ...body });
   };
 
+  // Reset a connector conversation's classification level (#324 PR 2, §3.3): advanced settings, audited.
+  // The conversation moves to a fresh session, so its history isn't sent again; nothing is relabelled.
+  const classificationResetMatch = /^\/admin\/classification\/sessions\/([0-9a-f]{32})\/reset$/.exec(url.pathname);
+  // Off, the route doesn't exist (as before this PR): it falls through to "not found".
+  if (req.method === "POST" && classificationResetMatch && classificationPolicyFor(gateConfig.config).enabled) {
+    const loaded = classificationPolicyFor(gateConfig.config);
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "resetting a conversation's classification level needs the advanced-settings permission" }, { reason: "advanced", action: "classification_session_reset", conversation: classificationResetMatch[1] });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      const reset = resetClassificationSession(loaded.policy, classificationResetMatch[1]!);
+      if (!reset.ok) {
+        refuse(reset.status, { error: reset.error, code: reset.code }, { reason: reset.code, action: "classification_session_reset", conversation: classificationResetMatch[1] });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "classification_session_reset", conversation: reset.conversation, previousLevel: reset.previousLevel, generation: reset.generation });
+      sendJson(res, 200, { ok: true, conversation: reset.conversation, previousLevel: reset.previousLevel, generation: reset.generation });
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/admin/updates/check") {
+    // "Check now" (#322). Off with updates.check false: no request is made.
+    if (!gateConfig.config || gateConfig.error || !updatesSettings(gateConfig.config).check) {
+      refuse(409, { error: "update checks are off (updates.check is false in the gateway config)" }, { reason: "updates_check_off" });
+      return;
+    }
+    const state = await checkForUpdates({ config: gateConfig.config, dataDir: paths.dataDir });
+    appendAdminAudit(paths.dataDir, { userId, action: "updates_checked", latest: state.latest?.version ?? null, error: state.error });
+    sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/admin/updates/apply") {
+    // An admin's update (#322 part C): recorded for the host updater, which installs it.
+    const body = await readAdminBody(req, res);
+    if (body === undefined) return;
+    await withAdminWriteLock(() => {
+      const view = updatesView(gateConfig.config, paths.dataDir) as { latest?: { version?: string } | null; updateAvailable?: boolean };
+      const decision = decideApply({
+        version: (body as { version?: unknown } | null)?.version,
+        latestVersion: view.latest?.version ?? null,
+        updateAvailable: view.updateAvailable === true,
+        advancedSettings: readAdminPermissions(paths.dataDir).advancedSettings,
+        updater: readUpdaterView(paths.dataDir),
+      });
+      if (!decision.ok) {
+        refuse(decision.status, { error: decision.error }, { reason: decision.reason, target: "update" });
+        return;
+      }
+      const version = (body as { version: string }).version;
+      writeUpdateRequest(paths.dataDir, { version, requestedBy: userId, at: new Date().toISOString() });
+      appendAdminAudit(paths.dataDir, { userId, action: "update_requested", version });
+      sendJson(res, 202, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    });
+    return;
+  }
+
+  if (req.method === "DELETE" && url.pathname === "/admin/updates/request") {
+    // Withdraw a request the updater hasn't picked up yet.
+    await withAdminWriteLock(() => {
+      if (!cancelUpdateRequest(paths.dataDir)) {
+        refuse(404, { error: "no update request is waiting" }, { reason: "no_request", target: "update" });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "update_request_withdrawn" });
+      sendJson(res, 200, { ok: true, ...updatesView(gateConfig.config, paths.dataDir), updater: readUpdaterView(paths.dataDir) });
+    });
+    return;
+  }
+
   if (req.method === "PATCH" && url.pathname === "/admin/user") {
     // Replace the default agent's USER.md with the Console's text (#140). The
     // agent updates this file too, so the etag read with it is required: a
@@ -3598,6 +5233,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const mode = file.exists ? statSync(file.path).mode & 0o777 : 0o600;
       writeFileAtomic(file.path, markdown, mode);
       appendAdminAudit(paths.dataDir, { userId, action: "user_md_replaced", bytes: Buffer.byteLength(markdown, "utf-8") });
+      // Indexed now when it lies where memory files are found (#317); identity files elsewhere are read every turn instead.
+      indexMemoryNow(loaded.config);
       sendJson(res, 200, { ok: true, bytes: Buffer.byteLength(markdown, "utf-8"), etag: userMarkdownEtag(Buffer.from(markdown, "utf-8")) });
     });
     return;
@@ -3780,6 +5417,40 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       }
       appendAdminAudit(paths.dataDir, { userId, action: "skill_installed", skill: id });
       sendJson(res, 200, { ok: true, skill: { id, source: "installed" } });
+    });
+    return;
+  }
+  const skillToggleMatch = /^\/admin\/skills\/([a-z0-9][a-z0-9-]{0,63})\/(disable|enable)$/.exec(url.pathname);
+  if (req.method === "POST" && skillToggleMatch) {
+    // Disable or enable an installed skill (#287). Disabled, it stays
+    // installed but is out of the owner's prompt and every persona and
+    // workflow skill list from the next turn. Disabling needs no
+    // advanced-settings permission (it only takes a skill out of the prompt,
+    // as uninstalling does); enabling puts it back, so it needs the
+    // permission, as installing does. No body.
+    const skillsDir = skillsDirFromConfig(gateConfig.config, paths);
+    const id = skillToggleMatch[1]!;
+    const enable = skillToggleMatch[2] === "enable";
+    if (enable && !readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "enabling a skill needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", skill: id });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      let result: ReturnType<typeof setMindStoneSkillDisabled>;
+      try {
+        result = setMindStoneSkillDisabled(skillsDir, id, !enable);
+      } catch {
+        // A file-system error names a host path: neither the answer nor the audit repeats it.
+        refuse(500, { error: `the list of disabled skills could not be written; skill "${id}" is unchanged`, code: "write_failed" }, { reason: "write_failed", skill: id });
+        return;
+      }
+      if (!result.ok) {
+        const status = result.code === "not_found" ? 404 : 409;
+        refuse(status, { error: result.error, code: result.code }, { reason: result.code, skill: id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: enable ? "skill_enabled" : "skill_disabled", skill: id, ...(result.changed ? {} : { unchanged: true }) });
+      sendJson(res, 200, { ok: true, id, disabled: result.disabled });
     });
     return;
   }
@@ -4214,6 +5885,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           return;
         }
         const { result } = approved;
+        // An approved memory file is searchable now, not at the next turn (#317).
+        if (result.kind === "memory_write" && result.outcome === "approved") indexMemoryNow(approved.config);
         // An approved domain reaches the egress proxy now, not at the sync's next tick (#220).
         if (result.kind === "sandbox_egress" && result.outcome === "approved") {
           try {
@@ -4808,7 +6481,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(400, { error: requested ? `${providerId} has no model named ${requested}` : `${providerId} has no models` }, { reason: "no_model", provider: providerId });
       return;
     }
-    const result = await new PiMindStoneProvider({ agentDir }).testModel(providerId, modelId, PROVIDER_TEST_MS);
+    // The provider Test sends fixed text, no user data: exempt from data classification (§3.4).
+    const result = await withClassificationExempt("provider_test", classificationPolicyFor(loaded.config), () => new PiMindStoneProvider({ agentDir }).testModel(providerId, modelId, PROVIDER_TEST_MS));
     appendAdminAudit(paths.dataDir, { userId, action: "provider_tested", provider: providerId, model: modelId, ok: result.ok });
     if (result.ok) {
       sendJson(res, 200, { ok: true, providerId, model: result.model, latencyMs: result.latencyMs, reply: maskInlineSecrets(result.reply) });
@@ -4924,7 +6598,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       keySource = `secret:${parsed.secret}`;
     } else if (parsed.env) {
       const envValue = process.env[parsed.env];
-      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && holdsGatewayCredential(envValue.trim(), loaded.config, configPath))) {
+      // Compared as the provider key source policy compares it, so the gateway never writes a value it would refuse.
+      if (gatewayCredentialEnvNames(loaded.config).includes(parsed.env) || (envValue !== undefined && carriesGatewayCredential(envValue, loaded.config, configPath))) {
         refuseHostCredential();
         return;
       }
@@ -5042,7 +6717,7 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
           identity: { mode: "defer", selectedAt: now, ...config.onboarding?.identity },
         },
       };
-      const issues = validateMindStoneConfig(next);
+      const issues = validateMindStoneConfig(next, { before: config });
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { reason: "invalid" });
         return;
@@ -5064,7 +6739,101 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const configTarget = realConfigPath(configPath);
       writeFileAtomic(configTarget, `${JSON.stringify(next, null, 2)}\n`, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "onboarding_completed", identityCreated: scaffold.identityCreated, userCreated: scaffold.userCreated });
+      // As USER.md above: indexed now when the scaffold lies where memory files are found (#317).
+      indexMemoryNow(next);
       sendJson(res, 200, { ok: true, identity: scaffold.identityCreated ? "created" : "kept", user: scaffold.userCreated ? "created" : "kept" });
+    });
+    return;
+  }
+
+  const learnedUndo = /^\/admin\/memory\/learned\/([^/]+)\/undo$/.exec(url.pathname);
+  if (req.method === "POST" && learnedUndo) {
+    // Undo a learned memory (#317 phase 2): out of memory and out of recall at once, the file kept
+    // under learned/.undone/. Removing is free: no advanced permission. Only a learned memory's id,
+    // which names its file exactly (no path in it), is accepted.
+    let id = "";
+    try {
+      id = decodeURIComponent(learnedUndo[1]!);
+    } catch {
+      // Not a valid id: refused below.
+    }
+    if (!isLearnedMemoryFileId(id)) {
+      refuse(400, { error: "not a learned memory id" }, { reason: "invalid", target: "memory_learned", id: learnedUndo[1]!.slice(0, 80) });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      const loaded = loadMindStoneConfig(configPath);
+      if (loaded.error) {
+        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+        return;
+      }
+      // The owner rule (#188): the install's learned memories are every admin's; a Console user's are theirs alone.
+      const undoViewer = consoleUserOwnerKey(userId);
+      const undo = undoLearnedMemory({ config: loaded.config, paths, id, include: ({ sessionKey }) => { const owner = learnedMemoryOwnerKey(sessionKey); return owner === INSTALL_OWNER_KEY || owner === undoViewer; } });
+      if (!undo.ok) {
+        refuse(undo.status, { error: undo.error }, { reason: undo.status === 404 ? "not_found" : "already_undone", target: "memory_learned", id });
+        return;
+      }
+      try {
+        unindexMemoryFiles(loaded.config, [undo.file]);
+      } catch (error) {
+        // Still recallable: the undo is taken back whole, so the list and recall agree.
+        restoreLearnedMemory(undo);
+        console.warn(`[mindstone] undoing a learned memory failed at the index: ${error instanceof Error ? error.message : String(error)}`);
+        refuse(503, { error: "the memory index couldn't be updated; nothing was undone, try again" }, { reason: "index_failed", target: "memory_learned", id });
+        return;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "memory_learned_undone", id, kind: undo.kind });
+      sendJson(res, 200, { ok: true, id, undone: true });
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/admin/memory/settings") {
+    // The owner's weighting settings on one of their memories (#188): critical, evergreen, halfLifeDays (null clears it).
+    // The same owner rule and the same 404 as GET /admin/memory/weights. Free (no advanced permission): it is the owner
+    // editing their own memory, as they could in its file. A memory file's front matter is rewritten (body untouched);
+    // a transcript chunk's or local document's settings go to the weights sidecar. Every change is in the weight log.
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    const allowed = new Set(["memoryId", "chunkId", "critical", "evergreen", "halfLifeDays"]);
+    const id = typeof body.memoryId === "string" ? body.memoryId.trim() : typeof body.chunkId === "string" ? body.chunkId.trim() : "";
+    const settingKeys = ["critical", "evergreen", "halfLifeDays"].filter((key) => key in body);
+    if (Object.keys(body).some((key) => !allowed.has(key)) || ("memoryId" in body) === ("chunkId" in body) || !id || id.length > 1024 || /[\u0000-\u001f]/.test(id)
+      || settingKeys.length === 0
+      || ("critical" in body && typeof body.critical !== "boolean") || ("evergreen" in body && typeof body.evergreen !== "boolean") || ("halfLifeDays" in body && !isHalfLifeDays(body.halfLifeDays))) {
+      refuse(400, { error: 'send { "memoryId" (or "chunkId"), and any of "critical" (true or false), "evergreen" (true or false), "halfLifeDays" (a whole number from 1 to 3650, or null to clear) }' }, { reason: "invalid", target: "memory_settings" });
+      return;
+    }
+    await withAdminWriteLock(() => {
+      const loaded = loadMindStoneConfig(configPath);
+      if (loaded.error) {
+        sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+        return;
+      }
+      const memory = resolveWeightableMemories([id], { config: loaded.config, paths }).get(id);
+      if (!memory || !adminMayManageMemory(memory, consoleUserOwnerKey(userId))) {
+        refuse(404, { error: NO_WEIGHABLE_MEMORY }, { reason: "not_found", target: "memory_settings" });
+        return;
+      }
+      let result: ReturnType<typeof setMemoryWeightSettings>;
+      try {
+        result = setMemoryWeightSettings({
+          memory,
+          paths,
+          ...("critical" in body ? { critical: body.critical as boolean } : {}),
+          ...("evergreen" in body ? { evergreen: body.evergreen as boolean } : {}),
+          ...("halfLifeDays" in body ? { halfLifeDays: body.halfLifeDays as number | null } : {}),
+        });
+      } catch (error) {
+        if (error instanceof ExperientialStoreError) {
+          refuse(409, { error: error.message }, { reason: "store", target: "memory_settings" });
+          return;
+        }
+        throw error;
+      }
+      appendAdminAudit(paths.dataDir, { userId, action: "memory_settings_changed", memoryId: memory.memoryId, settings: settingKeys });
+      sendJson(res, 200, { ok: true, memoryId: memory.memoryId, weights: result.fields });
     });
     return;
   }
@@ -5089,12 +6858,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       return;
     }
     const candidate: MindStoneConfig = { ...loaded.config, memory: { ...loaded.config?.memory, embeddingProvider: spec } };
+    // The address this check embeds at (#411), masked, for the error, the audit entry and the log.
+    const resolved = resolveMemoryEmbeddingProviderConfig(candidate);
+    const embedUrl = resolved?.baseUrl ? displayEmbeddingUrl(`${resolved.baseUrl}/embeddings`) : undefined;
     const probe = await withTimeout(probeMemoryEmbeddingProvider(candidate, process.env, { timeoutMs: MEMORY_CHECK_EMBED_MS }), MEMORY_CHECK_MS, undefined);
     const ok = Boolean(probe && !probe.error && probe.dimensions);
-    const error = !probe ? `no answer within ${MEMORY_CHECK_MS / 1000} s` : probe.error ?? (probe.dimensions ? undefined : "the provider returned no embedding");
-    const missingModel = !ok && spec.startsWith("ollama:") && /not found|pull/i.test(error ?? "");
+    const failure = !probe
+      ? `no answer${embedUrl ? ` from ${embedUrl}` : ""} within ${MEMORY_CHECK_MS / 1000} s (a model that is still loading can take longer)`
+      : probe.error ?? (probe.dimensions ? undefined : `${embedUrl ?? "the provider"} returned no embedding`);
+    // The text is masked again, as elsewhere in the admin API.
+    const error = failure === undefined ? undefined : maskInlineSecrets(failure);
+    // Ollama's own text for a model it doesn't have (an HTTP error), never the address around it.
+    const missingModel = !ok && spec.startsWith("ollama:") && probe?.httpStatus !== undefined && /not found|pull/i.test(probe.httpMessage ?? "");
     lastMissingOllamaModel = missingModel ? spec.slice("ollama:".length) : undefined;
-    appendAdminAudit(paths.dataDir, { userId, action: "memory_checked", embeddingProvider: spec, ok });
+    appendAdminAudit(paths.dataDir, { userId, action: "memory_checked", embeddingProvider: spec, ok, ...(embedUrl ? { url: maskUrlCredentials(embedUrl) } : {}), ...(error ? { error } : {}) });
+    if (error) console.warn(`[mindstone] memory check of ${spec} failed: ${error}`);
     // Memories another model embedded are embedded again after a switch, and
     // until then found only by their words (#140): the check says how many.
     const index = ok && probe!.providerId && probe!.model
@@ -5130,8 +6908,15 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       refuse(409, { error: "download the model the memory check reported missing: run the check first" }, { reason: "not_checked" });
       return;
     }
-    const resolved = resolveMemoryEmbeddingProviderConfig({ memory: { embeddingProvider: `ollama:${model}` } });
-    const root = (resolved?.baseUrl ?? "http://127.0.0.1:11434/v1").replace(/\/v1$/, "");
+    // The embedding address the check used (#411): with the saved config, so a registered Ollama provider is
+    // read from the agent directory the gateway uses (routing.pi.agentDir when it is set).
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const resolved = resolveMemoryEmbeddingProviderConfig({ ...loaded.config, memory: { ...loaded.config?.memory, embeddingProvider: `ollama:${model}` } });
+    const root = (resolved?.baseUrl ?? DEFAULT_OLLAMA_EMBEDDING_BASE_URL).replace(/\/v1$/, "");
     ollamaPullRunning = true;
     // A client that gives up frees the slot: the download is stopped.
     const clientGone = new AbortController();
@@ -5154,6 +6939,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model, stream: true }),
+        // A saved provider address's redirect isn't followed, as for its embeds (#411).
+        redirect: resolved?.followRedirects === false ? "error" : "follow",
         signal: AbortSignal.any([AbortSignal.timeout(OLLAMA_PULL_MS), clientGone.signal]),
       });
       answered = true;
@@ -5193,6 +6980,73 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/admin/connectors/teams/test") {
+    // The Teams connector's own check (#405): a real client-credentials token request to the tenant's Entra
+    // token endpoint with the saved app id and client secret (the connector's probe). It sends the stored
+    // secret to that endpoint, so it needs the advanced-settings permission, like saving the settings. The
+    // answer and the audit carry ok and the connector's fixed detail (an HTTP status and OAuth error code at
+    // most), redacted with the secret and the token; never the secret.
+    const body = await readAdminBody(req, res);
+    if (!body) return;
+    if (Object.keys(body).length > 0) {
+      refuse(400, { error: "the body must be empty ({})" }, { reason: "invalid", target: "teams_test" });
+      return;
+    }
+    if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+      refuse(403, { error: "testing the Teams settings needs the advanced-settings permission", code: "advanced" }, { reason: "advanced", target: "teams_test" });
+      return;
+    }
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) {
+      sendJson(res, 503, { ok: false, error: CONFIG_UNREADABLE });
+      return;
+    }
+    const channelConfig = ((loaded.config?.channels ?? {}) as Record<string, unknown>).teams;
+    if (!channelConfig || typeof channelConfig !== "object" || Array.isArray(channelConfig)) {
+      refuse(409, { error: "Microsoft Teams isn't configured yet: save its settings first" }, { reason: "not_configured", target: "teams_test" });
+      return;
+    }
+    const teamsConfig = channelConfig as Record<string, unknown>;
+    // The client secret's reference may not name a gateway credential or another connector's token (#415 review).
+    const credentialProblem = connectorCredentialProblem("teams", teamsConfig, loaded.config, configPath, paths);
+    if (credentialProblem) {
+      refuse(422, { error: `the Teams client secret reference names ${credentialProblem}, which Teams can't use; set it on the gateway host to the Teams secret` }, { reason: "credential_refused", target: "teams_test" });
+      return;
+    }
+    // At most TEAMS_TEST_LIMIT tests a minute: repeated invalid_client answers can get the app throttled by Entra.
+    const now = Date.now();
+    while (teamsTestTimes.length > 0 && now - teamsTestTimes[0]! > TEAMS_TEST_WINDOW_MS) teamsTestTimes.shift();
+    if (teamsTestTimes.length >= TEAMS_TEST_LIMIT) {
+      refuse(429, { error: `Teams was tested ${teamsTestTimes.length} times in the last minute; wait a minute and test again` }, { reason: "rate_limited", target: "teams_test" });
+      return;
+    }
+    teamsTestTimes.push(now);
+    const secrets = new Set<string>();
+    const ref = connectorCredentialRefFromChannelConfig(teamsConfig);
+    const resolved = ref ? resolveConnectorCredential(ref) : undefined;
+    if (resolved?.present) secrets.add(resolved.value);
+    const ctx: ConnectorContext = {
+      config: loaded.config,
+      channelConfig: teamsConfig,
+      credential: resolved?.present ? resolved.value : undefined,
+      registerSecret: (value) => {
+        if (value) secrets.add(value);
+      },
+    };
+    let result: { ok: boolean; detail?: string };
+    try {
+      result = await TEAMS_CONNECTOR_IMPL.probe!(ctx);
+    } catch (error) {
+      result = { ok: false, detail: error instanceof Error ? error.message : String(error) };
+    }
+    let detail = result.detail ?? "";
+    for (const secret of [...secrets].flatMap(credentialForms).sort((a, b) => b.length - a.length)) detail = detail.split(secret).join("***");
+    detail = maskInlineSecrets(detail).slice(0, 500);
+    appendAdminAudit(paths.dataDir, { userId, action: "connector_tested", connector: "teams", ok: result.ok === true, tokenHost: teamsTokenHost(teamsConfig) });
+    sendJson(res, 200, { ok: true, test: { ok: result.ok === true, detail } });
+    return;
+  }
+
   const sectionMatch = /^\/admin\/config\/([A-Za-z]+)$/.exec(url.pathname);
   if (req.method === "PATCH" && sectionMatch) {
     const section = sectionMatch[1]!;
@@ -5202,6 +7056,12 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     }
     const patch = await readAdminBody(req, res);
     if (!patch) return;
+    // The price table has its own route (#323): read and saved whole there, unmasked, with its own etag.
+    // Merged here it would meet the masked copy, and a list is replaced whole.
+    if (section === "usage" && Object.prototype.hasOwnProperty.call(patch, "prices")) {
+      sendJson(res, 400, { ok: false, error: "the price table is saved with PUT /admin/usage/prices, not here" });
+      return;
+    }
     if (jsonDepth(patch) > MAX_PATCH_DEPTH) {
       sendJson(res, 400, { ok: false, error: "the patch is nested too deeply" });
       return;
@@ -5224,7 +7084,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       let merged: unknown;
       const touched = { secrets: false };
       try {
-        merged = mergeConfigPatch(current[section], patch, section, false, 0, touched);
+        // Saving an embedding provider ends a skipped memory step.
+        merged = withoutMemorySkip(section, mergeConfigPatch(current[section], patch, section, false, 0, touched));
       } catch (error) {
         refuse(400, { error: error instanceof AdminPatchError ? error.message : "the patch could not be applied" }, { section, reason: "bad_patch" });
         return;
@@ -5243,25 +7104,114 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       const next = { ...current, [section]: merged } as MindStoneConfig;
       // Gateway auth and the admin credential are set on the gateway host,
       // never from the Console, even with the permission: a change there can
-      // open the gateway or lock everyone out (#38 review).
-      const hostOnly = changed.filter((path) => /^gateway\.(auth|admin)(\.|$)/.test(path));
+      // open the gateway or lock everyone out (#38 review). So is every setting whose value is a file or
+      // folder on the gateway host (hostOnlyConfigChange). A value sent back unchanged isn't a change.
+      const hostOnly = changed.filter((path) => hostOnlyConfigChange(path, current, next));
       const nextAuth = resolveGatewayAuthRequirement({ config: next.gateway?.auth, configPath });
       if (hostOnly.length > 0 || !nextAuth.enabled || nextAuth.mode === "misconfigured") {
         refuse(422, {
-          error: "gateway auth and the admin credential can only be changed on the gateway host",
+          error: "this setting can only be changed on the gateway host",
           errors: hostOnly.map((path) => ({ path, error: "set on the gateway host" })),
         }, { section, reason: "host_only", paths: hostOnly });
         return;
       }
+      // Data classification (#324): every change needs the advanced-settings permission, checked
+      // first so the validator below answers only those who may write. The block is then checked as
+      // the gateway will read it: one that doesn't validate is refused while it would be on, so an
+      // invalid `enabled: true` (which refuses every chat turn) is never stored. An invalid block that
+      // is off is stored with its problems as warnings, so a broken block can always be turned off.
+      let classificationWarnings: string[] = [];
+      if (section === "classification") {
+        if (!readAdminPermissions(paths.dataDir).advancedSettings) {
+          refuse(403, {
+            error: "these settings need the advanced-settings permission",
+            errors: changed.map((path) => ({ path, error: "needs the advanced-settings permission" })),
+          }, { section, reason: "advanced", advanced: changed });
+          return;
+        }
+        const resolved = resolveClassificationPolicy(merged);
+        const turnsOn = typeof merged === "object" && merged !== null && (merged as { enabled?: unknown }).enabled === true;
+        if (!resolved.ok && turnsOn) {
+          refuse(422, { error: "the classification settings don't validate, so they can't be turned on", errors: resolved.errors.map((issue) => ({ error: classificationIssueText(issue) })) }, { section, reason: "classification_invalid" });
+          return;
+        }
+        classificationWarnings = [...(resolved.ok ? [] : resolved.errors.map((issue) => `not valid (classification is off, so nothing is refused): ${issue}`)), ...resolved.warnings].map((issue) => classificationIssueText(issue));
+      }
+      // Agent descriptions (#452): one the Console can't show is refused as invalid, with or without the
+      // advanced-settings permission, and the refusal says what is wrong.
+      if (section === "agents") {
+        const descriptionErrors = agentDescriptionErrors(current.agents, merged);
+        if (descriptionErrors.length > 0) {
+          refuse(422, { error: descriptionErrors[0]!.error, errors: descriptionErrors }, { section, reason: "invalid", paths: descriptionErrors.map((entry) => entry.path) });
+          return;
+        }
+      }
       let issues: string[];
       try {
-        issues = validateMindStoneConfig(next);
+        issues = validateMindStoneConfig(next, { before: current }); // an id already in the config never blocks an unrelated save
       } catch {
         issues = ["the new config has a value of the wrong type"];
       }
       if (issues.length > 0) {
         refuse(422, { error: "the change doesn't validate", errors: issues.map((issue) => ({ error: issue })) }, { section, reason: "invalid" });
         return;
+      }
+      // Microsoft Teams (#405): a change to channels.teams is checked as the connector reads it (GUIDs, lower-case
+      // object ids, documented Bot Connector hosts, the tenant's Entra token endpoint).
+      // - Where the client secret and the ids are read from and whose signing keys are trusted are set on the
+      //   gateway host, on or off (#415 review); a new tokenUrl that isn't the tenant's Entra endpoint is refused
+      //   on or off too.
+      // - Other problems are refused while the connector would be on, but only in the fields this write changes
+      //   (or all of them when it turns Teams on), so an unrelated stored problem doesn't block narrowing
+      //   allowedSenders; the rest are warnings. A broken section can always be turned off.
+      let teamsWarnings: string[] = [];
+      if (section === "channels" && changed.some((path) => path === "channels.teams" || path.startsWith("channels.teams."))) {
+        const before = (current.channels as Record<string, unknown> | undefined)?.teams;
+        const teamsSection = (merged as Record<string, unknown> | undefined)?.teams;
+        const hostOnly = teamsHostOnlyChanges(before, teamsSection);
+        if (hostOnly.length > 0) {
+          refuse(422, {
+            error: "where the Teams client secret and ids are read from and whose signing keys are trusted are set on the gateway host",
+            errors: hostOnly.map((field) => ({ path: `channels.teams.${field}`, error: field === "tokenFile" ? "set on the gateway host (from the Console, only secrets/teams-app.secret)" : "set on the gateway host" })),
+          }, { section, reason: "host_only", paths: hostOnly.map((field) => `channels.teams.${field}`) });
+          return;
+        }
+        const problems = teamsChannelConfigProblems(teamsSection);
+        const teamsOn = teamsSectionOn(teamsSection);
+        const wasOn = teamsSectionOn(before);
+        const was = before && typeof before === "object" && !Array.isArray(before) ? (before as Record<string, unknown>) : undefined;
+        const now = teamsSection && typeof teamsSection === "object" && !Array.isArray(teamsSection) ? (teamsSection as Record<string, unknown>) : {};
+        // A field and the settings that can supply it count as one (removing appIdEnv changes "appId").
+        const fieldChanged = (field: string) => !was || field === "" || (Object.hasOwn(TEAMS_FIELD_GROUPS, field) ? TEAMS_FIELD_GROUPS[field]! : [field]).some((key) => JSON.stringify(was[key]) !== JSON.stringify(now[key]));
+        // tokenUrl is refused on or off, but only when this write changes it: a stored one is refused at Test and startup.
+        // The on-or-off rule for tokenUrl stays "this write changes tokenUrl itself"; while Teams is on, a tenant change
+        // that makes it wrong counts too (its field group).
+        const tokenUrlChanged = !was || JSON.stringify(was.tokenUrl) !== JSON.stringify(now.tokenUrl);
+        const refused = problems.filter((problem) => !problem.warning && ((problem.field === "tokenUrl" && tokenUrlChanged) || (teamsOn && (!wasOn || fieldChanged(problem.field)))));
+        if (refused.length > 0) {
+          refuse(422, { error: "the Microsoft Teams settings don't validate", errors: refused.map((problem) => ({ path: `channels.teams${problem.field ? `.${problem.field}` : ""}`, error: problem.error })) }, { section, reason: "teams_invalid" });
+          return;
+        }
+        teamsWarnings = problems.map((problem) => problem.warning ? problem.error : `not valid (${teamsOn ? "not changed by this save" : "Teams is off, so it isn't used"}): ${problem.error}`);
+      }
+      // An id already in the host's config that isn't one folder name doesn't block this save (configIdIssues counts
+      // only what the write sets or changes), but the admin hears about it (GHSA-95v5-rhf2-g45c).
+      const storedIdNote = configIdIssues(next).length > 0 ? [STORED_ID_NOTE] : [];
+      // A connector's service URLs and credential settings are set on the gateway host (GHSA-95v5-rhf2-g45c): an admin
+      // write may only remove one, or point a token file at the one the Console stores for that connector; a value
+      // equal to the stored one is no change, so a whole section sent back saves. Refused with or without the
+      // advanced-settings permission, for every connector.
+      if (section === "channels") {
+        const channelsBefore = (current.channels ?? {}) as Record<string, unknown>;
+        const channelsAfter = (merged ?? {}) as Record<string, unknown>;
+        const connectorProblems = Object.keys(channelsAfter).flatMap((id) => connectorWriteProblems(id, channelsBefore[id], channelsAfter[id]));
+        if (connectorProblems.length > 0) {
+          refuse(422, {
+            error: "a connector's service URLs and credential settings are set on the gateway host",
+            errors: connectorProblems,
+          }, { section, reason: "host_only", paths: connectorProblems.map((problem) => problem.path) });
+          return;
+        }
       }
       const advanced = changed.filter((path) => isAdvancedChange(path, next, current));
       if (advanced.length > 0 && !readAdminPermissions(paths.dataDir).advancedSettings) {
@@ -5278,7 +7228,9 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       writeFileAtomic(configTarget, nextText, fileMode(configTarget, 0o600));
       appendAdminAudit(paths.dataDir, { userId, action: "config_patched", section, changed, advanced });
       const restartRequired = changed.some((path) => path.startsWith("channels.") || path === "channels" || /^gateway\.(host|port|auth|admin)/.test(path));
-      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText) });
+      // A patch is one section, so classification's and Teams' warnings never meet; an id note can join either.
+      const warnings = [...classificationWarnings, ...teamsWarnings, ...storedIdNote];
+      sendJson(res, 200, { ok: true, changed, restartRequired, etag: configEtag(nextText), ...(warnings.length ? { warnings } : {}) });
     });
     return;
   }
@@ -5404,6 +7356,13 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         // covers (#78 review). So the file is created exclusively, and if a
         // protected file that was missing now exists, this name reached it:
         // it's removed and refused, whatever the folding or link chain.
+        // A new file takes only an allowed name (secretNameAllowed): checked after the guards above, so their own
+        // refusals still answer first. A file already stored under another name can still be read, and replaced
+        // under the rules above.
+        if (!secretNameAllowed(name)) {
+          refuse(422, { error: "secret names end in .secret (lower-case letters, digits and dashes before it), or are a name the Console's cards use" }, { reason: "name_not_allowed", secret: name });
+          return;
+        }
         const missing = [...hostCredentials, ...connectorFiles.read].filter((file) => !existsSync(file));
         if (!createFileExclusive(target, value, 0o600)) {
           sendJson(res, 409, { ok: false, error: "a secret with this name was created meanwhile; try again" });
@@ -5445,6 +7404,85 @@ function normalizeConfirmation(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().replace(/\s+/g, " ").toLowerCase() : undefined;
 }
 const CONFIG_UNREADABLE = "the config file doesn't load; run mindstone doctor on the gateway host";
+/** Said on a save when the host's config already holds an agent, persona or workflow id that isn't one folder name. */
+const STORED_ID_NOTE = "an agent, persona or workflow id already in the gateway host's config isn't one folder name; it is left as it is and not used to build a file path. Fix it in the config file on the gateway host (mindstone doctor: config.ids)";
+
+/**
+ * Config settings that are set on the gateway host only, refused in admin writes with or without the advanced-settings
+ * permission (a value sent back unchanged isn't a change). GHSA-95v5-rhf2-g45c.
+ * - Gateway auth and the admin credential.
+ * - Every setting whose value is a file or folder on the gateway host. The ones the gateway, the agent runtime and the
+ *   loaders read today are listed (HOST_ONLY_CONFIG_PATH), refused whatever the value, a switch or an object included.
+ *   Any other setting named as a file or folder (PATH_SETTING_NAME) whose value is text, a list or an object is
+ *   host-only too, so one added later is host-only until ADMIN_PATH_SETTINGS lists it with its reason.
+ */
+const HOST_ONLY_CONFIG_PATH = new RegExp([
+  /^gateway\.(auth|admin)(\.|$)/,
+  /^routing\.pi\.(agentDir|additionalExtensionPaths|additionalSkillPaths|additionalPromptTemplatePaths|additionalThemePaths)(\.|$)/,
+  /^routing\.mock\.captureFile(\.|$)/,
+  /^workspace\.root(\.|$)/,
+  /^agents\..+\.(identityPath|userPath)(\.|$)/,
+  /^memory\.files\.(memoryDir|journalsDir|logPath|indexPath)(\.|$)/,
+  /^(personas|workflows|skills|knowledgebases|packs)\.dir(\.|$)/,
+  /^channels\.loopback\.spoolDir(\.|$)/,
+].map((pattern) => pattern.source).join("|"));
+
+/** A setting named as a file or folder: dir, root, path, file, or a name ending in Dir, Root, Path, File, Directory or Folder (plural too). */
+const PATH_SETTING_NAME = /^(dirs?|roots?|paths?|files?|director(y|ies)|folders?)$|[a-z0-9](Dirs?|Roots?|Paths?|Files?|Director(y|ies)|Folders?)$/;
+
+/** Sections whose next key is a name someone chose (an agent's id, a connector's id), not a setting. */
+const NAMED_ENTRY_SECTIONS = new Set(["agents", "channels"]);
+
+/** Settings named like a folder that hold other settings, not a location: `memory.files` (the file memory's switches and paths). */
+const SETTING_GROUPS_NAMED_LIKE_PATHS = new Set(["memory.files"]);
+
+/**
+ * The file settings an admin write may change, each with why it is safe. Nothing else named as a file or folder is.
+ * - A connector's credential file (`channels.<id>.<name>File`): the connector check refuses every value but the stored
+ *   secret the Console's card writes for it (CONSOLE_TOKEN_FILES), each a name on the secrets route's allow-list.
+ * - The Brave key (`tools.web.search.tokenFile`): validated as `secrets/<name>` (webToolsConfigIssues), and read at each
+ *   call through readProviderSecret's guards, so never a gateway credential or a connector's token.
+ */
+const ADMIN_PATH_SETTINGS: readonly RegExp[] = [/^channels\.[^.]+\.[A-Za-z]*File$/, /^tools\.web\.search\.tokenFile$/];
+
+/** The value at a dotted path (a path from changedPaths), or undefined. */
+function configValueAt(root: unknown, path: string): unknown {
+  let value = root;
+  for (const key of path.split(".")) {
+    if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, key)) return undefined;
+    value = (value as Record<string, unknown>)[key];
+  }
+  return value;
+}
+
+/**
+ * Whether an admin write may not make this change (a path from changedPaths, in the config before and after the write):
+ * - a listed host-only setting, or anything nested under one;
+ * - a setting named as a file or folder (the setting itself, or a setting it is nested under, so an object written in
+ *   place of text counts too) whose value is anything but a switch or a number, a removal included, unless
+ *   ADMIN_PATH_SETTINGS lists it. A name an admin chose for an entry (an agent's or a connector's id) is not a setting.
+ * Removing a whole agent or connector entry removes its host-set settings with it, and that is allowed: what is
+ * refused is changing or removing one of them on its own.
+ */
+function hostOnlyConfigChange(path: string, current: unknown, next: unknown): boolean {
+  const segments = path.split(".");
+  const named = NAMED_ENTRY_SECTIONS.has(segments[0]!);
+  if (named && segments.length > 2) {
+    const entry = segments.slice(0, 2).join(".");
+    if (configValueAt(current, entry) !== undefined && configValueAt(next, entry) === undefined) return false;
+  }
+  if (HOST_ONLY_CONFIG_PATH.test(path)) return true;
+  if (ADMIN_PATH_SETTINGS.some((pattern) => pattern.test(path))) return false;
+  const isSetting = (index: number) => index > 0 && !(named && index === 1);
+  // A setting it is nested under: always an object on one side, so a location written as an object.
+  for (let index = 1; index < segments.length - 1; index += 1) {
+    if (isSetting(index) && PATH_SETTING_NAME.test(segments[index]!) && !SETTING_GROUPS_NAMED_LIKE_PATHS.has(segments.slice(0, index + 1).join("."))) return true;
+  }
+  const leaf = segments.length - 1;
+  if (!isSetting(leaf) || !PATH_SETTING_NAME.test(segments[leaf]!)) return false;
+  const location = (value: unknown) => value !== undefined && typeof value !== "boolean" && typeof value !== "number";
+  return location(configValueAt(current, path)) || location(configValueAt(next, path));
+}
 
 /** Admin writes run one at a time, so each reads the config and permission it writes against. */
 let adminWriteChain: Promise<void> = Promise.resolve();
@@ -5572,50 +7610,6 @@ function pointsAtSameFile(a: string, b: string): boolean {
   return withLinkTarget(a).some((x) => withLinkTarget(b).some((y) => sameFile(x, y)));
 }
 
-/**
- * Names of the environment variables holding the gateway's own credentials,
- * the defaults included (gateway-auth.ts reads MINDSTONE_AGENT_GATEWAY_TOKEN
- * and _PASSWORD when none is configured).
- */
-function gatewayCredentialEnvNames(config: MindStoneConfig | undefined): string[] {
-  const gateway = config?.gateway as { auth?: { tokenEnv?: unknown; passwordEnv?: unknown }; admin?: { tokenEnv?: unknown } } | undefined;
-  return [gateway?.auth?.tokenEnv, gateway?.auth?.passwordEnv, gateway?.admin?.tokenEnv, "MINDSTONE_AGENT_GATEWAY_TOKEN", "MINDSTONE_AGENT_GATEWAY_PASSWORD"]
-    .filter((name): name is string => typeof name === "string" && name.trim() !== "")
-    .map((name) => name.trim());
-}
-
-/**
- * Whether a value is one of the gateway's own credentials: the credential in
- * use, or what any configured credential file holds (a file another setting
- * takes precedence over is still the gateway's).
- */
-function holdsGatewayCredential(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  if (isGatewayCredentialValue(value, config, configPath)) return true;
-  return hostCredentialFiles(config, configPath).some((file) => {
-    try {
-      const held = readFileSync(file, "utf-8").trim();
-      return held.length > 0 && held === value;
-    } catch {
-      return false;
-    }
-  });
-}
-
-/**
- * Whether a value is the service token or password as the gateway resolves
- * them, or the admin credential (by its digest). Catches a credential copied
- * into a secret or another variable.
- */
-function isGatewayCredentialValue(value: string, config: MindStoneConfig | undefined, configPath: string): boolean {
-  const candidate = value.trim();
-  if (!candidate) return false;
-  const auth = resolveGatewayAuthRequirement({ config: config?.gateway?.auth as Parameters<typeof resolveGatewayAuthRequirement>[0]["config"], configPath });
-  const resolved = auth as { token?: string; password?: string };
-  if ((resolved.token && resolved.token.trim() === candidate) || (resolved.password && resolved.password.trim() === candidate)) return true;
-  const adminDigest = resolveAdminDigest(config, configPath);
-  return Boolean(adminDigest && createHash("sha256").update(candidate).digest().equals(adminDigest));
-}
-
 /** Providers in the isolated models.json for the Console: URL credentials masked, and the key only named, never shown. */
 function registeredProviders(agentDir: string): {
   unreadable: boolean;
@@ -5677,6 +7671,61 @@ function mcpAdminView(registry: McpRegistry): { servers: Array<Record<string, un
 
 /** How long the Console's provider Test waits: inside the Console proxy's 15 s timeout. */
 const PROVIDER_TEST_MS = 12_000;
+
+/** Connectors that may share one OAuth credential (one Google Cloud project can serve both, CALENDAR_CONNECTOR.md). */
+const SHARED_CREDENTIAL_GROUPS: ReadonlyArray<ReadonlySet<string>> = [new Set(["email", "calendar"])];
+
+/**
+ * Why a connector's credential settings are refused at startup, or undefined (GHSA-95v5-rhf2-g45c): any of its `…Env` or `…File` settings names one of the gateway's own credentials
+ * (readProviderSecret's guards: gatewayCredentialEnvNames, hostCredentialFiles, holdsGatewayCredential), or its
+ * token (tokenEnv / tokenFile) is another connector's, except within a group that may share one. Names a kind only,
+ * never a value.
+ */
+function connectorCredentialProblem(
+  connectorId: string,
+  channelConfig: Record<string, unknown>,
+  config: MindStoneConfig | undefined,
+  configPath: string,
+  paths: MindStoneRuntimePaths,
+): string | undefined {
+  const gatewayEnvs = gatewayCredentialEnvNames(config);
+  const hostFiles = hostCredentialFiles(config, configPath);
+  for (const [key, raw] of Object.entries(channelConfig)) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const value = raw.trim();
+    if (/Env$/.test(key)) {
+      if (gatewayEnvs.includes(value)) return "a gateway credential";
+      const held = process.env[value]?.trim();
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+    } else if (/File$/.test(key)) {
+      const file = resolveConnectorSecretPath(value, paths);
+      if (hostFiles.some((hostFile) => pointsAtSameFile(hostFile, file))) return "a gateway credential";
+      let held = "";
+      try {
+        if (lstatSync(file).isFile()) held = readFileSync(file, "utf-8").trim();
+      } catch {
+        // Missing: the connector reports it as unresolved.
+      }
+      if (held && holdsGatewayCredential(held, config, configPath)) return "a gateway credential";
+    }
+  }
+  const env = typeof channelConfig.tokenEnv === "string" ? channelConfig.tokenEnv.trim() : "";
+  const fileRef = typeof channelConfig.tokenFile === "string" ? channelConfig.tokenFile.trim() : "";
+  const file = fileRef ? resolveConnectorSecretPath(fileRef, paths) : undefined;
+  for (const [id, section] of Object.entries((config?.channels ?? {}) as Record<string, unknown>)) {
+    if (id === connectorId || !section || typeof section !== "object" || Array.isArray(section)) continue;
+    if (SHARED_CREDENTIAL_GROUPS.some((group) => group.has(id) && group.has(connectorId))) continue;
+    const other = section as Record<string, unknown>;
+    if (env && typeof other.tokenEnv === "string" && other.tokenEnv.trim() === env) return "another connector's token";
+    if (file && connectorTokenFiles({ channels: { [id]: other } } as MindStoneConfig, configPath, paths).all.some((held) => pointsAtSameFile(held, file))) return "another connector's token";
+  }
+  return undefined;
+}
+
+/** When the Teams Test route ran, for its rate limit (#415 review). */
+const teamsTestTimes: number[] = [];
+const TEAMS_TEST_LIMIT = 5;
+const TEAMS_TEST_WINDOW_MS = 60_000;
 
 /**
  * A stored secret for a model provider, with the guards every provider key
@@ -5783,14 +7832,6 @@ function parseProviderRegistration(
     baseUrl,
     ...(models ? { models } : {}),
   };
-}
-
-/** Absolute paths of the files holding the gateway's own credentials (auth and admin token files). */
-function hostCredentialFiles(config: MindStoneConfig | undefined, configPath: string): string[] {
-  const gateway = config?.gateway as { auth?: { tokenFile?: unknown }; admin?: { tokenFile?: unknown } } | undefined;
-  return [gateway?.auth?.tokenFile, gateway?.admin?.tokenFile]
-    .filter((file): file is string => typeof file === "string" && file.trim() !== "")
-    .map((file) => (isAbsolute(file) ? resolvePath(file) : resolvePath(dirname(configPath), file)));
 }
 
 /** A JSON object body, or an error response (then undefined). */
@@ -6108,6 +8149,14 @@ const APPROVAL_PATH = /^\/admin\/approvals\/([0-9a-f-]{8,36})(?:\/(approve|rejec
 
 /** What the approvals list shows: no draft text, memory content or mutation data. */
 /** A skill error for the Console: paths relative to the skills directory, and no CLI flags (#104). */
+/** The ids among `ids` that are installed skills an admin has disabled (#287); all installed ones when the list can't be read. */
+function disabledSkillsAmong(skillsDir: string, ids: string[]): string[] {
+  if (ids.length === 0) return [];
+  const disabled = readDisabledMindStoneSkills(skillsDir);
+  const installed = new Set(discoverMindStoneSkills(skillsDir).filter((skill) => skill.source === "installed" && !skill.error).map((skill) => skill.id));
+  return ids.filter((id) => installed.has(id) && (!disabled.ok || disabled.ids.has(id)));
+}
+
 function publicSkillText(text: string, skillsDir: string): string {
   return text
     .split(skillsDir)
@@ -6889,7 +8938,112 @@ function writeFileAtomic(path: string, content: string, mode: number): void {
   }
 }
 
+/** True when the admin audit log records this skill being uninstalled (an install from before defaults-seeded.json). */
+function skillUninstalledBefore(dataDir: string, id: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(`${dataDir}/admin/audit.jsonl`, "utf8");
+  } catch {
+    return false;
+  }
+  return text.split("\n").some((line) => {
+    if (!line.includes("skill_uninstalled")) return false;
+    try {
+      const event = JSON.parse(line) as { action?: unknown; skill?: unknown };
+      return event.action === "skill_uninstalled" && event.skill === id;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Skills every install starts with (#342 item 4: qa), each installed once; see SKILLS.md "Default skills". Under the
+ * admin write lock, like any skill install, and audited as the system's. A config that doesn't load seeds nothing:
+ * the skills directory can't be known, and a later start tries again.
+ */
+async function seedDefaultSkillsAtStart(): Promise<void> {
+  const paths = runtimePathsFromEnv();
+  const loaded = loadGatewayConfig();
+  if (loaded.error) {
+    console.warn("[mindstone] the default skills were not checked: the config file doesn't load");
+    return;
+  }
+  await withAdminWriteLock(() => {
+    try {
+      const result = seedDefaultMindStoneSkills(skillsDirFromConfig(loaded.config, paths), {
+        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        // Measured in the form this install's turns use (#342 item 5): with skills on demand, one catalog line.
+        loadOnDemand: skillsLoadOnDemand(loaded.config),
+      });
+      for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_skill" });
+      if (result.installed.length > 0) console.log(`[mindstone] installed the default skill(s): ${result.installed.join(", ")}`);
+      for (const skip of result.skipped) {
+        console.warn(`[mindstone] the default skill "${skip.id}" was not installed: it would push an installed skill out of the skills prompt budget`);
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the default skills were not installed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+}
+
+/**
+ * The built-in personas (persona/defaults.ts): each copied in once, inactive, with the built-in skills it lists, never
+ * over an existing persona or an id the config names. After the default skills, so a persona's budget check counts qa.
+ */
+async function seedDefaultPersonasAtStart(): Promise<void> {
+  const paths = runtimePathsFromEnv();
+  await withAdminWriteLock(() => {
+    // Read inside the lock, so a config write in flight can't name a built-in id after this check.
+    const loaded = loadGatewayConfig();
+    if (loaded.error) {
+      console.warn("[mindstone] the built-in personas were not checked: the config file doesn't load");
+      return;
+    }
+    try {
+      const result = seedDefaultMindStonePersonas(personasDirFromConfig(loaded.config, paths), {
+        skillsDir: skillsDirFromConfig(loaded.config, paths),
+        referencedPersonaIds: referencedPersonaIds(loaded.config, paths),
+        uninstalledBefore: (id) => skillUninstalledBefore(paths.dataDir, id),
+        // Measured in the form this install's gateway turns use. Before setup (the placeholder route) that is the form
+        // the setting asks for, since guided setup sets pi-session: measured in the placeholder's full form, a fresh
+        // install would leave a persona out until some later restart.
+        loadOnDemand: !loaded.config?.routing?.mode || loaded.config.routing.mode === "placeholder"
+          ? loaded.config?.skills?.loadOnDemand !== false
+          : skillsLoadOnDemand(loaded.config),
+      });
+      for (const id of result.skillsInstalled) appendAdminAudit(paths.dataDir, { userId: "system", action: "skill_installed", skill: id, reason: "default_persona" });
+      for (const id of result.installed) appendAdminAudit(paths.dataDir, { userId: "system", action: "persona_created", persona: id, reason: "default_persona" });
+      if (result.installed.length > 0) console.log(`[mindstone] added the built-in persona(s), inactive: ${result.installed.join(", ")}`);
+      for (const skip of result.skipped) {
+        console.warn(`[mindstone] the built-in persona "${skip.id}" was not added (${skip.reason}${skip.detail ? `: ${skip.detail}` : ""})`);
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the built-in personas were not added: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+}
+
 /** Append-only audit of admin writes and refusals, with the deciding user id. Never holds secret values. */
+/** `update_finished` for a run the gateway hasn't audited yet (#453); a failure to audit never fails a read. */
+function auditFinishedUpdateRun(dataDir: string, status: Record<string, unknown> | null): void {
+  try {
+    auditFinishedUpdate(dataDir, status, (entry) =>
+      appendAdminAudit(dataDir, {
+        userId: entry.requestedBy ?? null,
+        action: "update_finished",
+        ...(entry.version ? { version: entry.version } : {}),
+        ...(entry.fromVersion ? { fromVersion: entry.fromVersion } : {}),
+        outcome: entry.outcome,
+        ...(entry.backup ? { backup: entry.backup } : {}),
+        ...(entry.error ? { error: entry.error.slice(0, 200) } : {}),
+      }),
+    );
+  } catch {
+    // The status or the key file couldn't be read or written: the next read tries again.
+  }
+}
+
 function appendAdminAudit(dataDir: string, event: Record<string, unknown>): void {
   mkdirSync(`${dataDir}/admin`, { recursive: true });
   // Caller-chosen strings (user id, path) are capped so one entry stays small.
@@ -6909,7 +9063,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     sendJson(res, 200, {
       ok: true,
       service: "mindstone-agent-gateway",
-      version: "0.0.0",
+      // The release this install runs (#461): the repository root's package.json, as the update check reads it.
+      version: gatewayVersion() ?? "unknown",
       paths: runtimePathsFromEnv(),
     });
     return;
@@ -6917,6 +9072,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   if (req.method === "GET" && (url.pathname === "/webchat" || url.pathname === "/webchat/")) {
     sendHtml(res, 200, WEBCHAT_UI_HTML);
+    return;
+  }
+
+  // A running connector's own inbound route (Teams /api/messages, #32): the
+  // connector verifies every request itself, so it sits before Gateway auth.
+  if (await handleConnectorHttpRoute(req, res, url)) {
     return;
   }
 
@@ -6950,7 +9111,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const status = getMindStoneSystemStatus();
     sendJson(res, status.ok ? 200 : 503, {
       service: "mindstone-agent-gateway",
-      version: "0.0.0",
+      version: gatewayVersion() ?? "unknown",
       ...status,
       // An agent's description is in GET /admin/status only. This route answers
       // every holder of the service credential, an app making scoped runs included.
@@ -7043,8 +9204,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const config = memoryScope === "none" && isAutoRecallEnabled(loadedConfig.config)
       ? { ...loadedConfig.config, memory: { ...loadedConfig.config?.memory, autoRecall: false } }
       : loadedConfig.config;
-    const metadata = requestBodyMetadata(input.metadata);
+    const appClassification = classificationPolicyFor(config);
+    const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), appClassification.enabled);
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    const appUserLabel = labelEntry(appClassification.policy, { text });
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -7052,6 +9215,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text,
       source,
       metadata: { ...(metadata ?? {}), event: "user_message", appEngine: true, memoryScope, scope },
+      ...(appUserLabel ? { classification: appUserLabel } : {}),
     });
     const personaId = stringParam(input.personaId);
     const workflowId = stringParam(input.workflowId);
@@ -7109,7 +9273,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, { ok: false, error: "text is required" });
       return;
     }
-    const metadata = requestBodyMetadata(input.metadata);
+    const restClassification = classificationPolicyFor(loadedConfig.config);
+    // The user's level pick (§2.2 step 5): its own request field, a floor, never the label.
+    const restPick = restClassification.enabled ? pickedLevel(restClassification.policy, input.classification) : undefined;
+    if (restPick === false) {
+      sendJson(res, 400, { ok: false, error: "classification must name a level", code: "invalid_classification" });
+      return;
+    }
+    const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), restClassification.enabled);
+    const restLabel = labelEntry(restClassification.policy, { text, ...(restPick ? { floor: restPick, by: "user" as const } : {}) });
     const userEntry = appendTranscriptEntry({
       sessionKey,
       agentId,
@@ -7117,6 +9289,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       text,
       source,
       metadata: { ...(metadata ?? {}), threadId: stringParam(input.threadId) },
+      ...(restLabel ? { classification: restLabel } : {}),
     });
     const routed = await runConfiguredRoute({ sessionKey, agentId, audience: "owner", config: loadedConfig.config, configPath: loadedConfig.path, metadata });
     if (routed.routed) {
@@ -7208,14 +9381,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, { ok: false, error: "valid role is required" });
       return;
     }
+    // Any role, caller-chosen: at `injectLevel`, raised by detectors over its text (§2.3).
+    const injectClassification = classificationPolicyFor(loadedConfig.config);
+    const injectText = typeof input.text === "string" ? input.text : undefined;
+    const injectLabel = labelEntry(injectClassification.policy, { text: [injectText ?? "", typeof input.content === "string" ? input.content : input.content === undefined ? "" : JSON.stringify(input.content)].join("\n"), floor: injectClassification.policy.injectLevel });
     const entry = appendTranscriptEntry({
       sessionKey,
       agentId,
       role,
-      text: typeof input.text === "string" ? input.text : undefined,
+      text: injectText,
       content: input.content,
       source,
-      metadata: { ...(requestBodyMetadata(input.metadata) ?? {}), threadId: stringParam(input.threadId) },
+      metadata: { ...(withoutClientClassification(requestBodyMetadata(input.metadata), injectClassification.enabled) ?? {}), threadId: stringParam(input.threadId) },
+      ...(injectLabel ? { classification: injectLabel } : {}),
     });
     sendJson(res, 201, { ok: true, entry });
     return;
@@ -7267,6 +9445,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
       return;
     }
+    // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
     // A Console user's input is their own words only: assistant, system and
     // tool items would be stored as if the agent or runtime had said them
@@ -7276,26 +9456,37 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError("input must include a user message", "invalid_request_error", "invalid_input"));
       return;
     }
+    const responsesClassification = classificationPolicyFor(loadedConfig.config);
+    // The user's level pick (§2.2 step 5): `mindstone.classification`, a floor, never the label.
+    const responsesPick = responsesClassification.enabled ? pickedLevel(responsesClassification.policy, (input.mindstone as { classification?: unknown } | undefined)?.classification) : undefined;
+    if (responsesPick === false) {
+      sendJson(res, 400, openAiError("mindstone.classification must name a level", "invalid_request_error", "invalid_classification"));
+      return;
+    }
     const source = gatewayTranscriptSource({ substrate: "openai", channel: "openai-responses", chatType: "internal", senderId });
-    const persistedEntries = turnInputs.map((entry) => appendTranscriptEntry({
-      sessionKey,
-      agentId,
-      role: entry.role,
-      text: entry.text,
-      content: transcriptContentWithoutAttachmentData(entry.content),
-      source,
-      metadata: {
-        source: "openai-responses",
-        model,
-        ...entry.metadata,
-        // Whose turn it was (#106), after the input's own metadata so it can't be set by the caller.
-        ownerTurn: audience === "owner",
-      },
-    }));
+    const persistedEntries = turnInputs.map((entry) => {
+      const entryLabel = labelEntry(responsesClassification.policy, { text: entry.text, ...(responsesPick && entry.role === "user" ? { floor: responsesPick, by: "user" as const } : {}) });
+      return appendTranscriptEntry({
+        sessionKey,
+        agentId,
+        role: entry.role,
+        text: entry.text,
+        content: transcriptContentWithoutAttachmentData(entry.content),
+        source,
+        metadata: {
+          source: "openai-responses",
+          model,
+          ...withoutClientClassification(entry.metadata, responsesClassification.enabled),
+          // Whose turn it was (#106), after the input's own metadata so it can't be set by the caller.
+          ownerTurn: audience === "owner",
+        },
+        ...(entryLabel ? { classification: entryLabel } : {}),
+      });
+    });
 
     const routed = await runConfiguredRoute({ sessionKey, agentId, audience, config: loadedConfig.config, configPath: loadedConfig.path, metadata: { ...metadata, model } });
     if (routed.routed && routed.status === 200) {
-      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string };
+      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       const outputText = routedBody.entry?.text ?? "";
       sendJson(res, 200, {
         id: `resp_${routedBody.runId ?? Date.now().toString(36)}`,
@@ -7318,6 +9509,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           identityContext: routedBody.identityContext,
           promptWindow: routedBody.promptWindow,
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
+          // What data classification decided (§4.3), only when it is on.
+          ...(routedBody.classification ? { classification: routedBody.classification } : {}),
         },
       });
       return;
@@ -7399,6 +9592,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       sendJson(res, 400, openAiError(caller.error, "invalid_request_error", "missing_user"));
       return;
     }
+    // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
+    updateUsageAttribution(consoleUsageAttribution(caller));
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
 
     // A conversation title (#205): answered here, before anything is stored or run.
@@ -7409,12 +9604,39 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       let titled: Awaited<ReturnType<typeof conversationTitle>>;
+      // Data classification (#324 PR 3, M6): the title model must be cleared for what the conversation holds.
+      const titleClassification = await classifyBrief({
+        loaded: classificationPolicyFor(loadedConfig.config),
+        config: loadedConfig.config,
+        sessionKey,
+        conversationNamed: Boolean(forwarded.conversationId),
+        userKey: senderId,
+        sourceText: titleSource,
+        messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
+        model: resolveAgentModelId({ config: loadedConfig.config, agentId, requested: undefined }),
+        purpose: "title",
+        audience,
+      });
+      if (titleClassification) recordBriefRefusal(titleClassification, sessionKey, "title", audience, senderId);
       try {
-        titled = await conversationTitle(loadedConfig.config, agentId, titleSource);
+        if (titleClassification?.outcome.outcome === "refuse") {
+          // No model is cleared: a title made without one (first words, detector spans masked).
+          titled = { title: titleWithoutModel(classificationPolicyFor(loadedConfig.config).policy, titleSource) };
+        } else {
+          const routedTitleModel = titleClassification?.outcome.outcome === "route" ? titleClassification.outcome.model : undefined;
+          titled = titleClassification
+            ? await withClassificationScope(titleClassification.scope, () => conversationTitle(loadedConfig.config, agentId, titleSource, routedTitleModel))
+            : await conversationTitle(loadedConfig.config, agentId, titleSource);
+        }
       } catch (error) {
-        console.warn(`[mindstone] no conversation title: ${error instanceof Error ? error.message : String(error)}`);
-        sendJson(res, 502, openAiError("no title could be written", "title_error", "title_error"));
-        return;
+        // The routed model was refused at call time (Pi couldn't resolve it, the level rose): a title without one.
+        if (titleClassification && isClassificationRefusal(error)) {
+          titled = { title: titleWithoutModel(classificationPolicyFor(loadedConfig.config).policy, titleSource) };
+        } else {
+          console.warn(`[mindstone] no conversation title: ${error instanceof Error ? error.message : String(error)}`);
+          sendJson(res, 502, openAiError("no title could be written", "title_error", "title_error"));
+          return;
+        }
       }
       if (!titled.title) {
         console.warn("[mindstone] no conversation title: the model's answer had no title in it");
@@ -7453,10 +9675,35 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       // A client that goes away (the user stopped) ends the model call, so it doesn't hold the model.
       const gone = new AbortController();
       res.on("close", () => { if (!res.writableEnded) gone.abort(); });
+      // Data classification (#324 PR 3, M7): the summary model must be cleared for what the conversation holds.
+      const summaryClassification = await classifyBrief({
+        loaded: classificationPolicyFor(loadedConfig.config),
+        config: loadedConfig.config,
+        sessionKey,
+        conversationNamed: Boolean(forwarded.conversationId),
+        userKey: senderId,
+        sourceText: summarySource,
+        messageTexts: messages.map((message) => transcriptTextFromOpenAiContent((message as { content?: unknown } | null)?.content) ?? ""),
+        model: resolveAgentModelId({ config: loadedConfig.config, agentId, requested: undefined }),
+        purpose: "summary",
+        audience,
+      });
+      if (summaryClassification) recordBriefRefusal(summaryClassification, sessionKey, "summary", audience, senderId);
+      if (summaryClassification?.outcome.outcome === "refuse") {
+        sendJson(res, 409, openAiError(classificationNoticeText(classificationPolicyFor(loadedConfig.config).policy, summaryClassification.outcome, "console") ?? "Not summarised.", "classification_refused", "classification_refused"));
+        return;
+      }
       try {
-        summary = await conversationSummary(loadedConfig.config, agentId, summarySource, Math.min(askedTokens ?? SUMMARY_DEFAULT_MAX_TOKENS, SUMMARY_MAX_TOKENS_CAP), gone.signal);
+        const routedSummaryModel = summaryClassification?.outcome.outcome === "route" ? summaryClassification.outcome.model : undefined;
+        const run = () => conversationSummary(loadedConfig.config, agentId, summarySource, Math.min(askedTokens ?? SUMMARY_DEFAULT_MAX_TOKENS, SUMMARY_MAX_TOKENS_CAP), gone.signal, routedSummaryModel);
+        summary = summaryClassification ? await withClassificationScope(summaryClassification.scope, run) : await run();
       } catch (error) {
         if (gone.signal.aborted) return;
+        // The routed model was refused at call time: refused with the notice, as at preflight.
+        if (summaryClassification && isClassificationRefusal(error)) {
+          sendJson(res, 409, openAiError(`Not summarised. This conversation holds data that ${summaryClassification.outcome.outcome === "route" ? summaryClassification.outcome.model : "the model"} isn't cleared for at the moment it was asked.`, "classification_refused", "classification_refused"));
+          return;
+        }
         console.warn(`[mindstone] no conversation summary: ${error instanceof Error ? error.message : String(error)}`);
         sendJson(res, 502, openAiError("no summary could be written", "summary_error", "summary_error"));
         return;
@@ -7485,6 +9732,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
 
+    const chatClassification = classificationPolicyFor(loadedConfig.config);
+    // The user's level pick (§2.2 step 5): `mindstone.classification`, a floor, never the label.
+    const chatPick = chatClassification.enabled ? pickedLevel(chatClassification.policy, (input.mindstone as { classification?: unknown } | undefined)?.classification) : undefined;
+    if (chatPick === false) {
+      sendJson(res, 400, openAiError("mindstone.classification must name a level", "invalid_request_error", "invalid_classification"));
+      return;
+    }
     const source = gatewayTranscriptSource({ substrate: "openai", channel: "openai-chat-completions", chatType: "internal", senderId });
     // The gateway already holds the conversation (#38): clients such as LibreChat
     // resend the whole history every turn, so only the new turn is stored: the
@@ -7520,7 +9774,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         const promptHash = createHash("sha256").update(text).digest("hex").slice(0, 16);
         if (!keepClientSystem && ignored.has(promptHash)) continue;
         if (keepClientSystem) {
-          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" } }));
+          const systemLabel = labelEntry(chatClassification.policy, { text });
+          keptSystemEntries.push(appendTranscriptEntry({ sessionKey, agentId, role: "system", text, source, metadata: { ...commonMetadata, clientSystemPrompt: "kept" }, ...(systemLabel ? { classification: systemLabel } : {}) }));
           stored.add(text);
         } else {
           appendTranscriptEntry({
@@ -7539,11 +9794,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const turnEntries = messages.slice(newTurnStart).map((message, offset) => {
       const index = newTurnStart + offset;
       const record = records[index]!;
+      const role = openAiRoleToTranscriptRole(record.role);
+      const text = transcriptTextFromOpenAiContent(record.content);
+      // Detectors over the message, including text the Console added from a file, raised to the user's pick (§2.2 step 5).
+      const messageLabel = labelEntry(chatClassification.policy, { text, ...(chatPick && role === "user" ? { floor: chatPick, by: "user" as const } : {}) });
       return appendTranscriptEntry({
         sessionKey,
         agentId,
-        role: openAiRoleToTranscriptRole(record.role),
-        text: transcriptTextFromOpenAiContent(record.content),
+        role,
+        text,
         content: transcriptContentWithoutAttachmentData(record.content),
         source,
         metadata: {
@@ -7552,6 +9811,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           originalRole: record.role,
           ...(offset === 0 && resentSkipped > 0 ? { resentMessagesSkipped: resentSkipped } : {}),
         },
+        ...(messageLabel ? { classification: messageLabel } : {}),
       });
     });
     const persistedEntries = [...keptSystemEntries, ...turnEntries];
@@ -7578,7 +9838,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
-    const takenBack = conversationPaths ? turnsTakenBack(readConversationPath(conversationPaths, sessionKey), pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
+    const storedPath = conversationPaths ? readConversationPath(conversationPaths, sessionKey) : undefined;
+    const takenBack = conversationPaths ? turnsTakenBack(storedPath, pathHistory, pathNewTurn, { wholeConversation: sendsWholeConversation(forwarded.history), firstMessage: isFirstMessage(forwarded) }) : undefined;
     // Set by the session when this turn's message is in it at the end of a turn that looked like a
     // regenerate or edit: the turns before it were taken back and the turn stood, or the session did
     // not match and the turn was asked on top of it.
@@ -7590,6 +9851,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           },
           keptUserHashes: takenBack.kept,
           userHashes: takenBack.dropped,
+          ...(takenBack.droppedEntryIds ? { userEntryIds: takenBack.droppedEntryIds } : {}),
           onRewound: (droppedUserTurns) => {
             console.info(`[mindstone] [chat] conversation taken back ${droppedUserTurns} turn(s) before this one (a regenerated reply or an edited message)`);
             try {
@@ -7619,7 +9881,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (!conversationPaths || !pathHistory || !pathNewTurn) return;
       if (takenBack && !turnInSession) return;
       try {
-        writeConversationPath(conversationPaths, sessionKey, [...pathHistory, ...pathNewTurn, { role: "assistant", hash: conversationTextHash(replyText) }]);
+        // The new turn's user messages carry the transcript ids just stored (#201), so a later rewind names them exactly.
+        const newTurnUserIds = messages.slice(newTurnStart).flatMap((message, offset) => {
+          const role = (records[newTurnStart + offset] ?? {}).role;
+          if (role === "system" || role === "developer") return [];
+          return role === "user" || role === undefined ? [turnEntries[offset]?.id] : [];
+        });
+        writeConversationPath(conversationPaths, sessionKey, [...pathWithEntryIds(storedPath, pathHistory, pathNewTurn, newTurnUserIds), { role: "assistant", hash: conversationTextHash(replyText) }]);
       } catch (error) {
         console.warn(`[mindstone] [chat] the conversation's path could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -7647,6 +9915,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // surface's run on the same session is left alone. Stopping it frees the session for the
     // conversation's next message, which would otherwise wait for a reply nobody reads.
     let runId: string | undefined;
+    // The turn's level, once preflight allowed it: what a stopped reply is labelled at (§2.3).
+    let decidedTurn: { level: string; reasons: readonly string[]; model: string; requestedModel: string } | undefined;
     let clientGone = false;
     const onClientClose = (): void => {
       if (res.writableEnded || clientGone) return;
@@ -7664,7 +9934,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       if (!text) return;
       recordConversationPath(text);
       try {
-        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true } });
+        // A reply is at its turn's level, raised by detectors, with the model it ran on.
+        const detected = labelEntry(chatClassification.policy, { text, ...(decidedTurn ? { floor: decidedTurn.level, by: "inherited" as const, reasons: decidedTurn.reasons } : {}) });
+        const stoppedLabel = detected && decidedTurn ? { ...detected, model: decidedTurn.model, ...(decidedTurn.model !== decidedTurn.requestedModel ? { requestedModel: decidedTurn.requestedModel } : {}) } : detected;
+        appendTranscriptEntry({ sessionKey, agentId, role: "assistant", text, source, metadata: { ...commonMetadata, stopped: true }, ...(stoppedLabel ? { classification: stoppedLabel } : {}) });
       } catch {
         // The transcript line is for whoever reads it later; the stop goes on without it.
       }
@@ -7685,6 +9958,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           ...(turnImages.length > 0 ? turnImagesMetadata({ images: turnImages, visionModel: loadedConfig.config?.routing?.visionModel }) : {}),
         },
         identityFormation,
+        onClassified: (decided) => {
+          decidedTurn = decided;
+        },
         // The run is registered before anything is awaited, so its id is known by the time a close can be heard.
         onRunStarted: (id) => {
           runId = id;
@@ -7695,6 +9971,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                 if (event.type === "tool") {
                   // Said beside the reply, not in it: what is stored and what is compared stay the reply alone.
                   live.note(toolUseNote(event.name, event.phase, event.failed, event.label));
+                } else if (event.type === "status") {
+                  live.note(event.text);
                 } else if (event.type === "break") {
                   shown.segmentBreak({ failed: event.failed });
                   endedOnFailure = event.failed;
@@ -7722,13 +10000,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       throw error;
     }
     res.off("close", onClientClose);
-    if (identityFormation && !(routed.routed && routed.status === 200)) releaseIdentityFormation(agentId);
+    // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
+    if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
     // (A route that came back whole stored its own reply: nothing is kept on top of it.)
     if (stoppedShown() && !(routed.routed && routed.status === 200)) {
       keepStoppedReply();
       return;
     }
-    recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
+    // A turn data classification refused never reached the session: the path isn't moved on, so it
+    // keeps agreeing with the session (an edit afterwards then matches what the session holds).
+    if (!classificationRefused(routed.body)) recordConversationPath(routed.routed && routed.status === 200 ? ((routed.body as { entry?: TranscriptEntry }).entry?.text ?? "") : "");
     if (clientGone) return;
     if (live && routed.routed && (endedOnFailure || modelReturnedNoText(routed.body))) {
       // The route finished, or failed because its model never answered (#147), and its last model call
@@ -7750,7 +10031,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     if (routed.routed && routed.status === 200) {
-      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string };
+      const routedBody = routed.body as { entry?: TranscriptEntry; identityContext?: unknown; promptWindow?: unknown; runId?: string; classification?: unknown };
       sendJson(res, 200, {
         id: `chatcmpl-${routedBody.runId ?? Date.now().toString(36)}`,
         object: "chat.completion",
@@ -7769,6 +10050,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           identityContext: routedBody.identityContext,
           promptWindow: routedBody.promptWindow,
           entries: [...persistedEntries, entryForAudience(routedBody.entry, audience)].filter(Boolean),
+          // What data classification decided (§4.3), only when it is on.
+          ...(routedBody.classification ? { classification: routedBody.classification } : {}),
         },
       });
       return;
@@ -7833,6 +10116,63 @@ type RunningConnector = {
 };
 
 const runningConnectors = new Map<string, RunningConnector>();
+/** Connectors inside startInbound: their refusals are counted before they are in runningConnectors. */
+const startingConnectors = new Set<RunningConnector>();
+
+/**
+ * HTTP routes a running connector added to this server (Teams' /api/messages,
+ * #32), by path. They are served before the Gateway's own auth: the connector
+ * authenticates each request itself. A route exists only while its connector runs.
+ */
+const connectorHttpRoutes = new Map<string, { connectorId: string; route: ConnectorHttpRoute }>();
+/** Requests each connector refused before they became messages (recordRejected), kept in its runtime status. */
+const connectorRejectedCounts = new Map<string, number>();
+/** The latest refusal's reason label per connector, kept in its runtime status apart from lastError. */
+const connectorRejectReasons = new Map<string, string>();
+
+function sendConnectorRouteResponse(res: ServerResponse, response: { status: number; body?: unknown }, headers: Record<string, string> = {}): void {
+  if (response.body === undefined) {
+    res.writeHead(response.status, { "content-length": 0, ...headers });
+    res.end();
+  } else {
+    sendJson(res, response.status, response.body, headers);
+  }
+}
+
+/** Serve a connector's route, if one owns this path. True when the request was handled. */
+async function handleConnectorHttpRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  const owned = connectorHttpRoutes.get(url.pathname);
+  if (!owned) return false;
+  const { connectorId, route } = owned;
+  if (req.method !== route.method) {
+    sendJson(res, 405, { ok: false, error: "method not allowed" }, { allow: route.method });
+    return true;
+  }
+  const early = route.precheck?.(req.headers);
+  if (early) {
+    sendConnectorRouteResponse(res, early, { connection: "close" });
+    return true;
+  }
+  let body: Buffer | "too_large";
+  try {
+    body = await readBodyCapped(req, route.maxBodyBytes);
+  } catch {
+    if (!res.headersSent) sendJson(res, 400, { ok: false, error: "request body could not be read" });
+    return true;
+  }
+  if (body === "too_large") {
+    sendJson(res, 413, { ok: false, error: "request body too large" }, { connection: "close" });
+    return true;
+  }
+  try {
+    sendConnectorRouteResponse(res, await route.handle({ method: req.method ?? "POST", headers: req.headers, body }));
+  } catch (error) {
+    // Never echo the connector's internal error to an unauthenticated caller.
+    process.stderr.write(`[mindstone-gateway] connector ${connectorId}: route ${route.path} failed: ${redactConnectorText(connectorId, error instanceof Error ? error.message : String(error))}\n`);
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: "internal error" });
+  }
+  return true;
+}
 
 /**
  * Report a connector queue problem in the gateway's log (stderr) and in the
@@ -7877,6 +10217,11 @@ function redactConnectorText(connectorId: string, text: string): string {
 
 /** writeConnectorRuntimeStatus, with lastError redacted (#95). */
 function writeConnectorRuntimeStatus(status: Parameters<typeof writeConnectorRuntimeStatusUnredacted>[0]): ReturnType<typeof writeConnectorRuntimeStatusUnredacted> {
+  // Every write carries the refused-request count, so a later write never drops it (#32).
+  const rejected = connectorRejectedCounts.get(status.connectorId);
+  if (rejected !== undefined && status.rejectedCount === undefined) status = { ...status, rejectedCount: rejected };
+  const rejectReason = connectorRejectReasons.get(status.connectorId);
+  if (rejectReason !== undefined && status.lastRejectReason === undefined) status = { ...status, lastRejectReason: rejectReason };
   return writeConnectorRuntimeStatusUnredacted(status.lastError ? { ...status, lastError: redactConnectorText(status.connectorId, status.lastError) } : status);
 }
 
@@ -7989,6 +10334,15 @@ export function enqueueConnectorReply(
   return undefined;
 }
 
+/**
+ * A connector's send policy for this channel: the channel's own `sendPolicy`, else the connector's
+ * declared default (email: approval_required). One function for the read before a turn (whether its
+ * reply gets an approvals line, #298) and the read when the reply is sent or held, so they agree.
+ */
+function connectorSendPolicy(connectorId: string, channelConfig: Record<string, unknown> | undefined): ReturnType<typeof resolveConnectorSendPolicy> {
+  return resolveConnectorSendPolicy({ connectorDefault: getConnector(connectorId)?.defaultSendPolicy, channelConfig });
+}
+
 async function handleConnectorInbound(params: {
   connectorId: string;
   ctx: ConnectorContext;
@@ -8014,7 +10368,12 @@ async function handleConnectorInbound(params: {
 
   const trigger = shouldTriggerConnectorReply(connectorTriggerPolicyFromChannelConfig(channelConfig), message);
   const agentId = ctx.config?.routing?.defaultAgentId ?? "default";
-  const sessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
+  // The config as it is now (as the route will read it), not as it was when the connector started.
+  const connectorClassification = classificationPolicyFor(loadGatewayConfig().config);
+  const baseSessionKey = connectorSessionKey({ config: ctx.config, connectorId, agentId, message });
+  // A conversation whose classification level was reset runs in a fresh session (§3.3). Only while
+  // classification is on: off, the key is the connector's own, as before.
+  const sessionKey = connectorClassification.enabled ? rotatedSessionKey(baseSessionKey) : baseSessionKey;
   const source = connectorTranscriptSource({ connectorId, message });
   // One decision for the transcript's ownerTurn and the run's audience: the
   // owner's DM, or the owner's turn in an ownerChannels channel. The session
@@ -8055,16 +10414,18 @@ async function handleConnectorInbound(params: {
     });
   }
 
+  const connectorUserLabel = labelEntry(connectorClassification.policy, { text: trigger.text || message.text });
   appendTranscriptEntry({
     sessionKey,
     agentId,
     role: "user",
     text: trigger.text || message.text,
     source,
+    ...(connectorUserLabel ? { classification: connectorUserLabel } : {}),
     metadata: {
       // connector-native metadata first (e.g. email subject, sensitiveSource
       // marker) so pipeline fields below always win on collision
-      ...(message.metadata ?? {}),
+      ...(withoutClientClassification(message.metadata, connectorClassification.enabled) ?? {}),
       event: "user_message",
       connector: connectorId,
       messageId: message.messageId,
@@ -8099,10 +10460,13 @@ async function handleConnectorInbound(params: {
     sessionKey,
     agentId,
     audience: ownerTurn ? "owner" : "non_owner",
+    // Read again below, when the reply is sent or held (#298).
+    repliesHeldForApproval: connectorSendPolicy(connectorId, channelConfig) === "approval_required",
     toolsAllowed,
     connectorContext: contextBlock,
     config: loadedConfig.config,
     configPath: loadedConfig.path,
+    ...(connectorClassification.enabled ? { rotationBase: baseSessionKey } : {}),
     // A connector that answers every trigger posts the turn's final text
     // only; every other connector keeps the last non-empty assistant text.
     metadata: { connector: connectorId, ...(answerEveryTrigger ? { [PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY]: true } : {}) },
@@ -8213,7 +10577,7 @@ async function handleConnectorInbound(params: {
   // Send policy (issue #21): approval_required diverts the reply into the
   // durable ProposedAction store — an explicit human approve enqueues it onto
   // the normal delivery queue; nothing sends without a decision.
-  const sendPolicy = resolveConnectorSendPolicy({ connectorDefault: connector?.defaultSendPolicy, channelConfig });
+  const sendPolicy = connectorSendPolicy(connectorId, channelConfig);
   if (sendPolicy === "approval_required") {
     const approvals = new ApprovalStore();
     const proposal = approvals.propose({
@@ -8259,6 +10623,15 @@ export async function startConfiguredConnectors(): Promise<void> {
     }
     try {
       const channelConfig = channels[connectorId] ?? {};
+      {
+        // Every connector, Microsoft Teams included.
+        const paths = runtimePathsFromEnv();
+        const problem = connectorCredentialProblem(connectorId, channelConfig, loadedConfig.config, resolveConfigPath(process.env, paths), paths);
+        if (problem) {
+          writeConnectorRuntimeStatus({ connectorId, state: "error", lastError: `credential refused: a credential setting names ${problem}`, updatedAt: new Date().toISOString() });
+          continue;
+        }
+      }
       const ref = connectorCredentialRefFromChannelConfig(channelConfig);
       let credential: string | undefined;
       if (ref) {
@@ -8276,8 +10649,68 @@ export async function startConfiguredConnectors(): Promise<void> {
       }
       const secrets = new Set<string>(credential ? [credential] : []);
       connectorCredentials.set(connectorId, secrets);
-      const ctx: ConnectorContext = { config: loadedConfig.config, channelConfig, credential, registerSecret: (value) => { if (value) secrets.add(value); } };
       const running: RunningConnector = { connectorId, handle: { stop: () => undefined }, inboundCount: 0, deniedCount: 0 };
+      connectorRejectedCounts.set(connectorId, 0);
+      connectorRejectReasons.delete(connectorId);
+      let lastRejectWriteAt = 0;
+      let rejectWriteTimer: ReturnType<typeof setTimeout> | undefined;
+      const ctx: ConnectorContext = {
+        config: loadedConfig.config,
+        channelConfig,
+        credential,
+        registerSecret: (value) => {
+          if (value) secrets.add(value);
+        },
+        registerHttpRoute: (route) => {
+          // Connector routes live under /api/ only, so none can shadow a Gateway route and take it outside Gateway auth.
+          if (!/^\/api\/[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(route.path)) {
+            throw new Error(`connector route ${route.path} is not allowed (connector routes live under /api/)`);
+          }
+          const existing = connectorHttpRoutes.get(route.path);
+          if (existing) throw new Error(`HTTP route ${route.path} is already served by connector ${existing.connectorId}`);
+          const entry = { connectorId, route };
+          connectorHttpRoutes.set(route.path, entry);
+          return () => {
+            if (connectorHttpRoutes.get(route.path) === entry) connectorHttpRoutes.delete(route.path);
+          };
+        },
+        recordRejected: (reason) => {
+          connectorRejectedCounts.set(connectorId, (connectorRejectedCounts.get(connectorId) ?? 0) + 1);
+          connectorRejectReasons.set(connectorId, reason.slice(0, 120));
+          // Anyone on the internet can send refused requests: the status file is
+          // written at most once a second, with the latest count and reason.
+          if (rejectWriteTimer) return;
+          const write = () => {
+            // Only while this connector is the running one: a refusal finishing after a stop keeps the stopped status.
+            if (runningConnectors.get(connectorId) !== running && !startingConnectors.has(running)) return;
+            // Keeps the last real error: refused traffic is counted, never put in lastError.
+            const previous = readConnectorRuntimeStatus(connectorId);
+            writeConnectorRuntimeStatus({
+              ...previous,
+              connectorId,
+              state: "running",
+              inboundCount: running.inboundCount,
+              deniedCount: running.deniedCount,
+              rejectedCount: connectorRejectedCounts.get(connectorId) ?? 0,
+              lastRejectReason: connectorRejectReasons.get(connectorId),
+              updatedAt: new Date().toISOString(),
+            });
+          };
+          const since = Date.now() - lastRejectWriteAt;
+          if (since >= 1000) {
+            lastRejectWriteAt = Date.now();
+            write();
+            return;
+          }
+          rejectWriteTimer = setTimeout(() => {
+            rejectWriteTimer = undefined;
+            lastRejectWriteAt = Date.now();
+            write();
+          }, 1000 - since);
+          rejectWriteTimer.unref?.();
+        },
+      };
+      startingConnectors.add(running);
       running.handle = await connector.startInbound(ctx, (message) =>
         handleConnectorInbound({ connectorId, ctx, message, running }).catch((error) => {
           writeConnectorRuntimeStatus({
@@ -8289,7 +10722,7 @@ export async function startConfiguredConnectors(): Promise<void> {
             updatedAt: new Date().toISOString(),
           });
         }),
-      );
+      ).finally(() => startingConnectors.delete(running));
       runningConnectors.set(connectorId, running);
       const drainMs = typeof channelConfig.queueDrainMs === "number" && channelConfig.queueDrainMs > 0 ? channelConfig.queueDrainMs : 5000;
       running.drainTimer = setInterval(() => {
@@ -8317,6 +10750,8 @@ export async function startConfiguredConnectors(): Promise<void> {
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
+      // A connector that failed to start serves nothing.
+      for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
       const text = error instanceof Error ? error.message : String(error);
       // Said in the log too: a connector that does not start was only visible in its status file.
       process.stderr.write(`[mindstone-gateway] connector ${connectorId}: failed to start: ${redactConnectorText(connectorId, text)}\n`);
@@ -8346,6 +10781,10 @@ export async function stopConfiguredConnectors(): Promise<void> {
     try {
       if (running.drainTimer) clearInterval(running.drainTimer);
       await running.handle.stop();
+      // A route the connector didn't take down itself goes with it, and a pending
+      // refusal write (which checks runningConnectors) can't overwrite the stopped status.
+      for (const [path, owned] of connectorHttpRoutes) if (owned.connectorId === connectorId) connectorHttpRoutes.delete(path);
+      runningConnectors.delete(connectorId);
       const previous = readConnectorRuntimeStatus(connectorId);
       writeConnectorRuntimeStatus({
         ...previous,
@@ -8368,9 +10807,41 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
   {
     const paths = runtimePathsFromEnv();
     guardEnterpriseEndpoints(loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.pi?.agentDir ?? paths.piAgentDir);
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a Pi base without the policy hook fails every model call; say why at start.
+    const routingMode = loadMindStoneConfig(resolveConfigPath(process.env, paths)).config?.routing?.mode;
+    if (routingMode === "pi" || routingMode === "pi-session") {
+      const problem = await providerKeySourceHookProblem(paths.root);
+      if (problem) console.error(`[mindstone] ${problem}`);
+    }
   }
+  // Data classification (#324 PR 3): a model call made outside any turn or background job's scope is
+  // checked against the config as it is then; with classification on it has no ticket and is refused.
+  // Cached by the file's size and change time, so a call doesn't read the config each time; a config that
+  // can't be read keeps the last one that could (a moment mid-edit never turns the check off).
+  {
+    let cached: { stamp: string; loaded: ReturnType<typeof classificationPolicyFor> } | undefined;
+    setClassificationConfigSource(() => {
+      try {
+        const path = resolveConfigPath(process.env, runtimePathsFromEnv());
+        const stat = statSync(path);
+        const stamp = `${stat.size}:${stat.mtimeMs}`;
+        if (cached?.stamp === stamp) return cached.loaded;
+        const loaded = loadMindStoneConfig(path);
+        if (loaded.error) return cached?.loaded ?? classificationPolicyFor(undefined);
+        cached = { stamp, loaded: classificationPolicyFor(loaded.config) };
+        return cached.loaded;
+      } catch {
+        return cached?.loaded ?? classificationPolicyFor(undefined);
+      }
+    });
+  }
+  // The usage ledger (#323): every model call from here on is counted.
+  startUsageLedger(() => loadGatewayConfig().config);
   const server = createServer((req, res) => {
-    void handleRequest(req, res).catch((error: unknown) => {
+    // Who a request's model calls count against: the user and conversation a client forwards (the
+    // Console's). A turn adds its run, agent and persona; a connector's turn its sender.
+    const forwarded = forwardedUser(req);
+    void withUsageAttribution({ userId: forwarded.userId, conversationId: forwarded.conversationId }, () => handleRequest(req, res), { replace: true }).catch((error: unknown) => {
       sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
     });
   });
@@ -8385,11 +10856,27 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  await seedDefaultSkillsAtStart();
+  await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.
   const egressAllowFile = process.env.MINDSTONE_EGRESS_ALLOW_FILE;
   const egressSync = egressAllowFile ? startEgressAllowSync({ file: egressAllowFile, load: loadGatewayConfig }) : undefined;
   activeEgressSync = egressSync;
+  // Release checks (#322): read-only, off with updates.check false.
+  const updateChecks = startUpdateChecks({ load: loadGatewayConfig, dataDir: runtimePathsFromEnv().dataDir });
+  // An update's outcome is audited when it finishes (#453), whether or not anyone opens the Updates card:
+  // the updater's status is read once a minute. Only a stack with the status folder mounted has one.
+  const finishedUpdateTimer = process.env.MINDSTONE_UPDATE_STATUS_DIR
+    ? setInterval(() => {
+        const dataDir = runtimePathsFromEnv().dataDir;
+        auditFinishedUpdateRun(dataDir, readUpdaterView(dataDir).status);
+        // A test setting (the update-check smoke) shortens the wait; anything else is once a minute.
+      }, Math.max(500, Number(process.env.MINDSTONE_UPDATE_AUDIT_POLL_MS) || 60_000))
+    : undefined;
+  finishedUpdateTimer?.unref();
   server.on("close", () => {
+    updateChecks.stop();
+    if (finishedUpdateTimer) clearInterval(finishedUpdateTimer);
     egressSync?.stop();
     if (activeEgressSync === egressSync) activeEgressSync = undefined;
   });

@@ -1,14 +1,19 @@
+import { webToolsSettings } from "../tools/web-config.js";
+import { kbSearchSettings } from "../tools/kb-search-config.js";
+import { todoSettings } from "../tools/todo.js";
 import { execFileSync } from "node:child_process";
+import { gatewayCredentialFiles, nonConformingSecretNames } from "../security/secret-names.js";
+import { configIdIssues } from "../security/config-ids.js";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { resolveContextManagementPolicy } from "../context/index.js";
 import { loadConfiguredIdentities } from "../identity/index.js";
 import { getCurrentHandoffStatus } from "../lifecycle/index.js";
-import { discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex } from "../memory/index.js";
+import { displayEmbeddingUrl, discoverFileMemoryDocuments, getSqliteMemoryIndexStats, isAutoRecallEnabled, maintainSqliteMemoryIndex, memoryLearningSettings, decisionModelSettings, sqliteMemoryIndexCoverage, recallCheckSettings, recallCheckOn, recallCheckFraming, RECALL_CHECK_BUDGET_MS, experientialWeightingSettings, experientialWeightingOn, experientialStateProblem } from "../memory/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
 import { resolveDefaultSessionKey } from "../routing/session.js";
 import { discoverMindStonePersonas, loadMindStonePersona, personasDirFromConfig } from "../persona/index.js";
-import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, skillsDirFromConfig } from "../skills/index.js";
+import { buildMindStoneSkillsPrompt, discoverMindStoneSkills, readDisabledMindStoneSkills, skillsDirFromConfig, skillsLoadOnDemand } from "../skills/index.js";
 import { discoverMindStoneKnowledgebases, knowledgebasesDirFromConfig } from "../knowledgebase/index.js";
 import { harnessVersion, verifyPack } from "../packs/lifecycle.js";
 import { installedPackDir, listInstalledPackIds, listStaleStaging, packPathsFromConfig, readPackLock, readReceipt, readTrustStore } from "../packs/store.js";
@@ -25,11 +30,16 @@ import {
   getConnectorVisibilityStatuses,
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
+import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
+import { shellToolsView } from "../status/shell-tools.js";
 import { getMindStoneWebChatStatus } from "../status/webchat.js";
 import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
+import { agentDescriptionProblem } from "../config/agent-description.js";
 import type { MindStoneConfig } from "../config/types.js";
+import { classificationDoctorChecks } from "../classification/doctor.js";
+import { resolveAgentModelId } from "../chat/run.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
 
 /**
@@ -59,6 +69,12 @@ export type MindStoneDoctorOptions = {
   inContainer?: boolean;
   providerDiscovery?: MindStoneDoctorProviderDiscovery;
   embeddingProbe?: MindStoneDoctorEmbeddingProbe;
+  /**
+   * A live check of `routing.backgroundDecisionModel` (#317 phase 2), made by the caller: whether the
+   * decision model is refused, whether it answers on /v1/systemone, and the writer. With no decision model
+   * set, `suggestion` names a tev1 tag the Ollama provider lists.
+   */
+  learningProbe?: { ok: boolean; error?: string; latencyMs?: number; writer?: { ok: boolean; detail: string }; refused?: boolean; fix?: string; calibrated?: false; suggestion?: string; suggestionNeedsProvider?: boolean; notChecked?: boolean; fromGateway?: boolean };
   /** The file whose presence says this process runs in a container. Defaults to `/.dockerenv`; tests pass their own. */
   containerMarkerPath?: string;
   /**
@@ -67,6 +83,17 @@ export type MindStoneDoctorOptions = {
    * doctor runs the check in one (the CLI, the TUI).
    */
   stackAddressResults?: Record<string, StackAddressDoctorResult>;
+  /**
+   * The web search provider, asked once by the caller (#342): whether it answered a sample search.
+   * The gateway's doctor passes it; the CLI can't read the gateway's stored secrets, so it doesn't.
+   */
+  webSearchProbe?: { ok: boolean; error?: string; results?: number };
+  /**
+   * Whether a value is one of the gateway's own credentials (GHSA-95v5-rhf2-g45c). The gateway's doctor
+   * passes it, so a provider value reading a variable that holds one is flagged too; the CLI can't
+   * read the gateway's credentials, so it flags gateway credential variables by name only.
+   */
+  holdsGatewayCredential?: (value: string) => boolean;
 };
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
@@ -190,6 +217,13 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   check(checks, existsSync(paths.piAgentDir) ? "pass" : "fail", "pi.agentDir", "Isolated Pi agent directory exists", paths.piAgentDir);
   check(checks, existsSync(paths.piSessionDir) ? "pass" : "fail", "pi.sessionDir", "Isolated Pi session directory exists", paths.piSessionDir);
   check(checks, existsSync(paths.dataDir) ? "pass" : "fail", "mindstone.dataDir", "MindStone data directory exists", paths.dataDir);
+  // Secrets stored before the name allow-list (#467): they still work for reads; a new write needs an allowed name.
+  // Names only, never contents. The gateway's own credential files (gateway.auth, gateway.admin) aren't listed: the
+  // secrets route never writes them under any name.
+  {
+    const odd = nonConformingSecretNames(`${paths.dataDir}/secrets`, gatewayCredentialFiles(loadedConfig.config, configPath));
+    if (odd.length > 0) check(checks, "warn", "secrets.names", `${odd.length} stored secret name(s) the secrets route no longer writes: they still work, but a replacement needs a name ending in .secret`, odd.join(", "));
+  }
   check(checks, existsSync(paths.transcriptDir) ? "pass" : "fail", "transcripts.dir", "Transcript directory exists", paths.transcriptDir);
   check(checks, existsSync(paths.vectorDir) ? "pass" : "warn", "vectors.dir", "Vector directory exists", paths.vectorDir);
 
@@ -208,6 +242,11 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   check(checks, "pass", "config.parse", "Config parses as JSON");
 
   const config = loadedConfig.config;
+  // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): the settings named, never their values.
+  {
+    const idIssues = configIdIssues(config);
+    check(checks, idIssues.length ? "fail" : "pass", "config.ids", idIssues.length ? "An id setting isn't one folder name; fix it in the config file on the gateway host" : "Agent, persona and workflow ids are folder names", idIssues.length ? idIssues.join("; ") : undefined);
+  }
   const agentId = configuredAgentId(config);
   const agentConfig = config?.agents?.[agentId];
   if (!agentConfig) {
@@ -317,6 +356,26 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         "SQLite memory index has chunks",
         `${sqliteMemoryStats.sources} sources, ${sqliteMemoryStats.chunks} chunks, ${sqliteMemoryStats.embeddedChunks} embedded`,
       );
+      // Every memory file and transcript indexed (#317): counts per kind, never a path or a name.
+      const coverage = sqliteMemoryIndexCoverage({ config, paths });
+      if (coverage.error) {
+        // Generic: the error can name a private file or folder (#317 review), and this check reports counts only.
+        check(checks, "warn", "memory.sqlite.coverage", "Every memory file and transcript is indexed", "could not be checked: the memory index or the memory files and transcripts could not be read");
+      } else {
+        const gaps = coverage.memoryFiles.notIndexed + coverage.memoryFiles.changed + coverage.transcripts.notIndexed + coverage.transcripts.changed + coverage.searchIndex.missing + coverage.searchIndex.orphaned;
+        check(
+          checks,
+          gaps > 0 ? "warn" : "pass",
+          "memory.sqlite.coverage",
+          "Every memory file and transcript is indexed",
+          [
+            `memory files: ${coverage.memoryFiles.notIndexed} not indexed, ${coverage.memoryFiles.changed} changed since indexed (of ${coverage.memoryFiles.total})`,
+            `transcript entries: ${coverage.transcripts.notIndexed} not indexed, ${coverage.transcripts.changed} changed since indexed (of ${coverage.transcripts.total})`,
+            `search index: ${coverage.searchIndex.missing} chunks missing, ${coverage.searchIndex.orphaned} left over (of ${coverage.searchIndex.chunks})`,
+            ...(gaps > 0 ? ["run mindstone memory rebuild (or the next turn indexes changed memory files)"] : []),
+          ].join("; "),
+        );
+      }
       const maintenance = maintainSqliteMemoryIndex({
         paths,
         dryRun: true,
@@ -401,6 +460,36 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
   const fileMemoryDocs = discoverFileMemoryDocuments({ config, paths });
   check(checks, fileMemoryDocs.length > 0 ? "pass" : "warn", "memory.files", "File-backed memory documents are discoverable", `${fileMemoryDocs.length} documents`);
   const deterministicMemorySources = (memory?.localDocuments?.length ?? 0) + fileMemoryDocs.length;
+  // The todo tool (#342 item 3).
+  {
+    const todo = todoSettings(config);
+    if (!todo.enabled) check(checks, "info", "tools.todo", "The plan tool is off", "tools.todo.enabled is false: no turn gets todo, and no plan is shown or placed in a prompt");
+    else check(checks, "pass", "tools.todo", `The plan tool is on for ${todo.audiences.join(", ")} turns`, "todo keeps each conversation's plan; the Console shows it beside the chat");
+  }
+  // The web tools (#342 item 2).
+  {
+    const web = webToolsSettings(config);
+    if (!web.enabled) {
+      check(checks, "info", "tools.web", "Web tools are off", "tools.web.enabled is false: no turn gets web_search or web_fetch");
+    } else {
+      const reach = web.fetchAllow ? `${web.fetchAllow.length} listed site${web.fetchAllow.length === 1 ? "" : "s"} (tools.web.fetchAllow)` : "any public site";
+      const search = web.search ? `web_search through ${web.search.provider}` : "no search provider, so web_fetch only";
+      check(checks, "pass", "tools.web", `Web tools are on for ${web.audiences.join(", ")} turns`, `web_fetch reaches ${reach}; ${search}`);
+      if (web.search) {
+        if (options.webSearchProbe?.error) check(checks, "warn", "tools.web.search.live", "The web search provider answers", `${web.search.provider}: ${options.webSearchProbe.error}`);
+        else if (options.webSearchProbe?.ok) check(checks, "pass", "tools.web.search.live", "The web search provider answers", `${web.search.provider} answered a sample search (${options.webSearchProbe.results ?? 0} results)`);
+        else check(checks, "info", "tools.web.search.live", "The web search provider wasn't asked here", "The Console's doctor (GET /admin/doctor) asks it, with the stored key");
+      }
+    }
+  }
+  // kb_search (#342 item 7): the knowledge bases a turn's recall would use, searched on purpose.
+  if (!kbSearchSettings(config).enabled) {
+    check(checks, "info", "tools.kbSearch", "kb_search is off", "tools.kbSearch.enabled is false: no turn gets kb_search");
+  } else if (config?.knowledgebases?.recall?.enabled === false) {
+    check(checks, "info", "tools.kbSearch", "kb_search has nothing to search", "knowledgebases.recall.enabled is false, and kb_search searches only the knowledge bases recall would use");
+  } else {
+    check(checks, "pass", "tools.kbSearch", "kb_search is on", "Offered on pi-session owner and tenant turns that have an indexed knowledge base to search (not with routing.pi.noExtensions)");
+  }
   if (isAutoRecallEnabled(config) && !memory?.embeddingProvider && deterministicMemorySources === 0) {
     check(checks, "warn", "memory.embedding", "Auto-recall has an embedding provider", "memory.autoRecall is on (the default) but memory.embeddingProvider is unset");
   } else if (memory?.embeddingProvider) {
@@ -413,13 +502,91 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         options.embeddingProbe.dimensions ? "pass" : "warn",
         "memory.embedding.live",
         "Embedding provider responds to sample request",
-        `${options.embeddingProbe.providerId}:${options.embeddingProbe.model} ${options.embeddingProbe.dimensions ?? 0} dimensions @ ${options.embeddingProbe.baseUrl}`,
+        // The address as the memory Test shows it (#471): scheme, host and port, a masked path, nothing else.
+        `${options.embeddingProbe.providerId}:${options.embeddingProbe.model} ${options.embeddingProbe.dimensions ?? 0} dimensions @ ${displayEmbeddingUrl(options.embeddingProbe.baseUrl)}`,
       );
     }
   } else if (isAutoRecallEnabled(config) && deterministicMemorySources > 0) {
     check(checks, "pass", "memory.embedding", "Auto-recall has deterministic file/local memory sources", `${deterministicMemorySources} documents`);
   } else {
     check(checks, "info", "memory.embedding", "Embedding provider is unset", "fine until autoRecall is enabled");
+  }
+
+  // Learning from conversations and the working note (#317 phase 2): on or off, the decision model, whether it
+  // is refused or answers on /v1/systemone, and its calibration state ("not calibrated" until one exists).
+  const learning = memoryLearningSettings(config, paths);
+  const probe = options.learningProbe;
+  const calibration = `not calibrated`;
+  if (learning.refused) {
+    check(checks, "warn", "memory.learning", "Learning from conversations and the working note's background updates are off: the decision model is refused", `decision model ${learning.decisionModel} (${calibration}): ${learning.refused.reason}. Fix: ${learning.refused.fix}`);
+  } else if (!learning.on) {
+    // Implicit learning off (the default): both the opt-in and a decision model are needed to turn learning on.
+    const needs = learning.implicitOff
+      ? `; learning needs both memory.implicitLearning.enabled true (the advanced-settings permission in the admin API) and a decision model (routing.backgroundDecisionModel)`
+      : "";
+    const suggestion = probe?.suggestion
+      ? `; ${probe.suggestion} (a decision model, ${calibration}) is on your Ollama: set routing.backgroundDecisionModel to ${probe.suggestion}${learning.implicitOff ? " and memory.implicitLearning.enabled to true" : ""} to turn learning on${probe.suggestionNeedsProvider ? " (set up the Ollama provider first)" : ""}`
+      : "";
+    // A configured decision model that would be refused is still shown, as information, with implicit learning off.
+    const configured = learning.implicitOff && learning.decisionModel ? decisionModelSettings(config, paths) : undefined;
+    const wouldRefuse = configured?.refused ? `; the configured decision model ${learning.decisionModel} would be refused: ${configured.refused.reason}. Fix: ${configured.refused.fix}` : "";
+    check(checks, "info", "memory.learning", "Learning from conversations is off", `${learning.reason ?? "off"}${needs}${wouldRefuse}${suggestion}`);
+  } else {
+    // The writer as the caller found it in Pi's registry (the probe), else as configured.
+    const writer = probe?.writer?.detail ?? (learning.writerModel ? `writer ${learning.writerModel}` : "writer: the model each turn runs on");
+    const writerBroken = probe?.writer?.ok === false;
+    const where = (config?.routing?.mode ?? "placeholder") === "pi-session" ? "" : "; it runs on pi-session turns only, and routing.mode is not pi-session";
+    if (!probe) {
+      check(checks, where || writerBroken ? "warn" : "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} (not checked), ${calibration}, ${writer}${where}`);
+    } else if (probe.notChecked) {
+      check(checks, "info", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} not checked yet: its probe takes longer than this check can wait (it may be loading; the probe allows 120 s, and mindstone doctor waits for it), ${calibration}, ${writer}${where}`);
+    } else if (probe.ok && probe.fromGateway) {
+      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} passed the gateway's probe (not probed again here), ${calibration}, ${writer}${where}`);
+    } else if (probe.ok) {
+      check(checks, where || writerBroken ? "warn" : "pass", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} answers on /v1/systemone${probe.latencyMs !== undefined ? ` (${probe.latencyMs} ms)` : ""}, ${calibration}, ${writer}${where}`);
+    } else if (probe.refused) {
+      check(checks, "warn", "memory.learning", "Learning from conversations and the working note's background updates are off: the decision model is refused", `decision model ${learning.decisionModel} is refused (${calibration}): ${probe.error ?? "not a decision model"}. Learning and the working note's background updates stay off until it is fixed (an existing note is still placed in the prompt). Fix: ${probe.fix ?? "set routing.backgroundDecisionModel to a decision model on a local Ollama provider, or clear it"}; ${writer}`);
+    } else {
+      check(checks, "warn", "memory.learning", "Learning from conversations is on", `decision model ${learning.decisionModel} is not reachable: ${probe.error ?? "no answer"}${probe.fix ? ` (${probe.fix})` : ""}; turns are not learned from until it answers, ${calibration}, ${writer}${where}`);
+    }
+  }
+
+  // The recall check (#317 PR C): off and why, refused (the fix), or on with its decision model, budget and calibration.
+  const recallCheck = recallCheckSettings(config, paths);
+  if (recallCheck.refused) {
+    check(checks, "warn", "memory.recallCheck", "The recall check is off: the decision model is refused", `decision model ${recallCheck.decisionModel} (${calibration}): ${recallCheck.refused.reason}. Recall is unfiltered until it is fixed. Fix: ${recallCheck.refused.fix}`);
+  } else if (!recallCheck.on) {
+    const needs = recallCheckOn(config) ? "" : "; it needs memory.recallCheck.enabled true (the advanced-settings permission in the admin API) and a decision model (routing.backgroundDecisionModel); no decision model has passed its probe set (scripts/probe-sets/recall-relevance.json) yet: nimble with the useful framing came closest, so use nimble if you turn it on";
+    check(checks, "info", "memory.recallCheck", "The recall check is off", `${recallCheck.reason ?? "off"}${needs}`);
+  } else {
+    const autoRecall = isAutoRecallEnabled(config) ? "" : "; memory.autoRecall is off, so there is nothing to check";
+    const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so recall is unfiltered until it is fixed` : "";
+    // Measured (2c52655): tev1 can't filter both safely and usefully; nimble with the useful framing came closest.
+    const tev1 = /tev1/i.test(recallCheck.decisionModel ?? "") ? "; measured on its probe set, tev1 can't filter both safely and usefully: nimble with the useful framing came closest" : "";
+    check(checks, autoRecall || refusedByProbe ? "warn" : "pass", "memory.recallCheck", "The recall check is on", `decision model ${recallCheck.decisionModel}, framing ${recallCheckFraming(config)}, ${calibration}; each auto-recalled memory is asked on its own, a certain no is left out, anything else is kept, within ${RECALL_CHECK_BUDGET_MS} ms a turn${autoRecall}${refusedByProbe}${tev1}`);
+  }
+
+  // Experiential weighting (#188, #199 part 1): what writes the fields SCRI ranking reads, and whether the opt-in use check runs.
+  const weighting = experientialWeightingSettings(config, paths);
+  const writers = [
+    config?.memory?.experientialWeighting?.readCounts !== false ? "a mindstone_memory_read counts as a use" : undefined,
+    config?.memory?.experientialWeighting?.agentFeedback !== false ? "the agent's memory_feedback tool is offered on the owner's own Console turns" : undefined,
+  ].filter(Boolean).join("; ");
+  const writersText = writers ? `${writers}; at most one use per memory per conversation per day` : "the memory-read count and the agent's memory_feedback tool are both turned off";
+  // The weights sidecar can't be read: every weight write is refused (paused) until it is fixed or moved aside.
+  const stateProblem = experientialStateProblem(paths);
+  if (stateProblem) {
+    check(checks, "warn", "memory.experientialWeighting.state", "Experiential weighting is paused: its state file can't be read", `${stateProblem}. No memory read, memory_feedback call or use check changes a weight until <dataDir>/memory-weights/state.json is fixed or moved aside (moving it aside loses the transcript chunks' and local documents' counts and the day's caps).`);
+  }
+  // Measured on scripts/probe-sets/experiential-weighting.json: tev1 0 false uses; nimble 2 false uses (fails the bar).
+  const nimbleNote = /nimble/i.test(weighting.decisionModel ?? "") ? "; nimble over-counted on the probe set (2 false uses) and is not recommended for the use check: use tev1" : "";
+  if (weighting.refused) {
+    check(checks, "warn", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off, the decision model is refused", `${writersText}. Decision model ${weighting.decisionModel} (${calibration}): ${weighting.refused.reason}. Fix: ${weighting.refused.fix}`);
+  } else if (!weighting.on) {
+    check(checks, "info", "memory.experientialWeighting", "Experiential weighting: the automatic use check is off", `${writersText}. ${weighting.reason ?? "off"}${experientialWeightingOn(config) ? "" : "; it needs memory.experientialWeighting.enabled true (the advanced-settings permission) and a decision model; tev1 is the recommended one (0 false uses on scripts/probe-sets/experiential-weighting.json, with 3 of 13 uses found); nimble over-counted (2 false uses) and is not recommended"}`);
+  } else {
+    const refusedByProbe = probe?.refused ? `; the decision model is refused (${probe.error ?? "not a decision model"}), so nothing is counted by it until it is fixed` : "";
+    check(checks, refusedByProbe || nimbleNote ? "warn" : "pass", "memory.experientialWeighting", "Experiential weighting: the automatic use check is on", `${writersText}. Decision model ${weighting.decisionModel}, ${calibration}; after an owner's reply each injected memory is asked whether the reply used it and depended on it, and only a certain yes to both counts as a use${refusedByProbe}${nimbleNote}`);
   }
 
   const routingMode = config?.routing?.mode ?? "placeholder";
@@ -548,19 +715,26 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         `${gatewayTools.join(", ")}: they run unsandboxed as the gateway user`,
       );
     }
-    if (localTools.length > 0 && gatewayTools.length === 0) {
-      // Before #49 this one setting also gave built-ins to the Console and to channels' toolSenders.
-      // A channel with toolSenders is the install that loses tools on update: a warning, with the fix.
+    if (localTools.length > 0 && gatewayTools.length === 0 && !sandboxOn) {
+      // Before #49 this one setting also gave built-ins to the Console and to channels' toolSenders. A config
+      // from before the split never wrote gatewayBuiltinTools (carryOver): after the update the Console and
+      // the channels have no shell tools, so it's a warning with the fix. Nothing is widened automatically.
+      // gatewayBuiltinTools set to [] is the admin's own choice: information only.
+      const carryOver = shellToolsView(config).carryOver;
       const withToolSenders = externalChannels.filter((id) => connectorToolSenders(config, id).length > 0);
-      const keep = `set routing.pi.gatewayBuiltinTools to ${JSON.stringify(localTools)} to keep them on gateway turns (the Console, channels and their toolSenders)`;
+      const restore = `To turn them back on, an admin picks Shell tools in the Console's MindStone settings ("In the sandbox" on the Docker stack, or "On the server", unsandboxed), or sets routing.pi.gatewayBuiltinTools to ${JSON.stringify(localTools)} (unsandboxed, as the gateway user). To keep them off, set routing.pi.gatewayBuiltinTools to [].`;
       check(
         checks,
-        withToolSenders.length > 0 ? "warn" : "info",
+        carryOver ? "warn" : "info",
         "piSession.localBuiltinTools",
-        withToolSenders.length > 0
-          ? `toolSenders on ${withToolSenders.join(", ")} get no built-in tools: routing.pi.builtinTools is the terminal chat's only`
+        carryOver
+          ? withToolSenders.length > 0
+            ? `Shell tools are off in the Console and for toolSenders on ${withToolSenders.join(", ")}: routing.pi.builtinTools covers the terminal chat only`
+            : "Shell tools are off in the Console: routing.pi.builtinTools covers the terminal chat only"
           : "routing.pi.builtinTools applies to the terminal chat only",
-        `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools is empty. ${keep}`,
+        carryOver
+          ? `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools isn't set, so the Console and channels get no shell tools. ${restore}`
+          : `${localTools.join(", ")} for mindstone chat and the TUI; routing.pi.gatewayBuiltinTools enables none, so the Console and channels get none.`,
       );
     }
     // Project resources: the terminal's opt-in only; gateway turns never load them (#49).
@@ -627,6 +801,40 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     );
   }
 
+  // Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's Pi agent directory, and the isolated one when routing.pi.agentDir names another.
+  // A relative routing.pi.agentDir is the gateway's: it runs from the project root.
+  const keySourceDirs = [paths.piAgentDir, ...(typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? [resolvePath(paths.root, config.routing.pi.agentDir)] : [])];
+  const refusedKeySources = findRefusedKeySources(keySourceDirs, config, { env, ...(options.holdsGatewayCredential ? { holdsGatewayCredential: options.holdsGatewayCredential } : {}) });
+  if (providerKeySourcesAllowed()) {
+    check(
+      checks,
+      "warn",
+      "provider.keySources",
+      `Provider key sources the gateway would otherwise refuse are allowed (${PROVIDER_KEY_SOURCES_ENV}=1)`,
+      `set on the gateway host; they are not refused${refusedKeySources.length ? ` (${refusedKeySources.length} in use)` : ""}`,
+    );
+  } else if (refusedKeySources.length === 0) {
+    check(checks, "pass", "provider.keySources", "No provider key or header value is refused as a key source");
+  } else {
+    const usedIds = new Set<string>();
+    for (const source of refusedKeySources) {
+      // One id per line, never repeated: a provider refused in several fields or folders gets " (2)", " (3)", ...,
+      // skipping any id already given (a provider whose own id ends that way).
+      const shownId = printableKeySourceText(source.providerId);
+      let id = `provider.keySource.${shownId}`;
+      for (let count = 2; usedIds.has(id); count += 1) id = `provider.keySource.${shownId} (${count})`;
+      usedIds.add(id);
+      const why = "isn't allowed as a key source";
+      check(
+        checks,
+        "fail",
+        id,
+        `Provider ${printableKeySourceText(source.providerId)}: its ${printableKeySourceText(source.field)} ${why}; refused`,
+        `${source.file} in ${printableKeySourceText(source.dir)}; the gateway doesn't use the provider until that value is changed on the gateway host, or the host operator sets ${PROVIDER_KEY_SOURCES_ENV}=1`,
+      );
+    }
+  }
+
   const personasDir = personasDirFromConfig(config, paths);
   const personas = discoverMindStonePersonas(personasDir);
   const brokenPersonas = personas.filter((persona) => persona.error);
@@ -670,23 +878,51 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       ? `${skills.length} skills, ${brokenSkills.length} broken: ${brokenSkills.map((skill) => skill.id).join(", ")}`
       : `${skills.length} skills at ${skillsDir}${draftSkills.length ? ` (${draftSkills.length} draft(s) pending install)` : ""}`,
   );
+  // Disabled skills (#287): a list that can't be read keeps every installed skill out of the prompt.
+  const disabledSkills = readDisabledMindStoneSkills(skillsDir);
+  if (!disabledSkills.ok) {
+    check(checks, "warn", "skills.disabled", "The list of disabled skills can be read", `${disabledSkills.error}; until it is fixed or removed, no installed skill is loaded`);
+  } else if (disabledSkills.ids.size > 0) {
+    check(checks, "pass", "skills.disabled", "Disabled skills", `out of the prompt until an admin enables them: ${[...disabledSkills.ids].sort().join(", ")}`);
+  }
   // Installed skills share one prompt budget; one that doesn't fit is in the prompt by name only,
   // which looks like a skill that doesn't work. Say which.
-  // Measured as a turn measures it: an active persona with its own skill list loads only those.
+  // Measured as the gateway's owner turn measures it: an active persona with its own skill list loads only
+  // those, and with skills on demand (#342 item 5) the budget bounds the catalog, not the skills' full text.
   const budgetPersona = config?.personas?.active ? loadMindStonePersona(personasDirFromConfig(config, paths), config.personas.active) : undefined;
   const personaSkills = budgetPersona?.ok && budgetPersona.persona.skills.length ? budgetPersona.persona.skills : undefined;
-  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills });
+  const onDemand = skillsLoadOnDemand(config);
+  const skillsPrompt = buildMindStoneSkillsPrompt(skillsDir, { only: personaSkills, loadOnDemand: onDemand });
   if (skillsPrompt.installed > 0) {
+    const scope = personaSkills ? " (measured for the active persona's skill list)" : "";
     check(
       checks,
       skillsPrompt.listedOnly.length > 0 ? "warn" : "pass",
       "skills.promptBudget",
       "Installed skills fit the prompt budget",
       skillsPrompt.listedOnly.length > 0
-        ? `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room${personaSkills ? " (measured for the active persona's skill list)" : ""}`
-        : personaSkills
-          ? `${skillsPrompt.inPrompt.length} skill(s) in the prompt, ${skillsPrompt.used} of ${skillsPrompt.budget} characters (the active persona's skill list)`
-          : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+        ? onDemand
+          ? `the skills catalog is over the budget of ${skillsPrompt.budget} characters, so the agent sees only the start of the description of: ${skillsPrompt.listedOnly.join(", ")} (it can still load them with skill_load). Skills are listed in order of id; remove a skill, shorten a description or when-to-use line, or give the persona a skill list to make room${scope}`
+          : `over the budget of ${skillsPrompt.budget} characters, so the agent sees only the name and description of: ${skillsPrompt.listedOnly.join(", ")}. Skills load in order of id; remove or shorten one to make room${scope}`
+        : onDemand
+          ? `${skillsPrompt.inPrompt.length} skill(s) in the catalog, ${skillsPrompt.used} of ${skillsPrompt.budget} characters; their instructions load on demand with skill_load${personaSkills ? " (the active persona's skill list)" : ""}`
+          : personaSkills
+            ? `${skillsPrompt.inPrompt.length} skill(s) in the prompt, ${skillsPrompt.used} of ${skillsPrompt.budget} characters (the active persona's skill list)`
+            : `${skillsPrompt.inPrompt.length} installed skill(s), ${skillsPrompt.used} of ${skillsPrompt.budget} characters (a persona with its own skill list loads only those)`,
+    );
+    // How skills reach the prompt (#342 item 5): on demand, or in full and why.
+    check(
+      checks,
+      onDemand ? "pass" : "info",
+      "skills.loadOnDemand",
+      onDemand ? "Skills load on demand" : "Skills are in the prompt in full",
+      onDemand
+        ? "gateway turns get a one-line catalog of skills and load a skill's instructions with skill_load"
+        : config?.skills?.loadOnDemand === false
+          ? "skills.loadOnDemand is false: every skill's full text is in the prompt, within the budget"
+          : config?.routing?.mode !== "pi-session"
+            ? `routing.mode is ${config?.routing?.mode ?? "placeholder"}, which runs no gateway tools: every skill's full text is in the prompt, within the budget`
+            : "routing.pi.noExtensions is set, which takes away skill_load: every skill's full text is in the prompt, within the budget",
     );
   }
 
@@ -911,6 +1147,30 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         ...(unindexedKbs.length ? [`not indexed (run mindstone kb ingest): ${unindexedKbs.map((kb) => kb.id).join(", ")}`] : []),
       ].join(" · "),
     );
+  }
+
+  // Agent descriptions (#452): the admin API refuses one that breaks the rule, but config.json can be edited by
+  // hand. A text one then shows in the Console as an error its Admin didn't make, and none of them reaches system
+  // status. Only when one is set.
+  {
+    const described = Object.entries(config?.agents ?? {}).filter(([, agent]) =>
+      Boolean(agent) && typeof agent === "object" && Object.hasOwn(agent, "description") && (agent as { description?: unknown }).description !== null);
+    const bad = described.flatMap(([id, agent]) => {
+      const problem = agentDescriptionProblem((agent as { description?: unknown }).description);
+      return problem ? [`agents.${id}.description ${problem}`] : [];
+    });
+    if (bad.length) {
+      check(checks, "warn", "agents.description", "Agent descriptions follow the Console's rule", `${bad.join(" · ")}. Edit it in config.json, or in MindStone settings > Agent descriptions when the agent is listed there`);
+    } else if (described.length) {
+      check(checks, "pass", "agents.description", "Agent descriptions follow the Console's rule", `${described.length} set`);
+    }
+  }
+
+  // Data classification (#324): no checks at all unless the block is in the config.
+  if (config?.classification !== undefined && config?.classification !== null) {
+    const agentModels: Record<string, string> = {};
+    for (const id of Object.keys(config.agents ?? {})) agentModels[id] = resolveAgentModelId({ config, agentId: id });
+    checks.push(...classificationDoctorChecks({ raw: config.classification, agentModels }));
   }
 
   check(

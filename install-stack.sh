@@ -16,6 +16,7 @@ CONSOLE_REPO="MindStone-Agent/mindstone-console"
 RAW_MSA="https://raw.githubusercontent.com/${MSA_REPO}"
 RAW_CONSOLE="https://raw.githubusercontent.com/${CONSOLE_REPO}"
 CONSOLE_GIT_URL="https://github.com/${CONSOLE_REPO}.git"
+MSA_GIT_URL="https://github.com/${MSA_REPO}.git"
 # The Console is built from a local shallow clone at the pinned ref (#174), so Docker applies the
 # Console's .dockerignore (it doesn't to a git-URL build context). It lives in the install folder.
 CONSOLE_CLONE_NAME="console-src"
@@ -47,8 +48,10 @@ Usage:
 Options:
   --dir PATH            Install folder. Default: ~/.mindstone-stack. It must be new,
                         empty, or an earlier stack install
-  --ref REF             MindStone-Agent git ref to install. Default: main
-  --console-ref REF     MindStone Console git ref to install. Default: main
+  --ref REF             MindStone-Agent git ref to install: a release tag (v0.3.5-beta),
+                        a branch or a full commit. Default: main. .env keeps the commit
+                        it is at, which the host updater reads, and the ref as given
+  --console-ref REF     MindStone Console git ref to install, the same way. Default: main
   --source PATH         Build MindStone-Agent from this local checkout instead of
                         GitHub: a fork, or a private copy. --ref is then not used,
                         and the checkout is built as it is, local changes included
@@ -61,6 +64,14 @@ Options:
   --without-ollama      Go back to Ollama on this machine (undoes --with-ollama)
   --ollama-url URL      Ollama as the gateway container sees it, ending in /v1.
                         Default: http://host.docker.internal:11434/v1
+  --with-updater        The host updater lets an admin update the stack from the Console: run
+                        every minute by launchd (macOS) or a systemd user timer (Linux), it acts
+                        only when an admin presses Update, and installs a published release by
+                        commit, with a backup, a health check and rollback. It is on by default
+                        where it can run (python3, launchd or a systemd user session), except
+                        for an install built from local checkouts; with this flag the run fails
+                        if it can't be installed. The choice is remembered
+  --without-updater     Turn the host updater off and remove it; the choice is remembered
   --uninstall           Stop and remove the stack's containers. Data is kept
   --help                Show this help
 
@@ -178,8 +189,8 @@ dc() {
   # Every COMPOSE_* variable, and every variable compose.yml reads, comes from .env only.
   for name in $(compgen -e); do
     case "${name}" in
-      COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | \
-        MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
+      COMPOSE_* | OLLAMA_BASE_URL | CONSOLE_PORT | MINDSTONE_GATEWAY_PORT | MINDSTONE_REF | CONSOLE_REF | MINDSTONE_INSTALLER | MINDSTONE_LOCAL_SOURCE | \
+        MINDSTONE_REF_NAME | CONSOLE_REF_NAME | MINDSTONE_UPDATER | MINDSTONE_BUILD_CONTEXT | CONSOLE_BUILD_CONTEXT | MINDSTONE_MONGO_DATA | MINDSTONE_MONGO_USER | UID | GID) unset+=(-u "${name}") ;;
     esac
   done
   env ${unset[@]+"${unset[@]}"} docker compose --project-directory "${INSTALL_DIR}" "${files[@]}" "$@"
@@ -249,18 +260,33 @@ valid_clone_ref() {
   [[ "${ref}" =~ ^[0-9a-f]{40}$ ]] || git check-ref-format --allow-onelevel "${ref}" >/dev/null 2>&1
 }
 
+# git with no user or system git config and none of git's location variables: a hook, a template,
+# a URL rewrite or a GIT_DIR from the calling shell can't change what is fetched or run anything.
+# (Proxies set in the environment, HTTPS_PROXY and the like, still apply.) No prompt for a password,
+# no credential helper: both repositories are public.
+sgit() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c credential.helper= "$@"; }
+
+# The commit a tag or branch of a repository is at (#461), asked of the repository itself (git
+# ls-remote, no API rate limit). A tag is preferred to a branch of the same name, as git does; an
+# annotated tag is followed to its commit. Exit 2: the repository couldn't be reached. Exit 1: it has
+# no such tag or branch.
+resolve_ref() { # resolve_ref GIT_URL REF
+  local out sha
+  out="$(sgit ls-remote "$1" "refs/tags/$2" "refs/tags/$2^{}" "refs/heads/$2" 2>/dev/null)" || return 2
+  sha="$(awk -v r="refs/tags/$2^{}" '$2 == r { print $1; exit }' <<<"${out}")"
+  [[ -n "${sha}" ]] || sha="$(awk -v r="refs/tags/$2" '$2 == r { print $1; exit }' <<<"${out}")"
+  [[ -n "${sha}" ]] || sha="$(awk -v r="refs/heads/$2" '$2 == r { print $1; exit }' <<<"${out}")"
+  [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  printf '%s' "${sha}"
+}
+
 # A shallow clone of the Console at the ref, into the install folder, replacing the one an earlier
 # run made. Prints the commit it is at.
 clone_console() {
   local ref="$1" dir="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}" next="${INSTALL_DIR:?}/${CONSOLE_CLONE_NAME}.new" commit
   valid_clone_ref "${ref}" || fail "Not a git ref the Console can be cloned at: ${ref}"
   rm -rf "${next}" "${next}.err"
-  # The clone is made with no user or system git config and none of git's location variables: a
-  # hook, a template, a URL rewrite or a GIT_DIR from the calling shell can't change what is fetched
-  # or run anything. (Proxies set in the environment, HTTPS_PROXY and the like, still apply.)
-  sgit() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CEILING_DIRECTORIES -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c credential.helper= "$@"; }
   sgit init -q --template= "${next}" || fail "git could not make ${next}."
-  # No prompt for a password, no credential helper: the Console's repository is public.
   if ! sgit -C "${next}" fetch -q --depth 1 --no-tags "${CONSOLE_GIT_URL}" "${ref}" 2>"${next}.err"; then
     local why; why="$(tail -n 2 "${next}.err" 2>/dev/null | tr '\n' ' ')"
     rm -rf "${next}" "${next}.err"
@@ -276,6 +302,9 @@ clone_console() {
   [[ "$(sgit -C "${dir}" rev-parse HEAD 2>/dev/null)" == "${commit}" ]] || fail "The Console's clone in ${dir} is not at ${commit}."
   printf '%s' "${commit}"
 }
+
+# How a pinned ref is shown: its commit, or that it isn't pinned (no git).
+shown_commit() { if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then printf 'commit %s' "$1"; else printf 'not pinned to a commit'; fi; }
 
 # How a local checkout is shown: its path, commit and whether it has local changes.
 describe_source() {
@@ -335,7 +364,7 @@ print_delete_commands() {
 To delete the stack's data as well, which can't be undone:
   docker volume rm ${project}_gateway-runtime ${project}_pi-agent ${project}_pi-sessions ${project}_console-data ${project}_meili-data ${project}_sandbox-token ${project}_egress-config
   docker volume rm ${project}_ollama-models    # only if you used --with-ollama
-  cd "${INSTALL_DIR}" && rm -rf data ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
+  cd "${INSTALL_DIR}" && rm -rf data updater backups ${CONSOLE_CLONE_NAME} ${CONSOLE_CLONE_NAME}.new ${CONSOLE_CLONE_NAME}.new.err && rm -f ${files}&& find . -maxdepth 1 -type f \( -name 'compose.yml.bak.*' -o -name 'librechat.yaml.bak.*' -o -name 'console.env.example.bak.*' \) -delete && cd .. && rmdir "${INSTALL_DIR}"
 (Only the files the installer made are deleted; rmdir then fails, and leaves the folder, if you added files of your own such as compose.override.yml.)
 MSG
 }
@@ -404,9 +433,173 @@ port_is_ours() {
     grep -q "127.0.0.1:$1->"
 }
 
+# -------------------------------------------------------------------------
+# The host updater (#322 part C): a launchd agent (macOS) or a systemd user timer (Linux) that
+# runs <dir>/updater/mindstone-updater.sh every minute, as this user.
+updater_name() { printf 'mindstone-updater-%s' "${COMPOSE_PROJECT_NAME:-mindstone-stack}"; }
+xml_escape() { local v="$1"; v="${v//&/&amp;}"; v="${v//</&lt;}"; v="${v//>/&gt;}"; printf '%s' "${v}"; }
+
+# Why the host updater can't be installed on this machine, or nothing when it can (#453).
+updater_prereq_reason() {
+  command -v python3 >/dev/null 2>&1 || { printf "it needs python3, which isn't installed"; return; }
+  local p
+  for p in "${INSTALL_DIR}" "$(dirname "$(command -v docker)")"; do
+    [[ "${p}" != *[%\$\"\\\`]* && "${p}" != *$'\n'* ]] || { printf "it can't use a path with %% \$ \" \\ or a backquote in it: %s" "${p}"; return; }
+  done
+  case "$(uname -s)" in
+    Darwin) command -v launchctl >/dev/null 2>&1 || printf 'launchctl, which runs it every minute, is missing' ;;
+    Linux) systemctl --user show-environment >/dev/null 2>&1 || printf 'it needs a systemd user session (systemctl --user), which this machine has none of' ;;
+    *) printf 'it runs on macOS and Linux only' ;;
+  esac
+}
+
+# Whether this user's services keep running after they log out (Linux, #453): "already", "enabled" (this
+# run turned lingering on), "declined" (an earlier run turned it on and it has been turned off since: left
+# off), or "off" (it couldn't without a password). ~/.config/mindstone/linger-set records that a run did.
+UPDATER_LINGER=""
+# Whether this run unloaded a loaded launchd job to load it again (#453 review 3).
+UPDATER_BOOTED_OUT=""
+ensure_linger() {
+  local user linger_marker; user="$(id -un)"
+  # Lingering is per user, so the record is too, not per install folder.
+  linger_marker="${XDG_CONFIG_HOME:-${HOME}/.config}/mindstone/linger-set"
+  if [[ "$(loginctl show-user "${user}" -p Linger --value 2>/dev/null)" == "yes" ]]; then UPDATER_LINGER=already
+  elif [[ -e "${linger_marker}" ]]; then UPDATER_LINGER=declined
+  elif loginctl --no-ask-password enable-linger "${user}" >/dev/null 2>&1 && [[ "$(loginctl show-user "${user}" -p Linger --value 2>/dev/null)" == "yes" ]]; then
+    UPDATER_LINGER=enabled
+    mkdir -p "$(dirname "${linger_marker}")" && : >"${linger_marker}"
+  else UPDATER_LINGER=off
+  fi
+}
+
+# install_updater_agent [soft]: soft (the default on, #453) warns and returns 1 when launchd or systemd
+# won't load it; an explicit --with-updater fails the run, as before.
+install_updater_agent() {
+  local soft="${1:-}"
+  agent_failed() { if [[ -n "${soft}" ]]; then warn "$1"; return 1; else fail "$1"; fi; }
+  local script="${INSTALL_DIR}/updater/mindstone-updater.sh" name path_dirs docker_dir
+  name="$(updater_name)"
+  docker_dir="$(dirname "$(command -v docker)")"
+  path_dirs="${docker_dir}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  # The paths go into a launchd plist or a systemd unit, which expands % and $ and splits on spaces
+  # in places: refuse the characters those would change.
+  local p
+  for p in "${INSTALL_DIR}" "${docker_dir}"; do
+    [[ "${p}" != *[%\$\"\\\`]* && "${p}" != *$'\n'* ]] || { agent_failed "the host updater can't use a path with % \$ \" \\ or a backquote in it: ${p}"; return 1; }
+  done
+  [[ -f "${INSTALL_DIR}/updater/updater.conf" ]] || cat > "${INSTALL_DIR}/updater/updater.conf" <<'CONF'
+# The host updater's settings (#322). It installs releases of MindStone-Agent/MindStone-Agent and
+# MindStone-Agent/mindstone-console only (the repositories install-stack.sh builds from).
+# Minutes after an update attempt before another is taken.
+COOLDOWN_MINUTES=30
+# Seconds to wait for the gateway and the Console to come up after an update.
+HEALTH_TIMEOUT_SECONDS=600
+CONF
+  case "$(uname -s)" in
+    Darwin)
+      local agents="${HOME}/Library/LaunchAgents" label plist
+      label="com.mindstone.${name}"
+      plist="${agents}/${label}.plist"
+      mkdir -p "${agents}"
+      cat > "${plist}.new" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$(xml_escape "${script}")</string>
+    <string>--dir</string>
+    <string>$(xml_escape "${INSTALL_DIR}")</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>$(xml_escape "${path_dirs}")</string></dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$(xml_escape "${INSTALL_DIR}/updater/updater.log")</string>
+  <key>StandardErrorPath</key><string>$(xml_escape "${INSTALL_DIR}/updater/updater.log")</string>
+</dict>
+</plist>
+PLIST
+      # A job that is loaded with this same plist is left alone (#453 review 3): unloading it to load it again
+      # can fail from a session without the user's GUI login (SSH), and leave it unloaded until they log in.
+      if [[ -f "${plist}" ]] && cmp -s "${plist}" "${plist}.new" && launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1; then
+        rm -f "${plist}.new"
+        log "Host updater: launchd agent ${label}, already loaded."
+        return 0
+      fi
+      mv -f "${plist}.new" "${plist}"
+      if launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1 && launchctl bootout "gui/$(id -u)/${label}" >/dev/null 2>&1; then
+        UPDATER_BOOTED_OUT=1
+      fi
+      launchctl bootstrap "gui/$(id -u)" "${plist}" || { agent_failed "launchd did not load the updater (${plist})."; return 1; }
+      log "Host updater: launchd agent ${label} (every minute)."
+      ;;
+    Linux)
+      command -v systemctl >/dev/null 2>&1 || { agent_failed "the host updater needs systemd (systemctl --user) on Linux."; return 1; }
+      local units="${HOME}/.config/systemd/user"
+      mkdir -p "${units}"
+      cat > "${units}/${name}.service" <<UNIT
+[Unit]
+Description=MindStone host updater (${INSTALL_DIR})
+
+[Service]
+Type=oneshot
+Environment="PATH=${path_dirs}"
+ExecStart=/bin/bash "${script}" --dir "${INSTALL_DIR}"
+StandardOutput=append:${INSTALL_DIR}/updater/updater.log
+StandardError=append:${INSTALL_DIR}/updater/updater.log
+UNIT
+      cat > "${units}/${name}.timer" <<UNIT
+[Unit]
+Description=Run the MindStone host updater every minute
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+
+[Install]
+WantedBy=timers.target
+UNIT
+      systemctl --user daemon-reload
+      systemctl --user enable --now "${name}.timer" || { agent_failed "systemd did not start the updater timer (${name}.timer)."; return 1; }
+      ensure_linger
+      log "Host updater: systemd user timer ${name}.timer (every minute)."
+      ;;
+    *) agent_failed "the host updater runs on macOS and Linux only."; return 1 ;;
+  esac
+}
+
+remove_updater_agent() {
+  local name label
+  name="$(updater_name)"
+  # Its heartbeat goes with it (#453): the gateway then never sees a fresh one from an updater that's gone.
+  rm -f "${INSTALL_DIR}/data/update-status/updater.json" 2>/dev/null || true
+  label="com.mindstone.${name}"
+  case "$(uname -s)" in
+    Darwin)
+      if [[ -f "${HOME}/Library/LaunchAgents/${label}.plist" ]]; then
+        launchctl bootout "gui/$(id -u)/${label}" >/dev/null 2>&1 || true
+        rm -f "${HOME}/Library/LaunchAgents/${label}.plist"
+        log "Host updater removed (launchd agent ${label})."
+      fi
+      ;;
+    Linux)
+      if [[ -f "${HOME}/.config/systemd/user/${name}.timer" ]]; then
+        systemctl --user disable --now "${name}.timer" >/dev/null 2>&1 || true
+        rm -f "${HOME}/.config/systemd/user/${name}.timer" "${HOME}/.config/systemd/user/${name}.service"
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        log "Host updater removed (systemd user timer ${name}.timer)."
+      fi
+      ;;
+  esac
+}
+
 main() {
   local arg_ref="" arg_console_ref="" arg_ollama_url="" admin_email="" admin_name="" ollama_mode="" uninstall=0
-  local arg_source="" arg_console_source="" from_github=0
+  local arg_source="" arg_console_source="" from_github=0 updater_mode="" updater_flag=""
 
   INSTALL_DIR="${MINDSTONE_DIR:-${HOME}/${DEFAULT_DIR_NAME}}"
   while [[ $# -gt 0 ]]; do
@@ -422,6 +615,8 @@ main() {
       --with-ollama) ollama_mode="stack"; shift ;;
       --without-ollama) ollama_mode="host"; shift ;;
       --ollama-url) [[ $# -ge 2 ]] || fail "--ollama-url needs a URL"; arg_ollama_url="$2"; shift 2 ;;
+      --with-updater) updater_mode="on"; updater_flag=1; shift ;;
+      --without-updater) updater_mode="off"; updater_flag=1; shift ;;
       --uninstall) uninstall=1; shift ;;
       --help|-h) usage; exit 0 ;;
       *) fail "Unknown option: $1 (see --help)" ;;
@@ -449,6 +644,7 @@ main() {
     COMPOSE_PROJECT_NAME="$(env_get "${ENV_FILE}" COMPOSE_PROJECT_NAME)"
     COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-mindstone-stack}"
     log "Stopping the MindStone stack (project ${COMPOSE_PROJECT_NAME})..."
+    remove_updater_agent
     dc --profile ollama down --remove-orphans
     cat <<MSG
 
@@ -494,8 +690,16 @@ MSG
     printf '%s' "${value}"
   }
 
-  MINDSTONE_REF="$(setting MINDSTONE_REF "${arg_ref}" MINDSTONE_REF main)"
-  CONSOLE_REF="$(setting CONSOLE_REF "${arg_console_ref}" CONSOLE_REF main)"
+  # The refs as given (#461): a flag, else the stack's variable, else the name an earlier run kept
+  # (MINDSTONE_REF_NAME), else .env's ref (an install from before #461, or a commit), else main. A bare
+  # re-run so follows what was given: a branch moves on, a tag stays. .env's MINDSTONE_REF and
+  # CONSOLE_REF get the commit that is installed, set below.
+  MINDSTONE_REF_NAME="$(setting MINDSTONE_REF_NAME "${arg_ref}" MINDSTONE_REF "")"
+  [[ -n "${MINDSTONE_REF_NAME}" ]] || MINDSTONE_REF_NAME="$(setting MINDSTONE_REF "" "" main)"
+  CONSOLE_REF_NAME="$(setting CONSOLE_REF_NAME "${arg_console_ref}" CONSOLE_REF "")"
+  [[ -n "${CONSOLE_REF_NAME}" ]] || CONSOLE_REF_NAME="$(setting CONSOLE_REF "" "" main)"
+  MINDSTONE_REF="${MINDSTONE_REF_NAME}"
+  CONSOLE_REF="${CONSOLE_REF_NAME}"
   CONSOLE_PORT="$(setting CONSOLE_PORT "" CONSOLE_PORT 3080)"
   # Local checkouts to build from: a flag, else the one an earlier run kept in
   # .env. No shell variable is read for these. A build context set in .env by
@@ -561,6 +765,36 @@ MSG
     # another repository, no leading "-", no empty path segment.
     [[ "${ref}" =~ ^[A-Za-z0-9._/-]+$ && "${ref}" != -* && "${ref}" != *..* && "${ref}" != *//* && "${ref}" != /* && "${ref}" != */ ]] || fail "Not a git ref: ${ref}"
   done
+  # Pin a ref from GitHub to its commit (#461), before anything is written: the host updater reads
+  # the installed version at that commit, and compose builds and the files come from that same
+  # commit. A local checkout ignores its ref, so it isn't looked up. The Console's clone gives its
+  # own commit (below); a Console built from a URL in .env still takes its files from GitHub.
+  pin_ref() { # pin_ref WHAT GIT_URL REPO REF EXAMPLE
+    local sha rc=0
+    if [[ "$4" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$4"; return; fi
+    if ! git --version >/dev/null 2>&1; then
+      warn "git isn't installed, so $1's ref $4 isn't pinned to a commit in .env. Install git and run this again for the Console's Update button to work, or give a full commit as the ref."
+      printf '%s' "$4"; return
+    fi
+    sha="$(resolve_ref "$2" "$4")" || rc=$?
+    case "${rc}" in
+      0) printf '%s' "${sha}" ;;
+      2) fail "github.com/$3 couldn't be reached to look up $1's ref $4. Check this machine's internet connection and run this again." ;;
+      *) fail "No release tag or branch $4 of $1 on github.com/$3. Give a release, as in $5, a branch, or a full 40-character commit." ;;
+    esac
+  }
+  if [[ -z "${MINDSTONE_SOURCE}" ]]; then
+    MINDSTONE_REF="$(pin_ref MindStone-Agent "${MSA_GIT_URL}" "${MSA_REPO}" "${MINDSTONE_REF_NAME}" "--ref v0.3.5-beta")" || exit 1
+  fi
+  if [[ -n "${console_other_context}" ]]; then
+    CONSOLE_REF="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
+  fi
+  # The Console's clone gives its commit later, after .env is written: its ref is looked up now, so a ref
+  # GitHub doesn't have stops the run before anything changes (git is there: the clone needs it).
+  local console_ref_check=""
+  if [[ "${console_clone}" == "1" ]]; then
+    console_ref_check="$(pin_ref "the MindStone Console" "${CONSOLE_GIT_URL}" "${CONSOLE_REPO}" "${CONSOLE_REF_NAME}" "--console-ref v0.2.4-beta")" || exit 1
+  fi
   # The address the gateway container uses for Ollama.
   [[ "${ollama_url}" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]] || fail "Not an http(s) URL for Ollama: ${ollama_url}"
   local ollama_host="${ollama_url#*://}"
@@ -621,16 +855,16 @@ MSG
   if [[ -n "${MINDSTONE_SOURCE}" ]]; then
     log "MindStone-Agent:    $(describe_source "${MINDSTONE_SOURCE}")"
   elif [[ -n "${msa_other_context}" ]]; then
-    log "MindStone-Agent:    built from ${msa_other_context} (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/${MSA_REPO} at ${MINDSTONE_REF}"
+    log "MindStone-Agent:    built from ${msa_other_context} (MINDSTONE_BUILD_CONTEXT in .env); files from github.com/${MSA_REPO} at ${MINDSTONE_REF_NAME} ($(shown_commit "${MINDSTONE_REF}"))"
   else
-    log "MindStone-Agent:    github.com/${MSA_REPO} at ${MINDSTONE_REF}"
+    log "MindStone-Agent:    github.com/${MSA_REPO} at ${MINDSTONE_REF_NAME} ($(shown_commit "${MINDSTONE_REF}"))"
   fi
   if [[ -n "${CONSOLE_SOURCE}" ]]; then
     log "MindStone Console:  $(describe_source "${CONSOLE_SOURCE}")"
   elif [[ -n "${console_other_context}" ]]; then
-    log "MindStone Console:  built from ${console_other_context} (CONSOLE_BUILD_CONTEXT in .env); files from github.com/${CONSOLE_REPO} at ${CONSOLE_REF}"
+    log "MindStone Console:  built from ${console_other_context} (CONSOLE_BUILD_CONTEXT in .env); files from github.com/${CONSOLE_REPO} at ${CONSOLE_REF_NAME} ($(shown_commit "${CONSOLE_REF}"))"
   else
-    log "MindStone Console:  github.com/${CONSOLE_REPO} at ${CONSOLE_REF} (a shallow clone in ${INSTALL_DIR}/${CONSOLE_CLONE_NAME}, built there)"
+    log "MindStone Console:  github.com/${CONSOLE_REPO} at ${CONSOLE_REF_NAME} (a shallow clone in ${INSTALL_DIR}/${CONSOLE_CLONE_NAME}, built there)"
   fi
   # Run from a checkout (a fork, say) without --source: say it isn't what gets built.
   if [[ -z "${MINDSTONE_SOURCE}" && -z "${msa_other_context}" && -n "${SCRIPT_CHECKOUT}" ]]; then
@@ -650,14 +884,33 @@ MSG
   make_install_dir
   chmod 700 "${INSTALL_DIR}"
   [[ -f "${INSTALL_DIR}/${MARKER}" ]] || printf 'This folder is a MindStone stack install (install-stack.sh). Delete it only with the commands --uninstall prints.\n' >"${INSTALL_DIR}/${MARKER}"
+  # Whether this run upgrades an earlier install (#453: the summary says when an upgrade turns the updater
+  # on): its stack has started before, so the gateway's volume is there. A first run that stopped early left
+  # a .env but never started the stack. And whether that install was built from local checkouts.
+  local existing_install=0 previous_local_source
+  ! docker volume inspect "${COMPOSE_PROJECT_NAME}_gateway-runtime" >/dev/null 2>&1 || existing_install=1
+  previous_local_source="$(env_get "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE 2>/dev/null || true)"
   [[ -f "${ENV_FILE}" ]] || { (umask 077; : >"${ENV_FILE}"); }
   chmod 600 "${ENV_FILE}"
 
   # Compose's own settings (no secrets): read by every `docker compose` in the install dir.
   env_set "${ENV_FILE}" COMPOSE_PROJECT_NAME <<<"${COMPOSE_PROJECT_NAME}"
-  env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
+  # Which installer made this install (#357): the Console's Updates card shows this installer's update command.
+  env_set "${ENV_FILE}" MINDSTONE_INSTALLER <<<"sh"
+  # Which half is built from a local checkout (#375): both, msa, console, or 0 (none). A half from a checkout
+  # ignores its ref, a half from GitHub doesn't, so the Updates card gives each case its own command. Only which
+  # half: the gateway is never told the paths.
+  local local_source=0
+  if [[ -n "${MINDSTONE_SOURCE}" && -n "${CONSOLE_SOURCE}" ]]; then local_source=both
+  elif [[ -n "${MINDSTONE_SOURCE}" ]]; then local_source=msa
+  elif [[ -n "${CONSOLE_SOURCE}" ]]; then local_source=console
+  fi
+  env_set "${ENV_FILE}" MINDSTONE_LOCAL_SOURCE <<<"${local_source}"
   # A ref the Console is cloned at is written once the clone worked (below), so a bad one isn't kept.
-  [[ "${console_clone}" == "1" ]] || env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
+  if [[ "${console_clone}" != "1" ]]; then
+    env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
+    env_set "${ENV_FILE}" CONSOLE_REF_NAME <<<"${CONSOLE_REF_NAME}"
+  fi
   env_set "${ENV_FILE}" CONSOLE_PORT <<<"${CONSOLE_PORT}"
   env_set "${ENV_FILE}" MINDSTONE_GATEWAY_PORT <<<"${MINDSTONE_GATEWAY_PORT}"
   env_set "${ENV_FILE}" OLLAMA_BASE_URL <<<"${ollama_url}"
@@ -668,10 +921,13 @@ MSG
   fi
   local console_commit=""
   if [[ "${console_clone}" == "1" ]]; then
-    log "Cloning the Console at ${CONSOLE_REF}..."
-    console_commit="$(clone_console "${CONSOLE_REF}")"
+    log "Cloning the Console at ${CONSOLE_REF_NAME}..."
+    console_commit="$(clone_console "${CONSOLE_REF_NAME}")"
     log "MindStone Console:  commit ${console_commit}"
+    # The commit the clone is at is the Console's ref (#461), as MINDSTONE_REF is MindStone-Agent's.
+    CONSOLE_REF="${console_commit}"
     env_set "${ENV_FILE}" CONSOLE_REF <<<"${CONSOLE_REF}"
+    env_set "${ENV_FILE}" CONSOLE_REF_NAME <<<"${CONSOLE_REF_NAME}"
     env_set "${ENV_FILE}" CONSOLE_BUILD_CONTEXT <<<"${INSTALL_DIR}/${CONSOLE_CLONE_NAME}"
     env_set "${ENV_FILE}" CONSOLE_COMMIT <<<"${console_commit}"
   elif [[ -n "${CONSOLE_SOURCE}" ]]; then
@@ -681,6 +937,11 @@ MSG
     env_unset "${ENV_FILE}" CONSOLE_BUILD_CONTEXT
     env_unset "${ENV_FILE}" CONSOLE_COMMIT
   fi
+  # MindStone-Agent's ref is written once the Console's clone has worked (#461 review): a Console ref that
+  # can't be cloned (a full commit GitHub doesn't have, which ls-remote can't look up) then leaves .env
+  # naming the release that is installed, not one this run never got to.
+  env_set "${ENV_FILE}" MINDSTONE_REF <<<"${MINDSTONE_REF}"
+  env_set "${ENV_FILE}" MINDSTONE_REF_NAME <<<"${MINDSTONE_REF_NAME}"
   env_set "${ENV_FILE}" UID <<<"$(id -u)"
   env_set "${ENV_FILE}" GID <<<"$(id -g)"
   if [[ -n "${profiles}" ]]; then
@@ -700,6 +961,50 @@ MSG
   download "${console_files}/mindstone/librechat.yaml" "${INSTALL_DIR}/librechat.yaml"
   download "${console_files}/mindstone/.env.example" "${INSTALL_DIR}/console.env.example"
   mkdir -p "${INSTALL_DIR}/data/mongo" "${INSTALL_DIR}/data/uploads" "${INSTALL_DIR}/data/images" "${INSTALL_DIR}/data/logs"
+  # The host updater's status (#322), mounted read-only into the gateway. Made on every install,
+  # so the mount always has a folder the stack's user owns.
+  mkdir -p "${INSTALL_DIR}/data/update-status"
+  chmod 755 "${INSTALL_DIR}/data/update-status"
+  # The host updater (#453): on by default, so an Admin can update from the Console. It acts only when an
+  # Admin presses Update there. MINDSTONE_UPDATER_CHOSEN is the user's choice (on or off, from --with-updater
+  # or --without-updater; absent: never chose). MINDSTONE_UPDATER is what is in effect (on, off, or
+  # unavailable). Never chose: on, except an install built from local checkouts (the updater doesn't update
+  # one). An install whose old installer left it off, or never wrote it, never chose: an upgrade turns it on
+  # and the summary says so. A machine that can't run it (no python3, launchd or systemd user session): an
+  # explicit --with-updater fails; otherwise an updater already on is left exactly as it was (this run may
+  # come from a shell without the user's session), and one that wasn't on is "unavailable", with the reason.
+  local previous_updater updater_choice updater_desired updater_upgraded="" updater_skip="" updater_left=""
+  previous_updater="$(env_get "${ENV_FILE}" MINDSTONE_UPDATER)"
+  updater_choice="$(env_get "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN)"
+  [[ "${updater_choice}" == "on" || "${updater_choice}" == "off" ]] || updater_choice=""
+  [[ -z "${updater_flag}" ]] || updater_choice="${updater_mode}"
+  if [[ -n "${updater_choice}" ]]; then
+    updater_desired="${updater_choice}"
+  elif [[ "${local_source}" != "0" ]]; then
+    updater_desired="off"
+  else
+    updater_desired="on"
+  fi
+  updater_mode="${updater_desired}"
+  if [[ "${updater_desired}" == "on" ]]; then
+    updater_skip="$(updater_prereq_reason)"
+    if [[ -n "${updater_skip}" ]]; then
+      [[ -z "${updater_flag}" ]] || fail "--with-updater: ${updater_skip}."
+      if [[ "${previous_updater}" == "on" ]]; then updater_left=1; else updater_mode="unavailable"; fi
+    elif [[ -z "${updater_choice}" && "${existing_install}" == "1" && "${previous_updater}" != "on" && ( -z "${previous_local_source}" || "${previous_local_source}" == "0" ) ]]; then
+      updater_upgraded=1
+    fi
+  fi
+  # Written before the stack starts, so the gateway reports it (compose passes MINDSTONE_UPDATER in).
+  env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"${updater_mode}"
+  if [[ -n "${updater_choice}" ]]; then env_set "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN <<<"${updater_choice}"; else env_unset "${ENV_FILE}" MINDSTONE_UPDATER_CHOSEN; fi
+  # The updater's script, from this release, whenever the updater is on: also when the updater itself runs
+  # this installer, so an update from the Console brings the new release's updater (#453 review).
+  if [[ "${updater_mode}" == "on" && -z "${updater_left}" ]]; then
+    mkdir -p "${INSTALL_DIR}/updater"
+    download "${msa_files}/deploy/updater/mindstone-updater.sh" "${INSTALL_DIR}/updater/mindstone-updater.sh"
+    chmod 755 "${INSTALL_DIR}/updater/mindstone-updater.sh"
+  fi
   if [[ -f "${INSTALL_DIR}/compose.override.yml" ]]; then
     log "Using your compose.override.yml."
   fi
@@ -751,6 +1056,11 @@ MSG
   if [[ -z "$(env_get "${console_env}" ALLOW_REGISTRATION)" ]]; then
     env_set "${console_env}" ALLOW_REGISTRATION <<<"false"
   fi
+  # Nobody deletes their own account, Admins included: an Admin removes accounts on the Users
+  # page, with its guards and an audit entry (console #160).
+  if [[ -z "$(env_get "${console_env}" ALLOW_ACCOUNT_DELETION)" ]]; then
+    env_set "${console_env}" ALLOW_ACCOUNT_DELETION <<<"false"
+  fi
   umask 022
 
   local secret_count
@@ -782,6 +1092,70 @@ MSG
   }
   wait_for gateway "http://127.0.0.1:${MINDSTONE_GATEWAY_PORT}/health" 180
   wait_for console "http://127.0.0.1:${CONSOLE_PORT}/" 300
+
+  # Run by hand, this install is now the state of the stack, so the host updater's last finished run (a
+  # refusal, a failure, an update) is about an earlier one (#461): it is cleared, and the Console's Updates
+  # card shows no stale line. A run under way is left alone, and its history stays.
+  # The pause after a refusal (updater/last-refused) is cleared too: the Admin can ask at once. While the
+  # updater holds its lock, a run may be about to write its status: nothing is touched then.
+  local update_status="${INSTALL_DIR}/data/update-status/status.json" update_state
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && ! -e "${INSTALL_DIR}/updater/.lock" ]]; then
+    rm -f "${INSTALL_DIR}/updater/last-refused" 2>/dev/null || true
+  fi
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" != "1" && ! -e "${INSTALL_DIR}/updater/.lock" && -f "${update_status}" ]]; then
+    update_state="$(sed -n 's/.*"state": *"\([a-z_]*\)".*/\1/p' "${update_status}" 2>/dev/null | head -n 1)" || update_state=""
+    case "${update_state}" in
+      running | rolling_back) ;;
+      *) rm -f "${update_status}" 2>/dev/null || true ;;
+    esac
+  fi
+
+
+  # The updater's job (#322), after the stack is up. An explicit --with-updater that launchd or systemd won't
+  # load stops the run here, before the admin account and the summary: running it again once it can load, or
+  # without the flag, finishes the install.
+  # When the updater itself runs this installer, its job is left as it is: re-loading it would stop the
+  # update. Only an explicit --with-updater on this run fails when launchd or systemd won't load it. Otherwise
+  # an updater that was on is left as it was (a session without the user's GUI or systemd, such as SSH, su or
+  # cron), and one that wasn't is unavailable, its files taken out and the gateway told.
+  if [[ "${MINDSTONE_UPDATER_RUNNING:-}" == "1" && -z "${updater_flag}" ]]; then
+    log "Run by the host updater: its job is left as it is."
+  elif [[ -n "${updater_left}" ]]; then
+    warn "The host updater couldn't be checked from here (${updater_skip}): it's left as it was."
+  elif [[ "${updater_mode}" == "on" ]]; then
+    if [[ -n "${updater_flag}" ]]; then
+      if ! install_updater_agent soft; then
+        # The choice stays recorded; what is in effect is put right first (#453 review 5): an updater that was on
+        # is left as it was, one that wasn't is unavailable, its plist or units taken out and the gateway told. So a run
+        # again without the flag never takes it for one that was on.
+        if [[ "${previous_updater}" != "on" ]]; then
+          remove_updater_agent >/dev/null 2>&1 || true
+          env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
+          dc up -d --no-deps gateway >/dev/null 2>&1 || true
+        fi
+        fail "--with-updater: launchd or systemd didn't load the host updater (see the warning above). The admin account isn't set up yet: run the installer again once it can load, or without --with-updater, to finish the install."
+      fi
+    elif ! install_updater_agent soft; then
+      updater_upgraded=""
+      if [[ "${previous_updater}" == "on" ]]; then
+        updater_left=1
+        if [[ -n "${UPDATER_BOOTED_OUT}" ]]; then
+          updater_skip="launchd unloaded it to load the new one and couldn't load it again from this session; it loads again at $(id -un)'s next login"
+        else
+          updater_skip="launchd or systemd didn't load it from this session"
+        fi
+      else
+        remove_updater_agent >/dev/null 2>&1 || true
+        updater_mode="unavailable"
+        updater_skip="launchd or systemd didn't load it (see the warning above)"
+        env_set "${ENV_FILE}" MINDSTONE_UPDATER <<<"unavailable"
+        # The gateway read "on" when the stack started: it's recreated with what is in effect.
+        dc up -d --no-deps gateway >/dev/null 2>&1 || warn "The gateway couldn't be restarted to learn the updater isn't installed; the next run tells it."
+      fi
+    fi
+  else
+    remove_updater_agent
+  fi
 
   # -------------------------------------------------------------------------
   # The Console's admin account
@@ -914,24 +1288,99 @@ COMPOSE_* or OLLAMA_BASE_URL exported in your shell overrides it, so unset those
 MSG
   if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
     cat <<MSG
+  Updates:    MindStone settings shows when a newer release is out, and how to install it
+              here. The host updater doesn't update an install built from local checkouts.
+MSG
+  elif [[ -n "${updater_left}" && -n "${UPDATER_BOOTED_OUT}" ]]; then
+    cat <<MSG
+  Updates:    the host updater is on, but ${updater_skip}. To load it now, run the installer
+              again from $(id -un)'s own login session.
+MSG
+  elif [[ -n "${updater_left}" ]]; then
+    cat <<MSG
+  Updates:    the host updater is left as it was: this run couldn't check it (${updater_skip}).
+              To check it, run the installer again as its user, in a login session.
+MSG
+  elif [[ "${updater_mode}" == "on" ]]; then
+    cat <<MSG
+  Updates:    an Admin can update from the Console (MindStone settings > Updates). The host
+              updater acts only when an Admin presses Update there. It backs up to
+              ${INSTALL_DIR}/backups first and rolls back if the new version doesn't come up.
+              Its log: ${INSTALL_DIR}/updater/updater.log
+MSG
+    [[ -z "${updater_upgraded}" ]] || cat <<MSG
+              Upgrading turned on the host updater, which only acts when an Admin presses
+              Update. To keep it off, run the installer with --without-updater.
+MSG
+    case "${UPDATER_LINGER}" in
+      enabled) cat <<MSG
+              Lingering is now on for $(id -un) (loginctl enable-linger), so the updater keeps
+              running after you log out. To undo it: loginctl disable-linger $(id -un)
+MSG
+      ;;
+      off | declined) cat <<MSG
+              The updater runs only while $(id -un) is logged in, so Update from the Console
+              works only then. To keep it running: sudo loginctl enable-linger $(id -un)
+MSG
+      ;;
+    esac
+  elif [[ -n "${updater_skip}" ]]; then
+    cat <<MSG
+  Updates:    the host updater isn't installed: ${updater_skip}. MindStone settings shows when a
+              newer release is out and the command to install it. Run this again once that's
+              fixed, and the updater is installed.
+MSG
+  else
+    cat <<MSG
+  Updates:    the host updater is off (--without-updater). MindStone settings shows when a newer
+              release is out and the command to install it. To update from the Console, run
+              this again with --with-updater.
+MSG
+  fi
+  # The installed release's own installer, pinned (#453): never main's, which installs unreleased code.
+  local msa_url_ref="${MINDSTONE_REF}" this_release=""
+  [[ ! "${MINDSTONE_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || msa_url_ref="${MINDSTONE_REF_NAME}"
+  this_release="curl -fsSL ${RAW_MSA}/${msa_url_ref}/install-stack.sh | bash -s --${dir_flag} --ref ${MINDSTONE_REF_NAME} --console-ref ${CONSOLE_REF_NAME}"
+  if [[ -n "${MINDSTONE_SOURCE}" && -n "${CONSOLE_SOURCE}" ]]; then
+    cat <<MSG
   Update:     git pull in your checkout(s), then run install-stack.sh again${dir_flag}
               (it builds from the same checkouts; secrets and data are kept;
               --from-github goes back to GitHub)
 MSG
+  elif [[ -n "${MINDSTONE_SOURCE}" ]]; then
+    cat <<MSG
+  Update:     git pull in your checkout, then run install-stack.sh again${dir_flag}
+              with --console-ref <the Console's release tag> (the Console is cloned at
+              its ref; secrets and data are kept; --from-github goes back to GitHub)
+MSG
+  elif [[ -n "${CONSOLE_SOURCE}" ]]; then
+    cat <<MSG
+  Update:     git pull in your Console checkout, then
+              curl -fsSL ${RAW_MSA}/<the release tag>/install-stack.sh | bash -s --${dir_flag} --ref <the release tag>
+              (MindStone-Agent comes from GitHub at its ref; secrets and data are kept)
+MSG
+  elif [[ "${MINDSTONE_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ || "${MINDSTONE_REF_NAME}" =~ ^[0-9a-f]{40}$ ]]; then
+    # A release, or the commit the host updater installed (it installs by commit).
+    cat <<MSG
+  Update:     a newer release: the Update button, or its command in MindStone settings >
+              Updates. This install's installer again (secrets and data are kept):
+              ${this_release}
+MSG
   else
     cat <<MSG
-  Update:     curl -fsSL ${INSTALL_URL} | bash${dir_flag:+ -s --${dir_flag}}
-              (the same refs and ports as now; secrets and data are kept)
+  Update:     this install follows ${MINDSTONE_REF_NAME}, not a release. To install a release
+              (secrets and data are kept; MindStone settings > Updates names the newest):
+              curl -fsSL ${RAW_MSA}/v<version>/install-stack.sh | bash -s --${dir_flag} --ref v<version> --console-ref v<Console version>
 MSG
   fi
-  if [[ -n "${MINDSTONE_SOURCE}${CONSOLE_SOURCE}" ]]; then
+  if [[ -n "${MINDSTONE_SOURCE}" ]]; then
     cat <<MSG
   Uninstall:  ./install-stack.sh${dir_flag} --uninstall   (from your checkout)
               (stops the stack; data is kept, and it says how to delete it)
 MSG
   else
     cat <<MSG
-  Uninstall:  curl -fsSL ${INSTALL_URL} | bash -s --${dir_flag} --uninstall
+  Uninstall:  curl -fsSL ${RAW_MSA}/${msa_url_ref}/install-stack.sh | bash -s --${dir_flag} --uninstall
               (stops the stack; data is kept, and it says how to delete it)
 MSG
   fi

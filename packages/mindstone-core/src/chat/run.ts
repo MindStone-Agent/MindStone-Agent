@@ -12,7 +12,30 @@ import {
 } from "../memory/index.js";
 import { createKnowledgebaseRecallProvider, knowledgebasesDirFromConfig, unknownKnowledgebaseIds } from "../knowledgebase/index.js";
 import { providerDiagnosticsFromChatResult, type MindStoneModelInfo, type MindStoneModelProvider } from "../provider/index.js";
-import { readCurrentHandoff } from "../lifecycle/index.js";
+import { handoffSessionKey, readCurrentHandoff } from "../lifecycle/index.js";
+import {
+  classificationNoticeText,
+  classificationPolicyFor,
+  classificationResponseField,
+  classifyTurn,
+  labelEntry,
+  noticeSurfaceOf,
+  recordTurnClassification,
+  withConversationClassificationLock,
+  classificationModelCheck,
+  ClassificationModelCheckError,
+  dropConversationRaise,
+  CLASSIFICATION_MODEL_CHECK_METADATA_KEY,
+  maxLevel,
+  raiseConversationLevel,
+  readConversationSidecar,
+  sidecarLevel,
+  withClassificationScope,
+  isClassificationRefusal,
+  type ClassificationCallScope,
+  type PreflightOutcome,
+} from "../classification/index.js";
+import { estimatePromptTokens } from "../context/index.js";
 import { runMindStoneRoute } from "../routing/run.js";
 import {
   loadRoutePersonaContextById,
@@ -70,6 +93,12 @@ export type MindStoneChatTurnInput = {
    * handoff. Scoped recall is unaffected. Defaults to true.
    */
   ownerContext?: boolean;
+  /**
+   * The line the reply ends with when the turn put something up for approval
+   * (`applyActionProposalDiscipline`'s `approvalsNote`): the caller's surface
+   * says where to decide it. Used only on an owner turn; none by default.
+   */
+  approvalsNote?: string;
   /** Recall filter override when the memory scope is broader than the full run scope (defaults to `scope`). */
   recallScope?: Record<string, string>;
   /** Deterministic request-level routing: forced persona wins over workflow decisions and config rules; forced workflow bypasses selection. */
@@ -116,6 +145,11 @@ export type MindStoneChatTurnResult = {
     eventCount: number;
     persistedEventCount: number;
   };
+  /**
+   * Data classification's decision for the turn (#324 PR 2), only when classification is on. On a
+   * refusal no model was asked, and `assistantEntry` is the gateway-written refusal event.
+   */
+  classification?: ReturnType<typeof classificationResponseField>;
 };
 
 function numberFromMetadata(metadata: Record<string, unknown> | undefined, key: string): number | undefined {
@@ -439,6 +473,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
   if (!message) throw new Error("chat message is required");
 
   const runId = `run_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+  // Data classification (#324): one policy for this loaded config. Off, nothing below changes.
+  const classification = classificationPolicyFor(input.config);
+  // A writer outside the gateway labels at `hostLevel`, raised by detectors (§2.3).
+  const userLabel = labelEntry(classification.policy, { text: message, floor: classification.policy.hostLevel });
   const userEntry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
@@ -452,6 +490,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       ...(input.scope ? { scope: input.scope } : {}),
       ...input.metadata,
     },
+    ...(userLabel ? { classification: userLabel } : {}),
   });
 
   const entries = readTranscriptEntries(input.sessionKey);
@@ -466,7 +505,11 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
       })
     : undefined;
   const currentHandoff = readCurrentHandoff();
-  const handoffReplay = ownerContext && currentHandoff && !hasReplayedHandoff(entries, currentHandoff.sha256)
+  // A handoff is replayed only into the session that wrote it, as the gateway does (#38): the handoff
+  // file is install-wide, and another session's verbatim tail must not reach this one (#324 §2.3).
+  const handoffReplay = ownerContext && currentHandoff
+    && handoffSessionKey(currentHandoff.text) === input.sessionKey
+    && !hasReplayedHandoff(entries, currentHandoff.sha256)
     ? {
         path: currentHandoff.path,
         sha256: currentHandoff.sha256,
@@ -475,6 +518,73 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         tokenEstimate: currentHandoff.tokenEstimate,
       }
     : undefined;
+
+  // Preflight (§3.2, §3.5): the same ledger and decision as the gateway's route. A refusal asks no
+  // model; a route runs this turn on the cleared model and leaves the agent's setting alone.
+  const historyMode = input.runner?.id === "pi-session" || input.provider.id === "pi-session" ? "session" : "transcript";
+  // Decided and recorded one turn at a time per conversation (in this process), as the gateway does.
+  const classified = !classification.enabled ? undefined : await withConversationClassificationLock(input.sessionKey, async () => {
+    const decided = await classifyTurn({
+      loaded: classification,
+      sessionKey: input.sessionKey,
+      history: historyMode,
+      entries,
+      handoffText: handoffReplay?.text,
+      model: input.model.id,
+      actor: { audience: ownerContext ? "owner" : "tenant", agentId: input.agentId, sessionKey: input.sessionKey, delegateChild: false },
+      purpose: "chat_reply",
+      // A route target must be one this provider lists (Pi answers an unknown id on its default model)
+      // and its window must take the conversation (§3.2).
+      fits: (candidate) => routeTargetFitsProvider(input.provider, candidate, entries, reservedPromptTokens(input.metadata)),
+    });
+    // The level is recorded before the model is asked: a turn that fails half-way may still be in the session.
+    if (decided && decided.outcome.outcome !== "refuse") recordTurnClassification({ classified: decided, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+    return decided;
+  });
+  const noticeSurface = noticeSurfaceOf(input.source?.substrate ?? "mindstone-chat");
+  // A refused turn: no model asked; the notice is a classification_decision event, returned as the reply.
+  const refusedTurn = (outcome: Extract<PreflightOutcome, { outcome: "refuse" }>): MindStoneChatTurnResult => {
+    const refusal = appendTranscriptEntry({
+      sessionKey: input.sessionKey,
+      agentId: input.agentId,
+      role: "event",
+      text: classificationNoticeText(classification.policy, outcome, noticeSurface),
+      source: input.source,
+      runId,
+      metadata: { event: "classification_decision", ...classificationResponseField(outcome), why: outcome.why, ...(input.scope ? { scope: input.scope } : {}) },
+      classification: { level: outcome.level, by: "inherited", ...(outcome.reasons.length ? { reasons: [...outcome.reasons] } : {}) },
+    });
+    const now = new Date().toISOString();
+    const window = planMindStonePromptWindow({ entries, model: input.model, config: input.config, reservedTokens: reservedPromptTokens(input.metadata) });
+    return {
+      ok: true,
+      runId,
+      sessionKey: input.sessionKey,
+      agentId: input.agentId,
+      provider: input.provider.id,
+      model: input.model.id,
+      userEntry,
+      assistantEntry: refusal,
+      events: [refusal],
+      promptWindow: {
+        mode: window.policy.mode,
+        pruned: window.pruned,
+        tokensBefore: window.tokensBefore,
+        tokensAfter: window.tokensAfter,
+        promptEntries: window.promptEntries.length,
+        prunedEntries: window.prunedEntries.length,
+      },
+      runner: { id: "classification", mode: "refused", startedAt: now, completedAt: now, durationMs: 0, runId, surface: input.source?.substrate ?? "mindstone-chat" },
+      classification: classificationResponseField(outcome),
+    };
+  };
+  if (classified) {
+    if (classified.outcome.outcome === "refuse") {
+      recordTurnClassification({ classified, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+      return refusedTurn(classified.outcome);
+    }
+  }
+  const turnModel: MindStoneModelInfo = classified?.outcome.outcome === "route" ? { ...input.model, id: classified.outcome.model } : input.model;
 
   const workflowOutcome = runMindStoneWorkflow({
     config: input.config,
@@ -522,70 +632,122 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
 
   const runner = input.runner ?? createProviderRouteAgentRunner();
   const streamOptions = resolveRunnerStreamOptions(input);
-  const { route, streamEvents } = await runAgentRunner({
-    runner,
-    streamOptions,
-    onRunnerStreamEvent: input.onRunnerStreamEvent,
-    runInput: {
-      agentId: input.agentId,
-      sessionKey: input.sessionKey,
-      entries,
-      model: input.model,
-      provider: input.provider,
-      identityContext: ((context) => (ownerContext || !context ? context : { ...context, userMarkdown: undefined, userPath: undefined }))(
-        loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
-      ),
-      personaContext: personaResolution.context,
-      contextManagement: input.config?.contextManagement,
-      reservedTokens: reservedPromptTokens(input.metadata),
-      handoffReplay,
-      identityFormation,
-      // With this install's ids, so a proposal never copies the example's (#160).
-      ownerInstructions: ownerContext ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
-      memoryRecall: {
-        enabled: isAutoRecallEnabled(input.config),
-        // One query embedding for memory and KB recall (#125 §5).
-        provider: ((embedder) => selectMemoryRecallProvider({
-          sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
-          localDocuments: input.config?.memory?.localDocuments,
-          fileMemory: fileMemoryDocuments,
-          knowledgebases: createKnowledgebaseRecallProvider({
-            config: input.config,
-            only: turnComponents.globalKnowledgebases,
-            step: turnComponents.stepKnowledgebases,
-            private: turnComponents.privateKnowledgebases,
-            embedder,
-          }),
-        }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
-        config: input.config?.memory?.recall,
-        scope: input.recallScope ?? input.scope,
-        // An App Engine run that isn't the owner's never gets the owner's chats,
-        // even when its recall scope comes out empty (#106 review).
-        excludeOwnerTranscripts: !ownerContext,
-      },
-      invariants: {
-        enabled: input.config?.memory?.invariants?.enabled !== false,
-        documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
-          (document) => ownerContext || document.metadata?.invariantAudience === "all",
+  let ran: Awaited<ReturnType<typeof runAgentRunner>>;
+  // Every model call of this turn runs in its classification scope (#324 PR 3, §3.1), closed when the turn ends.
+  const callScope: ClassificationCallScope | undefined = classified
+    ? {
+        loaded: classification,
+        ...(classified.outcome.outcome !== "refuse" ? { ticket: classified.outcome.ticket } : {}),
+        level: () => {
+          const now = historyMode === "session" ? sidecarLevel(classification.policy, readConversationSidecar(input.sessionKey)) : undefined;
+          return maxLevel(classification.policy.order, [classified.ledger.level, ...(now ? [now.level] : [])], classification.policy.defaultLevel);
+        },
+        reasons: classified.ledger.reasons,
+        purpose: "chat_reply",
+        sessionKey: input.sessionKey,
+      }
+    : undefined;
+  try {
+    const runTurn = () => runAgentRunner({
+      runner,
+      streamOptions,
+      onRunnerStreamEvent: input.onRunnerStreamEvent,
+      runInput: {
+        agentId: input.agentId,
+        sessionKey: input.sessionKey,
+        entries,
+        model: turnModel,
+        provider: input.provider,
+        identityContext: ((context) => (ownerContext || !context ? context : { ...context, userMarkdown: undefined, userPath: undefined }))(
+          loadRouteIdentityContext({ agentId: input.agentId, config: input.config, configPath: input.configPath }),
         ),
-        maxPromptTokens: input.config?.memory?.invariants?.maxPromptTokens,
+        personaContext: personaResolution.context,
+        contextManagement: input.config?.contextManagement,
+        reservedTokens: reservedPromptTokens(input.metadata),
+        handoffReplay,
+        identityFormation,
+        // With this install's ids, so a proposal never copies the example's (#160).
+        ownerInstructions: ownerContext ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
+        memoryRecall: {
+          enabled: isAutoRecallEnabled(input.config),
+          // One query embedding for memory and KB recall (#125 §5).
+          provider: ((embedder) => selectMemoryRecallProvider({
+            sqlite: input.config?.memory?.vectorStore === "sqlite-vec" ? createSqliteMemoryRecallProvider({ config: input.config, embeddingProvider: embedder }) : undefined,
+            localDocuments: input.config?.memory?.localDocuments,
+            fileMemory: fileMemoryDocuments,
+            knowledgebases: createKnowledgebaseRecallProvider({
+              config: input.config,
+              only: turnComponents.globalKnowledgebases,
+              step: turnComponents.stepKnowledgebases,
+              private: turnComponents.privateKnowledgebases,
+              embedder,
+            }),
+          }))(sharedQueryEmbedder(createMemoryEmbeddingProvider(input.config))),
+          config: input.config?.memory?.recall,
+          scope: input.recallScope ?? input.scope,
+          // An App Engine run that isn't the owner's never gets the owner's chats,
+          // even when its recall scope comes out empty (#106 review).
+          excludeOwnerTranscripts: !ownerContext,
+        },
+        invariants: {
+          enabled: input.config?.memory?.invariants?.enabled !== false,
+          documents: [...(input.config?.memory?.localDocuments ?? []), ...fileMemoryDocuments].filter(
+            (document) => ownerContext || document.metadata?.invariantAudience === "all",
+          ),
+          maxPromptTokens: input.config?.memory?.invariants?.maxPromptTokens,
+        },
+        memoryIndex: {
+          enabled: ownerContext && input.config?.memory?.index?.enabled !== false,
+          documents: fileMemoryDocuments,
+          maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
+        },
+        // Installed skills, and how to propose one (#104): the owner's turns only. In full: a CLI chat runs no
+        // gateway tools, so it has no skill_load to load a catalog's skills with (#342 item 5).
+        skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills, loadOnDemand: false },
+        signal: input.signal,
+        // With classification on, the Pi provider's last check on the model it actually resolved.
+        metadata: classified ? { ...input.metadata, [CLASSIFICATION_MODEL_CHECK_METADATA_KEY]: classificationModelCheck({ classified, sessionKey: input.sessionKey }) } : input.metadata,
+        runContext: {
+          runId,
+          surface: input.source?.substrate ?? "mindstone-chat",
+          metadata: input.metadata,
+        },
       },
-      memoryIndex: {
-        enabled: ownerContext && input.config?.memory?.index?.enabled !== false,
-        documents: fileMemoryDocuments,
-        maxPromptTokens: input.config?.memory?.index?.maxPromptTokens,
-      },
-      // Installed skills, and how to propose one (#104): the owner's turns only.
-      skills: { enabled: ownerContext, skillsDir: skillsDirFromConfig(input.config), only: turnComponents.skills },
-      signal: input.signal,
-      metadata: input.metadata,
-      runContext: {
-        runId,
-        surface: input.source?.substrate ?? "mindstone-chat",
-        metadata: input.metadata,
-      },
-    },
-  });
+    });
+    ran = callScope ? await withClassificationScope(callScope, runTurn) : await runTurn();
+  } catch (error) {
+    // A model call the guarded runtime refused mid-turn (a fallback model, Pi's compaction, a payload
+    // carrying data the model isn't cleared for): nothing was sent by it, and the user is told.
+    if (classified && callScope?.refused && isClassificationRefusal(error) && !(error instanceof ClassificationModelCheckError)) {
+      const stopped = callScope.refused;
+      if (stopped.why === "payload") {
+        try {
+          raiseConversationLevel(classification.policy, { sessionKey: input.sessionKey, level: stopped.level, reasons: stopped.reasons });
+        } catch {
+          // Not raised: the next turn's own checks still apply.
+        }
+      }
+      const refusal: Extract<PreflightOutcome, { outcome: "refuse" }> = { outcome: "refuse", requestedModel: stopped.model, why: "uncleared", level: stopped.level, reasons: stopped.reasons.length ? stopped.reasons : [...classified.ledger.reasons], ruleId: stopped.why === "payload" ? "backstop.payload" : `runtime.${stopped.why}` };
+      recordTurnClassification({ classified: { ...classified, outcome: refusal }, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+      return refusedTurn(refusal);
+    }
+    // The model the turn would really reach isn't cleared: nothing was sent, and the user is told.
+    if (classified && error instanceof ClassificationModelCheckError) {
+      const refusal: Extract<PreflightOutcome, { outcome: "refuse" }> = { outcome: "refuse", requestedModel: error.model, why: "uncleared", level: error.level, reasons: classified.ledger.reasons, ruleId: "model_check" };
+      // Nothing was sent: this turn's raise goes, and the refusal is recorded like any other.
+      try {
+        dropConversationRaise({ sessionKey: input.sessionKey, runId });
+      } catch {
+        // The raise stays: the conversation is held at the higher level, which is safe.
+      }
+      recordTurnClassification({ classified: { ...classified, outcome: refusal }, entries, sessionKey: input.sessionKey, runId, surface: input.source?.substrate ?? "mindstone-chat" });
+      return refusedTurn(refusal);
+    }
+    throw error;
+  } finally {
+    if (callScope) callScope.closed = true;
+  }
+  const { route, streamEvents } = ran;
 
   const events: TranscriptEntry[] = [];
   for (const workflowEvent of workflowOutcome?.events ?? []) {
@@ -748,21 +910,24 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     allowPersona: ownerContext,
     allowSkill: ownerContext,
     componentCatalog: () => personaComponentCatalogFromConfig(input.config),
+    approvalsNote: ownerContext ? input.approvalsNote : undefined,
   });
   events.push(...extracted.events);
 
+  const routeNotice = classified ? classificationNoticeText(classification.policy, classified.outcome, noticeSurface) : undefined;
   const assistantEntry = appendTranscriptEntry({
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     role: "assistant",
-    text: extracted.text,
+    // The route note is the runtime's, after the reply, like the approvals note (§4.3).
+    text: routeNotice ? (extracted.text ? `${extracted.text}\n\n${routeNotice}` : routeNotice) : extracted.text,
     content: extracted.content,
     source: input.source,
     runId,
     metadata: {
       event: "assistant_response",
       provider: input.provider.id,
-      model: input.model.id,
+      model: turnModel.id,
       usage: route.result.usage,
       runner: route.runner,
       providerDiagnostics: providerDiagnosticsFromChatResult(route.result),
@@ -781,6 +946,10 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         : {}),
       ...(input.scope ? { scope: input.scope } : {}),
     },
+    // A reply written from the turn's context is at the turn's level (§2.3), with the model it ran on.
+    ...(classified
+      ? { classification: { level: classified.ledger.level, by: "inherited" as const, ...(classified.ledger.reasons.length ? { reasons: [...classified.ledger.reasons] } : {}), model: turnModel.id, ...(classified.outcome.outcome === "route" ? { requestedModel: classified.outcome.requestedModel } : {}) } }
+      : {}),
   });
 
   return {
@@ -789,7 +958,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
     sessionKey: input.sessionKey,
     agentId: input.agentId,
     provider: input.provider.id,
-    model: input.model.id,
+    model: turnModel.id,
     userEntry,
     assistantEntry,
     events,
@@ -825,6 +994,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         }
       : undefined,
     runner: route.runner,
+    ...(classified ? { classification: classificationResponseField(classified.outcome) } : {}),
     runnerStream: streamOptions.persistTranscriptEvents
       ? {
           eventCount: streamEvents.length,
@@ -846,4 +1016,23 @@ export function planMindStonePromptWindow(input: {
     policy: input.config?.contextManagement,
     reservedTokens: input.reservedTokens,
   });
+}
+
+/**
+ * Whether a classification route target can take a CLI chat turn (#324 PR 3, §3.2): on Pi providers
+ * it must be a model the provider lists (Pi answers an unknown id on its default model) and its context
+ * window must take the conversation; a provider that lists no windows (the mock) takes any.
+ */
+async function routeTargetFitsProvider(provider: MindStoneModelProvider, model: string, entries: readonly TranscriptEntry[], reservedTokens: number): Promise<boolean> {
+  if (provider.id !== "pi" && provider.id !== "pi-session") return true;
+  let listed: MindStoneModelInfo | undefined;
+  try {
+    listed = (await provider.listModels()).find((info) => info.id === model);
+  } catch {
+    return false;
+  }
+  if (!listed) return false;
+  const window = listed.contextWindowTokens;
+  if (!window || !Number.isFinite(window) || window <= 0) return true;
+  return entries.reduce((sum, entry) => sum + estimatePromptTokens(entry.text ?? ""), 0) + Math.max(0, reservedTokens) <= window;
 }

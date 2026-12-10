@@ -5,6 +5,7 @@ import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider } fro
 import { discoverKnowledgebaseRecall, type KnowledgebaseRecall, type KnowledgebaseRecallOptions } from "./load.js";
 import { cosineSimilarity } from "./vectors.js";
 import { questionHasOwnWords, questionWords, wordMatchScore } from "./words.js";
+import { withUsagePurpose } from "../usage/attribution.js";
 
 export { KB_OTHER_FORM_WEIGHT, KB_QUESTION_LIMITS, KB_STOP_WORDS, questionHasOwnWords, questionWords, wordMatchScore, type KbQuestionWord } from "./words.js";
 
@@ -209,7 +210,8 @@ export class KnowledgebaseRecallProvider implements MemoryRecallProvider {
     if (allVectors.size === 0) return [];
     let queryVector: number[] | undefined;
     try {
-      [queryVector] = await this.#embedder.embedTexts([text]);
+      const embedder = this.#embedder;
+      [queryVector] = await withUsagePurpose("kb_recall", () => embedder.embedTexts([text]));
     } catch {
       return [];
     }

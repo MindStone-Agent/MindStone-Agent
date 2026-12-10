@@ -24,9 +24,26 @@ const AGENT_DESCRIPTION_REFUSED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u034F\u115F\u
  * doesn't pass is left out of status.
  */
 export function readAgentDescription(value: unknown): { valid: boolean; description?: string } {
-  if (typeof value !== "string" || AGENT_DESCRIPTION_REFUSED.test(value)) return { valid: false };
-  const trimmed = value.trim();
-  if (!trimmed) return { valid: true };
-  if ([...trimmed].length > AGENT_DESCRIPTION_MAX_CHARS) return { valid: false };
-  return { valid: true, description: trimmed };
+  return agentDescriptionProblem(value) === undefined
+    ? { valid: true, ...(typeof value === "string" && value.trim() ? { description: value.trim() } : {}) }
+    : { valid: false };
+}
+
+/** The rule, as a client shows it next to the field. */
+export const AGENT_DESCRIPTION_RULE = `one line of plain text, at most ${AGENT_DESCRIPTION_MAX_CHARS} characters`;
+
+const LINE_BREAK = /[\n\r\u0085\u2028\u2029]/;
+
+/**
+ * Why an `agents.<id>.description` value can't be stored, in words an admin can act on, or undefined when
+ * it can (readAgentDescription's `valid`). The admin API refuses a description it gives a reason for (#452),
+ * and `mindstone doctor` warns about one in config.json.
+ */
+export function agentDescriptionProblem(value: unknown): string | undefined {
+  if (typeof value !== "string") return `must be text: ${AGENT_DESCRIPTION_RULE}`;
+  if (LINE_BREAK.test(value)) return `has a line break: ${AGENT_DESCRIPTION_RULE}`;
+  if (AGENT_DESCRIPTION_REFUSED.test(value)) return `has a character that isn't plain text (a control, format or invisible character): ${AGENT_DESCRIPTION_RULE}`;
+  const length = [...value.trim()].length;
+  if (length > AGENT_DESCRIPTION_MAX_CHARS) return `is ${length} characters: ${AGENT_DESCRIPTION_RULE}`;
+  return undefined;
 }

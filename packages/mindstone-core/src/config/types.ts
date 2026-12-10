@@ -1,3 +1,5 @@
+import type { MindStoneUsageConfig } from "../usage/prices.js";
+import type { MindStoneClassificationConfig } from "../classification/types.js";
 import type { ContextManagementPolicy } from "../context/index.js";
 import type { MemoryDocument, MemoryRecallConfig } from "../memory/index.js";
 import type { MindStonePacksConfigSection } from "../packs/types.js";
@@ -53,8 +55,98 @@ export type MindStoneMemoryConfig = {
   vectorStore?: "lancedb" | "sqlite-vec" | "memory";
   /** Embedding provider spec, e.g. ollama:nomic-embed-text or openai:text-embedding-3-small. */
   embeddingProvider?: string;
+  /**
+   * Setup's memory step was skipped (no embedding provider yet): recall finds
+   * memories by their words only. It counts only while no embedding provider
+   * is configured, and saving one through the admin API removes it.
+   */
+  skipped?: boolean;
   recall?: MemoryRecallConfig;
   files?: MindStoneFileMemoryConfig;
+  /**
+   * Implicit learning (#317): the background decisions, learning from the owner's turns and the working
+   * note's maintainer. Off unless `enabled` is true: it is opt-in and unmeasured until it passes the
+   * labelled probe set (scripts/probe-sets/learning.json). Both also need `routing.backgroundDecisionModel`;
+   * `learning.enabled` and `workingNote.enabled` false still turn them off. Turning it on needs the
+   * advanced-settings permission.
+   */
+  implicitLearning?: {
+    /** On only when true. */
+    enabled?: boolean;
+  };
+  /**
+   * The recall check (#317 PR C): before an owner's turn, the decision model (`routing.backgroundDecisionModel`)
+   * is asked of each auto-recalled memory whether it is relevant to the owner's message, one request per memory,
+   * and a certain no leaves it out of the prompt. Fails open (anything else keeps it) under a hard per-turn budget.
+   * Off unless `enabled` is true: opt-in and unmeasured until it passes the labelled probe set
+   * (scripts/probe-sets/recall-relevance.json). Turning it on needs the advanced-settings permission; off is free.
+   * The agent's own memory search tool is never filtered.
+   */
+  recallCheck?: {
+    /** On only when true. */
+    enabled?: boolean;
+    /**
+     * How the question is put (each its own Definition): "useful" (the default, the safest measured) asks whether the
+     * memory could help the reply at all, even indirectly; "direct" whether it is about what the message is about;
+     * "two_question" asks both and drops only when both are a certain no. None has passed the probe set's zero-miss
+     * line on tev1.
+     */
+    framing?: "direct" | "useful" | "two_question";
+  };
+  /**
+   * Experiential weighting (#188, #199 part 1). The agent's `memory_feedback` tool and a `mindstone_memory_read`
+   * counting as a use are always on (owner turns only). `enabled` true adds the automatic use check: after an owner's
+   * reply, the decision model (`routing.backgroundDecisionModel`) is asked of each memory auto-recall injected whether
+   * the reply used it and depended on it; a certain yes to both counts as a use (hits +1, last_applied now, capped).
+   * Off unless true: opt-in and unmeasured until it passes scripts/probe-sets/experiential-weighting.json. Turning it
+   * on needs the advanced-settings permission; off is free.
+   */
+  experientialWeighting?: {
+    /** The automatic use check: on only when true. */
+    enabled?: boolean;
+    /** A `mindstone_memory_read` counts as a use (hits +1, last_applied now): on unless false. */
+    readCounts?: boolean;
+    /** The agent's `memory_feedback` tool on the owner's own Console turns: on unless false. */
+    agentFeedback?: boolean;
+  };
+  /**
+   * Learning from conversations (#317 phase 2), with implicit learning on. After the owner's own unscoped pi-session turns,
+   * `routing.backgroundDecisionModel` decides whether the turn holds a fact, preference, decision,
+   * correction, lesson or open thread worth keeping; if so, the writer writes it as a memory file
+   * under `<memoryDir>/learned/YYYY/MM/`, indexed at once, listed by GET /admin/memory/learned and
+   * undone by POST /admin/memory/learned/<id>/undo. Nothing that changes behaviour (a rule, skill,
+   * persona or workflow) is ever written this way.
+   */
+  learning?: {
+    /**
+     * Off when false. Absent means on, but nothing runs until `memory.implicitLearning.enabled` is true
+     * and `routing.backgroundDecisionModel` is set; this switch turns it off without losing either.
+     */
+    enabled?: boolean;
+  };
+  /**
+   * The working note (#317 phase 2, PR 2; #201): a short note per conversation of its live state
+   * (standing rules, decisions, open tasks, facts), kept in the background by
+   * `routing.backgroundDecisionModel` from the owner's own messages and placed in each of the owner's
+   * pi-session turns for that conversation, after the stable prompt prefix and before recall. Stored
+   * under `<dataDir>/working-notes/`, never indexed; read by GET /admin/memory/working-note.
+   */
+  workingNote?: {
+    /**
+     * Off when false (no note in the prompt, no background updates). Absent means on: a note is placed in the
+     * prompt whenever one exists; its background maintainer runs only with implicit learning on and a decision
+     * model set.
+     */
+    enabled?: boolean;
+  };
+  /**
+   * The agent saves what it is told (#342 PR B): `memory_save` and `working_note_add` on the owner's own Console
+   * turns. Off when false (neither tool is offered); absent means on. Memory files, the working note and recall
+   * are untouched either way.
+   */
+  agentSaves?: {
+    enabled?: boolean;
+  };
   /** Transcript backfill into the memory index (#62). */
   transcripts?: {
     /**
@@ -111,6 +203,19 @@ export type MindStoneRoutingConfig = {
    * can't be seen, and where to set this. A model that reads images itself never uses it.
    */
   visionModel?: string;
+  /**
+   * The "Background decision model" (#317 phase 2), named as provider/model: after each of the
+   * owner's own unscoped pi-session turns it decides, in structured output only (a JSON object,
+   * never prose), whether the turn holds something to remember. Unset: no decision runs, so
+   * learning is off whatever `memory.learning.enabled` says. A small local model is the intended
+   * choice: most turns cost one short structured call.
+   */
+  backgroundDecisionModel?: string;
+  /**
+   * The "Background writer" (#317 phase 2), named as provider/model: writes a learned memory's text
+   * when the decision model keeps something. Unset: the model that answered the turn writes it.
+   */
+  backgroundWriterModel?: string;
   /**
    * The agents a regular (non-admin) Console user may address by name
    * (`mindstone/<agentId>`). Unset: every configured agent. A list: those
@@ -329,6 +434,12 @@ export type MindStoneWorkflowsConfigSection = {
 export type MindStoneSkillsConfigSection = {
   /** Override the skills directory (defaults to <dataDir>/skills; drafts live under <dir>/drafts). */
   dir?: string;
+  /**
+   * Skills load on demand (#342 item 5): the gateway's pi-session turns get a catalog of skills (one line each)
+   * and the `skill_load` tool instead of every skill's full text. On unless set false; false puts every
+   * skill's full text in the prompt, as before. No effect without pi-session or with routing.pi.noExtensions.
+   */
+  loadOnDemand?: boolean;
 };
 
 export type MindStoneKnowledgebasesConfigSection = {
@@ -374,4 +485,23 @@ export type MindStoneConfig = {
   contextManagement?: ContextManagementPolicy;
   routing?: MindStoneRoutingConfig;
   observability?: MindStoneObservabilityConfig;
+  /** The usage ledger's price table and retention (#323). */
+  usage?: MindStoneUsageConfig;
+  /** The gateway's built-in tools' settings (#342): `web` is web_search and web_fetch; `todo` the plan tool; `kbSearch` is kb_search. */
+  tools?: { web?: import("../tools/web-config.js").MindStoneWebToolsConfig; todo?: import("../tools/todo.js").MindStoneTodoConfig; kbSearch?: import("../tools/kb-search-config.js").MindStoneKbSearchToolConfig };
+  /** Release checks (#322). */
+  updates?: {
+    /** Ask GitHub's releases API for a newer release. Default true; false makes no request at all (an install that shouldn't check on its own). */
+    check?: boolean;
+    /** Hours between checks. Default 24, from 1 to 168. */
+    intervalHours?: number;
+    /** The repository whose releases are checked, owner/name. Default MindStone-Agent/MindStone-Agent. */
+    repo?: string;
+  };
+  /**
+   * Data classification (#324, docs/operations/DATA_CLASSIFICATION_DESIGN.md). Off unless
+   * `enabled` is true, and off changes nothing. Checked by resolveClassificationPolicy and reported
+   * by `mindstone doctor`; not yet enforced anywhere (PR 1 is the policy core only).
+   */
+  classification?: MindStoneClassificationConfig;
 };

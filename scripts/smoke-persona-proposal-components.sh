@@ -35,6 +35,8 @@ cd "${PROJECT_ROOT}"
 echo "== Persona proposal components smoke test =="
 npm run build:mindstone
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+# The built-in personas count as seeded (persona/defaults.ts): seeding one installs its skills, which this smoke doesn't expect.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
 DATA="${TEMP_RUNTIME}/mindstone"
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 BODY="${TEMP_RUNTIME}/body.json"
@@ -439,7 +441,8 @@ node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
 PERSONA_CARD="$(card p2 persona_create)"; SKILL_CARD="$(card p2 skill_install)"; WF_CARD="$(card p2 workflow_create)"; KB_CARD="$(card p2 persona_kb_create)"
 # The owner's turn was told this install's ids (#160).
 node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean); process.stdout.write(JSON.parse(l.pop()).messages.map((m)=>m.text??"").join("\n"))' "${CAPTURE}" > "${TEMP_RUNTIME}/owner.prompt"
-grep -qF "installed skills: alpha-skill; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
+# qa is installed by default (#360), so it is listed with the sentinel skill.
+grep -qF "installed skills: alpha-skill, qa; workflows: none; shared knowledge bases: g1." "${TEMP_RUNTIME}/owner.prompt" || { echo "the owner's turn wasn't told this install's ids: $(grep -o 'On this install.*' "${TEMP_RUNTIME}/owner.prompt")" >&2; exit 1; }
 echo "cards ok"
 # The CLI shows everything each card holds before it is approved (#125 review).
 shows() { # shows <card> <text>...

@@ -6,7 +6,7 @@
 
 ## Goal
 
-MindStone-Agent must not share runtime state with Clint's normal Pi install, Slate/MS4PI, or any other account-level Pi state.
+MindStone-Agent must not share runtime state with your normal Pi install, any other Pi-based agent, or any other account-level Pi state.
 
 Do not run bare `pi` for this project. Use the project wrapper:
 
@@ -81,6 +81,24 @@ export ANTHROPIC_API_KEY="..."
 ```
 
 `.runtime/` is gitignored.
+
+## Provider key sources (`MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES`)
+
+By default the gateway refuses certain provider `apiKey` and header values in `models.json` (provider, model and `modelOverrides` headers) and certain stored keys in `auth.json` as key sources. Keys the gateway stores itself, and references such as `$OPENAI_API_KEY`, work as before.
+
+A provider with a refused value is not usable: a turn or a provider Test on it fails with an error naming the provider and the field ("... isn't allowed as a key source"), never the value. It is also left out of the available models, except in three cases that stay listed and fail their turns: a provider signed in with OAuth, a provider whose only refused values are model or `modelOverrides` headers, and a built-in provider refused for its stored key while the gateway's environment has a key for it.
+
+The doctor lists refused providers: the Console's doctor fails a line for each refused value, and `mindstone doctor` does too for the values it can check from the terminal. Change or remove the value on the gateway host, or set the flag below.
+
+To allow these values, the host operator starts the gateway with:
+
+```bash
+export MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1   # exactly 1
+```
+
+in the gateway's environment (`.runtime/env.local` for a native gateway, the gateway service's environment in Docker). It is host-only: the gateway reads it once when it starts, and no admin API route or config section can set it. **Set it only if you control `models.json` and `auth.json` on the gateway host and trust every value in them: with it on, the gateway uses those values without these checks.** While it is on, the doctor shows a warning, "Provider key sources the gateway would otherwise refuse are allowed (MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1)". `mindstone doctor` reports the flag as set in its own environment, the terminal it runs in; the Console's doctor reports the gateway's own.
+
+The gateway needs a Pi base built with this release (`npm run build:pi`; Docker images build it). With an older build it starts, logs why at start, and every model call fails with that reason until the Pi base is rebuilt.
 
 ## Docker isolation
 

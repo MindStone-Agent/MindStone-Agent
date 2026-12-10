@@ -8,6 +8,7 @@ import {
   type MindStoneConnector,
   type MindStoneConfig,
 } from "@mindstone-agent/core";
+import { connectorEndpoint } from "./endpoints.js";
 
 /**
  * Telegram connector MVP (issue #17), built on the #16 framework: credential
@@ -21,7 +22,6 @@ import {
  * a local stub server — the same execution path as live Telegram.
  */
 
-const DEFAULT_API_BASE = "https://api.telegram.org";
 const DEFAULT_POLL_MS = 1500;
 
 type TelegramUser = { id: number; username?: string; first_name?: string; is_bot?: boolean };
@@ -47,7 +47,8 @@ type TelegramMessage = {
 type TelegramUpdate = { update_id: number; message?: TelegramMessage };
 
 function apiBase(ctx: ConnectorContext): string {
-  const configured = typeof ctx.channelConfig.apiBaseUrl === "string" && ctx.channelConfig.apiBaseUrl.trim() ? ctx.channelConfig.apiBaseUrl.trim() : DEFAULT_API_BASE;
+  // The bot token goes to this URL, so it may only be the service's own (connectors/endpoints.ts).
+  const configured = connectorEndpoint("telegram", "apiBaseUrl", ctx.channelConfig.apiBaseUrl, "Telegram");
   return configured.replace(/\/+$/, "");
 }
 
@@ -120,7 +121,7 @@ const TELEGRAM_SETUP: ConnectorSetupAdapter = {
     });
     const ref = await prompter.text({
       message: mode === "env" ? "Environment variable name holding the bot token" : "Secret file path (relative paths resolve under the runtime data dir)",
-      placeholder: mode === "env" ? "MINDSTONE_TELEGRAM_TOKEN" : "secrets/telegram.token",
+      placeholder: mode === "env" ? "MINDSTONE_TELEGRAM_TOKEN" : "secrets/telegram-bot.token",
     });
     const allow = await prompter.text({
       message: "Allowed Telegram sender ids (comma-separated numeric ids; empty = nobody, access fails closed)",

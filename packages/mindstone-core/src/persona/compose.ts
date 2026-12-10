@@ -5,6 +5,7 @@ import { knowledgebasesDirFromConfig, loadableKnowledgebaseIds, privateKnowledge
 import { kbUrlHostRefused, parseExternalSources } from "../knowledgebase/sources.js";
 import type { MindStoneRuntimePaths } from "../paths/runtime.js";
 import { discoverMindStoneSkills, skillsDirFromConfig } from "../skills/artifacts.js";
+import { readDisabledMindStoneSkills } from "../skills/disabled.js";
 import { discoverMindStoneWorkflows, loadMindStoneWorkflow, workflowsDirFromConfig } from "../workflow/load.js";
 import { isRealWorkflowDir } from "../workflow/validate.js";
 import { isRealDirectory, isSafeComponentId, personaKnowledgebasesDir, readablePersonaKnowledgebasesDir } from "./components.js";
@@ -86,11 +87,16 @@ function idList(value: unknown, field: string): string[] | undefined {
  */
 export function personaComponentCatalog(dirs: Omit<Dirs, "personasDir">): PersonaComponentCatalog {
   const safe = (ids: string[]) => ids.filter((id) => isSafeComponentId(id)).sort();
+  const disabled = readDisabledMindStoneSkills(dirs.skillsDir);
+  const enabled = (id: string) => disabled.ok && !disabled.ids.has(id);
+  const disabledSkills = safe(discoverMindStoneSkills(dirs.skillsDir).filter((skill) => skill.source === "installed" && !skill.error && !enabled(skill.id)).map((skill) => skill.id));
   return {
-    skills: safe(discoverMindStoneSkills(dirs.skillsDir).filter((skill) => skill.source === "installed" && !skill.error).map((skill) => skill.id)),
+    // A disabled skill (#287) is not offered to the agent: it can't name one in a proposal.
+    skills: safe(discoverMindStoneSkills(dirs.skillsDir).filter((skill) => skill.source === "installed" && !skill.error && enabled(skill.id)).map((skill) => skill.id)),
     // As approval finds a workflow: exactly its id, a real folder and file, and it loads (#160 review).
     workflows: safe(discoverMindStoneWorkflows(dirs.workflowsDir).filter((workflow) => !workflow.error && isRealWorkflowDir(dirs.workflowsDir, workflow.id)).map((workflow) => workflow.id)),
     knowledgebases: safe(loadableKnowledgebaseIds(dirs.knowledgebasesDir)),
+    ...(disabledSkills.length ? { disabledSkills } : {}),
   };
 }
 

@@ -2,9 +2,14 @@ import { chmodSync, existsSync, lstatSync, readFileSync, statSync } from "node:f
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guardEnterpriseEndpoints } from "./enterprise-redirect-guard.js";
+import { PiSessionModelNoTextError } from "./pi-session-executor.js";
 import type { MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo } from "@mindstone-agent/core";
 import { loadPiImageProcessor, modelReadsImages, piImageNormalizer, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, type ClassificationModelCheck } from "@mindstone-agent/core";
+import { recordPiModelCall } from "./usage-ledger.js";
+import { guardModelRuntime } from "./classification-runtime.js";
+import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 
 type PiModel = {
   id: string;
@@ -76,6 +81,8 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
 }
 
 async function loadPiProviderModules(projectRoot: string): Promise<PiProviderModules> {
+  // Provider key sources (GHSA-95v5-rhf2-g45c): the policy is in place before any Pi runtime exists.
+  await installProviderKeySourcePolicy(projectRoot);
   const [{ ModelRuntime }, { ModelRegistry }, { AuthStorage, FileAuthStorageBackend }] = await Promise.all([
     importFromProject<{ ModelRuntime: PiProviderModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
     importFromProject<{ ModelRegistry: PiProviderModules["ModelRegistry"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-registry.js"),
@@ -254,6 +261,44 @@ function providerSecretRedactor(auth: { apiKey?: unknown; headers?: Record<strin
   return (text: string) => known.reduce((out, value) => out.split(value).join("[redacted]"), text);
 }
 
+/** A background model (#317 phase 2) that isn't registered: the call is never made with another model. */
+export class BackgroundModelMissingError extends Error {
+  constructor(model: string) {
+    super(`${model.slice(0, 200)} isn't a registered model`);
+    this.name = "BackgroundModelMissingError";
+  }
+}
+
+/**
+ * A provider's refusal of the request's response_format (a 400, or "unsupported"/"unknown" naming the
+ * field): only then is a structured call asked again without it. Any other error, one that mentions a
+ * schema included, is the call's failure.
+ */
+export function refusedResponseFormat(error: string): boolean {
+  return /response_format/i.test(error) && /\b400\b|not supported|unsupported|unrecognized|unknown|not allowed|invalid/i.test(error);
+}
+
+/** The promise's value, or a failure once the deadline passes (the promise itself is left to settle). */
+async function beforeDeadline<T>(promise: Promise<T>, deadline: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), Math.max(0, deadline - Date.now()));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Models whose provider refused response_format json_schema: asked in the prompt only from then on. */
+const STRUCTURED_OUTPUT_REFUSED = new Set<string>();
+
+/** The provider Test's output limit: room for a reasoning model to think before it answers (#303). */
+const TEST_MAX_TOKENS = 1024;
+
 export class PiMindStoneProvider implements MindStoneModelProvider {
   readonly id = "pi";
   readonly #projectRoot: string;
@@ -278,7 +323,8 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const modelsPath = join(this.#agentDir, "models.json");
     // Only this install's agent dir: a missing models.json means none (null),
     // never Pi's global default. No catalog fetches at run time.
-    const runtime = await modules.ModelRuntime.create({ authPath, modelsPath: existsSync(modelsPath) ? modelsPath : null, allowModelNetwork: false });
+    // Every model call checked against data classification's scope (#324 PR 3); off, unchanged.
+    const runtime = guardModelRuntime(await modules.ModelRuntime.create({ authPath, modelsPath: existsSync(modelsPath) ? modelsPath : null, allowModelNetwork: false }));
     const registry = new modules.ModelRegistry(runtime);
     this.#runtime = runtime;
     this.#registry = registry;
@@ -327,7 +373,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       console.warn(`[mindstone] Pi has no model "${requestModelId}"; using the configured default`);
       return this.#resolvePiModel(undefined);
     }
-    const available = registry.getAvailable();
+    // Provider key sources (GHSA-95v5-rhf2-g45c): never a refused provider's model.
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    const available = registry.getAvailable().filter((model) => !refused.has(model.provider));
     if (available.length > 0) {
       console.warn(`[mindstone] no configured Pi model resolved; using the first available one, ${available[0].provider}/${available[0].id}`);
       return available[0];
@@ -337,13 +385,17 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
 
   /**
    * One short completion against exactly this provider and model (never a
-   * fallback model), for the Console's live Test.
+   * fallback model), for the Console's live Test. A reply with no text is a
+   * failed Test, as it is a failed chat turn (#303).
    */
   async testModel(provider: string, modelId: string, timeoutMs: number): Promise<PiModelTestResult> {
     const { runtime, registry } = await this.#load();
     const piModel = registry.find(provider, modelId);
     if (!piModel) return { ok: false, error: `${provider}/${modelId} isn't a registered model` };
     const id = `${provider}/${modelId}`;
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+    const refusal = providerKeySourceRefusal(this.#agentDir, provider, modelId);
+    if (refusal) return { ok: false, model: id, error: refusal };
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) return { ok: false, model: id, error: auth.error };
     // A provider's error can quote the request; its own key, header values
@@ -359,15 +411,31 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
         tools: [],
       }, {
         signal: controller.signal,
-        maxTokens: 64,
+        // Room for a reasoning model to think before it answers: its reasoning counts against this (#303 review).
+        maxTokens: TEST_MAX_TOKENS,
       });
       const latencyMs = Date.now() - started;
+      recordPiModelCall(piModel, assistant, "provider_test", { sent: ["Reply with the single word: ready"], startedAt: started });
       const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
       if (record.stopReason === "error" || record.stopReason === "aborted") {
         const error = controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
         return { ok: false, model: id, error: redact(error), latencyMs };
       }
-      return { ok: true, model: id, reply: redact(textFromAssistantMessage(assistant).trim()).slice(0, 200), latencyMs };
+      const reply = textFromAssistantMessage(assistant).trim();
+      // A model that finished and wrote no text (an empty or blank reply, or
+      // reasoning only) gave no answer: the Test fails in chat's words (#260, #303). Two cases say
+      // more: a model that reasoned until the Test's token limit, and one that called a tool.
+      if (!reply) {
+        const content = (assistant as { content?: unknown } | undefined)?.content;
+        const reasoned = Array.isArray(content) && content.some((part) => (part as { type?: unknown } | null)?.type === "thinking");
+        const error = record.stopReason === "length" && reasoned
+          ? `the model was still reasoning when the test's ${TEST_MAX_TOKENS.toLocaleString("en-US")}-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own`
+          : record.stopReason === "toolUse"
+            ? "the model called a tool instead of answering"
+            : new PiSessionModelNoTextError(typeof record.stopReason === "string" ? record.stopReason : undefined).message;
+        return { ok: false, model: id, error, latencyMs };
+      }
+      return { ok: true, model: id, reply: redact(reply).slice(0, 200), latencyMs };
     } catch (error) {
       return { ok: false, model: id, error: controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : redact(error instanceof Error ? error.message : String(error)), latencyMs: Date.now() - started };
     } finally {
@@ -383,6 +451,9 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
   async completeBrief(input: { modelId?: string; system: string; user: string; maxTokens: number; timeoutMs: number; signal?: AbortSignal }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"] }> {
     const { runtime, registry } = await this.#load();
     const piModel = await this.#resolvePiModel(input.modelId);
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+    const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+    if (refusal) throw new Error(refusal);
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
     const controller = new AbortController();
@@ -391,12 +462,15 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     const stop = () => controller.abort();
     if (input.signal?.aborted) controller.abort();
     input.signal?.addEventListener("abort", stop, { once: true });
+    const started = Date.now();
     try {
       const assistant = await runtime.completeSimple(piModel, {
         systemPrompt: input.system,
         messages: [{ role: "user", content: input.user, timestamp: Date.now() }],
         tools: [],
       }, { signal: controller.signal, maxTokens: input.maxTokens });
+      // The caller names the purpose (a title, a summary) with withUsagePurpose.
+      recordPiModelCall(piModel, assistant, "summary", { sent: [input.system, input.user], startedAt: started });
       const record = (assistant ?? {}) as { stopReason?: unknown };
       if (record.stopReason === "error" || record.stopReason === "aborted") {
         throw new Error(controller.signal.aborted ? `no answer within ${Math.round(input.timeoutMs / 1000)} s` : "the model returned an error");
@@ -408,10 +482,108 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     }
   }
 
+  /**
+   * One answer from exactly the named model (provider/model), never a fallback (#317 phase 2): the
+   * background decision model and writer. A model that isn't registered throws BackgroundModelMissingError,
+   * so a missing model is a failure the caller backs off from, not a silent call to the chat model.
+   * With `jsonSchema`, a model on the OpenAI chat-completions API is asked for structured output
+   * (response_format json_schema, strict); a provider that refuses it is asked once more without
+   * it, and not asked with it again while the gateway runs. Every other API is asked in the
+   * prompt only, so the caller always validates the answer itself. No retries otherwise: Pi's
+   * OpenAI client is called with maxRetries 0.
+   */
+  async completeExact(input: {
+    model: string;
+    system: string;
+    user: string;
+    maxTokens: number;
+    timeoutMs: number;
+    jsonSchema?: { name: string; schema: Record<string, unknown> };
+  }): Promise<{ text: string; model: string; usage: MindStoneChatResult["usage"]; structured: boolean }> {
+    // One deadline for the whole call: loading the registry and resolving the key (an OAuth refresh
+    // can be a network call) count against it, as the model's answer does.
+    const deadline = Date.now() + input.timeoutMs;
+    const late = `no answer within ${Math.round(input.timeoutMs / 1000)} s`;
+    const setup = await beforeDeadline((async () => {
+      const { runtime, registry } = await this.#load();
+      const slash = input.model.indexOf("/");
+      const piModel = slash > 0 ? registry.find(input.model.slice(0, slash), input.model.slice(slash + 1)) : undefined;
+      if (!piModel) throw new BackgroundModelMissingError(input.model);
+      // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+      const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+      if (refusal) throw new Error(refusal);
+      const auth = await registry.getApiKeyAndHeaders(piModel);
+      if (!auth.ok) throw new Error(auth.error);
+      return { runtime, piModel, auth };
+    })(), deadline, late);
+    const { runtime, piModel, auth } = setup;
+    const redact = providerSecretRedactor(auth);
+    const id = `${piModel.provider}/${piModel.id}`;
+    const call = async (structured: boolean) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
+      const started = Date.now();
+      try {
+        const assistant = await runtime.completeSimple(piModel, {
+          systemPrompt: input.system,
+          messages: [{ role: "user", content: input.user, timestamp: Date.now() }],
+          tools: [],
+        }, {
+          signal: controller.signal,
+          maxTokens: input.maxTokens,
+          ...(structured && input.jsonSchema
+            ? {
+                onPayload: (payload: unknown) => payload && typeof payload === "object"
+                  ? { ...(payload as Record<string, unknown>), response_format: { type: "json_schema", json_schema: { name: input.jsonSchema!.name, strict: true, schema: input.jsonSchema!.schema } } }
+                  : undefined,
+              }
+            : {}),
+        });
+        // The caller names the purpose (the decision, the writer) with withUsagePurpose.
+        recordPiModelCall(piModel, assistant, "memory_decision", { sent: [input.system, input.user], startedAt: started });
+        const record = (assistant ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
+        if (record.stopReason === "error" || record.stopReason === "aborted") {
+          const why = controller.signal.aborted ? late : typeof record.errorMessage === "string" && record.errorMessage ? record.errorMessage : "the model returned an error";
+          return { ok: false as const, error: redact(why).slice(0, 300), timedOut: controller.signal.aborted };
+        }
+        return { ok: true as const, text: textFromAssistantMessage(assistant), usage: usageFromAssistantMessage(assistant) };
+      } catch (error) {
+        return { ok: false as const, error: controller.signal.aborted ? late : redact(error instanceof Error ? error.message : String(error)).slice(0, 300), timedOut: controller.signal.aborted };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const structured = Boolean(input.jsonSchema) && piModel.api === "openai-completions" && !STRUCTURED_OUTPUT_REFUSED.has(id);
+    let answer = await call(structured);
+    if (!answer.ok && structured && !answer.timedOut && refusedResponseFormat(answer.error)) {
+      STRUCTURED_OUTPUT_REFUSED.add(id);
+      console.warn(`[mindstone] ${id} refused structured output; asking without it, and in the prompt only from now on`);
+      answer = await call(false);
+      if (answer.ok) return { text: answer.text, model: id, usage: answer.usage, structured: false };
+    }
+    if (!answer.ok) throw new Error(answer.error);
+    return { text: answer.text, model: id, usage: answer.usage, structured };
+  }
+
+  /** Whether exactly this provider/model is registered (doctor's check on the background writer, #317). */
+  async hasModel(name: string): Promise<boolean> {
+    const slash = name.indexOf("/");
+    if (slash <= 0) return false;
+    const { registry } = await this.#load();
+    return Boolean(registry.find(name.slice(0, slash), name.slice(slash + 1)));
+  }
+
   async completeChat(request: MindStoneChatRequest): Promise<MindStoneChatResult> {
     const { runtime, registry } = await this.#load();
     const piModel = await this.#resolvePiModel(request.model.id);
+    // Data classification's last check (#324 PR 2): the model actually resolved (an unknown id falls
+    // back to the default), before anything is sent.
+    const classificationCheck = request.metadata?.[CLASSIFICATION_MODEL_CHECK_METADATA_KEY];
+    if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${piModel.provider}/${piModel.id}`, rewound: false });
     // Checked first for a clear error; the runtime resolves the same auth for the call.
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a provider refused for its key or header values says so, before any call.
+    const refusal = providerKeySourceRefusal(this.#agentDir, piModel.provider, piModel.id);
+    if (refusal) throw new Error(refusal);
     const auth = await registry.getApiKeyAndHeaders(piModel);
     if (!auth.ok) throw new Error(auth.error);
 
@@ -437,7 +609,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
           text,
           request: imagesRequest,
           modelReadsImages: modelReadsImages(piModel),
-          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(processImage ? { processImage } : {}) }),
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, refusal: (provider) => providerKeySourceRefusal(this.#agentDir, provider), ...(processImage ? { processImage } : {}) }),
           ...(processImage ? { normalize: piImageNormalizer(processImage, piModel) } : {}),
         });
         messages.push({ role: "user", content: turn.images.length > 0 ? [{ type: "text", text: turn.text }, ...turn.images] : turn.text, timestamp: now });
@@ -461,6 +633,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
       }
     }
     const context = { ...(systemParts.length > 0 ? { systemPrompt: systemParts.join("\n\n") } : {}), messages, tools: [] };
+    const started = Date.now();
     const assistant = await runtime.completeSimple(piModel, context, {
       signal: request.signal,
       sessionId: request.sessionKey,
@@ -473,6 +646,7 @@ export class PiMindStoneProvider implements MindStoneModelProvider {
     // A provider's error can quote the request, so its own key, header values
     // and secret settings are taken out, as in testModel. A request stopped in
     // flight ("aborted") is not a provider failure and is returned as before.
+    recordPiModelCall(piModel, assistant, "chat_reply", { sent: [...systemParts, ...request.messages.map((message) => message.text ?? "")], startedAt: started });
     const failure = assistant as { stopReason?: string; errorMessage?: string };
     if (failure?.stopReason === "error") {
       throw new Error(`Pi provider request failed: ${providerSecretRedactor(auth)(failure.errorMessage ?? "unknown error")}`);

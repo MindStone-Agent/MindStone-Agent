@@ -15,8 +15,10 @@
  * Every note starts with "[An image was attached here" and holds no other bracket, so a message
  * compares the same whatever its note says (IMAGE_NOTE_PATTERN).
  */
+import { ClassificationCallRefusedError, currentClassificationScope } from "@mindstone-agent/core";
 import { neutralizeProviderPayload } from "@mindstone-agent/core";
 import { IMAGE_ATTACHED_NOTE } from "./console-conversation-path.js";
+import { recordPiModelCall } from "./usage-ledger.js";
 
 /**
  * Request metadata key: a function that returns the newest user message's images and the vision
@@ -91,9 +93,13 @@ export function turnImagesFromContent(content: unknown): TurnImage[] {
   return images;
 }
 
-/** Text put inside a note: no brackets, so the note stays one note (IMAGE_NOTE_PATTERN). */
+/**
+ * Text put inside a note: no brackets and no line breaks, so the note stays one note on one line and
+ * IMAGE_NOTE_PATTERN always matches it whole (#342 PR B: a line of a description that starts with ">" is never
+ * dropped on its own, leaving the rest of the note behind).
+ */
 function noteSafe(text: string, max: number): string {
-  const cleaned = text.replace(/\[/g, "(").replace(/\]/g, ")").trim();
+  const cleaned = text.replace(/\[/g, "(").replace(/\]/g, ")").replace(/[\r\n\u2028\u2029\u0085]+/g, " ").replace(/[ \t]{2,}/g, " ").trim();
   return cleaned.length > max ? `${cleaned.slice(0, max).trimEnd()}…` : cleaned;
 }
 
@@ -110,7 +116,7 @@ export function imageDescribeFailedNote(visionModel: string, why: string): strin
 }
 
 export const IMAGE_NO_VISION_NOTE =
-  '[An image was attached here, but the model answering can\'t see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or set a vision model in the Console: MindStone settings, the routing section, "visionModel", for example "provider/model".]';
+  '[An image was attached here, but the model answering can\'t see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or choose a vision model on the Console\'s Models page (MindStone, Models, "Vision model"; the setting is routing.visionModel).]';
 
 /** For an image note with no image beside it: the request carried none (another route, an older client). */
 export const IMAGE_NOT_PASSED_NOTE = imageNotReadNote("this request did not pass the image itself to the model");
@@ -249,6 +255,8 @@ export function visionModelDescriber(input: {
   timeoutMs?: number;
   /** Pi's image preparation, so the vision model gets the image resized to its limits. */
   processImage?: PiImageProcessor;
+  /** Why the provider is refused for its key sources (GHSA-95v5-rhf2-g45c), or undefined. */
+  refusal?: (provider: string) => string | undefined;
 }): ((image: TurnImageContent) => Promise<string>) | undefined {
   const name = input.visionModel?.trim();
   if (!name) return undefined;
@@ -258,6 +266,9 @@ export function visionModelDescriber(input: {
     if (slash <= 0) throw new VisionDescribeError("it is not named as provider/model");
     const model = input.registry.find(name.slice(0, slash), name.slice(slash + 1));
     if (!model) throw new VisionDescribeError("no model of that name is set up");
+    // Provider key sources (GHSA-95v5-rhf2-g45c): a refused provider is never used, whatever key would serve it.
+    const refused = input.refusal?.(model.provider);
+    if (refused) throw new VisionDescribeError(refused);
     const configured = input.registry.hasConfiguredAuth
       ? input.registry.hasConfiguredAuth(model)
       : input.registry.getAvailable().some((available) => available.provider === model.provider && available.id === model.id);
@@ -279,12 +290,15 @@ export function visionModelDescriber(input: {
     const stop = (): void => controller.abort();
     if (input.signal?.aborted) controller.abort();
     input.signal?.addEventListener("abort", stop, { once: true });
+    const started = Date.now();
     try {
       const assistant = (await input.runtime.completeSimple(model as never, {
         systemPrompt: DESCRIBE_IMAGE_SYSTEM,
         messages: [{ role: "user", content: [{ type: "text", text: DESCRIBE_IMAGE_PROMPT }, prepared], timestamp: Date.now() }],
         tools: [],
       }, { signal: controller.signal, maxTokens: 1024, onPayload: (payload: unknown) => neutralizeProviderPayload(payload) })) as { stopReason?: unknown; content?: unknown } | undefined;
+      // The usage ledger (#323): an image's tokens aren't estimated from text, so a provider with no counts reports the prompt's only.
+      recordPiModelCall(model as { provider: string; id: string; api?: string }, assistant, "vision_describe", { sent: [DESCRIBE_IMAGE_SYSTEM, DESCRIBE_IMAGE_PROMPT], startedAt: started });
       if (assistant?.stopReason === "error" || assistant?.stopReason === "aborted") {
         throw new VisionDescribeError(controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : "the model returned an error");
       }
@@ -295,6 +309,13 @@ export function visionModelDescriber(input: {
         .join("\n");
     } catch (error) {
       if (error instanceof VisionDescribeError) throw error;
+      // Data classification (#324 PR 3, M9): the vision model isn't cleared for the message's level. The
+      // image gets the usual "can't be seen" note with this reason; the turn itself goes on.
+      if (error instanceof ClassificationCallRefusedError) {
+        const scope = currentClassificationScope();
+        if (scope && scope.refused === error.refusal) scope.refused = undefined;
+        throw new VisionDescribeError("it isn't cleared for this conversation's data");
+      }
       throw new VisionDescribeError(controller.signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : "the call failed");
     } finally {
       clearTimeout(timer);

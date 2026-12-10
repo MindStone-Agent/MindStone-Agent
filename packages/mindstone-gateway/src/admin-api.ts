@@ -16,12 +16,13 @@ import {
   resolveMemoryEmbeddingProviderConfig,
   getMindStoneSystemStatus,
   readAgentDescription,
+  agentDescriptionProblem,
   resolveGatewayAuthRequirement,
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
 } from "@mindstone-agent/core";
 
-export type AdminGateDecision = { allowed: true } | { allowed: false; status: number; error: string };
+export type AdminGateDecision = { allowed: true; admin: boolean } | { allowed: false; status: number; error: string };
 
 function headerValue(headers: IncomingMessage["headers"], name: string): string | undefined {
   const raw = headers[name];
@@ -73,11 +74,17 @@ function matchesDigest(value: string, digest: Buffer): boolean {
  * Whether an already-authenticated request may use the admin API: gateway
  * auth must be token or password, an admin credential must be configured and
  * presented, and the forwarded role must be "admin".
+ *
+ * `anyRole` (the usage report, #323, only): the admin credential is still
+ * required (the Console server holds it, and it forwards who is asking), but
+ * any forwarded role passes; `admin` says whether it was the admin role, and
+ * the caller holds a non-admin to their own data.
  */
 export function decideAdminAccess(input: {
   config: MindStoneConfig | undefined;
   configPath: string;
   headers: IncomingMessage["headers"];
+  anyRole?: boolean;
 }): AdminGateDecision {
   const notEnabled: AdminGateDecision = { allowed: false, status: 404, error: "the admin API is not enabled on this gateway" };
   const requirement = resolveGatewayAuthRequirement({ config: input.config?.gateway?.auth, configPath: input.configPath });
@@ -92,10 +99,11 @@ export function decideAdminAccess(input: {
   if (!presented || !matchesDigest(presented, adminDigest)) {
     return { allowed: false, status: 401, error: "the admin API needs the admin credential" };
   }
-  if (headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() !== "admin") {
+  const admin = headerValue(input.headers, "x-mindstone-user-role")?.toLowerCase() === "admin";
+  if (!admin && !input.anyRole) {
     return { allowed: false, status: 403, error: "the admin API needs the admin role" };
   }
-  return { allowed: true };
+  return { allowed: true, admin };
 }
 
 /**
@@ -139,9 +147,21 @@ export function isSecretKey(key: string): boolean {
   return SECRET_WORDS.some((word) => lower.includes(word)) || SECRET_SUFFIX_WORDS.some((word) => lower.endsWith(word));
 }
 
+/**
+ * A data-classification detector's settings (#324: `classification.detectors.credential`): a detector
+ * category named "credential", holding only whether it is on, its level and what it does to tool
+ * output. Not a secret, though its key reads like one.
+ */
+function isDetectorSettings(key: string, value: unknown): boolean {
+  if (normalizeKey(key) !== "credential" || !value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value as Record<string, unknown>).every(([k, v]) =>
+    (k === "enabled" && typeof v === "boolean") || ((k === "level" || k === "toolOutput") && typeof v === "string" && v.length <= 64));
+}
+
 /** Whether the value under `key` is replaced by `{ set }` as a whole. */
 function masksWhole(key: string, value: unknown): boolean {
   if (!key || !isSecretKey(key)) return false;
+  if (isDetectorSettings(key, value)) return false;
   if (typeof value === "boolean") return false;
   if (typeof value === "number") return NUMERIC_SECRET_WORDS.some((word) => normalizeKey(key).includes(word));
   return !(OPEN_WHEN_OBJECT.has(normalizeKey(key)) && value !== null && typeof value === "object" && !Array.isArray(value));
@@ -313,13 +333,16 @@ export function maskConfig(value: unknown, key = "", parentIsSecretMap = false):
   return value;
 }
 
-export type OnboardingStep = { done: boolean; detail: string };
+/** `skipped` (memory only): setup's memory step was skipped, so recall is by words only. */
+export type OnboardingStep = { done: boolean; detail: string; skipped?: true };
 
 /**
  * What the Console's onboarding flow still needs. Onboarded means a model
  * provider is chosen, a persona exists, memory has a vector store and an
- * embedding provider, and setup has written the identity scaffold (#102:
- * memory is required). Connectors are reported but optional.
+ * embedding provider (or the memory step was skipped: memory.skipped, which
+ * counts only while no embedding provider is configured), and setup has
+ * written the identity scaffold (#102: memory is required). Connectors are
+ * reported but optional.
  */
 export function onboardingSteps(config: MindStoneConfig | undefined): {
   onboarded: boolean;
@@ -344,9 +367,13 @@ export function onboardingSteps(config: MindStoneConfig | undefined): {
     // The environment's MINDSTONE_EMBEDDING_PROVIDER counts, as the embedder reads it.
     resolveMemoryEmbeddingProviderConfig(config) ? undefined : "no embedding provider",
   ].filter((item): item is string => Boolean(item));
-  const memory: OnboardingStep = missingMemory.length === 0
-    ? { done: true, detail: `vector store ${config!.memory!.vectorStore}, embeddings ${config?.memory?.embeddingProvider ?? "from the environment"}, autoRecall ${config!.memory!.autoRecall !== false ? "on" : "off"}` }
-    : { done: false, detail: `memory isn't set up: ${missingMemory.join(" and ")}` };
+  // A skip stops counting once an embedding provider is configured (here or in the environment).
+  const memorySkipped = config?.memory?.skipped === true && !resolveMemoryEmbeddingProviderConfig(config);
+  const memory: OnboardingStep = memorySkipped
+    ? { done: true, detail: "memory skipped: recall finds memories by their words", skipped: true }
+    : missingMemory.length === 0
+      ? { done: true, detail: `vector store ${config!.memory!.vectorStore}, embeddings ${config?.memory?.embeddingProvider ?? "from the environment"}, autoRecall ${config!.memory!.autoRecall !== false ? "on" : "off"}` }
+      : { done: false, detail: `memory isn't set up: ${missingMemory.join(" and ")}` };
   // The persona step writes onboarding.profile; only finishing setup (or
   // `mindstone onboard`) writes onboarding.identity with the scaffold.
   const identity: OnboardingStep = config?.onboarding?.identity
@@ -381,6 +408,9 @@ export function adminStatus(config: MindStoneConfig | undefined): Record<string,
 export const EDITABLE_SECTIONS = [
   "agents",
   "channels",
+  // Data classification (#324): every change needs the advanced-settings permission (no SAFE_SETTINGS
+  // rule names it), and the gateway validates the block before writing it.
+  "classification",
   "contextManagement",
   "gateway",
   "knowledgebases",
@@ -393,6 +423,8 @@ export const EDITABLE_SECTIONS = [
   "sandbox",
   "session",
   "skills",
+  "tools",
+  "usage",
   "workflows",
   "workspace",
 ] as const;
@@ -417,6 +449,19 @@ const onlyOff: Check = (value) => value === false;
  */
 const autoRecallOffOrUnchanged: Check = (value, previous) =>
   value === false || ((value === true || value === undefined) && previous !== false);
+/** An opt-in that is off when absent: off (false or removed) is free, leaving it on is free, on from off is not. */
+const optInOffOrUnchanged: Check = (value, previous) => value === false || value === undefined || (value === true && previous === true);
+/**
+ * The web tools are on unless `enabled` is false (#342), so a missing value is on: turning them off is
+ * free, and so is keeping them on; anything that turns them on from off (true, null, or removing the
+ * key or the whole block) needs the permission.
+ */
+const webToolsOffOrUnchanged: Check = (value, previous) => value === false || (value !== false && previous !== false);
+/** Only removing the setting is free (a model that would receive the owner's turns). */
+const onlyCleared: Check = (value) => value === undefined;
+/** usage.retentionDays: clearing it (keep everything) or making it longer is free; setting or shortening it deletes history. */
+const retentionNotShortened: Check = (value, previous) =>
+  value === undefined || (typeof value === "number" && typeof previous === "number" && value >= previous);
 /** Only turning something on is free (a safety switch). */
 const onlyOn: Check = (value) => value === undefined || value === true;
 const stringList = (value: unknown): string[] | undefined =>
@@ -454,6 +499,11 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Which model describes images for a model that can't see them (#228). Like defaultModel, it
   // names a model already set up; it sends each turn's images to that model's provider.
   { pattern: "routing.visionModel", value: isShortText },
+  // The background decision model and writer (#317 phase 2): each sends every owner turn to its
+  // model's provider in the background, so setting or changing one needs the permission, like a
+  // provider. Clearing one is free (no decision model means learning is off).
+  { pattern: "routing.backgroundDecisionModel", value: onlyCleared },
+  { pattern: "routing.backgroundWriterModel", value: onlyCleared },
   { pattern: "routing.defaultAgentId", value: isId },
   { pattern: "routing.mock.responsePrefix", value: isShortText },
   { pattern: "agents.*.id", value: isId },
@@ -471,6 +521,9 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // does a change that leaves it on, since absent means on.
   { pattern: "memory.autoRecall", value: autoRecallOffOrUnchanged },
   { pattern: "memory.vectorStore", value: oneOf("lancedb", "sqlite-vec", "memory") },
+  // Skipping setup's memory step (or undoing the skip) sends nothing anywhere:
+  // recall keeps to word match until an embedding provider is saved.
+  { pattern: "memory.skipped", value: isBool },
   { pattern: "memory.recall.maxResults", value: inRange(1, 100) },
   { pattern: "memory.recall.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "memory.recall.minScore", value: inRange(0, 1) },
@@ -479,6 +532,41 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "memory.index.enabled", value: isBool },
   { pattern: "memory.index.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "memory.invariants.enabled", value: onlyOn },
+  // Learning from the owner's turns (#317 phase 2): turning it off is free, and so is a change that
+  // leaves it on (absent means on); turning it back on from false needs the permission, like setting
+  // a decision model.
+  { pattern: "memory.learning.enabled", value: autoRecallOffOrUnchanged },
+  // The working note (#201), the same way: off is free, a change that leaves it on is free, back on
+  // from false needs the permission (it sends the owner's messages to the background models).
+  { pattern: "memory.workingNote.enabled", value: autoRecallOffOrUnchanged },
+  // Implicit learning (#317): the background decisions, opt-in and off when absent. Off is free; turning it on
+  // needs the permission (it sends the owner's turns to the decision model in the background).
+  { pattern: "memory.implicitLearning.enabled", value: optInOffOrUnchanged },
+  // The web tools (#342): the Console's switch turns them off freely; on again, other audiences, the
+  // provider, the list and the level are default-deny (advanced).
+  { pattern: "tools.web.enabled", value: webToolsOffOrUnchanged },
+  // kb_search (#342 item 7): off and on are both free. It searches only the knowledge bases a turn's automatic recall
+  // already uses, for the same audiences, and sends nothing anywhere new.
+  { pattern: "tools.kbSearch.enabled", value: isBool },
+  // The todo tool (#342 item 3): on or off, both free; it touches nothing outside the conversation. Its audiences are default-deny.
+  { pattern: "tools.todo.enabled", value: isBool },
+  // Skills on demand (#342 item 5): on or off, both free; either way only installed (admin-approved) skills reach the prompt.
+  { pattern: "skills.loadOnDemand", value: isBool },
+  // The agent's own saves (#342 PR B): off is free, a change that leaves it on is free, back on from false (set true
+  // or the key removed) needs the permission, like the working note.
+  { pattern: "memory.agentSaves.enabled", value: autoRecallOffOrUnchanged },
+  // The recall check (#317 PR C), the same way: opt-in and off when absent. Off is free; turning it on needs the
+  // permission (it sends the owner's messages and recalled memories to the decision model before each reply).
+  { pattern: "memory.recallCheck.enabled", value: optInOffOrUnchanged },
+  // How the recall check asks (#317 PR C): which Definition, not whether anything is sent, so it is free.
+  { pattern: "memory.recallCheck.framing", value: oneOf("direct", "useful", "two_question") },
+  // Experiential weighting (#188, #199 part 1): the automatic use check is opt-in like the recall check (it sends the
+  // owner's messages, replies and recalled memories to the decision model); off is free, on needs the permission.
+  { pattern: "memory.experientialWeighting.enabled", value: optInOffOrUnchanged },
+  // The default-on writers (a memory read counts as a use; the agent's memory_feedback tool) send nothing anywhere:
+  // changing either is free.
+  { pattern: "memory.experientialWeighting.readCounts", value: isBool },
+  { pattern: "memory.experientialWeighting.agentFeedback", value: isBool },
   { pattern: "memory.invariants.maxPromptTokens", value: inRange(1, 1_000_000) },
   { pattern: "channels.*.enabled", value: onlyOff },
   { pattern: "channels.*.allowedSenders", value: narrows(true) },
@@ -516,6 +604,12 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   { pattern: "onboarding.identity.identityDirection", value: isNote },
   { pattern: "onboarding.identity.namingNotes", value: isNote },
   { pattern: "onboarding.identity.selectedAt", value: isShortText },
+  // The usage report's price table (#323): display figures that send nothing anywhere and open the
+  // agent to no one, so an admin edits them freely (validateMindStoneConfig checks every entry).
+  // Keeping everything (no retention) is free; setting or shortening a retention period deletes
+  // usage history, so it needs the permission. Lengthening one is free.
+  { pattern: "usage.prices", value: (value) => value === undefined || Array.isArray(value) },
+  { pattern: "usage.retentionDays", value: retentionNotShortened },
 ];
 
 /** A dotted pattern: "*" is a whole segment; "*Suffix" matches a segment ending in Suffix. */
@@ -555,6 +649,28 @@ export function isAdvancedChange(path: string, nextConfig: unknown, previousConf
   return !rule.value(valueAt(nextConfig, path), valueAt(previousConfig, path));
 }
 
+/**
+ * The agent descriptions a change to the agents section sets that break the rule (#452), one error per
+ * agent, named by path. The safe-settings check alone only decides the permission, so with advanced
+ * settings on it let any description through, and the Console then showed it as an error the Admin
+ * hadn't made. Only a description the change sets or alters is checked: one already in a hand-edited
+ * config.json doesn't block other changes (`mindstone doctor` warns about it), and removing one is free.
+ */
+export function agentDescriptionErrors(before: unknown, after: unknown): Array<{ path: string; error: string }> {
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  if (!isObject(after)) return [];
+  const errors: Array<{ path: string; error: string }> = [];
+  for (const [id, agent] of Object.entries(after)) {
+    if (!isObject(agent) || !Object.hasOwn(agent, "description")) continue;
+    const previous = isObject(before) && isObject(before[id]) ? before[id].description : undefined;
+    if (JSON.stringify(previous) === JSON.stringify(agent.description)) continue;
+    const problem = agentDescriptionProblem(agent.description);
+    if (problem) errors.push({ path: `agents.${id}.description`, error: `agents.${id}.description ${problem}` });
+  }
+  return errors;
+}
+
 /** Dotted paths whose values differ between two values (leaf level). */
 export function changedPaths(before: unknown, after: unknown, prefix = ""): string[] {
   const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -571,6 +687,21 @@ export function changedPaths(before: unknown, after: unknown, prefix = ""): stri
     );
   }
   return JSON.stringify(before) === JSON.stringify(after) ? [] : [prefix];
+}
+
+/**
+ * A memory patch that leaves an embedding provider set also ends a skipped
+ * memory step: the merged section without `skipped`. Anything else is returned
+ * as it is.
+ */
+export function withoutMemorySkip(section: string, merged: unknown): unknown {
+  if (section !== "memory" || !merged || typeof merged !== "object" || Array.isArray(merged)) return merged;
+  const memory = merged as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(memory, "skipped")) return merged;
+  if (typeof memory.embeddingProvider !== "string" || memory.embeddingProvider.trim() === "") return merged;
+  const rest = { ...memory };
+  delete rest.skipped;
+  return rest;
 }
 
 /** A masked secret as GET /admin/config returns it: `{ set: boolean }` and nothing else. */
@@ -609,7 +740,9 @@ export function mergeConfigPatch(
   // reserveTokens), not a secret: an absent value no longer makes its slot one (#297). A number
   // under a numeric-secret word (a PIN) and a value replacing a stored secret are guarded as before.
   const firstNumber = target === undefined && typeof patch === "number" && Number.isFinite(patch);
-  const secretSlot = masksWhole(key, patch) || (!firstNumber && masksWhole(key, target)) || (parentIsSecretMap && key);
+  // A detector's settings written where none (or other detector settings) are stored: not a secret slot (#324).
+  const detectorSlot = isDetectorSettings(key, patch) && (target === undefined || isDetectorSettings(key, target));
+  const secretSlot = !detectorSlot && (masksWhole(key, patch) || (!firstNumber && masksWhole(key, target)) || (parentIsSecretMap && key));
   if (secretSlot && isMaskedSecret(patch)) return target;
   if (secretSlot) {
     throw new AdminPatchError(`${key}: store secrets with POST /admin/secrets/<name> and reference them with tokenFile`);

@@ -18,6 +18,8 @@ import type { MindStoneIdentity } from "../identity/index.js";
 import type { MindStoneChatMessage, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider } from "../provider/index.js";
 import type { MindStoneRoutePersonaContext, MindStoneRoutePersonaContextSummary } from "../persona/types.js";
 import type { TranscriptEntry } from "../transcript/index.js";
+import type { MemoryRecallCheck } from "../memory/recall-check.js";
+import { stripGatewayNotes } from "../channels/gateway-notes.js";
 
 export type MindStoneHandoffReplay = {
   path: string;
@@ -78,6 +80,8 @@ export type MindStoneRouteInput = {
     scope?: Record<string, string>;
     /** Not the owner's turn: the owner's chat transcripts are left out (#106 review). */
     excludeOwnerTranscripts?: boolean;
+    /** The recall check (#317 PR C), when on for this turn: drops the memories the decision model is sure are not relevant. */
+    check?: MemoryRecallCheck;
   };
   /**
    * Always-in-force rules. Sourced from memory FILES rather than the vector
@@ -100,12 +104,25 @@ export type MindStoneRouteInput = {
     documents?: MemoryDocument[];
     maxPromptTokens?: number;
   };
+  /**
+   * The conversation's working note (#201), rendered: placed after the stable prefix (identity, rules,
+   * persona, skills, handoff) and just before recall, so a note that hasn't changed keeps the prefix
+   * the same for the prompt cache.
+   */
+  workingNote?: { promptText: string };
+  /** The conversation's plan (#342 item 3), the agent's own todo list: placed beside the working note. */
+  todoPlan?: { promptText: string };
   /** Installed skills (#104): the owner's turns only. */
   skills?: {
     enabled?: boolean;
     skillsDir?: string;
     /** The active persona's skills (#125); absent: every installed skill. */
     only?: string[];
+    /**
+     * The catalog form (#342 item 5): one line per skill, loaded with skill_load. Only for a turn that is
+     * offered skill_load (the gateway's pi-session turns); absent or false: every skill's full text.
+     */
+    loadOnDemand?: boolean;
   };
   signal?: AbortSignal;
   metadata?: Record<string, unknown>;
@@ -125,6 +142,8 @@ export type MindStoneRoutePlan = {
   memoryIndex?: MemoryIndexPromptResult;
   skills?: Omit<MindStoneSkillsPromptResult, "promptText">;
   handoffReplay?: MindStoneHandoffReplay;
+  /** The working note's size in this prompt (#201), when one was placed. */
+  workingNote?: { chars: number; tokens: number };
 };
 
 export type MindStoneRouteResult = MindStoneRoutePlan & {
@@ -133,6 +152,17 @@ export type MindStoneRouteResult = MindStoneRoutePlan & {
 
 function transcriptEntryToChatMessage(entry: TranscriptEntry): MindStoneChatMessage | undefined {
   if (entry.role !== "system" && entry.role !== "user" && entry.role !== "assistant" && entry.role !== "tool") return undefined;
+  // A stored reply ends with the runtime's notes (where to approve, why a proposal wasn't saved).
+  // They were said to the owner about that turn, not by the model: left in, the model reads them
+  // as its own words and writes them again (#307).
+  if (entry.role === "assistant") {
+    return {
+      role: entry.role,
+      text: entry.text === undefined ? entry.text : stripGatewayNotes(entry.text).trim(),
+      content: typeof entry.content === "string" ? stripGatewayNotes(entry.content).trim() : entry.content,
+      sourceEntryId: entry.id,
+    };
+  }
   return {
     role: entry.role,
     text: entry.text,
@@ -196,12 +226,14 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
     : buildMemoryIndexPromptFromDocuments(input.memoryIndex.documents, {
         maxPromptTokens: input.memoryIndex.maxPromptTokens ?? defaultMemoryIndexBudgetTokens(contextWindowTokens),
       });
-  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only }) : undefined;
+  const skills = input.skills?.enabled && input.skills.skillsDir ? buildMindStoneSkillsPrompt(input.skills.skillsDir, { only: input.skills.only, loadOnDemand: input.skills.loadOnDemand === true }) : undefined;
+  const workingNoteText = input.workingNote?.promptText?.trim() ? input.workingNote.promptText.trim() : undefined;
+  const todoPlanText = input.todoPlan?.promptText?.trim() ? input.todoPlan.promptText.trim() : undefined;
   const promptWindow = buildPromptWindow({
     entries: input.entries,
     contextWindowTokens,
     policy: input.contextManagement,
-    reservedTokens: (input.reservedTokens ?? 0) + (identityContext?.tokenEstimate ?? 0) + (personaContext?.tokenEstimate ?? 0) + (input.memoryRecall?.promptTokens ?? 0) + (invariants?.tokens ?? 0) + (memoryIndex?.tokens ?? 0) + (skills?.tokens ?? 0) + (input.handoffReplay?.tokenEstimate ?? 0) + (input.connectorContext?.promptText ? estimatePromptTokens(input.connectorContext.promptText) : 0) + (input.identityFormation?.enabled ? estimatePromptTokens(input.identityFormation.promptText) : 0) + (input.ownerInstructions ? estimatePromptTokens(input.ownerInstructions) : 0),
+    reservedTokens: (input.reservedTokens ?? 0) + (identityContext?.tokenEstimate ?? 0) + (personaContext?.tokenEstimate ?? 0) + (input.memoryRecall?.promptTokens ?? 0) + (invariants?.tokens ?? 0) + (memoryIndex?.tokens ?? 0) + (skills?.tokens ?? 0) + (input.handoffReplay?.tokenEstimate ?? 0) + (input.connectorContext?.promptText ? estimatePromptTokens(input.connectorContext.promptText) : 0) + (input.identityFormation?.enabled ? estimatePromptTokens(input.identityFormation.promptText) : 0) + (input.ownerInstructions ? estimatePromptTokens(input.ownerInstructions) : 0) + (workingNoteText ? estimatePromptTokens(workingNoteText) : 0) + (todoPlanText ? estimatePromptTokens(todoPlanText) : 0),
     protectedEntryIds: input.protectedEntryIds,
   });
   const messages = promptWindow.promptEntries.map(transcriptEntryToChatMessage).filter((message): message is MindStoneChatMessage => Boolean(message));
@@ -223,6 +255,14 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
   }
   if (input.memoryRecall?.promptText) {
     messages.unshift({ role: "system", text: input.memoryRecall.promptText });
+  }
+  // The working note sits after everything stable and before recall (#201).
+  if (workingNoteText) {
+    messages.unshift({ role: "system", text: workingNoteText });
+  }
+  // The plan sits just before the working note: both are the conversation's live state, after the stable prefix.
+  if (todoPlanText) {
+    messages.unshift({ role: "system", text: todoPlanText });
   }
   if (input.handoffReplay?.text) {
     messages.unshift({
@@ -275,13 +315,17 @@ export function buildMindStoneRoutePlan(input: Omit<MindStoneRouteInput, "provid
           used: skills.used,
           budget: skills.budget,
           installed: skills.installed,
+          mode: skills.mode,
           inPrompt: skills.inPrompt,
           listedOnly: skills.listedOnly,
           ...(skills.only ? { only: skills.only } : {}),
           ...(skills.missing ? { missing: skills.missing } : {}),
+          ...(skills.disabled ? { disabled: skills.disabled } : {}),
+          ...(skills.disabledUnreadable ? { disabledUnreadable: true } : {}),
         }
       : undefined,
     handoffReplay: input.handoffReplay,
+    ...(workingNoteText ? { workingNote: { chars: workingNoteText.length, tokens: estimatePromptTokens(workingNoteText) } } : {}),
   };
 }
 
@@ -294,6 +338,7 @@ export async function planMindStoneRoute(input: MindStoneRouteInput): Promise<Mi
         config: input.memoryRecall.config,
         scope: input.memoryRecall.scope,
         excludeOwnerTranscripts: input.memoryRecall.excludeOwnerTranscripts,
+        ...(input.memoryRecall.check ? { check: input.memoryRecall.check } : {}),
       })
     : undefined;
   return buildMindStoneRoutePlan({ ...input, memoryRecall });

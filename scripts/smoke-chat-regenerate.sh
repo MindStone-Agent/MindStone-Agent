@@ -42,6 +42,8 @@ cd "${PROJECT_ROOT}"
 echo "== Regenerate and edit smoke test =="
 npm run build:mindstone
 ./scripts/init-runtime.sh >"${TEMP_RUNTIME}/init.log"
+# The built-in personas count as seeded (persona/defaults.ts): their skills would change the prompt this smoke measures.
+node --input-type=module -e 'import fs from "node:fs"; import path from "node:path"; import { builtinPersonaIds, loadMindStoneConfig, personasDirFromConfig, resolveConfigPath, runtimePathsFromEnv } from "./packages/mindstone-core/dist/index.js"; const p = runtimePathsFromEnv(); const dir = personasDirFromConfig(loadMindStoneConfig(resolveConfigPath(process.env, p)).config, p); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "defaults-seeded.json"), JSON.stringify({ seeded: builtinPersonaIds() }) + "\n");'
 URL="http://127.0.0.1:${GATEWAY_PORT}"
 STUB_LOG="${TEMP_RUNTIME}/stub.log"
 mkdir -p "${TEMP_RUNTIME}/stub-pi-agent" "${TEMP_RUNTIME}/work"
@@ -451,7 +453,7 @@ for (const [label, options] of [["a reply as its parent", { history: FULL, paren
 {
   // The stub model doesn't read images and no vision model is set, so the model is told the image can't
   // be seen (#228); the transcript stores the plain note.
-  const NOTE = "[An image was attached here, but the model answering can't see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or set a vision model in the Console: MindStone settings, the routing section, \"visionModel\", for example \"provider/model\".]";
+  const NOTE = "[An image was attached here, but the model answering can't see images and no vision model is set, so what it shows is unknown. Say so plainly, and that to have images read, the owner can choose a model that reads images, or choose a vision model on the Console's Models page (MindStone, Models, \"Vision model\"; the setting is routing.visionModel).]";
   const png = "data:image/png;base64," + Buffer.alloc(1_200_000, 7).toString("base64");
   const withImage = (text) => ({ role: "user", content: [...(text ? [{ type: "text", text }] : []), { type: "image_url", image_url: { url: png, detail: "auto" } }] });
   const sawAs = (text) => U(text ? text + "\n" + NOTE : NOTE);

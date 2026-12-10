@@ -32,7 +32,7 @@ forward-references).
 
 ## 1. Decision: provider path → provider-agnostic interface, Gmail first
 
-Per Clint (2026-07-02): **both providers eventually, one at a time — Gmail
+Per the product owner (2026-07-02): **both providers eventually, one at a time — Gmail
 first**, M365 as a documented second pass.
 
 The connector owns a small internal `MailProvider` interface (list new
@@ -44,9 +44,10 @@ transport-swap instead of a rewrite:
   refresh token: `clientIdEnv` / `clientSecretEnv` / `refreshTokenEnv` (or
   `*File` variants) — refs only, per #16 credential rules. The connector
   exchanges refresh→access at the token endpoint and retries once on 401.
-  Both `apiBaseUrl` (`https://gmail.googleapis.com`) and `tokenUrl`
-  (`https://oauth2.googleapis.com/token`) are config-swappable so the smoke
-  stub drives the exact live code path.
+  `apiBaseUrl` may only be `https://gmail.googleapis.com` and `tokenUrl` only
+  `https://oauth2.googleapis.com/token` (the defaults). A local stub stands in
+  for them only when the gateway's own environment sets
+  `MINDSTONE_CONNECTOR_ALLOW_STUB=1`, as the smoke does.
   One-time consent (getting the refresh token) is operator-side and
   documented in the live-UAT leg; the connector never runs an OAuth browser
   flow itself.
@@ -101,7 +102,7 @@ approvals have a UI.
 
 ## 4. Decision: send approval → durable ProposedAction store (#24-absorbable)
 
-Per Clint (2026-07-02): **minimal local gate now, designed so #24 absorbs it.**
+Per the product owner (2026-07-02): **minimal local gate now, designed so #24 absorbs it.**
 
 New core module `channels/approval.ts`:
 
@@ -229,7 +230,7 @@ Claim ceiling without live Gmail: **smoke-tested** (same as every connector).
   send; denied-sender leg → counted, dropped; injection leg (proposal block in
   body) → pending memory proposal only; token-leak grep across config/status/
   queue/approvals/transcripts.
-- **Live leg (Clint, runbook):** real Google OAuth consent → refresh token →
+- **Live leg (the maintainer, runbook):** real Google OAuth consent → refresh token →
   scoped poll against a real mailbox → approve → real send → audit walk.
 
 ## 10. Claim status
@@ -243,6 +244,6 @@ injection→pending-memory-proposal-only, applied only on approve →
 delivery-failure retry → bad-refresh-token visible while `/health` stays
 200 → secret-leak sweep across status/approvals/queue/transcripts).
 
-**Not claimed:** live Gmail (runbook leg for Clint — see
+**Not claimed:** live Gmail (runbook leg for the maintainer — see
 `LIVE_UAT_RUNBOOK.md`), M365/Graph (documented second pass only),
 compose-to-arbitrary-recipients (no code path exists), approval UI (#24).

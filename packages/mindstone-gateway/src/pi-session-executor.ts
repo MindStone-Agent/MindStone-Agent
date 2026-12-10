@@ -7,11 +7,15 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
+import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
+import { guardModelRuntime } from "./classification-runtime.js";
+import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
 import type { AgentCompactionInput, AgentCompactionResult, ContextManagementPolicy, MindStoneChatRequest, MindStoneChatResult, MindStoneModelInfo, MindStoneModelProvider, MindStoneProviderInfo, MindStonePiCompactionConfig, MindStonePiResumeCapConfig } from "@mindstone-agent/core";
 import { DELEGATE_TOOLS_METADATA_KEY, DELEGATE_TOOL_NAME, delegateParentSessionKey, delegateToolNote } from "./delegate.js";
 import { buildMindStonePiExtensionFactories, type MindStonePiExtensionFactory } from "./pi-context-pruning-extension.js";
 import { loadPiImageProcessor, modelReadsImages, prepareTurnImages, turnImagesRequestFromMetadata, visionModelDescriber } from "./turn-images.js";
 import { capPiSessionManagerOnLoad, resolvePiSessionResumeCapOptions } from "./pi-session-resume-cap.js";
+import { recordPiSessionUsageEvent, recordPiCompactionUsage } from "./usage-ledger.js";
 import { assertSandboxTools, createSandboxToolDefinitions, sandboxToolNames, type PiSessionSandboxOptions, type PiToolDefinition, type PiToolFactories } from "./sandbox-tools.js";
 
 export type PiSessionResourceLoaderOptions = {
@@ -350,17 +354,29 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
  * tool results and tool-call arguments. The session's stored messages are not changed. Not used
  * for compact: Pi's summarization request doesn't call onPayload, and it sends text only.
  */
+function piModelId(model: unknown): string {
+  const record = model as { provider?: unknown; id?: unknown } | undefined;
+  return record && typeof record.provider === "string" && typeof record.id === "string" ? `${record.provider}/${record.id}` : "unknown/unknown";
+}
+
 export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike }): void {
   const agent = session.agent;
   if (!agent) return;
   const prior = agent.onPayload;
   agent.onPayload = async (payload, model) => {
     const next = prior ? await prior(payload, model) : undefined;
-    return neutralizeProviderPayload(next === undefined ? payload : next);
+    const outgoing = neutralizeProviderPayload(next === undefined ? payload : next);
+    // Data classification's backstop (#324 PR 3, §3.4 M3): detectors over the whole request, with the
+    // turn's level, against the model actually called. Off (no scope), nothing is read.
+    const refused = checkClassifiedPayload(piModelId(model), outgoing);
+    if (refused) throw new Error(CLASSIFICATION_REFUSAL_MARKER);
+    return outgoing;
   };
 }
 
 async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModules> {
+  // Provider key sources (GHSA-95v5-rhf2-g45c): the policy is in place before any Pi runtime exists.
+  await installProviderKeySourcePolicy(projectRoot);
   const [sdk, runtime, resourceLoader, registry, sessionManager, settingsManager, tools] = await Promise.all([
     importFromProject<{ createAgentSession: PiSessionModules["createAgentSession"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/sdk.js"),
     importFromProject<{ ModelRuntime: PiSessionModules["ModelRuntime"] }>(projectRoot, "vendor/pi/packages/coding-agent/dist/core/model-runtime.js"),
@@ -851,9 +867,25 @@ export const PI_SESSION_REWIND_METADATA_KEY = "__mindstoneRewind";
 export type PiSessionRewindRequest = {
   keptUserHashes: string[];
   userHashes: string[];
+  /** The taken-back messages' gateway transcript entry ids, same order as userHashes, when the path knew them all (#201). Not used by the session. */
+  userEntryIds?: string[];
   onRewound?: (droppedUserTurns: number) => void;
   onTurnInSession?: () => void;
+  /**
+   * Data classification (#324 PR 2): the turn was cleared for its model only on the conversation as
+   * it is once these messages are taken back. If the session doesn't move, nothing is sent
+   * (PiSessionRewindRequiredError) rather than asking on top of what the model isn't cleared for.
+   */
+  mustRewind?: boolean;
 };
+
+/** A rewind the turn's classification decision depended on did not happen: the turn was not sent (#324 PR 2). */
+export class PiSessionRewindRequiredError extends Error {
+  constructor() {
+    super("the conversation could not be taken back to before the edited message, so the turn was not sent");
+    this.name = "PiSessionRewindRequiredError";
+  }
+}
 
 /** What stands for a user message in a rewind request: a sha256 of its trimmed text. */
 export function piSessionUserTextHash(text: string): string {
@@ -1324,11 +1356,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     // The agent dir's own auth.json and models.json, no catalog fetches at run
     // time; sessions get this same runtime, so the model a turn resolved is the
     // one it runs with (#127).
-    const runtime = await modules.ModelRuntime.create({
+    // Every model call (the turn, Pi's compaction, a fallback, cache warming) checked against data
+    // classification's scope (#324 PR 3); off, unchanged.
+    const runtime = guardModelRuntime(await modules.ModelRuntime.create({
       authPath: join(this.#agentDir, "auth.json"),
       modelsPath: join(this.#agentDir, "models.json"),
       allowModelNetwork: false,
-    });
+    }));
     const registry = new modules.ModelRegistry(runtime);
     this.#modules = modules;
     this.#registry = registry;
@@ -1367,6 +1401,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
     const modelId = parsed.modelId ?? this.#defaultModel;
     const explicit = provider && modelId ? registry.find(provider, modelId) : undefined;
     if (explicit) {
+      // Provider key sources (GHSA-95v5-rhf2-g45c): a provider with a refused key or header value is not used, and says
+      // so, naming the provider and the field, never the value.
+      const refusal = providerKeySourceRefusal(this.#agentDir, explicit.provider, explicit.id);
+      if (refusal) throw new PiSessionModelCallFailedError(refusal);
       const configured = registry.hasConfiguredAuth ? registry.hasConfiguredAuth(explicit) : registry.getAvailable().some((model) => model.provider === explicit.provider && model.id === explicit.id);
       if (!configured) throw new Error(`Pi model is known but not available in isolated runtime auth: ${explicit.provider}/${explicit.id}`);
       return explicit;
@@ -1377,7 +1415,9 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       console.warn(`[mindstone] Pi has no model "${requestModelId}"; using the configured default ${this.#defaultModel}`);
       return this.#resolvePiModel(undefined);
     }
-    const available = registry.getAvailable();
+    // Provider key sources (GHSA-95v5-rhf2-g45c): never a refused provider's model.
+    const refused = refusedKeySourceProviders(this.#agentDir);
+    const available = registry.getAvailable().filter((model) => !refused.has(model.provider));
     if (available.length > 0) {
       console.warn(`[mindstone] no configured Pi model resolved; using the first available one, ${available[0].provider}/${available[0].id}`);
       return available[0];
@@ -1459,6 +1499,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           return unavailable("pi_agent_session_compact_not_available", { sessionFile });
         }
         const result = await session.compact(input.customInstructions);
+        recordPiCompactionUsage(result, model);
         throwIfAborted(input.signal);
         return {
           requested: true,
@@ -1504,6 +1545,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // Turns the client took back (a regenerated reply, an edited message) are left behind first,
       // on the session as it is on disk, before the resume cap shortens what is loaded.
       const rewind = rewindPiSession(sessionManager, request.metadata?.[PI_SESSION_REWIND_METADATA_KEY], () => modules.SessionManager.open(sessionFile, this.#sessionDir, this.#cwd));
+      // Nothing has been read or sent yet: a rewind the classification decision needed, and didn't get, ends the turn here.
+      if ((request.metadata?.[PI_SESSION_REWIND_METADATA_KEY] as { mustRewind?: unknown } | undefined)?.mustRewind === true && !rewind.rewound) throw new PiSessionRewindRequiredError();
+      // Data classification's last check (#324 PR 2): the model Pi resolved (an unknown id falls back to
+      // the default) against the conversation's level now, which a concurrent turn may have raised. A
+      // refusal sends nothing; a rewind's move is in this session manager's memory only, and it is dropped.
+      const classificationCheck = request.metadata?.[CLASSIFICATION_MODEL_CHECK_METADATA_KEY];
+      if (typeof classificationCheck === "function") (classificationCheck as ClassificationModelCheck)({ model: `${model.provider}/${model.id}`, rewound: rewind.rewound });
       const resumeCap = capPiSessionManagerOnLoad(sessionManager, resolvePiSessionResumeCapOptions(this.#resumeCapOptions));
       const settingsManager = modules.SettingsManager.create(this.#cwd, this.#agentDir, { projectTrusted: this.#projectTrusted });
       applyPiSessionCompactionSettings({ settingsManager: settingsManager as PiSettingsManagerLike, compaction: this.#compactionOptions });
@@ -1523,7 +1571,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         // A delegated child works in its parent's folder (#304), so it sees the files the parent made.
         ? createSandboxToolDefinitions({ factories: modules.tools, sandbox: this.#sandbox, sessionKey: delegateParentSessionKey(request.sessionKey) })
         : undefined;
-      // Tools the gateway adds for this turn (#177: delegate), as a function in the metadata.
+      // Tools the gateway adds for this turn (#177: delegate; #120: the owner's memory tools), as a function in the metadata.
       const turnToolsHolder = request.metadata?.[DELEGATE_TOOLS_METADATA_KEY];
       const turnTools = typeof turnToolsHolder === "function" ? ((turnToolsHolder as () => PiToolDefinition[])() ?? []) : [];
       const { session, modelFallbackMessage } = await modules.createAgentSession({
@@ -1552,8 +1600,13 @@ export class PiSessionExecutor implements MindStoneModelProvider {
       // extension takes the text first (a command, an input handler): then nothing is added and the model is not asked.
       let modelAsked = false;
       const onEvent = piSessionEventCallbackFromMetadata(request.metadata);
+      // The tools this session offers: only their names are recorded; a call to any other name (a model's
+      // invention, which can carry text) is recorded as unknown_tool (#323 review).
+      const usageClock = { roundStartedAt: Date.now(), knownTools: new Set(((session as { getAllTools?(): PiToolInfoLike[] }).getAllTools?.() ?? []).map((tool) => tool.name)) };
       const unsubscribe = session.subscribe?.((event) => {
         const summary = record(event);
+        // The usage ledger (#323): each model call the session makes (a reply, a tool round, a compaction).
+        recordPiSessionUsageEvent(event, model, usageClock);
         // "Asked <agent>" only when this turn offers delegate and may name that agent; otherwise the call
         // asks no one (#177 review), and the line says what any other call would.
         if (summary.toolNote) {
@@ -1578,7 +1631,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           request: imagesRequest,
           modelReadsImages: modelReadsImages(model),
           // The session prepares an image it is given; a vision model's call is prepared here the same way.
-          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, ...(imagesRequest?.visionModel ? { processImage: await loadPiImageProcessor(this.#projectRoot) } : {}) }),
+          describe: visionModelDescriber({ runtime: runtime as never, registry, visionModel: imagesRequest?.visionModel, signal: request.signal, refusal: (provider) => providerKeySourceRefusal(this.#agentDir, provider), ...(imagesRequest?.visionModel ? { processImage: await loadPiImageProcessor(this.#projectRoot) } : {}) }),
         });
         throwIfAborted(request.signal);
         modelAsked = true;
@@ -1591,6 +1644,10 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         const text = allText ?? piSessionFinalText(capture, session.messages ?? session.state?.messages, {
           finalOnly: request.metadata?.[PI_SESSION_FINAL_TEXT_ONLY_METADATA_KEY] === true,
         });
+        // Data classification stopped the last call (a payload, a fallback, a compaction): the turn ends
+        // as refused, whatever text earlier rounds wrote, so the gateway says why and records it (#324 PR 3).
+        const stoppedByClassification = piSessionFinalModelError(capture);
+        if (stoppedByClassification?.includes(CLASSIFICATION_REFUSAL_MARKER)) throw new PiSessionModelCallFailedError(stoppedByClassification);
         // No text, and the last model call ended in an error (the provider refused, was down, named a
         // model that is gone): the turn failed. It is said as a failure, not handed back as an empty
         // reply that would be stored and shown as if the model had answered with nothing (#147).

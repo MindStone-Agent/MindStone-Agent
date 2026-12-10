@@ -5,10 +5,11 @@ import { homedir, hostname } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import { makeTerminalPrompter } from "./terminal-prompter.js";
-import { piLoginInteraction, type PiLoginInteraction } from "./pi-login.js";
+import { piLoginInteraction, providerLoginRuntime } from "./pi-login.js";
 import { createInterface } from "node:readline/promises";
-import { pathToFileURL } from "node:url";
 import {
+  classificationPiResourceOverrides,
+  classificationPolicyFor,
   ApprovalStore,
   approveProposedAction,
   checkApprovable,
@@ -19,6 +20,8 @@ import {
   sanitizeMemoryProposalPath,
   backfillSqliteMemoryEmbeddings,
   backfillSqliteMemoryIndex,
+  indexSqliteMemorySources,
+  rebuildSqliteMemoryIndex,
   buildIntegrationBuilderBrief,
   formatConfigSummary,
   formatIntegrationBuilderSkillMarkdown,
@@ -37,6 +40,7 @@ import {
   discoverMindStoneKnowledgebases,
   discoverMindStonePersonas,
   discoverMindStoneSkills,
+  readDisabledMindStoneSkills,
   ingestMindStoneKnowledgebase,
   ingestApprovedPrivateKnowledgebase,
   installMindStoneSkill,
@@ -67,6 +71,7 @@ import {
   resolveDefaultSessionKey,
   resolveMindStoneChatModel,
   runMindStoneChatTurn,
+  TERMINAL_APPROVALS_NOTE,
   runMindStoneConfigWizard,
   runMindStoneOnboardingWizard,
   runtimePathsFromEnv,
@@ -91,8 +96,10 @@ import {
   type MindStonePrompter,
   type IntegrationBuilderKind,
   type MindStoneSelectOption,
+  ollamaDecisionSetupOptions,
+  DECISION_PROBE_TIMEOUT_MS,
 } from "@mindstone-agent/core";
-import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents } from "@mindstone-agent/gateway";
+import { MockMindStoneProvider, PiMindStoneProvider, PiSessionAgentRunner, PiSessionMindStoneProvider, SHUTDOWN_CAP_MS, calendarProviderFromContext, formatUpcomingEvents, probeLearningDecisionModel } from "@mindstone-agent/gateway";
 import { runTuiCommand } from "./tui.js";
 
 type Command = "chat" | "tui" | "config" | "onboard" | "reset" | "auth" | "gateway" | "identity" | "persona" | "skill" | "kb" | "packs" | "channels" | "approvals" | "calendar" | "status" | "doctor" | "memory" | "help";
@@ -141,6 +148,7 @@ function usage(): string {
     "  mindstone doctor       Check runtime, config, identity, memory, routing, and provider discovery",
     "  mindstone memory backfill [--embed] [--force] [--maintain] [--dedupe-text] [--json]  Index memory/transcripts and optionally maintain/embed chunks",
     "  mindstone memory maintain [--dry-run] [--dedupe-text] [--json]  Clean stale rows and compact SQLite memory DB",
+    "  mindstone memory rebuild [--embed] [--json]  Rebuild the memory index from memory files and transcripts (kept vectors stay; --embed embeds the rest)",
     "  mindstone memory status [--json]    Show SQLite memory DB status",
     "  mindstone help         Show this help",
     "",
@@ -170,18 +178,6 @@ async function discoverPiModels(): Promise<{ models: MindStoneModelInfo[]; provi
 }
 
 
-type PiModelRuntimeModule = {
-  ModelRuntime: {
-    create(options: { authPath: string; modelsPath: string | null; allowModelNetwork?: boolean }): Promise<{
-      login(providerId: string, type: "oauth" | "api_key", interaction: PiLoginInteraction): Promise<unknown>;
-    }>;
-  };
-};
-
-async function importFromProject<T>(projectRoot: string, relativePath: string): Promise<T> {
-  return import(pathToFileURL(join(projectRoot, relativePath)).href) as Promise<T>;
-}
-
 function openAuthUrl(url: string): boolean {
   if (!url) return false;
   try {
@@ -204,12 +200,8 @@ async function runProviderOAuthLogin(prompter: MindStonePrompter, providerId: st
   const authPath = join(paths.piAgentDir, "auth.json");
   mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
 
-  const { ModelRuntime } = await importFromProject<PiModelRuntimeModule>(
-    paths.root,
-    "vendor/pi/packages/coding-agent/dist/core/model-runtime.js",
-  );
-  const modelsPath = join(paths.piAgentDir, "models.json");
-  const runtime = await ModelRuntime.create({ authPath, modelsPath: existsSync(modelsPath) ? modelsPath : null, allowModelNetwork: false });
+  // Under the gateway's provider key source policy (GHSA-95v5-rhf2-g45c), like every other Pi runtime.
+  const runtime = await providerLoginRuntime(paths.root, paths.piAgentDir);
 
   await prompter.note(
     [
@@ -393,6 +385,34 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
     if (maintenanceResult?.error) process.exitCode = 1;
     return;
   }
+  if (subcommand === "rebuild") {
+    // The index is rebuilt from the permanent record: memory files and transcripts (#317).
+    const paths = runtimePathsFromEnv();
+    const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
+    if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
+    const result = await rebuildSqliteMemoryIndex({ config: loaded.config, paths });
+    const embeddingResult = argv.includes("--embed") ? await backfillSqliteMemoryEmbeddings({ config: loaded.config, paths }) : undefined;
+    if (json) {
+      printJson({ rebuild: result, embedding: embeddingResult });
+      return;
+    }
+    const lines = [
+      `Database: ${result.databasePath}`,
+      `File documents: ${result.fileDocuments}`,
+      `Transcript documents: ${result.transcriptDocuments}`,
+      `Sources: ${result.sources}`,
+      `Chunks: ${result.chunks}`,
+      `Sources removed (no file or transcript produces them now): ${result.sourcesRemoved}`,
+      `Vectors kept (same text): ${result.chunkEmbeddingsKept}`,
+      embeddingResult
+        ? `Chunks embedded: ${embeddingResult.chunksEmbedded} of ${embeddingResult.chunksConsidered} (${embeddingResult.providerId}:${embeddingResult.model}; refused: ${embeddingResult.chunksRejected})`
+        : `Chunks without a vector: ${result.chunksWithoutEmbedding}${result.chunksWithoutEmbedding > 0 ? " (found by their words; the next turn's update or mindstone memory rebuild --embed embeds them)" : ""}`,
+    ];
+    output.write(`${gold("🔶 MindStone memory rebuild")}\n\n`);
+    output.write(lines.join("\n"));
+    output.write("\n");
+    return;
+  }
   if (subcommand === "maintain") {
     const paths = runtimePathsFromEnv();
     const result = maintainSqliteMemoryIndex({
@@ -511,6 +531,8 @@ function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["con
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       builtinTools: config?.routing?.pi?.builtinTools,
       trustProjectResources: config?.routing?.pi?.trustProjectResources,
     });
@@ -546,6 +568,8 @@ function resolveChatRunner(config: ReturnType<typeof loadMindStoneConfig>["confi
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
+    // Data classification on (#324 PR 3): no discovered extensions or context files.
+    ...classificationPiResourceOverrides(classificationPolicyFor(config)),
     builtinTools: config?.routing?.pi?.builtinTools,
     trustProjectResources: config?.routing?.pi?.trustProjectResources,
   });
@@ -596,6 +620,8 @@ async function runOneChatTurn(params: {
       senderId: "local",
     },
     metadata,
+    // The owner's terminal: a recorded proposal ends the reply with where to decide it (#298).
+    approvalsNote: TERMINAL_APPROVALS_NOTE,
   });
 }
 
@@ -1207,7 +1233,10 @@ async function runSkillCommand(argv: string[]): Promise<void> {
   const skillsDir = skillsDirFromConfig(skillConfig, skillPaths);
 
   if (subcommand === "list") {
-    const skills = discoverMindStoneSkills(skillsDir);
+    // Disabled installed skills (#287) are marked; a list that can't be read counts all of them.
+    const disabledList = readDisabledMindStoneSkills(skillsDir);
+    const isDisabled = (id: string) => !disabledList.ok || disabledList.ids.has(id);
+    const skills = discoverMindStoneSkills(skillsDir).map((skill) => (skill.source === "installed" && isDisabled(skill.id) ? { ...skill, disabled: true } : skill));
     if (json) {
       output.write(`${JSON.stringify({ skillsDir, skills }, null, 2)}\n`);
       return;
@@ -1215,7 +1244,7 @@ async function runSkillCommand(argv: string[]): Promise<void> {
     output.write(`${gold("🔶 MindStone skills")} ${dim(`(${skillsDir})`)}\n\n`);
     for (const skill of skills) {
       const marker =
-        skill.source === "draft" ? gold(" ○ draft — install to approve") : skill.source === "builtin" ? dim(" · builtin") : gold(" ● installed");
+        skill.source === "draft" ? gold(" ○ draft — install to approve") : skill.source === "builtin" ? dim(" · builtin") : "disabled" in skill ? dim(" ● installed, disabled (not loaded)") : gold(" ● installed");
       const detail = skill.error ? `broken: ${skill.error}` : skill.description ?? "";
       // Installed skills can predate the proposal checks: what they carry is shown, never acted on (#146 review).
       output.write(`${bold(printable(skill.id))}${skill.version ? ` v${printable(skill.version)}` : ""}${marker}\n`);
@@ -2066,6 +2095,14 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
         : `${gold("Approved")} — the sandbox could already reach ${result.domain}; nothing was added.\n`);
     } else {
       output.write(`${gold("Approved")} — memory file written: ${result.memoryFile}\n`);
+      // Searchable by its words now (#317); a running gateway embeds it with its next update.
+      if (cliConfig?.memory?.vectorStore === "sqlite-vec") {
+        try {
+          indexSqliteMemorySources({ config: cliConfig });
+        } catch (error) {
+          output.write(`It is indexed with the next turn (indexing it now failed: ${error instanceof Error ? error.message : String(error)}).\n`);
+        }
+      }
     }
     return;
   }
@@ -2218,6 +2255,8 @@ async function main(): Promise<void> {
     const embeddingProbe = loaded.config?.memory?.embeddingProvider
       ? await probeMemoryEmbeddingProvider(loaded.config)
       : undefined;
+    // The background decision model (#317 phase 2): the decision probe, with its full 120 s (a cold load is slow).
+    const learningProbe = await probeLearningDecisionModel(loaded.config, { agentDir: loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir, timeoutMs: DECISION_PROBE_TIMEOUT_MS });
     const report = getMindStoneDoctorReport({
       providerDiscovery: {
         providerCount: discovery.providers.length,
@@ -2225,6 +2264,7 @@ async function main(): Promise<void> {
         error: discovery.error,
       },
       embeddingProbe,
+      learningProbe,
     });
     printDoctor(report);
     if (!report.ok) process.exitCode = 1;
@@ -2236,6 +2276,7 @@ async function main(): Promise<void> {
     const discovery = await discoverPiModels();
     if (command === "onboard") {
       await runMindStoneOnboardingWizard(prompter, {
+        ...(await ollamaDecisionSetupOptions()),
         showHeader: false,
         availableModels: discovery.models,
         availableProviders: discovery.providers,
@@ -2244,6 +2285,7 @@ async function main(): Promise<void> {
       });
     } else {
       await runMindStoneConfigWizard(prompter, {
+        ...(await ollamaDecisionSetupOptions()),
         configPath: optionValue(process.argv, "--config"),
         sections: parseConfigWizardSections(process.argv),
         dryRun: hasOption(process.argv, "--dry-run"),

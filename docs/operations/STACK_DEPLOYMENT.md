@@ -22,7 +22,18 @@ cd MindStone-Agent
 
 With `--source` and `--console-source` the images are built from the checkouts as they are (uncommitted changes included), and the compose file and the Console's config come from them too, not from GitHub. The installer prints each checkout's commit. It keeps both paths in `<install dir>/.env`, so updating is `git pull` in each checkout followed by `./install-stack.sh` again. `--from-github` goes back to building from GitHub. A checkout's path may hold only letters, digits and `. _ / @ + -`.
 
-Run from a checkout without `--source`, the installer still installs from GitHub: its log names the repository it builds (`github.com/MindStone-Agent/MindStone-Agent at main`) and warns that this checkout isn't it. This is the bash installer only; on Windows, run it in WSL.
+On Windows, the PowerShell installer takes the same choices as `-Source`, `-ConsoleSource` and `-FromGitHub` (Docker Desktop and Git for Windows installed; see the README's [path A6](../../README.md#a6-windows-powershell)):
+
+```powershell
+git clone <your MindStone-Agent repository> MindStone-Agent
+git clone <your mindstone-console repository> mindstone-console
+Set-Location MindStone-Agent
+powershell -ExecutionPolicy Bypass -File .\install-stack.ps1 -Source . -ConsoleSource ..\mindstone-console -AdminEmail <admin email>
+```
+
+A single private repository with MindStone-Agent at its root and the Console in a `console` folder installs with `-Source . -ConsoleSource .\console`. On Windows a checkout's path may also hold spaces, and a MindStone-Agent checkout with CRLF line endings is refused with the commands that fix it.
+
+Run from a checkout without `--source` (or `-Source`), the installer still installs from GitHub: its log names the repository it builds (`github.com/MindStone-Agent/MindStone-Agent at main`) and warns that this checkout isn't it.
 
 ## 2. Install without prompts
 
@@ -71,13 +82,27 @@ After editing `console.env`, apply it with `cd <install dir> && docker compose u
 
 ## 4. Accounts
 
-Sign-up from the page is off (`ALLOW_REGISTRATION=false`). Otherwise anyone who could reach the page could register. The admin adds people:
+There is no sign-up page: an Admin makes every account. The installer creates the first Admin.
+
+**On the Users page** (MindStone > Users, with MindStone Console 0.2.3-beta or later), an Admin:
+- adds a person as an Admin or a User, with a temporary password shown once or a password the Admin types; either way they choose their own at their first sign-in, so no Admin keeps a way into their account;
+- edits a name, email, username or role, and resets a password (not for an account that signs in with single sign-on: its password stays with that provider);
+- disables an account, which signs it out everywhere at once, blocks sign-in, its agent API keys and its shared links, and holds its scheduled chats until it is enabled again;
+- deletes an account and everything it owns, after typing its email.
+
+Disabling is the usual way to remove someone: it keeps what they made, and it can be undone. Every change is listed on the page with who made it.
+
+Nobody deletes their own account: the installers set `ALLOW_ACCOUNT_DELETION=false` in `console.env` (when it isn't set already), for Admins too, so Settings shows no Delete account. An Admin removes accounts on the Users page.
+
+**From the command line**, for scripts:
 
 ```bash
 cd <install dir> && docker compose exec console npm run create-user
 ```
 
-It asks for the email, name, username and password. Or give them as arguments: `npm run create-user -- <email> "<name>" <username> --email-verified=true`, and it asks only for the password.
+It asks for the email, name, username and password. Or give them as arguments: `npm run create-user -- <email> "<name>" <username> --email-verified=true`, and it asks only for the password. The account is a User (only the very first account is an Admin), and it appears in the Users page's list of changes like the others.
+
+The Console refuses its register API whatever `ALLOW_REGISTRATION` says, so leave it `false`. Leave `ALLOW_ACCOUNT_DELETION=false` too.
 
 ## 5. Branding
 
@@ -110,9 +135,11 @@ If you use MCP servers ([MCP.md](MCP.md)) and cap the gateway container's memory
 
 ## 7. Web search and other tools (MCP)
 
-The agent gets outside tools from MCP servers the admin adds. Nothing is set up on a fresh install. Only the owner's turns get these tools, which in the Console means a signed-in admin's chats; regular users' chats get none. The full guide is [MCP.md](MCP.md).
+**Built in:** the owner's turns can read a public page with `web_fetch` from a fresh install, and search with `web_search` once a search provider (SearXNG or a Brave key) is set. Settings has the switch to turn them off. See [WEB_TOOLS.md](WEB_TOOLS.md).
 
-Web search, with no key needed:
+The agent gets other outside tools from MCP servers the admin adds. Nothing is set up on a fresh install. Only the owner's turns get these tools, which in the Console means a signed-in admin's chats; regular users' chats get none. The full guide is [MCP.md](MCP.md).
+
+Web search through an MCP server instead, with no key needed:
 1. Turn on **Advanced settings** on the settings page.
 2. Open **MCP servers** (`/mindstone/mcp`). Add a server named `exa` at `https://mcp.exa.ai/mcp`, and leave **Token (optional)** empty.
 3. Its tools are listed under it. Allow **web_search_exa** (and **web_fetch_exa** to read a page).
@@ -127,3 +154,5 @@ Give an internal server, or an internal model endpoint, by its fully qualified n
 ## 8. Data and backups
 
 Everything the stack keeps is in the install folder (secrets in `gateway.env`, `console.env` and `search.env`, the Console's database, uploads and logs in `data/`, and `console-src`, the Console's source at its ref, which the next run fetches again) and in the Docker volumes named `<project>_*` (the gateway's config, memory and transcripts). Back up both. `--uninstall` stops the stack and keeps all of it. The README's [Docker](../../README.md#docker) section lists each volume.
+
+**Updates.** The host updater is on by default on macOS and Linux (`--without-updater` turns it off, and the choice is remembered). It never acts on its own: it only applies an Admin's request from the Console's Updates card. Before each update it backs up the settings, secrets, the gateway's volumes and the Console's database into `backups/` in the install folder, keeping the newest 5. On Linux it needs lingering to run while its user is logged out: the installer turns it on when it can and says so, or says how. See [UPDATES.md](UPDATES.md).

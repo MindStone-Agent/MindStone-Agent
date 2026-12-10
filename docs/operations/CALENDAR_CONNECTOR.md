@@ -66,8 +66,11 @@ proposed; the constraint is enforced at apply.
 
 Same three-REF Google OAuth shape as Gmail (`tokenEnv` = refresh token,
 `clientIdEnv`, `clientSecretEnv`; one Google Cloud project can serve both
-connectors, with Calendar scope added at consent time). `apiBaseUrl` /
-`tokenUrl` are config-swappable so the smoke drives the exact live path
+connectors, with Calendar scope added at consent time). `apiBaseUrl` may only
+be `https://www.googleapis.com` and `tokenUrl` only
+`https://oauth2.googleapis.com/token` (the defaults); a local stub stands in
+only when the gateway's environment sets `MINDSTONE_CONNECTOR_ALLOW_STUB=1`, so
+the smoke drives the exact live path
 against `scripts/stub-gcal-server.mjs`. Calls: events list
 (timeMin/timeMax/singleEvents/orderBy), insert, patch — on
 `channels.calendar.calendarId` (default `primary`).
@@ -84,7 +87,7 @@ against `scripts/stub-gcal-server.mjs`. Calls: events list
 
 Meeting prep/post-summary and follow-up tracking are **model work over the
 pull surface**, not connector code — the connector stays pure transport.
-Their quality is validated in Clint's live UAT, not smokes (no-live-LLM rule).
+Their quality is validated in the maintainer's live UAT, not smokes (no-live-LLM rule).
 
 ## 4. Remaining targets — the implementation plan (AC1's second fork)
 
@@ -123,7 +126,7 @@ proposal** → pending `connector_mutation` (visible reply stripped) → approve
 nothing patched; injected failure → retried to delivery; bad refresh token →
 visible error state while `/health` stays 200; secret-leak sweep.
 
-**Not claimed:** live Google Calendar (runbook leg for Clint), any follow-on
+**Not claimed:** live Google Calendar (runbook leg for the maintainer), any follow-on
 target in §4 (plan only), scheduled digests (#29), recurring-event editing,
 attendee invitations/notifications semantics, task resources (`resource:
 "task"` validation intentionally rejects until a task provider ships).

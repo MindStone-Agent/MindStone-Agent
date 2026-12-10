@@ -8,6 +8,7 @@
 #   - an owner with no tools is told so as the owner: an admin can enable them in the Console, no setting names
 #   - with no tools, the agent is told to bring up a limit only when a request needs it
 #   - the statement is built from the session's real tool list
+#   - each known tool of the turn, and only those, gets a short when-to-use line (#342)
 # A stub OpenAI-compatible provider on base+50 records what the model is sent; the gateway is on base+49.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,7 +37,7 @@ fail() { echo "FAIL: $*" >&2; tail -n 20 "${TEMP_RUNTIME}/gateway.log" >&2 || tr
 
 # The statement on its own.
 node --input-type=module <<'JS' || fail "the tools statement"
-import { NO_TOOLS_PREAMBLE, PI_DEFAULT_PREAMBLE, PI_OTHER_TOOLS_LINE, TOOLS_PREAMBLE, createMindStoneToolsStatementExtension, toolsStatement } from "./packages/mindstone-gateway/dist/pi-tools-statement-extension.js";
+import { NO_TOOLS_PREAMBLE, PI_DEFAULT_PREAMBLE, PI_OTHER_TOOLS_LINE, TOOLS_PREAMBLE, TOOL_WHEN_TO_USE, createMindStoneToolsStatementExtension, toolsStatement } from "./packages/mindstone-gateway/dist/pi-tools-statement-extension.js";
 import { piSessionRunnerOptions } from "./packages/mindstone-gateway/dist/index.js";
 import fs from "node:fs";
 const bad = [];
@@ -66,6 +67,19 @@ const some = toolsStatement(["read", "mcp_docs_search", "read", "bad name", "x".
 if (!some.includes("exactly these: mcp_docs_search, read.") || some.includes("bad name") || some.includes("xxxx")) bad.push("the list is not the valid names, once each, sorted: " + some);
 if (!some.includes("No other tool exists here.")) bad.push("a turn with tools is not told there are no others");
 if (!some.includes("outside server") || toolsStatement(["read", "memory_x"]).includes("outside server")) bad.push("the outside-server line does not follow the mcp_ tools");
+// When to use each tool (#342): a line for each known tool of the turn, and none for a tool it doesn't have.
+const guided = toolsStatement(["mindstone_memory_search", "delegate"]);
+if (!guided.includes("When to use them.") || !guided.includes("- mindstone_memory_search: search before you answer or act on anything about the owner")) bad.push("memory search has no when-to-use line: " + guided);
+if (!guided.includes("- delegate: ") || !guided.includes("Treat its result as a hypothesis: re-check it before stating it as fact.")) bad.push("delegate is not told to re-check a child's result: " + guided);
+if (/- (share_file|bash|read|write|edit|mindstone_memory_read): |mcp_ tools/.test(guided)) bad.push("a when-to-use line for a tool the turn doesn't have: " + guided);
+if (!guided.includes("No other tool exists here.") || !guided.includes("an administrator of this MindStone install decides")) bad.push("the guidance pushed out a safety line: " + guided);
+if (!some.includes("- read: ") || !some.includes("- mcp_ tools: ") || some.includes("- mindstone_memory_search: ")) bad.push("the lines do not follow the turn's tools: " + some);
+if (toolsStatement(["custom_tool"]).includes("When to use") || toolsStatement([]).includes("When to use") || toolsStatement([], { owner: false }).includes("When to use")) bad.push("a turn with no known tool has a when-to-use section");
+for (const [name, line] of Object.entries(TOOL_WHEN_TO_USE)) {
+  const text = toolsStatement([name]);
+  if ((text.match(new RegExp("^- " + name + ": ", "gm")) || []).length !== 1) bad.push(name + " does not get exactly one when-to-use line");
+  if (line.length > 200) bad.push(name + "'s when-to-use line is longer than 200 characters: keep the prompt short");
+}
 // A handler run: options as Pi gives them, with the prompt rendered from them as Pi renders it.
 const CONTEXT = "<addendum>\nIDENTITY keep this.\n<cwd>\nNOT-THE-CWD-SECTION rules that must stay.\nMORE-RULES stay too.\n</addendum>";
 const piPrompt = (o) => [o.customPrompt ?? PI_DEFAULT_PREAMBLE, ...(o.customPrompt ? [] : ["<tools>\n- read: Read a file\n\n" + PI_OTHER_TOOLS_LINE + "\n</tools>"]), CONTEXT, "<cwd>\n/srv/internal/path\n</cwd>", ...Object.entries(o.sections).map(([k, v]) => "<" + k + ">\n" + v + "\n</" + k + ">")].join("\n\n");
@@ -197,6 +211,8 @@ if (!r.system.includes("working inside MindStone-Agent")) bad.push("the turn doe
 '
 sent ADMIN-TURN-MARK "${OWNER_CHECKS}"'
 if (!r.tools.includes("read")) bad.push("control: the owner turn was not given the read tool: " + r.tools.join(","));
+if (!r.tools.includes("mindstone_memory_search") || !r.system.includes("mindstone_memory_search")) bad.push("the owner turn was not given, or not told about, the memory search tool (#120): " + r.tools.join(","));
+if (!r.system.includes("- mindstone_memory_search: search before") || !r.system.includes("- read: ") || r.system.includes("- delegate: ")) bad.push("the owner turn is not told when to use exactly its own tools (#342)");
 if (!r.system.includes("<cwd>")) bad.push("a turn with tools lost its working directory");
 ' || fail "what an owner's turn tells the model"
 
@@ -209,14 +225,18 @@ if (!r.tools.some((name) => name.startsWith("mindstone_memory"))) bad.push("cont
 ' || fail "what an owner's turn with the adapter tells the model"
 set_pi additionalExtensionPaths '[]'
 
-# An owner with no tools switched on is told so, as the owner.
+# An owner with no tools switched on is told so, as the owner. The memory tools (#120) and delegate are
+# off with routing.pi.noExtensions, so that is set here too.
 set_pi gatewayBuiltinTools '[]'
+set_pi noExtensions 'true'
 [[ "$(turn admin smoke-admin conv-tools-owner-none 'OWNER-NONE-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with no tools was not answered"; }
 sent OWNER-NONE-MARK '
 if (r.tools.length) bad.push("control: tools were sent: " + r.tools.join(","));
 if (!r.system.includes("You have no tools in this conversation") || !r.system.includes("This conversation is the owner")) bad.push("an owner with no tools is not told so as the owner");
 if (r.system.includes("they can ask an administrator")) bad.push("an owner with no tools is told to ask an administrator");
 ' || fail "what an owner's turn with no tools tells the model"
+
+set_pi noExtensions 'false'
 
 # Delegation (#177): with only the default agent there is no delegate tool (the turn above has none). With
 # a second agent configured, the owner's turn is offered delegate, and is told so in the same statement.
@@ -228,7 +248,9 @@ c.setdefault("agents", {})["helper"] = {"id": "helper", "defaultModel": "stub/m1
 p.write_text(json.dumps(c, indent=2) + "\n")'
 [[ "$(turn admin smoke-admin conv-tools-delegate 'DELEGATE-TURN-MARK what can you do?')" == "200" ]] || { cat "${TEMP_RUNTIME}/reply.json"; fail "an owner's turn with a second agent was not answered"; }
 sent DELEGATE-TURN-MARK "${OWNER_CHECKS}"'
-if (JSON.stringify(r.tools) !== JSON.stringify(["delegate"])) bad.push("with a second agent and no other tools, the owner should be offered only delegate: " + r.tools.join(","));
+if (JSON.stringify([...r.tools].sort()) !== JSON.stringify(["delegate", "memory_feedback", "memory_save", "mindstone_memory_read", "mindstone_memory_search", "skill_load", "todo", "web_fetch", "working_note_add"])) bad.push("with a second agent and no built-in tools, the owner should be offered delegate, the memory tools (#120), the save tools (#342 PR B), memory_feedback (#188, the same turns as the save tools), todo (#342 item 3), web_fetch (#342, on for owner turns by default) and skill_load (#342 item 5, with the default qa skill installed) only: " + r.tools.join(","));
+if (!r.system.includes("- skill_load: ")) bad.push("the delegate turn is not told when to use skill_load (#342 item 5)");
+if (!r.system.includes("- delegate: ") || !r.system.includes("re-check it before stating it as fact") || r.system.includes("- read: ")) bad.push("the delegate turn is not told when to use delegate, or is told about read it does not have (#342)");
 ' || fail "what an owner's turn with a second agent tells the model"
 
 echo "PASS: delegate is offered only when there is another agent to hand a task to; a turn with no tools is told so (a regular user is pointed to an administrator, an owner to the Console, with no setting names; neither brings up its tools unasked), in a prompt that describes no coding agent and no working directory, and is sent no tool definitions; a turn with tools is told exactly the tools it was sent, once, with the adapter loaded too, and no longer that it runs commands or may have other tools"

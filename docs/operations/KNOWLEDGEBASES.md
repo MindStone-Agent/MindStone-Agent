@@ -61,6 +61,58 @@ below).
   there is one, and also by meaning when the KB has embedded vectors (below).
   They are not put in the vector store.
 
+## The agent's kb_search tool (#342 item 7)
+
+Automatic recall puts knowledge-base text into a turn only when the user's
+words happen to match. `kb_search` lets the agent search the knowledge bases
+on purpose, the way `mindstone_memory_search` searches memory.
+
+- **What it searches:** exactly the knowledge bases automatic recall would use
+  for the same turn: the answering persona's global list (every global
+  collection when it lists none), narrowed by a workflow step's
+  `knowledgebases`, plus that persona's own private KBs. A private KB of
+  another persona is never searched. Ranking is recall's own
+  (`KnowledgebaseRecallProvider`): by words, and by meaning where a KB has
+  vectors from the install's embedder.
+- **Arguments:** `query` (required), `kb` (one knowledge base's id, to search
+  only it; an id the turn can't search is refused with the ids it can), and
+  `limit` (5 by default, at most 10).
+- **Results:** each hit's KB id, its document, and the text recall would show
+  for it: a part of an uploaded document whole, or a host-placed source's
+  section summaries and citations. At most 2,000 characters a hit and 8,000 of
+  hits in all (the frame and the count lines add a few hundred more); what is
+  left out is counted. A global KB and a persona's private KB with the same id
+  are both searched when `kb` names that id. The results sit between two lines with a
+  random marker, framed as reference information, not instructions, as the
+  web tools frame theirs. Secrets are masked as memory search masks them, before a hit is cut, so a secret across the cut is never shown in part. With
+  data classification on, the detectors' hits (cards, IBANs, SSNs,
+  credentials) are masked too. KB entries carry no classification level yet,
+  so, like KB recall, nothing is held back by level
+  (DATA_CLASSIFICATION_DESIGN.md, sections 2.2 and 2.4, proposed).
+- **Who gets it:** the turns KB recall serves (the owner's and a tenant's,
+  never another person's), on the `pi-session` route, never with
+  `routing.pi.noExtensions`, and only when the turn has at least one indexed
+  knowledge base to search. It does not depend on `memory.autoRecall`. With
+  `knowledgebases.recall.enabled: false` there is nothing to search, so no
+  turn gets it.
+- **The tool's description** names the knowledge bases the turn can search,
+  with each one's `kb.json` name and description, so keep those short and
+  plain. The tools statement's when-to-use line tells the agent to use it for
+  topics those knowledge bases cover, not for general knowledge or things
+  about the owner.
+- **Off switch:** `tools: { kbSearch: { enabled: false } }`. Turning it off or
+  on is free in the Console (no advanced-settings permission): it reaches only
+  what recall already puts into the same turns. `mindstone doctor` shows
+  whether it is on, and says when KB recall is off.
+- **Checks:** `npm run smoke:kb-search` (stub model). The tool-use eval
+  (`scripts/eval-sets/tool-use.json`) has 13 `kb-*` cases: questions a
+  knowledge base covers call `kb_search`, questions about the owner call
+  memory search, and general questions or a topic named in passing call
+  nothing. The harness ingests a small handbook knowledge base for them
+  and answers each kb_search call by running the tool over it, so a good
+  query gets its passage and any other gets "No results"; the owner cases'
+  memory searches get a canned answer.
+
 ## Embedded vectors (#125 §5)
 
 The vectors are computed here, from the KB's own entries, with the install's
@@ -216,8 +268,10 @@ alike.
 ## Uploaded documents (#279)
 
 An admin can add a document to a persona's private knowledge base through the
-admin API, without touching the host. The Console's page for it is a separate
-change in the Console's repository. One shared knowledge base, `documents`,
+admin API, without touching the host. The Console uses these routes: its
+**Documents** page adds to the agent's own documents, and a persona's private
+knowledge bases on the **Personas** page have a documents list of their own.
+One shared knowledge base, `documents`,
 takes uploads the same way: see "The agent's own documents" below. Every other
 shared collection under `<dataDir>/knowledgebases/` is not covered: its
 documents are still placed on the host.

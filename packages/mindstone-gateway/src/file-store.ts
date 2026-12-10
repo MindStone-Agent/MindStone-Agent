@@ -20,7 +20,11 @@ export const DEFAULT_FILE_TTL_HOURS = 24;
 export const MAX_STORE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_NAME_CHARS = 120;
 
-/** The types served, by extension. Anything else is served as application/octet-stream, under a .bin name. */
+/**
+ * The types served, by extension. Anything else is served as application/octet-stream, under a .bin name.
+ * Every download is an attachment with nosniff and a sandbox CSP (GET /admin/files/<id>), so a text type
+ * here (csv, txt, md, json) is saved, never rendered or run in the browser.
+ */
 export const SERVED_TYPES: Record<string, string> = {
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -32,6 +36,8 @@ export const SERVED_TYPES: Record<string, string> = {
   csv: "text/csv",
   txt: "text/plain",
   md: "text/markdown",
+  // A tool's generated data, such as a scenario file (#426).
+  json: "application/json",
   zip: "application/zip",
 };
 

@@ -274,8 +274,22 @@ def _fresh_metadata(prs, title: str, kept_slides: bool = False) -> None:
             prs.part.rels.pop(rid)
 
 
+def _all_layouts(prs):
+    """Every layout in the file, master by master in the file's order.
+
+    `prs.slide_layouts` holds only the first slide master's layouts; a template often keeps its
+    title and section layouts on one master and its content layouts on another.
+    """
+    return [layout for master in prs.slide_masters for layout in master.slide_layouts]
+
+
 def _layout(prs, brand: Brand, kind: str):
-    by_name = {layout.name: layout for layout in prs.slide_layouts}
+    # By name, the first slide master that has the name wins. Within one master the last layout of a
+    # name wins, as it always has for a file with one master.
+    by_name = {}
+    for master in prs.slide_masters:
+        for name, layout in {layout.name: layout for layout in master.slide_layouts}.items():
+            by_name.setdefault(name, layout)
     wanted = (brand.layouts or {}).get(kind)
     if wanted:
         # The brand names the layout: nothing else will do.
@@ -285,7 +299,7 @@ def _layout(prs, brand: Brand, kind: str):
     if PLAIN_LAYOUTS[kind] in by_name:
         return by_name[PLAIN_LAYOUTS[kind]]
     # A template with other names and no layout named for this kind: the first layout that has a title.
-    for layout in prs.slide_layouts:
+    for layout in _all_layouts(prs):
         if any(shape.placeholder_format.idx == 0 for shape in layout.placeholders):
             return layout
     return prs.slide_layouts[0]

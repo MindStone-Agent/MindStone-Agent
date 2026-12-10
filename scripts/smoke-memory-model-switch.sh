@@ -879,21 +879,22 @@ echo "a run stopped at the config change after ${third_run} chunks"
 chat "a switch question once the model is model-c" >/dev/null
 for _ in $(seq 1 20); do [[ "$(reembed_chunks 0 model-c)" -gt 0 ]] && break; sleep 0.5; done
 [[ "$(reembed_chunks 0 model-c)" -gt 0 ]] || { echo "after a stop, the next turn started no run for the new model" >&2; exit 1; }
-# Turning automatic recall off stops a run too.
+# Moving the vector store off the sqlite index stops a run too. Turning automatic recall off no longer
+# does: memory is indexed and embedded with recall off as well (#317).
 python3 - <<'PY'
 import json, os, pathlib
 p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
 c = json.loads(p.read_text())
-c["memory"]["autoRecall"] = False
+c["memory"]["vectorStore"] = "memory"
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 off_at=$(node -e 'console.log(Date.now())')
 sleep 3
 late_c="$(reembed_chunks $((off_at + 250)) model-c)"
-[[ "${late_c}" == 0 ]] || { echo "the run sent ${late_c} chunks after automatic recall was turned off" >&2; exit 1; }
+[[ "${late_c}" == 0 ]] || { echo "the run sent ${late_c} chunks after the vector store moved off the sqlite index" >&2; exit 1; }
 c_run="$(reembed_chunks 0 model-c)"
-(( c_run < 128 )) || { echo "control: the model-c run had already finished (${c_run} chunks) before recall was turned off" >&2; exit 1; }
-echo "a run stopped when recall was turned off after ${c_run} chunks"
+(( c_run < 128 )) || { echo "control: the model-c run had already finished (${c_run} chunks) before the vector store changed" >&2; exit 1; }
+echo "a run stopped when the vector store changed after ${c_run} chunks"
 # A registered endpoint whose key changes under the same model name stops a run too (#157 review
 # round 3): the run's embedder is the one resolved when it started, address and key included.
 STUB_PORT="${STUB_PORT}" python3 - <<'PY'
@@ -911,6 +912,7 @@ auth.write_text(json.dumps(a, indent=2) + "\n")
 p = pathlib.Path(os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]) / "mindstone" / "config.json"
 c = json.loads(p.read_text())
 c["memory"]["embeddingProvider"] = "enterprise-openai:model-e"
+c["memory"]["vectorStore"] = "sqlite-vec"
 c["memory"].pop("autoRecall", None)
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY

@@ -110,7 +110,10 @@ function sourceBoost(hit: MemoryHit): { boost: number; reason?: string } {
 }
 
 function recencyBoost(hit: MemoryHit, now = Date.now()): { boost: number; reason?: string } {
-  const timestamp = stringValue(hit.timestamp) ?? stringValue(hit.metadata?.last_applied) ?? stringValue(hit.metadata?.created);
+  // last_applied first (#188): a memory's last use is its freshness; a transcript chunk's own timestamp (when it was
+  // said) and a file's `created` are the fallback, as before for any memory never used.
+  const lastApplied = stringValue(hit.metadata?.last_applied);
+  const timestamp = (lastApplied && lastApplied !== "null" ? lastApplied : undefined) ?? stringValue(hit.timestamp) ?? stringValue(hit.metadata?.created);
   if (!timestamp || timestamp === "null") return { boost: 0, reason: undefined };
   const dateMs = Date.parse(timestamp);
   if (!Number.isFinite(dateMs)) return { boost: 0, reason: undefined };

@@ -96,24 +96,24 @@ printf '%s\n' "${ENT_SMOKE_TOKEN}" > "${SECRETS}/gateway-token"
 ln -s "${SECRETS}/gateway-token" "${SECRETS}/link.key"
 expect "$(post /admin/providers/enterprise/azure-openai '{"endpoint":"https://smoke-res.openai.azure.com","models":["gpt-4o"],"secret":"link.key"}')" 422 "a link to the gateway token"
 # Bedrock and Vertex shapes.
-secret aws.id 'AKIASMOKE6610'; secret aws.secret 'AWS-SECRET-6610'; secret bedrock.key 'BEDROCK-KEY-6610'
+secret aws-id.secret 'AKIASMOKE6610'; secret aws.secret 'AWS-SECRET-6610'; secret bedrock.key 'BEDROCK-KEY-6610'
 expect "$(post /admin/providers/enterprise/bedrock '{"region":"nowhere","models":["m"],"bearerTokenSecret":"bedrock.key"}')" 400 "a malformed region"
 expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"]}')" 400 "Bedrock without credentials"
-expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"accessKeyIdSecret":"aws.id"}')" 400 "Bedrock access keys (refused)"
-expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"accessKeyIdSecret":"aws.id","secretAccessKeySecret":"aws.secret","bearerTokenSecret":"bedrock.key"}')" 400 "Bedrock access keys with an API key (refused)"
-secret vertex.notjson 'not json'
-secret vertex.external '{"type":"external_account","credential_source":{"executable":{"command":"touch /tmp/x"}}}'
-secret vertex.sa '{"type":"service_account","project_id":"smoke-proj","private_key_id":"k","private_key":"-----BEGIN PRIVATE KEY-----\nVERTEX-PK-6610\n-----END PRIVATE KEY-----\n","client_email":"smoke@smoke-proj.iam.gserviceaccount.com"}'
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex.notjson","project":"smoke-proj","location":"us-central1"}')" 400 "a service account key that isn't JSON"
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex.external","project":"smoke-proj","location":"us-central1"}')" 400 "an external_account credential"
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex.sa"}')" 400 "a service account without project and location"
-secret vertex.othertoken '{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----\n","client_email":"a@b.iam.gserviceaccount.com","token_uri":"http://127.0.0.1:9/token"}'
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex.othertoken","project":"smoke-proj","location":"us-central1"}')" 400 "a service account key with another token address"
+expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"accessKeyIdSecret":"aws-id.secret"}')" 400 "Bedrock access keys (refused)"
+expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"accessKeyIdSecret":"aws-id.secret","secretAccessKeySecret":"aws.secret","bearerTokenSecret":"bedrock.key"}')" 400 "Bedrock access keys with an API key (refused)"
+secret vertex-notjson.secret 'not json'
+secret vertex-external.secret '{"type":"external_account","credential_source":{"executable":{"command":"touch /tmp/x"}}}'
+secret vertex-sa.secret '{"type":"service_account","project_id":"smoke-proj","private_key_id":"k","private_key":"-----BEGIN PRIVATE KEY-----\nVERTEX-PK-6610\n-----END PRIVATE KEY-----\n","client_email":"smoke@smoke-proj.iam.gserviceaccount.com"}'
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex-notjson.secret","project":"smoke-proj","location":"us-central1"}')" 400 "a service account key that isn't JSON"
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex-external.secret","project":"smoke-proj","location":"us-central1"}')" 400 "an external_account credential"
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex-sa.secret"}')" 400 "a service account without project and location"
+secret vertex-othertoken.secret '{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----\n","client_email":"a@b.iam.gserviceaccount.com","token_uri":"http://127.0.0.1:9/token"}'
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex-othertoken.secret","project":"smoke-proj","location":"us-central1"}')" 400 "a service account key with another token address"
 # Pi reads these Vertex keys as "no key" and signs in with the host's own Google login.
-secret vertex.placeholder '  <anything>  '
-secret vertex.named 'gcp-vertex-credentials'
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"secret":"vertex.placeholder","project":"smoke-proj","location":"us-central1"}')" 400 "a placeholder-looking Vertex key"
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"secret":"vertex.named"}')" 400 "Pi's own Vertex placeholder as a key"
+secret vertex-placeholder.secret '  <anything>  '
+secret vertex-named.secret 'gcp-vertex-credentials'
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"secret":"vertex-placeholder.secret","project":"smoke-proj","location":"us-central1"}')" 400 "a placeholder-looking Vertex key"
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"secret":"vertex-named.secret"}')" 400 "Pi's own Vertex placeholder as a key"
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"https://llm.example.com/v1","secret":"az.key","models":["m"],"headers":{"Authorization":"x"}}')" 400 "overriding the Authorization header"
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"https://llm.example.com/v1","secret":"az.key","models":["m"],"headers":{"X-A":"a\r\nX-B: b"}}')" 400 "a header value with a line break"
 # Auth options that aren't available yet are listed, marked planned, and refused (#140).
@@ -147,14 +147,14 @@ expect "$(post /admin/providers/enterprise/bedrock '{"region":"eu-west-2","model
 [[ "$(mode_of "${AUTH_JSON}")" == "600" ]] || { echo "auth.json must be 0600 before a key goes in, even if the host left it looser" >&2; exit 1; }
 [[ "$(jsonv "${AUTH_JSON}" 'j["enterprise-bedrock"].key+" "+JSON.stringify(j["enterprise-bedrock"].env)')" == 'BEDROCK-KEY-6610 {"AWS_REGION":"eu-west-2"}' ]] || { echo "Bedrock's API key is its stored key, with only the region as a setting: $(cat "${AUTH_JSON}")" >&2; exit 1; }
 # Pi 0.87 sends a Bedrock provider's stored key as its bearer token, so access keys can't be used.
-expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"accessKeyIdSecret":"aws.id","secretAccessKeySecret":"aws.secret"}')" 400 "Bedrock access keys"
+expect "$(post /admin/providers/enterprise/bedrock '{"region":"us-east-1","models":["m"],"accessKeyIdSecret":"aws-id.secret","secretAccessKeySecret":"aws.secret"}')" 400 "Bedrock access keys"
 grep -q "access keys aren't supported" "${BODY}" || { echo "the refusal should say access keys aren't supported: $(cat "${BODY}")" >&2; exit 1; }
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex.sa","project":"smoke-proj","location":"us-central1"}')" 200 "registering Vertex with a service account"
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex-sa.secret","project":"smoke-proj","location":"us-central1"}')" 200 "registering Vertex with a service account"
 SA_COPY="${PI_CODING_AGENT_DIR}/enterprise-vertex-service-account.json"
 [[ "$(jsonv "${AUTH_JSON}" 'j["enterprise-vertex"].env.GOOGLE_APPLICATION_CREDENTIALS')" == "$(node -e 'console.log(require("path").resolve(process.argv[1]))' "${SA_COPY}")" ]] || { echo "Vertex should read the gateway's own copy of the key, never a secret: $(cat "${AUTH_JSON}")" >&2; exit 1; }
 [[ "$(mode_of "${SA_COPY}")" == "600" && "$(jsonv "${SA_COPY}" 'j.type+" "+j.token_uri+" "+Object.keys(j).sort().join(",")')" == "service_account https://oauth2.googleapis.com/token client_email,private_key,private_key_id,project_id,token_uri,type" ]] || { echo "the key copy should be a plain service account, 0600: $(cat "${SA_COPY}")" >&2; exit 1; }
 # Replacing the secret afterwards changes nothing Google's client reads (#126 review).
-secret vertex.sa '{"type":"external_account","credential_source":{"file":"secrets/gateway-token"},"token_url":"http://127.0.0.1:9/token"}'
+secret vertex-sa.secret '{"type":"external_account","credential_source":{"file":"secrets/gateway-token"},"token_url":"http://127.0.0.1:9/token"}'
 grep -q 'external_account' "${SA_COPY}" && { echo "a replaced secret reached the key file Google reads" >&2; exit 1; }
 [[ "$(jsonv "${AUTH_JSON}" 'j["enterprise-vertex"].key')" == "<gcp-service-account>" ]] || { echo "Vertex service account mode needs the placeholder key" >&2; exit 1; }
 [[ "$(jsonv "${MODELS_JSON}" 'j.providers["enterprise-vertex"].apiKey')" != \<* ]] || { echo "models.json must never hold a placeholder that falls back to the host's Google login" >&2; exit 1; }
@@ -163,8 +163,8 @@ grep -q 'VERTEX-PK-6610' "${AUTH_JSON}" "${MODELS_JSON}" && { echo "the service 
 secret vertex.key 'VERTEX-API-KEY-6610'
 expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"secret":"vertex.key","project":"smoke-proj","location":"us-central1"}')" 200 "registering Vertex with an API key"
 [[ "$(jsonv "${AUTH_JSON}" 'JSON.stringify(j["enterprise-vertex"].env ?? null)')" == "null" && ! -e "${SA_COPY}" ]] || { echo "API key mode should leave no settings or key file: $(cat "${AUTH_JSON}")" >&2; exit 1; }
-secret vertex.sa '{"type":"service_account","project_id":"smoke-proj","private_key_id":"k","private_key":"-----BEGIN PRIVATE KEY-----\nVERTEX-PK-6610\n-----END PRIVATE KEY-----\n","client_email":"smoke@smoke-proj.iam.gserviceaccount.com"}'
-expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex.sa","project":"smoke-proj","location":"us-central1"}')" 200 "registering Vertex with a service account again"
+secret vertex-sa.secret '{"type":"service_account","project_id":"smoke-proj","private_key_id":"k","private_key":"-----BEGIN PRIVATE KEY-----\nVERTEX-PK-6610\n-----END PRIVATE KEY-----\n","client_email":"smoke@smoke-proj.iam.gserviceaccount.com"}'
+expect "$(post /admin/providers/enterprise/vertex '{"models":["gemini-2.5-flash"],"serviceAccountSecret":"vertex-sa.secret","project":"smoke-proj","location":"us-central1"}')" 200 "registering Vertex with a service account again"
 expect "$(del /admin/providers/enterprise-vertex)" 200 "removing Vertex"
 [[ ! -e "${SA_COPY}" ]] || { echo "removing Vertex should remove its key file" >&2; exit 1; }
 secret sub.key 'SUB-KEY-6610'
@@ -179,7 +179,7 @@ expect "$(get /admin/models)" 200 "listing models"
 [[ "$(jsonv "${BODY}" 'j.registered.filter(p=>p.kind).map(p=>p.auth).join(",")')" == "stored credentials,stored credentials,stored credentials" ]] || { echo "enterprise providers should be listed with a safe auth summary: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '6610' "${BODY}" && { echo "GET /admin/models showed key material" >&2; exit 1; }
 grep -q '6610' "${AUDIT}" && { echo "key material reached the audit log" >&2; exit 1; }
-grep -q '"action":"provider_registered".*"kind":"vertex".*"keySources":\["secret:vertex.sa"\]' "${AUDIT}" || { echo "the registration was not audited" >&2; exit 1; }
+grep -q '"action":"provider_registered".*"kind":"vertex".*"keySources":\["secret:vertex-sa.secret"\]' "${AUDIT}" || { echo "the registration was not audited" >&2; exit 1; }
 grep -q 'VERTEX-API-KEY-6610' "${AUDIT}" && { echo "a key reached the audit log" >&2; exit 1; }
 # Removing a provider removes its credentials.
 expect "$(del /admin/providers/enterprise-openai)" 200 "removing the enterprise gateway"
@@ -209,7 +209,7 @@ STUB_PORT="${STUB_PORT}" OTHER_PORT="${OTHER_PORT}" STUB_LOG="${STUB_LOG}" node 
 const sse = (res, events) => { res.writeHead(200, { "content-type": "text/event-stream" }); for (const e of events) res.write(`data: ${JSON.stringify(e)}\n\n`); res.end("data: [DONE]\n\n"); };
 require("http").createServer((req, res) => {
   let body = ""; req.on("data", (d) => (body += d)).on("end", () => {
-    require("fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ url: req.url, auth: req.headers.authorization ?? null, apiKey: req.headers["api-key"] ?? null, sub: req.headers["ocp-apim-subscription-key"] ?? null }) + "\n");
+    require("fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ url: req.url, auth: req.headers.authorization ?? null, apiKey: req.headers["api-key"] ?? null, sub: req.headers["ocp-apim-subscription-key"] ?? null, max: (() => { try { const b = JSON.parse(body); return b.max_completion_tokens ?? b.max_tokens ?? null; } catch { return null; } })() }) + "\n");
     const key = req.headers["api-key"] ?? req.headers.authorization ?? "";
     // Another origin: a chat or Test that follows it would carry the headers there.
     if (req.url.startsWith("/hop/")) { res.writeHead(307, { location: `http://127.0.0.1:${process.env.OTHER_PORT}${req.url.slice(4)}` }); res.end(); return; }
@@ -219,6 +219,16 @@ require("http").createServer((req, res) => {
       const input = JSON.parse(body).input;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ object: "list", data: input.map((_, index) => ({ object: "embedding", index, embedding: [0.1, 0.2, 0.3] })) }));
+      return;
+    }
+    // A model that finishes with no text (#303): empty, blank, reasoning only, or cut off at its token limit.
+    const silent = /^\/(empty|blank|think|cut|longthink|tools)\/v1\/chat\/completions$/.exec(req.url);
+    if (silent) {
+      const delta = { empty: { content: "" }, blank: { content: "  \n " }, think: { reasoning_content: "thinking it over" }, cut: { content: "" }, longthink: { reasoning_content: "still thinking" }, tools: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] } }[silent[1]];
+      sse(res, [
+        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] },
+        { id: "c2", object: "chat.completion.chunk", created: 1, model: "corp-large", choices: [{ index: 0, delta: {}, finish_reason: silent[1] === "cut" || silent[1] === "longthink" ? "length" : silent[1] === "tools" ? "tool_calls" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } },
+      ]);
       return;
     }
     if (req.url === "/v1/models") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: [{ id: "corp-large" }] })); return; }
@@ -291,6 +301,16 @@ grep -q '"url":"/v1/models","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB
 expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing the gateway"
 [[ "$(jsonv "${BODY}" 'j.ok+" "+j.reply')" == "true ready" ]] || { echo "the gateway test: $(cat "${BODY}")" >&2; exit 1; }
 grep -q '"url":"/v1/chat/completions","auth":"Bearer AZ-KEY-6610","apiKey":null,"sub":"SUB-KEY-6610"' "${STUB_LOG}" || { echo "the chat should send the key and headers" >&2; exit 1; }
+# The Test gives a reasoning model room to answer: 1,024 tokens, not 64 (#303 review).
+grep -q '"url":"/v1/chat/completions",.*"max":1024' "${STUB_LOG}" || { echo "the Test should allow 1024 tokens: $(grep '/v1/chat/completions' "${STUB_LOG}")" >&2; exit 1; }
+# A model that answers with no text fails the Test, in the words a chat uses (#303, #260).
+for silent in empty:"the model returned no text" blank:"the model returned no text" think:"the model returned no text" cut:"the model returned no text (stop reason: length)" longthink:"the model was still reasoning when the test's 1,024-token limit was reached, so it wrote no answer; it may answer in chat, where the limit is the model's own" tools:"the model called a tool instead of answering"; do
+  path="${silent%%:*}" want="${silent#*:}"
+  expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${STUB}"'/'"${path}"'/v1","secret":"az.key","models":["corp-large"]}')" 200 "registering a gateway whose model returns no text (${path})"
+  expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing a model that returns no text (${path})"
+  grep -q "\"/${path}/v1/chat/completions\"" "${STUB_LOG}" || { echo "the ${path} test never reached the stub: $(cat "${STUB_LOG}")" >&2; exit 1; }
+  [[ "$(jsonv "${BODY}" 'j.ok+"|"+j.error+"|"+j.model+"|"+("reply" in j)')" == "false|${want}|enterprise-openai/corp-large|false" ]] || { echo "a model that returns no text (${path}) must fail the Test with \"${want}\": $(cat "${BODY}")" >&2; exit 1; }
+done
 # A chat or Test never follows a redirect to another origin with the key or headers (#126 review).
 expect "$(post /admin/providers/enterprise/enterprise-openai '{"baseUrl":"'"${STUB}"'/hop/v1","secret":"az.key","models":["corp-large"],"headers":{"Ocp-Apim-Subscription-Key":{"secret":"sub.key"}}}')" 200 "registering a gateway that redirects its chats"
 expect "$(post /admin/providers/enterprise-openai/test '{}')" 200 "testing a gateway that redirects"

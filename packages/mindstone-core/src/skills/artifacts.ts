@@ -4,7 +4,12 @@ import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { INTEGRATION_BUILDER_SKILL, formatIntegrationBuilderSkillMarkdown } from "./integration-builder.js";
 import { QA_SKILL, QA_SKILL_VERSION, formatQaSkillMarkdown } from "./qa.js";
+import { BUSINESS_DEVELOPMENT_SKILLS, BUSINESS_DEVELOPMENT_SKILL_VERSION } from "./business-development.js";
+import { PERSONAL_ASSISTANT_SKILLS, PERSONAL_ASSISTANT_SKILL_VERSION } from "./personal-assistant.js";
+import { SECURITY_ASSESSMENT_SKILLS, SECURITY_ASSESSMENT_SKILLS_VERSION, securityAssessmentSkillMarkdown } from "./security-assessment.js";
+import { GRC_COMPLIANCE_SKILLS, GRC_COMPLIANCE_SKILLS_VERSION, grcComplianceSkillMarkdown } from "./grc-compliance.js";
 import type { MindStoneSkillDefinition } from "./types.js";
+import { forgetDisabledMindStoneSkill, readDisabledMindStoneSkills } from "./disabled.js";
 
 /**
  * On-disk skill artifact layout (issue #13), mirroring the persona package pattern:
@@ -45,7 +50,8 @@ export type MindStoneSkillSummary = {
 
 export type MindStoneSkillRefStatus = {
   id: string;
-  status: MindStoneSkillSource | "missing";
+  /** `disabled`: installed, but switched off by an admin (#287), so it is not loaded. */
+  status: MindStoneSkillSource | "missing" | "disabled";
 };
 
 export function skillsDirFromConfig(config: MindStoneConfig | undefined, paths?: MindStoneRuntimePaths): string {
@@ -69,6 +75,28 @@ export function builtinMindStoneSkills(): MindStoneSkill[] {
       source: "builtin",
       skillMarkdown: formatQaSkillMarkdown(),
     },
+    // The built-in personas' skills (Business Development Specialist, Personal Assistant, Security Assessment Analyst,
+    // GRC / Compliance Analyst): installed with their persona when the gateway adds it (persona/defaults.ts).
+    ...BUSINESS_DEVELOPMENT_SKILLS.map(({ definition, markdown }) => ({
+      artifact: { ...definition, version: BUSINESS_DEVELOPMENT_SKILL_VERSION, origin: "builtin" as const },
+      source: "builtin" as const,
+      skillMarkdown: markdown,
+    })),
+    ...PERSONAL_ASSISTANT_SKILLS.map(({ definition, markdown }) => ({
+      artifact: { ...definition, version: PERSONAL_ASSISTANT_SKILL_VERSION, origin: "builtin" as const },
+      source: "builtin" as const,
+      skillMarkdown: markdown,
+    })),
+    ...SECURITY_ASSESSMENT_SKILLS.map((skill): MindStoneSkill => ({
+      artifact: { ...skill, version: SECURITY_ASSESSMENT_SKILLS_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: securityAssessmentSkillMarkdown(skill.id),
+    })),
+    ...GRC_COMPLIANCE_SKILLS.map((skill): MindStoneSkill => ({
+      artifact: { ...skill, version: GRC_COMPLIANCE_SKILLS_VERSION, origin: "builtin" },
+      source: "builtin",
+      skillMarkdown: grcComplianceSkillMarkdown(skill.id),
+    })),
   ];
 }
 
@@ -285,10 +313,39 @@ export function skillOutlineMarkdown(artifact: MindStoneSkillArtifact): string {
   ].join("\n");
 }
 
+/** The next patch version of `x.y.z` (a pre-release or build suffix is dropped); anything else is kept as it is. */
+function nextPatchVersion(version: string): string {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+  return match ? `${match[1]}.${match[2]}.${Number(match[3]) + 1}` : version;
+}
+
+/**
+ * A from-scratch draft written over a skill of the same id is a new version of
+ * it (#287: the Console's Edit sends every field from scratch). It keeps the
+ * skill's `origin` and `createdAt`; over an installed skill its version is the
+ * installed one's next patch version, over a draft (and no installed skill)
+ * the draft's own version. A draft from a built-in, and a new id, are as
+ * composed.
+ */
+function keepSkillLineage(skillsDir: string, artifact: MindStoneSkillArtifact): MindStoneSkillArtifact {
+  const installed = loadMindStoneSkillArtifact(skillsDir, artifact.id, "installed");
+  const previous = installed.ok ? installed : loadMindStoneSkillArtifact(skillDraftsDir(skillsDir), artifact.id, "draft");
+  if (!previous.ok) return artifact;
+  const before = previous.skill.artifact;
+  const version = before.version ? (installed.ok ? nextPatchVersion(before.version) : before.version) : artifact.version;
+  return {
+    ...artifact,
+    ...(version ? { version } : {}),
+    ...(before.origin ? { origin: before.origin } : {}),
+    ...(before.createdAt ? { createdAt: before.createdAt } : {}),
+  };
+}
+
 export function buildMindStoneSkillDraft(input: BuildSkillDraftInput): BuildSkillDraftResult {
   const composed = composeMindStoneSkillDraft(input);
   if (!composed.ok) return composed;
-  const { artifact, skillMarkdown } = composed;
+  const { skillMarkdown } = composed;
+  const artifact = input.fromBuiltin ? composed.artifact : keepSkillLineage(input.skillsDir, composed.artifact);
   const draftDir = join(skillDraftsDir(input.skillsDir), artifact.id);
   if (existsSync(join(draftDir, "skill.json")) && !input.force) {
     return { ok: false, error: `Draft already exists at ${draftDir} (use --force to overwrite)` };
@@ -329,6 +386,11 @@ export function writeInstalledMindStoneSkill(skillsDir: string, artifact: MindSt
   const idError = validateSkillId(artifact.id);
   if (idError) throw new Error(idError);
   const installedDir = join(skillsDir, artifact.id);
+  // A fresh install starts enabled: an old entry for an id that was removed
+  // without an uninstall (by hand, or by a pack) doesn't disable it (#287).
+  // Replacing an installed skill keeps whatever it was: a new version of a
+  // disabled skill stays disabled until an admin enables it.
+  if (!existsSync(join(installedDir, "skill.json"))) forgetDisabledMindStoneSkill(skillsDir, artifact.id);
   mkdirSync(installedDir, { recursive: true });
   // Both files are written in full first, then renamed into place, SKILL.md
   // before skill.json: a failure part-way never pairs a new skill.json with
@@ -378,18 +440,22 @@ export function uninstallMindStoneSkill(skillsDir: string, skillId: string): Uni
     throw error;
   }
   rmSync(dir, { recursive: true, force: true });
+  // Uninstalled is not disabled: the list forgets it (#287).
+  forgetDisabledMindStoneSkill(skillsDir, skillId);
   return { ok: true, skillId };
 }
 
 /** Resolve persona/workflow skills[] references against the discoverable skill surfaces. */
 export function resolveSkillRefs(ids: string[], skillsDir: string): MindStoneSkillRefStatus[] {
   const summaries = discoverMindStoneSkills(skillsDir);
+  const disabled = readDisabledMindStoneSkills(skillsDir);
   return ids.map((id) => {
     const matches = summaries.filter((summary) => summary.id === id && !summary.error);
     const installed = matches.find((summary) => summary.source === "installed");
     const builtin = matches.find((summary) => summary.source === "builtin");
     const draft = matches.find((summary) => summary.source === "draft");
     const resolved = installed ?? builtin ?? draft;
+    if (installed && (!disabled.ok || disabled.ids.has(id))) return { id, status: "disabled" };
     return { id, status: resolved ? resolved.source : "missing" };
   });
 }

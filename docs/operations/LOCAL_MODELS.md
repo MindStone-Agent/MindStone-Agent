@@ -18,6 +18,14 @@ mode 0600) and routes through the normal `pi-session` path — there is no separ
 `models.json` or an entry in the isolated `auth.json`; keyless local servers get a
 placeholder key (for example `ollama`), which local servers ignore.
 
+### Provider key and header values
+
+The gateway refuses certain provider key and header values in `models.json` and `auth.json` as key
+sources, unless the host operator starts it with `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1` (see
+[ISOLATION.md](ISOLATION.md#provider-key-sources-mindstone_allow_provider_key_sources)). A provider with a
+refused value is not usable: turns and provider Tests on it fail with an error naming the provider and
+the field, and the doctor lists it.
+
 ## Local model setup (Ollama / LM Studio / OpenAI-compatible)
 
 During onboarding choose **"Use a local model (Ollama / LM Studio / OpenAI-compatible)"**,
@@ -40,6 +48,8 @@ The wizard:
 If the endpoint is down, you can still register it with a manually entered model id —
 it just needs to be running by chat time.
 
+**Saving what the owner says (#342 PR B).** How well the agent saves depends on the configured chat model. On the 47-case agent-saves set (2026-12-06), `memory_save` scored precision and recall 1.00 on `glm-5.3:cloud`, `deepseek-v4.1-flash:1017-cloud` and `qwen4:35b-a3b`. On the earlier 44-case set, deepseek-v4.1-flash scored 95.5% and gemma4:26b 75% (it missed some saves outright), so weaker local models may miss saves. Check yours with `npm run eval:tool-use -- --base-url <url> --model <model> --set scripts/eval-sets/agent-saves.json`.
+
 ## Ollama Cloud setup
 
 During onboarding choose **"Use Ollama Cloud"**, or the **"Ollama Cloud"** entry in the
@@ -54,6 +64,33 @@ The wizard:
    chat calls require one);
 3. registers the provider and sets the selected cloud model as routing default.
 
+### In the Console (the Docker stack, or a native gateway with the Console)
+
+The Console's setup offers the same provider as
+**Ollama Cloud**. Choose **Paste an API key** (the gateway stores it as a secret and never
+shows it again) or name an environment variable on the gateway host that holds it (the
+name must end in `_API_KEY`). The gateway lists the models from
+`https://ollama.com/v1/models` and registers them under the names that list uses, which
+have no `:cloud` suffix: for example `glm-5.3`, not `glm-5.3:cloud` (see the note on model
+ids below). Models registered this way are not recorded as reading images; to have images
+read, choose a vision model on the Console's **Models** page.
+
+The other way is through a local Ollama that is signed in to ollama.com
+(`ollama signin`, then `ollama pull glm-5.3:cloud`): choose **Ollama (local)**, and the
+gateway lists the models that Ollama lists. The signing in and the `:cloud` names are
+Ollama's own; this way has not been tested with MindStone. In the Docker stack the gateway
+reaches the host's Ollama at `http://host.docker.internal:11434/v1` (README, path A4).
+
+Ollama Cloud models need an Ollama account and key; some models need a paid plan (check ollama.com).
+
+Ollama Cloud is not one of the memory step's embedding choices, so setup still needs an
+embedding source for memory: Ollama (local), OpenAI, an OpenAI-compatible endpoint, or a
+registered enterprise endpoint.
+
+Plans limit how many requests run at once (one on the free plan as of September 2026, see
+`OLLAMA_CLOUD_QWEN3.5.md` at the repository root). Delegation can run several children at
+once, so on such a plan a child can wait behind the others, time out or be refused (`docs/operations/DELEGATION.md`).
+
 ### Live validation status (honest claim)
 
 `https://ollama.com/v1/models` was verified live on 2026-07-01 (model listing responds).
@@ -64,7 +101,7 @@ ollama.com key. A second live validation on **2026-09-09** (macOS, Node 24) ran
 at the repository root. Every expectation this section previously predicted held, including the
 `doctor` auth summary.
 
-**Environment:** Radxa Cubie A7Z, aarch64, Debian 11 (bullseye), Node 24.19.0, 961 MB RAM.
+**Environment:** an aarch64 single-board computer (961 MB RAM), Debian 11 (bullseye), Node 24.19.0.
 **Model:** `ollama-cloud/deepseek-v4-pro:cloud`, `routing.mode = "pi-session"`.
 
 What was exercised:
@@ -87,6 +124,7 @@ What this does **not** yet cover, so the claim stays bounded:
 - **the interactive wizard path.** The provider entry and routing config were written
   directly, matching the shape `finishCustomProviderRegistration` produces.
   `mindstone config --section routing` was not driven end to end against a live key.
+  This document does not record a live run of the Console's Ollama Cloud setup either.
 - **compaction summary quality.** The #8 probe compacted a 4-entry session, so it proves
   the mechanism runs and returns a real summary, not that summaries are good on a long
   conversation.
@@ -117,6 +155,10 @@ Expected: a real model answer, an assistant entry in the canonical transcript
   `env: OLLAMA_API_KEY`, or `none`). Key material is never printed.
 - A malformed `models.json` is reported as a warning and is never overwritten by setup
   flows.
+- A provider key or header value the gateway refuses (see above) is a failed doctor check
+  (`provider.keySource.<provider>`) naming the provider, the field and the file, never the value.
+  The Console's doctor flags every one; `mindstone doctor` flags those it can check from the terminal.
+  With `MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1` the doctor shows a warning that the flag is on instead.
 
 ## Smoke coverage
 
@@ -125,4 +167,52 @@ npm run smoke:config-pi-models     # models.json merge/permissions/sanitization 
 npm run smoke:onboard-model-setup  # onboarding lanes incl. local lane against a live stub endpoint
 npm run smoke:local-route          # fresh runtime -> wizard-equivalent registration -> real chat turn
                                    # through pi-session against a local OpenAI-compatible endpoint
+npm run smoke:provider-key-sources # refused key and header values, the flag, the doctor lines
 ```
+
+## Decision models (tev1, nimble)
+
+Learning from conversations and the working note (#317) need a **decision model**: a model that answers
+typed questions with probabilities over Ollama's `POST /v1/systemone`. A chat model can't sit in this slot
+(it is refused), and neither can a cloud or remote model. The writer that words a memory stays your chat
+model.
+
+- **Source:** Ollama's public library (registry.ollama.ai/library). Pull them on the Ollama host, before
+  going offline if the host runs offline:
+
+  ```bash
+  ollama pull tev1:latest
+  ollama pull nimble:latest
+  ```
+
+- **Ollama version:** 0.35.0 or later serves `/v1/systemone`. An older server is refused with that fix.
+- **Sizes for planning:** tev1 about 4.6 GB, nimble about 9.5 GB. tev1 is the suggested default.
+- **License and where they run:** both are Apache-2.0 per their model files, and run locally only.
+- **Check the ID:** `:latest` can move upstream, so after pulling, confirm the ID with `ollama list`. The IDs
+  verified with another deployment are tev1:latest `7954dce22bc6` and nimble:latest `6aa3fde96874`. Those
+  are the ones verified, not required.
+
+Then set it, named under your Ollama provider (the setup registers that provider as `ollama`):
+
+```bash
+mindstone config --section memory   # offers ollama/tev1:latest first, the default when Ollama lists it
+```
+
+or set `routing.backgroundDecisionModel` to `ollama/tev1:latest` (or `ollama/nimble:latest`). A decision model
+alone turns nothing on: the background decisions (implicit learning and the working note's updates) run only
+once `memory.implicitLearning.enabled` is also true. That is opt-in and unmeasured until it passes the labelled
+probe set, and turning it on through the admin API needs the advanced-settings permission (the memory section
+asks for it after you choose a model). Nothing turns either on by itself. `mindstone doctor` names the
+decision model, says whether it answers on `/v1/systemone`, and reports it as "not calibrated" (no
+calibration ships yet); with none set it suggests a tev1 tag your Ollama lists. How the decisions are asked
+is in `docs/refactor/MEMORY_STRATEGY.md`, "Decision models".
+
+**The recall check** (`memory.recallCheck.enabled`, opt-in and off) also uses the decision model: it asks of each
+auto-recalled memory whether it could help the reply, and leaves out the ones the model is sure it couldn't. Measured
+on the labelled probe set (47 cases, 88 relevant memories) at 2c52655: no model and wording reached zero relevant
+memories wrongly dropped. tev1 can't be both safe and useful at filtering (the wording that drops near misses also
+drops relevant memories). nimble with the default `useful` framing is the best measured, 1 of 88 wrongly dropped (about
+1.1%) with the near-miss bars met. If you turn the check on, use nimble (`routing.backgroundDecisionModel` set to
+`ollama/nimble:latest`). Before trusting another model or tag, run `node scripts/probe-decision.mjs --base <ollama>
+--model <tag> --definition recall-relevance --set scripts/probe-sets/recall-relevance.json --framing all`: that run is
+the acceptance check. The table and the reasoning: `docs/refactor/MEMORY_STRATEGY.md`, "Recall check".

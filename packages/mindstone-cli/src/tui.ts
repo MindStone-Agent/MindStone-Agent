@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
+  classificationPiResourceOverrides,
+  classificationPolicyFor,
   loadMindStoneConfig,
   resolveConfigPath,
   resolveConfiguredSessionKey,
@@ -7,6 +9,7 @@ import {
   readTranscriptEntries,
   resolveMindStoneChatModel,
   runMindStoneChatTurn,
+  TERMINAL_APPROVALS_NOTE,
   runtimePathsFromEnv,
   type AgentRunner,
   type AgentRunStreamEvent,
@@ -450,6 +453,8 @@ function resolveTuiProvider(config: ReturnType<typeof loadMindStoneConfig>["conf
       noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
       noThemes: config?.routing?.pi?.noThemes,
       noContextFiles: config?.routing?.pi?.noContextFiles,
+      // Data classification on (#324 PR 3): no discovered extensions or context files.
+      ...classificationPiResourceOverrides(classificationPolicyFor(config)),
       builtinTools: config?.routing?.pi?.builtinTools,
       trustProjectResources: config?.routing?.pi?.trustProjectResources,
     });
@@ -485,6 +490,8 @@ function resolveTuiRunner(config: ReturnType<typeof loadMindStoneConfig>["config
     noPromptTemplates: config?.routing?.pi?.noPromptTemplates,
     noThemes: config?.routing?.pi?.noThemes,
     noContextFiles: config?.routing?.pi?.noContextFiles,
+    // Data classification on (#324 PR 3): no discovered extensions or context files.
+    ...classificationPiResourceOverrides(classificationPolicyFor(config)),
     builtinTools: config?.routing?.pi?.builtinTools,
     trustProjectResources: config?.routing?.pi?.trustProjectResources,
   });
@@ -523,6 +530,8 @@ async function sendTuiTurn(params: {
     },
     metadata,
     onRunnerStreamEvent: params.onRunnerStreamEvent,
+    // The owner's terminal: a recorded proposal ends the reply with where to decide it (#298).
+    approvalsNote: TERMINAL_APPROVALS_NOTE,
   });
 }
 

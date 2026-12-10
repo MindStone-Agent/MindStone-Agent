@@ -9,7 +9,8 @@ Slack, Discord, email, …) implements, plus the **loopback** reference connecto
 | Ticket requirement | Framework surface |
 |---|---|
 | Setup wizard | `setup: ConnectorSetupAdapter` (configure/disable; collects REFS + policy, never raw secrets) |
-| Credential storage | `tokenEnv` / `tokenFile` REFS in `config.channels.<id>`; `resolveConnectorCredential` (env wins, file fallback, 0600 warning); `maskCredential` for display — raw secrets never enter config or status |
+| Credential storage | `tokenEnv` / `tokenFile` REFS in `config.channels.<id>`; `resolveConnectorCredential` (env wins, file fallback, 0600 warning); `maskCredential` for display — raw secrets never enter config or status. Every `…Env` and `…File` setting is set on the gateway host: the admin API refuses a new value (`422`), except the token file the Console stores for a connector (`secrets/telegram-bot.token`, `secrets/slack-bot.token`, `secrets/slack-app.token`, `secrets/discord-bot.token`). The Console's admin proxy refuses the same settings, from the same list (`connectors/endpoints.ts` `CONNECTOR_HOST_ONLY_KEYS`). A connector doesn't start when one of them names one of the gateway's own credentials, or (outside email and calendar, which may share one Google credential) another connector's token. |
+| API and token addresses | A connector's API and token addresses (`apiBaseUrl`, `baseUrl`, `tokenUrl`, `openIdMetadataUrl`) and its `…Env` and `…File` settings are set on the gateway host (`CONNECTOR_HOST_ONLY_KEYS` in `connectors/endpoints.ts`), as is the loopback connector's `spoolDir`. The Microsoft Teams card's **Service URLs** list (`allowedServiceUrls`) isn't one of them: the card still saves it. `apiBaseUrl` (and `tokenUrl` for email and calendar) may only be the service's own: `https://api.telegram.org`, `https://slack.com/api`, `https://discord.com/api/v10`, `https://gmail.googleapis.com`, `https://www.googleapis.com`, `https://oauth2.googleapis.com/token`. A local stub stands in only when the gateway's environment sets `MINDSTONE_CONNECTOR_ALLOW_STUB=1` (the smokes do). These, Synapse's `baseUrl` and the loopback connector's `spoolDir` are set on the gateway host: the admin API refuses any new value (`422`). Microsoft Teams' `tokenUrl` and `openIdMetadataUrl` are set on the gateway host too, and its stored secret (`secrets/teams-app.secret`) is the one value an admin write may give its token file. Slack also accepts GovSlack's `https://slack-gov.com/api`. Another host (a self-hosted Telegram Bot API server, for example) is allowed only through `MINDSTONE_CONNECTOR_EXTRA_HOSTS` in the gateway's own environment: entries separated by spaces or commas, each `<connector>=<url>` (its `apiBaseUrl`) or `<connector>.<field>=<url>` (nothing more after the field); https only (http only on a loopback address), no credentials, query or fragment. The gateway logs the extra endpoints it allows, and each entry it ignores by place and reason. It can't be set in the config file, the admin API or the Console. |
 | Allowlist/pairing | `allowedSenders` / `allowedChats` / `pairedSenders`; `evaluateConnectorAccess` **fails closed** (no policy ⇒ deny; no senderId ⇒ deny) |
 | Inbound listener | `startInbound(ctx, onMessage) → handle.stop()`; normalized `ConnectorInboundMessage` |
 | Outbound send | `sendOutbound(ctx, message)` — called by the delivery-queue worker; throw to retry |
@@ -19,8 +20,9 @@ Slack, Discord, email, …) implements, plus the **loopback** reference connecto
 | Mention/trigger behavior | `shouldTriggerConnectorReply`: DMs always; group/channel, and a message with no chat type, need a mention or `triggerPrefix` (which strips) unless `respondWithoutMention` |
 | Delivery queue | `ConnectorDeliveryQueue` — persistent per-connector JSON queue, retry to `maxAttempts` then dead-letter with the error kept; survives Gateway restarts. Every change is a read-change-write under a lock file (stale after 2 s), so enqueues from the CLI and the Gateway never overwrite each other. One drain per queue runs at a time within a process; a drain asked for mid-drain runs one more pass. Delivery is at-least-once: a crash between a successful send and recording it re-sends on the next drain. A failed send backs off exponentially (2 s, doubling) and dead-letters on its 8th failure, about 4.2 minutes after the first: an outage longer than that dead-letters the reply for good, and nothing re-sends dead letters (the 5 min cap on a single wait is not reached at 8 attempts). An unreadable or corrupt queue file is never read as empty: reads report it (`mindstone status` shows the queue as UNREADABLE, and the Gateway logs it), and a write under the lock moves a corrupt file aside as `queue.json.corrupt-<time>` and throws, so the next write starts a new queue. A reply the queue refuses is retried in the Gateway for about 13 minutes (1 s, 5 s, 30 s, 2 min, 10 min), each failure logged; a restart meanwhile, or running out of retries, loses it and logs that. A send that hangs times out after 60 s; it isn't sent again while it may still be running, and if it later succeeds the entry counts as delivered. A send still running 15 minutes after it timed out is dead-lettered (its error says it may or may not have been delivered) and logged, and is not retried; a success after that is still recorded. A late success that can't be written is retried for about 90 s; failing that, the gateway does not send the entry again while it runs and logs it, and a restart sends it again. A drain still waits up to 60 s for each hung message (#91). Delivered entries beyond 500 are pruned, except entries that send an approved action, which keep their approval id and, past the newest 500, lose their message text (#63, #77) |
 | Send policy / approvals (#21) | `defaultSendPolicy: "approval_required"` on the contract diverts routed replies into the durable `ApprovalStore` (ProposedAction) instead of the queue; `mindstone approvals approve` records the decision and then enqueues (a locked queue undoes the approval, so the action is pending again; the decision is written under the approvals file's own lock (#76) and read again under the queue's lock just before the send is queued, as a backstop: a record edited by hand or unreadable at that moment queues nothing, and the approve says so (#91); an approval records whether its queue entry was written; if an approve is killed in between, approving again queues it, and the check and the write share the queue's lock, so concurrent approves add one entry; approvals from before this was recorded are never re-queued; a second approve while the first is still running is refused; an approve's claim is believed for ten minutes, after which approving again completes it and rejecting undoes it (only if nothing was queued), so a claim left by a renamed host or a reused process id can't block for ever (#91)), `reject` archives (and refuses an action whose send is already queued) — both auditable via `approval_proposed`/`approval_decided` transcript events. Chat connectors stay `auto`; config `sendPolicy` overrides explicitly |
-| Action proposals / mutations (#22) | `applyActionProposalDiscipline` runs at BOTH assistant-reply finalization sites (core chat turn + Gateway configured-route): fenced `mindstone-memory-proposal`/`mindstone-calendar-proposal` blocks become pending ProposedActions (kind `connector_mutation` for mutations) and are stripped from the visible reply. Approve enqueues the typed payload onto the target connector's queue; its `sendOutbound` applies it with apply-time fail-closed validation |
+| Action proposals / mutations (#22) | `applyActionProposalDiscipline` runs at BOTH assistant-reply finalization sites (core chat turn + Gateway configured-route): fenced `mindstone-memory-proposal`/`mindstone-calendar-proposal` blocks become pending ProposedActions (kind `connector_mutation` for mutations) and are stripped from the visible reply. On an owner turn that records one, the reply (stored and sent) ends with `(Waiting for your approval: open Approvals in the MindStone Console.)`, and the line is posted even for a reply that was only a proposal block, except on connectors whose sends wait for approval (`approval_required`, email's default), which add no line: there a proposal-only reply posts nothing and makes no send card. A non-owner turn gets no such line (#298). Approve enqueues the typed payload onto the target connector's queue; its `sendOutbound` applies it with apply-time fail-closed validation |
 | Status/doctor/TUI visibility | per-connector `status.json` (state/lastError/inbound/denied counts) written by the Gateway runtime, read anywhere; `getConnectorVisibilityStatuses` consolidates credential-presence (masked) + runtime + queue depth into `mindstone status [--json]` and the `connectors.catalog` doctor check |
+| Inbound HTTP (#32) | `ctx.registerHttpRoute({ method, path, maxBodyBytes, precheck?, handle })` adds one exact-path route under `/api/` to the Gateway's HTTP server for a platform that POSTs to you (Teams `/api/messages`). It is served **before** Gateway auth (the connector must authenticate every request itself), exists only while the connector runs, and is removed when it stops or fails to start; any path outside `/api/` is refused, so no connector route can shadow a Gateway route. `precheck` sees only the headers and can refuse before the body is read. `ctx.recordRejected(reason)` counts a refused request as `rejectedCount` in the runtime status, with the latest fixed reason label as `lastRejectReason` (never `lastError`) |
 | Tests/smokes | `npm run smoke:connector`, `npm run smoke:connector-queue`, `npm run smoke:channel-trust` |
 
 ## Gateway connector runtime
@@ -56,7 +58,7 @@ entire contract is exercisable deterministically:
 
 ```jsonc
 // config.channels.loopback
-{ "enabled": true, "allowedSenders": ["clint"], "triggerPrefix": "!ms", "pollMs": 100 }
+{ "enabled": true, "allowedSenders": ["owner"], "triggerPrefix": "!ms", "pollMs": 100 }
 ```
 
 Production connectors replace the spool with their native transport and keep
@@ -75,9 +77,58 @@ credential-unresolved connectors error in status/doctor while `/health` stays
 200). No live external-service claims — those are per-connector issues
 (#17–#22) with live legs in `LIVE_UAT_RUNBOOK.md`.
 
-## Designed, not implemented
+## Microsoft Teams (#32)
 
-- **Microsoft Teams (#20)** — design + MVP path in `TEAMS_CONNECTOR_DESIGN.md`
-  (Activity-protocol route, single-tenant Entra story, stub-Bot-Connector +
-  Agents Playground validation seams). Catalog status `planned`; implementation
-  deliberately sequenced after #21/#22.
+Implemented and smoke-tested non-live (`npm run smoke:teams`): the Activity-protocol connector from
+`TEAMS_CONNECTOR_DESIGN.md` (stages I1 + I2). It is the first connector that needs a **public
+HTTPS endpoint**: the Azure Bot Service POSTs activities to the Gateway's `/api/messages`, which a
+reverse proxy must expose. At the proxy:
+
+- expose that one path only (the rest of the Gateway stays private);
+- rate-limit it (it is reachable by anyone on the internet, and every request costs a token check);
+- never log the `Authorization` header (it carries a live Bot Connector token) or request bodies (they carry message text).
+
+Every request needs a valid Bot Connector JWT; the tenant must be the
+configured one and the serviceUrl on `allowedServiceUrls`; refusals are counted as
+`rejectedCount`. Replies go through the delivery queue to the serviceUrl remembered for the
+conversation. Reply-only: no proactive first contact.
+
+```jsonc
+// config.channels.teams
+{
+  "enabled": true,
+  "appIdEnv": "MINDSTONE_TEAMS_APP_ID",        // Entra app (client) id
+  "tokenEnv": "MINDSTONE_TEAMS_APP_PASSWORD",  // client secret (or tokenFile)
+  "tenantIdEnv": "MINDSTONE_TEAMS_TENANT_ID",  // directory (tenant) GUID; required
+  "allowedSenders": ["<Entra object id>"]      // lower-case GUIDs; empty = nobody
+  // optional: "allowedServiceUrls": ["https://smba.trafficmanager.net/"]
+}
+```
+
+The app id and tenant id are identifiers, not secrets, so they can also be plain values (#405):
+`"appId": "<GUID>"` and `"tenantId": "<GUID>"`, which is what the Console saves, with the client
+secret stored through `POST /admin/secrets` and referenced as `tokenFile`. Set each one either way,
+not both: the connector refuses to start when both are set. The Console's setup (Settings >
+Microsoft Teams, or the connector step) and the Microsoft side are in
+[TEAMS_SETUP.md](TEAMS_SETUP.md). A Console save of `channels.teams` is checked when it is written
+(`PATCH /admin/config/channels`) the way the connector reads it: GUIDs, lower-case object ids with no
+`*` (in `allowedSenders`, `ownerSenders`, `toolSenders` and `pairedSenders`), the app id, tenant id and
+client secret present, and `allowedServiceUrls` entries that are https on a documented Teams Bot
+Connector host (public, GCC; GCC High and DoD are not supported yet). A problem in a field the save
+changes is refused (`422`) while the connector is on, and the rest come back as `warnings`.
+`tokenEnv`, `tokenFile` (except `secrets/teams-app.secret`), the id refs (`appIdEnv`, `appIdFile`, `tenantIdEnv`, `tenantIdFile`) and `openIdMetadataUrl` are set on the
+gateway host only. So is `tokenUrl`: the admin API refuses any new value (`422`; `tokenUrl` is in
+`CONNECTOR_HOST_ONLY_KEYS.settingKeys` in `connectors/endpoints.ts`, applied to every connector by
+`connectorWriteProblems`), and set on the host it may only be the tenant's
+Entra token endpoint (`teamsTokenUrlProblem`, checked at Test and at startup); a local stub stands
+in for Microsoft only with `MINDSTONE_TEAMS_ALLOW_STUB=1` in the gateway's environment
+([TEAMS_SETUP.md](TEAMS_SETUP.md#settings-that-stay-on-the-gateway-host)). `POST
+/admin/connectors/teams/test` runs the connector's own check, a client-credentials token request to
+the tenant's Entra endpoint, every time (never a cached token), at most 5 a minute (`npm run
+smoke:teams-admin`, `npm run smoke:teams-secret-refs`).
+
+`ownerChannels` names one Teams thread, not a whole channel: a channel conversation id carries
+`;messageid=<root post>`. A refused sender is dropped and counted (`deniedCount`) with no reply and
+no audit entry, as for every connector. The Agents Playground leg (I3) is dropped (the design's §7
+says why); the live tenant leg (L1) is pending. The design's §9 lists the deviations and the L1
+checklist.

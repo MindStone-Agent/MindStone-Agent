@@ -1,17 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { estimatePromptTokens } from "../context/index.js";
 import type { MindStoneConfig } from "../config/index.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { SCOPE_DIMENSIONS as RECALL_SCOPE_DIMENSIONS, scopeMatchesRecallFilter } from "../app-engine/types.js";
 import { connectorOwnerSenders, isOwnerDirectMessage } from "../channels/session.js";
 import type { TranscriptEntry } from "../transcript/index.js";
+import { stripGatewayNotes } from "../channels/gateway-notes.js";
 import { createMemoryEmbeddingProvider, embeddingFailureCause, memoryEmbeddingSpec, type MemoryEmbeddingProvider } from "./embedding.js";
-import { discoverFileMemoryDocuments } from "./file-memory.js";
+import { discoverFileMemoryDocuments, isLearnedMemoryId } from "./file-memory.js";
+import { memoryRecordDateMs, memoryRecordInRange, type MemoryDatable } from "./record-date.js";
 import { redactSecrets } from "./redact.js";
-import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider } from "./types.js";
+import type { MemoryDocument, MemoryHit, MemoryQuery, MemoryRecallProvider, MemorySearchFilter } from "./types.js";
+import { withUsagePurpose } from "../usage/attribution.js";
 
 export type SqliteMemoryBackfillOptions = {
   config?: MindStoneConfig;
@@ -48,6 +52,8 @@ export type SqliteMemoryEmbeddingBackfillOptions = {
    * Absent: no limit, so `mindstone memory backfill --embed` still does them all in one run.
    */
   singlesPerRun?: number;
+  /** How long its writes wait for the lock (default 5 s). */
+  busyTimeoutMs?: number;
 };
 
 /** How many of another model's chunks each turn's index update embeds again (#140 review). */
@@ -186,9 +192,17 @@ type StoredChunk = {
   embedding_json?: string;
   embedding_spec?: string;
   metadata_json?: string;
+  /** The source's stored date: selected only for a memory search tool query (#120). */
+  source_timestamp?: string | null;
 };
 
 const DEFAULT_CHUNK_CHARS = 2400;
+
+/**
+ * The most distinct query words one word search sends to FTS5 (#317 review): each is a term of one
+ * compound SELECT, which SQLite caps at 500. Scoring still uses every word of the query.
+ */
+export const MEMORY_FTS_MAX_WORDS = 400;
 const DEFAULT_OVERLAP_CHARS = 240;
 
 export function sqliteMemoryDatabasePath(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): string {
@@ -203,8 +217,37 @@ function sqliteVecExtensionPath(env: NodeJS.ProcessEnv = process.env): string | 
   return env.MINDSTONE_SQLITE_VEC_EXTENSION?.trim() || env.SQLITE_VEC_EXTENSION?.trim() || undefined;
 }
 
+let bundledVecPath: string | null | undefined;
+/**
+ * The sqlite-vec build from the optional `sqlite-vec` package, when one is installed for this platform
+ * (#317). Looked for only where this package's own install puts it: core's node_modules, or the
+ * workspace root's (packages/<core>/../../node_modules). Never a parent folder's node_modules or a
+ * global one, as require() would search, and none of the package's code is run: the platform build
+ * (sqlite-vec-<os>-<arch>/vec0.<ext>) is found the way the package's getLoadablePath names it.
+ */
+function bundledSqliteVecPath(): string | undefined {
+  if (bundledVecPath === undefined) {
+    bundledVecPath = null;
+    const os = process.platform === "win32" ? "windows" : process.platform;
+    const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
+    const coreRoot = fileURLToPath(new URL("../../", import.meta.url));
+    const roots = [join(coreRoot, "node_modules"), ...(basename(dirname(resolve(coreRoot))) === "packages" ? [join(coreRoot, "..", "..", "node_modules")] : [])];
+    for (const root of roots) {
+      const build = join(root, `sqlite-vec-${os}-${process.arch}`, `vec0.${suffix}`);
+      if (existsSync(join(root, "sqlite-vec", "package.json")) && existsSync(build)) {
+        bundledVecPath = resolve(build);
+        break;
+      }
+    }
+  }
+  return bundledVecPath ?? undefined;
+}
+
 function tryEnableSqliteVec(db: DatabaseSync, env: NodeJS.ProcessEnv = process.env): SqliteVecStatus {
-  const extensionPath = sqliteVecExtensionPath(env);
+  const configured = sqliteVecExtensionPath(env);
+  // "off": vectors are compared in JS, as on a platform the package has no build for (#317).
+  if (configured === "off") return { available: false, error: "turned off (MINDSTONE_SQLITE_VEC_EXTENSION=off)" };
+  const extensionPath = configured ?? bundledSqliteVecPath();
   try {
     if (extensionPath) {
       db.enableLoadExtension(true);
@@ -237,14 +280,40 @@ export function getSqliteVecStatus(paths: MindStoneRuntimePaths = runtimePathsFr
   }
 }
 
-function openDatabase(path: string): DatabaseSync {
+/** Whether sqlite-vec is loaded on a connection, tried on its first vector search (#317). */
+const vecLoaded = new WeakMap<DatabaseSync, boolean>();
+
+/**
+ * How long a write made on the gateway's own thread waits for the lock (#317 review): the turn's
+ * index update and a memory file the gateway wrote. Waiting is synchronous and holds the event loop,
+ * so it is short. A rebuild pauses longer than SQLite's lock-retry interval between batches, so a
+ * waiting write gets in; a turn update that still times out is retried by the gateway's queue, and
+ * failing that is indexed by that session's next turn, a backfill or a rebuild (the doctor counts it).
+ */
+export const MEMORY_GATEWAY_BUSY_TIMEOUT_MS = 500;
+
+function openDatabase(path: string, options: { busyTimeoutMs?: number } = {}): DatabaseSync {
   mkdirSync(dirname(path), { recursive: true });
-  const db = new DatabaseSync(path);
+  // Extensions may be loaded (sqlite-vec, #317), but only by tryEnableSqliteVec, which turns loading
+  // on for its one load and off again. allowExtension leaves it on, so it is turned off here at once:
+  // a connection that never runs a vector search can't load anything.
+  const db = new DatabaseSync(path, { allowExtension: true });
+  db.enableLoadExtension(false);
+  // Live indexing and recall share the file (#106): wait for a lock rather than fail. First, so the
+  // journal-mode pragma waits too: it fails at once while another connection checkpoints on close (#317).
+  db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(options.busyTimeoutMs ?? 5000))}`);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
-  // Live indexing and recall share the file (#106): wait for a lock rather than fail.
-  db.exec("PRAGMA busy_timeout = 5000");
   return db;
+}
+
+function sqliteVecOn(db: DatabaseSync): boolean {
+  let loaded = vecLoaded.get(db);
+  if (loaded === undefined) {
+    loaded = tryEnableSqliteVec(db).available;
+    vecLoaded.set(db, loaded);
+  }
+  return loaded;
 }
 
 function fileSize(path: string): number {
@@ -291,7 +360,8 @@ function readIndexCounts(db: DatabaseSync, databasePath: string): Pick<SqliteMem
   };
 }
 
-function initializeSchema(db: DatabaseSync): void {
+/** reconcile false: the search index's tables are made but not filled in (the doctor counts what is missing). */
+function initializeSchema(db: DatabaseSync, options: { reconcile?: boolean } = {}): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS memory_sources (
       id TEXT PRIMARY KEY,
@@ -341,6 +411,242 @@ function initializeSchema(db: DatabaseSync): void {
       PRIMARY KEY (chunk_id, spec)
     );
   `);
+  initializeSearchIndex(db, options);
+}
+
+/**
+ * The search index over every chunk (#317), in place of the newest-5,000-row window:
+ * - memory_search: one narrow row per chunk with what search filters and ranks by (kind, scope,
+ *   the source's stored date, the vector as float32 and its model). Its integer id never changes,
+ *   VACUUM included, so it keys the FTS table; memory_chunks' rowid can change on VACUUM.
+ * - memory_fts: a contentless FTS5 table (no second copy of the text) over each chunk's words as
+ *   recall counts them (words()), so a chunk's FTS matches are exactly the query words it holds.
+ * Triggers keep it in line with memory_chunks however a row changes (re-index, prune, maintenance, a
+ * source's cascade, an older version, a hand edit): a chunk deleted, or its text, metadata, kind or
+ * source changed, loses its search rows; a changed vector or model updates the row's model and drops
+ * its float32 copy; a source's date is copied. Rows are added in JS, where the words and the vector
+ * are made (addSearchRow): by indexDocument, and on each open for any chunk without one (reconcile).
+ */
+function initializeSearchIndex(db: DatabaseSync, options: { reconcile?: boolean }): void {
+  const fts = ftsAvailable(db);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_search (
+      id INTEGER PRIMARY KEY,
+      chunk_id TEXT NOT NULL UNIQUE,
+      source_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      scope_json TEXT,
+      source_ts TEXT,
+      spec TEXT,
+      embedding BLOB
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_search_source ON memory_search(source_id);
+    CREATE INDEX IF NOT EXISTS idx_memory_search_day ON memory_search(julianday(source_ts));
+    CREATE INDEX IF NOT EXISTS idx_memory_search_stale ON memory_search(id) WHERE embedding IS NULL AND spec IS NOT NULL;
+    ${fts ? `CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(words, content='', contentless_delete=1, tokenize="unicode61 tokenchars '_+-'");` : ""}
+    CREATE TRIGGER IF NOT EXISTS memory_chunks_search_delete AFTER DELETE ON memory_chunks BEGIN
+      ${fts ? "DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM memory_search WHERE chunk_id = old.chunk_id);" : ""}
+      DELETE FROM memory_search WHERE chunk_id = old.chunk_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS memory_chunks_search_rewrite AFTER UPDATE OF text, metadata_json, kind, source_id ON memory_chunks BEGIN
+      ${fts ? "DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM memory_search WHERE chunk_id = old.chunk_id);" : ""}
+      DELETE FROM memory_search WHERE chunk_id = old.chunk_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS memory_chunks_search_vector AFTER UPDATE OF embedding_json, embedding_spec ON memory_chunks BEGIN
+      UPDATE memory_search SET spec = new.embedding_spec, embedding = CASE WHEN new.embedding_json IS old.embedding_json THEN embedding ELSE NULL END
+      WHERE chunk_id = new.chunk_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS memory_sources_search_date AFTER UPDATE OF timestamp ON memory_sources BEGIN
+      UPDATE memory_search SET source_ts = CASE
+        WHEN new.timestamp GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND julianday(new.timestamp) IS NOT NULL
+        THEN strftime('%Y-%m-%dT%H:%M:%fZ', new.timestamp) ELSE NULL END
+      WHERE source_id = new.id;
+    END;
+  `);
+  if (options.reconcile === false) return;
+  try {
+    reconcileSearchIndex(db);
+  } catch (error) {
+    // A lock held past busy_timeout (another process building it): searched as it is, finished on a later open.
+    console.warn(`[mindstone] the memory search index could not be brought up to date yet: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+let ftsCompiled: boolean | undefined;
+/** FTS5 is in the SQLite Node bundles; without it, a word search reads every chunk (no window, just slower). */
+function ftsAvailable(db: DatabaseSync): boolean {
+  ftsCompiled ??= Boolean(db.prepare("SELECT 1 AS present FROM pragma_compile_options WHERE compile_options = 'ENABLE_FTS5'").get());
+  return ftsCompiled;
+}
+
+/** Word search through FTS5: off with MINDSTONE_MEMORY_FTS=off, which reads every chunk instead (the no-FTS5 path, for tests and timing). */
+function ftsSearchOn(db: DatabaseSync): boolean {
+  return process.env.MINDSTONE_MEMORY_FTS !== "off" && ftsAvailable(db);
+}
+
+/** A chunk's words as recall counts them, space-separated, for the FTS table. */
+function ftsWords(text: string): string {
+  return [...words(text)].join(" ");
+}
+
+/**
+ * A source's date as the search index stores it: the ISO instant, or null for one that isn't a date.
+ * Normalized here, never left to SQLite: "now" (or any date SQLite reads as moving) in the julianday
+ * index fails the insert ("non-deterministic use of julianday() in an index"), and with it the whole
+ * index update. A null date is dated by record-date.ts's rule, as a memory file is.
+ */
+function storedDate(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(value.trim())) return null;
+  let text = value.trim();
+  // A date-time with no zone is UTC, as SQLite (and the date trigger) read it; Date.parse would
+  // read it as local time (#317 review round 2).
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(text)) text = `${text.replace(" ", "T")}Z`;
+  const at = Date.parse(text);
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+}
+
+/** A vector as the float32 blob sqlite-vec reads; null when there is none. */
+function vectorBlob(embedding: number[] | undefined): Uint8Array | null {
+  return embedding?.length ? new Uint8Array(Float32Array.from(embedding).buffer) : null;
+}
+
+function blobVector(blob: Uint8Array | null | undefined): Float32Array | undefined {
+  if (!blob || blob.byteLength === 0 || blob.byteLength % 4 !== 0) return undefined;
+  // A copy: the blob's own buffer may not be 4-byte aligned.
+  return new Float32Array(new Uint8Array(blob).buffer);
+}
+
+type SearchRow = {
+  chunkId: string;
+  sourceId: string;
+  kind: string;
+  text: string;
+  scope: unknown;
+  sourceTimestamp: string | null | undefined;
+  embeddingJson?: string | null;
+  spec?: string | null;
+};
+
+type SearchRowStatements = { dropWords?: StatementSync; dropRow: StatementSync; insert: StatementSync; addWords?: StatementSync };
+/** addSearchRow's statements, prepared once a connection (a backfill adds one row per chunk). */
+const searchRowStatements = new WeakMap<DatabaseSync, SearchRowStatements>();
+
+/** The chunk's search rows: any left over for its id are replaced. Inside the caller's transaction. */
+function addSearchRow(db: DatabaseSync, row: SearchRow): void {
+  let statements = searchRowStatements.get(db);
+  if (!statements) {
+    const fts = ftsAvailable(db);
+    statements = {
+      dropWords: fts ? db.prepare("DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM memory_search WHERE chunk_id = ?)") : undefined,
+      dropRow: db.prepare("DELETE FROM memory_search WHERE chunk_id = ?"),
+      insert: db.prepare("INSERT INTO memory_search (chunk_id, source_id, kind, scope_json, source_ts, spec, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+      addWords: fts ? db.prepare("INSERT INTO memory_fts (rowid, words) VALUES (?, ?)") : undefined,
+    };
+    searchRowStatements.set(db, statements);
+  }
+  statements.dropWords?.run(row.chunkId);
+  statements.dropRow.run(row.chunkId);
+  const embedding = vectorBlob(parseEmbedding(row.embeddingJson ?? undefined));
+  const inserted = statements.insert.run(
+    row.chunkId,
+    row.sourceId,
+    row.kind,
+    row.scope === undefined || row.scope === null ? null : JSON.stringify(row.scope),
+    storedDate(row.sourceTimestamp),
+    embedding ? row.spec ?? null : null,
+    embedding,
+  );
+  statements.addWords?.run(inserted.lastInsertRowid, ftsWords(row.text));
+}
+
+/** How many chunks the migration indexes per transaction: an interrupted one keeps what it committed. */
+const SEARCH_INDEX_BATCH = 1000;
+
+/**
+ * Brings memory_search and memory_fts in line with memory_chunks (#317), on every open: on a store
+ * from before them, or after a chunk's row was dropped by a trigger (its text or metadata changed
+ * outside indexDocument), every chunk without a search row gets one, a batch a transaction, and rows
+ * whose chunk is gone are dropped; a row whose float32 vector a changed vector cleared gets it again.
+ * Idempotent, and safe to interrupt: the next open goes on from what was committed. Cheap when
+ * nothing is missing: two counts and a count over a partial index.
+ */
+function reconcileSearchIndex(db: DatabaseSync): { added: number; removed: number; vectors: number } {
+  const counts = db.prepare(`
+    SELECT (SELECT count(*) FROM memory_chunks) AS chunks, (SELECT count(*) FROM memory_search) AS indexed,
+           (SELECT count(*) FROM memory_search WHERE embedding IS NULL AND spec IS NOT NULL) AS stale
+  `).get() as { chunks: number; indexed: number; stale: number };
+  const vectors = Number(counts.stale) > 0 ? refillSearchVectors(db) : 0;
+  if (Number(counts.chunks) === Number(counts.indexed)) return { added: 0, removed: 0, vectors };
+  const fts = ftsAvailable(db);
+  let removed = 0;
+  const orphans = db.prepare("SELECT id FROM memory_search s WHERE NOT EXISTS (SELECT 1 FROM memory_chunks c WHERE c.chunk_id = s.chunk_id)").all() as Array<{ id: number }>;
+  if (orphans.length) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const { id } of orphans) {
+        if (fts) db.prepare("DELETE FROM memory_fts WHERE rowid = ?").run(id);
+        removed += Number(db.prepare("DELETE FROM memory_search WHERE id = ?").run(id).changes);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  let added = 0;
+  let after = 0;
+  const missing = db.prepare(`
+    SELECT c.rowid AS rowid, c.chunk_id, c.source_id, c.kind, c.text, c.metadata_json, c.embedding_json, c.embedding_spec, src.timestamp AS source_ts
+    FROM memory_chunks c LEFT JOIN memory_sources src ON src.id = c.source_id
+    WHERE c.rowid > ? AND NOT EXISTS (SELECT 1 FROM memory_search s WHERE s.chunk_id = c.chunk_id)
+    ORDER BY c.rowid LIMIT ${SEARCH_INDEX_BATCH}
+  `);
+  for (;;) {
+    const rows = missing.all(after) as Array<{ rowid: number; chunk_id: string; source_id: string; kind: string; text: string; metadata_json?: string | null; embedding_json?: string | null; embedding_spec?: string | null; source_ts?: string | null }>;
+    if (rows.length === 0) break;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of rows) {
+        let scope: unknown;
+        try {
+          scope = row.metadata_json ? (JSON.parse(row.metadata_json) as Record<string, unknown>).scope : undefined;
+        } catch {
+          // Not JSON: the old filter left such a row out; #inScope still does.
+          scope = undefined;
+        }
+        addSearchRow(db, { chunkId: row.chunk_id, sourceId: row.source_id, kind: row.kind, text: row.text, scope, sourceTimestamp: row.source_ts, embeddingJson: row.embedding_json, spec: row.embedding_spec });
+        added += 1;
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+    after = Number(rows[rows.length - 1]!.rowid);
+  }
+  return { added, removed, vectors };
+}
+
+/** Rows whose float32 vector was cleared by a vector changed outside the embedder's path get it from the chunk's JSON again. */
+function refillSearchVectors(db: DatabaseSync): number {
+  const rows = db.prepare(`
+    SELECT s.id AS id, c.embedding_json AS json, c.embedding_spec AS spec
+    FROM memory_search s JOIN memory_chunks c ON c.chunk_id = s.chunk_id
+    WHERE s.embedding IS NULL AND s.spec IS NOT NULL
+  `).all() as Array<{ id: number; json?: string | null; spec?: string | null }>;
+  const update = db.prepare("UPDATE memory_search SET embedding = ?, spec = ? WHERE id = ?");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const row of rows) {
+      const blob = vectorBlob(parseEmbedding(row.json ?? undefined));
+      update.run(blob, blob ? row.spec ?? null : null, row.id);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
+  return rows.length;
 }
 
 /** An ISO time `ms` before now, for a comparison with updated_at; only ever a toISOString() result, so safe inline. */
@@ -528,6 +834,7 @@ function recordScope(value: unknown): Record<string, string> | undefined {
 /** Runtime bookkeeping events left out of the recall index (#106). */
 const BOOKKEEPING_EVENTS = new Set([
   "memory_recall_injected",
+  "memory_recall_check",
   "memory_invariants_injected",
   "memory_index_injected",
   "identity_formation_prompted",
@@ -555,6 +862,14 @@ const BOOKKEEPING_EVENTS = new Set([
   // A delegation's record (#177): it quotes the task, which recalled would come back as a second copy
   // of the conversation that wrote it.
   "delegated",
+  // Learning from the turn (#317 phase 2): the decision's record is about the turn, not said in it;
+  // a learned memory is recalled from its own file.
+  "memory_decision",
+  // The working note's update record (#201): ops, item ids and models, about the conversation, not said in it.
+  "working_note_update",
+  // Experiential weighting (#188): the agent's feedback call and the use check's record, ids and labels only.
+  "agent_memory_feedback",
+  "memory_experiential_weighting",
 ]);
 
 /** Workflow bookkeeping (workflow_selected, workflow_failed, …) is left out too. */
@@ -627,7 +942,10 @@ function transcriptDocuments(paths: MindStoneRuntimePaths, options: { includeNon
       // recalling them would feed recall back into itself (#106). Tool
       // activity and other events stay recallable.
       if (entry.role === "event" && isBookkeepingEvent(entry)) continue;
-      const text = entry.text?.trim() ? redactSecrets(entry.text.trim()) : undefined;
+      // A reply's runtime notes (where to approve, why a proposal wasn't saved) are about that turn,
+      // not something said in it: recalled into another chat, the model copies them (#307).
+      const said = entry.role === "assistant" && entry.text ? stripGatewayNotes(entry.text) : entry.text;
+      const text = said?.trim() ? redactSecrets(said.trim()) : undefined;
       if (!text) continue;
       const sourceParts = [entry.source?.substrate, entry.source?.channel, entry.source?.chatType].filter(Boolean).join("/");
       docs.push({
@@ -707,6 +1025,17 @@ function indexDocument(db: DatabaseSync, document: MemoryDocument): { chunksInde
   chunks.forEach((text, ordinal) => {
     const preservedEmbedding = preservedEmbeddings.get(hashText(text.trim()));
     if (preservedEmbedding) chunkEmbeddingsPreserved += 1;
+    // Searchable now, by its words and (a kept vector) by meaning: the one path every write takes (#317).
+    addSearchRow(db, {
+      chunkId: `${document.id}#${ordinal}`,
+      sourceId: document.id,
+      kind: document.kind,
+      text,
+      scope: document.metadata?.scope,
+      sourceTimestamp: document.timestamp,
+      embeddingJson: preservedEmbedding?.json,
+      spec: preservedEmbedding?.spec,
+    });
     insertChunk.run(
       `${document.id}#${ordinal}`,
       document.id,
@@ -740,7 +1069,8 @@ export function backfillSqliteMemoryIndex(options: SqliteMemoryBackfillOptions =
   let chunkEmbeddingsPreserved = 0;
   let transcriptSourcesPruned = 0;
 
-  db.exec("BEGIN");
+  // IMMEDIATE: it reads, then writes, beside a running gateway (SQLITE_BUSY_SNAPSHOT otherwise, #317).
+  db.exec("BEGIN IMMEDIATE");
   try {
     // Transcript sources this pass no longer produces (now excluded, or from a
     // deleted transcript) are removed, so a stricter rule also clears what an
@@ -791,6 +1121,182 @@ export function backfillSqliteMemoryIndex(options: SqliteMemoryBackfillOptions =
   };
 }
 
+/** The memory files and transcripts the index is built from: the permanent record (#317). */
+function recordDocuments(paths: MindStoneRuntimePaths, config: MindStoneConfig | undefined): { files: MemoryDocument[]; transcripts: MemoryDocument[] } {
+  return {
+    files: discoverFileMemoryDocuments({ config, paths }),
+    transcripts: transcriptDocuments(paths, { includeNonOwner: config?.memory?.transcripts?.includeNonOwner === true, config }),
+  };
+}
+
+/** A transcript folder that holds transcripts; a missing or empty one may be an unmounted volume (#62). */
+function transcriptDirUsable(paths: MindStoneRuntimePaths): boolean {
+  return existsSync(paths.transcriptDir)
+    && statSync(paths.transcriptDir).isDirectory()
+    && readdirSync(paths.transcriptDir).some((name) => name.endsWith(".jsonl"));
+}
+
+export type SqliteMemoryRebuildResult = {
+  databasePath: string;
+  fileDocuments: number;
+  transcriptDocuments: number;
+  sources: number;
+  chunks: number;
+  /** Indexed sources no memory file or transcript produces any more, removed. */
+  sourcesRemoved: number;
+  /** Vectors kept: same source, same chunk text; each keeps the model that made it. */
+  chunkEmbeddingsKept: number;
+  /** Chunks with no vector now: the next turn's update (or `mindstone memory backfill --embed`) embeds them. */
+  chunksWithoutEmbedding: number;
+};
+
+/** Sources a rebuild indexes per transaction (#317 review): a gateway's write waits for one batch, not the whole rebuild. */
+export const MEMORY_REBUILD_BATCH = 1000;
+
+/**
+ * Rebuilds the index from the permanent record (#317): memory files and transcripts, by the same
+ * rules as the backfill (includeNonOwner, bookkeeping left out). The database is only an index.
+ * - In batches (#317 review): sources nothing produces any more are removed first, then every source
+ *   is indexed again, MEMORY_REBUILD_BATCH a transaction with a pause between them, so a running
+ *   gateway's writes (a turn's update, a memory file it wrote) wait for one batch, never the whole
+ *   rebuild. Each source changes in one transaction, so a reader meanwhile sees each source as it
+ *   was or as it is now, never half of one, and never an empty index. Last, search rows and words
+ *   left without a chunk are dropped. A new file swapped in would race the gateway's open
+ *   connections and its WAL.
+ * - A vector is kept when the same source has a chunk with the same text, with the model that made
+ *   it (#140: another model's vector is never compared with this one's, and is embedded again by
+ *   the paced re-embed). Nothing is sent to an embedder here: `embed` (the CLI's --embed) runs the
+ *   backfill's embedding afterwards.
+ * - Refused when the transcript folder is missing or empty while the index holds transcripts: that
+ *   is an unmounted volume more often than a deleted history (#62).
+ * - Interrupted, it leaves an index the next rebuild (or the next turn's update) completes.
+ */
+export async function rebuildSqliteMemoryIndex(options: { config?: MindStoneConfig; paths?: MindStoneRuntimePaths } = {}): Promise<SqliteMemoryRebuildResult> {
+  const paths = options.paths ?? runtimePathsFromEnv();
+  const databasePath = sqliteMemoryDatabasePath(paths);
+  const { files, transcripts } = recordDocuments(paths, options.config);
+  const documents = [...files, ...transcripts];
+  const keep = new Set(documents.map((document) => document.id));
+  const db = openDatabase(databasePath);
+  const inBatch = (work: () => void) => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      work();
+      db.exec("COMMIT");
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+  };
+  // A writer waiting on the lock (busy_timeout) gets in between batches. SQLite's busy handler
+  // re-checks the lock on a back-off of up to 100 ms, so the gap must be longer than that or a
+  // waiting write mostly misses it (#317 review round 2).
+  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 250));
+  try {
+    initializeSchema(db, { reconcile: false });
+    if (!transcriptDirUsable(paths)) {
+      const held = db.prepare("SELECT count(*) AS n FROM memory_sources WHERE id LIKE 'transcript:%'").get() as { n: number };
+      if (Number(held.n) > 0) {
+        throw new Error(`the transcript folder is missing or has no transcripts, but the index holds ${held.n} transcript sources; nothing was changed (is a volume unmounted?)`);
+      }
+    }
+    let sourcesRemoved = 0;
+    let chunkEmbeddingsKept = 0;
+    const stale = (db.prepare("SELECT id FROM memory_sources").all() as Array<{ id: string }>).map((row) => row.id).filter((id) => !keep.has(id));
+    const deleteSource = db.prepare("DELETE FROM memory_sources WHERE id = ?");
+    for (let offset = 0; offset < stale.length; offset += MEMORY_REBUILD_BATCH) {
+      inBatch(() => {
+        for (const id of stale.slice(offset, offset + MEMORY_REBUILD_BATCH)) sourcesRemoved += Number(deleteSource.run(id).changes);
+      });
+      await pause();
+    }
+    // A chunk whose source is gone (the foreign key cascades; this is for a store written without it).
+    inBatch(() => db.exec("DELETE FROM memory_chunks WHERE source_id NOT IN (SELECT id FROM memory_sources)"));
+    for (let offset = 0; offset < documents.length; offset += MEMORY_REBUILD_BATCH) {
+      inBatch(() => {
+        for (const document of documents.slice(offset, offset + MEMORY_REBUILD_BATCH)) chunkEmbeddingsKept += indexDocument(db, document).chunkEmbeddingsPreserved;
+      });
+      await pause();
+    }
+    // Search rows without a chunk, and words without a search row (a damaged index): dropped.
+    inBatch(() => {
+      db.exec("DELETE FROM memory_search WHERE chunk_id NOT IN (SELECT chunk_id FROM memory_chunks)");
+      if (ftsAvailable(db)) db.exec("DELETE FROM memory_fts WHERE rowid IN (SELECT rowid FROM memory_fts WHERE rowid NOT IN (SELECT id FROM memory_search))");
+    });
+    const counts = db.prepare("SELECT (SELECT count(*) FROM memory_sources) AS sources, (SELECT count(*) FROM memory_chunks) AS chunks, (SELECT count(*) FROM memory_chunks WHERE embedding_json IS NULL) AS bare").get() as { sources: number; chunks: number; bare: number };
+    return {
+      databasePath,
+      fileDocuments: files.length,
+      transcriptDocuments: transcripts.length,
+      sources: Number(counts.sources),
+      chunks: Number(counts.chunks),
+      sourcesRemoved,
+      chunkEmbeddingsKept,
+      chunksWithoutEmbedding: Number(counts.bare),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export type SqliteMemoryCoverageCount = { total: number; notIndexed: number; changed: number };
+
+export type SqliteMemoryCoverage = {
+  databasePath: string;
+  present: boolean;
+  /** Memory files (memory folder, MEMORY.md, journals, LOG.md): counts only, never names or text. */
+  memoryFiles: SqliteMemoryCoverageCount;
+  /** Transcript entries the index should hold (owner turns unless includeNonOwner), counts only. */
+  transcripts: SqliteMemoryCoverageCount;
+  /** Chunks the search index (#317) lacks, and search rows whose chunk is gone. */
+  searchIndex: { chunks: number; missing: number; orphaned: number };
+  error?: string;
+};
+
+/**
+ * Whether every memory file and transcript is indexed (#317), for `mindstone doctor`: a source the
+ * index doesn't hold (notIndexed) or holds with other text (changed), and chunks missing from the
+ * search index. Counts per kind only: never a path, a name or any text of a private file. Read-only.
+ */
+export function sqliteMemoryIndexCoverage(options: { config?: MindStoneConfig; paths?: MindStoneRuntimePaths } = {}): SqliteMemoryCoverage {
+  const paths = options.paths ?? runtimePathsFromEnv();
+  const databasePath = sqliteMemoryDatabasePath(paths);
+  const zero = (): SqliteMemoryCoverageCount => ({ total: 0, notIndexed: 0, changed: 0 });
+  const result: SqliteMemoryCoverage = { databasePath, present: existsSync(databasePath), memoryFiles: zero(), transcripts: zero(), searchIndex: { chunks: 0, missing: 0, orphaned: 0 } };
+  try {
+    const { files, transcripts } = recordDocuments(paths, options.config);
+    let indexed = new Map<string, string>();
+    if (result.present) {
+      const db = openDatabase(databasePath);
+      try {
+        initializeSchema(db, { reconcile: false });
+        indexed = new Map((db.prepare("SELECT id, content_hash FROM memory_sources").all() as Array<{ id: string; content_hash: string }>).map((row) => [row.id, row.content_hash]));
+        const search = db.prepare(`
+          SELECT (SELECT count(*) FROM memory_chunks) AS chunks,
+                 (SELECT count(*) FROM memory_chunks c WHERE NOT EXISTS (SELECT 1 FROM memory_search s WHERE s.chunk_id = c.chunk_id)) AS missing,
+                 (SELECT count(*) FROM memory_search s WHERE NOT EXISTS (SELECT 1 FROM memory_chunks c WHERE c.chunk_id = s.chunk_id)) AS orphaned
+        `).get() as { chunks: number; missing: number; orphaned: number };
+        result.searchIndex = { chunks: Number(search.chunks), missing: Number(search.missing), orphaned: Number(search.orphaned) };
+      } finally {
+        db.close();
+      }
+    }
+    const count = (documents: MemoryDocument[], into: SqliteMemoryCoverageCount) => {
+      for (const document of documents) {
+        into.total += 1;
+        const hash = indexed.get(document.id);
+        if (hash === undefined) into.notIndexed += 1;
+        else if (hash !== hashText(document.text)) into.changed += 1;
+      }
+    };
+    count(files, result.memoryFiles);
+    count(transcripts, result.transcripts);
+  } catch (error) {
+    result.error = error instanceof Error ? error.message : String(error);
+  }
+  return result;
+}
+
 export type SqliteMemoryTurnIndexResult = {
   databasePath: string;
   sourcesIndexed: number;
@@ -809,8 +1315,88 @@ export type SqliteMemoryTurnIndexResult = {
  * rule as the backfill applies: turns that weren't the owner's are left out
  * unless `memory.transcripts.includeNonOwner` is set.
  */
+export type SqliteMemorySourcesIndexResult = { databasePath: string; sourcesIndexed: number; sourcesRemoved: number };
+
+/**
+ * The one entry point for indexing what was just written to memory (#317): memory files that are
+ * new or changed (every one discovery finds; a source whose text is unchanged is left as it is) and,
+ * given `transcriptFile`, that transcript's entries. Synchronous, words only: what it indexes is
+ * found by word search as soon as it returns. Vectors follow from backfillSqliteMemoryEmbeddings
+ * (the gateway queues it after the reply); chunks without one are found by their words meanwhile.
+ * The gateway calls it after each turn and after it writes a memory file (an approved memory write,
+ * the identity scaffold, USER.md); later lesson and journal writers call it the same way.
+ */
+export function indexSqliteMemorySources(options: {
+  config?: MindStoneConfig;
+  paths?: MindStoneRuntimePaths;
+  transcriptFile?: string;
+  /**
+   * Memory files just removed from where discovery looks (a learned memory undone, #317 phase 2):
+   * their sources leave the index in the same transaction, so recall stops finding them as this
+   * returns. Only a path that no longer exists is removed, and never a transcript's source.
+   */
+  removedFiles?: string[];
+  /** How long to wait for the lock (default 5 s); the gateway passes MEMORY_GATEWAY_BUSY_TIMEOUT_MS. */
+  busyTimeoutMs?: number;
+}): SqliteMemorySourcesIndexResult {
+  const paths = options.paths ?? runtimePathsFromEnv();
+  const databasePath = sqliteMemoryDatabasePath(paths);
+  const documents = [
+    ...discoverFileMemoryDocuments({ config: options.config, paths }),
+    ...(options.transcriptFile === undefined
+      ? []
+      : transcriptDocuments(paths, {
+          includeNonOwner: options.config?.memory?.transcripts?.includeNonOwner === true,
+          config: options.config,
+          onlyFile: basename(options.transcriptFile),
+        })),
+  ];
+  const db = openDatabase(databasePath, { busyTimeoutMs: options.busyTimeoutMs });
+  let sourcesIndexed = 0;
+  let sourcesRemoved = 0;
+  try {
+    initializeSchema(db);
+    const existingHash = db.prepare("SELECT content_hash FROM memory_sources WHERE id = ?");
+    // IMMEDIATE: the write lock first, waited for (busy_timeout). A deferred transaction that reads and
+    // then writes fails at once if another connection wrote in between (SQLITE_BUSY_SNAPSHOT, #317).
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const gone = (options.removedFiles ?? []).map((file) => resolve(file)).filter((file) => !existsSync(file));
+      if (gone.length > 0) {
+        // By the id discovery gave it (learned: or memory: and its path from the data folder), and by
+        // the path it was stored with, so a path written another way still finds it.
+        const removedIds = db.prepare("SELECT id FROM memory_sources WHERE (id = ? OR id = ? OR path = ?) AND id NOT LIKE 'transcript:%'");
+        const deleteChunks = db.prepare("DELETE FROM memory_chunks WHERE source_id = ?");
+        const deleteSource = db.prepare("DELETE FROM memory_sources WHERE id = ?");
+        for (const file of gone) {
+          const fromData = relative(paths.dataDir, file);
+          for (const row of removedIds.all(`learned:${fromData}`, `memory:${fromData}`, file) as Array<{ id: string }>) {
+            deleteChunks.run(row.id);
+            deleteSource.run(row.id);
+            sourcesRemoved += 1;
+          }
+        }
+      }
+      for (const document of documents) {
+        const row = existingHash.get(document.id) as { content_hash?: string } | undefined;
+        if (row?.content_hash === hashText(document.text)) continue;
+        indexDocument(db, document);
+        sourcesIndexed += 1;
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+  return { databasePath, sourcesIndexed, sourcesRemoved };
+}
+
 export async function indexSqliteMemoryTurn(options: {
-  transcriptFile: string;
+  /** The turn's transcript; without one, only memory files are indexed. */
+  transcriptFile?: string;
   config?: MindStoneConfig;
   paths?: MindStoneRuntimePaths;
   provider?: MemoryEmbeddingProvider;
@@ -820,42 +1406,17 @@ export async function indexSqliteMemoryTurn(options: {
    * with reembedSqliteMemoryOtherModel, off the update a turn waits for (#157).
    */
   otherModelLimit?: number;
+  /** How long its writes wait for the lock (default 5 s); the gateway passes MEMORY_GATEWAY_BUSY_TIMEOUT_MS. */
+  busyTimeoutMs?: number;
 }): Promise<SqliteMemoryTurnIndexResult> {
   const paths = options.paths ?? runtimePathsFromEnv();
-  const databasePath = sqliteMemoryDatabasePath(paths);
-  const documents = [
-    ...discoverFileMemoryDocuments({ config: options.config, paths }),
-    ...transcriptDocuments(paths, {
-      includeNonOwner: options.config?.memory?.transcripts?.includeNonOwner === true,
-      config: options.config,
-      onlyFile: basename(options.transcriptFile),
-    }),
-  ];
-  const db = openDatabase(databasePath);
-  initializeSchema(db);
-  let sourcesIndexed = 0;
-  const existingHash = db.prepare("SELECT content_hash FROM memory_sources WHERE id = ?");
-  db.exec("BEGIN");
-  try {
-    for (const document of documents) {
-      const row = existingHash.get(document.id) as { content_hash?: string } | undefined;
-      if (row?.content_hash === hashText(document.text)) continue;
-      indexDocument(db, document);
-      sourcesIndexed += 1;
-    }
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  } finally {
-    db.close();
-  }
+  const { databasePath, sourcesIndexed } = indexSqliteMemorySources({ config: options.config, paths, transcriptFile: options.transcriptFile, busyTimeoutMs: options.busyTimeoutMs });
   const provider = options.provider ?? createMemoryEmbeddingProvider(options.config);
   // The turn's own chunks, then (unless otherModelLimit is 0, as the gateway passes, #157) a few of
   // another model's: a model switch is finished over later turns (or at once by
   // `mindstone memory backfill --embed`), never ahead of this turn's chunks (#140 review).
   const embedded = provider
-    ? await backfillSqliteMemoryEmbeddings({ paths, config: options.config, provider, newestFirst: true, otherModelLimit: options.otherModelLimit ?? MEMORY_REEMBED_PER_TURN, singlesPerRun: MEMORY_EMBED_SINGLES_PER_RUN })
+    ? await backfillSqliteMemoryEmbeddings({ paths, config: options.config, provider, newestFirst: true, otherModelLimit: options.otherModelLimit ?? MEMORY_REEMBED_PER_TURN, singlesPerRun: MEMORY_EMBED_SINGLES_PER_RUN, busyTimeoutMs: options.busyTimeoutMs })
     : undefined;
   return { databasePath, sourcesIndexed, chunksEmbedded: embedded?.chunksEmbedded ?? 0, chunksRejected: embedded?.chunksRejected ?? 0 };
 }
@@ -872,6 +1433,7 @@ export async function reembedSqliteMemoryOtherModel(options: {
   provider: MemoryEmbeddingProvider;
   limit?: number;
   beforeBatch?: () => Promise<void>;
+  busyTimeoutMs?: number;
 }): Promise<SqliteMemoryEmbeddingBackfillResult> {
   return backfillSqliteMemoryEmbeddings({
     paths: options.paths,
@@ -882,6 +1444,7 @@ export async function reembedSqliteMemoryOtherModel(options: {
     batchSize: MEMORY_REEMBED_BATCH,
     beforeBatch: options.beforeBatch,
     singlesPerRun: MEMORY_EMBED_SINGLES_PER_RUN,
+    busyTimeoutMs: options.busyTimeoutMs,
   });
 }
 
@@ -892,7 +1455,7 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
   if (!provider) throw new Error("No memory embedding provider configured. Set memory.embeddingProvider, e.g. ollama:nomic-embed-text.");
 
   const spec = memoryEmbeddingSpec(provider);
-  const db = openDatabase(databasePath);
+  const db = openDatabase(databasePath, { busyTimeoutMs: options.busyTimeoutMs });
   initializeSchema(db);
   // A refusal whose chunk is gone (pruned, re-indexed under another id) or whose text changed is dropped, text and all (#170 review).
   try {
@@ -935,6 +1498,8 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
   // it, so re-embedding a whole index (after a model switch) must not turn old chats into new ones (#140 review).
   // Only the text that was embedded: a chunk re-indexed meanwhile keeps its own (#140 review).
   const update = db.prepare("UPDATE memory_chunks SET embedding_json = ?, embedding_spec = ? WHERE chunk_id = ? AND text = ?");
+  // The search index's copy of the vector, as float32 (#317).
+  const updateSearch = db.prepare("UPDATE memory_search SET embedding = ?, spec = ? WHERE chunk_id = ?");
   const still = db.prepare("SELECT 1 AS present FROM memory_chunks WHERE chunk_id = ? AND text = ?");
   const cleared = db.prepare("DELETE FROM memory_embed_rejections WHERE chunk_id = ? AND spec = ?");
   // One more refusal on its own, at most one per MEMORY_EMBED_REFUSAL_SPACING_MS (#170 review): an embedder
@@ -983,7 +1548,7 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
     return batch.filter((row) => still.get(row.chunk_id, row.text) !== undefined);
   };
   const embedAndStore = async (batch: Array<{ chunk_id: string; text: string }>) => {
-    const embeddings = await provider.embedTexts(batch.map((row) => row.text));
+    const embeddings = await withUsagePurpose("memory_embed", () => provider.embedTexts(batch.map((row) => row.text)));
     if (embeddings.length !== batch.length) {
       throw new Error(`embedding provider returned ${embeddings.length} vectors for ${batch.length} chunks`);
     }
@@ -993,7 +1558,11 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
         embeddings.forEach((embedding, index) => {
           dimensions ??= embedding.length;
           const changed = update.run(JSON.stringify(embedding), spec, batch[index].chunk_id, batch[index].text);
-          if (Number(changed.changes) > 0) chunksEmbedded += 1;
+          if (Number(changed.changes) > 0) {
+            chunksEmbedded += 1;
+            const blob = vectorBlob(embedding.every((value) => Number.isFinite(value)) ? embedding : undefined);
+            updateSearch.run(blob, blob ? spec : null, batch[index].chunk_id);
+          }
           cleared.run(batch[index].chunk_id, spec);
         });
         db.exec("COMMIT");
@@ -1022,7 +1591,7 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
   const probeAccepted = async () => {
     await options.beforeBatch?.();
     try {
-      await provider.embedTexts([`${MEMORY_EMBED_PROBE_TEXT} ${randomUUID().slice(0, 8)}`]);
+      await withUsagePurpose("embed_probe", () => provider.embedTexts([`${MEMORY_EMBED_PROBE_TEXT} ${randomUUID().slice(0, 8)}`]));
       return true;
     } catch (error) {
       if (embeddingFailureCause(error) !== "rejected") throw error;
@@ -1086,6 +1655,34 @@ export async function backfillSqliteMemoryEmbeddings(options: SqliteMemoryEmbedd
     chunksRejected,
     dimensions,
   };
+}
+
+/**
+ * One indexed source by its exact id, read only (experiential weighting, #188): its kind and stored metadata, never
+ * its text. Undefined when the index is absent, can't be read, or holds no such source.
+ */
+export function lookupSqliteMemorySource(id: string, paths: MindStoneRuntimePaths = runtimePathsFromEnv()): { id: string; kind: string; metadata: Record<string, unknown> } | undefined {
+  const databasePath = sqliteMemoryDatabasePath(paths);
+  if (!existsSync(databasePath)) return undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(databasePath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000");
+    const row = db.prepare("SELECT id, kind, metadata_json FROM memory_sources WHERE id = ?").get(id) as { id: string; kind: string; metadata_json?: string | null } | undefined;
+    if (!row) return undefined;
+    let metadata: Record<string, unknown> = {};
+    try {
+      const parsed = row.metadata_json ? JSON.parse(row.metadata_json) : {};
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) metadata = parsed as Record<string, unknown>;
+    } catch {
+      // Unreadable metadata: treated as none.
+    }
+    return { id: row.id, kind: row.kind, metadata };
+  } catch {
+    return undefined;
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
+  }
 }
 
 export function getSqliteMemoryIndexStats(paths: MindStoneRuntimePaths = runtimePathsFromEnv()): SqliteMemoryIndexStats {
@@ -1211,6 +1808,9 @@ export function maintainSqliteMemoryIndex(options: SqliteMemoryMaintenanceOption
 
     let optimized = false;
     let vacuumed = false;
+    // The word index keeps a deleted chunk's words in its segments until they are merged (#317 review):
+    // FTS5's optimize merges them away, so the words of deleted memory don't stay in the file. Before VACUUM.
+    if (!dryRun && (optimize || vacuum) && ftsAvailable(db)) db.exec("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')");
     if (!dryRun && optimize) {
       db.exec("PRAGMA optimize");
       db.exec("REINDEX");
@@ -1266,9 +1866,96 @@ function isScopedQuery(scope: Record<string, string> | undefined): boolean {
   return Boolean(scope && (["appId", "tenantId", "userId"] as const).some((dim) => typeof scope[dim] === "string" && scope[dim] !== ""));
 }
 
-/** The owner's unscoped chat transcripts stay out of this query: a scoped query, or one that says so. */
+/** The owner's unscoped chat transcripts (and what was learned from them) stay out of this query: a scoped query, or one that says so. */
 function excludesOwnerTranscripts(query: MemoryQuery): boolean {
   return query.excludeOwnerTranscripts === true || isScopedQuery(query.scope);
+}
+
+/** An index row in the shape the dating rule reads. */
+function datableRow(row: StoredChunk): MemoryDatable {
+  return { kind: row.kind, path: row.path, metadata: { sourceTimestamp: row.source_timestamp ?? undefined } };
+}
+
+/**
+ * The WHERE clauses every search applies over memory_search (alias s) before ranking (#62, #120, #317).
+ * part "dated": rows with a stored date, inside the search's date bounds; "undated": rows without one
+ * (dated afterwards by record-date.ts). No part: no date clause.
+ */
+function searchFilters(query: MemoryQuery, part?: "dated" | "undated"): { where: string[]; params: SQLInputValue[] } {
+  const where: string[] = [];
+  const params: SQLInputValue[] = [];
+  for (const dim of RECALL_SCOPE_DIMENSIONS) {
+    where.push(`(json_extract(s.scope_json, '$.${dim}') IS NULL OR json_extract(s.scope_json, '$.${dim}') = ?)`);
+    params.push(query.scope?.[dim] ?? null);
+  }
+  // A scoped query (a tenant's App Engine run) never gets the owner's unscoped chat transcripts (#106 review, pending #71).
+  // A learned memory (#317 phase 2) is what the owner's chats said: it follows their rule.
+  if (excludesOwnerTranscripts(query)) where.push("NOT ((s.source_id LIKE 'transcript:%' OR s.source_id LIKE 'learned:%') AND s.scope_json IS NULL)");
+  const search = query.search;
+  if (search?.kinds) {
+    where.push(`s.kind IN (${search.kinds.map(() => "?").join(", ")})`);
+    params.push(...search.kinds);
+  }
+  if (part === "undated") where.push("s.source_ts IS NULL");
+  if (part === "dated") {
+    where.push("s.source_ts IS NOT NULL");
+    if (search?.since) {
+      where.push("julianday(s.source_ts) >= julianday(?)");
+      params.push(search.since);
+    }
+    if (search?.until) {
+      where.push("julianday(s.source_ts) < julianday(?)");
+      params.push(search.until);
+    }
+  }
+  return { where, params };
+}
+
+/** The chunks for these search ids (any order). The source's stored date is selected only for a memory search tool query (#120). */
+function fetchChunks(db: DatabaseSync, ids: number[], withSourceTimestamp: boolean): StoredChunk[] {
+  const rows: StoredChunk[] = [];
+  const unique = [...new Set(ids)];
+  for (let offset = 0; offset < unique.length; offset += 500) {
+    const batch = unique.slice(offset, offset + 500);
+    rows.push(...(db.prepare(`
+      SELECT c.chunk_id, c.source_id, c.kind, c.path, c.title, c.ordinal, c.text, c.token_estimate, c.embedding_json, c.metadata_json${withSourceTimestamp ? ", s.source_ts AS source_timestamp" : ""}
+      FROM memory_search s JOIN memory_chunks c ON c.chunk_id = s.chunk_id
+      WHERE s.id IN (${batch.map(() => "?").join(", ")})
+    `).all(...batch) as StoredChunk[]));
+  }
+  return rows;
+}
+
+function validJson(value: string | null | undefined): boolean {
+  if (value === null || value === undefined) return true;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The `take` nearest rows by cosine similarity, in JS: the path without sqlite-vec (#317). */
+function nearestInJs(rows: Iterable<{ id: number; embedding: Uint8Array }>, query: Float32Array, take: number | undefined): number[] {
+  let queryNorm = 0;
+  for (let index = 0; index < query.length; index += 1) queryNorm += query[index]! * query[index]!;
+  queryNorm = Math.sqrt(queryNorm);
+  const scored: Array<{ id: number; score: number }> = [];
+  for (const row of rows) {
+    const vector = blobVector(row.embedding);
+    if (!vector || vector.length !== query.length || queryNorm === 0) continue;
+    let dot = 0;
+    let norm = 0;
+    for (let index = 0; index < vector.length; index += 1) {
+      dot += query[index]! * vector[index]!;
+      norm += vector[index]! * vector[index]!;
+    }
+    if (norm === 0) continue;
+    scored.push({ id: Number(row.id), score: dot / (queryNorm * Math.sqrt(norm)) });
+  }
+  scored.sort((a, b) => b.score - a.score || a.id - b.id);
+  return (take === undefined ? scored : scored.slice(0, take)).map((entry) => entry.id);
 }
 
 export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
@@ -1281,8 +1968,26 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
     this.#embeddingProvider = options.embeddingProvider;
   }
 
+  /**
+   * Never throws (#317 review): a store that can't be read, a query SQLite refuses, anything, is
+   * logged and answered with no hits, so auto-recall degrades and the turn goes on, and the search
+   * tool says it found nothing rather than failing the turn.
+   */
   async search(query: MemoryQuery): Promise<MemoryHit[]> {
+    try {
+      return await this.#search(query);
+    } catch (error) {
+      console.warn(`[mindstone] memory search failed; answering with no memory hits: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  }
+
+  async #search(query: MemoryQuery): Promise<MemoryHit[]> {
     if (!existsSync(this.#databasePath)) return [];
+    // The memory search tool's kinds (#120): none matches nothing.
+    if (query.search?.kinds && query.search.kinds.length === 0) return [];
+    // The memory search tool with no query text (#120): every chunk that passes its filters, newest first.
+    if (query.search?.browse) return this.#browse(query);
     if (this.#embeddingProvider) {
       try {
         const embeddingHits = await this.#embeddingSearch(query);
@@ -1303,51 +2008,33 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
   }
 
   /**
-   * Candidate rows, capped at 5000: memory files and knowledge first, then
-   * chat transcripts newest first, so a long chat history can't push MEMORY.md
-   * out (#106 review). The scope filter is part of the query (#62), so
-   * out-of-scope chunks never take up the cap: each scope dimension a chunk
-   * carries must equal the query's. #inScope checks the parsed rows again (it
-   * treats non-string values as absent, so the SQL is the stricter of the two).
-   * A scoped query (a tenant's App Engine run) never gets the owner's
-   * unscoped chat transcripts (#106 review, pending #71).
+   * Candidate chunks from the search index over every row (#317; it replaced the newest-5,000-row
+   * window of #106). `rank` is one ranked query over memory_search (alias s) given the filters'
+   * WHERE clauses: it returns chunk ids (memory_search.id) best first, at most `take` when given.
+   * The filters run before ranking, as the window's did (#62): scope (each scope dimension a chunk
+   * carries must equal the query's), a scoped query never gets the owner's unscoped transcripts,
+   * the search tool's kinds and the source's stored date. A source with no stored date (a memory
+   * file, a journal: few) is dated by the one rule the tool shows (record-date.ts): those rows are
+   * ranked apart, all of them, and dated here, so a row the rule puts out of range takes no slot.
+   * #inScope checks the rows again (it treats non-string values as absent, so the SQL is the
+   * stricter of the two).
    */
-  /**
-   * embedded: chunks with a vector from `spec`'s model; "pending": chunks
-   * without one (not embedded yet, or embedded by another model), found by
-   * their words (#140); false: every chunk.
-   */
-  #rows(embedded: boolean | "pending", scope: Record<string, string> | undefined, excludeOwnerTranscripts = false, spec?: string): StoredChunk[] {
-    const db = openDatabase(this.#databasePath);
-    initializeSchema(db);
-    const scopeClauses = RECALL_SCOPE_DIMENSIONS.map(
-      (dim) => `(json_extract(metadata_json, '$.scope.${dim}') IS NULL OR json_extract(metadata_json, '$.scope.${dim}') = ?)`,
-    );
-    // A row whose metadata isn't valid JSON is left out rather than making
-    // json_extract throw and the whole recall fail.
-    const scoped = excludeOwnerTranscripts || isScopedQuery(scope);
-    const where = [
-      ...(embedded === true
-        ? ["embedding_json IS NOT NULL AND embedding_spec = ?"]
-        : embedded === "pending"
-          ? ["(embedding_json IS NULL OR embedding_spec IS NULL OR embedding_spec != ?)"]
-          : []),
-      "(metadata_json IS NULL OR json_valid(metadata_json))",
-      ...scopeClauses,
-      ...(scoped ? ["NOT (source_id LIKE 'transcript:%' AND (metadata_json IS NULL OR json_extract(metadata_json, '$.scope') IS NULL))"] : []),
-    ];
-    const rows = db.prepare(`
-      SELECT chunk_id, source_id, kind, path, title, ordinal, text, token_estimate, embedding_json, metadata_json
-      FROM memory_chunks
-      WHERE ${where.join(" AND ")}
-      ORDER BY CASE WHEN source_id LIKE 'transcript:%' THEN 1 ELSE 0 END, updated_at DESC
-      LIMIT 5000
-    `).all(
-      ...(embedded === false ? [] : [spec ?? ""]),
-      ...RECALL_SCOPE_DIMENSIONS.map((dim) => scope?.[dim] ?? null),
-    ) as StoredChunk[];
-    db.close();
-    return rows;
+  #candidates(db: DatabaseSync, query: MemoryQuery, take: number | undefined, rank: (where: string[], params: SQLInputValue[], take: number | undefined) => number[]): StoredChunk[] {
+    const search = query.search;
+    const dated = Boolean(search?.since || search?.until);
+    const parts: Array<{ part?: "dated" | "undated"; take?: number }> = dated || search?.browse
+      ? [{ part: "dated", take }, { part: "undated" }]
+      : [{ take }];
+    const ids = parts.flatMap(({ part, take: partTake }) => {
+      const { where, params } = searchFilters(query, part);
+      return rank(where, params, partTake);
+    });
+    const rows = fetchChunks(db, ids, Boolean(search));
+    const inRange = dated
+      ? (row: StoredChunk) => row.source_timestamp != null || memoryRecordInRange(datableRow(row), { since: search!.since, until: search!.until, timeZone: search!.timeZone ?? "UTC" })
+      : () => true;
+    // A row whose metadata isn't valid JSON is left out, as the window's SQL left it out (json_valid).
+    return rows.filter((row) => validJson(row.metadata_json) && inRange(row) && this.#inScope(row, query));
   }
 
   /**
@@ -1357,7 +2044,7 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
    * recall) means no scoped chunk is a candidate.
    */
   #inScope(row: StoredChunk, query: MemoryQuery): boolean {
-    if (!row.metadata_json || !row.metadata_json.includes('"scope"')) return !(excludesOwnerTranscripts(query) && row.source_id.startsWith("transcript:"));
+    if (!row.metadata_json || !row.metadata_json.includes('"scope"')) return !(excludesOwnerTranscripts(query) && (row.source_id.startsWith("transcript:") || isLearnedMemoryId(row.source_id)));
     try {
       const metadata = JSON.parse(row.metadata_json) as Record<string, unknown>;
       return scopeMatchesRecallFilter(metadata.scope as Record<string, unknown> | undefined, query.scope);
@@ -1366,40 +2053,128 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
     }
   }
 
+  /**
+   * By meaning: the nearest chunks with a vector from this model, over every row that passes the
+   * filters. With sqlite-vec loaded the distance runs in SQLite (vec_distance_cosine on the float32
+   * copy); without it, in JS over the same copy. A few more than `limit` are taken, then scored
+   * from the stored vector exactly as before (cosineSimilarity), so scores don't change.
+   */
   async #embeddingSearch(query: MemoryQuery): Promise<MemoryHit[]> {
     if (!this.#embeddingProvider) return [];
-    const [queryEmbedding] = await this.#embeddingProvider.embedTexts([query.text]);
+    const provider = this.#embeddingProvider;
+    const [queryEmbedding] = await withUsagePurpose("memory_recall", () => provider.embedTexts([query.text]));
     if (!queryEmbedding) return [];
     const limit = query.limit ?? 8;
-    return this.#rows(true, query.scope, excludesOwnerTranscripts(query), memoryEmbeddingSpec(this.#embeddingProvider))
-      .filter((row) => this.#inScope(row, query))
-      .map((row) => {
-        const embedding = parseEmbedding(row.embedding_json);
-        const score = embedding ? cosineSimilarity(queryEmbedding, embedding) : 0;
-        return this.#hitFromRow(row, score, "embedding");
-      })
-      .filter((hit) => hit.score > 0)
-      .sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
-      .slice(0, limit);
+    const spec = memoryEmbeddingSpec(this.#embeddingProvider);
+    const queryBlob = vectorBlob(queryEmbedding);
+    const queryVector = blobVector(queryBlob);
+    if (!queryBlob || !queryVector) return [];
+    const db = openDatabase(this.#databasePath);
+    try {
+      initializeSchema(db);
+      const rows = this.#candidates(db, query, limit + 8, (where, params, take) => {
+        const clauses = ["s.embedding IS NOT NULL", "s.spec = ?", ...where];
+        const values = [spec, ...params];
+        if (sqliteVecOn(db)) {
+          try {
+            return (db.prepare(`
+              SELECT s.id AS id FROM memory_search s WHERE ${clauses.join(" AND ")}
+              ORDER BY vec_distance_cosine(s.embedding, ?) ASC, s.chunk_id ${take === undefined ? "" : "LIMIT ?"}
+            `).all(...values, queryBlob, ...(take === undefined ? [] : [take])) as Array<{ id: number }>).map((row) => Number(row.id));
+          } catch {
+            // A vector of another size under this model name, or a zero vector: compared in JS below.
+          }
+        }
+        return nearestInJs(db.prepare(`SELECT s.id AS id, s.embedding AS embedding FROM memory_search s WHERE ${clauses.join(" AND ")}`).iterate(...values) as Iterable<{ id: number; embedding: Uint8Array }>, queryVector, take);
+      });
+      return rows
+        .map((row) => {
+          const embedding = parseEmbedding(row.embedding_json);
+          const score = embedding ? cosineSimilarity(queryEmbedding, embedding) : 0;
+          return this.#hitFromRow(row, score, "embedding");
+        })
+        .filter((hit) => hit.score > 0)
+        .sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
+        .slice(0, limit);
+    } finally {
+      db.close();
+    }
   }
 
+  /**
+   * By words: lexicalScore (the share of the query's words a chunk holds), over every row that
+   * passes the filters. FTS5 finds the chunks holding any of the words and counts how many each
+   * holds, which orders them as lexicalScore does, so only the best `limit` are read and scored.
+   * A query of more than MEMORY_FTS_MAX_WORDS distinct words (a pasted document) sends only its first
+   * MEMORY_FTS_MAX_WORDS to FTS5, one MATCH each in one compound SELECT, which SQLite caps at 500
+   * terms (#317 review); four times as many candidates are read then, and every one is still scored
+   * on all of the query's words.
+   * pendingOnly: chunks without a vector from this model (not embedded yet, or by another model, #140).
+   */
   #lexicalSearch(query: MemoryQuery, pendingOnly = false): MemoryHit[] {
     const limit = query.limit ?? 8;
-    return this.#rows(
-      pendingOnly ? "pending" : false,
-      query.scope,
-      excludesOwnerTranscripts(query),
-      this.#embeddingProvider ? memoryEmbeddingSpec(this.#embeddingProvider) : undefined,
-    )
-      .filter((row) => this.#inScope(row, query))
-      .map((row) => this.#hitFromRow(row, lexicalScore(query.text, row.text), "lexical"))
-      .filter((hit) => hit.score > 0)
-      .sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
-      .slice(0, limit);
+    const allWords = [...words(query.text)];
+    if (allWords.length === 0) return [];
+    const queryWords = allWords.slice(0, MEMORY_FTS_MAX_WORDS);
+    const widen = queryWords.length < allWords.length ? 4 : 1;
+    const spec = this.#embeddingProvider ? memoryEmbeddingSpec(this.#embeddingProvider) : "";
+    const db = openDatabase(this.#databasePath);
+    try {
+      initializeSchema(db);
+      const fts = ftsSearchOn(db);
+      const rows = this.#candidates(db, query, limit * widen, (where, params, take) => {
+        const clauses = [...(pendingOnly ? ["(s.embedding IS NULL OR s.spec IS NULL OR s.spec != ?)"] : []), ...where];
+        const values = [...(pendingOnly ? [spec] : []), ...params];
+        // Without FTS5, every row that passes the filters is read and scored (no window: slower, same results).
+        if (!fts) return (db.prepare(`SELECT s.id AS id FROM memory_search s WHERE ${clauses.join(" AND ")}`).all(...values) as Array<{ id: number }>).map((row) => Number(row.id));
+        const matches = queryWords.map(() => "SELECT rowid AS rid FROM memory_fts WHERE memory_fts MATCH ?").join(" UNION ALL ");
+        return (db.prepare(`
+          SELECT s.id AS id FROM (SELECT rid, count(*) AS n FROM (${matches}) GROUP BY rid) m
+          JOIN memory_search s ON s.id = m.rid
+          WHERE ${clauses.join(" AND ")}
+          ORDER BY m.n DESC, s.chunk_id ${take === undefined ? "" : "LIMIT ?"}
+        `).all(...queryWords.map((word) => `"${word}"`), ...values, ...(take === undefined ? [] : [take])) as Array<{ id: number }>).map((row) => Number(row.id));
+      });
+      return rows
+        .map((row) => this.#hitFromRow(row, lexicalScore(query.text, row.text), "lexical"))
+        .filter((hit) => hit.score > 0)
+        .sort((a, b) => b.score - a.score || a.chunkId.localeCompare(b.chunkId))
+        .slice(0, limit);
+    } finally {
+      db.close();
+    }
   }
 
-  #hitFromRow(row: StoredChunk, score: number, recallMode: "embedding" | "lexical"): MemoryHit {
+  /** Every chunk that passes the search tool's filters, newest stored date first (#120), over every row (#317). */
+  #browse(query: MemoryQuery): MemoryHit[] {
+    const limit = query.limit ?? 8;
+    // Sorted by the date the tool shows (record-date.ts), so an undated journal or memory file isn't cut as the oldest.
+    const timeZone = query.search?.timeZone ?? "UTC";
+    const at = (hit: MemoryHit) => memoryRecordDateMs(hit, timeZone);
+    const db = openDatabase(this.#databasePath);
+    try {
+      initializeSchema(db);
+      const rows = this.#candidates(db, { ...query, search: query.search ?? { browse: true } }, limit, (where, params, take) =>
+        (db.prepare(`
+          SELECT s.id AS id FROM memory_search s WHERE ${where.join(" AND ")}
+          ORDER BY julianday(s.source_ts) DESC, s.chunk_id ${take === undefined ? "" : "LIMIT ?"}
+        `).all(...params, ...(take === undefined ? [] : [take])) as Array<{ id: number }>).map((row) => Number(row.id)));
+      return rows
+        .map((row) => this.#hitFromRow(row, 1, "browse"))
+        .sort((a, b) => at(b) - at(a) || a.chunkId.localeCompare(b.chunkId))
+        .slice(0, limit);
+    } finally {
+      db.close();
+    }
+  }
+
+  #hitFromRow(row: StoredChunk, score: number, recallMode: "embedding" | "lexical" | "browse"): MemoryHit {
     const metadata = row.metadata_json ? JSON.parse(row.metadata_json) as Record<string, unknown> : undefined;
+    // Only a memory search tool query selects the source's date (#120). It goes in the metadata, not in
+    // `timestamp`, which SCRI ranking reads for recency: auto-recall's ranking is unchanged.
+    const searchFields = row.source_timestamp !== undefined
+      ? { sourceTimestamp: row.source_timestamp ?? undefined }
+      : {};
     return {
       id: row.source_id,
       chunkId: row.chunk_id,
@@ -1409,7 +2184,7 @@ export class SqliteMemoryRecallProvider implements MemoryRecallProvider {
       title: row.title,
       ordinal: row.ordinal,
       text: row.text,
-      metadata: { ...(metadata ?? {}), tokenEstimate: row.token_estimate, recallMode },
+      metadata: { ...(metadata ?? {}), tokenEstimate: row.token_estimate, recallMode, ...searchFields },
       score,
       distance: recallMode === "embedding" ? 1 - score : undefined,
     };

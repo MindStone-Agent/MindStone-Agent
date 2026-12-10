@@ -11,6 +11,10 @@ import type {
 } from "./types.js";
 import { rankMemoryHitsWithScri } from "./scri-ranking.js";
 import { logRecallUsage } from "./recall-usage.js";
+import { memoryRecordDateMs, memoryRecordInRange } from "./record-date.js";
+import { isLearnedMemoryId } from "./file-memory.js";
+import { recallCandidateLabel, recallCheckProtected, type MemoryRecallCheck, type RecallCheckSummary } from "./recall-check.js";
+import { overlayExperientialFields } from "./experiential-weights.js";
 
 export type MemoryRecallInput = {
   agentId: string;
@@ -26,6 +30,18 @@ export type MemoryRecallInput = {
   scope?: Record<string, string>;
   /** Not the owner's turn: the owner's chat transcripts are left out (#106 review). */
   excludeOwnerTranscripts?: boolean;
+  /**
+   * The recall check (#317 PR C), when on for this turn: asked of the memories about to be injected (after
+   * ranking, selection and the prompt budget); a candidate it drops is left out of the prompt. Absent: recall is
+   * exactly as before. A check that throws changes nothing (fail open).
+   */
+  check?: MemoryRecallCheck;
+  /**
+   * Experiential weighting (#188): auto-recall ranks with each memory's hits, prevented, last_applied, critical,
+   * evergreen and half_life_days read live from where the memory keeps them (overlayExperientialFields). False leaves
+   * the hits' stored metadata as it is. Manual search never comes through here, so it stays raw-ranked.
+   */
+  weights?: false;
 };
 
 const DEFAULT_MAX_RESULTS = 8;
@@ -82,6 +98,27 @@ export class LocalMemoryRecallProvider implements MemoryRecallProvider {
 
   search(query: MemoryQuery): MemoryHit[] {
     const limit = query.limit ?? DEFAULT_MAX_RESULTS;
+    const filter = query.search;
+    if (filter) {
+      // The memory search tool (#120): kinds and dates first; with no query text, newest first.
+      // One dating rule (record-date.ts) for the filter, the order and what the tool shows.
+      const timeZone = filter.timeZone ?? "UTC";
+      const dated = (document: MemoryDocument) => memoryRecordInRange(document, { since: filter.since, until: filter.until, timeZone });
+      const candidates = this.#documents
+        .map((document, index) => ({ document, index }))
+        .filter(({ document }) => (!filter.kinds || filter.kinds.includes(document.kind)) && dated(document));
+      if (filter.browse) {
+        return candidates
+          .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: 1 }))
+          .sort((a, b) => memoryRecordDateMs(b, timeZone) - memoryRecordDateMs(a, timeZone) || a.id.localeCompare(b.id))
+          .slice(0, limit);
+      }
+      return candidates
+        .map(({ document, index }) => ({ ...chunkFromDocument(document, index), score: lexicalScore(query.text, document.text) }))
+        .filter((hit) => hit.score > 0)
+        .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+        .slice(0, limit);
+    }
     return this.#documents
       .map((document, index) => ({ ...chunkFromDocument(document, index), score: lexicalScore(query.text, document.text) }))
       .filter((hit) => hit.score > 0)
@@ -148,6 +185,13 @@ export class CombinedMemoryRecallProvider implements MemoryRecallProvider {
     const limit = query.limit ?? DEFAULT_MAX_RESULTS;
     const results = (await Promise.all(this.#providers.map((provider) => provider.search(query)))).flat();
     const byScore = (a: MemoryHit, b: MemoryHit) => b.score - a.score || a.chunkId.localeCompare(b.chunkId);
+    // The memory search tool's listing (#120): every score is the same, so the cut is by stored date,
+    // newest first; by score it would fall by chunk id and could drop the newest records.
+    if (query.search?.browse) {
+      const timeZone = query.search.timeZone ?? "UTC";
+      const byDate = (a: MemoryHit, b: MemoryHit) => memoryRecordDateMs(b, timeZone) - memoryRecordDateMs(a, timeZone) || a.chunkId.localeCompare(b.chunkId);
+      return results.sort(byDate).slice(0, limit);
+    }
     // Quota hits first: when a source's two copies carry the same text, the
     // repeat check keeps the first one it sees.
     return [
@@ -183,7 +227,9 @@ function formatHit(hit: MemoryHit, index: number): string {
   const providerScore = typeof metadata.providerScore === "number" ? `, provider ${metadata.providerScore.toFixed(2)}` : "";
   const scri = metadata.scri as { reasons?: unknown } | undefined;
   const reasons = Array.isArray(scri?.reasons) ? ` — ${(scri.reasons as string[]).join(", ")}` : "";
-  return [`${index + 1}. ${title} (SCRI ${hit.score.toFixed(2)}${providerScore})${reasons}`, hit.text.trim()].join("\n");
+  // The memory's id (#188): what the agent names in memory_feedback or mindstone_memory_read.
+  const id = hit.sourceId || hit.id;
+  return [`${index + 1}. ${title} (SCRI ${hit.score.toFixed(2)}${providerScore})${reasons}`, `id: ${id}`, hit.text.trim()].join("\n");
 }
 
 export function buildMemoryRecallPrompt(hits: MemoryHit[], maxPromptTokens = DEFAULT_MAX_PROMPT_TOKENS): { text?: string; tokens: number; hits: MemoryHit[] } {
@@ -262,6 +308,12 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
   });
   const scopeRejected: Array<{ id: string; chunkId: string; reason: string }> = [];
   const scopedHits = rawHits.filter((hit) => {
+    // A learned memory is what the owner's chats said (#317 phase 2): a turn kept from those is kept
+    // from it too, whichever provider found it (the sqlite index leaves it out already).
+    if (input.excludeOwnerTranscripts && (isLearnedMemoryId(hit.id) || isLearnedMemoryId(hit.sourceId))) {
+      scopeRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "owner_only" });
+      return false;
+    }
     const documentScope = hit.metadata?.scope as Record<string, unknown> | undefined;
     if (scopeMatchesRecallFilter(documentScope, input.scope)) return true;
     scopeRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "scope_mismatch" });
@@ -291,11 +343,14 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
   });
   // A quota hit met its own threshold (knowledgebases.recall.minSimilarity), on its own scale (#125 §5).
   const thresholdHits = freshHits.filter((hit) => hit.score >= minScore || isQuotaHit(hit));
-  const ranked = rankMemoryHitsWithScri(thresholdHits, {
+  const weightedHits = input.weights === false ? thresholdHits : overlayExperientialFields(thresholdHits);
+  const ranked = rankMemoryHitsWithScri(weightedHits, {
     activeEntries: input.entries,
     dedupAgainstActiveContext: input.config?.dedupAgainstActiveContext,
     maxActiveEntriesForDedup: input.config?.maxActiveEntriesForDedup,
   });
+  // Each candidate's final SCRI rank (#188, read-only): the recall event shows it per injected memory.
+  ranked.hits.forEach((hit, index) => { hit.metadata = { ...(hit.metadata ?? {}), scriRank: index + 1 }; });
   const hits = selectRecallHits(ranked.hits, limit);
   if (hits.length === 0) {
     return {
@@ -311,7 +366,30 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
     };
   }
 
-  const prompt = buildMemoryRecallPrompt(hits, maxPromptTokens);
+  let prompt = buildMemoryRecallPrompt(hits, maxPromptTokens);
+  // The recall check (#317 PR C): the memories about to be injected, each asked on its own; a certain no is left
+  // out. Fail open: no check, a check that throws, or no drops leave the prompt exactly as built above.
+  const checkRejected: Array<{ id: string; chunkId: string; reason: string }> = [];
+  let check: RecallCheckSummary | undefined;
+  if (input.check && prompt.hits.length > 0) {
+    try {
+      const checked = await input.check({
+        query,
+        candidates: prompt.hits.map((hit) => ({ key: hit.chunkId, text: hit.text, label: recallCandidateLabel(hit), protected: recallCheckProtected(hit.metadata) })),
+      });
+      check = checked.summary;
+      // Never a critical or invariant memory, whatever the check returned.
+      const drop = new Set([...checked.drop].filter((key) => prompt.hits.some((hit) => hit.chunkId === key && !recallCheckProtected(hit.metadata))));
+      if (drop.size > 0) {
+        const kept = prompt.hits.filter((hit) => !drop.has(hit.chunkId));
+        for (const hit of prompt.hits) if (drop.has(hit.chunkId)) checkRejected.push({ id: hit.id, chunkId: hit.chunkId, reason: "not_relevant" });
+        check = { ...check, dropped: drop.size, droppedIds: checkRejected.map(({ id, chunkId }) => ({ id, chunkId })) };
+        prompt = kept.length ? buildMemoryRecallPrompt(kept, maxPromptTokens) : { text: undefined, tokens: 0, hits: [] };
+      }
+    } catch (error) {
+      console.warn(`[mindstone] the recall check failed; recall is unfiltered this turn: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   // Usage instrumentation (#36): log every ranked candidate with its injected
   // flag. This is the AUTO path by definition (per-turn recall); logging is
   // NOT weighting and the logger is fail-open, so recall never breaks on it.
@@ -325,7 +403,8 @@ export async function recallMindStoneMemory(input: MemoryRecallInput): Promise<M
       rawHitCount: rawHits.length,
       rankedHitCount: ranked.hits.length,
       selectedHitCount: prompt.hits.length,
-      rejected: [...scopeRejected, ...repeatRejected, ...ranked.rejected],
+      rejected: [...scopeRejected, ...repeatRejected, ...ranked.rejected, ...checkRejected],
     },
+    ...(check ? { check } : {}),
   };
 }

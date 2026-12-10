@@ -1,9 +1,16 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { formatMindStoneChannelCatalog } from "../channels/index.js";
 import { resolveContextManagementPolicy, type ContextManagementMode } from "../context/index.js";
 import { isInitializerPlaceholderIdentity, synthesizeMindStoneIdentityActivation } from "../identity/index.js";
 import { runtimePathsFromEnv } from "../paths/runtime.js";
+import { DECISION_MODEL_LARGER, DECISION_MODEL_SUGGESTED, suggestedDecisionTag } from "../decision/model.js";
+import { usageConfigIssues } from "../usage/prices.js";
+import { webToolsConfigIssues } from "../tools/web-config.js";
+import { kbSearchConfigIssues } from "../tools/kb-search-config.js";
+import { todoConfigIssues } from "../tools/todo.js";
+import { skillsConfigIssues } from "../skills/prompt.js";
+import { classificationPolicyFor } from "../classification/ledger.js";
 import { loadMindStoneConfig, resolveConfigPath, resolvePathRelativeToConfig } from "../config/load.js";
 import type {
   GatewayAuthConfig,
@@ -21,6 +28,7 @@ import type {
 import type { MindStoneModelInfo, MindStoneProviderInfo } from "../provider/index.js";
 import {
   LOCAL_PROVIDER_PRESETS,
+  readIsolatedModelsConfig,
   probeOpenAiCompatibleModels,
   upsertIsolatedProvider,
   type LocalProviderPreset,
@@ -33,6 +41,7 @@ import {
   type MindStoneSelectedProfile,
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
+import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -62,6 +71,14 @@ export type MindStoneConfigWizardOptions = {
   availableProviders?: MindStoneProviderInfo[];
   modelDiscoveryError?: string;
   setupProviderAuth?: (request: MindStoneProviderAuthSetupRequest) => Promise<string | undefined> | string | undefined;
+  /**
+   * The model tags the local Ollama server lists (/api/tags), when the caller could ask (#317 phase 2): a
+   * tev1 tag among them makes it the decision model the memory section offers first. Nothing is turned on
+   * without the owner choosing it.
+   */
+  ollamaTags?: string[];
+  /** The Ollama provider id in Pi's models.json the decision model is named under; default "ollama". */
+  ollamaProviderId?: string;
 };
 
 export type MindStoneConfigWizardResult = {
@@ -203,7 +220,11 @@ export function formatConfigChangeSummary(before: MindStoneConfig, after: MindSt
   return changed.map((key) => `~ ${key}`).join("\n");
 }
 
-export function validateMindStoneConfig(config: MindStoneConfig): string[] {
+/**
+ * What is wrong with a config; empty when nothing is. `before` is the config a write starts from: with it, an id setting
+ * already in the config isn't counted against the write (configIdIssues).
+ */
+export function validateMindStoneConfig(config: MindStoneConfig, options: { before?: unknown } = {}): string[] {
   const issues: string[] = [];
   const port = config.gateway?.port;
   if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
@@ -228,6 +249,37 @@ export function validateMindStoneConfig(config: MindStoneConfig): string[] {
   const routingMode = config.routing?.mode;
   if (routingMode && !["placeholder", "mock", "pi", "pi-session"].includes(routingMode)) {
     issues.push("routing.mode must be placeholder, mock, pi, or pi-session");
+  }
+
+  // The background models (#317 phase 2): a provider/model name on one line, or unset.
+  for (const key of ["backgroundDecisionModel", "backgroundWriterModel"] as const) {
+    const value: unknown = config.routing?.[key];
+    if (value !== undefined && (typeof value !== "string" || !/^[^/\s]+\/\S+$/.test(value) || value.length > 200)) {
+      issues.push(`routing.${key} must be a model named as provider/model (one line, at most 200 characters)`);
+    }
+  }
+
+  // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
+  issues.push(...configIdIssues(config, options.before));
+
+  // The usage price table and retention (#323).
+  issues.push(...usageConfigIssues(config.usage));
+
+  // The web tools (#342 item 2).
+  issues.push(...webToolsConfigIssues(config.tools));
+  // kb_search (#342 item 7).
+  issues.push(...kbSearchConfigIssues(config.tools));
+  // The todo tool (#342 item 3).
+  issues.push(...todoConfigIssues(config.tools));
+  // Skills on demand (#342 item 5).
+  issues.push(...skillsConfigIssues(config.skills));
+  {
+    // A ceiling the policy has: an unknown level would silently mean the lowest.
+    const ceiling = (config.tools as { web?: { maxLevel?: unknown } } | undefined)?.web?.maxLevel;
+    if (typeof ceiling === "string" && config.classification !== undefined) {
+      const loaded = classificationPolicyFor(config);
+      if (!loaded.invalid && !loaded.policy.order.rank.has(ceiling)) issues.push(`tools.web.maxLevel must be one of the classification levels (${loaded.policy.order.levels.map((level) => level.id).join(", ")})`);
+    }
   }
 
   const context = resolveContextManagementPolicy(config.contextManagement);
@@ -1410,10 +1462,79 @@ async function chooseEmbeddingProvider(prompter: MindStonePrompter, current?: st
   return `openai-compatible:${trimOrUndefined(model) ?? "nomic-embed-text"}`;
 }
 
-async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {
+/**
+ * The background decision model (#317 phase 2): learning and the working note run only once one is chosen.
+ * A decision model (tev1, nimble) answers typed questions over Ollama's /v1/systemone; a chat model is
+ * refused in this slot. tev1 is offered first, and is the default when the local Ollama lists it.
+ */
+async function chooseDecisionModel(prompter: MindStonePrompter, current: string | undefined, options: MindStoneConfigWizardOptions): Promise<string | undefined> {
+  const provider = options.ollamaProviderId ?? "ollama";
+  const tev1Tag = suggestedDecisionTag(options.ollamaTags ?? []);
+  const tev1 = `${provider}/${tev1Tag ?? DECISION_MODEL_SUGGESTED}`;
+  const nimble = `${provider}/${DECISION_MODEL_LARGER}`;
+  const nimbleListed = (options.ollamaTags ?? []).includes(DECISION_MODEL_LARGER);
+  type Choice = "off" | "current" | "tev1" | "nimble" | "custom";
+  const choices: Array<MindStoneSelectOption<Choice>> = [
+    { value: "off", label: "Off", hint: "no decision model; implicit learning stays off" },
+  ];
+  if (current) choices.push({ value: "current", label: `Keep current: ${current}` });
+  choices.push(
+    { value: "tev1", label: tev1, hint: tev1Tag ? "found on your Ollama; suggested (about 4.6 GB)" : `suggested (about 4.6 GB); on the Ollama host: ollama pull ${DECISION_MODEL_SUGGESTED}` },
+    { value: "nimble", label: nimble, hint: nimbleListed ? "found on your Ollama (about 9.5 GB)" : `larger (about 9.5 GB); on the Ollama host: ollama pull ${DECISION_MODEL_LARGER}` },
+    { value: "custom", label: "Another decision model", hint: "provider/model on a local Ollama provider; chat and cloud models are refused" },
+  );
+  const choice = await prompter.select<Choice>({
+    message: "Background decision model (used only once implicit learning is turned on; not calibrated)",
+    options: choices,
+    initialValue: current ? "current" : tev1Tag ? "tev1" : "off",
+  });
+  if (choice === "off") return undefined;
+  if (choice === "current") return current;
+  if (choice === "tev1") return tev1;
+  if (choice === "nimble") return nimble;
+  const value = await prompter.text({ message: "Decision model (provider/model)", placeholder: tev1, initialValue: current ?? tev1 });
+  return trimOrUndefined(value);
+}
+
+/**
+ * The decision model offered is named under the local Ollama provider. When models.json has none (the tags came
+ * from OLLAMA_BASE_URL), the Ollama provider is registered the way the local-model setup registers it (the
+ * preset's base URL and placeholder key), with no chat models: a decision model is not one. Dry runs write nothing.
+ */
+async function ensureDecisionModelProvider(config: MindStoneConfig, decisionModel: string | undefined, options: MindStoneConfigWizardOptions, prompter: MindStonePrompter): Promise<void> {
+  if (!decisionModel || options.ollamaProviderId) return;
+  const preset = LOCAL_PROVIDER_PRESETS.ollama;
+  if (!decisionModel.startsWith(`${preset.providerId}/`)) return;
+  const agentDir = config.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+  if (readIsolatedModelsConfig(agentDir).config.providers?.[preset.providerId]) return;
+  const result = upsertIsolatedProvider(agentDir, preset.providerId, { name: preset.name, baseUrl: preset.baseUrl, api: preset.api, ...(preset.placeholderApiKey ? { apiKey: preset.placeholderApiKey } : {}) }, { dryRun: options.dryRun });
+  if (result.error) {
+    await prompter.note(
+      [
+        `Could not update the isolated models.json: ${result.error}`,
+        `File: ${result.path}`,
+        `The decision model ${decisionModel} will be refused until the ${preset.name} provider exists: fix or remove that file, then rerun this setup.`,
+      ].join("\n"),
+      "Provider registration failed",
+    );
+    return;
+  }
+  await prompter.note(
+    [
+      options.dryRun
+        ? `Dry-run: would register ${preset.name} (for the decision model ${decisionModel}) in ${result.path}.`
+        : `Registered ${preset.name} for the decision model ${decisionModel} in this project's isolated models.json.`,
+      `Provider file: ${result.path}`,
+      "No global Pi config or auth state is used.",
+    ].join("\n"),
+    "Provider registered",
+  );
+}
+
+async function configureMemory(config: MindStoneConfig, prompter: MindStonePrompter, options: MindStoneConfigWizardOptions = {}): Promise<MindStoneConfig> {
   const memory = config.memory ?? {};
   const autoRecall = await prompter.confirm({
-    message: "Enable automatic memory recall in prompt assembly?",
+    message: "Enable automatic memory recall in prompt assembly? (With the sqlite-vec store, either way, each turn is indexed and, with an embedding provider, embedded: its text goes to that provider.)",
     initialValue: memory.autoRecall ?? true,
   });
   const vectorStore = await prompter.select<"lancedb" | "sqlite-vec" | "memory">({
@@ -1426,7 +1547,19 @@ async function configureMemory(config: MindStoneConfig, prompter: MindStonePromp
     initialValue: memory.vectorStore ?? "sqlite-vec",
   });
   const embeddingProvider = await chooseEmbeddingProvider(prompter, memory.embeddingProvider);
-  return { ...config, memory: { ...memory, autoRecall, vectorStore, embeddingProvider } };
+  const backgroundDecisionModel = await chooseDecisionModel(prompter, config.routing?.backgroundDecisionModel, options);
+  if (backgroundDecisionModel !== config.routing?.backgroundDecisionModel) await ensureDecisionModelProvider(config, backgroundDecisionModel, options, prompter);
+  const routing = { ...config.routing };
+  if (backgroundDecisionModel) routing.backgroundDecisionModel = backgroundDecisionModel;
+  else delete routing.backgroundDecisionModel;
+  // Implicit learning (#317): the background decisions are opt-in and unmeasured, asked only with a decision model.
+  const implicitLearning = backgroundDecisionModel
+    ? await prompter.confirm({
+        message: "Turn on implicit learning? The decision model then reads each of your turns in the background to keep memories and the working note (opt-in; unmeasured until it passes the labelled probe set).",
+        initialValue: memory.implicitLearning?.enabled === true,
+      })
+    : false;
+  return { ...config, routing, memory: { ...memory, autoRecall, vectorStore, embeddingProvider, implicitLearning: { ...memory.implicitLearning, enabled: implicitLearning } } };
 }
 
 async function configureIdentity(config: MindStoneConfig, prompter: MindStonePrompter): Promise<MindStoneConfig> {
@@ -1487,7 +1620,7 @@ async function configureSection(
     case "context":
       return configureContext(config, prompter);
     case "memory":
-      return configureMemory(config, prompter);
+      return configureMemory(config, prompter, options);
     case "identity":
       return configureIdentity(config, prompter);
     case "channels":
@@ -1534,7 +1667,7 @@ export async function runMindStoneConfigWizard(
     after = next;
   }
 
-  const issues = validateMindStoneConfig(after);
+  const issues = validateMindStoneConfig(after, { before });
   if (issues.length > 0) {
     await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
     throw new Error("MindStone config validation failed");
@@ -1940,10 +2073,29 @@ function resolveOnboardingAgentPaths(config: MindStoneConfig, configPath: string
 } {
   const agentId = config.routing?.defaultAgentId ?? "default";
   const agent = config.agents?.[agentId];
+  // A file the agent's own settings name is the host's choice. The default one is built from the agent's id, so it
+  // must stay in the agents folder next to the config (GHSA-95v5-rhf2-g45c): one folder name, and inside that folder
+  // once links are followed. Anything else throws, and nothing is written.
+  const agentsRoot = resolvePathRelativeToConfig("agents", configPath);
+  const fromId = (file: string): string => {
+    const path = resolvePathRelativeToConfig(`agents/${agentId}/${file}`, configPath);
+    if (!isConfigId(agentId) || !isInsideFolder(agentsRoot, path)) throw new Error("the default agent's id isn't one folder name in the agents folder");
+    // A link there, even one to nothing, is never written through (the folder check can't follow a link to nothing).
+    for (const at of [path, `${path}.pre-onboarding-placeholder.bak`]) {
+      let link = false;
+      try {
+        link = lstatSync(at).isSymbolicLink();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (link) throw new Error("the default agent's files are links, which are never written through");
+    }
+    return path;
+  };
   return {
     agentId,
-    identityPath: resolvePathRelativeToConfig(agent?.identityPath ?? `agents/${agentId}/IDENTITY.md`, configPath),
-    userPath: resolvePathRelativeToConfig(agent?.userPath ?? `agents/${agentId}/USER.md`, configPath),
+    identityPath: agent?.identityPath ? resolvePathRelativeToConfig(agent.identityPath, configPath) : fromId("IDENTITY.md"),
+    userPath: agent?.userPath ? resolvePathRelativeToConfig(agent.userPath, configPath) : fromId("USER.md"),
   };
 }
 
@@ -1967,7 +2119,8 @@ function writeScaffoldIfMissingOrPlaceholder(path: string, body: string, replace
   if (existsSync(path) && replacePlaceholder) {
     writeFileSync(`${path}.pre-onboarding-placeholder.bak`, readFileSync(path, "utf-8"), "utf-8");
   }
-  writeFileSync(path, `${body.trimEnd()}\n`, "utf-8");
+  // A missing file is created, never reached through a link (O_EXCL refuses any link, one to nothing included).
+  writeFileSync(path, `${body.trimEnd()}\n`, existsSync(path) ? { encoding: "utf-8" } : { encoding: "utf-8", flag: "wx" });
   return true;
 }
 
@@ -2303,9 +2456,17 @@ export async function runMindStoneOnboardingWizard(
     const defaulted = withDefaultOnboardingConfig(
       applyOnboardingIdentity(applyOnboardingPreferences(applySelectedProfile(before, selectedProfile), selectedPreferences), selectedIdentity),
     );
-    const after = await configureOnboardingModel(defaulted, prompter, options);
+    let after = await configureOnboardingModel(defaulted, prompter, options);
+    // The decision model (#317 phase 2): offered when the local Ollama lists a tev1 tag (tev1 is the default);
+    // otherwise left for `mindstone config --section memory`. QuickStart never turns implicit learning on: the
+    // model is used only once the owner opts in (the memory section, or the admin settings with the permission).
+    if (suggestedDecisionTag(options.ollamaTags ?? []) && !after.routing?.backgroundDecisionModel) {
+      const backgroundDecisionModel = await chooseDecisionModel(prompter, undefined, options);
+      await ensureDecisionModelProvider(after, backgroundDecisionModel, options, prompter);
+      if (backgroundDecisionModel) after = { ...after, routing: { ...after.routing, backgroundDecisionModel } };
+    }
     await prompter.note(formatConfigSummary(after), loaded.exists ? "QuickStart existing/defaulted config" : "QuickStart config");
-    const issues = validateMindStoneConfig(after);
+    const issues = validateMindStoneConfig(after, { before });
     if (issues.length > 0) {
       await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
       throw new Error("MindStone config validation failed");
@@ -2326,6 +2487,8 @@ export async function runMindStoneOnboardingWizard(
       ].join("\n"),
       "Manual setup",
     );
+    // The config as it was before setup, so an id already in it isn't counted against setup (configIdIssues).
+    const manualBefore = loadMindStoneConfig(configPath).config ?? {};
     configResult = await runMindStoneConfigWizard(prompter, {
       ...options,
       configPath,
@@ -2337,7 +2500,7 @@ export async function runMindStoneOnboardingWizard(
       applyOnboardingPreferences(applySelectedProfile(configResult.config, selectedProfile), selectedPreferences),
       selectedIdentity,
     );
-    const issues = validateMindStoneConfig(profiledConfig);
+    const issues = validateMindStoneConfig(profiledConfig, { before: manualBefore });
     if (issues.length > 0) {
       await prompter.note(issues.map((issue) => `- ${issue}`).join("\n"), "Config validation failed");
       throw new Error("MindStone config validation failed");

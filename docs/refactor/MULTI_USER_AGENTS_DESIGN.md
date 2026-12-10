@@ -1,0 +1,1808 @@
+# Multi-user agents, Admin permissions, sign-in providers, sandboxes and browser access: design
+
+Status: **DESIGN APPROVED / NOT IMPLEMENTED.** Nothing in this document changes code, config or a README
+claim. The project lead approved this design on 2026-12-07, with every recommended option in section 17.
+The issues in section 19 are filed; build follows the dependency order in section 16.
+
+Evidence is pinned to two commits, read on 2026-12-07:
+
+- MindStone-Agent `origin/main` at `f092bb3e` (Release 0.3.1-beta). Paths with no repo prefix
+  are in this repo.
+- mindstone-console `origin/main` at `4f80c33fb` (Release 0.2.1-beta). Paths prefixed `console:`
+  are in that repo.
+
+A claim with no file:line is marked as a proposal, an inference, or unknown.
+
+---
+
+## 0. Context and the ask
+
+The main enterprise setup is MindStone-Agent and the MindStone Console on one server, with
+employees using a browser, Copilot-style ("an enterprise deploying on its own server" below).
+
+Today only the Admin gets the agent features (memory, Documents, tools, skills, personas), and
+Users get plain chat. `console:README.md:39` says: "A Console admin is the agent's owner. Memory
+and recall, the Documents page, tools (the sandbox, MCP servers and the plan) and delegation apply
+to admins' chats only." The project lead expected Users to have agents, several each, eventually in the
+style of a consumer assistant where a person keeps many named agents.
+
+The project lead's spec, verbatim:
+
+> "The admin is there for user management and setting what users are allowed to do. The users
+> should be able to create agents and enable/disable personas on their agents. The admin can
+> create skills and personas and make them available to users/agents. Users should be able to use
+> the skill builder, and the skills they create are available to their agents. There should be an
+> option to share their skills upon admin approval. They should also be able to request personas
+> to be built by the admin."
+
+The project lead's later corrections and additions:
+
+- **Entra ID is an option, not a requirement.** The Admin turns it on. Local accounts stay the
+  default.
+- **Identity and integrations are pluggable.** Microsoft comes first, then Google and AWS. That
+  covers sign-in, model-endpoint identity and integrations.
+- **Many agents per User.** Each agent has its own memory, personas and skills.
+- **A sandbox per agent**, at minimum per User. It needs an isolated workspace, resource limits,
+  egress approvals scoped to the User and agent, an Admin policy over who may use it, and cleanup.
+- **Computer use (#229) is a later phase.** It is off by default, runs under approval policy,
+  and runs in an isolated desktop or VM.
+
+Two more requirements from the PM: Admins never read Users' chats (also in #324), and browser
+access must work out of the box. It is off at install, and the Admin turns it on from the Console.
+
+---
+
+## 1. Terms
+
+This document uses the project lead's terms throughout.
+
+| Term | Meaning |
+|---|---|
+| **Admin** | The overall governing admin. Manages users and sets what Users may do. In LibreChat this is `SystemRoles.ADMIN` (`console:packages/data-provider/src/roles.ts:27-36`). |
+| **User** | A standard user (`SystemRoles.USER`). New accounts get this role by default (`console:packages/data-schemas/src/schema/user.ts:64-67`). |
+| **Owner** | The owner of a user account, or whoever created an agent. An agent's Owner is a User or an Admin. |
+| **Agent** | (new) A named assistant with its own memory, recall index, transcripts, Documents, weights, personas, skills and sandbox, owned by one Owner. An Owner can have many. |
+| **Persona** | An Admin-made overlay (`PERSONA.md`, skills, workflows, knowledge bases), as in `docs/operations/PERSONAS.md`. |
+| **Skill** | Instructions the agent loads. Three kinds: Admin-made, User-private, and shared (User-made, approved by an Admin). |
+| **Sign-in provider** | (new) An external identity source for Console accounts, for example Entra ID. Optional. Local accounts are the default. |
+| **Workload identity provider** | (new) How the gateway itself authenticates to a model endpoint or an integration without a stored key, for example an Azure managed identity. |
+
+**Why the terms matter.** In the code and docs today, "owner" mostly means the Admin, and that hid
+this gap. "Owner" means three things now:
+
+1. **The Console admin.** A Console turn whose role header is `admin` gets the `"owner"`
+   audience (`packages/mindstone-gateway/src/index.ts:2079-2084`).
+2. **The install owner.** Any caller holding the service token with no role header: the CLI,
+   webchat, REST, RPC and integrations (`index.ts:2083`; `packages/mindstone-core/src/memory/experiential-weights.ts:90`).
+3. **A connector's owner.** The verified sender of a direct message, or the connector owner's turns in an
+   `ownerChannels` channel (#61; `index.ts:1070-1077`).
+
+In the target, meaning 1 becomes **Admin** and meaning 2 becomes **the Admin's agent** (section
+13). Meaning 3 already matches §1's sense of Owner (the person who owns the agent), so it stays
+"owner" and is qualified as `agentOwner`. Section 12 has the renames.
+
+**"Agent" collides too.** Today `config.agents` is an install-level list of persona profiles
+shown as models `mindstone/<agentId>` (`index.ts:1400-1413`; `console:mindstone/librechat.yaml:2-3`).
+In this document those are **Admin agents**. Users' agents are new records (section 4.2).
+
+---
+
+## 2. Current state
+
+### 2.1 How the Console forwards user and role
+
+- **Chat.** The only custom endpoint, `MindStone`, uses the gateway service token as its `apiKey`
+  (`console:mindstone/librechat.yaml:51-53`). It sends these templated headers
+  (`console:mindstone/librechat.yaml:76-90`):
+  - `x-mindstone-user-id: {{LIBRECHAT_USER_ID}}`
+  - `x-mindstone-user-role: {{LIBRECHAT_USER_ROLE}}`
+  - `x-mindstone-conversation-id`
+  - `x-mindstone-history: full`
+  - `x-mindstone-parent-message-id`
+
+  The fork's custom-endpoint initialization copies these headers unresolved
+  (`console:packages/api/src/endpoints/custom/initialize.ts:114-116`). They are resolved at request
+  time by `resolveConfigHeaders` (`console:packages/api/src/utils/headers.ts:163`) and
+  `resolveHeaders` (`console:packages/api/src/utils/env.ts:637`). Those cover chat
+  (`console:packages/api/src/agents/run.ts:2340`), titles
+  (`console:api/server/controllers/agents/client.js:6085`), activity labels
+  (`console:packages/api/src/agents/activityLabels/host.ts:483`) and the model list
+  (`console:packages/api/src/endpoints/models.ts:97`, `:241`). Chat requests carry no admin token.
+- **Admin proxy.** `/api/mindstone/admin/*` and `/api/mindstone/files/*` require `ACCESS_ADMIN`,
+  plus `READ_CONFIGS` for GET and `MANAGE_CONFIGS` for writes
+  (`console:api/server/routes/mindstone.js:23-26`, `:283-285`). Only allow-listed paths pass
+  (`:48` onward; 404 at `:431-439`). It sends the service token, the admin credential, the user
+  id, and a **hard-coded** `x-mindstone-user-role: 'admin'` (`:454-460`; files `:363-368`).
+  Forged browser `x-mindstone-*` headers are replaced (`console:api/server/routes/__tests__/mindstone.spec.js:1218-1231`).
+- **Routes for any signed-in user:**
+  - `/api/mindstone-usage` sends `admin` when the user has `ACCESS_ADMIN` and `READ_CONFIGS`
+    (capabilities, not the role), else `user` (`console:api/server/routes/mindstoneUsage.js:60-78`, `:117-123`).
+  - `/api/mindstone-plan` sends the real LibreChat role (`console:api/server/routes/mindstonePlan.js:5-8`, `:52-58`).
+  - `/api/mindstone-model-names` uses a fixed identity: user `mindstone-console`, role `admin`
+    (`console:api/server/routes/mindstoneModelNames.js:118-126`).
+- **`req.user` is reloaded from the database on every request** by the JWT strategy
+  (`console:api/strategies/jwtStrategy.js:38`). A role change in the database therefore shows in
+  the next request's role header.
+- **Gateway side.** `forwardedUser` reads the headers (`index.ts:2116-2119`). The admin API
+  checks three things (`packages/mindstone-gateway/src/admin-api.ts:82-105`):
+  - the service token (`index.ts:8690-8692`; `packages/mindstone-core/src/security/gateway-auth.ts:105`);
+  - the admin credential `x-mindstone-admin-token`;
+  - by default, the role `admin`.
+
+  A caller with the service token and no role header is the install caller, the code's `owner` audience (`index.ts:2083`).
+
+  Two routes pass any role and hold a non-admin to their own data: the plan
+  (`index.ts:4266-4300`) and usage (`index.ts:4310-4322`). Every admin write needs a user id
+  (`index.ts:4975-4979`).
+
+### 2.2 The audience model: who gets which tools, and why
+
+- `RouteAudience` is `"owner" | "non_owner" | "tenant"` (`index.ts:1070-1078`).
+- `requestAudience`: role `admin` is `"owner"`; any other role, or an empty role header, is
+  `"non_owner"`; no role header at all is `"owner"` (`index.ts:2079-2084`).
+- `consoleTurnCaller` (`index.ts:2162-2209`):
+  - drops a `non_owner` turn's `sessionKey` and `agentId` metadata (`:2178-2180`);
+  - sets the `CONSOLE_OWNER` marker only for an `owner` turn with a user id and role `admin`
+    (`:2186`; marker `:2134-2144`; admin user holder `:2146-2160`);
+  - requires a `non_owner` turn's user id (`:2190`);
+  - keys a `non_owner` turn as `non-owner:<userId>` (`:2191-2193`).
+- `toolsAllowed = audience === "owner" || input.toolsAllowed === true` (`index.ts:3050`). The
+  second term is a connector's `toolSenders` (`index.ts:9992`). A Console User never gets it.
+- A `non_owner` Pi turn gets no extensions, skills, prompt templates, context files or built-in
+  tools, except skills and built-ins under `toolsAllowed` (`index.ts:1146-1162`, `:1260-1272`).
+  The sandbox and MCP tools are for `owner` turns only (`index.ts:1249-1259`).
+- Agent addressing: an `owner` turn may address any agent. A User may address every agent until
+  `routing.nonOwnerAgents` is set, then only those listed plus `default` (`index.ts:1609-1622`;
+  model list `:1404-1406`).
+
+| Surface | Rule today | Evidence |
+|---|---|---|
+| Auto recall | `owner` or `tenant` | `index.ts:3259` |
+| Recall of `owner` transcripts | excluded for all but `owner` turns | `index.ts:3276` |
+| Memory index in prompt | `owner` only | `index.ts:3290` |
+| Invariants | `owner`, or documents marked `invariant_audience: all` | `index.ts:3285` |
+| USER.md | removed for `non_owner` | `index.ts:2574-2580` |
+| Agent identity (IDENTITY.md) | loaded per `config.agents` entry | `index.ts:2555-2560` |
+| Handoff replay | `owner`, unscoped, one handoff file per runtime | `index.ts:2840-2848`, `:3397-3400` |
+| Identity formation, persona proposal instructions | `owner` only | `index.ts:3255-3257` |
+| Skills block | `toolsAllowed` | `index.ts:3297` |
+| Proposing a skill, a persona or a sandbox domain | `owner` only | `index.ts:3530-3534` |
+| Memory tools | `owner`, unscoped | `packages/mindstone-gateway/src/memory-tools.ts:47` |
+| `memory_save`, `working_note_add` | `CONSOLE_OWNER` marker only | `packages/mindstone-gateway/src/agent-saves.ts:96-98` |
+| `memory_feedback` | same as saves | `index.ts:3199-3216` |
+| Learning from chats | `owner`, unscoped, pi-session | `packages/mindstone-gateway/src/memory-learning.ts:123` |
+| Recall check | `owner` only | `packages/mindstone-gateway/src/recall-check.ts:54` |
+| `kb_search` | `owner` or `tenant` | `packages/mindstone-gateway/src/kb-search-tool.ts:155` |
+| `web_search`, `web_fetch` | `tools.web.audiences`, `owner` by default | `packages/mindstone-gateway/src/web-tools.ts:4`, `:475` |
+| `todo` | `tools.todo.audiences`, `owner` by default | `packages/mindstone-core/src/tools/todo.ts:57` |
+| `delegate` | `owner`, or `non_owner` with `routing.delegation.nonOwner` | `packages/mindstone-gateway/src/delegate.ts:100-118` |
+| Reply metadata (persona, skills, diagnostics, recall chunk ids) | stripped for `non_owner` | `index.ts:2225-2247` |
+
+### 2.3 Where memory, recall, Documents, skills, personas and the sandbox live
+
+All paths come from `runtimePathsFromEnv` (`packages/mindstone-core/src/paths/runtime.ts:16-33`).
+Every store below is **one per install**.
+
+| Store | Location | Scope today | Evidence |
+|---|---|---|---|
+| Memory files, MEMORY.md, journals | `<dataDir>/memory`, `<dataDir>/journals` | one per install, `class: "shared"` | `runtime.ts:29-32`; `experiential-weights.ts:110-111` |
+| Transcripts | `<dataDir>/transcripts` | one folder; the session key names the Console user (`console:<user>` or `non-owner:<user>`) | `runtime.ts:28`; `experiential-weights.ts:92-105` |
+| Recall index (SQLite) | `<dataDir>/vectors` | one database; `non_owner` turns left out unless `memory.transcripts.includeNonOwner` | `sqlite-memory.ts:803-806`, `:927-937`; `packages/mindstone-core/src/config/types.ts:157` |
+| Recall filter | (in the query) | App Engine scope only, so an unscoped `owner` query sees every unscoped transcript; every Console admin's chats reach every other admin's recall (inference from the filter, not tested live) | `sqlite-memory.ts:1860-1872`, `:2040-2054` |
+| Documents | shared KB `documents` under `<dataDir>/knowledgebases` | `owner` turns and App Engine runs; "A regular Console user's chat: no." | `docs/operations/KNOWLEDGEBASES.md:523-575` |
+| Skills | `skillsDirFromConfig`, one directory plus drafts | `owner` and `toolsAllowed` turns | `index.ts:4737-4770`, `:3297` |
+| Personas | `personasDirFromConfig`; one install-wide `personas.active` | install-wide | `index.ts:4743`, `:4800-4840`; `docs/operations/PERSONAS.md:89-100` |
+| Experiential weights | front matter, `<dataDir>/memory-weights/state.json`, `<dataDir>/logs/memory-weights.jsonl` | `mayWeighMemory` rule by the conversation's `ownerKey` | `experiential-weights.ts:24`, `:66-70`, `:134-148` |
+| Learned list | admin route | each admin sees their own plus every "install" memory | `index.ts:4422-4464` |
+| Working note | per session; admin route takes any session key | no ownership check on the route | `index.ts:4500-4530` |
+| Handoff | one current handoff file per runtime | replayed only into its own session | `index.ts:2840-2848` |
+| Files out (#219) | `<dataDir>` file store, with session key and audience in meta | any admin downloads any file id | `index.ts:1080-1081`, `:4532-4558` |
+| Approvals | `<dataDir>/approvals/actions.json` | one queue, Admin-only in the Console | `packages/mindstone-core/src/channels/approval.ts:205-208`; `console:client/src/routes/index.tsx:183` |
+| Admin permissions | `readAdminPermissions(dataDir)`, `advancedSettings` only | install-wide | `admin-api.ts:773-779`; `index.ts:4418-4420` |
+| Pi sessions | `<runtimeDir>/pi-sessions` | one folder | `runtime.ts:24` |
+| Sandbox | one container, uid 1000, `/workspace` tmpfs, a working folder per conversation | no isolation between folders; one exec token; one egress allow-list | `deploy/docker/compose.yml:103-128`; `packages/mindstone-gateway/src/sandbox-tools.ts:20-21`, `:71-74`; `index.ts:1197-1208` |
+
+### 2.4 The approval flow
+
+`ApprovalStore` holds these proposed-action kinds (`approval.ts:39-47`): `connector_send`,
+`memory_write`, `connector_mutation`, `persona_create`, `skill_install`, `workflow_create`,
+`persona_kb_create` and `sandbox_egress`. A skill proposal writes nothing until approved
+(`approval.ts:76-90`).
+
+The admin API lists and reads approvals (`index.ts:4707-4736`) and decides them at
+`index.ts:5715-5730`. Approving `skill_install` or `sandbox_egress` needs advanced settings
+(`:5721`, `:5727`). Approval applies the skill install in core
+(`packages/mindstone-core/src/channels/approval-actions.ts:410-413`).
+
+The Console's Approvals page and pending badge are Admin-only
+(`console:client/src/components/MindStone/ApprovalsView.tsx:518-519`, `:575`, `:605-606`;
+`console:client/src/components/MindStone/pendingApprovals.tsx:73-110`). So is the Skill Builder,
+whose install step needs advanced settings
+(`console:client/src/components/MindStone/SkillsView.tsx:5-16`, `:113-116`, `:252`, `:304`, `:365`).
+
+### 2.5 LibreChat's user model, roles and sign-in
+
+- **Roles.** Two roles, `ADMIN` and `USER` (`console:packages/data-provider/src/roles.ts:27-36`),
+  with defaults at `roles.ts:143-225`. Every system capability goes to `ADMIN` at startup
+  (`console:packages/data-schemas/src/methods/systemGrant.ts:516-540`).
+- **First account.** The first registered account becomes ADMIN
+  (`console:api/server/services/AuthService.js:415-426`), and so does `create-user`
+  (`console:config/create-user.js:110`). This does not hold for OpenID (section 6.2).
+- **Accounts today.** Sign-up is off and the Admin makes accounts with `create-user`, setting
+  their first password (`docs/operations/STACK_DEPLOYMENT.md:83-91`;
+  `console:mindstone/.env.example:18-21`).
+- **Strategies.** Upstream LibreChat ships these sign-in strategies: local, LDAP, SAML, OpenID
+  (one issuer, from `OPENID_*`), Google, GitHub, Discord, Facebook and Apple
+  (`console:api/strategies/`). Of these, only OpenID maps a token claim to roles (section 6.2).
+- **What the fork turns off.** LibreChat's own agents, memories, MCP, skills and web search
+  (`console:mindstone/librechat.yaml:6-39`).
+- **Admin pages.** The MindStone pages are gated on the role in the client, for display only
+  (`console:client/src/routes/MindStoneAdminRoute.tsx:41-60`;
+  `console:client/src/routes/index.tsx:156-255`).
+
+### 2.6 The existing `non_owner` audience
+
+A Console User is `non_owner`. Their transcripts are under `non-owner:<userId>` session keys, not
+indexed unless `memory.transcripts.includeNonOwner` (`sqlite-memory.ts:883-888`, `:936-937`).
+They get no tools, skills, recall, USER.md or memory index (section 2.2). Only J14's U5 and U6 run
+as a non-admin (`console:e2e/mindstone-journey/README.md:176`).
+
+---
+
+## 3. The spec mapped to the design
+
+| Spec clause | Design | Section |
+|---|---|---|
+| "The admin is there for user management and setting what users are allowed to do." | Accounts (local by default, or an optional sign-in provider) and a User policy enforced at the gateway. The Admin does not read Users' chats. | 4.4, 5, 6 |
+| "The users should be able to create agents" | Many agents per User, each with isolated data and its own sandbox, under an Admin cap. | 4.2, 4.3, 8 |
+| "and enable/disable personas on their agents." | Per-agent persona toggles over available personas. | 9.4 |
+| "The admin can create skills and personas and make them available to users/agents." | Availability lists in the policy: for all Users, per User, or per agent. | 5 |
+| "Users should be able to use the skill builder, and the skills they create are available to their agents." | A User-private skill store, with a per-agent choice of which private skills each agent uses. | 9.1 |
+| "There should be an option to share their skills upon admin approval." | `skill_share` in the existing approval store. | 9.2 |
+| "They should also be able to request personas to be built by the admin." | `persona_request` in the approval store. | 9.3 |
+| Entra optional; Google and AWS later | Sign-in provider interface; workload identity provider interface. | 6 |
+| A sandbox per agent | Per-agent sandbox with isolation options, limits, scoped egress, policy and cleanup. | 8 |
+| Computer use later | Later phase, gated and isolated. | 10 |
+
+---
+
+## 4. Per-User agents with isolation
+
+### 4.1 Everywhere the code treats an admin as `"owner"`, and the rework
+
+The guiding change: "is this an `owner` turn?" becomes two questions. **Who is asking** (role: Admin or
+User), and **does the asker own the agent addressed** (`agentOwner`). Every per-agent feature then
+serves the agent's Owner, whoever that is, and the User policy (section 5) limits what a User's
+agent can do.
+
+| # | Place | Today | Rework |
+|---|---|---|---|
+| 1 | `requestAudience`, `index.ts:2079-2084` | role `admin`, or no role header, is `"owner"` | Returns the role (Admin, User, install caller). The audience is `agentOwner` when the forwarded user owns the addressed agent. |
+| 2 | `consoleTurnCaller`, `index.ts:2162-2209` | strips `non_owner` metadata; `non-owner:` key | Resolves `{role, userKey, agent}`. The agent comes from the model id, checked against the caller's own agents and any Admin agents they may address. Session key `user:<userKey>:<agentId>:<conversation>`. |
+| 3 | `CONSOLE_OWNER` marker, `index.ts:2134-2160` | marks the Console's logged-in admin | Becomes the agent-owner marker: the forwarded user id plus ownership of the agent, set by the gateway. |
+| 4 | Admin-only tools: `index.ts:3050`; Pi options `:1249-1273`; MCP `:1257-1259`; sandbox `:1252-1256` | `owner` turns get everything | One function, `capabilitiesForTurn(policy, caller, agent)`, is read by every tool surface. Admin agents keep today's set. A User's agent gets what the policy grants. |
+| 5 | `owner`-only memory: `memory-tools.ts:47`; `agent-saves.ts:96-98`; `index.ts:3199-3216`; `memory-learning.ts:123`; `recall-check.ts:54`; `index.ts:3290` | install memory, `owner` turns only | Serves the agent's Owner, on that agent's own store (4.3), gated by policy. |
+| 6 | `adminMayManageMemory`, `experiential-weights.ts:144-148` | an admin manages shared, their own, and every install memory | Replaced by an ownership check: only the agent's Owner, only that agent's memories. |
+| 7 | Learned list (#188, #377), `index.ts:4433-4446` | own plus "install" memories | Per-agent route for the agent's Owner. The Admin route lists the Admin's own agents only. |
+| 8 | Weights (#377): `mayWeighMemory` `experiential-weights.ts:134-137`; `weightingCallerKey` `:125`; route `index.ts:4466-4498`; settings `:6662-6690` | caller key from the `CONSOLE_OWNER` marker | Caller key is the agent's Owner. Weights files are per agent (4.3). |
+| 9 | Recall scope, `index.ts:3259`, `:3276`; `sqlite-memory.ts:1860-1872`, `:2040-2054` | one index | One recall database per agent. App Engine scope filtering stays inside it. |
+| 10 | Documents, `KNOWLEDGEBASES.md:523-575` | one shared `documents` KB | One `documents` KB per agent. Admin shared KBs reach a User's agent only through `knowledgebases.available` (5.1) or an enabled persona. A User's agent never gets today's "every shared KB" default. |
+| 11 | Skills, `index.ts:4737-4770`, `:3297`; proposing `:3531` | one directory | Admin skills directory plus a private directory per User. Section 9. |
+| 12 | Personas, `index.ts:4743`, `:4800-4840`; proposing `:3530` | one active persona per install | Admin-made. Availability set by policy, enablement per agent (9.4). |
+| 13 | USER.md, `index.ts:2574-2580`; `/admin/user` `:4946-4971` | the install's profile, for `owner` turns | One USER.md per agent Owner, kept in the agent folder. |
+| 14 | Agent identity, `loadRouteIdentityContext` `index.ts:2555-2560` | read from `config.agents` | An IDENTITY.md per User agent in its folder. Admin agents unchanged. |
+| 15 | Handoff, `index.ts:2840-2848`, `:3397-3400` | one handoff file per runtime | One handoff file per agent. |
+| 16 | Working-note route, `index.ts:4500-4530` | any admin reads any session key's note | Per-agent route checked against ownership. The admin route serves Admin agents only. |
+| 17 | Egress proposals (`allowNetwork`), `index.ts:3534` | `owner` turns, one install allow-list | Per-agent egress (section 8.4). |
+| 18 | Files out, `index.ts:4532-4558` | any admin, any id | Download checks the file's session key belongs to the caller's agent. |
+| 19 | Approvals, `approval.ts:205-208`; `index.ts:4707-4736` | one Admin queue | Records gain `ownerKey` and `agentId`. Private proposals go to the Owner's own queue. Share, persona and egress requests reach the Admin. |
+| 20 | Usage attribution, `index.ts:2219-2223` | install caller counted as `"owner"` | Counted as `admin-agent`. |
+| 21 | Console admin proxy role, `console:api/server/routes/mindstone.js:454-460` | always role `admin`, gated on capabilities | Also checks `req.user.role === ADMIN` (T1). New user routes forward the real role, as `mindstonePlan.js:52-58` does. |
+| 22 | Console usage route, `console:api/server/routes/mindstoneUsage.js:60-78`, `:122` | capabilities decide `admin` | Same fix as row 21 (T1). |
+| 23 | Model names, `console:api/server/routes/mindstoneModelNames.js:118-126` | fixed admin identity | Per-user listing (4.2). |
+
+### 4.2 Target entities
+
+The data model is User, then many agents, each with its own memory, personas, skills and sandbox.
+
+| Entity | Fields (proposal) | Notes |
+|---|---|---|
+| Admin | LibreChat account, role ADMIN | Can be several. Each can own many agents (Q2). |
+| User | LibreChat account, role USER; `userKey = consoleSessionKeyPart(LibreChat user id)` | Key from `experiential-weights.ts:79-82`. The LibreChat id stays the same when a sign-in provider is turned on, provided the account is relinked first (13). |
+| Agent | `id` (opaque, prefixed `ua-`, so it cannot collide with `config.agents`), `ownerKey`, `name`, `description`, `enabledPersonas[]`, `skills[]` (which of the Owner's private skills it uses), `sandbox` settings, `createdAt` | Kept in `<dataDir>/agents/index.json`. A User may have up to `maxAgentsPerUser` (an Admin cap, 5.1). Admin agents are today's `config.agents`. |
+| Persona | unchanged on disk, plus availability in the policy | Admin-made only. |
+| Skill | Admin (`skillsDir`), User-private (`<dataDir>/users/<userKey>/skills`), shared (copied into `skillsDir` with `sharedFrom` and the approval id) | Section 9. |
+
+**How a User's agents are listed.** The model id is the agent selector. LibreChat's model fetch
+resolves per-user header templates, and it skips the shared models cache when user-scoped headers
+are set (`console:packages/api/src/endpoints/models.ts:186-197`). So `/v1/models` can return each
+User their own agents as `mindstone/ua-<id>`. **Still to check:** whether a cache above the fetch
+(the model config LibreChat builds per request or per role) or the picker shares one list. If
+one does, the Console gets its own picker. Either way, the gateway checks ownership on every turn
+(4.1 row 2).
+
+**The chat surface (#417).** The User talks to an agent, not to a model, and the Console shows that:
+- **The agent's own name.** Replies, the conversation header and the conversation list show the
+  agent's name from its IDENTITY.md, never "MindStone". The Console already reads these names for
+  the model menu (`console:api/server/routes/mindstoneModelNames.js`: control, bidi and zero-width
+  characters removed, the setup placeholders read as MindStone, a 10-second cache). The same source
+  feeds the new places; names are rendered as text (escaped), capped in length for display, and a
+  rename shows within the cache window without a reload. This part doesn't depend on multi-user
+  and can ship first for single-agent installs (16).
+- **The header dropdown is the agent picker.** It lists the signed-in person's agents (an Admin's
+  agents, or a User's own) and "New agent" when the policy allows it (5.1). It never lists raw
+  models. Choosing an agent starts or continues a conversation with that agent.
+- **The model is chosen when the agent is created, then locked to it.** Models differ in context
+  window, tool quality and cost, and an agent's memory and behaviour settle around its model, so a
+  switch later (or per message) can drop context silently or change what the agent can do.
+  - **The Admin decides which models are available** (an allowlist in the policy, 5.1).
+  - **The User picks the model when creating a new agent,** from that allowlist. The creation form
+    shows each allowed model's context size in plain terms (for example "about 300 pages of text")
+    and its notes, with the line "This choice is permanent for this agent."
+  - **After creation the model is fixed.** The agent's settings show it read-only, with the
+    explanation: "Chosen at creation and fixed so the agent keeps a consistent memory window and
+    behaviour. To use a different model, create a new agent."
+  - **The gateway enforces it on every turn:** a request for an agent naming any other model, or a
+    model not on the allowlist at creation, is refused with a human-readable message in the reply
+    ("This agent uses <model>, chosen when it was created. To use a different model, create a new
+    agent."), never a bare 403.
+  - **Admin override** (Q21, decided): if the Admin changes a locked agent's model, for example when a
+    model is retired, the Console shows the new model's context size, warns if the conversation is
+    longer than the new window, applies the change from the next message, and audits it. This is
+    the only case the smaller-window warning applies to.
+  - **Docs:** a short section for Admins (setting the allowlist, what happens when a model is
+    removed, the override in Q21) and one for Users (choosing at creation, why it's fixed, how to
+    get a different model by creating a new agent).
+  - **Done when** (with issue 3, #391): a component test covers the creation-time choice with
+    context sizes and the permanence note, and the locked read-only display with its explanation.
+    J17 creates an agent choosing a model from the allowlist and sees it locked; J19 asserts that a
+    model outside the allowlist can't be chosen, and that a direct API attempt to change or override
+    an agent's model gets the readable refusal.
+- **Persona toggles from the header,** under the agent's name: the agent's `enabledPersonas` (9.4),
+  each with a switch, plus "Request a persona" (9.3).
+
+### 4.3 Data isolation
+
+Each agent gets a folder, `<dataDir>/agents/<agentId>/`, holding:
+
+- `memory/` (with MEMORY.md), `journals/`, learned memories, working notes, plans and the handoff;
+- `knowledgebases/documents/` (that agent's Documents);
+- `vectors/` (its own SQLite recall database);
+- `memory-weights/state.json` and `logs/memory-weights.jsonl`;
+- `USER.md` and `IDENTITY.md`.
+
+Transcripts go under `<transcriptDir>/agents/<agentId>/`, and Pi sessions under
+`<piSessionDir>/agents/<agentId>/`. The agent's sandbox workspace is in section 8.
+
+**Why a database per agent.** A query can never reach another agent's rows, whatever its filter
+says. #71 found the shared index ignored the `agentId` it was given. The cost is one SQLite file
+and one backfill per agent, which grows with the number of agents (many per User). The
+alternative is a shared index with the agent's Owner in the SQL `WHERE`, as
+`MICROSOFT_TENANT_INTEGRATION_DESIGN.md` W3b plans for its own store. It puts isolation back on
+one filter.
+
+**Chats with Admin agents (if Q3 allows them).** They go in a per-User subfolder of that Admin
+agent's transcripts. They are never indexed or learned from, and no Admin route serves them.
+
+| Data | Per agent | Shared, and how it reaches an agent |
+|---|---|---|
+| Memory, MEMORY.md, journals, learned, handoff | yes | Admin memory reaches Users' agents only per Q1 |
+| Recall index, transcripts, Pi sessions, weights | yes | none |
+| Documents | yes | Admin shared KBs only through `knowledgebases.available` or an enabled persona |
+| Working note, plan, files out | yes | none |
+| Skills | private skills per User; each agent chooses which | Admin and shared skills through the policy |
+| Personas | enablement per agent | definitions through availability |
+| Sandbox workspace | yes (section 8) | none |
+
+**Persona private KBs are Admin content.** A User who enables the persona gets that content in
+recall, and the persona's availability control says so.
+
+### 4.4 What an Admin can and cannot see
+
+| An Admin can see | An Admin cannot see, through any MindStone surface |
+|---|---|
+| Accounts and roles | A User's transcripts, Pi sessions and conversations |
+| The User policy and overrides | A User's agents' memory, recall results, learned list, weights, working note, plan |
+| Per User: number of agents and storage used (agent names per Q10) | A User's Documents, files out and sandbox workspaces |
+| Usage numbers per User (#323) | A User's private skills, until a share request |
+| The audit log: actions with ids, never content | |
+| A share request's full skill text | |
+| A persona request's text | |
+| An egress request's domain and reason | |
+| #324 classification events (excerpts per Q14) | |
+
+**What this does not protect against.**
+
+- **Host access.** Anyone with shell or Docker access to the host reads every volume. The
+  Console's MongoDB holds every conversation (`deploy/docker/compose.yml:203-214`; MongoDB runs
+  `--noauth`, on the `db` network only).
+- **Where turns go.** The Admin controls where Users' turns are sent: the model providers and
+  endpoints, the background decision model, and MCP servers (`docs/operations/STACK_DEPLOYMENT.md:109-126`;
+  the Console's Model providers and Models pages). An Admin could point an endpoint at a service
+  that logs prompts.
+  - *Mitigation:* every provider, endpoint and background-model change is audited, and a User can
+    see where their agents' turns go (provider name and host) on their own page.
+- **First passwords.** With local accounts, the Admin sets each account's first password
+  (`create-user`, `STACK_DEPLOYMENT.md:87-91`), so the Admin could sign in as that User until it
+  changes.
+  - *Mitigation (proposal, built later):* force a password change at first sign-in, and audit
+    Admin-set passwords.
+- **The sandbox manager (option A or D in 8.3).** It holds the Docker socket, which is root on
+  the host. Its limits (T16) narrow what it does on request, but a compromise of the manager is a
+  compromise of the host.
+- **Encryption.** Encryption per User at rest is not in this design.
+
+"Admins never read Users' chats" is accurate for the product's surfaces only, and the docs say so.
+
+---
+
+## 5. Admin permissions for what Users may do
+
+### 5.1 Where the data lives
+
+`<dataDir>/admin/user-policy.json` lives in the gateway volume, beside the existing permissions
+data (`admin-api.ts:773`). It is written under the admin write lock, audited like other admin
+writes (`index.ts:4975-4983`), with an etag.
+
+Fields (the defaults follow the decisions in Q5, Q6 and Q8):
+
+```json
+{
+  "version": 1,
+  "admins": { "maxAgents": 10 },
+  "users": {
+    "canCreateAgents": true,
+    "maxAgentsPerUser": 5,
+    "tools": { "memory": true, "todo": true, "kb_search": true, "web_search": false, "web_fetch": false,
+               "delegate": false, "mcp": { "<server>/<tool>": false } },
+    "sandbox": { "enabled": false, "limits": { "memory": "1g", "cpus": 1, "pids": 256, "workspace": "1g" } },
+    "computerUse": { "enabled": false },
+    "personas": { "available": [] },
+    "skills": { "adminSkillsAvailable": [], "skillBuilder": true, "sharing": true },
+    "knowledgebases": { "available": [] },
+    "documents": { "enabled": true }
+  },
+  "overrides": {
+    "<userKey>": { "...the keys that differ...": null,
+                   "agents": { "<agentId>": { "...the keys that differ for one agent...": null } } }
+  }
+}
+```
+
+- **`admins.maxAgents`** caps the agents each Admin owns (proposal: 10).
+- **Three levels.** All Users, one User, or one agent of that User. That covers "make them
+  available to users/agents". The most specific level wins, but it can never grant beyond the
+  User level (proposal).
+- **#288.** Its per-tool "allow for all users" on the MCP page is the `tools.mcp` entries.
+- **The sandbox** is off for Users until the Admin turns it on per User (8.6).
+
+### 5.2 Enforcement at the gateway
+
+- **Every turn.** `capabilitiesForTurn` reads the policy fresh, as each chat request loads the
+  config fresh (`index.ts:9164-9169`). It returns tools, personas, skills, KBs and the sandbox.
+  Ungranted tools are never offered, so a call is Pi's unknown-tool error, the mechanism the save
+  tools use (`agent-saves.ts:13-14`).
+- **Every user route.** `/user/*` routes check ownership and the policy (for example
+  `canCreateAgents` and `maxAgentsPerUser` on create).
+- **Never only in the UI.** The Console reads `GET /user/capabilities` to hide what is not
+  granted, the same split as `MindStoneAdminRoute.tsx:41-48`.
+- **When changes apply.** On the next turn. A running turn keeps its tool list.
+
+### 5.3 Defaults (decided with Q5, Q6 and Q8)
+
+| Setting | Default | Why |
+|---|---|---|
+| Users can create agents | on, up to 5 each (Admin cap) | The spec, with many agents per User. The cap guards disk and index count (Q5). |
+| Memory tools on own agent | on | Own memory. |
+| `todo`, `kb_search` | on | Touch only the User's own agent. |
+| `web_search`, `web_fetch` | off | #288 opt-in; `owner`-only today (`web-tools.ts:4`). |
+| MCP tools | off, per tool | #288; the calls use org credentials (T7). |
+| Sandbox | off; the Admin turns it on per User | Section 8. |
+| Computer use | off | Section 10. |
+| `delegate` | off | Delegation among a User's own agents is later work. |
+| Admin personas, skills, KBs | none available | The Admin chooses (Q8). |
+| Skill Builder, sharing | on | The spec. |
+
+---
+
+## 6. Sign-in providers and workload identity, pluggable
+
+### 6.1 Principles
+
+- **Local accounts stay the default.** A sign-in provider is an option the Admin turns on.
+  Nothing in sections 4, 5, 8 or 9 depends on one.
+- **Providers sit behind interfaces.** One interface for sign-in, and one for workload identity
+  (model endpoints and integrations). Microsoft is the first provider of each. Google and AWS come
+  later. No Entra-specific assumption sits outside its provider.
+- **The gateway's trust stays the same.** It trusts the Console's forwarded identity
+  (section 14), whichever provider signed the person in.
+
+### 6.2 What LibreChat already has
+
+- **OpenID strategy.** `console:api/strategies/openidStrategy.js`, with
+  `console:packages/api/src/auth/openidRoleSync.ts`. It turns on only with `ALLOW_SOCIAL_LOGIN`
+  (`console:api/server/index.js:390-391`) and with client id, PKCE or secret, issuer, scope and
+  session secret set (`console:api/server/socialLogins.js:111-118`). It reads one issuer from
+  `OPENID_*`, so it serves **one OpenID provider at a time**.
+- **Required role.** `OPENID_REQUIRED_ROLE` is a comma-separated list, checked first. A sign-in
+  is refused unless one value is present at the configured claim path
+  (`openidStrategy.js:609-663`). This role gate, with `registration.allowedDomains`
+  (`openidStrategy.js:576`), is the **only gate** on who may have an OpenID account; a new
+  account is created for anyone who passes (`openidStrategy.js:675-692`). It runs **before** the
+  admin mapping, so the list must hold both the Users value and the Admins
+  value. Azure group overage is resolved through Microsoft Graph (`:630-643`).
+- **Admin mapping.** `OPENID_ADMIN_ROLE`, with its path and token kind, makes the user ADMIN. An
+  ADMIN whose value is gone is demoted at that sign-in (`openidStrategy.js:708-750`). Generic role
+  sync never changes an existing ADMIN (`:754-763`; `openidRoleSync.ts:101`).
+- **New accounts.** A new OpenID user gets USER (`openidStrategy.js:679-692`). The provider's
+  object id is stored as `idOnTheSource` (`:701`). The first-user-is-admin rule does not apply.
+- **An existing local account with the same email is refused.** A user found by email whose
+  `provider` is not `openid` fails with `AUTH_FAILED`
+  (`console:packages/api/src/auth/openid.ts:251-264`). Turning a provider on for an install whose
+  accounts were made with `create-user` therefore needs a relink step first (section 13).
+- **Session length.** By default, sessions last 15 minutes and refresh tokens 7 days
+  (`console:.env.example:891-892`).
+- **Other strategies.** Google and the other social strategies sign people in but map no roles.
+  SAML and LDAP exist upstream; their role mapping is not checked here.
+- **The fork adds nothing** for OpenID or any provider: no config, docs or journey. It sets
+  `ALLOW_SOCIAL_LOGIN=false` (`console:mindstone/.env.example:20-21`).
+
+### 6.3 The sign-in provider interface (Console side)
+
+A provider is a record the Admin creates in a new Console page, **Sign-in** (proposal). It is
+stored without its secret in `<dataDir>/admin/sign-in.json`. The client secret is write-only:
+the Console never shows it again, and it goes only to `console.env` (7.4).
+
+```json
+{
+  "kind": "entra | google | aws-cognito | oidc",
+  "enabled": false,
+  "issuer": "https://...",
+  "clientId": "...",
+  "clientSecret": "(secret, see 7.4)",
+  "usePkce": false,
+  "roles": { "tokenKind": "id", "claimPath": "groups", "userValues": ["..."], "adminValues": ["..."] },
+  "localSignIn": "on | breakglass | off"
+}
+```
+
+**Each kind fills defaults and checks its own rules.** The rendering step writes LibreChat's
+`OPENID_*` values: `OPENID_REQUIRED_ROLE` is the union of `userValues` and `adminValues`, and
+`OPENID_ADMIN_ROLE` is `adminValues`. They are applied through the host agent (7.3).
+
+| Kind | Renders to | Issuer | Who may sign in | Role source | Status |
+|---|---|---|---|---|---|
+| `entra` (first) | LibreChat OpenID strategy (`OPENID_*`) | `https://login.microsoftonline.com/<tenant id>/v2.0` (a single tenant) | the Users and Admins values (union) | `groups` (object ids) or `roles` (app roles, Q15) | First provider. Untested in this fork (6.4). |
+| `aws-cognito` (later) | OpenID strategy | the user pool's issuer | the Users and Admins groups | `cognito:groups` through the generic claim path | Inference from the generic strategy; not tested. |
+| `google` (later) | OpenID strategy, with Google's issuer | `https://accounts.google.com` | the Workspace domain: `OPENID_REQUIRED_ROLE_PARAMETER_PATH=hd`, `OPENID_REQUIRED_ROLE=<domain>`, plus `registration.allowedDomains` | Google's tokens carry no groups. Roles are set in the Console (Q18 A) or read from Google's directory (Q18 B, new code). | Not tried. |
+| `oidc` | OpenID strategy | any | configured values | configurable claim path | Same mechanism as `entra`. |
+
+**Never render a provider with an empty required-role list.** With no required role, the OpenID
+strategy creates an account for anyone the issuer signs in (`openidStrategy.js:675-692`). The
+Console refuses to save such a record.
+
+**Google is rendered through the OpenID strategy, not LibreChat's Google strategy.** The Google
+strategy has no role or domain gate beyond `allowedDomains`, and its accounts use
+`provider: "google"` (`console:api/strategies/socialLogin.js:98-105`). Going through OpenID
+keeps one gate and one relink path. The cost is that Google then takes the single OpenID slot.
+
+**One OpenID provider at a time.** LibreChat reads one issuer, so the Console offers one OpenID
+provider at a time. Several would mean changing LibreChat's strategy registration, and is not
+designed here.
+
+**Entra specifics** (inside the `entra` kind only):
+
+- The app registration: web redirect URI `https://<public address>/oauth/openid/callback`.
+- A groups claim carries group **object ids**, not names.
+- Assigning app roles to groups needs Entra ID P1 or higher. Assigning them to individuals does
+  not.
+- Overage past 200 groups needs Graph access (`OPENID_GRAPH_SCOPES`,
+  `console:.env.example:1076`).
+- `DOMAIN_SERVER` must be on HTTPS, since the callback is built from it
+  (`openidStrategy.js:947`).
+
+**Mapping to the gateway's headers.** Nothing changes on the wire. `x-mindstone-user-id` is the
+LibreChat user id, and `x-mindstone-user-role` is LibreChat's role, which the provider's mapping
+sets at sign-in.
+
+### 6.4 What is verified and what is untested
+
+| Item | State |
+|---|---|
+| Role placeholder after a role change | **Verified:** `req.user` is reloaded per request (`jwtStrategy.js:38`), so the header follows the database. The database role changes only at a sign-in. |
+| Existing local account with the same email | **Verified:** refused (`openid.ts:251-264`); relink needed (13). |
+| Required role checked before admin role | **Verified** (`openidStrategy.js:609-663`). |
+| A real Entra tenant end to end | Untested. |
+| Group overage through Graph | Untested. |
+| Whether a refresh re-reads claims, or only an interactive sign-in does | Not verified. The demotion code is in the sign-in callback (`openidStrategy.js:746-750`). |
+| Email sign-in beside a provider (`ALLOW_EMAIL_LOGIN`) | Untested. |
+| Sign-out and the provider's end-session redirect | Untested. |
+| AWS Cognito and Google | Not tried. |
+
+### 6.5 Group drift
+
+When someone is removed from the Admins group, the demotion happens at their next sign-in (6.2).
+Until then, with the default refresh lifetime of 7 days (`console:.env.example:892`), they keep
+ADMIN. Q11 has the options.
+
+When someone is removed from every allowed group, their next sign-in is refused, but a live
+session is not ended. This is an inference from the same code.
+
+### 6.6 The workload identity provider interface (gateway side)
+
+**What exists today.** The enterprise provider form already lists a keyless option as "planned"
+for each cloud:
+
+- Azure: "Microsoft Entra ID / managed identity" (`packages/mindstone-core/src/provider/enterprise.ts:67`);
+- Bedrock: assume an IAM role (`:82`), and access keys, also planned (`:83`);
+- Vertex: workload identity federation (`:98`).
+
+The Azure key reaches the embedder as an `api-key` header (`enterprise.ts:461-464`). Chat goes
+through Pi's `azure-openai-responses` provider, which takes a key
+(`MICROSOFT_TENANT_INTEGRATION_DESIGN.md` §2, W2).
+
+**One interface (proposal):**
+
+```ts
+interface WorkloadCredentialProvider {
+  kind: "azure-managed-identity" | "azure-workload-federation" | "azure-certificate"
+      | "aws-instance-role" | "aws-assume-role" | "gcp-workload-identity";
+  // Returns what a request needs: a Bearer token for Azure, signed-request credentials for AWS,
+  // an access token for Google. Cached per audience and refreshed before expiry.
+  credentialsFor(audience: string): Promise<Credential>;
+}
+```
+
+- **Model endpoints.**
+  - Azure is first. A wrapper gives Pi's `azure-openai-responses` provider a token provider in
+    place of a key, and the embedder sends Bearer. The audience is the one W2 settles
+    (`MICROSOFT_TENANT_INTEGRATION_DESIGN.md` §2 W2, §5).
+  - Token sources: a managed identity on an Azure VM or Container App; or workload identity
+    federation, or a certificate, for a server outside Azure. No client secret is stored
+    (`MICROSOFT_TENANT_INTEGRATION_DESIGN.md` D2).
+  - Bedrock (role) and Vertex (workload identity) come later, behind the same interface.
+- **Integrations.** Connectors (`docs/operations/CONNECTORS.md`, #16) ask the same interface for
+  credentials by audience. Microsoft Graph (mail, Teams) is first, matching the tenant design's W4
+  token module ("cached per audience"), which this design adopts rather than adding a second one.
+  Google and AWS integrations later reuse the interface.
+- **Two deployments side by side.** The tenant design's Digital Employee keeps a channel's memory
+  as the employee's (D4). A connector turn runs as the agent that owns the connector, normally an
+  Admin agent, so D4 is unchanged.
+
+---
+
+## 7. Browser access, turned on by the Admin
+
+### 7.1 Today
+
+Both ports are published on loopback only. A TLS reverse proxy is added by hand
+(`deploy/docker/compose.yml:25-26`, `:86-89`, `:168-170`; `docs/operations/STACK_DEPLOYMENT.md:42-81`).
+Sign-in needs HTTPS, because the session cookies are `Secure` (`STACK_DEPLOYMENT.md:46`).
+Changing `console.env` needs `docker compose up -d` (`STACK_DEPLOYMENT.md:81`).
+
+**Scope.** This section covers the stack install (`install-stack.sh`). Native installs keep the
+manual proxy in `STACK_DEPLOYMENT.md` §3 and `console:README.md:155-157`.
+
+### 7.2 Which proxy
+
+| Option | For | Against |
+|---|---|---|
+| **Caddy** (proposed) | Automatic certificates built in; takes an uploaded certificate; small config; already documented (`STACK_DEPLOYMENT.md:57-63`) | One more image to pin and update |
+| nginx | In the console repo already (`console:client/nginx.conf:92-106`, HTTPS commented out) | Needs certbot for automatic certificates; buffering must be right for streaming (`STACK_DEPLOYMENT.md:65-79`) |
+| Traefik | Automatic certificates | Usually reads the Docker socket. The internet-facing proxy must never hold it; in this design the sandbox manager (8.3) is its only holder. |
+
+**How Caddy fits the stack:**
+
+- It runs as compose service `proxy`, under a `web` profile that is not active at install, so a
+  fresh install stays loopback-only.
+- It joins a new `edge` network with the Console only, never `app` (the gateway) or `db`.
+- It publishes 443, and 80 only for the certificate challenge and the redirect.
+- Its `/data` (certificates, ACME account) is a named volume.
+
+**The profile must survive updates.** `install-stack.sh` overwrites `COMPOSE_PROFILES` when
+`--with-ollama` or `--without-ollama` sets the Ollama mode (`install-stack.sh:663-668`, written at
+`:819-823`). The updater re-runs the installer. The installer must keep `web` in both cases.
+Issue 1 changes that.
+
+### 7.3 How the Console triggers the change safely
+
+The Console cannot restart its host and holds no Docker socket. The stack already has a host
+agent: the #322 updater. An Admin's request goes into the gateway's data folder. The updater, run
+every minute by launchd or a systemd user timer as the install's user, reads it with the host's
+Docker, checks it, applies it, health-checks and rolls back. Its status comes back read-only
+(`packages/mindstone-gateway/src/update-apply.ts:1-11`; `deploy/updater/mindstone-updater.sh:1-19`;
+`install-stack.sh:64-68`; `compose.yml:61-62`, `:84-85`).
+
+**The host agent becomes the default for new stack installs** (proposal), since browser access
+and sign-in settings need it. Per-agent sandboxes do not use it: they use the sandbox manager
+(8.3), because a start must take seconds. `--without-updater` still opts out.
+Without it, the Console shows the exact command for each change, as the Updates card does (#357).
+
+Browser access is a second request type:
+
+1. **The Admin's form.** Public host name; certificate mode (automatic or uploaded); the uploaded
+   certificate and key (PEM).
+2. **Gateway checks** (`POST /admin/web-access`, advanced settings, audited):
+   - the host name is a valid DNS name;
+   - for an upload: the key matches the certificate, the names cover the host name, the
+     certificate is in date, and the chain is complete.
+
+   It then writes the request (7.4).
+3. **The host agent:**
+   - takes the request, removes it at once, and checks it again with its own rules;
+   - backs up `console.env`, the Caddyfile and `.env`;
+   - writes `DOMAIN_CLIENT` and `DOMAIN_SERVER` (`STACK_DEPLOYMENT.md:48-53`), the Caddyfile and
+     the certificate files (host folder, mode 600, mounted read-only into Caddy), and keeps
+     `COMPOSE_PROFILES` with `web`;
+   - runs `docker compose up -d proxy console`.
+4. **Health checks from the host:**
+   - Caddy is running;
+   - a TLS handshake to the public name on the host's address shows the expected certificate;
+   - `https://<host>/api/config` answers through the proxy;
+   - the sign-in page loads.
+5. **Rollback.** A failed check restores the backups, runs `docker compose up -d` again (stopping
+   the proxy if it was off), checks the loopback Console, and records `rolled_back` with the step
+   that failed.
+6. **Off** is the same request with `mode: off`.
+
+The Console warns before confirming that the Admin will sign in again at the new address.
+
+### 7.4 Secrets in host-agent requests
+
+The TLS key, and a sign-in provider's client secret (6.3), pass from the Console through the
+gateway's data volume to the host agent. They:
+
+- are written to a separate file, mode 600;
+- are removed when the host agent picks the request up;
+- are left out of the updater's backup of the gateway volumes (`mindstone-updater.sh:14`);
+- are never logged, audited or echoed.
+
+They end up only in `console.env` (mode 600, `compose.yml:9-10`) or the certificate folder.
+
+### 7.5 Certificates
+
+| Mode | Works when | Notes |
+|---|---|---|
+| Automatic (ACME HTTP challenge) | The name resolves publicly to this server and port 80 is reachable | Renewed by Caddy. Many internal servers can't meet this. |
+| Automatic, internal ACME directory | The enterprise CA speaks ACME | A setting for the directory URL. Untested. |
+| Uploaded | Any network | The Console warns 30 days before expiry (proposal). |
+| DNS challenge | Public DNS with an API | Needs DNS credentials. Not in issue 1. |
+
+### 7.6 Checking sign-in from another machine
+
+The host checks prove the proxy and the certificate. They cannot prove that another machine
+reaches the server, so the Console adds a guided check:
+
+1. It shows a one-time link and QR code, `https://<host>/mindstone/access-check/<nonce>`, valid for
+   15 minutes.
+2. The Admin opens it on another device and signs in.
+3. The page records success when the request arrives through the proxy, from an address other
+   than the server's own, with a valid session.
+4. After that sign-in, the server checks that the `Set-Cookie` it sent marked the session
+   cookie `Secure`, and that the cookie came back over HTTPS.
+
+The result ("Signed in from another device at <time>, from <address>") is kept in the web-access
+status. A failure names the step that failed: name resolution, TLS or sign-in. The nonce works
+once.
+
+### 7.7 Security of exposing it
+
+- **What is reachable.** Only the Console. The gateway, MongoDB (`--noauth`, `compose.yml:214`)
+  and Meilisearch stay on networks the proxy does not join.
+- **Accounts.** Self sign-up stays off (`STACK_DEPLOYMENT.md:85`). With local accounts, the Admin
+  makes each account. Forcing a password change at first sign-in is a proposal, built later
+  (4.4).
+- **Proxy settings.**
+  - `TRUST_PROXY=1` matches one hop (`STACK_DEPLOYMENT.md:55`).
+  - TLS 1.2 or later, and HTTP redirects to HTTPS.
+  - HSTS is a setting, not forced.
+  - Caddy's admin endpoint is off.
+  - The body limit stays 50 MB (`STACK_DEPLOYMENT.md:77`).
+- **Sign-in rate limits** are LibreChat's. Not verified in this fork; issue 1 checks them.
+- **Address allow-list.** An optional one (Caddy `remote_ip`), off by default.
+- **Exposure widens every threat in section 14.**
+
+---
+
+## 8. A sandbox per agent
+
+**A prerequisite that ships first.** A separate, small item is already in progress: an
+Admin-configurable shell tools control in the Console, with three settings: **Off**, **Sandbox**
+or **On-server**. The per-agent sandbox below builds on top of it. That item is not one of this
+epic's issues.
+
+### 8.1 Today
+
+- **One sandbox container** on an internal network with no route out except the egress proxy.
+  It runs as uid 1000 with a read-only root, no capabilities and no new privileges, with limits on
+  memory, CPU and processes (`deploy/docker/compose.yml:97-128`).
+- **One shared workspace.** Each conversation gets a working folder under `/workspace`
+  (`packages/mindstone-gateway/src/sandbox-tools.ts:20-21`, `:71-74`). All folders belong to the
+  same uid in the same container, so a command in one conversation can read every other
+  conversation's folder. The folders are a convention, not isolation.
+- **One exec token** for the exec server (`index.ts:1197-1208`).
+- **One install-wide allow-list** (`sandbox.egress.allow`) for egress, with `owner`-only domain
+  proposals (`index.ts:3534`).
+- **Only `owner` turns** get the sandbox (`index.ts:1249-1256`).
+
+### 8.2 Requirements (project lead)
+
+1. An isolated workspace per agent (at minimum per User): no User or agent can read another's
+   files.
+2. Resource limits per sandbox.
+3. Network egress approvals scoped per User and agent.
+4. An Admin policy over who may use the sandbox, turned on per User.
+5. Cleanup when an agent or a User is removed.
+
+### 8.3 The isolation mechanism: options (decided in Q7: A, or D where the host supports it)
+
+| Option | Isolation | Limits | Egress per agent | Cost and risk |
+|---|---|---|---|---|
+| **A. A container per agent, started on demand and stopped when idle** (proposed) | Separate filesystem, process and network namespaces per agent; one workspace volume each | Docker's own memory, CPU, pids and tmpfs size, per container | Each container gets its own proxy credential; the egress proxy maps it to that agent's list | A **sandbox manager** service must create containers, so it holds the Docker socket or rootless Podman: a high-privilege component (T16). Start-up latency on first use. Memory grows with active agents. |
+| B. A container per User, a uid per agent inside it, through a small privileged launcher | Strong between Users, weaker between one User's agents (same kernel namespaces, shared `/tmp` unless private mounts) | Per-container limits only; per-agent limits need cgroup delegation inside the container | Per-User credential, per-agent lists by uid at the proxy (needs the launcher to tag traffic) | **Main cost:** the launcher needs `CAP_SETUID` and `CAP_SETGID` and can't run under `no-new-privileges`, so the container loses today's baseline (`compose.yml:110-114`). Fewer containers. The launcher is setuid-like code inside the sandbox (T15). |
+| C. One container, a uid per agent, through a privileged launcher | Separate home folders, mode 0700; same kernel namespaces for all | Hard: needs cgroup v2 delegation to the container, often unavailable | By uid, through the launcher | **Main cost:** the same loss of the baseline as B. Least resource use. An escape from one uid reaches everyone (T15). |
+| D. A as above, under a hardened runtime (gVisor or Kata Containers) | Strongest against kernel escapes | as A | as A | The host must install the runtime. More latency. Not every host supports it. |
+
+**What every option keeps:**
+
+- the sandbox network has no route out except the egress proxy;
+- each sandbox gets its own exec token, so one sandbox's token cannot drive another's exec server.
+
+**What A and D also keep, and B and C cannot:** a read-only root, no capabilities and no new
+privileges (`compose.yml:110-114`).
+
+**Networks (A and D).** Each running agent container gets its own internal network, so sandboxes
+cannot reach each other.
+- The manager creates the network when the container starts and removes it when the container
+  stops for idleness.
+- The manager connects the egress proxy and the gateway to each new network, and disconnects
+  them on stop.
+- Docker's default address pool allows about 30 bridge networks (configurable in the host's
+  `daemon.json`), so running sandboxes are capped below that pool (`sandbox.maxRunning`, 8.4).
+
+**The manager.** With A or D, a `sandbox-manager` service is the only holder of the Docker
+socket, which is root on the host.
+- It reaches Docker through a filtering socket proxy, or runs against rootless Docker or Podman.
+- It accepts one fixed request type, "start, stop or remove the sandbox for agent X with limits
+  L", from the gateway, with its own token.
+- It validates agent ids against `^ua-[a-z0-9]+$` and caps limits at the policy maximum.
+- It refuses every other image, every host mount and every added capability.
+- It shares a network only with the gateway.
+- It audits every request.
+
+The host agent (7.3) is not used here, because a start must take seconds, not up to a minute.
+
+### 8.4 Resource limits and egress approvals
+
+- **Limits.** The policy sets them per User and per agent (5.1): memory, CPUs, pids, workspace
+  size and a command timeout (today `sandbox.commandTimeoutSeconds`, `index.ts:1200-1205`). The
+  manager applies them at container creation.
+- **How many run at once.** `sandbox.maxRunning` (proposal: 8, kept below the network pool,
+  8.3). At the limit, the manager stops the least-recently-used sandbox, or refuses the start if
+  every running one is busy.
+- **Egress lists.** An agent's list is the Admin's install list plus domains approved for that
+  agent.
+- **Proposals.** A `sandbox_egress` proposal from a User's agent (`allowNetwork`, today `owner`-only
+  at `index.ts:3534`) carries `ownerKey` and `agentId`.
+- **Who approves.** An Admin approves, with advanced settings as today (`index.ts:5727`).
+  Approval adds the domain to that agent only, unless the Admin chooses "all of this User's
+  agents" or "install-wide". Q17 asks whether a User may approve within an Admin allow-list.
+
+### 8.5 Cleanup
+
+- **Removing an agent:**
+  - the manager stops and removes its container and network;
+  - its workspace volume is deleted;
+  - its exec token and proxy credential are revoked;
+  - its egress entries are removed;
+  - its files-out entries expire as today.
+- **Removing a User** does the same for each of their agents.
+- **Idle agents.** Containers stop after a set idle time (proposal: 30 minutes).
+- **Workspace persistence and size.** A plain Docker volume can't be size-capped. The choices
+  (Q7 sub-question):
+  - tmpfs, capped, lost on restart (today's behaviour);
+  - a persistent folder on an XFS filesystem with a project quota per agent;
+  - a fixed-size loop image per agent, mounted when the container starts.
+- **Reconciliation.** The manager labels every container, network and volume it makes. On start,
+  and periodically, it removes labelled objects with no live agent, and stops sandboxes that
+  exceed policy.
+- **Updates.** An update stops running sandboxes, so they restart on the new image.
+- **Uninstall.** `--uninstall` removes manager-labelled containers and networks and keeps the
+  workspaces, as it keeps other data (`STACK_DEPLOYMENT.md:142`).
+
+### 8.6 Admin policy
+
+- `users.sandbox.enabled` is off by default and turned on per User (and optionally per agent).
+- A User without it gets no sandbox tools, so a call fails at the gateway.
+- The Admin's own agents keep today's behaviour until the manager exists. After that, each Admin
+  agent also gets its own sandbox.
+
+---
+
+## 9. Users' work
+
+### 9.1 Skill Builder for private skills
+
+**Gateway routes.** `/user/skills/*` mirror the admin skill routes (`index.ts:4737-4800`; drafts
+`:5178`), on `<dataDir>/users/<userKey>/skills` only.
+- The gate is the any-role pattern of the plan and usage routes (`index.ts:4266-4322`): the
+  Console credential, any role, held to the forwarded user. `skills.skillBuilder` must be on.
+- A User's install of a private skill needs no Admin approval and no advanced settings. It
+  reaches only that User's agents, and only the agents where the User adds it (`skills[]`, 4.2).
+
+**Console.** The Skill Builder (`console:client/src/components/MindStone/SkillsView.tsx`) gets a
+User mode through a new proxy, `/api/mindstone-user/*`, that forwards the real role as
+`mindstonePlan.js:52-58` does.
+
+**The agent's own proposals.** A skill proposal in a User's chat (`allowSkill`, `index.ts:3531`)
+goes to the User's own queue.
+
+**What an agent loads.** Admin skills the policy allows, plus the private skills chosen for that
+agent. The Pi options already take `additionalSkillPaths` (`index.ts:1228`, `:1266`). An id clash
+goes to the Admin skill (proposal).
+
+### 9.2 Sharing a skill, with Admin approval
+
+- **Request.** "Share" adds a `skill_share` record to `ApprovalStore` (a new kind,
+  `approval.ts:39-47`). It holds a frozen copy and the author's key.
+- **Review.** The Admin sees it on Approvals with the full text, as for `skill_install`
+  (`index.ts:4716-4736`). Approval needs advanced settings, as `skill_install` does
+  (`index.ts:5721`).
+- **Approve** installs the frozen copy into the Admin skills directory, through the same install
+  step (`approval-actions.ts:410-413`), with `sharedFrom` and the approval id. Availability is then
+  set in the policy, as for any Admin skill.
+- **Reject** keeps the record with the Admin's note.
+- **Later edits.** An author's edit doesn't change the shared copy. Sharing it is a new request
+  (Q9).
+
+### 9.3 Persona requests
+
+- A User writes a name, a purpose and free text. That adds a `persona_request` record, which is a
+  request, not an executable action: approving it applies nothing.
+- The Admin builds the persona in the existing persona editor
+  (`console:client/src/components/MindStone/PersonaEditor.tsx`), marks the request done, and links
+  the persona.
+- The persona becomes available to the requesting User through the policy. The User sees the
+  request's state on their own page.
+
+### 9.4 Persona toggles per agent
+
+- Each agent has `enabledPersonas[]`. Only personas available to that User, or to that agent,
+  can be enabled. The gateway checks this on save and on every turn, so removing availability
+  turns a persona off at once.
+- How enabled personas take part in a turn is Q4. Today the order is a persona named by the
+  request, then a workflow step, then route rules, then `personas.active`
+  (`PERSONAS.md:94-100`, `:208-211`).
+- A persona's skills and private KBs reach the agent only while it is enabled.
+- **Where the toggles live (#417):** under the agent's name in the chat header, as well as on the
+  agent's settings page. The header lists the personas available to that agent with a switch each,
+  and "Request a persona", which opens the request form (9.3). A switch saves through the same
+  route and the same checks as the settings page; nothing in the header can enable a persona that
+  isn't available.
+
+---
+
+## 10. Computer use (#229): a later phase
+
+#229 says: "The agent drives desktop apps." It is size L and timing "later".
+
+**Design constraints for that phase:**
+
+- **Off by default.** The Admin turns it on per User and per agent (`computerUse.enabled` in the
+  policy, 5.1).
+- **Never the host.** It runs in an isolated desktop container or a VM per agent, managed like
+  option A or D in 8.3: its own display server, no host display or input devices, no Docker
+  socket, egress through the same per-agent proxy.
+- **Out of this phase:** driving any other real machine or workstation. That would be a separate
+  project-lead decision.
+- **Approval policy.** The Admin sets the apps allowed inside the agent's desktop, and one of two
+  modes:
+  - *prompt*: each action, or each new app, waits for the agent Owner's approval;
+  - *allowlist*: actions inside allowed apps run without asking.
+
+  Anything outside the allowlist is refused.
+- **Audit.** Every action is recorded with time, agent, Owner, action type, app and window.
+  Typed text is never recorded. Screenshots stay in the agent's own store, not the Admin's.
+- **Dependencies:** per-agent sandboxes (issue 4b), the User policy (issue 4), signed identity
+  (issue 3b), and an approval-store extension for live action prompts.
+
+---
+
+## 11. Purview hooks (#324): noted only
+
+#324's design has a later Purview phase: read labels, map them to levels, and report events
+(`docs/operations/DATA_CLASSIFICATION_DESIGN.md:173`, §8 at `:1116`).
+
+- Each event's actor carries `userId`, audience and `agentId` (`web-tools.ts:497`). With per-User
+  agents it names the Owner and the agent.
+- A User's Documents and memory writes are entry points like the Admin's.
+
+Nothing else is in scope.
+
+---
+
+## 12. The renames plan ("owner" to "admin" where it means the Admin)
+
+Stored data is never rewritten (the record is append-only, `MICROSOFT_TENANT_INTEGRATION_DESIGN.md`
+§3), so old stored values are read forever.
+
+### 12.1 Code identifiers
+
+| Place | Means | Becomes |
+|---|---|---|
+| `RouteAudience`, `index.ts:1078` | agent owner (admin today) | `"agentOwner" \| "other" \| "tenant"`, role separate |
+| `requestAudience`, `index.ts:2079-2084` | admin | `requestRole` (`admin`, `user`, `install`) |
+| `CONSOLE_OWNER_METADATA_KEY`, `CONSOLE_OWNER_TOKEN`, `isConsoleOwnerTurn`, `ConsoleOwnerUser`, `index.ts:2134-2160` | Console admin | `CONSOLE_AGENT_OWNER_*`, `isConsoleAgentOwnerTurn`, `ConsoleAgentOwner` |
+| `consoleOwner`, `agent-saves.ts:10`, `:75`, `:98`; `index.ts:3191`, `:3209` | Console admin | `consoleAgentOwner` |
+| `INSTALL_OWNER_KEY`, `experiential-weights.ts:90` | install caller | `ADMIN_AGENT_KEY`, still reading `install-owner` |
+| `adminMayManageMemory`, `experiential-weights.ts:144` | admin | removed (4.1 row 6) |
+| `weightingCallerKey` comment, `experiential-weights.ts:119-125` | Console admin | agent owner |
+| `mcpOwnerExtension`, `index.ts:1098-1099` | `owner` turn | `mcpExtensionForTurn` |
+| `ownerTurn: false`, `index.ts:1262-1263` | not the admin | `agentOwnerTurn: false` |
+| `consoleUsageAttribution` `"owner"`, `index.ts:2222` | install caller | `"admin-agent"` |
+| `UsageAudience` (`packages/mindstone-core/src/usage/attribution.ts:48`), `ClassificationAudience` (`packages/mindstone-core/src/classification/types.ts:115`), `MemoryToolsAudience` (`memory-tools.ts:28`) | admin or agent owner | follow `RouteAudience` |
+| `createdBy: "owner"`, `packages/mindstone-core/src/persona/compose.ts:207` | Admin | `"admin"` |
+| Session prefix `non-owner:`, `index.ts:2193`; `experiential-weights.ts:92-105`; `sqlite-memory.ts:805`, `:888` | User | new keys `user:`; old still read |
+
+### 12.2 Config keys
+
+| Place | Means | Becomes |
+|---|---|---|
+| `routing.nonOwnerAgents`, `config/types.ts:227` | User | `routing.userAgents` |
+| `routing.delegation.nonOwner`, `config/types.ts:244` | User or other sender | `routing.delegation.others` |
+| `memory.transcripts.includeNonOwner`, `config/types.ts:157` | User or other sender | `memory.transcripts.includeOthers` |
+| `tools.web.audiences` (`packages/mindstone-core/src/tools/web-config.ts:19`), `tools.todo.audiences` (`todo.ts:51-57`) | admin's turns | the User policy for Users; values `agentOwner`, `other`, `tenant` for connectors |
+
+### 12.3 API fields and headers
+
+| Place | Means | Becomes |
+|---|---|---|
+| Learned item `owner: "you" \| "install"`, `index.ts:4451-4459` | which admin | `"you" \| "admin-agent"` on the per-agent route |
+| `x-mindstone-admin-token`, `admin-api.ts:4-9` | the Console server's credential | `x-mindstone-console-token`; old accepted for two releases |
+
+### 12.4 Docs
+
+| Place | Means | Becomes |
+|---|---|---|
+| `STACK_DEPLOYMENT.md:124`, `:126` | admin | Admin, plus the User policy |
+| `KNOWLEDGEBASES.md:566-568` | admin | per-agent Documents |
+| `console:README.md:39` | admin | the Admin and Users each own agents |
+| `console:MINDSTONE.md:20` | admin role (the code checks capabilities) | capabilities wording, plus the role check (4.1 row 21) |
+
+### 12.5 Console strings and comments
+
+| Place | Means | Becomes |
+|---|---|---|
+| `com_mindstone_onb_auto_recall_hint`, `console:client/src/locales/en/translation.json:2948` | admin and connector owner | "each agent's owner" |
+| `com_mindstone_models_bg_hint`, `_bg_decision_hint`, `_bg_needs_advanced`, `translation.json:3469-3477` | admin | "the agent owner's chats" |
+| `com_mindstone_appr_confirm_egress`, `translation.json:3212` | admin | "this agent's conversations" (egress is per agent, 8.4) |
+| `approvalLabels.ts:62-63` (`OWNER_ONLY`) | admin | `AGENT_OWNER_ONLY` |
+| Comments: `SettingsView.tsx:344`, `:354`; `PlanTool.tsx:2`; `WebTools.tsx:3`; `SkillsView.tsx:5`; `MemoryLearning.tsx:3-6`; `MemoryWeights.tsx:3-10`, key `com_mindstone_weights_source_owner` (`:49`); `console:api/server/routes/mindstone.js:106-116` | admin | Admin |
+
+### 12.6 Not renamed
+
+- Connector `ownerSenders` and `ownerChannels` (`console:client/src/components/MindStone/OnboardingView.tsx:65`,
+  `:720`; `translation.json:2965-2968`) mean the agent's owner, which is §1's sense of the
+  word.
+- LibreChat's upstream "owner" strings for its own features (for example
+  `translation.json:2023-2024`) are left alone.
+
+### 12.7 Stages
+
+1. Docs and Console strings.
+2. Internal identifiers.
+3. Config keys and the credential header, with old names accepted and a `mindstone doctor`
+   warning.
+4. Wire and stored values: new values written, old ones read (forever for stored data, two
+   releases for config and headers).
+5. Old config names and the old header removed after two releases.
+
+Each stage gets a CHANGELOG entry.
+
+---
+
+## 13. Migration
+
+**Off until the Admin turns it on (proposal).** A `multiUser.enabled` setting, off on upgrade.
+Until then, section 2's rules stand. Whether fresh installs start with it on is part of Q5.
+
+**When the Admin turns it on:**
+
+1. **The Admin's memory.** The install's memory, journals, learned memories, Documents, weights,
+   handoff and transcripts become the store of the `default` Admin agent. At first the agent
+   index points at the old paths, so no files move.
+2. **Other Admin agents.** The other existing `config.agents` keep sharing that store until Q16
+   is decided.
+3. **Several Admins.** Today they share recall (2.3). Q2 decides whether that continues.
+4. **Each User's first agent.** Created only when agent creation is on for that User. They can
+   create more, up to the cap.
+   - Their past transcripts (under `non-owner:` keys, normally never indexed) are indexed into
+     that first agent after the User agrees at first sign-in (proposal). With agent creation off,
+     the transcripts wait, unindexed, until an agent exists.
+   - On installs that set `includeNonOwner`, those rows are **removed from the Admin agent's
+     index** in the same step, with counts logged.
+   - **Existing User conversations bound to an Admin agent.** Under Q3 A they continue as plain
+     chat, stored per User (4.3). Under Q3 B they become read-only, with a note pointing the User
+     to their own agents.
+5. **Approvals** get `ownerKey` set to the default Admin agent's owner key (`install-owner`
+   today; formats at `experiential-weights.ts:85-90`). **Config:** `routing.nonOwnerAgents` is read as
+   `routing.userAgents`.
+6. **Sandbox.** The shared sandbox container keeps serving Admin agents until the sandbox manager
+   (issue 4b) ships. Users have no sandbox until then.
+
+**Before turning on a sign-in provider: relink.** Existing local accounts would be refused on
+first provider sign-in (6.2). The Console's Sign-in page offers a relink step (proposal):
+
+1. **The Admin selects accounts.** For each one, relink sets only `provider: "openid"`.
+2. **LibreChat completes the link.** On that person's next provider sign-in, LibreChat's own
+   email fallback fills in `openidId` (the token's `sub`, not the object id), the issuer and
+   `idOnTheSource` (`console:packages/api/src/auth/openid.ts:281-289`;
+   `console:api/strategies/openidStrategy.js:694-701`).
+3. **The password is cleared.** The local strategy does not check `provider`
+   (`console:api/strategies/localStrategy.js:26-43`), so a relinked account would otherwise still
+   sign in with its old password. The exception is a break-glass Admin kept under Q12.
+
+The email fallback trusts the provider's email claim. For Entra, the issuer is a single tenant,
+which limits whose email claim is accepted. A Google account made through LibreChat's Google
+strategy would need its own relink (`provider: "google"`, `socialLogin.js:98-105`); this design
+renders Google through OpenID, so it doesn't arise (6.3).
+
+Untested; issue 2 tests it.
+
+**Rollback.** Turning `multiUser.enabled` off restores today's rules. Users' agent folders are
+kept, and their agents stop answering.
+
+**The marker.** `<dataDir>/admin/multi-user-migration.json` (versioned) makes each step run once,
+and `mindstone doctor` reports it.
+
+---
+
+## 14. Security model and threats
+
+**The trust boundary.** The Console server is the only trusted forwarder of identity. The browser
+is never trusted (forged headers are replaced, 2.1). The gateway trusts the forwarded user and
+role because the caller holds the service token (`gateway-auth.ts:105`), plus the admin credential
+for admin and user routes (`admin-api.ts:97-100`). A service token with no role header is the
+install caller, the code's `owner` audience, today (`index.ts:2083`).
+
+**Why signing is needed, and where.** Templated headers can't carry a signature, and
+initialization only copies them unresolved (2.1). So issue 3b signs where the headers are
+resolved: in `resolveConfigHeaders` and `resolveHeaders`. That covers chat, titles, activity
+labels and the model list. The model list is signed too, because it names a User's agents.
+
+- **The signature.** An HMAC over `userId`, role, model, `conversationId` and a timestamp.
+- **The key.** Only the Console holds it, and it is separate from the service token.
+- **No single-use nonce.** `run.ts` resolves the headers once at `:2340` and reuses them for
+  every model call in the run, so a single-use nonce would break multi-call runs. The gateway
+  instead accepts a signature until its timestamp window ends (proposal: 5 minutes). A replay
+  inside that window can only repeat the same user, role, model and conversation, which the
+  gateway would serve that user anyway.
+- **The Console's own proxy routes** sign the same way.
+
+| # | Threat | Today | Target mitigation |
+|---|---|---|---|
+| T1 | A User escalating to Admin | Admin pages gate on capabilities, and the proxy hard-codes role `admin` (`mindstone.js:23-26`, `:459`); the usage route maps capabilities to admin (`mindstoneUsage.js:60-78`) | Both also check `req.user.role === ADMIN`. The gateway refuses admin routes when the signed role is USER. Role changes are audited. |
+| T2 | Cross-User reads: recall, memory tools, weights views, learned list, working note, files | Users get none; admins share one store (2.3) | One store per agent (4.3). Ownership checked on every route and turn. Two-User, two-agent smoke and journeys (15). |
+| T3 | Forged headers | Any service-token holder can claim any user and role | Signed identity (above). User agents answer only signed requests. A bare service token reaches only Admin agents. The gateway port stays on loopback and the `app` network. |
+| T4 | Service token or credential leak | Full `owner` access | Narrowed by T3. Rotation documented. Mode-600 env files (`compose.yml:9-10`). |
+| T5 | Admin controls where turns go | n/a | 4.4: audit and show Users their providers. |
+| T6 | Admin-set first passwords | n/a | 4.4: forced change at first sign-in. |
+| T7 | A User's MCP tool calls | Org MCP credentials; audit says `userId: "agent"` (`index.ts:1112-1114`) | Per-tool grants (#288). Audit names the Owner and agent. Files from MCP tools are stored under the agent (`index.ts:1120-1132`). |
+| T8 | Web tools for Users | `owner` only | Policy grant; the classification ceiling still applies (`web-tools.ts:475-497`). |
+| T9 | Shared skills as a prompt-injection route | n/a | Full text shown on approval; frozen copy; a skill is never a tool grant; availability limited by policy; #324 detectors scan it on share (proposal); the approval card says the text becomes instructions in other people's agents. |
+| T10 | Persona private KBs reaching Users | `owner` and `tenant` only | Shown on the availability control (4.3). |
+| T11 | Group drift | n/a | 6.5, Q11. |
+| T12 | Network exposure | Loopback only | 7.7. |
+| T13 | An Admin reading User data through admin routes | Files by id, install memories, working note by session key (`index.ts:4532-4558`; `experiential-weights.ts:146`; `index.ts:4500-4530`) | 4.1 rows 6, 7, 16, 18. The gateway log tail (`/admin/logs`, `index.ts:4689-4705`) is masked for secrets, not verified for message text; issue 3 checks it. |
+| T14 | Cross-sandbox access | One container, one uid, folders by convention (8.1) | Per-agent sandbox (8.3). Separate networks and exec tokens. Workspace volumes per agent. The journey checks that agent B can't list agent A's workspace (15). |
+| T15 | Sandbox escape | Hardened container on a shared kernel (`compose.yml:110-117`) | Keep the hardening. Option D (gVisor or Kata) where the host supports it. A uid launcher (options B and C) is extra setuid-like code and is the weakest point. Egress through the proxy only. |
+| T16 | The sandbox manager compromised | n/a | The Docker socket is root on the host, so this is listed in 4.4. Mitigations (8.3): a filtering socket proxy, or rootless Docker or Podman; one fixed request type with its own token; limits capped at the policy maximum; ids checked against `^ua-[a-z0-9]+$`; no other images, host mounts or capabilities; a network shared only with the gateway; every request audited. The internet-facing proxy never holds the socket. |
+| T17 | Egress approvals leaking across agents | One install-wide list | Per-agent lists and proxy credentials (8.4). |
+| T18 | Computer use acting outside its bounds (later) | n/a | Section 10: off by default, isolated desktop, allowlist or prompt, full audit. |
+| T19 | Host-agent request secrets | n/a | 7.4. |
+| T20 | Host access | Reads everything | Out of scope; stated in 4.4. |
+| T21 | A User filling the disk | n/a | `maxAgentsPerUser`, sandbox workspace limits, Documents limits per KB (`KNOWLEDGEBASES.md:579-581`), a per-User total (proposal). |
+
+---
+
+## 15. Acceptance plan
+
+**Who runs it.** The team's UAT tester (not the author) runs both the User journeys and the Admin
+journeys, each on a fresh install, through `run-journey.sh <msa-ref> <console-ref>`
+(`console:e2e/mindstone-journey/README.md:7-11`). The tester did not write the code under test,
+and records the refs, install mode and each journey's result.
+
+**Where the journeys go.** Into the existing structure: J journeys are UI-only in
+`journey.spec.ts`, numbered as added (`README.md:148-177`), with optional ones behind
+`UAT_EXPECT_*` flags (`README.md:39-45`).
+- Each issue adds its own J row behind its own flag.
+- J15 is the shell tools journey (#401), already in the gate. The user journeys start at J16.
+- J16 onward run on the stack install (`UAT_INSTALL=stack`, with the host agent). J1 to J15
+  keep running in the modes they run in today.
+- User journeys use a second account made with `create-user`, as J14 U5 does (`README.md:176`).
+- Steps marked **(API probe)** call the gateway or Console routes directly rather than the UI, as
+  J14 U6 does.
+
+| Journey | Flag | As | Steps and pass condition |
+|---|---|---|---|
+| J16 Browser access | `UAT_EXPECT_WEB_ACCESS` | Admin, on a second machine or VM | Turn on access with an uploaded test certificate; host checks pass. On a **second machine or VM** on the same network, open the access-check link and sign in. It passes, and the cookie is `Secure` after sign-in. Turn it off: loopback works. A bad certificate is refused before any change. A forced failed check rolls back. After `--with-ollama` and after an update through the host agent, the `web` profile is still set. |
+| J17 User agents | `UAT_EXPECT_MULTIUSER` | User | Create two agents, each choosing its model from the Admin's allowlist at creation (the context size and the permanence note are shown); both appear in the picker, and each agent's settings show its model locked, read-only, with the explanation. A fact told to agent 1 in chat 1 is recalled in chat 2 of agent 1, and not by agent 2. |
+| J18 No cross-User leakage | `UAT_EXPECT_MULTIUSER` | User, User 2, Admin | User 1's agent is told a marker fact. User 2's agent and the Admin's agent don't recall it; their memory search and learned list don't show it. **(API probe)** the Admin's memory, Documents, working-note and file routes don't return it. **(API probe)** User 2 naming User 1's agent id as the model is refused. |
+| J19 Admin permissions | `UAT_EXPECT_USER_POLICY` | Admin, then User | The Admin allows `web_fetch` for Users; the User's agent fetches a page. The Admin turns it off; on the next turn the tool is absent, and **(API probe)** a direct call is refused. The same for one MCP tool. Over `maxAgentsPerUser`, create is refused. With `canCreateAgents` off, the control is hidden, and **(API probe)** the route returns 403. A model outside the allowlist can't be chosen at creation, and **(API probe)** an attempt to change an agent's model, or to send a turn naming another model, gets the readable refusal. |
+| J20 Private skill | `UAT_EXPECT_USER_SKILLS` | User | Build and install a skill, add it to agent 1; agent 1 uses it, and agent 2 (not chosen) and User 2's agents don't list it. The Admin's Skills page doesn't list it. |
+| J21 Share a skill | `UAT_EXPECT_USER_SKILLS` | User, Admin | Share; the Admin sees the full text and approves; it shows as shared. After availability to User 2, User 2's agent lists it. An author edit doesn't change the shared copy. |
+| J22 Persona request and toggle | `UAT_EXPECT_PERSONA_REQUESTS` | User, Admin | Request; the Admin builds it, marks it done, makes it available. Enabled on an agent, the reply's metadata names it. Disabled, it doesn't. Availability removed, it's off on the next turn. |
+| J23 Sign-in provider (Entra) | `UAT_EXPECT_SIGNIN_PROVIDER` | Provider User, provider Admin | Only where a test tenant exists. A Users-group member signs in as USER, an Admins-group member as ADMIN, a non-member is refused. Removed from Admins, the next sign-in is USER. A relinked local account signs in through the provider. |
+| J24 Sandbox per agent | `UAT_EXPECT_AGENT_SANDBOX` | Admin, User, User 2 | The Admin turns the sandbox on for User 1 only. User 1's agent writes a file. **(API probe)** User 1's other agent and User 2's agent (sandbox on for this step) can't list or read it. User 2 with the sandbox off gets no sandbox tools. A command over the memory limit is stopped. An egress approval for agent 1 doesn't open the domain for agent 2. Removing agent 1 removes its container and workspace. |
+
+Each of J17 to J22 also runs as the Admin on the Admin's own agents.
+
+**Migration** is checked by a gateway smoke script on a fixture install (multi-user off: today's
+behaviour; on: the Admin agent recalls old memories, a User's past chats are in that User's agent
+only). The journey harness installs fresh, so it doesn't cover upgrades. The smoke and the
+two-User, two-agent smoke are the developer's checks and don't replace the tester's journeys.
+
+---
+
+## 16. Build order
+
+| Issue no. | GitHub | Issue | Go-live | Depends on |
+|---|---|---|---|---|
+| 1 | #389 | Browser access from the Console | **[go-live]** (the MUST) | none |
+| 2 | #393 | Sign-in providers, Entra first (optional) | no: local accounts are the default. Only where an enterprise's policy requires single sign-on. | 1 |
+| 2b | #390 | Workload identity providers for model endpoints and integrations, Azure first | no; only where keys are forbidden | none |
+| 3 | #391 | Per-User agents, many per User, with isolation (#71) | **[go-live]** | 8 (scaffolding) |
+| 3b | #394 | Signed forwarded identity | **[go-live]** | 3 |
+| 4 | #395 | Admin permissions for Users (#288) | **[go-live]** | 3 |
+| 4b | #396 | A sandbox per agent | only if Users get the sandbox (off by default) | 3, 4, 3b |
+| 5 | #397 | User Skill Builder and sharing | no | 3, 4 |
+| 6 | #398 | Persona requests and toggles | no | 3, 4 |
+| 7 | #392 | Renames, staged | no (stage 1 worth doing before go-live) | none (stages 3 and 4 after 3) |
+| 8 | #388 | User journeys scaffolding in the fresh-install gate | **[go-live]** | none (scaffolding first; each issue adds its row) |
+| 9 | #399 | Computer use (#229), later phase | no | 3b, 4, 4b |
+
+**Chat surface (#417):** the agent's own name on replies, the header and the conversation list can ship first, for single-agent installs (Q20). The header agent picker, the model chosen at creation from the Admin's allowlist and locked to the agent (Q19, Q21), and the header persona toggles are part of issue 3 (#391) and issue 6 (#398), and must follow 4.2 and 9.4.
+
+**Prerequisite, already in progress (not one of this epic's issues):** the Admin-configurable
+shell tools control in the Console (Off / Sandbox / On-server). Issue 4b builds on it.
+
+The issue numbers follow the original proposed order; the "Depends on" column sets the real order.
+Issue 8's scaffolding goes first. **Issue 3 must not be released with `multiUser.enabled` on
+before 3b ships**, since Users' agents would otherwise trust unsigned identity.
+
+---
+
+## 17. Open questions for the project lead
+
+**Decided 2026-12-07:** the project lead approved the **Recommended** option on every question below. Where an option table still says "proposed", the Recommended line is the decision.
+
+**Q1. Does a User's agent get any of the Admin's memory?** (#71)
+
+| Option | Effect |
+|---|---|
+| A. None | Strongest isolation. Org facts come through Documents or personas. |
+| B. Only memories marked `invariant_audience: all` (today's `non_owner` rule, `index.ts:3285`) | The Admin decides per file. |
+| C. An Admin-chosen set | More control, more to manage. |
+
+**Recommended:** B, because it is today's rule for Users, it is explicit per memory file, and org-wide rules still reach every agent.
+
+**Q2. Several Admins: shared or own agents?**
+
+| Option | Effect |
+|---|---|
+| A. The `default` Admin agent stays shared by all Admins; each Admin may also create their own | No change for current installs. Admins see each other's chats in the shared agent's recall. |
+| B. Each Admin has only their own agents (many each); `default` becomes a shared agent for connectors | "Never read chats" holds between Admins too. |
+
+**Recommended:** B, because "Admins never read Users' chats" should hold between Admins too, and connectors still get a shared agent.
+
+**Q3. Can Users chat with Admin agents (`config.agents`)?**
+
+| Option | Effect |
+|---|---|
+| A. Yes, plain chat as today, limited by `routing.userAgents`; chats kept per User, never indexed or served to Admins (4.3) | Keeps today's behaviour safely. |
+| B. No, Users see only their own agents | Simpler. |
+| C. Yes, with tools per the policy | Needs a rule on whose memory they write. |
+
+**Recommended:** A, because it keeps today's behaviour without letting Users' chats reach an Admin agent's memory.
+
+**Q4. Personas on an agent.**
+
+| Option | Effect |
+|---|---|
+| A. One active at a time | Simple. |
+| B. Several enabled, with route rules per turn | Richer. Needs a User-facing rule editor. |
+
+**Recommended:** A, because it is simple, matches `personas.active`, and B can be added later without a migration.
+
+**Q5. Agent creation defaults.**
+
+| Option | Effect |
+|---|---|
+| A. On, up to N agents per User (proposed N = 5, Admin-set), multi-user on for fresh installs | The spec out of the box, with many agents per User. |
+| B. Off until the Admin turns it on | Cautious. |
+| C. On, no cap | No disk or index guard. |
+
+**Recommended:** A, because it delivers the spec out of the box while the cap guards disk and index count.
+
+**Q6. Default tools for Users' agents.**
+
+| Option | Effect |
+|---|---|
+| A. Own memory, todo, kb_search on; web, MCP, delegate off (proposed) | Safe. Matches #288. |
+| B. A plus web tools | What a Copilot-style user expects. |
+| C. All off until granted | Plain chat to start. |
+
+**Recommended:** A, because it matches #288's opt-in, and the Admin can widen it per User or per agent.
+
+**Q7. Sandbox isolation mechanism** (8.3).
+
+| Option | Effect |
+|---|---|
+| A. A container per agent, through a sandbox manager (proposed) | Meets every requirement in 8.2. Adds a Docker-socket holder. |
+| B. A container per User, a uid per agent inside | Meets the minimum (per User). Weaker between one User's agents. |
+| C. One container, a uid per agent | Least resource use. Weakest. Per-agent limits are hard. |
+| D. A under gVisor or Kata | Strongest. Host must support it. |
+
+**Recommended:** A (or D where the host supports it), with tmpfs workspaces at first, because it is the only option that meets every requirement in 8.2 and keeps today's container baseline.
+
+Sub-question: how is a workspace kept and capped (8.5)? The options are tmpfs, lost on restart
+(as today); a persistent folder with an XFS project quota; or a fixed-size loop image per agent.
+
+**Q8. Which Admin skills, personas and KBs Users get by default.**
+
+| Option | Effect |
+|---|---|
+| A. None until made available (proposed) | Explicit. |
+| B. The built-ins only | Useful start (`PERSONAS.md:16-18`). |
+| C. All | Least setup. |
+
+**Recommended:** A, because nothing reaches Users that the Admin didn't choose.
+
+**Q9. A shared skill when its author edits it.**
+
+| Option | Effect |
+|---|---|
+| A. Frozen copy; an edit is a new request (proposed) | No unreviewed text reaches others. |
+| B. Follows the author, each edit approved again | The Admin reviews diffs. |
+
+**Recommended:** A, because no unreviewed text reaches other people's agents.
+
+**Q10. When a User leaves, and what the Admin sees of Users' agents.**
+
+| Option | Effect |
+|---|---|
+| A. The Admin deletes a User's agents and data unseen; agent names hidden | Privacy first. |
+| B. As A, with agent names visible | Easier support. |
+| C. Data kept for a retention period, then deleted | Needs a setting. |
+
+**Recommended:** A, because it puts privacy first, and a retention setting (C) can be added later.
+
+**Q11. Group drift: how fast removal takes effect.**
+
+| Option | Effect |
+|---|---|
+| A. At next sign-in, with a shorter refresh lifetime than the 7-day default (for example 8 hours) | No extra permission. Drift window of one session. |
+| B. Sign-in again for Admin actions | Admin changes re-checked at once. |
+| C. Periodic check through the provider's directory API | Closest to live. Needs a directory permission per provider. |
+
+**Recommended:** A with an 8-hour refresh lifetime, because it needs no extra directory permission and keeps the drift window to one working day.
+
+**Q12. Local sign-in when a provider is on.**
+
+| Option | Effect |
+|---|---|
+| A. Off | One identity source. A lockout needs host access. |
+| B. One break-glass local Admin | Recovery without the provider. |
+| C. Local accounts stay on for everyone | Mixed accounts. Simplest move. |
+
+**Recommended:** B, because it allows recovery without the provider while everyone else signs in through one identity source.
+
+**Q13. Which certificate mode comes first.**
+
+| Option | Effect |
+|---|---|
+| A. Uploaded | Works on any network. |
+| B. Automatic | One click when public. |
+| C. Both in issue 1 | More to test. |
+
+**Recommended:** A, because closed enterprise networks are the main target and automatic certificates often can't work there.
+
+**Q14. #324 event excerpts and "Admins never read chats".**
+
+| Option | Effect |
+|---|---|
+| A. Keep the redacted excerpt | Useful. Some chat text shown. |
+| B. Counts, labels and flows only | Strict. |
+| C. A deployment setting, default B | Each enterprise decides. |
+
+**Recommended:** C, with B as the default, because it is strict out of the box and each enterprise can opt in to excerpts.
+
+**Q15. Entra: groups or app roles.**
+
+| Option | Effect |
+|---|---|
+| A. Security groups (object ids) | Familiar. Overage needs Graph. |
+| B. App roles (proposed for docs) | No overage. Assigning to groups needs Entra ID P1. |
+
+**Recommended:** B, because app roles avoid group overage and keep the role claim small.
+
+**Q16. Existing non-default Admin agents' memory.**
+
+| Option | Effect |
+|---|---|
+| A. Keep sharing the `default` store (proposed until decided) | No change. |
+| B. Each gets its own store, starting empty | Clean separation. Their past knowledge stays in `default`. |
+| C. Each gets its own store, with the shared history copied | Separation with history. A copy step. |
+
+**Recommended:** A, because nothing changes for existing Admin agents until there is a reason to split them.
+
+**Q17. Who approves egress for a User's agent.**
+
+| Option | Effect |
+|---|---|
+| A. The Admin, per agent (proposed) | Central control. |
+| B. The User, within a list of domains the Admin pre-approved | Fewer requests to the Admin. |
+
+**Recommended:** A, because an egress approval opens the network, so it stays a central decision.
+
+**Q18. Google sign-in roles.**
+
+| Option | Effect |
+|---|---|
+| A. Sign-in only, roles set by the Admin in the Console | No new Console code for roles. |
+| B. Roles from Google groups through the directory API | New Console code and a Google admin permission. |
+
+**Recommended:** A, because it needs no new Console code and no Google admin permission.
+
+**Q19. Who chooses an agent's model, and from what list (#417).**
+
+| Option | Effect |
+|---|---|
+| A. The Admin picks each agent's model; Users can't change it | Cost and tool quality stay under the Admin's control. Users ask the Admin for a change. |
+| B. Users may pick their own agents' model from an Admin allowlist | Users choose speed or depth themselves, within the Admin's bounds. |
+| C. Any configured model, chosen by anyone | Least control. |
+
+**Decided 2026-12-08 (Clint): the Admin sets the allowlist; the User chooses the model at agent
+creation; it is locked to the agent after that.** None of A to C above as written: the Admin
+decides which models are available, the User picks from them when creating an agent, and the agent
+keeps that model. The gateway enforces the agent's model and the allowlist on every turn.
+
+**Q21. Can an Admin change a locked agent's model, for example when a model is retired? (#417)**
+*Decided 2026-12-08 (Clint): A.*
+
+| Option | Effect |
+|---|---|
+| A. Admin-only override, audited, with the smaller-window warning; plus a defined fallback when an allowlisted model is removed (agents on it are flagged, keep working until the model is actually unavailable, then the Admin picks a replacement per agent) | Keeps agents usable through model retirements, under the Admin's control. |
+| B. No override: a retired model's agents stop, and the User creates a new agent | Simplest rule, but Users lose their agent's history and memory continuity on every retirement. |
+
+**Decided 2026-12-08 (Clint): A.** The Admin can change a locked agent's model: Admin-only, audited,
+with the smaller-window warning to the agent's Owner, and the retirement flow above. In one line: the
+Admin sets the available models; the User picks one at agent creation; it is locked to the agent;
+only the Admin can change it later, with an audit entry and a warning.
+
+**Q20. Ship the agent's own name before multi-user (#417 item 1)?**
+
+| Option | Effect |
+|---|---|
+| A. Yes, as a small separate Console change for today's single-agent installs | Users see the agent's real name now. The multi-user work reuses it. |
+| B. No, wait for the picker in issue 3 | One change instead of two, but the "MindStone" label stays until then. |
+
+**Decided 2026-12-08 (Clint): A,** because it is user-visible today, small, and reuses
+the names source the model menu already has.
+
+---
+
+## 18. Effort, from this repo's own history
+
+Ranges come from squash-merge dates and sizes in `git log origin/main`, counted in commit days.
+They are not a conventional estimate. Squash dates show when work merged, not when it started.
+**Console UI PRs are not counted**, except where named.
+
+| Comparable feature | Commit days | Size |
+|---|---|---|
+| #322 Update from the Console (host updater) | 2 (2026-12-05 to 12-06) | `a26008b1` 601 lines, `7c2c1b55` 1,201 lines (Console `d66f2dd3c`, `dd803fd02` the same days) |
+| #324 Data classification: design plus 5 PRs | 2 (12-05 to 12-06) | design `2e089c0b` 1,106; `43fee9d1` 1,883; `0a9cb209` 2,617; `c55ac027` 76; `5673f29a` 284; `ef0ed60c` 1,481 |
+| #188 Experiential weighting | 1 (12-06) | `62fe572a` 4,041; `5c60ac5f` 280 |
+| #125 Persona components (4 PRs) | 2 (09-28 to 09-29) | 996 to 2,482 a PR |
+| #104 Skill Builder | 1 (09-28) | 796 |
+| #103 Console users get the `non_owner` audience | 1 (09-28) | 885 |
+| #218 Sandboxed shell | 1 (12-04) | `ac5e5579` 1,445 |
+| #220 Sandbox egress | 1 (12-05) | `4f180d35` 1,682 |
+
+| Issue | Range (commit days) | Based on |
+|---|---|---|
+| 1 Browser access | 2 to 3 | #322 |
+| 2 Sign-in providers (Entra first) | 2 to 3, plus tenant time | Config, the provider page, relink, journeys |
+| 2b Workload identity (Azure first) | 2 to 3 | Pi provider wrapper and embedder; no comparable feature |
+| 3 Per-User agents | 3 to 5 | Larger than #188 and #125 |
+| 3b Signed identity | 2 to 3 | Console and gateway PRs; #103 for scale |
+| 4 Admin permissions | 2 to 3 | #125; #324's config section |
+| 4b Sandbox per agent | 3 to 5 | #218 plus #220, plus a manager service |
+| 5 Skill Builder and sharing | 1 to 2 | #104 |
+| 6 Persona requests and toggles | 1 to 2 | #125 part 3 |
+| 7 Renames | 1 to 2, across releases | none |
+| 8 Journey scaffolding | 1 to 2 | Unknown; Console journey work not counted above |
+| 9 Computer use | not estimated | No comparable feature; #229 is sized L |
+
+---
+
+## 19. Filed issues
+
+**Filed on 2026-12-07, after the project lead approved this design.** Each child references the epic and lists
+what it depends on. Each issue adds its own journey row behind its flag (section 15).
+
+### Epic #387: Multi-user agents, Admin permissions, sign-in providers, sandboxes and browser access
+
+Body: Users own many agents, each with isolated memory, recall, transcripts, Documents, weights,
+personas, skills and sandbox. The Admin manages users and sets what Users may do, enforced at the
+gateway. Local accounts are the default. Sign-in providers (Entra first, then Google and AWS) are
+optional. The Admin turns on browser access from the Console. Computer use follows as a later
+phase. Design: `docs/refactor/MULTI_USER_AGENTS_DESIGN.md`. Children: 1 (#389), 2 (#393), 2b (#390), 3 (#391), 3b (#394), 4 (#395), 4b (#396),
+5 (#397), 6 (#398), 7 (#392), 8 (#388), 9 (#399). Go-live set: #389, #391, #394, #395, #388 (and
+#396 if Users get the sandbox).
+
+Done when:
+- Every go-live child is closed.
+- The team's UAT tester (not the author) has passed J16 to J22 on a fresh stack install, as a
+  User and as an Admin.
+- J23 is passed where a provider is configured.
+- J24 is passed if Users get the sandbox.
+
+### 1. (#389) Browser access from the Console: HTTPS, public address and a sign-in check from another machine [go-live]
+
+Depends on: none.
+
+Body:
+- Off at install (loopback only). The Admin turns it on from the Console.
+- A Caddy `proxy` service under a `web` profile, on an `edge` network with the Console only, with
+  `/data` in a named volume.
+- The installer keeps `web` in `COMPOSE_PROFILES` (`install-stack.sh:662-668`, `:819-823`).
+- The host agent becomes the default on new stack installs and applies `DOMAIN_*`, the
+  Caddyfile and certificates, with health checks and rollback. Request secrets are handled per
+  7.4.
+- Native installs keep the manual proxy.
+
+Design section 7.
+
+Done when:
+- A fresh stack install listens only on loopback.
+- With an uploaded certificate, the host checks pass, and the access check from a second machine
+  passes, with a `Secure` session cookie after sign-in.
+- A forced failure rolls back to loopback and names the failing step.
+- Off restores loopback.
+- A bad certificate or name is refused, and nothing changes.
+- After `--with-ollama`, and after an update run, `web` is still in `COMPOSE_PROFILES`.
+- The request's key file is gone after pickup and absent from the backup.
+- LibreChat's sign-in rate limits are confirmed in this fork, with the result written in
+  `STACK_DEPLOYMENT.md`.
+- J16 passes, run by the team's UAT tester (not the author).
+- `STACK_DEPLOYMENT.md` §3 is rewritten.
+
+### 2. (#393) Sign-in providers for the Console, behind one interface, with Entra ID first (optional)
+
+Depends on: 1.
+
+Body:
+- A Console **Sign-in** page with provider records (6.3). Local accounts stay the default; the
+  page turns a provider on.
+- The `entra` kind renders `OPENID_*`, with `OPENID_REQUIRED_ROLE` holding both the Users and the
+  Admins values.
+- The relink step for existing local accounts (13).
+- The provider's client secret is handled per 7.4.
+- Google and AWS kinds are listed as later. The interface takes them without Entra-specific code.
+- The Console refuses to save a provider with an empty required-role list.
+
+Design section 6.
+
+Done when:
+- In a test tenant: a Users-group member signs in as USER, an Admins-group member as ADMIN, and a
+  non-member is refused. Removal from Admins demotes at the next sign-in.
+- A relinked local account signs in through Entra and keeps its data, and its old password no
+  longer works.
+- Each untested item in 6.4 has a written result.
+- Q11 and Q12 are implemented as decided.
+- With no provider set, sign-in is unchanged.
+- J23 passes, run by the team's UAT tester (not the author).
+
+### 2b. (#390) Workload identity providers for model endpoints and integrations, Azure first
+
+Depends on: none. Shares `MICROSOFT_TENANT_INTEGRATION_DESIGN.md` W2 and W4.
+
+Body:
+- The `WorkloadCredentialProvider` interface (6.6).
+- Azure first: managed identity, workload identity federation and certificate sources; a wrapper
+  giving Pi's `azure-openai-responses` provider a token provider; Bearer for the embedder; the
+  audience W2 settles.
+- Connectors ask the same interface for credentials by audience (Graph first).
+- Replaces the planned field at `enterprise.ts:67`. Bedrock and Vertex (`:82-83`, `:98`) come
+  later behind the same interface.
+
+Done when:
+- Chat and embeddings work against an Azure OpenAI deployment with no key, from an Azure VM with
+  a managed identity.
+- A token expiring mid-run is refreshed without a failed turn.
+- No secret is stored.
+- A second provider kind can be added without changing callers (shown by a test double).
+- The live leg is added to `LIVE_UAT_RUNBOOK.md`.
+
+### 3. (#391) Per-User agents, many per User, with isolated memory, recall, transcripts, Documents and weights (#71) [go-live]
+
+Depends on: 8 (journey scaffolding).
+
+Body:
+- Agent records owned by a User or the Admin; many per User, up to the Admin cap.
+- A folder per agent (4.3), including the handoff, IDENTITY.md and the weights state file.
+- The audience splits into role and `agentOwner`. Every row of 4.1 is reworked.
+- `/user/agents/*` routes, and a Console proxy that forwards the real role.
+- First, finish the picker check in 4.2.
+- Migration per section 13. #71's persona-memory setting: whether personas on one agent share
+  that agent's memory.
+
+Done when:
+- A two-User, two-agent smoke shows no recall, memory tool, weights, learned-list, working-note,
+  Documents or file result crosses an agent or a User.
+- Admin routes return no User data.
+- With multi-user off, J1 to J14 pass unchanged, and the migration smoke passes.
+- The `/admin/logs` content check (T13) has a written result.
+- #71's persona-memory setting exists, with a CHANGELOG entry.
+- J17 and J18 pass, run by the team's UAT tester (not the author).
+- Closes #71.
+
+### 3b. (#394) Signed forwarded identity from the Console [go-live]
+
+Depends on: 3.
+
+Body:
+- Sign where headers are resolved, `resolveConfigHeaders` (`console:packages/api/src/utils/headers.ts:163`)
+  and `resolveHeaders` (`console:packages/api/src/utils/env.ts:637`). That covers chat, titles,
+  activity labels and the model list.
+- An HMAC over `userId`, role, model, `conversationId` and a timestamp, with a Console-only key.
+- The Console's proxy routes sign the same way.
+- The gateway accepts a signature until its timestamp window ends. There is no single-use nonce,
+  since a run reuses its headers (section 14).
+- User agents answer only signed requests. A bare service token reaches Admin agents only.
+- The admin and usage proxies also check the ADMIN role (T1, T3, T4).
+- Console and gateway PRs.
+
+Done when:
+- A request with the service token and no valid signature, or with an expired one, cannot reach a
+  User agent, a user route or a User's model list. Shown by tests that fail on the unfixed code.
+- A multi-call run (tool calls) completes with one signature.
+- A User with admin capabilities but role USER can't use admin or all-usage routes.
+- Key rotation is documented.
+
+### 4. (#395) Admin permissions for what Users may do: tools, sandbox, personas, skills, KBs, agent creation (#288) [go-live]
+
+Depends on: 3.
+
+Body:
+- `<dataDir>/admin/user-policy.json` with User, per-User and per-agent levels (5.1).
+- `capabilitiesForTurn` as the one source.
+- `/user/capabilities` for the Console.
+- The MCP page's per-tool "allow for Users".
+- Defaults per Q5, Q6 and Q8.
+
+Done when:
+- Each tool in 5.1 is offered to a User's agent exactly when granted, on the next turn after a
+  change.
+- A direct call to an ungranted tool fails at the gateway.
+- Availability at the per-agent level works.
+- A User agent never gets an Admin KB that isn't listed.
+- Policy writes are audited.
+- J19 passes, run by the team's UAT tester (not the author).
+- Closes #288.
+
+### 4b. (#396) A sandbox per agent: isolated workspace, limits, scoped egress, Admin policy and cleanup
+
+Depends on: 3, 4, 3b.
+
+Body:
+- The isolation mechanism decided in Q7: a container per agent through a sandbox manager (D where
+  the host supports it), with tmpfs workspaces at first.
+- Per-agent exec tokens and networks.
+- Limits from the policy.
+- Per-agent egress lists, and proposals carrying the Owner and agent.
+- Admin approval per Q17.
+- Off for Users until the Admin turns it on per User.
+- Cleanup on agent and User removal.
+
+Design section 8.
+
+Done when:
+- One agent's sandbox can't read, list or reach another agent's, across Users and within one
+  User, shown by tests that fail on today's shared container.
+- Limits stop a runaway command.
+- An egress approval opens a domain for that agent only.
+- Removing an agent or a User leaves no container, network, volume, token or egress entry.
+- The manager refuses any request outside its fixed type, and an id that fails `^ua-[a-z0-9]+$`.
+- Reconciliation removes an orphaned labelled container, network and volume.
+- `sandbox.maxRunning` is enforced.
+- J24 passes, run by the team's UAT tester (not the author).
+
+### 5. (#397) User Skill Builder for private skills, and sharing a skill with Admin approval
+
+Depends on: 3, 4.
+
+Body:
+- `/user/skills/*` on a per-User folder.
+- A per-agent choice of private skills.
+- The Skill Builder in User mode.
+- The agent's skill proposals go to the User's queue.
+- `skill_share` with a frozen copy, installed on approval and made available through the policy
+  (Q9).
+
+Design 9.1 and 9.2.
+
+Done when:
+- A private skill added to agent 1 is offered to agent 1 only. It is not in agent 2's, User 2's
+  or the Admin's lists (shown by the turn's skills block).
+- A share request's detail view returns the full text.
+- Approval installs exactly the frozen text (byte-compared).
+- An author's edit afterwards leaves the installed copy unchanged.
+- J20 and J21 pass, run by the team's UAT tester (not the author).
+
+### 6. (#398) Persona requests to the Admin, and persona toggles per agent
+
+Depends on: 3, 4.
+
+Body:
+- A `persona_request` kind, with its state shown to the User.
+- Per-agent `enabledPersonas`, limited to available personas and checked every turn.
+- Turn behaviour per Q4.
+
+Design 9.3 and 9.4.
+
+Done when:
+- A request appears in the Admin's approvals list and can be marked done with a persona id.
+- Enabling a persona on an agent makes the next reply's metadata name it; disabling removes it.
+- Removing availability removes it from the next turn, shown by the reply metadata.
+- J22 passes, run by the team's UAT tester (not the author).
+
+### 7. (#392) Renames: "owner" to "admin" where it means the Admin, staged
+
+Depends on: none for stages 1 and 2; 3 for stages 3 and 4.
+
+Body: Section 12, in five stages.
+
+Done when:
+- Each stage merges with CI green and J1 to J14 passing.
+- `mindstone doctor` warns on each old config name.
+- Old stored values still read (fixture test).
+- CHANGELOG entries name every rename.
+
+### 8. (#388) User journeys scaffolding in the fresh-install gate [go-live]
+
+Depends on: none. This comes first; each issue then adds its own row.
+
+Body:
+- A second-account helper (as J14 U5) and the API-probe helpers.
+- Stack-install mode with the host agent for J16 onward.
+- The flags in section 15, and README rows in the existing table.
+
+Done when:
+- The scaffolding runs on a fresh stack install with an empty journey that passes, and one
+  deliberately broken assertion that fails.
+- J1 to J14 still pass in both install modes.
+
+### 9. (#399) Computer use (#229): an isolated desktop the agent drives, under approval policy [later]
+
+Depends on: 3b, 4, 4b, and an approval-store extension for live action prompts.
+
+Body:
+- Off by default; the Admin turns it on per User and per agent.
+- It runs in an isolated desktop container or VM per agent, never the host.
+- The Admin's policy names the allowed apps, in prompt or allowlist mode. Driving other machines
+  is out of this phase.
+- Every action is audited (type, app, window; never typed text), with screenshots kept in the
+  agent's own store.
+
+Design section 10. Updates #229.
+
+Done when:
+- With it off, no computer-use tool is offered.
+- With it on for one agent, that agent can drive only allowed apps in its own desktop.
+- An action outside the allowlist is refused.
+- Prompt mode waits for the Owner.
+- Every action has an audit line.
+- The host's display and input are unreachable, shown by a test.
+- A journey row is added, run by the team's UAT tester (not the author).

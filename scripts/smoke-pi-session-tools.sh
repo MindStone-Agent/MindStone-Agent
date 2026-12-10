@@ -318,16 +318,27 @@ c = report({ gatewayBuiltinTools: ["read"] }, { loopback: { enabled: true } });
 expect("gateway built-ins, loopback only", c, "piSession.gatewayBuiltinTools", "info");
 c = report({ gatewayBuiltinTools: ["nope"] }, telegram);
 expect("gateway setting with no valid name", c, "piSession.gatewayBuiltinTools", "pass");
+// A config from before the split (gatewayBuiltinTools never written): the Console lost its shell tools.
 c = report({ builtinTools: ["bash"] }, telegram);
-expect("terminal built-ins only", c, "piSession.localBuiltinTools", "info");
-expect("terminal built-ins only", c, "piSession.gatewayBuiltinTools", "pass");
-if (!c["piSession.localBuiltinTools"].detail.includes('set routing.pi.gatewayBuiltinTools to ["bash"]')) fail("the migration line should name the key and value to set: " + c["piSession.localBuiltinTools"].detail);
+expect("terminal built-ins only (carry-over)", c, "piSession.localBuiltinTools", "warn");
+expect("terminal built-ins only (carry-over)", c, "piSession.gatewayBuiltinTools", "pass");
+if (!c["piSession.localBuiltinTools"].detail.includes('sets routing.pi.gatewayBuiltinTools to ["bash"]')) fail("the carry-over warning should name the key and value to set: " + c["piSession.localBuiltinTools"].detail);
+if (!c["piSession.localBuiltinTools"].detail.includes("Shell tools in the Console's MindStone settings")) fail("the carry-over warning should name the Console setting: " + c["piSession.localBuiltinTools"].detail);
+if (!/Shell tools are off in the Console/.test(c["piSession.localBuiltinTools"].title)) fail("the carry-over title should say the Console has no shell tools: " + c["piSession.localBuiltinTools"].title);
+// gatewayBuiltinTools [] is the admin's own choice: information, not a warning.
+c = report({ builtinTools: ["bash"], gatewayBuiltinTools: [] }, telegram);
+expect("terminal built-ins, gateway explicitly none", c, "piSession.localBuiltinTools", "info");
+// In sandbox mode the admin's turns have the built-ins in the sandbox: no carry-over line.
+writeFileSync(path, JSON.stringify({ ...base, routing: { ...base.routing, mode: "pi-session", pi: { agentDir: base.routing.pi.agentDir, builtinTools: ["bash"] } }, sandbox: { enabled: true } }));
+c = Object.fromEntries(getMindStoneDoctorReport().checks.map((x) => [x.id, x]));
+expect("terminal built-ins with the sandbox on", c, "piSession.localBuiltinTools", undefined);
 // The install that loses tools on update: a channel's toolSenders relied on routing.pi.builtinTools.
 c = report({ builtinTools: ["read", "bash"] }, { synapse: { enabled: true, allowedSenders: ["*"], toolSenders: ["gauge"] } });
 expect("terminal built-ins with a channel's toolSenders", c, "piSession.localBuiltinTools", "warn");
 if (!/synapse/.test(c["piSession.localBuiltinTools"].title)) fail("the warning should name the channel: " + c["piSession.localBuiltinTools"].title);
 c = report({ builtinTools: ["read"] }, { synapse: { enabled: false, toolSenders: ["gauge"] } });
-expect("toolSenders on a channel that is off", c, "piSession.localBuiltinTools", "info");
+expect("toolSenders on a channel that is off (carry-over)", c, "piSession.localBuiltinTools", "warn");
+if (/synapse/.test(c["piSession.localBuiltinTools"].title)) fail("a channel that is off shouldn't be named: " + c["piSession.localBuiltinTools"].title);
 c = report({ trustProjectResources: true }, undefined);
 expect("project resources trusted", c, "piSession.projectResources", "info");
 if (!/terminal/.test(c["piSession.projectResources"].title)) fail("the trusted line should say it is the terminal's: " + c["piSession.projectResources"].title);

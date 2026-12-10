@@ -34,6 +34,24 @@ export type MemoryQuery = {
    * its scope holds (#106 review).
    */
   excludeOwnerTranscripts?: boolean;
+  /** On-demand search filters (#120, the memory search tool). Auto-recall never sets them. */
+  search?: MemorySearchFilter;
+};
+
+/**
+ * What the memory search tool narrows a search to (#120). A provider applies
+ * what it can before ranking; the tool checks every hit again afterwards.
+ */
+export type MemorySearchFilter = {
+  /** Only these record kinds. An empty list matches nothing. */
+  kinds?: readonly MemoryKind[];
+  /** ISO instants: records dated (record-date.ts: stored date, else journal file name, else file change) at or after `since` and before `until`. */
+  since?: string;
+  until?: string;
+  /** No query text: every record that passes the filters is a candidate, newest first. */
+  browse?: boolean;
+  /** The zone a journal's file-name date is read in (record-date.ts); default UTC. */
+  timeZone?: string;
 };
 
 export type MemoryRecallConfig = {
@@ -61,6 +79,8 @@ export type MemoryRecallResult = {
     selectedHitCount: number;
     rejected: MemoryRecallRejectedHit[];
   };
+  /** The recall check's record for this turn (#317 PR C), when it ran: counts only, never a memory's text. */
+  check?: import("./recall-check.js").RecallCheckSummary;
 };
 
 export interface MemoryRecallProvider {
