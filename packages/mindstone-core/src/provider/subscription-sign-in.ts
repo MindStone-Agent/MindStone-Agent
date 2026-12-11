@@ -90,14 +90,14 @@ export function providerAuthSetupRefusal(
  * or the file is missing, unreadable or a link. auth.json is parsed to find the
  * entry; its callers never print, log or return a token.
  */
-function anthropicAuthEntry(agentDir: string): { type?: unknown; key?: unknown } | undefined {
+function anthropicAuthEntry(agentDir: string): { type?: unknown; key?: unknown; env?: unknown } | undefined {
   const path = join(agentDir, "auth.json");
   try {
     if (!lstatSync(path).isFile()) return undefined;
     const data = JSON.parse(readFileSync(path, "utf-8").replace(/^﻿/, "")) as unknown;
     if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "anthropic")) return undefined;
     const entry = (data as Record<string, unknown>).anthropic;
-    return entry && typeof entry === "object" ? (entry as { type?: unknown; key?: unknown }) : undefined;
+    return entry && typeof entry === "object" ? (entry as { type?: unknown; key?: unknown; env?: unknown }) : undefined;
   } catch {
     return undefined;
   }
@@ -112,11 +112,6 @@ export function anthropicSignInStored(agentDir: string): boolean {
   return anthropicAuthEntry(agentDir)?.type === "oauth";
 }
 
-/** True when the isolated auth.json has any `anthropic` entry: Pi then uses it and never the environment. */
-export function hasAnthropicEntry(agentDir: string): boolean {
-  return anthropicAuthEntry(agentDir) !== undefined;
-}
-
 /**
  * True when a Claude sign-in token was stored as the Anthropic API key before
  * #497 (apiKeyIsSignInToken: the key contains "sk-ant-oat", as Pi tests it, or
@@ -128,13 +123,116 @@ export function anthropicSignInTokenStoredAsKey(agentDir: string, env: NodeJS.Pr
   return entry?.type === "api_key" && typeof entry.key === "string" && apiKeyIsSignInToken(entry.key, env);
 }
 
+type KeyTemplatePart = { literal: string } | { env: string };
+
 /**
- * Whether Pi would actually use ANTHROPIC_OAUTH_TOKEN: only with no stored
- * Anthropic entry and no ANTHROPIC_AUTH_TOKEN (which Pi reads first).
+ * A stored key read as Pi reads it (vendor/pi .../core/resolve-config-value.ts,
+ * parseConfigValueTemplate): `$NAME` and `${NAME}` are variables, `$$` and `$!`
+ * are a literal `$` and `!`, anything else is literal text.
+ */
+function keyTemplateParts(key: string): KeyTemplatePart[] {
+  const parts: KeyTemplatePart[] = [];
+  let index = 0;
+  while (index < key.length) {
+    const dollar = key.indexOf("$", index);
+    if (dollar < 0) {
+      parts.push({ literal: key.slice(index) });
+      break;
+    }
+    parts.push({ literal: key.slice(index, dollar) });
+    const next = key[dollar + 1];
+    if (next === "$" || next === "!") {
+      parts.push({ literal: next });
+      index = dollar + 2;
+      continue;
+    }
+    if (next === "{") {
+      const end = key.indexOf("}", dollar + 2);
+      if (end < 0) {
+        parts.push({ literal: "$" });
+        index = dollar + 1;
+        continue;
+      }
+      const name = key.slice(dollar + 2, end);
+      parts.push(ENV_NAME.test(name) ? { env: name } : { literal: key.slice(dollar, end + 1) });
+      index = end + 1;
+      continue;
+    }
+    const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(key.slice(dollar + 1));
+    if (match) {
+      parts.push({ env: match[0] });
+      index = dollar + 1 + match[0].length;
+      continue;
+    }
+    parts.push({ literal: "$" });
+    index = dollar + 1;
+  }
+  return parts;
+}
+
+/** A variable as Pi looks it up for a stored key: the entry's own `env`, then the process environment; empty is unset. */
+function keyVariable(name: string, env: NodeJS.ProcessEnv, entryEnv: unknown): string | undefined {
+  const own = entryEnv && typeof entryEnv === "object" ? (entryEnv as Record<string, unknown>)[name] : undefined;
+  return (typeof own === "string" && own) || env[name] || undefined;
+}
+
+/**
+ * Whether Pi gets a key from a stored `api_key` entry's key (#497): it uses one
+ * only when it resolves to a non-empty value; an empty key, or one naming a
+ * variable that isn't set, resolves to nothing and Pi reads the environment as
+ * if nothing were stored. A `!command` key can't be known without running it,
+ * so it counts as not resolving (a warning then says too much, not too little).
+ * Only a boolean leaves this function, never a value.
+ */
+export function storedKeyResolves(key: unknown, env: NodeJS.ProcessEnv = process.env, entryEnv?: unknown): boolean {
+  if (typeof key !== "string" || key === "" || key.startsWith("!")) return false;
+  let resolved = "";
+  for (const part of keyTemplateParts(key)) {
+    if ("literal" in part) {
+      resolved += part.literal;
+      continue;
+    }
+    const value = keyVariable(part.env, env, entryEnv);
+    if (value === undefined) return false;
+    resolved += value;
+  }
+  return resolved !== "";
+}
+
+/**
+ * When the stored Anthropic API key resolves to nothing (#497), the variables
+ * it names that aren't set (empty for an empty key), for doctor; undefined
+ * otherwise (no `api_key` entry, a key that resolves, or a `!command`).
+ * Names only, never a value.
+ */
+export function anthropicStoredKeyUnresolved(agentDir: string, env: NodeJS.ProcessEnv = process.env): { unsetNames: string[] } | undefined {
+  const entry = anthropicAuthEntry(agentDir);
+  if (entry?.type !== "api_key" || typeof entry.key !== "string" || entry.key.startsWith("!")) return undefined;
+  if (storedKeyResolves(entry.key, env, entry.env)) return undefined;
+  const unsetNames = [...new Set(keyTemplateParts(entry.key).flatMap((part) => ("env" in part && keyVariable(part.env, env, entry.env) === undefined ? [part.env] : [])))];
+  return { unsetNames };
+}
+
+/** Doctor's line for a stored Anthropic API key that resolves to nothing. Names variables only. */
+export function anthropicStoredKeyUnresolvedWarning(unsetNames: readonly string[]): string {
+  const what = unsetNames.length
+    ? `refers to ${unsetNames.join(", ")}, which ${unsetNames.length === 1 ? "isn't" : "aren't"} set in this environment`
+    : "is empty";
+  return `The stored Anthropic API key ${what}, so Pi uses no stored key and reads ANTHROPIC_AUTH_TOKEN, ANTHROPIC_OAUTH_TOKEN and then ANTHROPIC_API_KEY instead. Set the variable in the gateway's environment, or replace the key.`;
+}
+
+/**
+ * Whether Pi would actually use ANTHROPIC_OAUTH_TOKEN: only when no stored
+ * Anthropic entry takes over (an OAuth sign-in or an entry of another type
+ * always does, Pi never falling back to the environment for it; an API key
+ * does only when it resolves to a value) and ANTHROPIC_AUTH_TOKEN, which Pi
+ * reads first, isn't set.
  */
 export function anthropicSignInTokenInEnvIsUsed(agentDir: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const entry = anthropicAuthEntry(agentDir);
+  const storedTakesOver = entry !== undefined && (entry.type !== "api_key" || storedKeyResolves(entry.key, env, entry.env));
   const authToken = env.ANTHROPIC_AUTH_TOKEN;
-  return !hasAnthropicEntry(agentDir) && !(typeof authToken === "string" && authToken.trim() !== "");
+  return !storedTakesOver && !(typeof authToken === "string" && authToken.trim() !== "");
 }
 
 /**

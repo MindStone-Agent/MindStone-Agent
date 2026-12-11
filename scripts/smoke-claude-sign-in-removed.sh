@@ -223,6 +223,19 @@ apikey_chat="$(cli chat --once "hello" 2>&1 >/dev/null)"
 set -e
 check asKey.noWarnOnApiKey "an ordinary Anthropic API key (sk-ant-api03-...) raised a sign-in warning" -- bash -c '! grep -qF "provider.anthropicSignIn" <<<"$0" && ! grep -qF "WARNING:" <<<"$1"' "${apikey_doctor}" "${apikey_chat}"
 
+# 4c2. A stored Anthropic key that resolves to nothing (an unset variable, or empty): Pi uses no stored key and reads
+# the environment as if nothing were stored, so ANTHROPIC_OAUTH_TOKEN is used and doctor names only the variable.
+for unresolved_case in ref empty; do
+  if [[ "${unresolved_case}" == ref ]]; then put_entry anthropic '{"type":"api_key","key":"$UNSET_VAR_497"}'; what="refers to UNSET_VAR_497, which isn't set"; else put_entry anthropic '{"type":"api_key","key":""}'; what="The stored Anthropic API key is empty"; fi
+  unresolved_doctor="$(ENV_SENTINEL="${ENV_SENTINEL}" bash -c 'source scripts/env.sh; export ANTHROPIC_OAUTH_TOKEN="${ENV_SENTINEL}"; exec node packages/mindstone-cli/dist/index.js doctor' </dev/null 2>&1 || true)"
+  check "unresolved.${unresolved_case}.doctor" "doctor must report a stored Anthropic key that resolves to nothing, naming only the variable" -- bash -c 'grep -qF "! [warn] provider.anthropicKeyUnresolved:" <<<"$0" && grep -qF "$1" <<<"$0" && ! grep -qF "SENTINEL-497" <<<"$0"' "${unresolved_doctor}" "${what}"
+  check "unresolved.${unresolved_case}.envUsed" "with a stored key that resolves to nothing, ANTHROPIC_OAUTH_TOKEN is used: doctor must say it keeps working" -- bash -c 'grep -qF "It keeps working until you remove the variable" <<<"$0" && ! grep -qF "takes over, so it is no longer used" <<<"$0"' "${unresolved_doctor}"
+done
+put_entry anthropic '{"type":"api_key","key":"$UNSET_VAR_497"}'
+start_gateway "${TEMP_RUNTIME}/gateway-unresolved.log" "ANTHROPIC_OAUTH_TOKEN=${ENV_SENTINEL}"
+stop_gateway
+check unresolved.gateway.envUsed "with a stored key that resolves to nothing, the startup warning must say ANTHROPIC_OAUTH_TOKEN keeps working" -- bash -c 'grep -qF "ANTHROPIC_OAUTH_TOKEN is set in this environment" "$0" && grep -qF "It keeps working until you remove the variable" "$0" && ! grep -qF "no longer used" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${TEMP_RUNTIME}/gateway-unresolved.log"
+
 # 4d. routing.pi.agentDir names another directory: its auth.json is the one checked.
 mkdir -p "${TEMP_RUNTIME}/custom-agent"
 printf '{"anthropic":{"type":"oauth","access":"CUSTOM-OAUTH-SENTINEL-497","refresh":"r","expires":4102444800000}}\n' > "${TEMP_RUNTIME}/custom-agent/auth.json"
@@ -357,6 +370,15 @@ check console.asKeyReplace "a key saved over a sign-in token stored as the key m
 put_entry anthropic '{"type":"weird","access":"WEIRD-SENTINEL-497"}'
 code="$(get /admin/auth)"
 check console.unknownTypeNull "an Anthropic entry of an unknown type must show as not set up (null): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===null?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
+# A stored Anthropic key that resolves to nothing: the list shows the env sign-in Pi falls back to (the row warns),
+# and a key saved over it is a replace.
+for unresolved_case in ref empty; do
+  if [[ "${unresolved_case}" == ref ]]; then put_entry anthropic '{"type":"api_key","key":"$UNSET_VAR_497"}'; else put_entry anthropic '{"type":"api_key","key":""}'; fi
+  code="$(get /admin/auth)"
+  check "unresolved.${unresolved_case}.console" "a stored key that resolves to nothing must show the env sign-in Pi uses (signed in (OAuth)): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"signed in (OAuth)\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
+  code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
+  check "unresolved.${unresolved_case}.replace" "a key saved over a key that resolves to nothing must be answered and audited as a replace, got ${code}" -- bash -c '[[ "$1" == 200 ]] && node -e "process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).replacedSignIn===true?0:1)" "$0" && tail -1 "$2" | grep -qF "anthropic sign-in token replaced by api key"' "${BODY}" "${code}" "${AUDIT}"
+done
 stop_gateway
 # Nothing stored, ANTHROPIC_AUTH_TOKEN and ANTHROPIC_OAUTH_TOKEN both set: Pi uses the AUTH token (as a Bearer header).
 node -e 'const fs=require("fs");const f=process.argv[1];const a=JSON.parse(fs.readFileSync(f,"utf8"));delete a.anthropic;fs.writeFileSync(f,JSON.stringify(a,null,2),{mode:0o600})' "${AUTHJSON}"

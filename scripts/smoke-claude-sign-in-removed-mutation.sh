@@ -54,6 +54,8 @@
 #   M49 the stored-key test is a prefix test again, not Pi's contains test
 #   M50 install.sh points at scripts/pi-agent again
 #   M51 the Console list shows an Anthropic entry of an unknown type as the env sign-in
+#   M52 a stored Anthropic key always counts as resolving (an unset variable or an empty key "takes over")
+#   M53 doctor no longer reports a stored Anthropic key that resolves to nothing
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -281,7 +283,7 @@ run_mutant M39 "replace\.refused\.connectorTokenCopy"
 mutate "${SIGN_IN}" '  if (providerId.trim().toLowerCase() === "anthropic") {' '  if (providerId === "anthropic") {'
 run_mutant M40 "cli\.refuse\.anthropicMixedCase"
 
-mutate "${SIGN_IN}" '  return !hasAnthropicEntry(agentDir) && !(' '  return !('
+mutate "${SIGN_IN}" '  const storedTakesOver = entry !== undefined && (entry.type !== "api_key" || storedKeyResolves(entry.key, env, entry.env));' '  const storedTakesOver = entry !== undefined && entry.type === "never";'
 run_mutant M41 "gateway\.startup\.envUnused"
 
 mutate "${SIGN_IN}" 'authToken.trim() !== "");' 'authToken.trim() === "never");'
@@ -315,7 +317,14 @@ mutate "${INSTALL_SH}" '  ${MINDSTONE_CMD} auth login openai-codex
 '
 run_mutant M50 "docs\.installNoPiAgent" script
 
-mutate "${GATEWAY_INDEX}" '  if (credential && typeof credential === "object") return null;' '  if (credential && typeof credential === "object" && credential.type === "never") return null;'
+mutate "${GATEWAY_INDEX}" '  } else if (credential && typeof credential === "object") {' '  } else if (credential && typeof credential === "object" && credential.type === "never") {'
 run_mutant M51 "console\.unknownTypeNull"
 
-echo "== Claude sign-in removed mutation check passed: ${killed} of 51 mutants killed =="
+mutate "${SIGN_IN}" '  if (typeof key !== "string" || key === "" || key.startsWith("!")) return false;' '  if (typeof key !== "string" || key === "" || key.startsWith("!")) return true;'
+mutate "${SIGN_IN}" '    if (value === undefined) return false;' '    if (value === undefined) return true;'
+run_mutant M52 "unresolved\.ref\.console"
+
+mutate "${DOCTOR}" '    if (unresolvedKey) {' '    if (unresolvedKey && unresolvedKey.unsetNames.length < 0) {'
+run_mutant M53 "unresolved\.ref\.doctor"
+
+echo "== Claude sign-in removed mutation check passed: ${killed} of 53 mutants killed =="

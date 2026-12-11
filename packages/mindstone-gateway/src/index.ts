@@ -62,7 +62,7 @@ import type { MindStonePiExtensionFactory } from "./pi-context-pruning-extension
 import { GatewayRunManager } from "./run-manager.js";
 import { handleUsageAdminRequest, startUsageLedger, usageUserFromSource } from "./usage-ledger.js";
 import { currentUsageAttribution, updateUsageAttribution, withUsageAttribution, withUsagePurpose, type UsageAttribution } from "@mindstone-agent/core";
-import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken } from "@mindstone-agent/core";
+import { resolveClassificationPolicy, classificationFailsOpen, classificationDoctorChecks, anthropicSignInTokenInEnv, apiKeyIsSignInToken, storedKeyResolves } from "@mindstone-agent/core";
 import { applyShellToolsMode, isShellToolsMode, shellToolsView } from "@mindstone-agent/core";
 import { configIdIssues, isConfigId, secretNameAllowed } from "@mindstone-agent/core";
 import {
@@ -8721,11 +8721,16 @@ function hostedAuthSummary(entry: unknown, env: string): string | null {
   if (credential?.type === "api_key") {
     // A Claude sign-in token stored as the Anthropic key (#497), or a reference to one: shown as the sign-in it is.
     if (env === "ANTHROPIC_API_KEY" && typeof credential.key === "string" && apiKeyIsSignInToken(credential.key)) return "signed in (OAuth)";
-    const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
-    return reference ? `env: ${reference[1]}` : "stored key";
+    // An Anthropic key that resolves to nothing here (empty, or naming an unset variable): Pi then reads the
+    // environment as if nothing were stored, so the checks below say what it uses.
+    if (!(env === "ANTHROPIC_API_KEY" && !storedKeyResolves(credential.key, process.env, (credential as { env?: unknown }).env))) {
+      const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
+      return reference ? `env: ${reference[1]}` : "stored key";
+    }
+  } else if (credential && typeof credential === "object") {
+    // An entry of any other type: Pi uses no credential for it (and never the environment), so nothing is shown.
+    return null;
   }
-  // An entry of any other type: Pi uses no credential for it (and never the environment), so nothing is shown.
-  if (credential && typeof credential === "object") return null;
   // With nothing stored, Pi reads ANTHROPIC_AUTH_TOKEN (as a Bearer header), then ANTHROPIC_OAUTH_TOKEN, ahead of
   // ANTHROPIC_API_KEY (#497): shown as what Pi uses, the sign-in token as a sign-in, so the Console warns.
   if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";
