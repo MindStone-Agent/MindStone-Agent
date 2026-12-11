@@ -36,7 +36,8 @@ Adding a built-in persona is adding a folder there; its skills.json may list onl
 owner's turns carry their catalog lines too (about 400 characters each), as does any persona without a skills.json
 (no list means every skill). With skills on demand, the gateway's default, that's one line per skill; `mindstone chat`
 and routes without skills on demand (mock, and an install still on the placeholder route) put each skill's full text
-in the prompt, and past the 24,000-character budget some are listed by name only: on a fresh install that's `qa`, and
+in the prompt, and past the 24,000-character budget some are listed by name only: on a fresh install that's
+`findings-writeup`, `market-research`, `meeting-notes`, `policy-gap-review`, `proposal-writer` and `qa`, and
 `mindstone doctor` and the Skills page say so. An admin can uninstall any of them, and it stays uninstalled.
 
 | Persona | Id | Skills |
@@ -53,11 +54,15 @@ proposals and scopes of work with marked blanks instead of invented figures, sal
 **Personal Assistant:** says exactly what works today. Email works through the Gmail connector: new mail reaches the
 agent as it arrives, and every reply waits for approval; the agent can't search the mailbox or email someone new.
 Calendar works through the Google Calendar connector: the agent proposes an event and it's applied when the owner
-approves it; it can't read the calendar in a chat. Both connectors are set up in the channels section of the
-MindStone settings page, with advanced settings on, and both are smoke-tested against stub servers, not yet validated
-against live Gmail and Google Calendar. Meeting notes come from a transcript or notes the owner gives: nothing joins
-or records a meeting (the Teams connector is a design, not live). There are no timed reminders until scheduled tasks
-ship. It also builds .pptx decks with the deck service.
+approves it; it can't read the calendar in a chat. Both connectors are set up on the gateway host for now, not in
+the Console. Test steps, written for a source install, are in [LIVE_UAT_RUNBOOK.md](LIVE_UAT_RUNBOOK.md) (its email
+and calendar parts), and the settings in [EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md) and
+[CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md). A full setup guide is tracked in
+[#501](https://github.com/MindStone-Agent/MindStone-Agent/issues/501). A Console card for them is coming, and so are
+Microsoft 365 mail and calendar. Both are smoke-tested against stub servers, not yet validated against live Gmail and
+Google Calendar. Meeting notes come from a transcript or notes the owner gives: nothing joins or records a meeting
+(the Teams connector is a design, not live). There are no timed
+reminders until scheduled tasks ship. It also builds .pptx decks with the deck service.
 
 Both are also base personas in guided setup's persona step (`business_development_specialist`,
 `personal_assistant` in `packages/mindstone-core/src/profile/definitions.ts`, returned by `GET /admin/status` as
@@ -116,12 +121,87 @@ The agent's `mindstone-persona-proposal` can carry `components`:
 - `skills`, `workflows`, `knowledgebases`: existing ones, by id. The owner's
   turns tell the agent the ids this install has (installed skills, workflows
   that load, shared knowledge bases; up to 40 of each, then how many more),
-  and the example in its instructions lists none (#160). A proposal that names
-  an id the install doesn't have, here or in a new workflow's steps (unless
-  the persona brings that skill or knowledge base itself), is dropped in the
-  same turn, and the reply says which id, so the agent can propose again.
+  and the example in its instructions lists none (#160); it is asked to list
+  only the ones the persona needs, up to 40 per list (#416). A listed id the
+  install doesn't have (or a disabled skill) is left out and the proposal is
+  recorded without it: the card's summary and `componentsDropped`, and the
+  reply's note, name each one (#416). A skills or knowledge-base list whose
+  ids are all left out is refused, because an empty list means every one;
+  nothing is ever added. An id a new workflow's steps name that isn't here
+  (and isn't brought by the persona) still drops the whole proposal in the
+  same turn, and the reply says which. A refusal's reason also reaches the
+  agent on its next owner turn, and the gateway logs a line for it.
   Approving the persona checks again that they exist (`422 unknown_component`
   otherwise, for one removed since) and writes them as its lists.
+- The block is read where a CommonMark parser (micromark) puts it, which is
+  how the Console shows the reply (#416): a proposal fence at the top level
+  or in a list item is a block; one on a blockquote line with its own `>`,
+  in an indented code block or in another fenced block is an example, left
+  as written, never proposed and with no note. A block is cut out (with its
+  indent and line break when it is its lines' whole text) and leaves a
+  paragraph break: an empty line after the text before it, or, where the
+  block is in a list that goes on after it, a hard line break (two spaces)
+  on the line before, so a tight list stays tight. "In a list" follows where
+  CommonMark puts the line (an item's line, a continuation or lazy line of
+  an item, or an item's content column), so an indented top-level block
+  doesn't make a heading or a table. A list item that is only a block goes
+  with its marker. The rest of the reply shows as CommonMark shows it with
+  each block replaced that way.
+  What is streamed is always the start of what is stored.
+- Departures from CommonMark are allowed for two reasons (PM ruling): (a)
+  CommonMark alone would show real proposal JSON raw: the ticket's shape
+  (JSON on the opener's line after text), an opener at the end of a line,
+  a bare fence with the kind on its first line, JSON on the fence's info
+  line, doubled openers, a block whose JSON ends before more text, an opener
+  on a quote's lazy line, a block in an HTML block (shown as literal text),
+  and a proposal fence in a list item with nothing in it whose JSON comes
+  after that list, at the margin or an outer item's indent, empty lines
+  between or not (D9; CommonMark shows the JSON as a paragraph);
+  (b) our own removal of a block changes how the remaining text
+  pairs: a fence-only line right after a block's JSON is its closing fence
+  where, with the block cut, CommonMark would pair that line wrongly. Example:
+  `Here it is: ```mindstone-persona-proposal {...}`, a lone fence, `Now run:`
+  and a bash block; cut the block and the lone fence pairs with the bash
+  block's, putting `Now run:` in a code box, so the lone fence is taken as the
+  block's close. A proposal name inside a code line (`grep -n
+  '```mindstone-persona-proposal {' notes.md`) counts as a fence only with a
+  JSON object that parses after it. A body
+  that isn't whole JSON, or a field the persona doesn't
+  have, is refused and said.
+- A persona block written in text is decided by content: JSON with the
+  persona's name and its voice or working style (`PERSONA_PROPOSAL_SHAPE_KEYS`,
+  no id needed) is a block, validated with `PERSONA_PROPOSAL_REQUIRED_KEYS`
+  (a card if it holds up, the note if not); anything else stays as written,
+  with no note.
+- Limits (a denial-of-service fix): a reply with no proposal fence name isn't
+  parsed. Otherwise proposals are read in its first 24,000 characters, before
+  any deeply nested line, within a parse budget for text with no settled
+  line. Past a limit the reply is read fail safe: nothing in it is proposed,
+  blocks before the place reading stopped are taken out without a card, the
+  rest shows as written (raw JSON included), and it ends with "(I couldn't
+  read a proposal in that reply; ask me again.)". That happens to a reply of
+  more than about 24,000 characters with a block after that point, five or
+  more blocks in one sub-list (blocks in a row at the top level are all
+  read), or a block after a long sub-list or quote. Known limit: after a
+  list, quote or code block, runs of five or more proposal blocks can be
+  read fail safe (raw blocks and a note asking to try again) and hold the
+  stream until the reply ends; main records them (#515). A line still being
+  written past 8,000 characters is held whole until it ends. Past 16 blocks the reply is
+  cut at the 17th, and the rest of it, text included, isn't shown or stored;
+  it ends with "(This reply was too long to show in full; ask me to
+  continue.)". While a block is held back for more than a second, the Console
+  stream gets a `reply_held` status ("Still writing…"); connectors post only
+  the finished reply.
+- Known limits, as CommonMark shows them: after a ```` ```markdown ````
+  example, a real block is shown as code (the user sees the raw JSON; no
+  card, no note), and a later ````` ```` `````-wrapped example can become a
+  card. A code block left open by mistake before a real block shows it as
+  code too: the user sees the raw JSON; no card, no note. An opener inside a
+  link reference definition's title (not displayed) is read as text. Two
+  lists with only a block between them become one loose list. A same-line
+  block in a table row ends the table there, and one on a quote's lazy line
+  moves the text after it out of the quote (the paragraph break the rule
+  puts there).
 - `new.skills` (up to 3), `new.workflows` (up to 3), `new.privateKnowledgebases`
   (up to 2, each up to 5 markdown text sources): each becomes **its own
   approval card**, linked to the persona's card.

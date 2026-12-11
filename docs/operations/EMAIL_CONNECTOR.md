@@ -41,7 +41,7 @@ is the first implementation. The interface is what keeps the M365 pass a
 transport-swap instead of a rewrite:
 
 - **Gmail (this pass):** Gmail REST API. Auth = OAuth2 with a long-lived
-  refresh token: `clientIdEnv` / `clientSecretEnv` / `refreshTokenEnv` (or
+  refresh token: `clientIdEnv` / `clientSecretEnv` / `tokenEnv` for the refresh token (or
   `*File` variants) — refs only, per #16 credential rules. The connector
   exchanges refresh→access at the token endpoint and retries once on 401.
   `apiBaseUrl` may only be `https://gmail.googleapis.com` and `tokenUrl` only

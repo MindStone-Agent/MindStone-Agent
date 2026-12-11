@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
@@ -1162,7 +1162,7 @@ export function piSessionFinalText(
 
 function lastAssistantText(messages: PiAgentMessage[] | undefined): string {
   const assistant = [...(messages ?? [])].reverse().find((message) => message.role === "assistant");
-  return textFromContent(assistant?.content).trim();
+  return assistantPartText(textFromContent(assistant?.content));
 }
 
 export function summarizePiSessionEvent(event: PiAgentEvent): PiSessionEventSummary {
@@ -1205,7 +1205,8 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
   const capture: PiSessionEventCapture = { events: [], eventCounts: {}, assistantTexts: [], assistantMessages: [] };
   const rememberAssistantText = (message: PiAgentMessage | undefined): void => {
     if (message?.role !== "assistant") return;
-    const text = textFromContent(message.content).trim();
+    // As a part of the reply: only leading blank lines and trailing whitespace go (#416 review).
+    const text = assistantPartText(textFromContent(message.content));
     capture.finalAssistantText = text;
     if (!text) return;
     if (capture.assistantTexts.at(-1) !== text) capture.assistantTexts.push(text);
@@ -1226,7 +1227,7 @@ export function createPiSessionEventCapture(limit = 200): { capture: PiSessionEv
         // A call that broke off (error, aborted) may hold a half-written tool call and does not count. Any other
         // call with a tool call counts, run or not (Pi fails a "length" call's tool calls without running them).
         if (capture.finalAssistantCall.toolCalls > 0 && summary.stopReason !== "error" && summary.stopReason !== "aborted") capture.toolCalled = true;
-        const finished = textFromContent(event.message.content).trim();
+        const finished = assistantPartText(textFromContent(event.message.content));
         if (finished) capture.assistantMessages.push({ text: finished, brokeOff: summary.stopReason === "error" || summary.stopReason === "aborted" });
       }
       if (type === "tool_execution_end") capture.toolCalled = true;

@@ -10,5 +10,8 @@
   },
   "optionalDependencies": {
     "sqlite-vec": "0.1.9"
+  },
+  "dependencies": {
+    "micromark": "4.0.3"
   }
 }
