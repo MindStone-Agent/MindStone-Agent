@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Mutation check for smoke:ollama-cloud-vision (#498, #296): each mutant below undoes one part of the fix,
+# and the smoke must fail on it with the named assertion. A mutant that doesn't build, or whose built file
+# doesn't parse, is an error here, never a kill. Run it alone: it rewrites source files for a moment and
+# puts every one back (checked by checksum) when it ends, however it ends.
+#   M1  registration's preset gate restored: only the local Ollama is asked              -> A2
+#   M2  registration asks Ollama Cloud without its key                                   -> A6
+#   M3  no check at the gateway's start                                                  -> B1
+#   M4  the start-up check runs before the gateway listens (holds /health)               -> H1
+#   M5  no per-lookup limit at start (only the provider's)                               -> H2
+#   M6  the fixed-address check removed                                                  -> D1
+#   M7  the gateway-credential check on the key removed                                  -> D3
+#   M8  a failed lookup recorded as text only                                            -> G2
+#   M9  models that already have an input are asked too                                  -> C1
+#   M10 an input set on the host during the check is replaced                            -> I2
+#   M11 the write keeps only the checked provider (a partial write)                      -> I1
+#   M12 the start-up lookups go without the key                                          -> B4
+#   M13 the key in the gateway log                                                       -> E1
+#   M14 the key in registration's response                                               -> E2
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_ROOT}"
+BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-ollama-cloud-vision-mutation.XXXXXX")"
+export MINDSTONE_SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
+
+GATEWAY_INDEX="packages/mindstone-gateway/src/index.ts"
+CHECK="packages/mindstone-gateway/src/ollama-capabilities.ts"
+CORE_MODELS="packages/mindstone-core/src/provider/local-models.ts"
+FILES=("${GATEWAY_INDEX}" "${CHECK}" "${CORE_MODELS}")
+BUILT=("packages/mindstone-gateway/dist/index.js" "packages/mindstone-gateway/dist/ollama-capabilities.js" "packages/mindstone-core/dist/provider/local-models.js")
+
+for file in "${FILES[@]}"; do mkdir -p "${BACKUP}/$(dirname "${file}")"; cp -p "${file}" "${BACKUP}/${file}"; done
+checksums() { for file in "${FILES[@]}"; do shasum -a 256 "${file}"; done; }
+BEFORE="$(checksums)"
+# Every build is forced, so a restored file is always rebuilt.
+build() { npx tsc -b --force packages/mindstone-core packages/mindstone-gateway packages/mindstone-pi-adapter packages/mindstone-cli; }
+built_sum() { find packages/*/dist -name '*.js' -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256; }
+restore() {
+  for file in "${FILES[@]}"; do cp "${BACKUP}/${file}" "${file}"; done
+  if [[ "$(checksums)" != "${BEFORE}" ]]; then echo "ERROR: a file was not put back" >&2; exit 1; fi
+}
+cleanup() {
+  restore
+  build >/dev/null
+  if [[ -n "${CLEAN_BUILT:-}" && "$(built_sum)" != "${CLEAN_BUILT}" ]]; then echo "ERROR: the built files differ from the clean build after the run" >&2; exit 1; fi
+  rm -rf "${BACKUP}"
+}
+trap cleanup EXIT
+
+# Replace exactly one occurrence of $2 with $3 in $1 (an error when it occurs zero or several times).
+mutate() {
+  FILE="$1" OLD="$2" NEW="$3" python3 - <<'PY'
+import os, sys
+path, old, new = os.environ["FILE"], os.environ["OLD"], os.environ["NEW"]
+text = open(path).read()
+count = text.count(old)
+if count != 1:
+    sys.exit(f"mutation anchor found {count} times in {path}: {old!r}")
+open(path, "w").write(text.replace(old, new))
+PY
+}
+
+echo "== Ollama Cloud vision mutation check =="
+bash -n scripts/smoke-ollama-cloud-vision.sh
+node --check scripts/stub-ollama-cloud-show.mjs
+node --check scripts/route-ollama-cloud.mjs
+build >/dev/null
+CLEAN_BUILT="$(built_sum)"
+echo "-- unmutated: the smoke passes"
+SKIP_BUILD=1 ./scripts/smoke-ollama-cloud-vision.sh >/dev/null 2>&1 || { echo "the smoke fails without a mutant" >&2; exit 1; }
+
+killed=0
+run_mutant() {
+  local id="$1" expected="$2"
+  # The mutant must build and its built files parse: a broken file is not a kill.
+  build >/dev/null 2>&1 || { echo "ERROR ${id}: the mutant does not build" >&2; exit 1; }
+  for file in "${BUILT[@]}"; do node --check "${file}" || { echo "ERROR ${id}: ${file} does not parse" >&2; exit 1; }; done
+  [[ "$(built_sum)" != "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the mutant did not reach the built files" >&2; exit 1; }
+  local out status=0
+  out="$(SKIP_BUILD=1 ./scripts/smoke-ollama-cloud-vision.sh 2>&1)" || status=$?
+  if [[ "${status}" == "0" ]]; then echo "SURVIVED ${id}: the smoke passed" >&2; exit 1; fi
+  if ! grep -q "^FAIL \[${expected}\]" <<<"${out}"; then
+    echo "SURVIVED ${id}: the smoke failed, but not with assertion ${expected}" >&2
+    grep -E "^FAIL" <<<"${out}" | head -20 >&2
+    exit 1
+  fi
+  echo "killed ${id} by $(grep -m1 "^FAIL \[${expected}\]" <<<"${out}" | cut -c1-160)"
+  killed=$((killed + 1))
+  restore
+  build >/dev/null
+  [[ "$(built_sum)" == "${CLEAN_BUILT}" ]] || { echo "ERROR ${id}: the built files differ from the clean build after restoring" >&2; exit 1; }
+}
+
+# (Written as a list so TypeScript doesn't narrow presetId and refuse the cloud test inside the block.)
+mutate "${GATEWAY_INDEX}" 'if (presetId === "ollama" || presetId === "ollama-cloud") {' 'if (["ollama"].includes(presetId)) {'
+run_mutant M1 A2
+
+mutate "${GATEWAY_INDEX}" '...(presetId === "ollama-cloud" && probeKey ? { apiKey: probeKey } : {})' '...({})'
+run_mutant M2 A6
+
+mutate "${GATEWAY_INDEX}" '  void recordOllamaCapabilitiesAtStart();' '  void recordOllamaCapabilitiesAtStart;'
+run_mutant M3 B1
+
+mutate "${GATEWAY_INDEX}" '  void recordOllamaCapabilitiesAtStart();' ''
+mutate "${GATEWAY_INDEX}" '  const server = createServer((req, res) => {' '  await recordOllamaCapabilitiesAtStart();
+  const server = createServer((req, res) => {'
+run_mutant M4 H1
+
+mutate "${CHECK}" '        requestTimeoutMs: START_CHECK_REQUEST_MS,' ''
+run_mutant M5 H2
+
+mutate "${CHECK}" "    if (trimmed(baseUrl) !== fixed) return { skipped: \"its address isn't Ollama Cloud's\" };" ''
+run_mutant M6 D1
+
+mutate "${CHECK}" '    if (deps.carriesGatewayCredential(auth.apiKey)) return { skipped: "its key carries a gateway credential" };' ''
+run_mutant M7 D3
+
+mutate "${CHECK}" '      for (const id of answer.noVision) inputs.set(id, ["text"]);' '      for (const id of missing) if (!answer.vision.includes(id)) inputs.set(id, ["text"]);'
+run_mutant M8 G2
+
+mutate "${CHECK}" ' && typeof model.id === "string" && model.input === undefined)' ' && typeof model.id === "string")'
+run_mutant M9 C1
+
+mutate "${CORE_MODELS}" 'model.input === undefined ? inputs.get(model.id) : undefined' 'inputs.get(model.id)'
+run_mutant M10 I2
+
+mutate "${CORE_MODELS}" '{ providers: { ...current.config.providers, [providerId]: { ...provider, models } } }' '{ providers: { [providerId]: { ...provider, models } } }'
+run_mutant M11 I1
+
+mutate "${CHECK}" '        ...(target.apiKey ? { apiKey: target.apiKey } : {}),' ''
+run_mutant M12 B4
+
+mutate "${CHECK}" '    return { baseUrl: fixed, apiKey: auth.apiKey };' '    deps.log(`[mindstone] Ollama Cloud key ${auth.apiKey}`);
+    return { baseUrl: fixed, apiKey: auth.apiKey };'
+run_mutant M13 E1
+
+mutate "${GATEWAY_INDEX}" 'sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount,' 'sendJson(res, 200, { ok: true, providerId: preset.providerId, key: probeKey, modelCount: result.modelCount,'
+run_mutant M14 E2
+
+echo "PASS: ${killed} of 14 mutants killed, each by its named assertion; every mutant built and parsed"

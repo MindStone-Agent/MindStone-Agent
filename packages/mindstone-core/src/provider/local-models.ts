@@ -237,6 +237,35 @@ export function removeIsolatedProvider(agentDir: string, providerId: string): { 
   return { path: current.path, removed: true };
 }
 
+/**
+ * Records what each model takes (`input`) for models that have no `input` yet
+ * (#296, #498). models.json is read now, so whatever changed in it since the
+ * caller looked (a provider added, a model removed, a value set on the host)
+ * is kept: only the `input` of a model still listed without one is set. A
+ * model with an `input` keeps it. Writes nothing when nothing changes, and
+ * refuses to rewrite a file that can't be parsed.
+ */
+export function recordIsolatedModelInputs(
+  agentDir: string,
+  providerId: string,
+  inputs: ReadonlyMap<string, Array<"text" | "image">>,
+): { path: string; recorded: string[]; error?: string } {
+  const current = readIsolatedModelsConfig(agentDir);
+  if (current.error) return { path: current.path, recorded: [], error: current.error };
+  const provider = Object.hasOwn(current.config.providers, providerId) ? current.config.providers[providerId] : undefined;
+  if (!provider || !Array.isArray(provider.models)) return { path: current.path, recorded: [] };
+  const recorded: string[] = [];
+  const models = provider.models.map((model) => {
+    const input = model && typeof model === "object" && model.input === undefined ? inputs.get(model.id) : undefined;
+    if (!input) return model;
+    recorded.push(model.id);
+    return { ...model, input: [...input] };
+  });
+  if (recorded.length === 0) return { path: current.path, recorded };
+  writeIsolatedModelsConfig(agentDir, current.path, { providers: { ...current.config.providers, [providerId]: { ...provider, models } } });
+  return { path: current.path, recorded };
+}
+
 function writeIsolatedModelsConfig(agentDir: string, path: string, nextConfig: IsolatedModelsConfig): void {
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   // Written to a new 0600 file and renamed over the old one, so a crash can't
@@ -284,7 +313,12 @@ const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
  * are registered as reading images, so a turn's images go to them. `noVision`
  * lists the kept ids Ollama answered for without "vision": registered as text
  * only, so a model that no longer reads images stops being sent them. A model
- * with no answer is in neither, and keeps what was stored.
+ * with no answer is in neither, and keeps what was stored: a lookup that fails
+ * (an error status, no answer in time, a body that isn't JSON, a redirect) says
+ * nothing about the model.
+ * `apiKey` is sent as a bearer token with each lookup. Only Ollama Cloud's
+ * registration and start-up check pass one, for its fixed address (#498): the
+ * same host its key already goes to for the model list and chat.
  */
 export async function ollamaChatModelIds(params: {
   /** The OpenAI-compatible base URL, ending in /v1. */
@@ -292,6 +326,10 @@ export async function ollamaChatModelIds(params: {
   ids: string[];
   /** For all the lookups together: registration answers inside the Console proxy's 15 seconds. */
   timeoutMs?: number;
+  /** For each lookup on its own; without it, only the shared limit applies. */
+  requestTimeoutMs?: number;
+  /** A bearer token for the lookups. Never logged or returned. */
+  apiKey?: string;
   fetchImpl?: typeof fetch;
 }): Promise<{ ids: string[]; dropped: string[]; vision: string[]; noVision: string[] }> {
   const base = normalizeBaseUrl(params.baseUrl);
@@ -308,10 +346,10 @@ export async function ollamaChatModelIds(params: {
     try {
       const response = await fetchImpl(`${root}/api/show`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...(params.apiKey ? { authorization: `Bearer ${params.apiKey}` } : {}) },
         body: JSON.stringify({ model: id }),
         redirect: "error",
-        signal: controller.signal,
+        signal: params.requestTimeoutMs ? AbortSignal.any([controller.signal, AbortSignal.timeout(params.requestTimeoutMs)]) : controller.signal,
       });
       if (!response.ok) return false;
       // A model's description is small. Reading stops at the cap, so a server that

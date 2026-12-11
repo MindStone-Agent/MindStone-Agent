@@ -29,6 +29,7 @@ import {
   withoutMemorySkip,
   type AdminPermissions,
 } from "./admin-api.js";
+import { recordMissingOllamaCapabilities } from "./ollama-capabilities.js";
 import { PiMindStoneProvider, changePiProviderApiKey, piProviderCredential, piProviderCredentialType, setPiProviderCredential, type PiProviderCredential } from "./pi-provider.js";
 import { PiSessionMindStoneProvider } from "./pi-session-provider.js";
 import { guardEnterpriseEndpoints, invalidateEnterpriseOrigins } from "./enterprise-redirect-guard.js";
@@ -6633,8 +6634,10 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
       models = probe.models.slice(0, 500).map((model) => model.id);
       // A local Ollama lists its embedding models too; they aren't chat models
       // (#205 follow-up). Only a listed set is filtered: ids the caller named are kept.
-      if (presetId === "ollama") {
-        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models });
+      // Ollama Cloud answers the same lookup (#498), at its fixed address, with the key
+      // that just listed its models; a local Ollama is asked with no key.
+      if (presetId === "ollama" || presetId === "ollama-cloud") {
+        const chat = await ollamaChatModelIds({ baseUrl: parsed.baseUrl, ids: models, ...(presetId === "ollama-cloud" && probeKey ? { apiKey: probeKey } : {}) });
         models = chat.ids;
         notChatModels = chat.dropped;
         visionModels = new Set(chat.vision);
@@ -10796,6 +10799,27 @@ export async function stopConfiguredConnectors(): Promise<void> {
   runningConnectors.clear();
 }
 
+/** The start-up capability check (ollama-capabilities.ts), on this gateway's models.json, lock and credential rules. */
+async function recordOllamaCapabilitiesAtStart(): Promise<void> {
+  try {
+    const paths = runtimePathsFromEnv();
+    const configPath = resolveConfigPath(process.env, paths);
+    const loaded = loadMindStoneConfig(configPath);
+    if (loaded.error) return;
+    const agentDir = loaded.config?.routing?.pi?.agentDir ?? paths.piAgentDir;
+    await recordMissingOllamaCapabilities({
+      agentDir,
+      isLocalHost,
+      providerApiKey: (providerId) => new PiMindStoneProvider({ agentDir }).providerApiKey(providerId),
+      carriesGatewayCredential: (value) => carriesGatewayCredential(value, loaded.config, configPath),
+      writeLock: withAdminWriteLock,
+      log: (line) => console.log(line),
+    });
+  } catch {
+    // Never fails the gateway: the models keep what was stored, and the next start asks again.
+  }
+}
+
 export async function startGateway(options: GatewayOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   const host = options.host ?? process.env.MINDSTONE_AGENT_GATEWAY_HOST ?? "127.0.0.1";
   const port = options.port ?? Number(process.env.MINDSTONE_AGENT_GATEWAY_PORT ?? "19789");
@@ -10852,6 +10876,9 @@ export async function startGateway(options: GatewayOptions = {}): Promise<{ clos
     });
   });
   recordGatewayStart(runtimePathsFromEnv());
+  // Which Ollama models read images, for models registered without that answer (#296, #498). In the
+  // background: it never holds the gateway's start or a request.
+  void recordOllamaCapabilitiesAtStart();
   await seedDefaultSkillsAtStart();
   await seedDefaultPersonasAtStart();
   // The sandbox's egress allow-list (#220): written for the egress proxy, and kept in step with the config.

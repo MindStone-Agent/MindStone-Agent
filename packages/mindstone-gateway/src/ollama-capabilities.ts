@@ -1,0 +1,145 @@
+/**
+ * Which Ollama models read images, recorded at the gateway's start (#296, #498).
+ *
+ * Registration records each model's `input` from Ollama's own `POST /api/show`
+ * (#228). A provider registered before that, or by `mindstone onboard`, has
+ * models with no `input`, so a model that reads images is treated as text only
+ * and can't be chosen as the vision model. At start, the gateway asks again for
+ * those models only, for the Ollama Cloud and local Ollama providers, and records
+ * the answers. Nothing is asked when every model has an `input`.
+ *
+ * - Only models with no `input` are asked, and only that field is written: a
+ *   value recorded at registration or set on the host is never replaced, and
+ *   models.json is read again at write time, so a change made meanwhile stays.
+ * - A failed lookup records nothing: the model is asked again at the next start.
+ * - Ollama Cloud is asked only at its fixed address, with its key as Pi resolves
+ *   it under the provider key source policy, and never with a key that carries a
+ *   gateway credential. A local Ollama is asked only at a local address, with no key.
+ * - Bounded: at most 100 models a provider, 4 seconds a lookup and 8 seconds a
+ *   provider. It runs after the gateway is listening and never holds a request.
+ * - The log line has counts only: never a key, an address or a reply.
+ */
+
+import { LOCAL_PROVIDER_PRESETS, ollamaChatModelIds, readIsolatedModelsConfig, recordIsolatedModelInputs } from "@mindstone-agent/core";
+
+/** Each lookup's own limit. */
+export const START_CHECK_REQUEST_MS = 4_000;
+/** Every lookup for one provider together. */
+export const START_CHECK_PROVIDER_MS = 8_000;
+
+export type OllamaCapabilityCheckDeps = {
+  agentDir: string;
+  /** Registration's rule for a local server's host. */
+  isLocalHost(hostname: string): boolean;
+  /** The provider's key as Pi resolves it, or why it can't be used. */
+  providerApiKey(providerId: string): Promise<{ ok: true; apiKey?: string; baseUrl?: string } | { ok: false; error: string }>;
+  /** Whether a value carries one of the gateway's own credentials. */
+  carriesGatewayCredential(value: string): boolean;
+  /** The gateway's admin write lock, so this write never interleaves with a registration's. */
+  writeLock<T>(work: () => T | Promise<T>): Promise<T>;
+  log(line: string): void;
+  fetchImpl?: typeof fetch;
+};
+
+export type OllamaCapabilityCheckResult = {
+  providerId: string;
+  /** Models with no `input` when the check started. */
+  missing: number;
+  recorded: number;
+  vision: number;
+  /** Why the provider wasn't asked, in fixed words. */
+  skipped?: string;
+};
+
+const PROVIDERS = ["ollama-cloud", "ollama"] as const;
+
+function trimmed(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
+/** The address to ask, and the key to send, or why the provider isn't asked. */
+async function lookupTarget(providerId: (typeof PROVIDERS)[number], baseUrl: unknown, deps: OllamaCapabilityCheckDeps): Promise<{ baseUrl: string; apiKey?: string } | { skipped: string }> {
+  if (typeof baseUrl !== "string") return { skipped: "no address" };
+  if (providerId === "ollama-cloud") {
+    // The key only goes to Ollama Cloud's own address, as registration fixes it.
+    const fixed = LOCAL_PROVIDER_PRESETS["ollama-cloud"].baseUrl;
+    if (trimmed(baseUrl) !== fixed) return { skipped: "its address isn't Ollama Cloud's" };
+    let auth: Awaited<ReturnType<OllamaCapabilityCheckDeps["providerApiKey"]>>;
+    try {
+      auth = await deps.providerApiKey(providerId);
+    } catch {
+      return { skipped: "its key can't be read" };
+    }
+    if (!auth.ok) return { skipped: "its key source is refused or can't be resolved" };
+    if (auth.baseUrl !== undefined && trimmed(auth.baseUrl) !== fixed) return { skipped: "its address isn't Ollama Cloud's" };
+    if (!auth.apiKey) return { skipped: "no key" };
+    if (deps.carriesGatewayCredential(auth.apiKey)) return { skipped: "its key carries a gateway credential" };
+    return { baseUrl: fixed, apiKey: auth.apiKey };
+  }
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return { skipped: "its address isn't a URL" };
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || url.search || url.hash || !deps.isLocalHost(url.hostname)) {
+    return { skipped: "its address isn't a local server's" };
+  }
+  return { baseUrl: trimmed(baseUrl) };
+}
+
+/** Asks about the models with no `input` and records the answers. Never throws. */
+export async function recordMissingOllamaCapabilities(deps: OllamaCapabilityCheckDeps): Promise<OllamaCapabilityCheckResult[]> {
+  const results: OllamaCapabilityCheckResult[] = [];
+  const snapshot = readIsolatedModelsConfig(deps.agentDir);
+  if (snapshot.error) return results;
+  for (const providerId of PROVIDERS) {
+    const provider = Object.hasOwn(snapshot.config.providers, providerId) ? snapshot.config.providers[providerId] : undefined;
+    if (!provider || !Array.isArray(provider.models)) continue;
+    const missing = provider.models
+      .filter((model) => model && typeof model === "object" && typeof model.id === "string" && model.input === undefined)
+      .map((model) => model.id);
+    if (missing.length === 0) continue;
+    const result: OllamaCapabilityCheckResult = { providerId, missing: missing.length, recorded: 0, vision: 0 };
+    results.push(result);
+    try {
+      const target = await lookupTarget(providerId, provider.baseUrl, deps);
+      if ("skipped" in target) {
+        result.skipped = target.skipped;
+        continue;
+      }
+      const answer = await ollamaChatModelIds({
+        baseUrl: target.baseUrl,
+        ids: missing,
+        ...(target.apiKey ? { apiKey: target.apiKey } : {}),
+        timeoutMs: START_CHECK_PROVIDER_MS,
+        requestTimeoutMs: START_CHECK_REQUEST_MS,
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      });
+      // Only answers: a model Ollama answered for with vision reads images, without it text only.
+      // A model with no answer is in neither list and keeps no `input`.
+      const inputs = new Map<string, Array<"text" | "image">>();
+      for (const id of answer.vision) inputs.set(id, ["text", "image"]);
+      for (const id of answer.noVision) inputs.set(id, ["text"]);
+      if (inputs.size === 0) continue;
+      const written = await deps.writeLock(() => recordIsolatedModelInputs(deps.agentDir, providerId, inputs));
+      if (written.error) {
+        result.skipped = "models.json can't be read";
+        continue;
+      }
+      result.recorded = written.recorded.length;
+      result.vision = written.recorded.filter((id) => answer.vision.includes(id)).length;
+    } catch {
+      result.skipped = result.skipped ?? "the check failed";
+    }
+  }
+  for (const result of results) {
+    const unset = result.missing - result.recorded;
+    deps.log(
+      result.skipped
+        ? `[mindstone] model capabilities at start: ${result.providerId}: ${result.missing} model(s) with no recorded input not asked (${result.skipped})`
+        : `[mindstone] model capabilities at start: ${result.providerId}: ${result.recorded} of ${result.missing} recorded (${result.vision} read images); ${unset} unanswered or failed, left unset and asked again at the next start`,
+    );
+  }
+  return results;
+}

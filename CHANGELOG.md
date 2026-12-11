@@ -6,6 +6,9 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Fixed
+- **Ollama Cloud models are recorded as reading images** (#498). Registering Ollama Cloud now asks its `/api/show` which models have vision, as a local Ollama's registration does, with its key and only at its fixed address. At each start, the gateway also asks about any Ollama Cloud or local Ollama model with no recorded `input` (#296), so an existing install gets the answer without registering again or re-entering a key. A lookup that fails records nothing and is retried at the next start; the check runs in the background, at most 100 models a provider, 4 seconds a lookup and 8 seconds a provider, and logs counts only. `npm run smoke:ollama-cloud-vision`, `npm run smoke:ollama-cloud-vision-mutation`.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.
