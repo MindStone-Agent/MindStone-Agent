@@ -1671,6 +1671,8 @@ export class PiSessionExecutor implements MindStoneModelProvider {
             sessionId: session.sessionId,
             sessionFile,
             modelFallbackMessage,
+            // The last model call's stop reason ("length" for a reply cut at the limit): #448 never repairs such a reply.
+            ...(capture.finalAssistantCall?.stopReason ? { stopReason: capture.finalAssistantCall.stopReason } : {}),
             piSession: {
               prompt: promptParts.diagnostics,
               resumeCap,
