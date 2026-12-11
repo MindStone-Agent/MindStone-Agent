@@ -1,4 +1,5 @@
 import type { MindStonePiResumeCapConfig } from "@mindstone-agent/core";
+import { reservePiSessionIds } from "./pi-session-tree-repair.js";
 
 const DEFAULT_PI_SESSION_RESUME_CAP_MAX_ENTRIES = 800;
 const MESSAGE_EMITTER_TYPES = new Set(["message", "custom_message", "branch_summary", "compaction"]);
@@ -283,6 +284,9 @@ export function capPiSessionManagerOnLoad(sessionManager: unknown, options: PiSe
   }
 
   if (keptEntries[0]) keptEntries[0].parentId = null;
+  // The dropped entries are still in the file: their ids stay taken, so no new entry reuses one (#521).
+  const keptIds = new Set(keptEntries.map((entry) => entry.id));
+  reservePiSessionIds(sm, (sm.fileEntries ?? []).flatMap((entry) => (entry.type !== "session" && typeof entry.id === "string" && !keptIds.has(entry.id) ? [entry.id] : [])));
   rebuildSessionManagerInternals(sm, keptEntries);
 
   return {
