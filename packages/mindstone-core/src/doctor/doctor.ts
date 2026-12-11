@@ -30,7 +30,7 @@ import {
   getConnectorVisibilityStatuses,
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
-import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
+import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, findStoredCredentialCopies, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
@@ -94,6 +94,8 @@ export type MindStoneDoctorOptions = {
    * read the gateway's credentials, so it flags gateway credential variables by name only.
    */
   holdsGatewayCredential?: (value: string) => boolean;
+  /** MCP servers whose stored token holds a gateway credential (the gateway's doctor checks them with its own guards). */
+  mcpStoredSecretRefusals?: string[];
 };
 
 export type StackAddressDoctorResult = { ok: boolean; address?: string; message?: string; off?: boolean };
@@ -833,6 +835,33 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
         `${source.file} in ${printableKeySourceText(source.dir)}; the gateway doesn't use the provider until that value is changed on the gateway host, or the host operator sets ${PROVIDER_KEY_SOURCES_ENV}=1`,
       );
     }
+  }
+
+  // Stored literal keys holding the gateway's own credential: saved before such values were refused, and still sent.
+  if (options.holdsGatewayCredential) {
+    const usedIds = new Set<string>();
+    for (const copy of findStoredCredentialCopies(keySourceDirs, options.holdsGatewayCredential)) {
+      const shownId = printableKeySourceText(copy.providerId);
+      let id = `provider.storedKey.${shownId}`;
+      for (let count = 2; usedIds.has(id); count += 1) id = `provider.storedKey.${shownId} (${count})`;
+      usedIds.add(id);
+      check(
+        checks,
+        "warn",
+        id,
+        `Provider ${shownId}: its ${printableKeySourceText(copy.field)} holds the gateway's own credential`,
+        `${copy.file} in ${printableKeySourceText(copy.dir)}; it was stored before such values were refused and is still sent: store a different key on the gateway host`,
+      );
+    }
+  }
+  for (const serverId of options.mcpStoredSecretRefusals ?? []) {
+    check(
+      checks,
+      "warn",
+      `mcp.storedSecret.${printableKeySourceText(serverId)}`,
+      `MCP server ${printableKeySourceText(serverId)}: its stored token holds the gateway's own credential`,
+      "it was saved before such values were refused, and is refused each time it is used: store a different token",
+    );
   }
 
   const personasDir = personasDirFromConfig(config, paths);

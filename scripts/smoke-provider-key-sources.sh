@@ -130,6 +130,8 @@ providers = {
     "p-dup": provider("p-dup", apiKey=sentinel("dup-key"), headers=header(sentinel("dup-header"))),
     "p-dup (2)": provider("p-dup-2", apiKey=sentinel("dup-2")),
     "p-ok": provider("p-ok", apiKey="stub-key"),
+    # A literal key stored before such values were refused: the doctor reports it.
+    "p-literal": provider("p-literal", apiKey="Bearer " + os.environ["SMOKE_GW_TOKEN"]),
 }
 d.mkdir(parents=True, exist_ok=True)
 (d / "models.json").write_text(json.dumps({"providers": providers}, indent=2) + "\n")
@@ -138,6 +140,7 @@ auth = {
     "openai": {"type": "api_key", "key": sentinel("builtin")},
     "p-shadow": {"type": "api_key", "key": "stub-key"},
     "p-cred-9": {"type": "api_key", "key": "stub-key", "env": {"SMOKE_VAL_9": os.environ["SMOKE_GW_TOKEN"]}},
+    "p-literal-auth": {"type": "api_key", "key": "Bearer " + os.environ["SMOKE_GW_TOKEN"]},
 }
 (d / "auth.json").write_text(json.dumps(auth, indent=2) + "\n")
 os.chmod(d / "models.json", 0o600); os.chmod(d / "auth.json", 0o600)
@@ -243,6 +246,10 @@ const doctor = JSON.parse(doctorText).report.checks;
 const ids = doctor.map((check) => check.id);
 const repeated = ids.filter((id, index) => ids.indexOf(id) !== index);
 if (repeated.length) fail(`the doctor repeats a line id: ${[...new Set(repeated)].join(", ")}`);
+// Literal keys stored before such values were refused are reported (with or without the flag), naming only the provider.
+for (const [id, field] of [["p-literal", "API key"], ["p-literal-auth", "stored API key"]]) {
+  if (!doctor.some((check) => check.severity === "warn" && check.id.startsWith(`provider.storedKey.${id}`) && check.title === `Provider ${id}: its ${field} holds the gateway's own credential`)) fail(`the doctor doesn't report ${id}'s stored key holding the gateway's credential`);
+}
 const flagLine = doctor.find((check) => check.id === "provider.keySources" && check.severity === "warn");
 if (on && !flagLine) fail(`the doctor has no line saying the flag is on: ${JSON.stringify(doctor.filter((c) => c.id.startsWith("provider.key")))}`);
 if (on && flagLine && !/MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1/.test(flagLine.title)) fail(`the doctor's flag line doesn't name the flag: ${flagLine.title}`);
@@ -553,6 +560,8 @@ else:
     loopback["tokenEnv"] = "SMOKE_CONN_TOKEN"
 c["channels"] = {"loopback": loopback}
 c.setdefault("tools", {})["web"] = {"search": {"provider": "brave", "tokenFile": "secrets/ks-web.secret"}}
+# A configured admin token file that doesn't exist (yet): a stored secret linked to it is still the gateway's.
+c["gateway"]["admin"]["tokenFile"] = str(root / "mindstone" / "missing-admin-token")
 p.write_text(json.dumps(c, indent=2) + "\n")
 PY
 }
@@ -595,6 +604,24 @@ echo "provider registration with that secret: $(tr -d '\n' <<<"${answer}" | cut 
 [[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "provider registration accepted a stored secret holding a gateway credential: ${answer}"
 [[ "${answer}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "provider registration's answer echoes the value"
 ! grep -q "/reg-secret/" "${STUB_LOG}" || fail "provider registration reached the address given with that secret"
+# A stored secret that links to the gateway's admin token file, which doesn't exist: refused as the gateway's.
+ln -s "${TEMP_RUNTIME}/mindstone/missing-admin-token" "${SECRETS_DIR}/ks-dangle.secret"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/auth/openai" -d '{"secret":"ks-dangle.secret"}')"
+echo "API key route with a link to the missing admin token file: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"gateway credential"* ]] || fail "a stored secret linking to the missing admin token file was not refused as the gateway's: ${answer}"
+# An MCP server saved with a clean token whose stored secret later holds the gateway's credential (as one saved
+# before such values were refused): the doctor reports it, naming only the server.
+attempt -X POST "${BASE}/admin/permissions/advanced" -d '{"enabled":true,"confirm":"enable advanced settings"}' >/dev/null
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/ks-mcp2.secret" -d '{"value":"clean-mcp-token-5521"}')"
+[[ "${answer}" == *"(200)" ]] || fail "the stored secret ks-mcp2.secret could not be set up: ${answer}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/mcp/servers/ks-mcp2" -d '{"url":"https://mcp.example.com/mcp","secret":"ks-mcp2.secret"}')"
+[[ "${answer}" == *"(200)" ]] || fail "the MCP server ks-mcp2 could not be set up: ${answer}"
+printf '%s\n' "mcp-${SMOKE_GW_TOKEN}" >"${SECRETS_DIR}/ks-mcp2.secret"
+doctor="$(curl -s "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
+mcp_line="$(node -e 'const r = JSON.parse(process.argv[1]); const c = (r.report?.checks ?? []).find((x) => x.id === "mcp.storedSecret.ks-mcp2"); process.stdout.write(c ? `${c.severity} ${c.title}` : "none")' "${doctor}")"
+echo "doctor, MCP server: ${mcp_line}"
+[[ "${mcp_line}" == "warn MCP server ks-mcp2: its stored token holds the gateway's own credential" ]] || fail "the doctor doesn't report the MCP server's stored token holding the gateway's credential: ${mcp_line}"
+[[ "${doctor}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "the doctor's answer echoes the value"
 configure_secrets env
 rm -f "${TEMP_RUNTIME}/mindstone/connectors/loopback/status.json"
 start_gateway off
@@ -615,7 +642,7 @@ grep -q "setConfigValuePolicy" vendor/pi/packages/coding-agent/src/core/resolve-
 grep -q "return gatewayCredentialFiles(config, configPath);" packages/mindstone-gateway/src/gateway-credentials.ts || fail "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
 ! grep -qE '(auth|admin)\?\.tokenFile' packages/mindstone-gateway/src/gateway-credentials.ts || fail "gateway-credentials.ts has its own copy of the credential file rule"
 # Every stored-secret read goes through readProviderSecret: no route compares a value to the gateway's credentials itself.
-! grep -q "holdsGatewayCredential(" packages/mindstone-gateway/src/index.ts || fail "a route compares a stored secret to the gateway's credentials itself"
+! grep -qE '(holdsGatewayCredential|isGatewayCredentialValue)[[:space:]]*\(|import [^;]*(holdsGatewayCredential|isGatewayCredentialValue)[^;]*from "\./gateway-credentials\.js"' packages/mindstone-gateway/src/index.ts || fail "a route compares a stored secret to the gateway's credentials itself"
 
 [[ "${failures}" == "0" ]] || { echo "FAIL: ${failures} failing step(s)" >&2; exit 1; }
 echo "== Provider key sources smoke test passed =="
