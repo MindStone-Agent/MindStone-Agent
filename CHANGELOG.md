@@ -12,6 +12,7 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
   - `enabled: false` turns off Pi's threshold compaction only. A request the model refuses as too long is still summarized and retried (Pi's overflow recovery), so a conversation doesn't end in a context error. This needs MindStone's own extensions: with `routing.pi.noExtensions`, threshold compaction stays on.
   - The same settings apply to the gateway's own compaction call (the one an emergency handoff makes).
   If your `config.json` sets anything under `routing.pi.compaction`, check it before upgrading. `npm run smoke:pi-compaction-settings`, `npm run smoke:pi-compaction-settings-mutation`.
+- **The turn after an oversized message keeps the conversation's summary** (#517). On the pi-session route, when a message bigger than Pi's `keepRecentTokens` (20,000 by default) pushed a request over the model's limit, Pi summarized the conversation and retried, and that turn was answered. The next turn then lost the summary and everything before it: the resume cap dropped the refused reply, the compaction kept its entries from that reply, and the cap dropped the compaction with it. The compaction now stays, kept from the next entry that survives. `npm run smoke:pi-session-runner`.
 
 ## [0.3.7-beta] - 2026-12-10
 
