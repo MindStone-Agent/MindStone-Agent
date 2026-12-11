@@ -326,9 +326,10 @@ const OLLAMA_SHOW_MAX_BYTES = 2 * 1024 * 1024;
  * one, as a local Ollama does (#498). `retryKey` is the one exception: a model
  * whose keyless lookup answers 401 or 403 is asked once more with that key, at
  * the same address, still refusing redirects, with its own per-request limit.
- * Once a keyed retry is itself refused (401 or 403), no other model is retried
- * with the key. Only Ollama Cloud's registration and start-up check pass it,
- * for its fixed address. It is called at most once, only when such an answer
+ * Once a keyed retry is itself refused (401 or 403) before any keyed retry
+ * succeeded, no other model is retried with the key; after a success, a 401 or
+ * 403 refuses only that model. Only Ollama Cloud's registration and start-up
+ * check pass it, for its fixed address. It is called at most once, only when such an answer
  * comes, and inside the shared limit; `keyed` lists the models that answered
  * only then. `notChat` lists the models that answered without "completion"
  * (embedding models), whether or not they are dropped.
@@ -368,21 +369,43 @@ export async function ollamaChatModelIds(params: {
   const keyOnce = (): Promise<string | undefined> => (retryKey ??= params.retryKey ? params.retryKey().catch(() => undefined) : Promise.resolve(undefined));
   // Resolving the key counts against the shared limit: when it ends, the retry is given up.
   const stopped = new Promise<undefined>((resolve) => controller.signal.addEventListener("abort", () => resolve(undefined), { once: true }));
-  // Set when the service refuses the key itself: it isn't sent again for another model. Keyed retries
-  // run one at a time, so a refused key is sent once, not once for each model waiting in a batch.
+  // The key's verdict. Until the first keyed retry is answered, keyed retries go one at a time, so a key
+  // the service refuses is sent once, not once for each model waiting in a batch: refused (401 or 403
+  // before any keyed success), it isn't sent again; accepted (a keyed retry answered), the rest go
+  // without waiting for each other. A 401 or 403 after the key was accepted refuses only that model.
   let keyRefused = false;
-  let keyedChain: Promise<unknown> = Promise.resolve();
-  const askWithKey = (id: string): Promise<Response | undefined> => {
-    const run = keyedChain.then(async () => {
+  let keyAccepted = false;
+  let deciding = false;
+  const waiting: Array<() => void> = [];
+  const wake = (all: boolean) => {
+    for (const resolve of all ? waiting.splice(0) : waiting.splice(0, 1)) resolve();
+  };
+  void stopped.then(() => wake(true));
+  const sendKeyed = async (id: string): Promise<Response | undefined> => {
+    const key = await Promise.race([keyOnce(), stopped]);
+    if (!key || keyRefused || controller.signal.aborted) return undefined;
+    const keyedResponse = await ask(id, key);
+    if (keyedResponse.status === 401 || keyedResponse.status === 403) {
+      if (!keyAccepted) keyRefused = true;
+    } else if (keyedResponse.ok) keyAccepted = true;
+    return keyedResponse;
+  };
+  const askWithKey = async (id: string): Promise<Response | undefined> => {
+    for (;;) {
       if (keyRefused || controller.signal.aborted) return undefined;
-      const key = await Promise.race([keyOnce(), stopped]);
-      if (!key || keyRefused || controller.signal.aborted) return undefined;
-      const keyedResponse = await ask(id, key);
-      if (keyedResponse.status === 401 || keyedResponse.status === 403) keyRefused = true;
-      return keyedResponse;
-    });
-    keyedChain = run.catch(() => undefined);
-    return run;
+      if (keyAccepted) return sendKeyed(id);
+      if (!deciding) {
+        deciding = true;
+        try {
+          return await sendKeyed(id);
+        } finally {
+          deciding = false;
+          // A verdict releases everyone waiting; no verdict (an error, a redirect, no answer) lets the next one try.
+          wake(keyAccepted || keyRefused);
+        }
+      }
+      await Promise.race([new Promise<void>((resolve) => waiting.push(resolve)), stopped]);
+    }
   };
   const cannotChat = async (id: string): Promise<boolean> => {
     if (controller.signal.aborted) return false;

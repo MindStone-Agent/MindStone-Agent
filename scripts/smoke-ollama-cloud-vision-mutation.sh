@@ -30,6 +30,8 @@
 #   M25 a 403 not retried with the key                                                   -> A10
 #   M26 a models.json that doesn't parse not reported                                    -> D6
 #   M27 the provider limit cut (8 s to 5 s)                                              -> H4
+#   M28 keyed retries kept one at a time after the key is accepted                       -> K2
+#   M29 a keyed 401 or 403 refuses the key even after it was accepted                    -> K3
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -201,5 +203,12 @@ run_mutant M26 D6
 mutate "${CHECK}" 'export const START_CHECK_PROVIDER_MS = 8_000;' 'export const START_CHECK_PROVIDER_MS = 5_000;'
 run_mutant M27 H4
 
+mutate "${CORE_MODELS}" '      if (keyAccepted) return sendKeyed(id);
+' ''
+run_mutant M28 K2
+
+mutate "${CORE_MODELS}" '      if (!keyAccepted) keyRefused = true;' '      keyRefused = true;'
+run_mutant M29 K3
+
 [[ "${skipped}" == 0 ]] || echo "(${skipped} mutants not run: ONLY=${ONLY})"
-echo "PASS: ${killed} of $((27 - skipped)) mutants run killed, each by its named assertion; every mutant built and parsed"
+echo "PASS: ${killed} of $((29 - skipped)) mutants run killed, each by its named assertion; every mutant built and parsed"

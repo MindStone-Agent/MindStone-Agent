@@ -25,7 +25,8 @@
 #      own time limit, each provider 8 seconds, and at most 100 models are asked; the log line has counts
 #      only, embedding models counted apart.
 #   R  The fetch router is in place: a gate, so nothing is sent unless it is (a positive control for E4).
-#   K  A key the service refuses is sent once for the provider, not once for each model.
+#   K  A key the service refuses is sent once for the provider, not once for each model; once the key is
+#      accepted, the remaining keyed retries go together, and a 403 on one model refuses only that model.
 # Each gateway start prints its elapsed time ("time: <phase> at <n> s") so a slow run shows where it waited.
 #   I  models.json changed during the check (a provider added, an input set on the host) keeps the change.
 # Every assertion is named; a failing one prints "FAIL [<id>]" and the run goes on, then exits non-zero.
@@ -265,6 +266,22 @@ D_MODELS='[{"id":"deepseek-v4.1-flash"},{"id":"bad-key-1"},{"id":"bad-key-2"},{"
 start_d K1 "\"${CLOUD_KEY}\"" "${CLOUD_URL}"
 check K1 "a key the service refuses is sent once for the provider, not once for each model" is "$(keyed_shows | cut -d: -f1):$(hits_like 'api/show$')" "1:5"
 check K1 "the keyless answer is still recorded and the refused models stay unset" is "$(input_of ollama-cloud deepseek-v4.1-flash):$(input_of ollama-cloud bad-key-1):$(input_of ollama-cloud bad-key-2):$(input_of ollama-cloud bad-key-3)" '["text","image"]:unset:unset:unset'
+stop_gateway
+
+# K2. Once the key is accepted, the remaining keyed retries don't wait for each other: 12 models answer
+# only with the key, each in 1.5 s. One at a time that is 18 s and most would miss the 8-second limit;
+# after the first answer, the rest of each batch go together and all 12 finish in about 4.5 s.
+D_MODELS='['"$(for i in $(seq 0 11); do printf '%s{"id":"slow-keyed-%d"}' "$([[ $i -gt 0 ]] && echo ,)" "$i"; done)"']'
+start_d K2 "\"${CLOUD_KEY}\"" "${CLOUD_URL}"
+check K2 "after the key is accepted, the rest are retried together: all 12 slow keyed models recorded inside the limit" is "$(input_count ollama-cloud '^slow-keyed-' '["text"]'):$(node -e 'console.log(require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((x)=>x.path==="/api/show"&&/^slow-keyed-/.test(x.model??"")&&x.auth==="key").length)')" "12:12"
+stop_gateway
+
+# K3. A 403 on one model after the key was accepted for another refuses only that model: needs-key
+# accepts the key first, plan-403 then answers 403 even with it, and the late-key models (asked after
+# that) are still retried with the key and recorded.
+D_MODELS='[{"id":"needs-key"},{"id":"plan-403"},{"id":"late-key-1"},{"id":"late-key-2"},{"id":"late-key-3"}]'
+start_d K3 "\"${CLOUD_KEY}\"" "${CLOUD_URL}"
+check K3 "a 403 on one model after the key was accepted doesn't stop the key for the rest" is "$(input_count ollama-cloud '^late-key-' '["text"]'):$(input_of ollama-cloud needs-key):$(input_of ollama-cloud plan-403)" '3:["text","image"]:unset'
 stop_gateway
 D_MODELS="${D_MODELS_SAVED}"
 

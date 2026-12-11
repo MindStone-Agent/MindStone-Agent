@@ -10,6 +10,9 @@
 //     needs-key-403                              403 with no key; with the key: completion, vision
 //     needs-key-redirect                         401 with no key; with the key: 302 to /redirected-keyed/api/show
 //     bad-key-<n>                                401 with or without the key (a key the service refuses)
+//     slow-keyed-<n>                             401 with no key; with the key: completion, after 1.5 seconds
+//     plan-403                                   403 with no key (after 0.5 seconds) and 403 with the key
+//     late-key-<n>                               401 with no key (after 1 second); with the key: completion
 //     slow-<n>                                   completion, after 3 seconds; a request the caller drops first
 //                                                logs { event: "slow-cut", model } when it is dropped
 //     deepseek-v4.1-flash, race-model, host-set   completion, thinking, tools, vision
@@ -73,6 +76,21 @@ createServer((req, res) => {
       if (model === "needs-key") return auth === "key" ? json(res, 200, { capabilities: ["completion", "vision"] }) : json(res, 401, { error: "unauthorized" });
       if (model === "needs-key-403") return auth === "key" ? json(res, 200, { capabilities: ["completion", "vision"] }) : json(res, 403, { error: "forbidden" });
       if (/^bad-key-\d+$/.test(model ?? "")) return json(res, 401, { error: "unauthorized" });
+      if (/^slow-keyed-\d+$/.test(model ?? "")) {
+        if (auth !== "key") return json(res, 401, { error: "unauthorized" });
+        setTimeout(() => json(res, 200, { capabilities: TEXT }), 1500);
+        return;
+      }
+      if (model === "plan-403") {
+        if (auth === "key") return json(res, 403, { error: "forbidden" });
+        setTimeout(() => json(res, 403, { error: "forbidden" }), 500);
+        return;
+      }
+      if (/^late-key-\d+$/.test(model ?? "")) {
+        if (auth === "key") return json(res, 200, { capabilities: TEXT });
+        setTimeout(() => json(res, 401, { error: "unauthorized" }), 1000);
+        return;
+      }
       if (model === "needs-key-redirect") {
         if (auth !== "key") return json(res, 401, { error: "unauthorized" });
         res.writeHead(302, { location: `http://127.0.0.1:${port}/redirected-keyed/api/show` }); res.end(); return;
