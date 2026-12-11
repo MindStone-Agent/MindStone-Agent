@@ -3229,6 +3229,7 @@ async function runConfiguredRouteUncounted(input: {
         delegateChild,
         entries,
         rewindRequested: rewindRequest !== undefined,
+        rewind: rewindRequest,
         consoleOwner: isConsoleOwnerTurn(input.metadata),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
