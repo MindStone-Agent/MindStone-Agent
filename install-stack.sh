@@ -89,9 +89,10 @@ own docker compose commands):
   MINDSTONE_GATEWAY_PORT     same as --gateway-port (the flag wins). Default: 19789
   MINDSTONE_PROJECT          the Docker Compose project name. Default: mindstone-stack
   MINDSTONE_OLLAMA_BASE_URL  same as --ollama-url
-Set them on bash, not on curl:
+Give a port with its flag, as in
   curl -fsSL https://raw.githubusercontent.com/MindStone-Agent/MindStone-Agent/main/install-stack.sh | \
-    CONSOLE_PORT=3090 bash -s -- --admin-email you@example.com
+    bash -s -- --console-port 3090 --admin-email you@example.com
+A variable goes on bash, not on curl: CONSOLE_PORT=3090 bash -s -- ...
 
 Your own changes to the stack (a GPU for Ollama, extra mounts) go in
 <dir>/compose.override.yml: the installer uses it and never overwrites it.
@@ -781,7 +782,7 @@ MSG
     valid_port_number "${value}" || fail "Not a port number: ${value}${explicit_via:+ (${explicit_via})}"
     value=$((10#${value}))
     if [[ "${value}" == "${other}" ]]; then
-      [[ -z "${explicit_via}" ]] || fail "The ${label} port and the other port are both ${value} (${explicit_via}). They must differ: choose another with ${flag}."
+      [[ -z "${explicit_via}" ]] || fail "The Console and the gateway can not share port ${value} (${explicit_via}). Choose another with ${flag} <port>."
     elif port_usable "${value}"; then
       printf -v "${var}" '%s' "${value}"
       return
@@ -805,7 +806,7 @@ MSG
       done
     fi
     printf -v "${var}" '%s' "${suggestion}"
-    PORT_NOTES+=("${label} port changed from ${stored} to ${suggestion} because ${stored} is in use.")
+    PORT_NOTES+=("$(printf '%s' "${label:0:1}" | tr '[:lower:]' '[:upper:]')${label:1} port changed from ${stored} to ${suggestion} because ${stored} is in use.")
     log "${PORT_NOTES[${#PORT_NOTES[@]}-1]}"
   }
   local gateway_first
