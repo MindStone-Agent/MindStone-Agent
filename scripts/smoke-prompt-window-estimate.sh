@@ -9,7 +9,8 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
 echo "== Prompt-window estimate smoke test (#508) =="
 
-# PROMPT_WINDOW_CORE: core's index.ts to test (the mutation check points it at a mutated copy).
+# PROMPT_WINDOW_CORE: a module exporting buildPromptWindow, core's index.ts by default (the mutation check points it
+# at a mutated copy of context/window.ts).
 export PROMPT_WINDOW_CORE="${PROMPT_WINDOW_CORE:-${PROJECT_ROOT}/packages/mindstone-core/src/index.ts}"
 npx tsx <<'TS'
 import type { TranscriptEntry } from "./packages/mindstone-core/src/index.ts";
@@ -21,6 +22,7 @@ const check = (name: string, ok: boolean, detail: string) => {
   else { failed += 1; console.log(`FAIL ${name}: ${detail}`); }
 };
 let index = 0;
+const ceil4 = (text: string) => Math.ceil(text.length / 4) + 4;
 const entry = (role: TranscriptEntry["role"], text: string | undefined, content?: unknown): TranscriptEntry => ({
   id: `e${index}`,
   timestamp: new Date(2026, 0, 1, 0, 0, index++).toISOString(),
@@ -73,6 +75,11 @@ check("the sliding window doesn't drop below its ceiling", under.pruned === fals
 // with its reply B, 58) leaves 104: under the floor, with the newest turn kept.
 const over = window(280);
 check("the sliding window drops to its floor measured on the real size", over.pruned === true && over.tokensAfter === 104, `pruned ${over.pruned}, tokens after ${over.tokensAfter}, expected 104`);
+// Other shapes the gateway stores (review): bare string parts, and a lone part object, each holding the text.
+const shape = (content: unknown) => buildPromptWindow({ entries: [entry("user", A, content)], contextWindowTokens: 1_000, policy: { mode: "auto_compact" } }).tokensBefore;
+const once = 108;
+check("a content of bare string parts holding the text is counted once", shape([A]) === ceil4(JSON.stringify([A])) + 4 && shape([A]) < once + 104, `estimated ${shape([A])}`);
+check("a lone part object holding the text is counted once", shape({ type: "text", text: A }) === ceil4(JSON.stringify({ type: "text", text: A })) + 4, `estimated ${shape({ type: "text", text: A })}`);
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 TS
 echo "Prompt-window estimate smoke test passed."

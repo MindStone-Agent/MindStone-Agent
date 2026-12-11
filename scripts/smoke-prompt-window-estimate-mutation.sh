@@ -17,7 +17,9 @@ copy() {
   cp packages/mindstone-core/package.json "${WORK}/core/"
   cp -R packages/mindstone-core/src "${WORK}/core/src"
 }
-run_test() { PROMPT_WINDOW_CORE="${WORK}/core/src/index.ts" ./scripts/smoke-prompt-window-estimate.sh >"${WORK}/test.log" 2>&1; }
+# The test is pointed at the mutated window.ts itself: core's index imports packages (micromark) a copy outside the
+# project can't resolve, and window.ts needs only its own folder.
+run_test() { PROMPT_WINDOW_CORE="${WORK}/core/src/context/window.ts" ./scripts/smoke-prompt-window-estimate.sh >"${WORK}/test.log" 2>&1; }
 
 copy
 run_test || { echo "the unmutated copy fails the test:"; tail -20 "${WORK}/test.log"; exit 1; }
@@ -30,6 +32,8 @@ IFS= read -r -d '' MUTANTS <<'EOT' || true
 the double count is back (text and content both counted)@@  const text = typeof entry.text === "string" ? entry.text : "";\n  const content = entry.content;@@  return estimatePromptTokens(entry.text) + estimatePromptTokens(entry.content) + 4;\n  const text = typeof entry.text === "string" ? entry.text : "";\n  const content = entry.content;@@the estimate for a known transcript is pinned
 a text that holds its content counts the content again@@    if (text.includes(content)) return estimatePromptTokens(text) + 4;@@    if (text === "\u0000") return estimatePromptTokens(text) + 4;@@the estimate for a known transcript is pinned
 a structured message counts its text part twice@@(parts && parts.includes(text) ? 0 : estimatePromptTokens(text))@@estimatePromptTokens(text)@@the estimate for a known transcript is pinned
+a bare string part is not read as text@@    .map((part) => (typeof part === "string" ? part : part@@    .map((part) => (part@@a content of bare string parts holding the text is counted once
+a lone part object is not read as a list@@ : content && typeof content === "object" ? [content] : [];@@ : [];@@a lone part object holding the text is counted once
 EOT
 
 survivors=()

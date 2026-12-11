@@ -71,9 +71,11 @@ export function estimatePromptTokens(value: unknown): number {
 }
 
 function textParts(content: unknown): string {
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+  // A lone part is read as a one-part list, and a bare string part as text, as the gateway stores them
+  // (transcriptContentWithoutAttachmentData keeps a string part as a string).
+  const parts = Array.isArray(content) ? content : content && typeof content === "object" ? [content] : [];
+  return parts
+    .map((part) => (typeof part === "string" ? part : part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
     .filter(Boolean)
     .join("\n");
 }
