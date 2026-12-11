@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 /**
  * Pi session ids: repaired on load, and never handed out twice (#521).
  *
@@ -12,9 +13,10 @@
  * - `repairPiSessionTreeInMemory`, right after every `SessionManager.open`: each reference (`parentId`, a compaction's
  *   `firstKeptEntryId`, a label's `targetId`, a branch summary's `fromId`) resolves to the most recent entry with that
  *   id EARLIER in the file, since Pi only writes a reference to an entry that already exists. Earlier duplicates get a
- *   unique id in memory (`<id>~dup<n>`), and a parent that names only a later entry is cut to the root. Parents then
- *   always come before children, so no walk can loop. The file on disk is never rewritten. (The design follows the
- *   predecessor project's fix for the same defect.)
+ *   unique id in memory (`<id>~dup<n>`), the same on every load. A last pass cuts to the root any parent that isn't an
+ *   entry earlier in the file (a later entry, or an id that only a renamed duplicate now has), so parents come before
+ *   children for any file, Pi's or crafted, and no walk can loop. The file on disk is never rewritten. (The design
+ *   follows the predecessor project's fix for the same defect.)
  * - `reservePiSessionIds`, when the resume cap drops entries: their ids stay taken for id generation, so no new entry
  *   can reuse one.
  */
@@ -106,16 +108,19 @@ export function repairPiSessionTreeInMemory(sessionManager: unknown): PiSessionT
     latestSoFar.set(entry.id, entry);
   }
 
-  // Every duplicate but the last gets a unique id in memory.
+  // Every duplicate but the last gets a unique id in memory, numbered in file order (the same on every load). Each id's
+  // numbering continues where it stopped, so an id repeated many times stays linear.
   const taken = new Set(lastIndex.keys());
+  const nextSuffix = new Map<string, number>();
   entries.forEach((entry, index) => {
     if (!isTreeEntry(entry) || lastIndex.get(entry.id) === index) return;
-    let n = 1;
+    let n = nextSuffix.get(entry.id) ?? 1;
     let renamed = `${entry.id}~dup${n}`;
     while (taken.has(renamed)) {
       n += 1;
       renamed = `${entry.id}~dup${n}`;
     }
+    nextSuffix.set(entry.id, n + 1);
     taken.add(renamed);
     entry.id = renamed;
   });
@@ -125,6 +130,18 @@ export function repairPiSessionTreeInMemory(sessionManager: unknown): PiSessionT
     if (parent !== undefined) entry.parentId = parent === null ? null : parent.id;
   }
   for (const [entry, target] of resolvedReference) entry[REFERENCE_FIELDS[entry.type]!] = target.id;
+  // Parents before children, for any file: a parent that isn't an entry earlier in the file is cut to the root. Pi never
+  // writes one; a crafted file can (a reference to a name a renamed duplicate only now has, which would loop).
+  const earlier = new Set<string>();
+  for (const entry of entries) {
+    if (!isTreeEntry(entry)) continue;
+    const parentId = entry.parentId ?? null;
+    if (parentId !== null && !earlier.has(parentId)) {
+      entry.parentId = null;
+      forwardParents += 1;
+    }
+    earlier.add(entry.id);
+  }
   sm.byId.clear();
   sm.labelsById?.clear();
   sm.labelTimestampsById?.clear();
@@ -146,7 +163,9 @@ export function repairPiSessionTreeInMemory(sessionManager: unknown): PiSessionT
   const file = sm.getSessionFile?.() ?? "(no file)";
   if (!warnedFiles.has(file)) {
     warnedFiles.add(file);
-    console.warn(`[mindstone] [pi-session] repaired the session tree in memory: duplicateIds=${duplicateIds} forwardParents=${forwardParents} file=${file} (the file is unchanged; repaired on each load, logged once per process; #521)`);
+    // A short hash, not the path: the file name is the conversation's session key, which names the owner and the chat.
+    const tag = createHash("sha256").update(file).digest("hex").slice(0, 12);
+    console.warn(`[mindstone] [pi-session] repaired the session tree in memory: duplicateIds=${duplicateIds} forwardParents=${forwardParents} session=${tag} (the file is unchanged; repaired on each load, logged once per process; #521)`);
   }
   return { action: "repaired", duplicateIds, forwardParents };
 }
