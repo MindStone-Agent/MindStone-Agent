@@ -270,10 +270,11 @@ check("PR7", transcripts().some((e) => e.metadata?.event === "persona_load_faile
 reset((c) => { c.routing.defaultAgentId = "main"; const d = c.agents.default; delete c.agents.default; c.agents.main = { ...d, id: "main", persona: "pbeta" }; });
 await chat("admin", "pr8", "Q-ECHO pr8 alias");
 check("PR8", has(first("Q-ECHO pr8 alias"), "PERSONA-PBETA"), "a persona under the defaultAgentId key should answer mindstone/default: " + JSON.stringify(first("Q-ECHO pr8 alias")?.sentinels));
-// ---- PR9: the alias the other way: a persona under `default` answers a turn addressed by routing.defaultAgentId.
+// ---- PR9: the alias the other way: a persona under `default` answers a turn that runs as routing.defaultAgentId
+// (a connector's or an App Engine run's agent; a Console turn for an unlisted "mindstone/main" runs as default).
 reset((c) => { c.routing.defaultAgentId = "main"; c.agents.default.persona = "pbeta"; });
-await chat("admin", "pr9", "Q-ECHO pr9 alias", "mindstone/main");
-check("PR9", has(first("Q-ECHO pr9 alias"), "PERSONA-PBETA"), "a persona under the default key should answer mindstone/main: " + JSON.stringify(first("Q-ECHO pr9 alias")?.sentinels));
+const pr9 = await appRun("main", { input: "Q-ECHO pr9 alias" });
+check("PR9", pr9.status === 200 && has(first("Q-ECHO pr9 alias"), "PERSONA-PBETA"), "a persona under the default key should answer a run as main: " + pr9.status + " " + JSON.stringify(first("Q-ECHO pr9 alias")?.sentinels));
 // ---- W1: the agent's persona's workflows are the candidates when none is configured.
 reset((c) => { c.agents.helper.persona = "pagentwf"; });
 await chat("admin", "w1", "Q-ECHO w1 agent workflow", "mindstone/helper");
@@ -452,7 +453,7 @@ check("V4", r.status === 422, "mayAsk naming an unknown agent should be refused 
 // ---- V5: the id must be the persona folder's own name, letter case included (macOS and Linux agree).
 const { personaFolderCaseMismatch } = await import(`${process.cwd()}/packages/mindstone-core/dist/index.js`);
 const personasDir = `${root}/mindstone/personas`;
-check("V5", personaFolderCaseMismatch(personasDir, "PQ") === "pq" && personaFolderCaseMismatch(personasDir, "pq") === undefined && personaFolderCaseMismatch(personasDir, "nope") === undefined, "the case check should name the folder for PQ and nothing for pq or a missing id");
+check("V5", typeof personaFolderCaseMismatch === "function" && personaFolderCaseMismatch(personasDir, "PQ") === "pq" && personaFolderCaseMismatch(personasDir, "pq") === undefined && personaFolderCaseMismatch(personasDir, "nope") === undefined, "the case check should name the folder for PQ and nothing for pq or a missing id");
 r = await adminPatch("agents", { helper: { persona: "PQ" } });
 check("V5", r.status === 422 && JSON.stringify(r.body).includes("agents.helper.persona"), "a letter-case variant of a persona id should be refused: " + r.status + " " + JSON.stringify(r.body).slice(0, 200));
 r = await adminPatch("agents", { helper: { persona: "" } });
