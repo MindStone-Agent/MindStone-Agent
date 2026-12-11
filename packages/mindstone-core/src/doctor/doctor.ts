@@ -40,6 +40,7 @@ import { loadMindStoneConfig, resolveConfigPath } from "../config/load.js";
 import { agentDescriptionProblem } from "../config/agent-description.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { classificationDoctorChecks } from "../classification/doctor.js";
+import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../mcp/address.js";
 import { resolveAgentModelId } from "../chat/run.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
 
@@ -125,8 +126,17 @@ export function stackAddressDoctorHosts(options: MindStoneDoctorOptions = {}): A
   };
   add(env.MINDSTONE_SANDBOX_URL || "http://sandbox:8080", "sandbox");
   add(env.MINDSTONE_DECKS_MCP_URL, "deck service");
+  for (const host of stackMcpHosts(env)) add(`http://${host}/`, `stack MCP service ${host}`);
   return out;
 }
+
+/** The hosts of the usable MINDSTONE_STACK_MCP_URLS entries, each once, in list order. */
+function stackMcpHosts(env: NodeJS.ProcessEnv): string[] {
+  return [...new Set(mcpStackUrlList(env).addresses.map((entry) => entry.url.hostname))];
+}
+
+/** What the doctor shows of a bad list entry: nothing of its text, not even its length. */
+const STACK_ENTRY_NOT_SHOWN = "nothing from the list is printed: its commas can cut a credential into pieces, and any of them may be part of a secret";
 
 /**
  * The stack-address check (security/stack-address.ts) for a stack service's address, run now. The
@@ -721,6 +731,23 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     }
     // The deck service (deploy/docker/compose.decks.yml) sets its address on the gateway.
     if (env.MINDSTONE_DECKS_MCP_URL) stackAddressCheck(checks, "decks.address", "deck service", env.MINDSTONE_DECKS_MCP_URL, options.stackAddressResults);
+    // Add-ons a compose override lists (MINDSTONE_STACK_MCP_URLS, #404): each entry is named, its host gets the same
+    // check as the deck service's. One bad entry refuses the whole list (a fail), with each bad entry's place and
+    // reason, nothing of its text.
+    {
+      const list = mcpStackUrlList(env);
+      const refusal = mcpStackUrlListRefusal(env);
+      if (refusal) check(checks, "fail", "stackMcp.list", refusal, STACK_ENTRY_NOT_SHOWN);
+      if (list.addresses.length > 0) {
+        check(checks, "info", "stackMcp.entries", `Stack MCP add-on addresses accepted from ${MCP_STACK_URLS_ENV}: ${list.addresses.length}`, list.addresses.map((entry) => entry.url.href).join(", "));
+      }
+      for (const host of stackMcpHosts(env)) {
+        stackAddressCheck(checks, `stackMcp.address.${host}`, `stack MCP service ${host}`, `http://${host}/`, options.stackAddressResults);
+      }
+      for (const problem of list.problems) {
+        check(checks, "warn", `stackMcp.entry.${problem.index}`, `${MCP_STACK_URLS_ENV} entry ${problem.index}: ${problem.reason}`, STACK_ENTRY_NOT_SHOWN);
+      }
+    }
     if (sandboxOn) {
       check(checks, "pass", "piSession.gatewayBuiltinTools", "Gateway built-ins run in the sandbox only", "sandbox.enabled is true");
     } else if (gatewayTools.length === 0) {

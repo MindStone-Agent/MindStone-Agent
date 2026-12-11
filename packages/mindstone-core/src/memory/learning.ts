@@ -367,6 +367,8 @@ export type LearnedMemoryWrite = {
    * model decided or wrote it; the text is the owner's verbatim quote. Absent: implicit learning.
    */
   source?: "agent_save";
+  /** When the owner sent the message a memory was saved from (#407: it may be an earlier message of the conversation). */
+  sourceMessageAt?: string;
   now?: Date;
 };
 
@@ -403,6 +405,7 @@ export function writeLearnedMemory(input: LearnedMemoryWrite): { id: string; fil
     `source_message_ids: ${frontmatterValue(decision.source_message_ids.join(", "))}`,
     `why: ${frontmatterValue(JSON.stringify(why), 2000)}`,
     ...(input.source ? [`source: ${input.source}`] : []),
+    ...(input.sourceMessageAt ? [`source_message_at: ${frontmatterValue(input.sourceMessageAt, 40)}`] : []),
     ...(input.decisionModel !== undefined ? [`decision_model: ${frontmatterValue(input.decisionModel, 200)}`] : []),
     ...(input.writerModel !== undefined ? [`writer_model: ${frontmatterValue(input.writerModel, 200)}`] : []),
     "---",
