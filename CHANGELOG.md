@@ -6,6 +6,12 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+### Changed
+- **The Personal Assistant says where Gmail and Google Calendar are set up** (#489 part 1). Its persona and its `email-triage` and `calendar-help` skills said both are set up in the channels section of the settings page, with advanced settings on. Since #467 their credential settings are set only on the gateway host, so the Console can't set them up. The text now says both are set up on the gateway host for now, links test steps written for a source install (`docs/operations/LIVE_UAT_RUNBOOK.md`, its email and calendar parts) and the settings (`docs/operations/EMAIL_CONNECTOR.md` and `docs/operations/CALENDAR_CONNECTOR.md`), tells the agent not to give Console steps for them, and says a Console card for them is coming, as are Microsoft 365 mail and calendar. `PERSONAS.md` and `SKILLS.md` say the same. A full setup guide is tracked in #501. The built-in skills are now version 1.0.1. `EMAIL_CONNECTOR.md` named the refresh token's setting `refreshTokenEnv`; it is `tokenEnv` (#495). `PERSONAS.md` now lists the skills a fresh install names only in the full-text form, and `SKILLS.md` has the measured sizes for `email-triage`, `calendar-help` and `deliverable-tracker`.
+  - **An install that already has the Personal Assistant keeps the old text** until it is updated, since personas and their skills are copied once and never replaced. To update it (step 1 tested on a native install, with `./scripts/mindstone` from the install folder; step 2 tested as the request the Console's persona editor sends):
+    1. Run `mindstone skill build --from-builtin email-triage --force`, then `mindstone skill install email-triage --force`, and the same two commands for `calendar-help` (native install: `./scripts/mindstone` from the install folder; Docker stack: `cd ~/.mindstone-stack && docker compose exec gateway ./scripts/mindstone ...`). `mindstone skill list` then shows both installed at v1.0.1.
+    2. In the Console, open **Personas**, press **Edit** on the Personal Assistant, and in its persona text replace the line that starts "If a connector isn't set up" with the same line from this release's `packages/mindstone-core/assets/personas/personal-assistant/PERSONA.md`. Press **Save changes**. This doesn't need advanced settings.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.
