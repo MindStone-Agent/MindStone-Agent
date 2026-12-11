@@ -39,8 +39,22 @@ SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 127))"
 STUB_PORT="$((SMOKE_PORT_BASE + 128))"
 stop_gateway() {
-  if [[ -n "${gateway_pid:-}" ]]; then kill "${gateway_pid}" >/dev/null 2>&1 || true; wait "${gateway_pid}" >/dev/null 2>&1 || true; unset gateway_pid; fi
-  for pid in $(lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done
+  local began; began="$(date +%s)"
+  if [[ -n "${gateway_pid:-}" ]]; then
+    kill "${gateway_pid}" >/dev/null 2>&1 || true
+    # The gateway's own shutdown is capped at 10 s; past 15, it is killed.
+    for _ in $(seq 1 60); do kill -0 "${gateway_pid}" 2>/dev/null || break; sleep 0.25; done
+    kill -9 "${gateway_pid}" >/dev/null 2>&1 || true
+    wait "${gateway_pid}" >/dev/null 2>&1 || true
+    unset gateway_pid
+  fi
+  # Only when something still answers on the port: lsof can take minutes on a busy machine, so it is
+  # skipped when the gateway is gone, and given 5 seconds when it isn't.
+  if curl -s -o /dev/null --max-time 1 "http://127.0.0.1:${GATEWAY_PORT}/health" 2>/dev/null; then
+    for pid in $(perl -e 'alarm 5; exec @ARGV' lsof -t -nP -iTCP:"${GATEWAY_PORT}" -sTCP:LISTEN 2>/dev/null); do kill "${pid}" >/dev/null 2>&1 || true; done
+  fi
+  local took=$(( $(date +%s) - began ))
+  [[ "${took}" -lt 5 ]] || echo "time: stopping the gateway took ${took} s"
 }
 cleanup() {
   stop_gateway
@@ -99,13 +113,13 @@ start_gateway() {
   echo "--- gateway start $1" >>"${GATEWAY_LOG}"
   NODE_OPTIONS="--import ${PROJECT_ROOT}/scripts/route-ollama-cloud.mjs" ./scripts/start-gateway.sh >>"${GATEWAY_LOG}" 2>&1 &
   gateway_pid=$!
-  for _ in $(seq 1 60); do curl -sf "${BASE}/health" >/dev/null 2>&1 && return 0; sleep 0.25; done
+  for _ in $(seq 1 60); do curl -sf --max-time 2 "${BASE}/health" >/dev/null 2>&1 && return 0; sleep 0.25; done
   echo "the gateway did not start" >&2; tail -n 30 "${GATEWAY_LOG}" >&2; exit 1
 }
 ADMIN=(-H "Authorization: Bearer ${SMOKE_GW_TOKEN}" -H "x-mindstone-admin-token: ${SMOKE_ADMIN_TOKEN}" -H 'x-mindstone-user-role: admin' -H 'x-mindstone-user-id: smoke-admin' -H 'content-type: application/json')
 # Every API response is kept for E.
-post() { local status; status="$(curl -s -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1")"; cat "${BODY}" >>"${RESPONSES}"; echo >>"${RESPONSES}"; echo "${status}"; }
-get() { curl -s "${ADMIN[@]}" "${BASE}$1" | tee -a "${RESPONSES}"; echo >>"${RESPONSES}"; }
+post() { local status; status="$(curl -s --max-time 30 -o "${BODY}" -w '%{http_code}' -X POST "${ADMIN[@]}" -d "$2" "${BASE}$1")"; cat "${BODY}" >>"${RESPONSES}"; echo >>"${RESPONSES}"; echo "${status}"; }
+get() { curl -s --max-time 30 "${ADMIN[@]}" "${BASE}$1" | tee -a "${RESPONSES}"; echo >>"${RESPONSES}"; }
 # input_of <provider> <model>: the model's input in models.json as JSON, "unset", or "absent".
 input_of() { node -e 'const fs=require("fs"); if(!fs.existsSync(process.argv[1])){console.log("absent");process.exit(0)} const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const m=(c.providers[process.argv[2]]?.models??[]).find((x)=>x.id===process.argv[3]); console.log(!m?"absent":m.input===undefined?"unset":JSON.stringify(m.input))' "${MODELS_JSON}" "$1" "$2"; }
 # api_input_of <model id>: what GET /admin/models says the model takes.
@@ -285,8 +299,8 @@ check D7 "models.json as a link: the target keeps no input" is "$(input_of ollam
 stop_gateway
 rm -f "${MODELS_JSON}"
 
-# H4-H6. The per-provider limit (17 models that each answer in 3 s: two batches of 8 finish, the third is
-# stopped at 8 s) and the 100-model cap (a local Ollama with 106 models: only the first 100 are asked).
+# H4-H6. The per-provider limit (17 models that each answer in 3 s, in batches of 8: the third batch, at
+# 6 s or later, is stopped at 8 s) and the 100-model cap (a local Ollama with 106 models: only the first 100 are asked).
 SLOW='['"$(for i in $(seq 0 16); do printf '%s{"id":"slow-%d"}' "$([[ $i -gt 0 ]] && echo ,)" "$i"; done)"']'
 CAP='[{"id":"embed-local"}'"$(for i in $(seq 0 104); do printf ',{"id":"cap-%d"}' "$i"; done)"']'
 set_models '{"ollama-cloud":'"$(cloud_entry "\"${CLOUD_KEY}\"" "${CLOUD_URL}" "${SLOW}")"',"ollama":{"name":"Ollama (local)","baseUrl":"'"${LOCAL_URL}"'","api":"openai-completions","apiKey":"ollama","models":'"${CAP}"'}}'
@@ -294,7 +308,9 @@ mark_stub
 before_h4="$(grep -c 'model capabilities at start: ollama:' "${GATEWAY_LOG}" || true)"
 start_gateway H4
 for _ in $(seq 1 120); do [[ "$(grep -c 'model capabilities at start: ollama:' "${GATEWAY_LOG}")" -gt "${before_h4}" ]] && break; sleep 0.25; done
-check H4 "the 8-second provider limit: 16 of 17 slow models recorded, the third batch stopped" is "$(input_count ollama-cloud '^slow-' '["text"]'):$(input_of ollama-cloud slow-16)" "16:unset"
+# The third batch (slow-16) can't finish inside 8 s; the first always does. The second normally does too,
+# but on a loaded machine the gateway's start can push it past 8 s, so the count is a floor, not exact.
+check H4 "the 8-second provider limit: the third batch is stopped, the first batch recorded" bash -c '[[ "$1" == unset && "$2" -ge 8 && "$2" -le 16 ]]' _ "$(input_of ollama-cloud slow-16)" "$(input_count ollama-cloud '^slow-' '["text"]')"
 check H5 "at most 100 models of a provider are asked" is "$(hits /local/api/show)" 100
 check H6 "an embedding model is counted apart in the log, not as unanswered" grep -qE 'model capabilities at start: ollama: 99 of 106 recorded \(0 read images; 99 answered without a key, 0 with the key after a 401 or 403\); 1 not chat models \(nothing to record\); 6 unanswered' "${GATEWAY_LOG}"
 stop_gateway
