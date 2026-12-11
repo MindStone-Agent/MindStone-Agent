@@ -1152,7 +1152,7 @@ for (const bad of [{ ...ok, id: "Bad Id" }, { ...ok, instructions: "x".repeat(16
   const j = (id) => JSON.stringify({ id, label: id, description: id, instructions: "Run:\n```sh\nls\n```\ndone" });
   const shapes = {
     "a closing fence on the JSON line": ["Sure.\n```mindstone-skill-proposal\n" + j("inline-close") + "```\nAfter.", ["inline-close"], "Sure.\n\nAfter."],
-    "CRLF line ends": ["Sure.\r\n```mindstone-skill-proposal\r\n" + j("crlf-skill") + "\r\n```\r\nAfter.", ["crlf-skill"], "Sure.\r\n\nAfter."],
+    "CRLF line ends": ["Sure.\r\n```mindstone-skill-proposal\r\n" + j("crlf-skill") + "\r\n```\r\nAfter.", ["crlf-skill"], "Sure.\r\n\r\nAfter."],
     "an empty block, then a real one": ["```mindstone-skill-proposal\n```\nThen:\n```mindstone-skill-proposal\n" + j("after-empty") + "\n```", ["after-empty"], "Then:"],
     "a proposal shown inside another fence": ["Example:\n~~~\n```mindstone-skill-proposal\n" + j("example-only") + "\n```\n~~~", [], null],
     "a closing fence on the JSON line, then a code block": ["```mindstone-skill-proposal\n" + j("then-code") + "```\nAnd code:\n```js\nx()\n```", ["then-code"], "And code:\n```js\nx()\n```"],
