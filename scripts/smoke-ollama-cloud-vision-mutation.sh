@@ -187,7 +187,7 @@ run_mutant M22 H5
 mutate "${CORE_MODELS}" '      } else if (capabilities.length > 0) notChat.add(id);' '      }'
 run_mutant M23 H6
 
-mutate "${CORE_MODELS}" '      if (keyedResponse.status === 401 || keyedResponse.status === 403) keyRefused = true;' ''
+mutate "${CORE_MODELS}" '      if (!keyAccepted) keyRefused = true;' ''
 run_mutant M24 K1
 
 mutate "${CORE_MODELS}" 'if ((response.status === 401 || response.status === 403) && params.retryKey && !keyRefused) {' 'if (response.status === 401 && params.retryKey && !keyRefused) {'
