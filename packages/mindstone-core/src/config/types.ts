@@ -175,7 +175,7 @@ export type MindStonePiCompactionConfig = {
    * contextManagement sliding_window mode it is off whatever this says, and the window decides (#509). Long
    * conversations then rely on the sliding window and one overflow retry: a request the provider refuses as
    * too long is summarized and retried once, when Pi recognizes the provider's error; a request still too long
-   * after that retry fails. In auto_compact mode (no sliding window) every long conversation relies on that
+   * after that retry is not recovered (#522). In auto_compact mode (no sliding window) every long conversation relies on that
    * retry. Needs MindStone's extensions (not with routing.pi.noExtensions). The doctor warns while it is set.
    * true turns Pi's compaction back on if Pi's own settings file turned it off.
    */

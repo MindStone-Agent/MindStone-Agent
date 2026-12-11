@@ -92,6 +92,19 @@ grep -q "long conversations rely on the sliding window and one overflow retry" <
 set_compaction false auto_compact
 off_auto_output="$(./scripts/mindstone doctor || true)"
 grep -q "every long conversation reaches the model's limit and relies on one overflow retry" <<<"$off_auto_output" || { echo "the warning should say what is left in auto_compact mode"; exit 1; }
+# With routing.pi.noExtensions, enabled: false has no effect: the doctor says so and doesn't warn that it is off.
+node -e '
+const fs = require("fs"); const p = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const c = JSON.parse(fs.readFileSync(p, "utf8"));
+c.routing.pi.compaction = { ...c.routing.pi.compaction, enabled: false }; c.routing.pi.noExtensions = true; delete c.contextManagement;
+fs.writeFileSync(p, JSON.stringify(c, null, 2));'
+noext_output="$(./scripts/mindstone doctor || true)"
+grep -E "piSession.thresholdCompaction:" <<<"$noext_output" | grep -q "\[pass\]" || { echo "with noExtensions, threshold compaction is on: no warning"; grep piSession.thresholdCompaction <<<"$noext_output"; exit 1; }
+grep -E "piSession.thresholdCompactionIgnored" <<<"$noext_output" | grep -q "\[info\]" || { echo "with noExtensions, the doctor should say enabled: false has no effect"; exit 1; }
+node -e '
+const fs = require("fs"); const p = `${process.env.MINDSTONE_AGENT_RUNTIME_DIR}/mindstone/config.json`;
+const c = JSON.parse(fs.readFileSync(p, "utf8")); delete c.routing.pi.noExtensions;
+fs.writeFileSync(p, JSON.stringify(c, null, 2));'
 set_compaction "" ""
 
 # #242: in the Docker stack the agent dir is $HOME/.pi/agent because the image sets it there, on the
