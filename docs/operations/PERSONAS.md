@@ -190,8 +190,22 @@ The agent's `mindstone-persona-proposal` can carry `components`:
   cut at the 17th, and the rest of it, text included, isn't shown or stored;
   it ends with "(This reply was too long to show in full; ask me to
   continue.)". While a block is held back for more than a second, the Console
-  stream gets a `reply_held` status ("Still writing…"); connectors post only
-  the finished reply.
+  stream gets one `reply_held` status: "Writing a proposal for your
+  approval…" when what is held is proposal text, "Still writing…" for any
+  other hold (a fence line waiting on its next line, say); connectors post
+  only the finished reply.
+- A reply stopped (the client went away) or broken off while it had
+  proposal text is never put up for approval, and says so: it ends with
+  "(The reply was stopped while a proposal was still being written, so
+  nothing was put up for approval.)". "Proposal text" is read as the stored
+  reply is: a block, or a fence name read fail safe. A proposal example (a
+  quote, a code block, inline code), shown or still being written, gets no
+  note. A reply whose last model call broke off shows what its stored reply
+  decided (a refusal note, say) before the stopped line.
+- Skill and persona proposals are made only from the owner's chats. A
+  proposal block in any other chat is cut out as usual, nothing is recorded, and the reply ends
+  with "(Skill and persona proposals can't be made from this chat, so
+  nothing was put up for approval.)".
 - Known limits, as CommonMark shows them: after a ```` ```markdown ````
   example, a real block is shown as code (the user sees the raw JSON; no
   card, no note), and a later ````` ```` `````-wrapped example can become a

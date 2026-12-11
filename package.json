@@ -142,6 +142,8 @@
     "smoke:conversation-titles": "./scripts/smoke-conversation-titles.sh",
     "smoke:chat-stream": "./scripts/smoke-chat-stream.sh",
     "smoke:chat-stop": "./scripts/smoke-chat-stop.sh",
+    "smoke:stopped-proposal": "./scripts/smoke-stopped-proposal.sh",
+    "smoke:stopped-proposal-mutation": "./scripts/smoke-stopped-proposal-mutation.sh",
     "smoke:chat-regenerate": "./scripts/smoke-chat-regenerate.sh",
     "smoke:slash-text": "./scripts/smoke-slash-text.sh",
     "smoke:tools-statement": "./scripts/smoke-tools-statement.sh",
