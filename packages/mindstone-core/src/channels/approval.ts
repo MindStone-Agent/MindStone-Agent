@@ -692,6 +692,27 @@ export function lastPersonaProposalFeedback(entries: readonly TranscriptEntry[])
   return undefined;
 }
 
+/**
+ * What happened to the skill proposal in the agent's last reply (#448), for its next owner turn, as a line for its
+ * skill instructions: refused, with the runtime's reason, and to fix it and propose again. As for a persona
+ * (`lastPersonaProposalFeedback`), the note at the end of that reply was the owner's and the model never reads it,
+ * so without this the agent can't learn why its skill wasn't saved. The reason is the runtime's own wording, from
+ * its `skill_proposal_dropped` event (reason `invalid_skill_proposal`): fixed text, nothing the model wrote.
+ */
+export function lastSkillProposalFeedback(entries: readonly TranscriptEntry[]): string | undefined {
+  let index = entries.length - 1;
+  while (index >= 0 && entries[index]!.role !== "assistant") index -= 1;
+  if (index < 0) return undefined;
+  const refused: string[] = [];
+  for (let at = index - 1; at >= 0 && entries[at]!.role !== "user" && entries[at]!.role !== "assistant"; at -= 1) {
+    const entry = entries[at]!;
+    if (entry.role !== "event" || !entry.text) continue;
+    if (entry.metadata?.event === "skill_proposal_dropped" && entry.metadata?.reason === "invalid_skill_proposal") refused.unshift(entry.text);
+  }
+  if (!refused.length) return undefined;
+  return `The skill proposal in your last reply wasn't saved. The runtime recorded: ${refused.join("; ")}. If the owner still wants that skill, fix it and propose it again.`;
+}
+
 /** An existing id a persona proposal listed that was left out of it (#416), and why. */
 export type PersonaComponentDropped = {
   kind: "skill" | "workflow" | "knowledgebase";
@@ -1270,7 +1291,21 @@ export type ExtractedActionProposals = {
   egress?: SandboxEgressPayload;
   egressBlocksDropped?: number;
   egressProposalError?: string;
+  /** A memory block that couldn't be read (no reply note: memory refusals stay silent there, as before; #448 repairs them). */
+  memoryProposalError?: string;
+  /** A calendar block that couldn't be read (no reply note, as before; #448 repairs it). */
+  calendarProposalError?: string;
+  /**
+   * The first refused block of each kind that has an error above (#448): its index in `splitProposalBlocks`'s
+   * blocks and its body, so a same-turn repair can replace exactly it. `personaBlock` is the block that set
+   * `persona`, for a persona refused later (its listed ids).
+   */
+  refusedBlocks?: Array<{ kind: RepairableProposalKind; index: number; body: string }>;
+  personaBlock?: { index: number; body: string };
 };
+
+/** The proposal kinds a same-turn repair can correct (#448): every kind applyActionProposalDiscipline records. */
+export type RepairableProposalKind = "persona" | "skill" | "network" | "memory" | "calendar";
 
 /**
  * A network proposal's fields (#220), or why they don't hold up. The domain is normalised the way
@@ -1315,9 +1350,18 @@ export function extractActionProposals(
   let egressBlocks = 0;
   let egress: SandboxEgressPayload | undefined;
   let egressProposalError: string | undefined;
+  let memoryBlocks = 0;
+  let memoryProposalError: string | undefined;
+  let calendarProposalError: string | undefined;
+  let personaBlock: { index: number; body: string } | undefined;
+  // The first block of each kind that was refused (#448): the one a same-turn repair replaces.
+  const firstRefused = new Map<RepairableProposalKind, { index: number; body: string }>();
+  const refuse = (kind: RepairableProposalKind, index: number, body: string) => {
+    if (!firstRefused.has(kind)) firstRefused.set(kind, { index, body });
+  };
   const split = splitProposalBlocks(replyText);
   const seenBlocks = options.repeatedBlocksOnce ? new Set<string>() : undefined;
-  for (const { kind: fenceKind, body, unterminated } of split.blocks) {
+  for (const [blockIndex, { kind: fenceKind, body, unterminated }] of split.blocks.entries()) {
     // An empty block is noise, not a proposal: dropped without a word, as before.
     if (!body.trim()) continue;
     const blockKey = `${fenceKind}\n${body.trim()}`;
@@ -1327,6 +1371,7 @@ export function extractActionProposals(
     if (fenceKind === "persona") personaBlocks += 1;
     if (fenceKind === "skill") skillBlocks += 1;
     if (fenceKind === "network") egressBlocks += 1;
+    if (fenceKind === "memory") memoryBlocks += 1;
     try {
       const parsed = JSON.parse(body);
       if (fenceKind === "memory") {
@@ -1334,7 +1379,15 @@ export function extractActionProposals(
         const content = typeof parsed?.content === "string" ? parsed.content : "";
         // A path is a file name: no control, bidi or tag characters, which
         // would reach terminals and file names as they are (#125 review).
-        if (path && content && !memory && !PROPOSAL_UNSAFE_NAME.test(path)) memory = { path, content };
+        if (!memory) {
+          if (path && content && !PROPOSAL_UNSAFE_NAME.test(path)) memory = { path, content };
+          else {
+            memoryProposalError ??= path && content
+              ? "its path has characters a file name can't have"
+              : 'it needs a "path" (a short file name) and a "content" (the markdown to keep), both strings';
+            refuse("memory", blockIndex, body);
+          }
+        }
       } else if (fenceKind === "persona") {
         if (!persona) {
           // A field the persona doesn't have (tools, permissions...) is refused, not ignored (#416): the
@@ -1348,6 +1401,7 @@ export function extractActionProposals(
           if (base && components?.ok) {
             persona = base;
             personaComponents = components.components;
+            personaBlock = { index: blockIndex, body };
           } else if (components && !components.ok) {
             personaProposalError ??= components.error;
           } else if (extra) {
@@ -1355,17 +1409,23 @@ export function extractActionProposals(
           } else {
             personaProposalError ??= "its id, name, voice, working style or boundaries don't hold up (see their limits)";
           }
+          if (!persona) refuse("persona", blockIndex, body);
         }
       } else if (fenceKind === "network") {
         if (!egress) {
           const read = parseEgressProposal(parsed);
-          if (typeof read === "string") egressProposalError ??= read;
-          else egress = read;
+          if (typeof read === "string") {
+            egressProposalError ??= read;
+            refuse("network", blockIndex, body);
+          } else egress = read;
         }
       } else if (fenceKind === "skill") {
         if (!skill) {
           skill = parseSkillProposal(parsed);
-          if (!skill) skillProposalError ??= "its fields don't hold up (an id, a one-line label and a one-line description are needed, within their limits, with no hidden or direction characters)";
+          if (!skill) {
+            skillProposalError ??= "its fields don't hold up (an id, a one-line label and a one-line description are needed, within their limits, with no hidden or direction characters)";
+            refuse("skill", blockIndex, body);
+          }
         }
       } else {
         const operation = parsed?.operation === "update" ? "update" : parsed?.operation === "create" ? "create" : undefined;
@@ -1375,6 +1435,11 @@ export function extractActionProposals(
         // never shows a different resource than the agent proposed (#125 review).
         if (operation && data && !PROPOSAL_UNSAFE_NAME.test(resource)) {
           mutations.push({ connectorId: "calendar", operation, resource, data });
+        } else {
+          calendarProposalError ??= operation && data
+            ? "its resource isn't a plain name"
+            : 'it needs "operation" ("create" or "update") and "data" (an object with the event\'s fields)';
+          refuse("calendar", blockIndex, body);
         }
       }
     } catch {
@@ -1383,6 +1448,12 @@ export function extractActionProposals(
       if (fenceKind === "persona" && !persona) personaProposalError ??= unterminated ? "its block never closes, and what follows the fence isn't valid JSON" : "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "skill" && !skill) skillProposalError ??= "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "network" && !egress) egressProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "memory" && !memory) memoryProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "calendar") calendarProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      const kind = fenceKind as RepairableProposalKind;
+      if ((kind === "persona" && !persona) || (kind === "skill" && !skill) || (kind === "network" && !egress) || (kind === "memory" && !memory) || kind === "calendar") {
+        refuse(kind, blockIndex, body);
+      }
     }
   }
   return {
@@ -1397,7 +1468,20 @@ export function extractActionProposals(
     ...(skill ? { skillBlocksDropped: skillBlocks - 1 } : skillBlocks ? { skillProposalError } : {}),
     egress,
     ...(egress ? { egressBlocksDropped: egressBlocks - 1 } : egressBlocks ? { egressProposalError } : {}),
+    ...(!memory && memoryBlocks && memoryProposalError ? { memoryProposalError } : {}),
+    ...(calendarProposalError ? { calendarProposalError } : {}),
+    ...(personaBlock ? { personaBlock } : {}),
+    ...refusedBlocksOf(firstRefused, { persona: !persona && personaProposalError, skill: !skill && skillBlocks && skillProposalError, network: !egress && egressBlocks && egressProposalError, memory: !memory && memoryBlocks && memoryProposalError, calendar: calendarProposalError }),
   };
+}
+
+/** The first refused block of each kind whose error is reported (#448). */
+function refusedBlocksOf(
+  first: Map<RepairableProposalKind, { index: number; body: string }>,
+  reported: Record<RepairableProposalKind, unknown>,
+): { refusedBlocks?: Array<{ kind: RepairableProposalKind; index: number; body: string }> } {
+  const blocks = [...first.entries()].filter(([kind]) => Boolean(reported[kind])).map(([kind, block]) => ({ kind, ...block }));
+  return blocks.length ? { refusedBlocks: blocks } : {};
 }
 
 /** The reply, then any notes about dropped proposals, apart from it by a blank line. */

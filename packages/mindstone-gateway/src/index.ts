@@ -345,6 +345,14 @@ import {
   applyActionProposalDiscipline,
   assistantPartText,
   lastPersonaProposalFeedback,
+  lastSkillProposalFeedback,
+  proposalRepairCandidates,
+  proposalRepairRequest,
+  readProposalRepair,
+  replyWithRepairedBlocks,
+  PROPOSAL_REPAIR_MAX_TOKENS,
+  PROPOSAL_REPAIR_TIMEOUT_MS,
+  type ProposalRepairCandidate,
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
@@ -1635,6 +1643,26 @@ async function conversationSummary(config: MindStoneConfig | undefined, agentId:
     signal,
   }));
   return { text: answer.text.trim(), usage: answer.usage };
+}
+
+/**
+ * The same-turn repair call for an invalid proposal block (#448): one brief call on the turn's own (cleared) model,
+ * counted as `proposal_repair` usage, bounded by PROPOSAL_REPAIR_TIMEOUT_MS and the turn's abort signal. It carries
+ * only what `proposalRepairRequest` builds (the refused blocks, their errors and shapes, a persona's id catalog):
+ * no conversation, no tool results, no secrets. Nothing it returns is trusted: the reply it rebuilds goes through
+ * applyActionProposalDiscipline like any other.
+ */
+async function proposalRepairAnswer(config: MindStoneConfig | undefined, modelId: string, request: { system: string; user: string }, signal: AbortSignal): Promise<string> {
+  const agentDir = config?.routing?.pi?.agentDir ?? runtimePathsFromEnv().piAgentDir;
+  const answer = await withUsagePurpose("proposal_repair", () => new PiMindStoneProvider({ agentDir, defaultModel: config?.routing?.defaultModel }).completeBrief({
+    modelId,
+    system: request.system,
+    user: request.user,
+    maxTokens: PROPOSAL_REPAIR_MAX_TOKENS,
+    timeoutMs: PROPOSAL_REPAIR_TIMEOUT_MS,
+    signal,
+  }));
+  return answer.text;
 }
 
 /** `mindstone/<agentId>` names a configured agent; anything else falls back to the metadata or the default. */
@@ -3336,7 +3364,8 @@ async function runConfiguredRouteUncounted(input: {
         // Installed skills (#104): the owner's turns, and toolSenders' turns.
         // Proposing a skill stays the owner's (allowSkill below).
         // With skills on demand (#342 item 5), a catalog the agent loads from with skill_load.
-        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog },
+        // What happened to the skill proposal in the agent's last reply (#448), on a turn that may propose one.
+        skills: { enabled: toolsAllowed, skillsDir, only: turnComponents.skills, loadOnDemand: skillsCatalog, ...(input.audience === "owner" ? { lastProposalFeedback: lastSkillProposalFeedback(entries) } : {}) },
         // The conversation's working note (#201), after the stable prefix and before recall.
         workingNote: workingNotePromptFor(input.config, input.sessionKey, ownerLearningTurn),
         // The conversation's plan (#342 item 3), the agent's own todo list, beside the working note.
@@ -3553,29 +3582,80 @@ async function runConfiguredRouteUncounted(input: {
       scope: input.scope,
     });
 
+    // What this turn may propose: the same flags for the repair and the discipline below.
+    // Only the owner's turns may propose a persona (#105).
+    const allowPersona = input.audience === "owner" && !input.scope;
+    const allowSkill = input.audience === "owner";
+    // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
+    // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
+    const allowNetwork = input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE);
+    const repeatedBlocksOnce = input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true;
+    const componentCatalog = () => personaComponentCatalogFromConfig(input.config);
+
+    // Same-turn repair of an invalid proposal block (#448): a block refused for what it holds gets one corrected
+    // try, through an isolated brief call, before the reply is stored. Never on a delegated child's turn, a
+    // non-owner's turn, a stopped turn, or a reply cut at the length limit (its block may simply be unfinished); never
+    // when every block is valid; and only where the model is a Pi provider.
+    let replyText = route.result.text;
+    const routingMode = resolveRoutingMode(input.config);
+    const repairCandidates: ProposalRepairCandidate[] = !delegateChild && input.audience === "owner" && (routingMode === "pi" || routingMode === "pi-session")
+      && !run.abortController.signal.aborted && resultStopReason(route.result) !== "length"
+      ? proposalRepairCandidates(replyText, { allowPersona, allowSkill, allowNetwork, repeatedBlocksOnce, componentCatalog })
+      : [];
+    if (repairCandidates.length > 0) {
+      const repairStarted = Date.now();
+      const kinds = repairCandidates.map((candidate) => candidate.kind);
+      let outcome: "repaired" | "still_invalid" | "no_block" | "failed" = "failed";
+      let stillInvalid: string[] = kinds;
+      let failure: string | undefined;
+      try {
+        const answer = await proposalRepairAnswer(input.config, model.id, proposalRepairRequest(repairCandidates, kinds.includes("persona") ? componentCatalog() : undefined), run.abortController.signal);
+        const rebuilt = replyWithRepairedBlocks(replyText, repairCandidates, readProposalRepair(answer, repairCandidates));
+        if (rebuilt === undefined) {
+          outcome = "no_block";
+        } else {
+          replyText = rebuilt;
+          stillInvalid = proposalRepairCandidates(rebuilt, { allowPersona, allowSkill, allowNetwork, repeatedBlocksOnce, componentCatalog }).map((candidate) => candidate.kind);
+          outcome = stillInvalid.length === 0 ? "repaired" : "still_invalid";
+        }
+      } catch (repairError) {
+        failure = repairError instanceof Error ? repairError.message : String(repairError);
+      }
+      // What the repair did, for the audit and the journey's measure: the kinds, the outcome, how long. No block text.
+      appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: `Proposal repair: ${outcome} (${kinds.join(", ")})`,
+        runId: run.id,
+        source,
+        metadata: { event: "proposal_repair", outcome, kinds, stillInvalid, ms: Date.now() - repairStarted, ...(failure ? { failure: failure.slice(0, 200) } : {}) },
+      });
+      console.info(`[mindstone] proposal repair ${outcome} (${kinds.join(", ")}) in run ${run.id}`);
+      // Stopped while the repair ran: the turn is a stopped turn, and nothing in it is put up for approval.
+      if (run.abortController.signal.aborted) throw new Error("the turn was stopped while a proposal was being repaired");
+    }
+
     // Action-proposal discipline (issues #21/#22) — same shared step as the
     // core chat turn: proposal blocks become pending ProposedActions + audit
     // events; the assistant entry gets the stripped text.
     // A delegated agent's reply proposes nothing (#177): its blocks are taken out and nothing is
     // recorded. The asking agent is told, and proposes them itself if they should be done.
-    const proposalDiscipline = delegateChild ? stripChildProposals(route.result.text, route.result.content, input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true) : applyActionProposalDiscipline({
-      replyText: route.result.text,
+    const proposalDiscipline = delegateChild ? stripChildProposals(route.result.text, route.result.content, repeatedBlocksOnce) : applyActionProposalDiscipline({
+      replyText,
       content: route.result.content,
       // A streamed turn's reply is every part the model wrote, a broken-off call's text and its retry's included.
-      repeatedBlocksOnce: input.metadata?.[PI_SESSION_ALL_TEXT_METADATA_KEY] === true,
+      repeatedBlocksOnce,
       sessionKey: input.sessionKey,
       agentId: input.agentId,
       origin: source?.substrate ?? "gateway",
       source,
       runId: run.id,
-      // Only the owner's turns may propose a persona (#105).
-      allowPersona: input.audience === "owner" && !input.scope,
-      allowSkill: input.audience === "owner",
-      // A domain for the sandbox (#220): the owner's turns, when their tools run in the sandbox.
-      // ... and only when the stack has the egress proxy (the gateway writes its allow-list).
-      allowNetwork: input.audience === "owner" && !input.scope && input.config?.sandbox?.enabled === true && Boolean(process.env.MINDSTONE_EGRESS_ALLOW_FILE),
+      allowPersona,
+      allowSkill,
+      allowNetwork,
       egressAllowed: () => sandboxEgressAllowList(input.config).allow,
-      componentCatalog: () => personaComponentCatalogFromConfig(input.config),
+      componentCatalog,
       // Where to decide a recorded proposal, said by the surface (#272, #298).
       approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
       // A refused persona proposal is in the gateway's log too, not only the transcript (#416).
