@@ -305,11 +305,7 @@ mutate "${GATEWAY_INDEX}" '      const read = readProviderSecret(parsed.secret, 
       }'
 run_mutant M39 "provider registration accepted a stored secret holding a gateway credential"
 
-mutate "${DOCTOR}" "  if (options.holdsGatewayCredential) {
-    const usedIds = new Set<string>();
-    for (const copy" "  if (false) {
-    const usedIds = new Set<string>();
-    for (const copy"
+mutate "${DOCTOR}" "findStoredCredentialCopies(keySourceDirs, options.holdsGatewayCredential)" "findStoredCredentialCopies([], options.holdsGatewayCredential)"
 run_mutant M40 "the doctor doesn't report p-literal's stored key holding the gateway's credential"
 
 mutate "${GATEWAY_INDEX}" '        return "error" in read && read.reason === "host_only";' "        return false;"
