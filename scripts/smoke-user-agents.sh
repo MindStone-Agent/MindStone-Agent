@@ -69,7 +69,6 @@ const gw = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/
 const ua = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/user-agents.ts");
 const memTools = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/memory-tools.ts");
 const web = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/web-tools.ts");
-const delegate = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/delegate.ts");
 const todo = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/todo-tool.ts");
 const learning = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/memory-learning.ts");
 const recallCheck = await import(process.env.PROJECT_ROOT + "/packages/mindstone-gateway/src/recall-check.ts");
@@ -165,10 +164,7 @@ const read = userMem.find((t: { name: string }) => t.name === "mindstone_memory_
 const readOut = JSON.stringify(await read.execute("r", { id: "install-doc" }));
 if (readOut.includes("INSTALL-DOC-MARK")) F("UA4", "a User agent turn read the install documents");
 if (memTools.memoryToolsForTurn({ config: memConfig, audience: "non_owner", agentId: "default" }).length) F("UA4", "control: a non-owner turn has memory tools");
-if (web.webToolsForTurn({ config: { routing: { mode: "pi-session" }, tools: { web: { enabled: true, audiences: ["owner", "non_owner", "tenant", "agent_owner"] } } }, audience: "agent_owner", sessionKey: "k", runId: "r", delegateChild: false, readSecret: () => ({ error: "none" }) }).length) F("UA4", "a User agent turn was offered the web tools");
 if (!web.webToolsForTurn({ config: { routing: { mode: "pi-session" } }, audience: "owner", sessionKey: "k", runId: "r", delegateChild: false, readSecret: () => ({ error: "none" }) }).length) F("UA4", "control: the owner has no web tools");
-const mayAll = () => true;
-if (delegate.delegateAgentsForTurn({ routing: { mode: "pi-session", delegation: { nonOwner: true } }, agents: { default: {}, helper: {} } }, "agent_owner", "default", mayAll).length) F("UA4", "a User agent turn may delegate");
 if (!todo.todoTurnAllowed({ config: { tools: { todo: { enabled: true, audiences: ["owner"] } }, routing: { mode: "pi-session" } }, mode: "pi-session", audience: "agent_owner", delegateChild: false })) F("UA4", "a User agent turn has no todo tool");
 if (!learning.memoryLearningEligible({ mode: "pi-session", audience: "agent_owner", delegateChild: false })) F("UA4", "a User agent turn is not learned from (its own memory)");
 if (learning.memoryLearningEligible({ mode: "pi-session", audience: "non_owner", delegateChild: false })) F("UA4", "control: a non-owner turn is learned from");
@@ -246,6 +242,21 @@ console.log("UA8 ok");
 if (gw.briefReadsStoredLevel(on, ONE, "c1")) F("UA9", "the owner of a User agent has a brief read at a stored level");
 if (!gw.briefReadsStoredLevel(on, ua.turnCallerOf({ userId: "nobody", userRole: "user" }, true), "c1") || !gw.briefReadsStoredLevel(off, ONE, "c1") || gw.briefReadsStoredLevel(on, INSTALL, undefined)) F("UA9", "control: other callers");
 console.log("UA9 ok");
+
+// UA10: the turn itself refuses a User agent store for anyone but its owner, "agent_owner" outside a User agent store,
+// and a User agent with no model to run on (never Pi's default).
+for (const [label, agentId, agentPaths, audience] of [["a User agent store as the owner audience", "ua-a1", userPaths, "owner"], ["agent_owner in the default store", "default", core.defaultAgentPaths(), "agent_owner"]] as const) {
+  const routed = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId, agentPaths, audience, config: on });
+  if (routed.status !== 404) F("UA10", `${label}: ${routed.status}`);
+}
+writeIndex({ version: 1, agents: [{ id: "ua-n1", ownerKey: "console:one", name: "No model", createdAt: "t" }] });
+const noModel = store("ua-n1", on, ONE);
+if (!noModel.ok) F("UA10", "control: the version 1 agent has no store for its owner");
+const refusedNoModel = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-n1", agentPaths: noModel.paths, audience: "agent_owner", config: on });
+if (refusedNoModel.status !== 409 || (refusedNoModel.body as { code?: string })?.code !== "no_model") F("UA10", `no model to run on: ${refusedNoModel.status} ${JSON.stringify(refusedNoModel.body)}`);
+const withDefault = await gw.runConfiguredRoute({ sessionKey: "ua10", agentId: "ua-n1", agentPaths: noModel.paths, audience: "agent_owner", config: { ...on, routing: { defaultModel: "stub/chat" } } });
+if (withDefault.status === 409) F("UA10", "control: a version 1 agent with routing.defaultModel set was refused");
+console.log("UA10 ok");
 TS
 npx tsx "${UNIT_DIR}/units.mts" || fail UA "units (see above)"
 
@@ -268,12 +279,17 @@ p = os.environ["CONFIG"]
 root = os.environ["MINDSTONE_AGENT_RUNTIME_DIR"]
 d = os.environ["DATA"]
 c = json.load(open(p))
+# A host whose settings would offer a User agent the web tools and delegation (tools.web.audiences, delegation.nonOwner):
+# only the User agent turn's own capabilities keep them away.
 c["routing"] = {"mode": "pi-session", "defaultAgentId": "default", "defaultModel": "stub/chat", "backgroundDecisionModel": "stub/decider",
+  "delegation": {"nonOwner": True},
   "pi": {"agentDir": root + "/pi-agent", "gatewayBuiltinTools": ["bash"], "noSkills": True, "noContextFiles": True}}
+c["tools"] = {**c.get("tools", {}), "web": {"audiences": ["owner", "agent_owner"]}}
 c["agents"] = {**c.get("agents", {}), "default": {**c.get("agents", {}).get("default", {}), "id": "default", "defaultModel": "stub/chat"}, "helper": {"id": "helper", "description": "A helper agent."}}
 c["onboarding"] = {**c.get("onboarding", {}), "identity": {"mode": "defer"}}
 c["memory"] = {**c.get("memory", {}), "vectorStore": "sqlite-vec", "autoRecall": True, "implicitLearning": {"enabled": True},
-  "localDocuments": [{"id": "install-rule", "kind": "doc", "title": "Install rule", "text": "An install rule.", "metadata": {"critical": True, "invariant": "LOCALDOC-MARK is the install rule", "invariantAudience": "all"}}]}
+  "localDocuments": [{"id": "install-rule", "kind": "doc", "title": "Install rule", "text": "An install rule.", "metadata": {"critical": True, "invariant": "LOCALDOC-MARK is the install rule", "invariantAudience": "all"}},
+                     {"id": "install-locker", "kind": "doc", "title": "Locker policy", "text": "The locker code policy for the office is LOCALTEXT-MARK.", "metadata": {"invariantAudience": "all"}}]}
 c["memory"].pop("embeddingProvider", None)
 c["personas"] = {"active": "house"}
 c["multiUser"] = {"enabled": True}
@@ -299,8 +315,22 @@ for i in ["ua-a1", "ua-a2", "ua-a3", "ua-b1", "ua-l1"]:
     os.makedirs(d + "/agents/" + i, exist_ok=True)
 open(d + "/agents/ua-a1/IDENTITY.md", "w").write("# Atlas\n\nIDENT-A1-MARK: Atlas keeps notes.\n")
 open(d + "/agents/ua-a1/USER.md", "w").write("USER-A1-MARK: the owner of Atlas.\n")
+os.makedirs(d + "/agents/ua-a1/memory", exist_ok=True)
+open(d + "/agents/ua-a1/memory/MEMORY.md", "w").write("# Memory index\n\n- MEMIDX-A1-MARK: the index of what Atlas keeps.\n")
 os.symlink(d + "/agents/ua-a1/USER.md", d + "/agents/ua-l1/USER.md")
 PY
+
+# An install knowledge base the Admin's turns recall (and a User agent's never may, #530).
+node --input-type=module -e '
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ingestMindStoneKnowledgebase } from "./packages/mindstone-core/dist/index.js";
+const root = join(process.env.DATA, "knowledgebases");
+mkdirSync(join(root, "handbook", "sources"), { recursive: true });
+writeFileSync(join(root, "handbook", "kb.json"), JSON.stringify({ name: "Handbook" }));
+writeFileSync(join(root, "handbook", "sources", "lockers.md"), "# Lockers\n\nEvery locker code is listed in the handbook under INSTALLKB-MARK.\n");
+const done = await ingestMindStoneKnowledgebase(root, "handbook", {});
+if (!done.ok) { console.error(done.error); process.exit(1); }' || fail GU1 "the install knowledge base did not ingest"
 
 start_gateway() {
   mkdir -p "${DATA}/gateway"
@@ -387,10 +417,16 @@ if (!["web_fetch", "delegate", "bash"].every((t) => admin.last.tools.includes(t)
 if (admin.last.tools.includes("todo") && !userTurn.tools.includes("todo")) F("GU4", "a User agent turn has no todo tool");
 if (!Array.isArray(admin.last.delegateAgents) || admin.last.delegateAgents.some((a) => /^ua-/i.test(a))) F("GU4", `the Admin turn delegates to: ${JSON.stringify(admin.last.delegateAgents)}`);
 if (!userTurn.prompt.includes("IDENT-A1-MARK") || !userTurn.prompt.includes("USER-A1-MARK")) F("GU4", "a User agent turn does not have its own IDENTITY.md and USER.md");
+if (!userTurn.prompt.includes("MEMIDX-A1-MARK")) F("GU4", "a User agent turn does not have its own MEMORY.md index");
 for (const mark of ["PERSONA-MARK", "LOCALDOC-MARK", "INSTALLMEM-MARK"]) {
   if (!admin.last.prompt.includes(mark)) F("GU4", `control: the Admin turn has no ${mark}`);
   if (userTurn.prompt.includes(mark)) F("GU4", `a User agent turn was given ${mark}`);
 }
+// The install's documents found by recall: the Admin's turn on the same question has them, a User agent's never.
+if (!admin.last.prompt.includes("LOCALTEXT-MARK")) F("GU4", "control: the Admin turn did not recall the install document");
+if (recalled.last.prompt.includes("LOCALTEXT-MARK")) F("GU4", "a User agent turn recalled the install documents");
+if (!admin.last.prompt.includes("INSTALLKB-MARK")) F("GU4", "control: the Admin turn did not recall the install knowledge base");
+if (recalled.last.prompt.includes("INSTALLKB-MARK")) F("GU4", "a User agent turn recalled the install knowledge base");
 const delta = (await chat("user", "user-two", "mindstone/ua-b1", "b1-c9", "LEARN-NONE hello")).last;
 if (!delta || delta.prompt.includes("IDENT-A1-MARK") || delta.prompt.includes("USER-A1-MARK")) F("GU4", "another agent was given Atlas identity files");
 console.log("GU4 ok");
@@ -463,6 +499,11 @@ const reserved = [
   ["REST chat/abort", () => post("/chat/abort", { sessionKey: "USER:user-one:ua-a1:a1-c1" })],
   ["RPC chat.send", () => post("/rpc", { id: 1, method: "chat.send", params: { message: "x", sessionKey: "user:user-one:ua-a1:a1-c1" } })],
   ["RPC chat.history", () => post("/rpc", { id: 1, method: "chat.history", params: { sessionKey: "user:user-one:ua-a1:a1-c1" } })],
+  ["REST chat/inject", () => post("/chat/inject", { role: "user", text: "x", sessionKey: "user:user-one:ua-a1:a1-c1" })],
+  ["REST chat/history", () => get("/chat/history?sessionKey=user%3Auser-one%3Aua-a1%3Aa1-c1")],
+  ["RPC chat.inject", () => post("/rpc", { id: 1, method: "chat.inject", params: { message: "x", sessionKey: "user:user-one:ua-a1:a1-c1" } })],
+  ["RPC chat.abort", () => post("/rpc", { id: 1, method: "chat.abort", params: { sessionKey: "user:user-one:ua-a1:a1-c1" } })],
+  ["App Engine", () => post("/agents/default/runs", { text: "x", sessionKey: "user:user-one:ua-a1:a1-c1" })],
 ];
 for (const [label, call] of reserved) {
   const r = await call();
@@ -475,7 +516,8 @@ const proposed = await chat("user", "user-one", "mindstone/ua-a1", "a1-c6", "LEA
 if (proposed.status !== 200) F("GU6", `the proposing turn: ${proposed.status}`);
 const actions = JSON.parse(readFileSync(join(D, "approvals", "actions.json"), "utf8")).actions;
 const mine = actions.find((a) => a.agentId === "ua-a1");
-if (!mine || mine.ownerKey !== "console:user-one" || mine.status !== "pending") F("GU6", `control: the proposal record: ${JSON.stringify(mine)}`);
+if (!mine) F("GU6", "control: no proposal was recorded for Atlas");
+if (mine.ownerKey !== "console:user-one" || mine.status !== "pending") F("GU6", `a User agent proposal has no owner key: ${JSON.stringify(mine)}`);
 const adminHeaders = { "x-mindstone-admin-token": process.env.UA_ADMIN_TOKEN, ...who("admin", "user-admin") };
 const list = await get("/admin/approvals?all=1", adminHeaders);
 if (list.status !== 200) F("GU6", `control: the Admin list: ${list.status} ${list.text.slice(0, 200)}`);

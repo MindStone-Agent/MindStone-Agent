@@ -2972,7 +2972,7 @@ function classificationRefused(body: unknown): boolean {
  */
 const turnsInFlight = new Map<symbol, number>();
 
-async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
+export async function runConfiguredRoute(input: Parameters<typeof runConfiguredRouteUncounted>[0]): ReturnType<typeof runConfiguredRouteUncounted> {
   const turn = Symbol("turn");
   turnsInFlight.set(turn, Date.now());
   try {
@@ -3350,9 +3350,9 @@ async function runConfiguredRouteUncounted(input: {
     });
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
-    // No delegation from a User agent's turn (#504 review): the install's agents are the Admin's, and a child loads its
-    // agent's identity and the owner profile. Which agents a User agent may ask, as whom, is MSA-2's decision.
-    const delegateAgents = delegateChild || agentPaths.store === "user" ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
+    // No delegation from a User agent's turn (#391, design §5.3: delegation among a User's own agents is later work),
+    // whatever routing.delegation says: the install's agents are the Admin's, and a child loads its agent's identity.
+    const delegateAgents = delegateChild || capabilities?.delegate === false ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
     const delegateTool = delegateAgents.length > 0
       ? createDelegateTool({
           agents: delegateAgents,
@@ -3433,8 +3433,8 @@ async function runConfiguredRouteUncounted(input: {
         ...(classified ? { classified } : {}),
       }),
       // web_search and web_fetch (#342 item 2): the owner's by default, gated by the classification ceiling.
-      // Off for a User agent's turn (design §5.3; #395 makes it a grant).
-      ...(capabilities ? [] : webToolsForTurn({
+      // Off for a User agent's turn (design §5.3), whatever tools.web.audiences says; #395 makes it a grant.
+      ...(capabilities?.web === false ? [] : webToolsForTurn({
         config: input.config,
         audience: input.audience,
         scope: input.scope,
@@ -6125,12 +6125,6 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const decision = approvalMatch[2] as "approve" | "reject";
     const body = await readAdminBody(req, res);
     if (!body) return;
-    // A User agent's proposal (#391): its owner decides it, never an Admin; the same answer as an id that doesn't exist.
-    const decidedAction = new ApprovalStore().get(approvalMatch[1]!);
-    if (decidedAction && !approvalVisibleTo(decidedAction, undefined)) {
-      refuse(404, { error: `no proposed action matches id "${approvalMatch[1]}"`, code: "not_found" }, { reason: "not_found", approvalId: approvalMatch[1], decision });
-      return;
-    }
     if (decision === "approve" && body.force !== undefined && typeof body.force !== "boolean") {
       sendJson(res, 400, { ok: false, error: "force must be true or false" });
       return;

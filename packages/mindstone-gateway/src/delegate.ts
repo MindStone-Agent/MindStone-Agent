@@ -97,8 +97,6 @@ export function delegateAgentsForTurn(
   if (routing?.pi?.noExtensions) return [];
   const delegation = routing?.delegation;
   if (delegation?.enabled === false) return [];
-  // No delegation from a User agent's turn (#391, design §5.3), whatever routing.delegation says.
-  if (audience === "agent_owner") return [];
   if (audience !== "owner" && delegation?.nonOwner !== true) return [];
   // A list that isn't a list of names allows only `default` (as routing.nonOwnerAgents does): it fails closed.
   const rawAgents: unknown = delegation?.agents;
