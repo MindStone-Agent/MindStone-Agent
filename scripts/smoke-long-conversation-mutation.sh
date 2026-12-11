@@ -40,6 +40,16 @@ echo "unmutated copy: smoke passes"
 MUTANTS=""
 IFS= read -r -d '' MUTANTS <<'EOT' || true
 Pi's threshold compaction isn't cancelled in sliding_window mode|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  if (compaction?.enabled !== false && resolveContextManagementPolicy(contextManagement).mode !== "sliding_window") return undefined;|  if (compaction?.enabled !== false) return undefined;|the sliding window cuts first
+the system prompt isn't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        systemTokens: Math.ceil(systemPrompt.length / 4),|        systemTokens: 0 * systemPrompt.length,|owner: no refusal in 35 turns
+the tool schemas aren't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        toolTokens: toolSchemaTokens(api),|        toolTokens: 0 * toolSchemaTokens(api),|owner: no refusal in 35 turns
+the reply's reservation isn't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|        replyTokens: replyReservation(ctx.model?.maxTokens, contextWindow),|        replyTokens: 0 * replyReservation(ctx.model?.maxTokens, contextWindow),|owner: no refusal in 35 turns
+Pi's 4,096 isn't counted|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|counts.replyTokens + PI_CONTEXT_SAFETY_TOKENS;|counts.replyTokens + 0 * PI_CONTEXT_SAFETY_TOKENS;|window: every request leaves the reply its full budget
+calibration can lower the count|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|const WINDOW_MARGIN_MIN = 1;|const WINDOW_MARGIN_MIN = 0.5;|sparse: calibration never lowers the count below characters / 4
+the fixed margin is 1.0|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|export const WINDOW_FIXED_MARGIN = 1.1;|export const WINDOW_FIXED_MARGIN = 1.0;|after a model switch the margin is the fixed 1.10
+the margin is kept across a model switch|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  if (last.modelKey !== modelKey) return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };|  if (last.modelKey === "never") return { margin: WINDOW_FIXED_MARGIN, source: "fixed" };|after a model switch the margin is the fixed 1.10
+the stale usage isn't replaced after a cut|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|      return { messages: withCurrentUsage(cut.messages, counts) };|      return { messages: cut.messages };|window: every request leaves the reply its full budget
+the reply's reservation isn't capped|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  return Math.min(asked, Math.floor(contextWindowTokens * WINDOW_REPLY_SHARE_MAX));|  return asked + 0 * WINDOW_REPLY_SHARE_MAX;|wide: the window still keeps a sensible conversation
+the window also loads in auto_compact mode|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    createMindStoneContextPruningExtension(options.contextManagement),|    createMindStoneContextPruningExtension({ mode: "sliding_window" }),|auto_compact: the window writes nothing
 EOT
 
 survivors=()
