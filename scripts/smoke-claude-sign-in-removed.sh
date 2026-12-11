@@ -158,6 +158,29 @@ for name in wizardKey.refuse.token wizardKey.refuse.tokenNoValue wizardKey.refus
   if grep -qx "WIZKEY-PASS ${name}" <<<"${WIZKEY_OUT}"; then pass "${name}"; else fail "${name}" "$(grep -F "${name}" <<<"${WIZKEY_OUT}" || echo "${WIZKEY_OUT}" | tail -3)"; fi
 done
 check cli.refuse.nothingWritten "a refused sign-in must not create auth.json" -- test ! -e "${AUTHJSON}"
+# A pasted key is stored escaped, as POST /admin/auth stores one: a leading "!" or a "$NAME" in it stays literal when
+# Pi reads it (no command, no variable). The sentinels are a command name that doesn't exist and a variable whose value
+# must never appear.
+WIZESC_OUT="$(WIZ_ENV_497="ENV-READ-SENTINEL-497" node --input-type=module -e '
+const { setupProviderAuth } = await import("./packages/mindstone-cli/dist/provider-auth.js");
+const { resolveConfigValue } = await import("./vendor/pi/packages/coding-agent/dist/core/resolve-config-value.js");
+const fs = await import("node:fs");
+const auth = process.env.PI_CODING_AGENT_DIR + "/auth.json";
+const prompter = { note: async () => {}, close() {} };
+await setupProviderAuth(prompter, { providerId: "openrouter", mode: "api_key", apiKey: "!wizard-bang-sentinel-497" });
+await setupProviderAuth(prompter, { providerId: "groq", mode: "api_key", apiKey: "pre$WIZ_ENV_497post" });
+const stored = JSON.parse(fs.readFileSync(auth, "utf8"));
+const bang = stored.openrouter.key, dollar = stored.groq.key;
+const bangOk = bang === "$!wizard-bang-sentinel-497" && resolveConfigValue(bang) === "!wizard-bang-sentinel-497";
+const dollarOk = dollar === "pre$$WIZ_ENV_497post" && resolveConfigValue(dollar) === "pre$WIZ_ENV_497post";
+console.log(bangOk ? "WIZESC-PASS wizardKey.escapesBang" : "WIZESC-FAIL wizardKey.escapesBang " + JSON.stringify(bang));
+console.log(dollarOk ? "WIZESC-PASS wizardKey.escapesDollar" : "WIZESC-FAIL wizardKey.escapesDollar " + JSON.stringify(dollar));
+' 2>&1 || true)"
+rm -f "${AUTHJSON}"
+for name in wizardKey.escapesBang wizardKey.escapesDollar; do
+  if grep -qx "WIZESC-PASS ${name}" <<<"${WIZESC_OUT}"; then pass "${name}"; else fail "${name}" "$(grep -F "${name}" <<<"${WIZESC_OUT}" || echo "${WIZESC_OUT}" | tail -3)"; fi
+done
+check wizardKey.escapesNoEnvRead "a stored pasted key read the variable it named" -- lacks "${WIZESC_OUT}" "ENV-READ-SENTINEL-497"
 set +e
 out="$(cli auth login openai-codex --dry-run 2>&1)"; status=$?
 set -e
@@ -231,6 +254,11 @@ for unresolved_case in ref empty; do
   check "unresolved.${unresolved_case}.doctor" "doctor must report a stored Anthropic key that resolves to nothing, naming only the variable" -- bash -c 'grep -qF "! [warn] provider.anthropicKeyUnresolved:" <<<"$0" && grep -qF "$1" <<<"$0" && ! grep -qF "SENTINEL-497" <<<"$0"' "${unresolved_doctor}" "${what}"
   check "unresolved.${unresolved_case}.envUsed" "with a stored key that resolves to nothing, ANTHROPIC_OAUTH_TOKEN is used: doctor must say it keeps working" -- bash -c 'grep -qF "It keeps working until you remove the variable" <<<"$0" && ! grep -qF "takes over, so it is no longer used" <<<"$0"' "${unresolved_doctor}"
 done
+# A "!command" key counts as taking over (the gateway refuses the provider by default; allowed, Pi runs the command):
+# the env token is reported as no longer used, and doctor doesn't call the key unresolved. The command doesn't exist.
+put_entry anthropic '{"type":"api_key","key":"!wizard-bang-sentinel-497"}'
+bang_doctor="$(ENV_SENTINEL="${ENV_SENTINEL}" bash -c 'source scripts/env.sh; export ANTHROPIC_OAUTH_TOKEN="${ENV_SENTINEL}"; exec node packages/mindstone-cli/dist/index.js doctor' </dev/null 2>&1 || true)"
+check unresolved.bang.takesOver "a stored !command key must count as taking over: env token no longer used, no unresolved-key line" -- bash -c 'grep -qF "takes over, so it is no longer used" <<<"$0" && ! grep -qF "provider.anthropicKeyUnresolved" <<<"$0" && ! grep -qF "SENTINEL-497" <<<"$0"' "${bang_doctor}"
 put_entry anthropic '{"type":"api_key","key":"$UNSET_VAR_497"}'
 start_gateway "${TEMP_RUNTIME}/gateway-unresolved.log" "ANTHROPIC_OAUTH_TOKEN=${ENV_SENTINEL}"
 stop_gateway

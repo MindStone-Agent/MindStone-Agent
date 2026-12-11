@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { stdin as input, stdout as output } from "node:process";
-import { providerAuthSetupRefusal, runtimePathsFromEnv, type MindStonePrompter, type MindStoneProviderAuthSetupRequest } from "@mindstone-agent/core";
+import { literalConfigValue, providerAuthSetupRefusal, runtimePathsFromEnv, type MindStonePrompter, type MindStoneProviderAuthSetupRequest } from "@mindstone-agent/core";
 import { piLoginInteraction, providerLoginRuntime } from "./pi-login.js";
 
 function openAuthUrl(url: string): boolean {
@@ -83,7 +83,9 @@ export async function setupProviderAuth(
   const existing = existsSync(authPath) ? JSON.parse(readFileSync(authPath, "utf-8")) as Record<string, unknown> : {};
   existing[request.providerId] = request.mode === "env"
     ? { type: "api_key", key: `$${request.envVar}` }
-    : { type: "api_key", key: request.apiKey };
+    // Pi reads auth.json keys as templates (a leading "!" runs a command, "$VAR" reads the environment): a pasted
+    // key is stored escaped, as POST /admin/auth stores one, so it is used exactly as typed.
+    : { type: "api_key", key: literalConfigValue(request.apiKey) };
   writeFileSync(authPath, `${JSON.stringify(existing, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
   return request.mode === "env"
     ? `Stored ${request.providerId} auth reference in isolated auth.json: $${request.envVar}`

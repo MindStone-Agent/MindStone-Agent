@@ -180,12 +180,15 @@ function keyVariable(name: string, env: NodeJS.ProcessEnv, entryEnv: unknown): s
  * Whether Pi gets a key from a stored `api_key` entry's key (#497): it uses one
  * only when it resolves to a non-empty value; an empty key, or one naming a
  * variable that isn't set, resolves to nothing and Pi reads the environment as
- * if nothing were stored. A `!command` key can't be known without running it,
- * so it counts as not resolving (a warning then says too much, not too little).
- * Only a boolean leaves this function, never a value.
+ * if nothing were stored. A `!command` key counts as resolving: by default the
+ * gateway refuses the provider before any call (the provider key source
+ * policy), and with MINDSTONE_ALLOW_PROVIDER_KEY_SOURCES=1 Pi runs the command;
+ * either way the environment isn't read. Only a boolean leaves this function,
+ * never a value.
  */
 export function storedKeyResolves(key: unknown, env: NodeJS.ProcessEnv = process.env, entryEnv?: unknown): boolean {
-  if (typeof key !== "string" || key === "" || key.startsWith("!")) return false;
+  if (typeof key !== "string" || key === "") return false;
+  if (key.startsWith("!")) return true;
   let resolved = "";
   for (const part of keyTemplateParts(key)) {
     if ("literal" in part) {

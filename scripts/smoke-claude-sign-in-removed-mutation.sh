@@ -56,6 +56,8 @@
 #   M51 the Console list shows an Anthropic entry of an unknown type as the env sign-in
 #   M52 a stored Anthropic key always counts as resolving (an unset variable or an empty key "takes over")
 #   M53 doctor no longer reports a stored Anthropic key that resolves to nothing
+#   M54 the wizard stores a pasted key unescaped (a "$" or a leading "!" becomes a template or a command)
+#   M55 a stored "!command" key counts as not resolving
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -320,11 +322,17 @@ run_mutant M50 "docs\.installNoPiAgent" script
 mutate "${GATEWAY_INDEX}" '  } else if (credential && typeof credential === "object") {' '  } else if (credential && typeof credential === "object" && credential.type === "never") {'
 run_mutant M51 "console\.unknownTypeNull"
 
-mutate "${SIGN_IN}" '  if (typeof key !== "string" || key === "" || key.startsWith("!")) return false;' '  if (typeof key !== "string" || key === "" || key.startsWith("!")) return true;'
+mutate "${SIGN_IN}" '  if (typeof key !== "string" || key === "") return false;' '  if (typeof key !== "string" || key === "") return true;'
 mutate "${SIGN_IN}" '    if (value === undefined) return false;' '    if (value === undefined) return true;'
 run_mutant M52 "unresolved\.ref\.console"
 
 mutate "${DOCTOR}" '    if (unresolvedKey) {' '    if (unresolvedKey && unresolvedKey.unsetNames.length < 0) {'
 run_mutant M53 "unresolved\.ref\.doctor"
 
-echo "== Claude sign-in removed mutation check passed: ${killed} of 53 mutants killed =="
+mutate "${PROVIDER_AUTH}" '    : { type: "api_key", key: literalConfigValue(request.apiKey) };' '    : { type: "api_key", key: literalConfigValue(request.apiKey).replace(/^\$!/, "!").replace(/\$\$/g, "$") };'
+run_mutant M54 "wizardKey\.escapesBang"
+
+mutate "${SIGN_IN}" '  if (key.startsWith("!")) return true;' '  if (key.startsWith("!")) return false;'
+run_mutant M55 "unresolved\.bang\.takesOver"
+
+echo "== Claude sign-in removed mutation check passed: ${killed} of 55 mutants killed =="
