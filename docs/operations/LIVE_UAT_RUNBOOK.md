@@ -22,7 +22,7 @@ cd /path/to/MindStone-Agent
 ./scripts/mindstone auth login openai-codex
 ```
 
-Never touches global `~/.pi/agent`. Any subscription/OAuth provider works;
+Never touches global `~/.pi/agent`. Only ChatGPT Plus/Pro (`openai-codex`) sign-in is offered (#497);
 adjust the model ids below to match.
 
 ## 1. Issue #7 — live Pi-session prompt/stream (runbook Gate 6, ~3 min) — ✅ DONE 2026-08-05

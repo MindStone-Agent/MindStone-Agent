@@ -31,6 +31,7 @@ import {
 } from "../channels/index.js";
 import { getIsolatedModelsStatus } from "../provider/local-models.js";
 import { PROVIDER_KEY_SOURCES_ENV, findRefusedKeySources, findStoredCredentialCopies, printableKeySourceText, providerKeySourcesAllowed } from "../provider/key-sources.js";
+import { ANTHROPIC_SIGN_IN_AS_KEY_WARNING, ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING, ANTHROPIC_SIGN_IN_ENV_WARNING, ANTHROPIC_SIGN_IN_WARNING, anthropicSignInStored, anthropicSignInTokenInEnv, anthropicSignInTokenInEnvIsUsed, anthropicSignInTokenStoredAsKey, anthropicStoredKeyUnresolved, anthropicStoredKeyUnresolvedWarning } from "../provider/subscription-sign-in.js";
 import { getMindStoneGatewayStatus } from "../status/gateway.js";
 import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, enabledPiBuiltinTools, getPiSessionSafetyStatus } from "../status/pi-session-safety.js";
 import { shellToolsView } from "../status/shell-tools.js";
@@ -828,6 +829,27 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
       "No custom local/cloud providers in isolated models.json",
       "use onboarding or `mindstone config --section routing` to register Ollama/LM Studio/Ollama Cloud",
     );
+  }
+
+  // A Claude subscription sign-in stored before #497: it keeps working until replaced, but is no longer offered.
+  {
+    const configuredDir = typeof config?.routing?.pi?.agentDir === "string" && config.routing.pi.agentDir.trim() ? resolvePath(paths.root, config.routing.pi.agentDir) : undefined;
+    const signInDir = configuredDir ?? paths.piAgentDir;
+    if (anthropicSignInStored(signInDir)) {
+      check(checks, "warn", "provider.anthropicSignIn", "Claude subscription sign-in is no longer offered", ANTHROPIC_SIGN_IN_WARNING);
+    }
+    if (anthropicSignInTokenStoredAsKey(signInDir, env)) {
+      check(checks, "warn", "provider.anthropicSignInAsKey", "An Anthropic sign-in token is stored as an API key", ANTHROPIC_SIGN_IN_AS_KEY_WARNING);
+    }
+    // A stored Anthropic API key that resolves to nothing here: Pi then reads the environment instead (variable names only).
+    const unresolvedKey = anthropicStoredKeyUnresolved(signInDir, env);
+    if (unresolvedKey) {
+      check(checks, "warn", "provider.anthropicKeyUnresolved", "The stored Anthropic API key resolves to nothing", anthropicStoredKeyUnresolvedWarning(unresolvedKey.unsetNames));
+    }
+    // ANTHROPIC_OAUTH_TOKEN, which Pi also reads: whether it is set, never its value.
+    if (anthropicSignInTokenInEnv(env)) {
+      check(checks, "warn", "provider.anthropicSignInEnv", "A Claude subscription sign-in token is set in the environment", anthropicSignInTokenInEnvIsUsed(signInDir, env) ? ANTHROPIC_SIGN_IN_ENV_WARNING : ANTHROPIC_SIGN_IN_ENV_UNUSED_WARNING);
+    }
   }
 
   // Provider key sources (GHSA-95v5-rhf2-g45c): the gateway's Pi agent directory, and the isolated one when routing.pi.agentDir names another.
