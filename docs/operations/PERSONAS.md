@@ -115,6 +115,39 @@ Rule fields (`sessionKeyPrefix`, `sourceChannel`, `sourceSubstrate`) AND
 together within a rule. Resolution runs per turn in both the native chat/TUI
 path and all Gateway routes.
 
+**An agent's own persona (#534):** `agents.<id>.persona` names the persona
+that answers that agent's turns:
+
+```json
+{
+  "agents": {
+    "default": { "id": "default", "persona": "general-helper" },
+    "research": { "id": "research", "persona": "cyber-analyst" }
+  }
+}
+```
+
+The order for a turn, first match wins:
+
+1. a persona the request names (App Engine);
+2. a workflow step that routes to a persona;
+3. the agent's own persona;
+4. the route rules;
+5. `personas.active`.
+
+So route rules and `personas.active` apply only to agents with no persona of
+their own. Unset, `null` or blank means none. A persona that doesn't load fails
+the turn closed (no skills and no knowledge bases, and a `persona_load_failed`
+event), as a route rule's does: it never falls back to a rule. With no workflow
+configured, the agent's persona's own workflows are the candidates, as with
+any answering persona. The reply records the persona as activated via
+`agent:<id>`. `default` and `routing.defaultAgentId` name the same agent, so a
+persona under either key answers it; when both keys set one, the agent's own
+key wins. An Admin can set it without advanced settings; the admin API refuses
+a persona that doesn't load, and `mindstone doctor` reports one in the file
+(`agents.persona`). A delegated child answers with its own agent's persona,
+capped at the asking turn's skills and knowledge bases (see `DELEGATION.md`).
+
 ## A persona the agent proposes, with its components (#125)
 
 The agent's `mindstone-persona-proposal` can carry `components`:
@@ -287,7 +320,8 @@ rules:
 
 While a persona is active, its components are the ones in play. The active
 persona is the one that answers the turn: one named by an App Engine request,
-then one a workflow step routes to, then the route rules and `personas.active`.
+then one a workflow step routes to, then the agent's own persona
+(`agents.<id>.persona`), then the route rules and `personas.active`.
 With no persona active, nothing changes.
 
 - **Skills.** Only the skills in `skills.json` go into the owner's prompt.

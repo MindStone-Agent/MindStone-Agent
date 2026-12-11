@@ -42,6 +42,7 @@ import {
 } from "../profile/index.js";
 import type { MindStonePrompter, MindStoneSelectOption } from "./prompter.js";
 import { configIdIssues, isConfigId, isInsideFolder } from "../security/config-ids.js";
+import { agentDelegationIssues } from "../config/agent-entry.js";
 
 export type MindStoneConfigWizardSection =
   | "all"
@@ -261,6 +262,8 @@ export function validateMindStoneConfig(config: MindStoneConfig, options: { befo
 
   // Ids the code turns into folder names (GHSA-95v5-rhf2-g45c): one folder name each.
   issues.push(...configIdIssues(config, options.before));
+  // Each agent's delegation switches (#534): types, and mayAsk names configured agents.
+  issues.push(...agentDelegationIssues(config, options.before));
 
   // The usage price table and retention (#323).
   issues.push(...usageConfigIssues(config.usage));

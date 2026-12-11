@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { agentPersonaId } from "../config/agent-entry.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import type {
@@ -151,15 +152,22 @@ export function discoverMindStonePersonas(personasDir: string): MindStonePersona
 }
 
 /**
- * Deterministic persona resolution: first matching route rule wins, then the
- * statically configured `personas.active`, otherwise none.
+ * Deterministic persona resolution, below a persona the request names and a
+ * workflow step's (the callers check those first): the agent's own persona
+ * (`agents.<id>.persona`, #534), then the first matching route rule, then the
+ * statically configured `personas.active`, otherwise none. Route rules and
+ * `active` apply only to an agent with no persona of its own.
  */
 export function resolveMindStonePersona(params: {
   config: MindStoneConfig | undefined;
+  /** The agent the turn runs as; its own persona comes before the route rules. */
+  agentId?: string;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;
 }): MindStonePersonaResolution | undefined {
+  const agentPersona = agentPersonaId(params.config, params.agentId);
+  if (agentPersona) return { personaId: agentPersona, reason: `agent:${params.agentId}` };
   const personas = params.config?.personas;
   if (!personas) return undefined;
   for (const rule of personas.routes ?? []) {
@@ -236,6 +244,7 @@ export function loadRoutePersonaContextById(params: {
 export function resolveRoutePersonaContext(params: {
   config: MindStoneConfig | undefined;
   paths?: MindStoneRuntimePaths;
+  agentId?: string;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;

@@ -13,6 +13,7 @@ import {
   adminStatus,
   changedPaths,
   agentDescriptionErrors,
+  agentPersonaErrors,
   configEtag,
   decideAdminAccess,
   EDITABLE_SECTIONS,
@@ -250,6 +251,8 @@ import {
   personaComponentsSummary,
   privateKnowledgebasesAllowed,
   resolveTurnComponents,
+  capTurnComponents,
+  agentPersonaId,
   type MindStoneTurnComponents,
   personasDirFromConfig,
   referencedPersonaIds,
@@ -787,6 +790,7 @@ async function runDelegateChild(input: {
 }): Promise<DelegateChildOutcome> {
   const { parent } = input;
   const childSessionKey = delegateChildSessionKey(parent.sessionKey, input.agentId);
+  const childPersonaId = agentPersonaId(parent.config, input.agentId);
   // The task is written by the parent model: labelled like any message (the parent's floor is PR 7's).
   const taskLabel = labelEntry(classificationPolicyFor(parent.config).policy, { text: input.task });
   appendTranscriptEntry({
@@ -816,10 +820,13 @@ async function runDelegateChild(input: {
       recallScope: parent.recallScope,
       config: parent.config,
       configPath: parent.configPath,
-      // The asking turn's persona answers the child (a persona that failed to load fails the child
-      // closed too), and the child has exactly its parent's skills and knowledge bases.
-      ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}),
-      componentBounds: parent.components,
+      // The child's agent's own persona answers it, with that persona's skills and knowledge bases
+      // capped at the asking turn's (#534, Q-A11). An agent with no persona of its own answers with the
+      // asking turn's persona (a persona that failed to load fails the child closed too), with exactly
+      // its parent's skills and knowledge bases.
+      ...(childPersonaId
+        ? { route: { personaId: childPersonaId }, personaReason: `agent:${input.agentId}`, componentCap: parent.components }
+        : { ...(parent.components.personaId ? { route: { personaId: parent.components.personaId } } : {}), componentBounds: parent.components }),
       metadata: { [DELEGATE_CHILD_METADATA_KEY]: DELEGATE_CHILD_TOKEN },
       onRunStarted: (id) => {
         childRunId = id;
@@ -2862,6 +2869,13 @@ async function runConfiguredRouteUncounted(input: {
    */
   componentBounds?: MindStoneTurnComponents;
   /**
+   * A delegated child whose agent has a persona of its own (#534): its own persona's skills and
+   * knowledge bases, capped at these (the asking turn's). Set only by the gateway, for a child.
+   */
+  componentCap?: MindStoneTurnComponents;
+  /** Why `route.personaId` answers, when the gateway set it for a child (#534); else "forced:request". */
+  personaReason?: string;
+  /**
    * A connector conversation's session key before a classification level reset rotated it (#324 PR 2):
    * recorded with the conversation's level, so a reset knows which conversation to move.
    */
@@ -2982,6 +2996,7 @@ async function runConfiguredRouteUncounted(input: {
     workflowId: input.route?.workflowId,
     personaId: input.route?.personaId,
     turn: {
+      agentId: input.agentId,
       sessionKey: input.sessionKey,
       sourceChannel: source?.channel,
       sourceSubstrate: source?.substrate,
@@ -3091,12 +3106,13 @@ async function runConfiguredRouteUncounted(input: {
     const toolsAllowed = input.audience === "owner" || input.toolsAllowed === true;
     const runner = resolveRunner(input.config, provider, input.audience, toolsAllowed, { sessionKey: input.sessionKey, scoped: Boolean(input.scope) });
     const streamOptions = resolveRunnerStreamOptions(input.config);
-    // Deterministic routing authority (App Engine): request > workflow decision > config rules/active.
+    // Deterministic routing authority (App Engine): request > workflow decision > the agent's own persona
+    // (#534) > config rules/active.
     const personaResult = input.route?.personaId
       ? loadRoutePersonaContextById({
           config: input.config,
           personaId: input.route.personaId,
-          reason: "forced:request",
+          reason: input.personaReason ?? "forced:request",
         })
       : workflowOutcome?.decision?.personaId
       ? loadRoutePersonaContextById({
@@ -3106,20 +3122,29 @@ async function runConfiguredRouteUncounted(input: {
         })
       : resolveRoutePersonaContext({
           config: input.config,
+          agentId: input.agentId,
           sessionKey: input.sessionKey,
           sourceChannel: source?.channel,
           sourceSubstrate: source?.substrate,
         });
     if (!personaResult.error && personaResult.resolution?.personaId) updateUsageAttribution({ personaId: personaResult.resolution.personaId });
     // The answering persona's skills and knowledge bases (#125).
-    // A delegated child uses its parent's components exactly (#177): its own workflow could pick another
-    // step from the task's words, so nothing is worked out again for it.
-    const turnComponents = input.componentBounds ?? resolveTurnComponents({
-      persona: personaResult.persona,
-      failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
-      decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
-      privateAllowed: privateKnowledgebasesAllowed(input.audience),
-    });
+    // A delegated child of an agent with no persona of its own uses its parent's components exactly
+    // (#177): its own workflow could pick another step from the task's words, so nothing is worked out
+    // again for it. A child whose agent has its own persona (#534) gets that persona's, with no workflow
+    // step of its own, capped at its parent's: never more than the asking turn had.
+    const turnComponents = input.componentBounds ?? (input.componentCap
+      ? capTurnComponents(resolveTurnComponents({
+          persona: personaResult.persona,
+          failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
+          privateAllowed: privateKnowledgebasesAllowed(input.audience),
+        }), input.componentCap)
+      : resolveTurnComponents({
+          persona: personaResult.persona,
+          failedPersonaId: personaResult.error ? personaResult.resolution?.personaId : undefined,
+          decision: decisionForAnsweringPersona(workflowOutcome?.decision, input.route?.personaId),
+          privateAllowed: privateKnowledgebasesAllowed(input.audience),
+        }));
     // Delegation (#177): this turn's delegate tool, unless this run is itself a child (depth 1).
     const delegateChild = isDelegateChildRun(input.metadata);
     const delegateAgents = delegateChild ? [] : delegateAgentsForTurn(input.config, input.audience, input.agentId, mayAddressAgent);
@@ -7162,6 +7187,21 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         const descriptionErrors = agentDescriptionErrors(current.agents, merged);
         if (descriptionErrors.length > 0) {
           refuse(422, { error: descriptionErrors[0]!.error, errors: descriptionErrors }, { section, reason: "invalid", paths: descriptionErrors.map((entry) => entry.path) });
+          return;
+        }
+        // An agent's own persona (#534) must be one on the gateway that loads; one already in the file
+        // never blocks an unrelated change.
+        const personasDir = personasDirFromConfig(current);
+        const personaErrors = agentPersonaErrors(current.agents, merged, (personaId) => {
+          const loaded = loadMindStonePersona(personasDir, personaId);
+          if (loaded.ok) return undefined;
+          // The id is checked before it is joined to a path: a stat is never made outside the personas folder.
+          return /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(personaId) && existsSync(join(personasDir, personaId, "PERSONA.md"))
+            ? "it doesn't load (the Personas page shows why)"
+            : "there is no persona with that id";
+        });
+        if (personaErrors.length > 0) {
+          refuse(422, { error: personaErrors[0]!.error, errors: personaErrors }, { section, reason: "invalid", paths: personaErrors.map((entry) => entry.path) });
           return;
         }
       }

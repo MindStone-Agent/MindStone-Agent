@@ -26,6 +26,35 @@ export type MindStoneAgentConfig = {
    * Checked by readAgentDescription.
    */
   description?: string;
+  /**
+   * The agent's own persona (#534): the id of a persona folder. It answers this agent's turns
+   * unless the request names a persona or a workflow step routes to one, and it comes before
+   * `personas.routes` and `personas.active`, which apply only to agents with no persona of their
+   * own. Unset, null or blank: none. A persona that doesn't load fails the turn closed (no skills,
+   * no knowledge bases), as a route rule's does.
+   */
+  persona?: string | null;
+  /** This agent's delegation switches (#534), on top of `routing.delegation`. */
+  delegation?: MindStoneAgentDelegationConfig;
+};
+
+/**
+ * Per-agent delegation switches (#534). `askable` and `mayAsk` only narrow what
+ * `routing.delegation` allows. `askSelf` is the one setting that can offer something the
+ * install-wide list doesn't: the agent itself, since a child is the same agent with its parent's
+ * audience and gets nothing new.
+ */
+export type MindStoneAgentDelegationConfig = {
+  /** Other agents may name this one in their `delegate` tool. On unless false. */
+  askable?: boolean;
+  /** The other agents this one may name: "all" (the default) or a list of agent ids. */
+  mayAsk?: "all" | string[];
+  /**
+   * The agent may delegate to itself (a fresh context). Unset: only when `routing.delegation.agents`
+   * names it, as before. True: offered without that listing, wherever delegation is on for the turn.
+   * False: never.
+   */
+  askSelf?: boolean;
 };
 
 export type MindStoneFileMemoryConfig = {
@@ -228,9 +257,11 @@ export type MindStoneRoutingConfig = {
   /**
    * Delegation (#177): on the `pi-session` route, a `delegate` tool lets the agent hand a task to
    * another configured agent (or to itself, with a fresh context). The child runs one turn of that
-   * agent, with that agent's persona and model, and the same audience, tools and scope as the turn
-   * that asked; its reply comes back to the asking agent as outside content. A child can't delegate.
-   * Off with `routing.pi.noExtensions`.
+   * agent on that agent's model. Its persona is that agent's own (`agents.<id>.persona`), with that
+   * persona's skills; an agent with no persona of its own answers with the asking turn's persona.
+   * Either way its skills, knowledge bases, tools, memory and audience are never more than the
+   * asking turn had. Its reply comes back to the asking agent as outside content. A child can't
+   * delegate. Off with `routing.pi.noExtensions`. Per-agent switches: `agents.<id>.delegation`.
    */
   delegation?: {
     /** Off when false. On by default for the owner's turns. */
@@ -406,11 +437,11 @@ export type MindStonePersonaRouteRuleConfig = {
 };
 
 export type MindStonePersonasConfigSection = {
-  /** Statically activated persona id (route rules take precedence). */
+  /** Statically activated persona id (route rules and an agent's own persona take precedence). */
   active?: string;
   /** Override the personas directory (defaults to <dataDir>/personas). */
   dir?: string;
-  /** First matching rule wins; falls back to `active`. */
+  /** First matching rule wins; falls back to `active`. Not for an agent with its own persona (`agents.<id>.persona`). */
   routes?: MindStonePersonaRouteRuleConfig[];
 };
 

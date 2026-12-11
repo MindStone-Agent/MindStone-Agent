@@ -178,6 +178,8 @@ export function discoverMindStoneWorkflows(workflowsDir: string): MindStoneWorkf
 }
 
 export type WorkflowTurnInput = {
+  /** The agent the turn runs as: with no workflow configured, its own persona's workflows are the candidates (#534). */
+  agentId?: string;
   sessionKey?: string;
   sourceChannel?: string;
   sourceSubstrate?: string;
@@ -220,6 +222,7 @@ export function resolveMindStoneWorkflowCandidates(params: {
     ? { personaId: params.personaId }
     : resolveMindStonePersona({
         config: params.config,
+        agentId: params.turn.agentId,
         sessionKey: params.turn.sessionKey,
         sourceChannel: params.turn.sourceChannel,
         sourceSubstrate: params.turn.sourceSubstrate,

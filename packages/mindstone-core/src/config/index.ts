@@ -1,3 +1,4 @@
 export * from "./types.js";
 export * from "./load.js";
 export * from "./agent-description.js";
+export * from "./agent-entry.js";
