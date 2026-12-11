@@ -6,6 +6,8 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+- **The turn after an oversized message keeps the conversation's summary** (#517). On the pi-session route, when a message bigger than Pi's `keepRecentTokens` (20,000 by default) pushed a request over the model's limit, Pi summarized the conversation and retried, and that turn was answered. The next turn then lost the summary and everything before it: the resume cap dropped the refused reply, the compaction kept its entries from that reply, and the cap dropped the compaction with it. The compaction now stays, kept from the next entry that survives. `npm run smoke:pi-session-runner`.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.
