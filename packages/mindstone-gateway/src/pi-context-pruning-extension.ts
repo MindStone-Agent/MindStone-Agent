@@ -264,14 +264,20 @@ export function createMindStoneEarlierImagesExtension(): MindStonePiExtensionFac
 }
 
 /**
- * routing.pi.compaction.enabled: false (#507): Pi's threshold compaction is cancelled. Its overflow recovery
- * (a request the model refused as too long is summarized and retried) and a manual compact still run, so a
- * conversation with no sliding window doesn't end in a hard context error.
+ * Pi's threshold compaction is cancelled:
+ * - in sliding_window mode (#509), so the sliding window decides what is left out. Pi's threshold counts the
+ *   system prompt and tools against a fixed reserve, so on most models it fired before the window's ceiling
+ *   and the default mode summarized instead of dropping;
+ * - with routing.pi.compaction.enabled: false (#507).
+ * Pi's overflow recovery (a request the model refused as too long is summarized and retried) and a manual
+ * compact (the gateway's own) still run, so a request the window can't bring under the limit doesn't end in
+ * a hard context error.
  */
 export function createMindStoneThresholdCompactionOffExtension(
   compaction?: MindStonePiCompactionConfig,
+  contextManagement?: ContextManagementPolicy,
 ): MindStonePiExtensionFactory | undefined {
-  if (compaction?.enabled !== false) return undefined;
+  if (compaction?.enabled !== false && resolveContextManagementPolicy(contextManagement).mode !== "sliding_window") return undefined;
   return (api: MindStonePiExtensionApi): void => {
     api.on("session_before_compact", (event) => (event.reason === "threshold" ? { cancel: true } : undefined));
   };
@@ -321,7 +327,7 @@ export function buildMindStonePiExtensionFactories(
     createMindStoneEarlierImagesExtension(),
     createMindStoneContextPruningExtension(options.contextManagement),
     // Before the safeguard: a cancelled compaction needs no fallback summary.
-    createMindStoneThresholdCompactionOffExtension(options.compaction),
+    createMindStoneThresholdCompactionOffExtension(options.compaction, options.contextManagement),
     createMindStoneCompactionSafeguardExtension(options.compaction),
   ].filter((factory): factory is MindStonePiExtensionFactory => Boolean(factory));
 }

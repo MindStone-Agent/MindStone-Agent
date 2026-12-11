@@ -216,9 +216,10 @@ if (baseFactories.length !== 1) throw new Error('auto-compact policy should crea
 const contextPruningFactories = buildMindStonePiExtensionFactories({
   contextManagement: { mode: 'sliding_window', ceilingPercent: 2, floorPercent: 1, minRecentMessages: 1 },
 });
-if (contextPruningFactories.length !== 2) throw new Error('sliding-window context policy did not add its pruning factory after the earlier-images one');
+// Sliding window: the pruning factory, then the threshold-off one (#509: Pi's threshold compaction doesn't pre-empt the window).
+if (contextPruningFactories.length !== 3) throw new Error('sliding-window context policy did not add its pruning and threshold-off factories after the earlier-images one');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'auto_compact' }, compaction: { safeguardFallback: true } }).length !== 2) throw new Error('compaction safeguard fallback did not create Pi extension factory');
-if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 3) throw new Error('context pruning plus compaction safeguard should create two Pi extension factories besides the earlier-images one');
+if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true } }).length !== 4) throw new Error('sliding window: context pruning, the threshold-off extension (#509) and the compaction safeguard should create three Pi extension factories besides the earlier-images one');
 if (buildMindStonePiExtensionFactories({ contextManagement: { mode: 'sliding_window' }, compaction: { safeguardFallback: true }, noExtensions: true }).length !== 0) throw new Error('noExtensions should suppress MindStone inline factories');
 // Run a factory list's context handlers in order, as Pi's emitContext does (vendor/pi coding-agent
 // core/extensions/runner.ts): on a copy of the messages, each handler sees what the one before it left,

@@ -171,7 +171,8 @@ export type MindStoneRoutingMode = "placeholder" | "mock" | "pi" | "pi-session";
 
 export type MindStonePiCompactionConfig = {
   /**
-   * false turns off Pi's threshold compaction (a summary as the conversation nears the limit). Pi's overflow
+   * false turns off Pi's threshold compaction (a summary as the conversation nears the limit); in
+   * contextManagement sliding_window mode it is off whatever this says, and the window decides. Pi's overflow
    * recovery still runs: a request the model refuses as too long is summarized and retried. Needs MindStone's
    * extensions (not with routing.pi.noExtensions). true turns Pi's compaction back on if Pi's own settings
    * file turned it off.
