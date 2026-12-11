@@ -5,10 +5,9 @@
 # image and answers 500 (measured 2026-10-28). Today's deepseek-v4.1-flash:cloud answers 500 to
 # `<｜deepseek_image｜>` with no image at all (measured 2026-12-11, #549). The text stays in the
 # session, so every later turn fails too. Every request is now sent with those tokens' angle
-# brackets made full-width; the session keeps the original, an edit elsewhere in a file leaves
-# its tokens byte for byte, and other control tokens, tool definitions and signed blocks are
-# never rewritten. (An edit that copies a token's line from the full-width view saves it
-# full-width: a known residual, see model-control-tokens.ts.)
+# brackets made full-width; the session keeps the original, other control tokens, tool
+# definitions and signed blocks are never rewritten, and an edit or write the agent makes from the
+# full-width view gets the raw tokens back before it runs, so files keep their tokens.
 #
 # The stub providers below behave like the cloud does now: 500 for a raw `<｜deepseek_image｜>`
 # anywhere in a request, and for an image plus any raw media token; 200 otherwise. They run real
@@ -164,7 +163,7 @@ TS
 echo "-- requests with no image (#549): the hook, the session guard's compaction path and the Pi adapter"
 npx tsx <<'TS' || section_failed "requests with no image (#549)"
 import assert from "node:assert/strict";
-import { neutralizeProviderPayload as hook, payloadCarriesImage } from "./packages/mindstone-core/src/index.ts";
+import { neutralizeModelControlTokens, neutralizeProviderPayload as hook, payloadCarriesImage, restoreFileToolArguments, restoreModelControlTokens } from "./packages/mindstone-core/src/index.ts";
 import { guardPiSessionProviderPayloads } from "./packages/mindstone-gateway/src/pi-session-executor.ts";
 import mindstoneAgentPiAdapter from "./packages/mindstone-pi-adapter/src/index.ts";
 
@@ -213,11 +212,48 @@ streaming.agent.streamFunction({}, {});
 assert.equal(typeof seen[2]?.onPayload, "function", "a call with no options at all is given one too");
 console.log("session guard, compaction path: ok");
 
-const handlers = new Map<string, (event: { payload: unknown }, ctx: unknown) => unknown>();
+// The way back: restoreModelControlTokens undoes the rewrite for the same names, and only those.
+const mixed = "a <｜deepseek_image｜> b <|image|> c <|IMAGE_PAD|> d <|im_end|> e";
+assert.equal(restoreModelControlTokens(neutralizeModelControlTokens(mixed)), mixed, "restore undoes neutralize");
+assert.equal(restoreModelControlTokens("＜｜deepseek_image｜＞ ＜|vision_start|＞ ＜|im_end|＞ ＜｜tool▁calls▁begin｜＞ ＜b＞"), "<｜deepseek_image｜> <|vision_start|> ＜|im_end|＞ ＜｜tool▁calls▁begin｜＞ ＜b＞", "only media-placeholder names are restored");
+assert.equal(restoreModelControlTokens("plain text"), "plain text");
+// restoreFileToolArguments: edit's and write's file content, in place; nothing else.
+const editArgs = { path: "a/＜|image|＞.txt", edits: [{ oldText: "x ＜｜deepseek_image｜＞", newText: "y ＜|image|＞" }], oldText: "＜|img|＞", newText: "＜|video|＞" };
+restoreFileToolArguments("edit", editArgs);
+assert.equal(JSON.stringify(editArgs), JSON.stringify({ path: "a/＜|image|＞.txt", edits: [{ oldText: "x <｜deepseek_image｜>", newText: "y <|image|>" }], oldText: "<|img|>", newText: "<|video|>" }), "edit: edits[] and the single form restored, the path left alone");
+const writeArgs = { path: "w.py", content: "T = '＜｜deepseek_image｜＞'" };
+restoreFileToolArguments("write", writeArgs);
+assert.equal(writeArgs.content, "T = '<｜deepseek_image｜>'", "write: content restored");
+const otherArgs = { command: "echo '＜|image|＞'", content: "＜|image|＞" };
+restoreFileToolArguments("bash", otherArgs);
+assert.equal(otherArgs.content, "＜|image|＞", "another tool's arguments are left alone");
+restoreFileToolArguments("edit", null);
+restoreFileToolArguments("write", "not an object");
+// The session guard restores before the session's own tool hook (extensions' tool_call) runs.
+let hookSaw: unknown;
+const tooling = { agent: { beforeToolCall: async (context: { args: { content: string } }) => { hookSaw = context.args.content; return { block: false }; } } } as never as { agent: { beforeToolCall: (context: unknown, signal?: AbortSignal) => Promise<unknown> } };
+guardPiSessionProviderPayloads(tooling as never);
+const toolContext = { toolCall: { name: "write" }, args: { path: "w", content: "＜|image|＞" } };
+assert.deepEqual(await tooling.agent.beforeToolCall(toolContext), { block: false }, "the prior hook's answer is returned");
+assert.equal(toolContext.args.content, "<|image|>", "the arguments the tool runs with are restored");
+assert.equal(hookSaw, "<|image|>", "the prior hook sees them restored");
+const bare = { agent: {} } as { agent: { beforeToolCall?: (context: unknown) => Promise<unknown> } };
+guardPiSessionProviderPayloads(bare as never);
+const bareContext = { toolCall: { name: "edit" }, args: { path: "e", edits: [{ oldText: "＜|image|＞", newText: "＜|image|＞ x" }] } };
+assert.equal(await bare.agent.beforeToolCall!(bareContext), undefined, "with no prior hook, nothing blocks");
+assert.equal(bareContext.args.edits[0].oldText, "<|image|>");
+console.log("the way back, helpers and session guard: ok");
+
+const handlers = new Map<string, (event: never, ctx: unknown) => unknown>();
 mindstoneAgentPiAdapter({ on: (event: string, handler: never) => { handlers.set(event, handler); }, registerTool: () => undefined, registerCommand: () => undefined } as never);
-const adapterHook = handlers.get("before_provider_request");
+const adapterHook = handlers.get("before_provider_request") as ((event: { payload: unknown }, ctx: unknown) => unknown) | undefined;
 assert.ok(adapterHook, "the adapter registers before_provider_request");
 assert.equal(JSON.stringify(await adapterHook({ payload: textOnly }, {})), JSON.stringify(textOut), "the adapter rewrites a request with no image");
+const adapterToolCall = handlers.get("tool_call") as ((event: { type: string; toolName: string; toolCallId: string; input: Record<string, unknown> }, ctx: unknown) => unknown) | undefined;
+assert.ok(adapterToolCall, "the adapter registers tool_call");
+const adapterEvent = { type: "tool_call", toolName: "edit", toolCallId: "c", input: { path: "f", edits: [{ oldText: "＜｜deepseek_image｜＞", newText: "＜｜deepseek_image｜＞ # checked" }] } as Record<string, unknown> };
+assert.equal(await adapterToolCall(adapterEvent, {}), undefined, "the adapter's tool_call handler never blocks");
+assert.equal(JSON.stringify(adapterEvent.input), JSON.stringify({ path: "f", edits: [{ oldText: "<｜deepseek_image｜>", newText: "<｜deepseek_image｜> # checked" }] }), "the adapter restores an edit's file content in place");
 console.log("pi adapter, requests with no image: ok");
 TS
 
@@ -474,6 +510,153 @@ assert.ok(editCall && JSON.parse(editCall.function.arguments).edits[0].newText =
 assert.ok(readFileSync(FILE).equals(Buffer.from(expectedSecond, "utf8")), "and the file is still as the agent wrote it");
 console.log("the agent writes the token: ok (on disk as written, sent full-width afterwards)");
 stub.close();
+NODE
+
+# The way back (#549): the model sees a file's media tokens full-width, so it can copy that form into
+# an edit or a write. Each case below runs a real gateway turn whose scripted model does exactly
+# that; the file must come out with the raw tokens it had. The cases run against the gateway's
+# built-in tools and against the sandbox's tools; each case's result is reported, then the section
+# fails if any case did.
+cat >"${TEMP_ROOT}/restore-cases.mjs" <<'CASES'
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const { PiSessionExecutor } = await import(new URL("packages/mindstone-gateway/dist/index.js", `file://${process.cwd()}/`).href);
+const { startStub, RAW_DEEPSEEK } = await import(new URL(`file://${process.env.TEMP_ROOT}/stub-provider.mjs`).href);
+
+export const ORIGINAL = [
+  "# Chat template notes",
+  `DEEPSEEK = "{{ '${RAW_DEEPSEEK}' }}"`,
+  'GEMMA = "<|image|>"',
+  'END = "<|im_end|>"',
+  "beta = 2",
+  "",
+].join("\n");
+const textOf = (m) => typeof m.content === "string" ? m.content : (m.content ?? []).map((p) => p.text ?? "").join("");
+// The line of the file the model saw in the read tool's result, as it saw it.
+const seenLine = (body, prefix) => (body.messages.filter((m) => m.role === "tool").map(textOf).at(-1) ?? "").split("\n").find((line) => line.startsWith(prefix)) ?? "";
+
+// env: { name, dir, read(path) -> string | undefined, reset(path, text), executorOptions, metadata() }
+export async function runRestoreCases(env) {
+  const FILE = `${env.dir}/template_notes.py`;
+  const NEW_FILE = `${env.dir}/written.py`;
+  const seen = {};
+  const cases = {
+    // The agent edits the token's own line, copying it from what it saw, and appends a comment.
+    "token-line": {
+      edit: (body) => { const line = seenLine(body, "DEEPSEEK"); seen["token-line"] = line; return { tool: "edit", args: { path: FILE, edits: [{ oldText: line, newText: `${line}  # checked` }] } }; },
+      file: FILE,
+      expected: ORIGINAL.replace(`DEEPSEEK = "{{ '${RAW_DEEPSEEK}' }}"`, `DEEPSEEK = "{{ '${RAW_DEEPSEEK}' }}"  # checked`),
+    },
+    // The agent edits END, with the <|image|> line above it, as it saw it, for context.
+    "context-line": {
+      edit: (body) => { const line = seenLine(body, "GEMMA"); seen["context-line"] = line; return { tool: "edit", args: { path: FILE, edits: [{ oldText: `${line}\nEND = "<|im_end|>"`, newText: `${line}\nEND = "<|im_end|>"  # checked` }] } }; },
+      file: FILE,
+      expected: ORIGINAL.replace('END = "<|im_end|>"', 'END = "<|im_end|>"  # checked'),
+    },
+    // The agent writes a new file from what it saw.
+    "write-new": {
+      edit: (body) => { const a = seenLine(body, "DEEPSEEK"), b = seenLine(body, "GEMMA"); seen["write-new"] = `${a}\n${b}`; return { tool: "write", args: { path: NEW_FILE, content: `${a}\n${b}\n` } }; },
+      file: NEW_FILE,
+      expected: `DEEPSEEK = "{{ '${RAW_DEEPSEEK}' }}"\nGEMMA = "<|image|>"\n`,
+    },
+  };
+  const reply = (body) => {
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const asked = messages.filter((m) => m.role === "user").map(textOf).at(-1) ?? "";
+    const lastUser = messages.map((m) => m.role).lastIndexOf("user");
+    const toolResults = messages.slice(lastUser + 1).filter((m) => m.role === "tool").length;
+    const step = cases[asked];
+    if (!step) return { text: "stub-ok" };
+    if (toolResults === 0) return { tool: "read", args: { path: FILE } };
+    if (toolResults === 1) return step.edit(body);
+    return { text: `done: ${asked}` };
+  };
+  const stub = await startStub(reply);
+  const root = join(process.env.TEMP_ROOT, `restore-${env.name}`);
+  const agentDir = join(root, "pi-agent"), sessionDir = join(root, "pi-sessions"), cwd = join(root, "work");
+  for (const dir of [agentDir, sessionDir, cwd]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { stub: { baseUrl: `http://127.0.0.1:${stub.port}/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "flash", name: "flash", input: ["text"], contextWindow: 128000, maxTokens: 1024 }] } } }));
+  const executor = new PiSessionExecutor({ projectRoot: process.cwd(), agentDir, sessionDir, cwd, defaultProvider: "stub", defaultModel: "flash", noExtensions: true, noSkills: true, builtinTools: ["read", "edit", "write"], ...env.executorOptions });
+  const failures = [];
+  for (const [name, step] of Object.entries(cases)) {
+    env.reset(FILE, ORIGINAL);
+    const before = stub.calls.length;
+    let text;
+    try {
+      text = (await executor.completeChat({ agentId: "default", sessionKey: `agent:default:restore-${name}`, model: { id: "stub/flash", provider: "stub", name: "flash" }, messages: [{ role: "user", text: name }], transcriptEntries: [], ...(env.metadata ? { metadata: env.metadata() } : {}) })).text;
+    } catch (error) {
+      text = `turn failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    const statuses = stub.calls.slice(before).map((call) => call.status);
+    const got = env.read(step.file);
+    const problems = [];
+    if (text !== `done: ${name}`) problems.push(`the turn ended with ${JSON.stringify(text)} (statuses ${statuses.join(",")})`);
+    if (!/[＜＞]/.test(seen[name] ?? "")) problems.push(`the model didn't see the full-width form (${JSON.stringify(seen[name])}), so the case proves nothing`);
+    if (got !== step.expected) problems.push(`the file is ${JSON.stringify(got)}, expected ${JSON.stringify(step.expected)}`);
+    if (problems.length === 0) console.log(`${env.name}, ${name}: ok (the file has exactly the raw tokens)`);
+    else { console.log(`${env.name}, ${name}: FAILED: ${problems.join("; ")}`); failures.push(name); }
+  }
+  stub.close();
+  return failures;
+}
+CASES
+
+echo "-- the way back (#549): an edit or write that copies the full-width view, the gateway's built-in tools"
+node --input-type=module <<'NODE' || section_failed "the way back, built-in tools (#549)"
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+const { runRestoreCases } = await import(new URL(`file://${process.env.TEMP_ROOT}/restore-cases.mjs`).href);
+const dir = join(process.env.TEMP_ROOT, "restore-builtin", "work");
+mkdirSync(dir, { recursive: true });
+const failures = await runRestoreCases({
+  name: "built-in tools",
+  dir,
+  read: (path) => existsSync(path) ? readFileSync(path, "utf8") : undefined,
+  reset: (path, text) => writeFileSync(path, text),
+  executorOptions: {},
+});
+if (failures.length > 0) { console.error(`FAIL: ${failures.join(", ")}`); process.exit(1); }
+NODE
+
+echo "-- the way back (#549): the sandbox's tools (its real tool code against an in-memory sandbox API; the container isn't run)"
+node --input-type=module <<'NODE' || section_failed "the way back, sandbox tools (#549)"
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createSandboxToolDefinitions, sandboxWorkdirForSession } from "./packages/mindstone-gateway/dist/index.js";
+import * as factories from "./vendor/pi/packages/coding-agent/dist/core/tools/index.js";
+const { runRestoreCases } = await import(new URL(`file://${process.env.TEMP_ROOT}/restore-cases.mjs`).href);
+
+// The sandbox exec server's file API (/v1/read, /v1/access, /v1/write, /v1/mkdir, /v1/mime), in memory.
+const files = new Map();
+const posts = [];
+const fetchImpl = async (url, init) => {
+  const path = new URL(url).pathname;
+  const body = JSON.parse(init.body);
+  posts.push(path);
+  const json = (status, value) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+  if (path === "/v1/read") return files.has(body.path) ? new Response(Buffer.from(files.get(body.path), "utf8"), { status: 200 }) : json(404, { error: "not found" });
+  if (path === "/v1/access") return files.has(body.path) ? json(200, {}) : json(404, { error: "not found" });
+  if (path === "/v1/write") { files.set(body.path, body.content); return json(200, {}); }
+  if (path === "/v1/mkdir") return json(200, {});
+  if (path === "/v1/mime") return json(200, { mime: null });
+  return json(404, { error: `no ${path}` });
+};
+const tokenFile = join(process.env.TEMP_ROOT, "sandbox.token");
+writeFileSync(tokenFile, "t".repeat(40));
+const sandboxKey = "agent:default:restore-sandbox";
+// The sandbox's read, edit and write, given to the turn in place of the built-ins of the same names.
+const tools = () => createSandboxToolDefinitions({ factories, sandbox: { url: "http://sandbox:8080", tokenFile, tools: ["read", "edit", "write"] }, sessionKey: sandboxKey, fetchImpl });
+if (tools().map((tool) => tool.name).join(",") !== "read,edit,write") { console.error("FAIL: the sandbox didn't make read, edit and write"); process.exit(1); }
+const failures = await runRestoreCases({
+  name: "sandbox tools",
+  dir: sandboxWorkdirForSession(sandboxKey),
+  read: (path) => files.get(path),
+  reset: (path, text) => files.set(path, text),
+  executorOptions: {},
+  metadata: () => ({ mindstoneDelegateTools: tools }),
+});
+if (!posts.includes("/v1/write") || !posts.includes("/v1/read")) { console.error(`FAIL: the turns didn't go through the sandbox's file API (${posts.join(",")})`); process.exit(1); }
+if (failures.length > 0) { console.error(`FAIL: ${failures.join(", ")}`); process.exit(1); }
 NODE
 
 echo "-- compaction (#549): Pi's summary request of a session that holds the token"

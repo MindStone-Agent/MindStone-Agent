@@ -27,14 +27,17 @@
  * tokenizer's special token. Other control tokens (`<|im_end|>`, `<｜tool▁calls▁begin｜>`) are left
  * alone: they don't break requests, and agents copy them into files.
  *
- * What this means for files: the model sees a file's media tokens full-width. An edit elsewhere in
- * the file leaves them byte for byte as they were, and a token the model writes itself is written as
- * it wrote it (scripts/smoke-model-control-tokens.sh shows both through the gateway's edit tool). But
- * an edit whose old text copies the token's line, or lines around it as context, from that view
- * still matches, through Pi's fuzzy match (NFKC folds `＜` to `<` and `｜` to `|`), and its new text
- * is written as given, so those lines are saved in the full-width form (measured 2026-12-11). Tool-
- * call arguments are rewritten too: leaving them raw doesn't change what reaches the file, since the
- * edit is applied from the model's own arguments, and would keep sending a token the agent wrote.
+ * What this means for files: the model sees a file's media tokens full-width, and can copy that
+ * form into an edit or a write. Before Pi's `edit` or `write` tool runs, its file-content arguments
+ * get the raw form back ({@link restoreFileToolArguments}; the gateway's session guard and the Pi
+ * adapter's tool_call hook), so an edit of the token's own line, an edit that uses it as context and
+ * a write from that view all save the raw token. Without that, Pi's fuzzy edit match (NFKC folds `＜`
+ * to `<` and `｜` to `|`) matched the copied text and wrote it full-width (measured 2026-12-11).
+ * The trade-off: a full-width media token in an edit or write argument is always taken as this
+ * rewrite's artifact, so a file that truly holds the full-width form (text about this rewrite, such
+ * as this comment) is written with the raw form when the agent edits those lines or writes it.
+ * Tool-call arguments in requests are rewritten too, since leaving them raw would keep sending a
+ * token the agent wrote; the tool runs with the restored arguments.
  *
  * Deliberately not rewritten:
  * - Gemma 4's one-sided tokens (`<|image>`, `<image|>`, `<|turn>`): measured with a photo attached
@@ -51,9 +54,57 @@ const MEDIA = "[^｜|<>\\s]{0,40}(?:image|img|vision|video|audio)[^｜|<>\\s]{0,
 const FULLWIDTH_BAR_TOKEN = new RegExp(`<｜(${MEDIA})｜>`, "gi");
 const ASCII_BAR_TOKEN = new RegExp(`<\\|(${MEDIA})\\|>`, "gi");
 
+// The neutralized forms, for the way back (restoreModelControlTokens): the same names, full-width brackets.
+const FULLWIDTH_BAR_NEUTRALIZED = new RegExp(`＜｜(${MEDIA})｜＞`, "gi");
+const ASCII_BAR_NEUTRALIZED = new RegExp(`＜\\|(${MEDIA})\\|＞`, "gi");
+
 export function neutralizeModelControlTokens(text: string): string {
   if (!text.includes("<")) return text;
   return text.replace(FULLWIDTH_BAR_TOKEN, "＜｜$1｜＞").replace(ASCII_BAR_TOKEN, "＜|$1|＞");
+}
+
+/**
+ * The inverse of {@link neutralizeModelControlTokens}: `＜｜…image…｜＞` becomes `<｜…image…｜>` and
+ * `＜|…image…|＞` becomes `<|…image…|>`, for the same media-placeholder names. Text that genuinely
+ * holds the full-width form (text about this rewrite) is turned into the raw form too.
+ */
+export function restoreModelControlTokens(text: string): string {
+  if (!text.includes("＜")) return text;
+  return text.replace(FULLWIDTH_BAR_NEUTRALIZED, "<｜$1｜>").replace(ASCII_BAR_NEUTRALIZED, "<|$1|>");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function restoreStringField(owner: Record<string, unknown>, key: string): void {
+  const value = owner[key];
+  if (typeof value === "string") owner[key] = restoreModelControlTokens(value);
+}
+
+/**
+ * Before Pi's `edit` or `write` tool runs, turn full-width media-placeholder tokens in its file-content
+ * arguments back into the raw form, in place: write's `content`, edit's `edits[].oldText` and
+ * `newText` (and the single `oldText` / `newText` form). The model sees a file's media tokens
+ * full-width only because every request is neutralized, so a full-width media token in these
+ * arguments is that rewrite's artifact, and the file is written with the raw form. Paths and other
+ * tools' arguments are not touched.
+ */
+export function restoreFileToolArguments(toolName: unknown, args: unknown): void {
+  if ((toolName !== "edit" && toolName !== "write") || !isRecord(args)) return;
+  if (toolName === "write") {
+    restoreStringField(args, "content");
+    return;
+  }
+  restoreStringField(args, "oldText");
+  restoreStringField(args, "newText");
+  if (Array.isArray(args.edits)) {
+    for (const edit of args.edits) {
+      if (!isRecord(edit)) continue;
+      restoreStringField(edit, "oldText");
+      restoreStringField(edit, "newText");
+    }
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

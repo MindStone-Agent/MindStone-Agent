@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload } from "@mindstone-agent/core";
+import { PI_ENABLEABLE_BUILTIN_TOOL_NAMES, ReplyStreamFilter, assistantPartText, enabledPiBuiltinTools, neutralizeProviderPayload, restoreFileToolArguments } from "@mindstone-agent/core";
 import { CLASSIFICATION_MODEL_CHECK_METADATA_KEY, CLASSIFICATION_REFUSAL_MARKER, checkClassifiedPayload, type ClassificationModelCheck } from "@mindstone-agent/core";
 import { guardModelRuntime } from "./classification-runtime.js";
 import { installProviderKeySourcePolicy, providerKeySourceRefusal, refusedKeySourceProviders } from "./provider-key-sources.js";
@@ -322,12 +322,14 @@ type PiSessionEventCapture = {
 };
 
 /**
- * The part of Pi's Agent this file touches: its provider-payload hook, read on every run, and its
- * stream function, which Pi's compaction and summaries call directly.
+ * The part of Pi's Agent this file touches: its provider-payload hook, read on every run, its
+ * stream function, which Pi's compaction and summaries call directly, and its hook before each tool
+ * call, whose validated arguments are the ones the tool runs with.
  */
 type PiAgentLike = {
   onPayload?: (payload: unknown, model: unknown) => unknown;
   streamFunction?: (model: unknown, context: unknown, options?: Record<string, unknown>) => unknown;
+  beforeToolCall?: (context: { toolCall?: { name?: unknown }; args?: unknown }, signal?: AbortSignal) => Promise<unknown>;
 };
 
 type PiAgentSession = {
@@ -362,6 +364,10 @@ async function importFromProject<T>(projectRoot: string, path: string): Promise<
  * function is wrapped to give such a call the neutralizer only: it doesn't run extensions' hooks or
  * the classification backstop, which Pi never ran for it (the classified runtime still checks the
  * model). A call that brings its own onPayload (a turn) is passed on as it is.
+ *
+ * The model sees media tokens full-width because of this rewrite, so it can copy that form into an
+ * edit or write. Before each tool call runs, its file-content arguments get the raw form back
+ * (restoreFileToolArguments in core), so a file is written with the tokens it had.
  */
 function piModelId(model: unknown): string {
   const record = model as { provider?: unknown; id?: unknown } | undefined;
@@ -387,6 +393,13 @@ export function guardPiSessionProviderPayloads(session: { agent?: PiAgentLike })
       ? options
       : { ...options, onPayload: (payload: unknown) => neutralizeProviderPayload(payload) });
   }
+  // The way back: an edit or write tool call's file content gets raw media tokens before the tool
+  // runs, the built-ins and the sandbox's alike, and before extensions' tool_call handlers see it.
+  const priorBeforeToolCall = agent.beforeToolCall;
+  agent.beforeToolCall = async (context, signal) => {
+    restoreFileToolArguments(context?.toolCall?.name, context?.args);
+    return priorBeforeToolCall ? priorBeforeToolCall.call(agent, context, signal) : undefined;
+  };
 }
 
 async function loadPiSessionModules(projectRoot: string): Promise<PiSessionModules> {
