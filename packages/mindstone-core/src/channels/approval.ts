@@ -1297,12 +1297,16 @@ export type ExtractedActionProposals = {
   calendarProposalError?: string;
   /**
    * The first refused block of each kind that has an error above (#448): its index in `splitProposalBlocks`'s
-   * blocks and its body, so a same-turn repair can replace exactly it. `personaBlock` is the block that set
-   * `persona`, for a persona refused later (its listed ids).
+   * blocks, its body, and whether a same-turn repair may correct it. A block refused on purpose (a persona field
+   * it doesn't have, a network address or wildcard, a calendar operation other than create or update, a name
+   * with characters the card can't show as written) is not repairable: a repair could only change what the
+   * agent meant, not how it wrote it.
    */
-  refusedBlocks?: Array<{ kind: RepairableProposalKind; index: number; body: string }>;
-  personaBlock?: { index: number; body: string };
+  refusedBlocks?: RefusedProposalBlock[];
 };
+
+/** A refused block, as `refusedBlocks` reports it (#448). */
+export type RefusedProposalBlock = { kind: RepairableProposalKind; index: number; body: string; repairable: boolean };
 
 /** The proposal kinds a same-turn repair can correct (#448): every kind applyActionProposalDiscipline records. */
 export type RepairableProposalKind = "persona" | "skill" | "network" | "memory" | "calendar";
@@ -1311,17 +1315,19 @@ export type RepairableProposalKind = "persona" | "skill" | "network" | "memory" 
  * A network proposal's fields (#220), or why they don't hold up. The domain is normalised the way
  * the egress proxy compares names: an address, a single name or a wildcard is never proposed.
  */
-function parseEgressProposal(parsed: unknown): SandboxEgressPayload | string {
+function parseEgressProposal(parsed: unknown): SandboxEgressPayload | { error: string; repairable: boolean } {
   const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
   const raw = typeof record.domain === "string" ? record.domain : "";
-  if (raw.trim().startsWith("*")) return "only an exact domain name can be proposed, not a wildcard";
+  // The domain is what the owner approves: a wildcard, an address, a missing or a refused name is never repaired
+  // into some other name (#448).
+  if (raw.trim().startsWith("*")) return { error: "only an exact domain name can be proposed, not a wildcard", repairable: false };
   const domain = normalEgressHost(raw);
-  if (!domain) return "its domain isn't a domain name (an address, a single name or a name with other characters can't be proposed)";
+  if (!domain) return { error: "its domain isn't a domain name (an address, a single name or a name with other characters can't be proposed)", repairable: false };
   const local = egressProposalRefusal(domain);
-  if (local) return local;
+  if (local) return { error: local, repairable: false };
   const reason = typeof record.reason === "string" ? record.reason.trim() : "";
   if (!reason || reason.length > SANDBOX_EGRESS_PROPOSAL_LIMITS.reason || /[\r\n]/.test(reason) || PROPOSAL_UNSAFE_NAME.test(reason) || hasUnsafeText(reason)) {
-    return `its reason must be one line of at most ${SANDBOX_EGRESS_PROPOSAL_LIMITS.reason} characters, with no hidden or direction characters`;
+    return { error: `its reason must be one line of at most ${SANDBOX_EGRESS_PROPOSAL_LIMITS.reason} characters, with no hidden or direction characters`, repairable: true };
   }
   return { domain, reason };
 }
@@ -1353,11 +1359,10 @@ export function extractActionProposals(
   let memoryBlocks = 0;
   let memoryProposalError: string | undefined;
   let calendarProposalError: string | undefined;
-  let personaBlock: { index: number; body: string } | undefined;
-  // The first block of each kind that was refused (#448): the one a same-turn repair replaces.
-  const firstRefused = new Map<RepairableProposalKind, { index: number; body: string }>();
-  const refuse = (kind: RepairableProposalKind, index: number, body: string) => {
-    if (!firstRefused.has(kind)) firstRefused.set(kind, { index, body });
+  // The first block of each kind that was refused (#448): the one a same-turn repair replaces, if it may.
+  const firstRefused = new Map<RepairableProposalKind, { index: number; body: string; repairable: boolean }>();
+  const refuse = (kind: RepairableProposalKind, index: number, body: string, repairable = true) => {
+    if (!firstRefused.has(kind)) firstRefused.set(kind, { index, body, repairable });
   };
   const split = splitProposalBlocks(replyText);
   const seenBlocks = options.repeatedBlocksOnce ? new Set<string>() : undefined;
@@ -1385,7 +1390,8 @@ export function extractActionProposals(
             memoryProposalError ??= path && content
               ? "its path has characters a file name can't have"
               : 'it needs a "path" (a short file name) and a "content" (the markdown to keep), both strings';
-            refuse("memory", blockIndex, body);
+            // A path with hidden characters is refused on purpose: a repair would choose some other name.
+            refuse("memory", blockIndex, body, !(path && content));
           }
         }
       } else if (fenceKind === "persona") {
@@ -1401,7 +1407,6 @@ export function extractActionProposals(
           if (base && components?.ok) {
             persona = base;
             personaComponents = components.components;
-            personaBlock = { index: blockIndex, body };
           } else if (components && !components.ok) {
             personaProposalError ??= components.error;
           } else if (extra) {
@@ -1409,14 +1414,15 @@ export function extractActionProposals(
           } else {
             personaProposalError ??= "its id, name, voice, working style or boundaries don't hold up (see their limits)";
           }
-          if (!persona) refuse("persona", blockIndex, body);
+          // A field it doesn't have is refused on purpose (above): never repaired by dropping it.
+          if (!persona) refuse("persona", blockIndex, body, !extra);
         }
       } else if (fenceKind === "network") {
         if (!egress) {
           const read = parseEgressProposal(parsed);
-          if (typeof read === "string") {
-            egressProposalError ??= read;
-            refuse("network", blockIndex, body);
+          if ("error" in read) {
+            egressProposalError ??= read.error;
+            refuse("network", blockIndex, body, read.repairable);
           } else egress = read;
         }
       } else if (fenceKind === "skill") {
@@ -1439,7 +1445,10 @@ export function extractActionProposals(
           calendarProposalError ??= operation && data
             ? "its resource isn't a plain name"
             : 'it needs "operation" ("create" or "update") and "data" (an object with the event\'s fields)';
-          refuse("calendar", blockIndex, body);
+          // Refused on purpose, never repaired: another operation (a delete is never turned into an update) or a
+          // resource name with characters the card can't show as written.
+          const otherOperation = typeof parsed?.operation === "string" && !operation;
+          refuse("calendar", blockIndex, body, !otherOperation && !(operation && data));
         }
       }
     } catch {
@@ -1470,16 +1479,15 @@ export function extractActionProposals(
     ...(egress ? { egressBlocksDropped: egressBlocks - 1 } : egressBlocks ? { egressProposalError } : {}),
     ...(!memory && memoryBlocks && memoryProposalError ? { memoryProposalError } : {}),
     ...(calendarProposalError ? { calendarProposalError } : {}),
-    ...(personaBlock ? { personaBlock } : {}),
     ...refusedBlocksOf(firstRefused, { persona: !persona && personaProposalError, skill: !skill && skillBlocks && skillProposalError, network: !egress && egressBlocks && egressProposalError, memory: !memory && memoryBlocks && memoryProposalError, calendar: calendarProposalError }),
   };
 }
 
 /** The first refused block of each kind whose error is reported (#448). */
 function refusedBlocksOf(
-  first: Map<RepairableProposalKind, { index: number; body: string }>,
+  first: Map<RepairableProposalKind, { index: number; body: string; repairable: boolean }>,
   reported: Record<RepairableProposalKind, unknown>,
-): { refusedBlocks?: Array<{ kind: RepairableProposalKind; index: number; body: string }> } {
+): { refusedBlocks?: RefusedProposalBlock[] } {
   const blocks = [...first.entries()].filter(([kind]) => Boolean(reported[kind])).map(([kind, block]) => ({ kind, ...block }));
   return blocks.length ? { refusedBlocks: blocks } : {};
 }

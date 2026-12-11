@@ -9,19 +9,26 @@
  * persona the install's id catalog. No conversation history, no tool results, no secrets, nothing else from the
  * turn. It is never streamed and never written to the agent's session.
  *
+ * The repair ANSWER is untrusted too (#448 review). It may only correct how a block was written, never what it
+ * proposes: an answer block holding a fence line or a proposal fence name is refused; the rebuilt reply must have
+ * exactly the blocks the reply had, of the same kinds, in the same order, around the same text; and a persona
+ * repair may only take away (`personaRepairRefusal`). A block refused on purpose (approval.ts `refusedBlocks`:
+ * a persona field it doesn't have, a network address or wildcard, another calendar operation) is never sent,
+ * nor a persona whose listed ids aren't on this install: nothing safe can be done there but say so.
+ *
  * This module is the pure part: which blocks can be repaired, what the call says, how its answer is read, and how
  * the reply is rebuilt with the repaired blocks. The gateway makes the call (`proposal_repair` usage, the turn's
  * abort signal, PROPOSAL_REPAIR_TIMEOUT_MS) and decides when a repair may run at all.
  */
 import {
   extractActionProposals,
-  narrowPersonaComponents,
   PERSONA_COMPONENT_LIMITS,
   SKILL_PROPOSAL_LIMITS,
+  type ProposedAction,
   type RepairableProposalKind,
 } from "./approval.js";
-import { splitProposalBlocks } from "./proposal-blocks.js";
-import type { PersonaComponentCatalog } from "../persona/create.js";
+import { ANY_PROPOSAL_NAME, splitProposalBlocks } from "./proposal-blocks.js";
+import { PERSONA_PROPOSAL_TEXT_LIMITS, type PersonaComponentCatalog } from "../persona/create.js";
 
 /** How long the person waits for a repair at the end of the turn, at most (#448 ruling): then today's note. */
 export const PROPOSAL_REPAIR_TIMEOUT_MS = 30_000;
@@ -42,11 +49,11 @@ export type ProposalRepairCandidate = { kind: RepairableProposalKind; index: num
  */
 export const PROPOSAL_SHAPES: Record<RepairableProposalKind, { shape: string; example: string }> = {
   skill: {
-    shape: `One JSON object: "id" (lowercase letters, digits and hyphens, up to 64 characters), "label" (one line), "description" (one line), "goal" (optional text), "whenToUse", "outputs" and "safetyNotes" (each a JSON array of up to ${SKILL_PROPOSAL_LIMITS.list} short strings, or [] when there is nothing), and "instructions" (optional markdown, up to ${SKILL_PROPOSAL_LIMITS.instructions.toLocaleString("en-US")} characters). No other fields.`,
+    shape: `One JSON object: "id" (lowercase letters, digits and hyphens, up to 64 characters), "label" (one line), "description" (one line), "goal" (optional text), "whenToUse", "outputs" and "safetyNotes" (each a JSON array of up to ${SKILL_PROPOSAL_LIMITS.list} short strings, or [] when there is nothing), and "instructions" (optional markdown, up to ${SKILL_PROPOSAL_LIMITS.instructions.toLocaleString("en-US")} characters). Other fields are ignored.`,
     example: '{"id":"weekly-summary","label":"Weekly summary","description":"Summarizes the week\'s notes.","goal":"A short weekly recap.","whenToUse":["The owner asks for a weekly summary."],"outputs":["A bulleted summary."],"safetyNotes":[],"instructions":"List the week\'s main points in five bullets."}',
   },
   persona: {
-    shape: `One JSON object: "id" (lowercase letters, digits and hyphens), "name", and "voice" or "workingStyle" (text); optional "description" (one line) and "boundaries" (a JSON array of up to 12 one-line strings); optional "components": {"skills", "workflows", "knowledgebases"} (each a JSON array of up to ${PERSONA_COMPONENT_LIMITS.listed} ids that exist on this install, or left out: no list means every skill or knowledge base), and "new": {"skills" (up to ${PERSONA_COMPONENT_LIMITS.newSkills} skill objects), "workflows" (up to ${PERSONA_COMPONENT_LIMITS.newWorkflows}), "privateKnowledgebases" (up to ${PERSONA_COMPONENT_LIMITS.newKnowledgebases})}. No other fields.`,
+    shape: `One JSON object: "id" (lowercase letters, digits and hyphens), "name", and "voice" or "workingStyle" (text); optional "description" (one line) and "boundaries" (a JSON array of up to ${PERSONA_PROPOSAL_TEXT_LIMITS.boundaries} one-line strings); optional "components", an object with "skills", "workflows" and "knowledgebases" (each a JSON array of up to ${PERSONA_COMPONENT_LIMITS.listed} ids, as plain strings) and "new", inside "components" (an object with "skills" (up to ${PERSONA_COMPONENT_LIMITS.newSkills} skill objects), "workflows" (up to ${PERSONA_COMPONENT_LIMITS.newWorkflows}) and "privateKnowledgebases" (up to ${PERSONA_COMPONENT_LIMITS.newKnowledgebases})). No other fields.`,
     example: '{"id":"wren","name":"Wren","description":"A plain-spoken assistant.","voice":"Short, plain sentences.","workingStyle":"Asks before acting.","boundaries":["Never sends email without asking."],"components":{"skills":["qa"]}}',
   },
   memory: {
@@ -73,10 +80,13 @@ export type ProposalRepairScope = {
 };
 
 /**
- * The blocks in a reply refused for what they hold, one per kind, that this turn may propose: an unreadable or
- * invalid block, or a persona whose listed ids don't hold up on this install. Not a block dropped for another
- * reason (too many waiting, already allowed, a second block of a kind, a skill the persona also brings), and
- * not a block over PROPOSAL_REPAIR_MAX_BLOCK_CHARS. A reply read fail safe has no blocks to repair.
+ * The blocks in a reply refused for how they were written, one per kind, that this turn may propose: an
+ * unreadable block, or one whose fields don't hold up. Not a block refused on purpose (not `repairable`), not a
+ * persona whose listed ids aren't on this install (the only fixes add ids or drop the list, which widens it:
+ * #416), not a persona with unreadable JSON that names components or boundaries (a repair of it couldn't be
+ * checked against what it listed), not a block dropped for another reason (too many waiting, already allowed, a
+ * second block of a kind, a skill the persona also brings), and not a block over PROPOSAL_REPAIR_MAX_BLOCK_CHARS.
+ * A reply read fail safe has no blocks to repair.
  */
 export function proposalRepairCandidates(replyText: string, scope: ProposalRepairScope): ProposalRepairCandidate[] {
   const extracted = extractActionProposals(replyText, { repeatedBlocksOnce: scope.repeatedBlocksOnce === true });
@@ -90,23 +100,94 @@ export function proposalRepairCandidates(replyText: string, scope: ProposalRepai
     calendar: extracted.calendarProposalError,
   };
   const candidates: ProposalRepairCandidate[] = [];
-  for (const block of extracted.refusedBlocks ?? []) {
-    const error = errorOf[block.kind];
-    if (error && allowed(block.kind)) candidates.push({ ...block, error });
-  }
-  // A persona that parsed but lists ids this install doesn't have, so that a list would end up empty.
-  if (scope.allowPersona && extracted.persona && extracted.personaComponents && extracted.personaBlock) {
-    const catalog = scope.componentCatalog?.();
-    const narrowed = catalog ? narrowPersonaComponents(extracted.personaComponents, catalog) : undefined;
-    if (narrowed && !narrowed.ok) candidates.push({ kind: "persona", ...extracted.personaBlock, error: narrowed.error });
+  for (const { kind, index, body, repairable } of extracted.refusedBlocks ?? []) {
+    const error = errorOf[kind];
+    if (!error || !repairable || !allowed(kind)) continue;
+    if (kind === "persona" && !readable(body) && /components|boundaries|"new"/i.test(body)) continue;
+    candidates.push({ kind, index, body, error });
   }
   return candidates.filter((candidate) => candidate.body.length <= PROPOSAL_REPAIR_MAX_BLOCK_CHARS);
+}
+
+const readable = (body: string): boolean => {
+  try { JSON.parse(body); return true; } catch { return false; }
+};
+const objectOf = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+/** JSON with every object's keys in order, so two objects that hold the same are the same text. */
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, inner: unknown) => {
+    const record = objectOf(inner);
+    return record ? Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]])) : inner;
+  });
+const PERSONA_LISTS = ["skills", "workflows", "knowledgebases"] as const;
+/** Each list under `new`, and the list an entry written as an object there might have been meant for it. */
+const PERSONA_NEW_LISTS = [["skills", "skills"], ["workflows", "workflows"], ["privateKnowledgebases", "knowledgebases"]] as const;
+/** A list the block gave: anything but left out or empty (an empty list means every one, like no list). */
+const listGiven = (list: unknown): boolean => list !== undefined && !(Array.isArray(list) && list.length === 0);
+/** The ids a list as written names: its strings, and the `id` of an entry written as an object (J8's slip). */
+function idsWritten(list: unknown): Set<string> {
+  const entries = Array.isArray(list) ? list : [list];
+  const ids = entries.map((entry) => (typeof entry === "string" ? entry : objectOf(entry)?.id)).filter((id): id is string => typeof id === "string");
+  return new Set(ids.map((id) => id.trim()).filter(Boolean));
+}
+
+/**
+ * Why a persona repair can't stand, or undefined when it may (#448 review; #416: "never widens, nothing is
+ * added"). A repair may only take away, and only from lists:
+ * - every list the block gave under `components` is still there, with at least one id (no list, or an empty one,
+ *   means every skill, workflow or knowledge base), and a list the block didn't give isn't added;
+ * - every id in a list is one the block named in that list (as a string, or as the id of an entry written as an
+ *   object);
+ * - every new component under `components.new` is one the block brought, word for word (under `new`, or as an
+ *   object in the matching list);
+ * - every boundary the block gave stays.
+ * When the block's JSON couldn't be read, the repair lists no components (such a block is a candidate only when
+ * it names none). A repair that can't be read is left to the discipline, which refuses it.
+ */
+export function personaRepairRefusal(originalBody: string, repairedBody: string): string | undefined {
+  let repaired: Record<string, unknown> | undefined;
+  try { repaired = objectOf(JSON.parse(repairedBody)); } catch { return undefined; }
+  if (!repaired) return undefined;
+  let original: Record<string, unknown> | undefined;
+  try { original = objectOf(JSON.parse(originalBody)); } catch { original = undefined; }
+  if (!original) return repaired.components === undefined ? undefined : "it lists components the block didn't";
+  const before = objectOf(original.components);
+  const after = objectOf(repaired.components);
+  if (repaired.components !== undefined && !after) return undefined;
+  for (const list of PERSONA_LISTS) {
+    const given = before?.[list];
+    const kept = after?.[list];
+    if (!listGiven(given)) {
+      if (listGiven(kept)) return `it adds a ${list} list the block didn't have`;
+      continue;
+    }
+    if (!Array.isArray(kept) || kept.length === 0) return `it drops or empties the block's ${list} list (no list means every one)`;
+    const named = idsWritten(given);
+    if (kept.some((id) => typeof id === "string" && !named.has(id))) return `it adds an id to the ${list} list that the block didn't name`;
+  }
+  const keptNew = objectOf(after?.new);
+  const givenNew = objectOf(before?.new);
+  for (const [newList, list] of PERSONA_NEW_LISTS) {
+    const items = keptNew?.[newList];
+    if (!Array.isArray(items)) continue;
+    const brought = new Set([
+      ...(Array.isArray(givenNew?.[newList]) ? (givenNew[newList] as unknown[]) : []),
+      ...(Array.isArray(before?.[list]) ? (before[list] as unknown[]).filter((entry) => objectOf(entry)) : []),
+    ].map(canonical));
+    if (items.some((item) => !brought.has(canonical(item)))) return `it brings a new ${list === "knowledgebases" ? "knowledge base" : list.slice(0, -1)} the block didn't`;
+  }
+  const boundaries = Array.isArray(original.boundaries) ? original.boundaries : [original.boundaries];
+  const keptBoundaries = new Set((Array.isArray(repaired.boundaries) ? repaired.boundaries : []).filter((item): item is string => typeof item === "string").map((item) => item.trim()));
+  if (boundaries.some((item) => typeof item === "string" && item.trim() && !keptBoundaries.has(item.trim()))) return "it drops one of the block's boundaries";
+  return undefined;
 }
 
 const REPAIR_SYSTEM = [
   "You correct proposal blocks that a program refused. For each block below you get its kind, why it was refused, the shape it must have, and the block as it was written.",
   "Reply with only the corrected blocks, nothing else: for each one, a line that is exactly ```mindstone-<kind>-proposal, then the corrected JSON on one line, then a line of three backticks.",
-  "Keep everything the block meant that the shape allows: fix only what the error names. Don't add fields the shape doesn't list. Use only ids the block's notes say exist.",
+  "Keep everything the block meant that the shape allows: fix only what the error names. Don't add fields the shape doesn't list.",
+  "In a persona, never add an id, a list, a new component or a boundary the block didn't have, and never drop a list or a boundary: you may only remove ids from a list that is too long, or write an id given as an object as its plain id string.",
 ].join("\n");
 
 /** The repair call's text: only the refused blocks, their errors and shapes, and a persona's id catalog. */
@@ -130,28 +211,54 @@ export function proposalRepairRequest(candidates: readonly ProposalRepairCandida
   return { system: REPAIR_SYSTEM, user: parts.join("\n\n") };
 }
 
-/** The repair answer's first block of each candidate kind (any other kind, or text, is ignored). */
-export function readProposalRepair(answer: string, candidates: readonly ProposalRepairCandidate[]): Map<RepairableProposalKind, string> {
-  const wanted = new Set(candidates.map((candidate) => candidate.kind));
-  const repaired = new Map<RepairableProposalKind, string>();
+/** A line that opens or closes a fence, at any indent: a repaired body never holds one. */
+const FENCE_LINE = /^[ \t]*(?:`{3,}|~{3,})/m;
+
+/** What a repair answer gave: each candidate kind's repaired body, and the kinds whose answer block was refused, and why. */
+export type ProposalRepairRead = { repaired: Map<RepairableProposalKind, string>; refused: Array<{ kind: RepairableProposalKind; reason: string }> };
+
+/**
+ * The repair answer's first block of each candidate kind. Any other kind, and any text, is ignored. A body that
+ * holds a fence line or a proposal fence name is refused (#448 review: a nested or longer fence in the answer put
+ * blocks of another kind into the rebuilt reply), and so is a persona repair that would add or widen anything
+ * (`personaRepairRefusal`).
+ */
+export function readProposalRepair(answer: string, candidates: readonly ProposalRepairCandidate[]): ProposalRepairRead {
+  const byKind = new Map(candidates.map((candidate) => [candidate.kind, candidate] as const));
+  const read: ProposalRepairRead = { repaired: new Map(), refused: [] };
+  const seen = new Set<RepairableProposalKind>();
   for (const block of splitProposalBlocks(answer).blocks) {
     const kind = block.kind as RepairableProposalKind;
-    if (wanted.has(kind) && !repaired.has(kind) && block.body.trim()) repaired.set(kind, block.body.trim());
+    const candidate = byKind.get(kind);
+    const body = block.body.trim();
+    if (!candidate || seen.has(kind) || !body) continue;
+    seen.add(kind);
+    const reason = FENCE_LINE.test(body)
+      ? "its block holds a fence line"
+      : ANY_PROPOSAL_NAME.test(body)
+        ? "its block names a proposal fence"
+        : kind === "persona"
+          ? personaRepairRefusal(candidate.body, body)
+          : undefined;
+    if (reason) read.refused.push({ kind, reason });
+    else read.repaired.set(kind, body);
   }
-  return repaired;
+  return read;
 }
 
 /**
  * The reply with each repaired block in place of the block it corrects: the reply's text with its blocks cut out
  * (as the stored reply reads it), then every block again as a plain fence, a repaired kind's refused block (and
- * any word-for-word copy of it, from a retried model call) carrying the repaired JSON. Undefined when the reply
- * can't be rebuilt that way (read fail safe, or cut at the block limit): the original reply then stands.
+ * any word-for-word copy of it, from a retried model call) carrying the repaired JSON. Read again, it must have
+ * exactly the reply's blocks, of the same kinds, in the same order, each repaired one holding the repaired JSON
+ * and every other its own, and the same text: otherwise `refusal`. Undefined when nothing is replaced, or the
+ * reply can't be rebuilt that way (read fail safe, or cut at the block limit). Either way the original reply stands.
  */
 export function replyWithRepairedBlocks(
   replyText: string,
   candidates: readonly ProposalRepairCandidate[],
   repaired: ReadonlyMap<RepairableProposalKind, string>,
-): string | undefined {
+): { reply: string } | { refusal: string } | undefined {
   const split = splitProposalBlocks(replyText);
   if (split.unread || split.cut) return undefined;
   const replace = new Map<number, string>();
@@ -163,6 +270,49 @@ export function replyWithRepairedBlocks(
     });
   }
   if (replace.size === 0) return undefined;
-  const fences = split.blocks.map((block, index) => `\`\`\`mindstone-${block.kind}-proposal\n${(replace.get(index) ?? block.body).trim()}\n\`\`\``);
-  return [split.text.trimEnd(), ...fences].filter(Boolean).join("\n\n");
+  const bodies = split.blocks.map((block, index) => (replace.get(index) ?? block.body).trim());
+  const fences = split.blocks.map((block, index) => `\`\`\`mindstone-${block.kind}-proposal\n${bodies[index]}\n\`\`\``);
+  const reply = [split.text.trimEnd(), ...fences].filter(Boolean).join("\n\n");
+  const again = splitProposalBlocks(reply);
+  const same = !again.unread && !again.cut
+    && again.blocks.length === split.blocks.length
+    && again.blocks.every((block, index) => block.kind === split.blocks[index]!.kind && block.body.trim() === bodies[index])
+    // The text around the blocks, byte for byte (the rebuild ends it where its blocks start, so only its end's
+    // whitespace may differ).
+    && again.text.trimEnd() === split.text.trimEnd();
+  return same ? { reply } : { refusal: "the rebuilt reply doesn't have exactly the reply's blocks and text" };
+}
+
+/** The proposal kind a recorded action is the card for, if a repair could have made it (a persona's own new skills aren't). */
+function repairableKindOf(action: ProposedAction): RepairableProposalKind | undefined {
+  switch (action.kind) {
+    case "persona_create": return "persona";
+    case "skill_install": return action.parentApprovalId ? undefined : "skill";
+    case "memory_write": return "memory";
+    case "connector_mutation": return "calendar";
+    case "sandbox_egress": return "network";
+    default: return undefined;
+  }
+}
+
+/**
+ * The repaired kinds that made no new record (#448 review: `repaired` only when a card was actually made): a kind
+ * counts when the discipline recorded more of it than the original reply held valid blocks of (a reply can hold
+ * a valid calendar block beside a refused one).
+ */
+export function proposalRepairUnrecorded(kinds: readonly RepairableProposalKind[], originalReply: string, recorded: readonly ProposedAction[], repeatedBlocksOnce = false): RepairableProposalKind[] {
+  const before = extractActionProposals(originalReply, { repeatedBlocksOnce });
+  const valid: Record<RepairableProposalKind, number> = {
+    persona: before.persona ? 1 : 0,
+    skill: before.skill ? 1 : 0,
+    memory: before.memory ? 1 : 0,
+    calendar: before.mutations.length,
+    network: before.egress ? 1 : 0,
+  };
+  const made = new Map<RepairableProposalKind, number>();
+  for (const action of recorded) {
+    const kind = repairableKindOf(action);
+    if (kind) made.set(kind, (made.get(kind) ?? 0) + 1);
+  }
+  return kinds.filter((kind) => (made.get(kind) ?? 0) <= valid[kind]);
 }

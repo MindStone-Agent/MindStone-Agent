@@ -348,11 +348,13 @@ import {
   lastSkillProposalFeedback,
   proposalRepairCandidates,
   proposalRepairRequest,
+  proposalRepairUnrecorded,
   readProposalRepair,
   replyWithRepairedBlocks,
   PROPOSAL_REPAIR_MAX_TOKENS,
   PROPOSAL_REPAIR_TIMEOUT_MS,
   type ProposalRepairCandidate,
+  type RepairableProposalKind,
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
@@ -3602,36 +3604,28 @@ async function runConfiguredRouteUncounted(input: {
       && !run.abortController.signal.aborted && resultStopReason(route.result) !== "length"
       ? proposalRepairCandidates(replyText, { allowPersona, allowSkill, allowNetwork, repeatedBlocksOnce, componentCatalog })
       : [];
+    // What the repair did, for the audit and the journey's measure (the kinds, the outcome, how long, why an
+    // answer was refused; no block text). Written after the discipline: `repaired` only when a card was made.
+    let repairReport: { started: number; kinds: RepairableProposalKind[]; outcome: "repaired" | "still_invalid" | "refused" | "no_block" | "failed"; refusals: string[]; failure?: string } | undefined;
     if (repairCandidates.length > 0) {
-      const repairStarted = Date.now();
-      const kinds = repairCandidates.map((candidate) => candidate.kind);
-      let outcome: "repaired" | "still_invalid" | "no_block" | "failed" = "failed";
-      let stillInvalid: string[] = kinds;
-      let failure: string | undefined;
+      const report: NonNullable<typeof repairReport> = { started: Date.now(), kinds: repairCandidates.map((candidate) => candidate.kind), outcome: "failed", refusals: [] };
+      repairReport = report;
       try {
-        const answer = await proposalRepairAnswer(input.config, model.id, proposalRepairRequest(repairCandidates, kinds.includes("persona") ? componentCatalog() : undefined), run.abortController.signal);
-        const rebuilt = replyWithRepairedBlocks(replyText, repairCandidates, readProposalRepair(answer, repairCandidates));
-        if (rebuilt === undefined) {
-          outcome = "no_block";
+        const answer = await proposalRepairAnswer(input.config, model.id, proposalRepairRequest(repairCandidates, report.kinds.includes("persona") ? componentCatalog() : undefined), run.abortController.signal);
+        const read = readProposalRepair(answer, repairCandidates);
+        report.refusals = read.refused.map((refused) => `${refused.kind}: ${refused.reason}`);
+        const rebuilt = replyWithRepairedBlocks(replyText, repairCandidates, read.repaired);
+        if (rebuilt && "reply" in rebuilt) {
+          replyText = rebuilt.reply;
+          // Settled after the discipline: `repaired` when every kind made its card.
+          report.outcome = "still_invalid";
         } else {
-          replyText = rebuilt;
-          stillInvalid = proposalRepairCandidates(rebuilt, { allowPersona, allowSkill, allowNetwork, repeatedBlocksOnce, componentCatalog }).map((candidate) => candidate.kind);
-          outcome = stillInvalid.length === 0 ? "repaired" : "still_invalid";
+          if (rebuilt) report.refusals.push(rebuilt.refusal);
+          report.outcome = report.refusals.length ? "refused" : "no_block";
         }
       } catch (repairError) {
-        failure = repairError instanceof Error ? repairError.message : String(repairError);
+        report.failure = repairError instanceof Error ? repairError.message : String(repairError);
       }
-      // What the repair did, for the audit and the journey's measure: the kinds, the outcome, how long. No block text.
-      appendTranscriptEntry({
-        sessionKey: input.sessionKey,
-        agentId: input.agentId,
-        role: "event",
-        text: `Proposal repair: ${outcome} (${kinds.join(", ")})`,
-        runId: run.id,
-        source,
-        metadata: { event: "proposal_repair", outcome, kinds, stillInvalid, ms: Date.now() - repairStarted, ...(failure ? { failure: failure.slice(0, 200) } : {}) },
-      });
-      console.info(`[mindstone] proposal repair ${outcome} (${kinds.join(", ")}) in run ${run.id}`);
       // Stopped while the repair ran: the turn is a stopped turn, and nothing in it is put up for approval.
       if (run.abortController.signal.aborted) throw new Error("the turn was stopped while a proposal was being repaired");
     }
@@ -3661,6 +3655,29 @@ async function runConfiguredRouteUncounted(input: {
       // A refused persona proposal is in the gateway's log too, not only the transcript (#416).
       logProposal: (line) => console.info(line),
     });
+
+    if (repairReport) {
+      const stillInvalid = proposalRepairUnrecorded(repairReport.kinds, route.result.text, proposalDiscipline.proposals, repeatedBlocksOnce);
+      const outcome = repairReport.outcome === "still_invalid" && stillInvalid.length === 0 ? "repaired" : repairReport.outcome;
+      appendTranscriptEntry({
+        sessionKey: input.sessionKey,
+        agentId: input.agentId,
+        role: "event",
+        text: `Proposal repair: ${outcome} (${repairReport.kinds.join(", ")})`,
+        runId: run.id,
+        source,
+        metadata: {
+          event: "proposal_repair",
+          outcome,
+          kinds: repairReport.kinds,
+          stillInvalid,
+          ms: Date.now() - repairReport.started,
+          ...(repairReport.refusals.length ? { refusals: repairReport.refusals.map((line) => line.slice(0, 200)) } : {}),
+          ...(repairReport.failure ? { failure: repairReport.failure.slice(0, 200) } : {}),
+        },
+      });
+      console.info(`[mindstone] proposal repair ${outcome} (${repairReport.kinds.join(", ")}) in run ${run.id}`);
+    }
 
     // Which of the answering persona's components were in play (#125). A
     // step's KB ids that match nothing are named; on a turn without recall

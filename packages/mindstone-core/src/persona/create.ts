@@ -69,7 +69,9 @@ export function personaProposalInstructions(catalog?: PersonaComponentCatalog, l
   ].join("\n");
 }
 
-const LIMITS = { name: 60, description: 300, voice: 1500, workingStyle: 1500, boundary: 300, boundaries: 12 };
+/** A persona proposal's text limits (the repair's shape text reads them too, #448). */
+export const PERSONA_PROPOSAL_TEXT_LIMITS = { name: 60, description: 300, voice: 1500, workingStyle: 1500, boundary: 300, boundaries: 12 } as const;
+const LIMITS = PERSONA_PROPOSAL_TEXT_LIMITS;
 
 /**
  * Characters an approver can't see: controls, format characters (bidi
