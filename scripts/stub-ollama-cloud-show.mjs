@@ -10,7 +10,8 @@
 //     needs-key-403                              403 with no key; with the key: completion, vision
 //     needs-key-redirect                         401 with no key; with the key: 302 to /redirected-keyed/api/show
 //     bad-key-<n>                                401 with or without the key (a key the service refuses)
-//     slow-<n>                                   completion, after 3 seconds
+//     slow-<n>                                   completion, after 3 seconds; a request the caller drops first
+//                                                logs { event: "slow-cut", model } when it is dropped
 //     deepseek-v4.1-flash, race-model, host-set   completion, thinking, tools, vision
 //     gpt-oss:120b                               completion, tools, thinking (no vision)
 //     fail-500                                   HTTP 500
@@ -76,7 +77,12 @@ createServer((req, res) => {
         if (auth !== "key") return json(res, 401, { error: "unauthorized" });
         res.writeHead(302, { location: `http://127.0.0.1:${port}/redirected-keyed/api/show` }); res.end(); return;
       }
-      if (/^slow-\d+$/.test(model ?? "")) { setTimeout(() => json(res, 200, { capabilities: TEXT }), 3000); return; }
+      if (/^slow-\d+$/.test(model ?? "")) {
+        let answered = false;
+        const timer = setTimeout(() => { answered = true; json(res, 200, { capabilities: TEXT }); }, 3000);
+        res.on("close", () => { if (!answered) { clearTimeout(timer); log({ event: "slow-cut", model }); } });
+        return;
+      }
       if (model === "fail-500") return json(res, 500, { error: "internal" });
       if (model === "fail-badjson") { res.writeHead(200, { "content-type": "application/json" }); res.end("this is not json"); return; }
       if (model === "fail-redirect") { res.writeHead(302, { location: `http://127.0.0.1:${port}/redirected/api/show` }); res.end(); return; }

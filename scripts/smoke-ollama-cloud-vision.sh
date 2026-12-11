@@ -308,9 +308,12 @@ mark_stub
 before_h4="$(grep -c 'model capabilities at start: ollama:' "${GATEWAY_LOG}" || true)"
 start_gateway H4
 for _ in $(seq 1 120); do [[ "$(grep -c 'model capabilities at start: ollama:' "${GATEWAY_LOG}")" -gt "${before_h4}" ]] && break; sleep 0.25; done
-# The third batch (slow-16) can't finish inside 8 s; the first always does. The second normally does too,
-# but on a loaded machine the gateway's start can push it past 8 s, so the count is a floor, not exact.
-check H4 "the 8-second provider limit: the third batch is stopped, the first batch recorded" bash -c '[[ "$1" == unset && "$2" -ge 8 && "$2" -le 16 ]]' _ "$(input_of ollama-cloud slow-16)" "$(input_count ollama-cloud '^slow-' '["text"]')"
+# Measured on the stub's own clock, so a busy gateway start can't move it: from the provider's first request
+# to the moment the last dropped request was cut. With the 8-second limit that is about 8 s (at least 7.5);
+# a shorter limit cuts the second batch earlier, a longer one lets the third batch finish (no cut at all).
+H4_GAP="$(node -e 'const e=require("fs").readFileSync(process.env.STUB_LOG,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse); const first=Math.min(...e.filter((x)=>x.path==="/api/show"&&/^slow-/.test(x.model??"")).map((x)=>x.at)); const cuts=e.filter((x)=>x.event==="slow-cut").map((x)=>x.at); console.log(cuts.length&&Number.isFinite(first)?((Math.max(...cuts)-first)/1000).toFixed(2):"none")')"
+echo "H4: first slow request to the last cut: ${H4_GAP} s"
+check H4 "the 8-second provider limit, on the stub's clock: the last cut comes 7.5 to 12 s after the first request, and the third batch is stopped" bash -c '[[ "$1" == unset && "$2" != none ]] && awk -v g="$2" "BEGIN { exit !(g >= 7.5 && g < 12) }"' _ "$(input_of ollama-cloud slow-16)" "${H4_GAP}"
 check H5 "at most 100 models of a provider are asked" is "$(hits /local/api/show)" 100
 check H6 "an embedding model is counted apart in the log, not as unanswered" grep -qE 'model capabilities at start: ollama: 99 of 106 recorded \(0 read images; 99 answered without a key, 0 with the key after a 401 or 403\); 1 not chat models \(nothing to record\); 6 unanswered' "${GATEWAY_LOG}"
 stop_gateway

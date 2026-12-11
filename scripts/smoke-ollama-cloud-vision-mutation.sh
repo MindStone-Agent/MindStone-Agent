@@ -29,6 +29,7 @@
 #   M24 a refused key sent again for every model (the refused-key flag dropped)          -> K1
 #   M25 a 403 not retried with the key                                                   -> A10
 #   M26 a models.json that doesn't parse not reported                                    -> D6
+#   M27 the provider limit cut (8 s to 5 s)                                              -> H4
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -197,5 +198,8 @@ mutate "${CHECK}" '  if (snapshot.error) {
 ' ''
 run_mutant M26 D6
 
+mutate "${CHECK}" 'export const START_CHECK_PROVIDER_MS = 8_000;' 'export const START_CHECK_PROVIDER_MS = 5_000;'
+run_mutant M27 H4
+
 [[ "${skipped}" == 0 ]] || echo "(${skipped} mutants not run: ONLY=${ONLY})"
-echo "PASS: ${killed} of $((26 - skipped)) mutants run killed, each by its named assertion; every mutant built and parsed"
+echo "PASS: ${killed} of $((27 - skipped)) mutants run killed, each by its named assertion; every mutant built and parsed"
