@@ -4798,13 +4798,19 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
     const credentialConfig = loadMindStoneConfig(credentialConfigPath).config;
     const holdsCredential = (value: string): boolean => carriesGatewayCredential(value, credentialConfig, credentialConfigPath);
     // MCP servers whose stored token holds a gateway credential (saved before such values were refused).
-    const mcpStoredSecretRefusals = readMcpRegistry(paths).servers
-      .filter((server) => typeof server.secret === "string" && server.secret.length > 0)
-      .filter((server) => {
-        const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths);
-        return "error" in read && read.reason === "host_only";
-      })
-      .map((server) => server.id);
+    // A list that can't be read is reported by GET /admin/mcp; the rest of the doctor still answers.
+    let mcpStoredSecretRefusals: string[] = [];
+    try {
+      mcpStoredSecretRefusals = readMcpRegistry(paths).servers
+        .filter((server) => typeof server.secret === "string" && server.secret.length > 0)
+        .filter((server) => {
+          const read = readProviderSecret(server.secret!, credentialConfig, credentialConfigPath, paths);
+          return "error" in read && read.reason === "host_only";
+        })
+        .map((server) => server.id);
+    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+    }
     const report = getMindStoneDoctorReport({ providerDiscovery, embeddingProbe, learningProbe, stackAddressResults, ...(webSearchProbe ? { webSearchProbe } : {}), holdsGatewayCredential: holdsCredential, mcpStoredSecretRefusals });
     sendJson(res, 200, {
       ok: true,

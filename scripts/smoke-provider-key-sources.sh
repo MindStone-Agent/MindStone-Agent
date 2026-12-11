@@ -625,6 +625,18 @@ mcp_line="$(node -e 'const r = JSON.parse(process.argv[1]); const c = (r.report?
 echo "doctor, MCP server: ${mcp_line}"
 [[ "${mcp_line}" == "warn MCP server ks-mcp2: its stored token holds the gateway's own credential" ]] || fail "the doctor doesn't report the MCP server's stored token holding the gateway's credential: ${mcp_line}"
 [[ "${doctor}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "the doctor's answer echoes the value"
+# An MCP server list that can't be read: GET /admin/mcp reports it, and the doctor still answers.
+MCP_LIST="${TEMP_RUNTIME}/mindstone/mcp/servers.json"
+[[ -f "${MCP_LIST}" ]] || fail "the MCP server list isn't at ${MCP_LIST}"
+cp -p "${MCP_LIST}" "${MCP_LIST}.smoke-saved"
+printf '%s' '{not json' >"${MCP_LIST}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" "${BASE}/admin/mcp")"
+echo "MCP list, broken: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(409)" ]] || fail "the broken MCP server list was not reported by GET /admin/mcp: ${answer}"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" "${BASE}/admin/doctor")"
+echo "doctor, MCP list broken: $(tr -d '\n' <<<"${answer}" | tail -c 120)"
+[[ "${answer}" == *"(200)" ]] || fail "the doctor doesn't answer when the MCP server list can't be read: $(tr -d '\n' <<<"${answer}" | cut -c1-200)"
+mv "${MCP_LIST}.smoke-saved" "${MCP_LIST}"
 configure_secrets env
 rm -f "${TEMP_RUNTIME}/mindstone/connectors/loopback/status.json"
 start_gateway off

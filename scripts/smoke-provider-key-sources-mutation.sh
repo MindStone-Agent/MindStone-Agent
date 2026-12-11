@@ -28,6 +28,7 @@
 #   M40 the doctor no longer reports stored literal keys holding the gateway credential
 #   M41 the doctor no longer reports an MCP server's stored token holding it
 #   M42 readProviderSecret matches the gateway's credential files without following a link to a missing one
+#   M43 the doctor fails as a whole when the MCP server list can't be read
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -314,4 +315,13 @@ run_mutant M41 "the doctor doesn't report the MCP server's stored token holding 
 mutate "${GATEWAY_INDEX}" '  if (hostCredentialFiles(config, configPath).some((file) => pointsAtSameFile(file, secretPath))) {' '  if (hostCredentialFiles(config, configPath).some((file) => sameFile(file, secretPath))) {'
 run_mutant M42 "provider registration didn't refuse a stored secret linking to the missing admin token file"
 
-echo "== Provider key sources mutation check passed: ${killed} of 42 mutants killed =="
+mutate "${GATEWAY_INDEX}" "    } catch (error) {
+      if (!(error instanceof McpRegistryError)) throw error;
+    }
+    const report = getMindStoneDoctorReport(" "    } catch (error) {
+      throw error;
+    }
+    const report = getMindStoneDoctorReport("
+run_mutant M43 "the doctor doesn't answer when the MCP server list can't be read"
+
+echo "== Provider key sources mutation check passed: ${killed} of 43 mutants killed =="
