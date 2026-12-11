@@ -3,6 +3,10 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runtimePathsFromEnv, type MindStoneRuntimePaths } from "../paths/runtime.js";
 import { appendTranscriptEntry, type TranscriptEntry, type TranscriptSource } from "../transcript/index.js";
+import { ANY_PROPOSAL_NAME, lastLineBreak, readableEnd, type Settle, splitProposalBlocks, STREAM_SETTLE_TRY_LIMIT, STREAM_UNSETTLED_LIMIT, stripTrailingOpeners, trimEndOf } from "./proposal-blocks.js";
+
+/** The stream's limits (#416 review), for the gateway's docs and the smokes. */
+export { CLASSIFY_LIMIT, RESHAPE_LIMIT, RESHAPE_LIMIT_NOTE, splitProposalBlocks, STREAM_UNSETTLED_LIMIT, UNREAD_PROPOSAL_NOTE } from "./proposal-blocks.js";
 import type { ConnectorOutboundMessage } from "./connector.js";
 import { withFileLock } from "./file-lock.js";
 import {
@@ -12,6 +16,7 @@ import {
   NETWORK_DROPPED_NOTE_START,
   NETWORK_REFUSED_NOTE_START,
   PERSONA_CAPPED_NOTE,
+  PERSONA_DROPPED_NOTE_START,
   PERSONA_REFUSED_NOTE_START,
   SKILL_CLASH_EXTRA_NOTE,
   SKILL_CLASH_NOTE,
@@ -127,9 +132,15 @@ export type SandboxEgressPayload = {
 /** A network proposal's reason, at most this long; and pending network proposals per agent at once (#220). */
 export const SANDBOX_EGRESS_PROPOSAL_LIMITS = { reason: 300, pending: 5 } as const;
 
-/** How much one persona proposal may bring (#125). */
+/**
+ * How much one persona proposal may bring (#125). `listed` bounds the size of
+ * the stored card, not what the persona may use: listing existing ids only
+ * narrows it (listing none means all), so it matches the ids an owner turn is
+ * shown (40, `personaProposalInstructions`) (#416). A longer list is refused,
+ * never cut.
+ */
 export const PERSONA_COMPONENT_LIMITS = {
-  listed: 12,
+  listed: 40,
   newSkills: 3,
   newWorkflows: 3,
   newKnowledgebases: 2,
@@ -167,6 +178,8 @@ export type ProposedAction = {
   skill?: SkillInstallPayload;
   /** persona_create: the existing components the persona lists (#125). */
   components?: PersonaProposalComponents;
+  /** persona_create: ids the proposal listed that this install doesn't have, left out before it was recorded (#416). */
+  componentsDropped?: PersonaComponentDropped[];
   /** workflow_create: the workflow to write on approval (#125). */
   workflow?: WorkflowCreatePayload;
   /** persona_kb_create: the private knowledge base to write and ingest on approval (#125). */
@@ -650,6 +663,89 @@ export function unknownPersonaComponent(components: ParsedPersonaComponents, cat
   return undefined;
 }
 
+/**
+ * What happened to the persona proposal in the agent's last reply (#416), for
+ * its next owner turn, as a line for its instructions: refused (with the
+ * runtime's reasons, and to fix them and propose again), or recorded with ids
+ * left out (and not to propose it again for that). The note at the end of
+ * that reply was the owner's and is kept out of what the model reads (#307),
+ * so without this the agent can't learn why. The reasons are the runtime's own
+ * wording, from its `persona_proposal_dropped` / `persona_proposal_narrowed`
+ * events: fixed text and ids that passed COMPONENT_ID, nothing the model wrote.
+ */
+export function lastPersonaProposalFeedback(entries: readonly TranscriptEntry[]): string | undefined {
+  let index = entries.length - 1;
+  while (index >= 0 && entries[index]!.role !== "assistant") index -= 1;
+  if (index < 0) return undefined;
+  const refused: string[] = [];
+  const recorded: string[] = [];
+  for (let at = index - 1; at >= 0 && entries[at]!.role !== "user" && entries[at]!.role !== "assistant"; at -= 1) {
+    const entry = entries[at]!;
+    if (entry.role !== "event" || !entry.text) continue;
+    const event = entry.metadata?.event;
+    const reason = entry.metadata?.reason;
+    if (event === "persona_proposal_dropped" && (reason === "invalid_proposal" || reason === "too_many_pending")) refused.unshift(entry.text);
+    else if (event === "persona_proposal_narrowed" || (event === "persona_proposal_dropped" && reason === "extra_persona_blocks")) recorded.unshift(entry.text);
+  }
+  if (refused.length) return `The persona proposal in your last reply wasn't saved. The runtime recorded: ${refused.join("; ")}. If the owner still wants a persona, fix that and propose it again.`;
+  if (recorded.length) return `The persona proposal in your last reply is waiting for the owner's approval. The runtime recorded: ${recorded.join("; ")}. Don't propose it again for that unless the owner asks for changes.`;
+  return undefined;
+}
+
+/** An existing id a persona proposal listed that was left out of it (#416), and why. */
+export type PersonaComponentDropped = {
+  kind: "skill" | "workflow" | "knowledgebase";
+  id: string;
+  reason: "not_installed" | "disabled" | "not_found";
+};
+
+/**
+ * A persona proposal's listed components narrowed to what this install has
+ * (#416). An existing skill, workflow or shared knowledge base it lists that
+ * isn't here is left out, and said: the proposal is otherwise sound, and
+ * leaving an id out only takes something away from the persona. It never
+ * widens: a list the proposal gave that would end up empty is refused,
+ * because an empty list means every skill or knowledge base. Nothing is
+ * added. A new workflow whose step names an id that isn't here is still
+ * refused (`unknownPersonaComponent`): dropping a step's reference would
+ * change the workflow the owner reviews.
+ */
+export function narrowPersonaComponents(
+  components: ParsedPersonaComponents,
+  catalog: PersonaComponentCatalog,
+): { ok: true; components: ParsedPersonaComponents; dropped: PersonaComponentDropped[] } | { ok: false; error: string } {
+  const dropped: PersonaComponentDropped[] = [];
+  const keep = (kind: PersonaComponentDropped["kind"], ids: string[], have: readonly string[]) =>
+    ids.filter((id) => {
+      if (have.includes(id)) return true;
+      const reason = kind === "skill" ? (catalog.disabledSkills?.includes(id) ? "disabled" : "not_installed") : "not_found";
+      dropped.push({ kind, id, reason });
+      return false;
+    });
+  const listed = components.listed;
+  const skills = keep("skill", listed.skills, catalog.skills);
+  const workflows = keep("workflow", listed.workflows, catalog.workflows);
+  const knowledgebases = keep("knowledgebase", listed.knowledgebases, catalog.knowledgebases);
+  if (listed.skills.length && !skills.length) return { ok: false, error: `none of the skills it lists is installed here (${listed.skills.join(", ")}), and an empty list would mean every skill; list the installed skills this persona needs` };
+  if (listed.knowledgebases.length && !knowledgebases.length) return { ok: false, error: `none of the shared knowledge bases it lists exists here (${listed.knowledgebases.join(", ")}), and an empty list would mean every one; list the shared knowledge bases this persona needs` };
+  const narrowed: ParsedPersonaComponents = { ...components, listed: { skills, workflows, knowledgebases } };
+  // What's left is checked as before: a new workflow's steps.
+  const unknown = unknownPersonaComponent(narrowed, catalog);
+  if (unknown) return { ok: false, error: unknown };
+  return { ok: true, components: narrowed, dropped };
+}
+
+/** The dropped ids in words, for the reply and the card (#416). Ids passed COMPONENT_ID, so quoting them is safe. */
+export function describeDroppedComponents(dropped: readonly PersonaComponentDropped[]): string {
+  const groups: Array<[string, PersonaComponentDropped[]]> = [
+    ["skills that aren't installed", dropped.filter((item) => item.kind === "skill" && item.reason === "not_installed")],
+    ["skills an admin has disabled", dropped.filter((item) => item.reason === "disabled")],
+    ["workflows that don't exist", dropped.filter((item) => item.kind === "workflow")],
+    ["shared knowledge bases that don't exist", dropped.filter((item) => item.kind === "knowledgebase")],
+  ];
+  return groups.filter(([, items]) => items.length).map(([label, items]) => `${label}: ${items.map((item) => item.id).join(", ")}`).join("; ");
+}
+
 /** `checkPersonaComponentsProposal` without the reason. */
 export function parsePersonaComponents(value: unknown): ParsedPersonaComponents | undefined {
   const checked = checkPersonaComponentsProposal(value);
@@ -659,62 +755,102 @@ export function parsePersonaComponents(value: unknown): ParsedPersonaComponents 
 /** Pending persona proposals kept at once (#105 review). */
 export const MAX_PENDING_PERSONAS = 3;
 
-/** The proposal kinds, in one place: every fence pattern below is built from it. */
-const PROPOSAL_KINDS = "memory|calendar|persona|skill|network";
-const PROPOSAL_INFO = new RegExp(`^mindstone-(${PROPOSAL_KINDS})-proposal$`);
-const PROPOSAL_INLINE_OPENER = new RegExp(`^(.*?\\S)[ \\t]*(\`\`\`mindstone-(?:${PROPOSAL_KINDS})-proposal[ \\t]*\\r?)$`);
+/** The fields a persona proposal block may have (#416). */
+const PERSONA_PROPOSAL_FIELDS: readonly string[] = ["id", "name", "description", "voice", "workingStyle", "boundaries", "components"];
+
+/** Columns of leading whitespace (tabs to the next multiple of 4, byte-order marks ignored). */
+function indentWidth(text: string): number {
+  let width = 0;
+  for (const char of text) {
+    if (char === "\t") width += 4 - (width % 4);
+    else if (char === " ") width += 1;
+    else if (char !== "\uFEFF") break;
+  }
+  return width;
+}
 
 /**
- * The reply split into its text and its proposal blocks. A block counts only
- * at the top level, outside any other fenced block (``` or ~~~): one shown
- * inside another fence (an example, or instructions echoed back) is left in
- * the text and never proposed (#105 review). As before, a proposal fence may
- * open at the end of a line of text and close at the end of its last line;
- * an unclosed one isn't a block.
+ * A proposal fence opened on a line, with its JSON after it: the stream holds the line from it on (from the
+ * spaces before it). It starts only where a run of spaces starts and reads a fence run only from its start
+ * (the lookbehinds), so it is linear on long runs of either (#416 review; `smoke:persona-proposal-perf` times every pattern here).
  */
-function splitProposalBlocks(replyText: string): { text: string; blocks: Array<{ kind: string; body: string }> } {
-  const lines = replyText.split("\n");
-  const kept: string[] = [];
-  const blocks: Array<{ kind: string; body: string }> = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i]!;
-    // A proposal fence opened after some text: the text stays, the fence starts its own line.
-    const inline = PROPOSAL_INLINE_OPENER.exec(line);
-    if (inline) {
-      lines.splice(i, 1, inline[1]!, inline[2]!);
-      continue;
-    }
-    const open = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(line);
-    if (!open || (open[1]![0] === "`" && open[2]!.includes("`"))) {
-      kept.push(line);
-      i += 1;
-      continue;
-    }
-    const marker = open[1]!;
-    // A bare ``` fence whose first line is the kind counts too: a model may
-    // break the line between the backticks and the name (#105 journey).
-    const kindOnNextLine = !open[2]!.trim() && marker === "```" && i + 1 < lines.length
-      ? PROPOSAL_INFO.exec(lines[i + 1]!.trim())?.[1]
-      : undefined;
-    const kind = PROPOSAL_INFO.exec(open[2]!.trim())?.[1] ?? kindOnNextLine;
-    const bodyStart = kindOnNextLine && !PROPOSAL_INFO.test(open[2]!.trim()) ? i + 2 : i + 1;
-    const close = new RegExp(`^ {0,3}\\${marker[0]}{${marker.length},}[ \\t\\r]*$`);
-    // A proposal may also close at the end of its last line ("}```").
-    const closesInline = (text: string) => kind !== undefined && marker === "```" && /\S[ \t]*```[ \t]*\r?$/.test(text);
-    let j = bodyStart;
-    while (j < lines.length && !close.test(lines[j]!) && !closesInline(lines[j]!)) j += 1;
-    if (kind && j < lines.length) {
-      const last = close.test(lines[j]!) ? [] : [lines[j]!.replace(/[ \t]*```[ \t]*\r?$/, "")];
-      blocks.push({ kind, body: [...lines.slice(bodyStart, j), ...last].join("\n") });
-      // An empty line where the block was, as before, so the text around it stays apart.
-      kept.push("");
-    } else {
-      kept.push(...lines.slice(i, Math.min(j, lines.length - 1) + 1));
-    }
-    i = j + 1;
-  }
-  return { text: kept.join("\n"), blocks };
+const PARTIAL_OPENER_WITH_BODY = /(?<![ \t])[ \t]*(?<![`~])(?:`{3,}|~{3,})[ \t]*(?:[A-Za-z0-9_+-]+[ \t]+)?mindstone-(?:memory|calendar|persona|skill|network)-proposal[ \t]*\{/i;
+/**
+ * Whether what follows the last fence run of a partial line may still become a proposal name: spaces, then
+ * at most a language word and the start of a name. Split into words, not one pattern: the pattern it
+ * replaces was quadratic on long runs of spaces (#416 review).
+ */
+function mayStillNameProposal(tail: string): boolean {
+  const words = trimEndOf(tail, " \t\r").split(/[ \t]+/).filter(Boolean);
+  if (words.length === 0) return true;
+  if (words.length > 2 || !/^[A-Za-z0-9_+-]{1,40}$/.test(words[0]!)) return false;
+  return words.length === 1 || /^[A-Za-z-]{1,40}$/.test(words[1]!);
+}
+
+/** Blank lines at the start of a part: the only leading whitespace a part loses (#416 review). */
+const LEADING_BLANK_LINES = /^(?:[ \t]*\r?\n)+/;
+
+/**
+ * One assistant message's text as a part of the reply (#416 review): blank lines at its start,
+ * whitespace at its end, and a first-line indent too short to mean anything go. A code indent (a tab,
+ * or four columns) stays, because it is part of what the text is. Empty when the text is only whitespace.
+ * `ReplyStreamFilter` trims each part the same way, so the reply shown and the reply stored agree.
+ */
+export function assistantPartText(text: string): string {
+  return text.trim() ? partStart(text).trimEnd() : "";
+}
+
+/**
+ * A part's start (#416 review): blank lines go, and the first line's indent goes unless it makes the
+ * line code (a tab, or four columns): one to three spaces mean nothing in Markdown and were never
+ * shown, while a code indent is part of what the text is.
+ */
+function partStart(text: string): string {
+  const rest = text.replace(LEADING_BLANK_LINES, "");
+  const indent = /^[ \t\uFEFF]*/.exec(rest)![0];
+  return indentWidth(indent) >= 4 ? rest : rest.slice(indent.length);
+}
+
+/**
+ * The longest line still being written that the stream shows as it arrives (PM ruling, round 8). A longer one
+ * is held until its line break, then read with the complete lines, so a push never works on more of an open
+ * line than this. Chosen from measurement: the longest single line in the replies we have is 1,440 characters
+ * (the ticket's reply: a whole persona proposal on one line), and the eval sets' longest is 1,416; 8,000 is
+ * over five times that.
+ */
+export const OPEN_LINE_LIMIT = 8_000;
+
+/**
+ * What may be shown of the line the model is still writing (#209, #416): a line that may yet open a
+ * fence is held whole (indented, or after a byte-order mark, too); a proposal fence opened on it with
+ * its JSON after it holds the line from the fence on; otherwise a tail that may yet open a proposal
+ * fence is held.
+ */
+function shownOfPartialLine(partial: string): string {
+  if (/^[ \t\uFEFF]*(?:[`~]|$)/.test(partial)) return "";
+  // A bare list marker (digits too: they may be one), or one followed by a fence character: a block may follow, and a block that is the item's
+  // whole text takes the marker with it (#416 review P15), so the line waits until it has other text.
+  if (/^[ \t\uFEFF]*(?:[-*+]|\d{1,9}[.)]?)(?:[ \t]+(?:[`~]|$)|$)/.test(partial)) return "";
+  // No backtick or tilde: nothing in it can open a fence (and the patterns below are slow on long runs of spaces).
+  if (!/[`~]/.test(partial)) return partial;
+  const withBody = PARTIAL_OPENER_WITH_BODY.exec(partial);
+  // An opener just before this one is part of it ("x ```mindstone-... ```mindstone-... {").
+  if (withBody) return trimEndOf(stripTrailingOpeners(partial.slice(0, withBody.index)), " \t");
+  // Openers before the one being written may be part of it (a doubled opener): held with it.
+  return stripTrailingOpeners(withoutPartialOpener(partial));
+}
+
+/**
+ * The partial line without a fence it may still be opening at its end: its last run of backticks or
+ * tildes, the spaces before it, and what may follow it on the way to a proposal name. Found from the
+ * last run, in linear time (the one pattern it replaces was quadratic on long runs, #416 review).
+ */
+function withoutPartialOpener(partial: string): string {
+  const last = Math.max(partial.lastIndexOf("`"), partial.lastIndexOf("~"));
+  if (last < 0 || !mayStillNameProposal(partial.slice(last + 1))) return partial;
+  let start = last;
+  while (start > 0 && partial[start - 1] === partial[last]) start -= 1;
+  return trimEndOf(partial.slice(0, start), " \t");
 }
 
 /**
@@ -741,13 +877,45 @@ function splitProposalBlocks(replyText: string): { text: string; blocks: Array<{
  * `segmentBreak` each, gives the same reply the live text gave: that is how
  * the stored reply is made to be what was shown.
  */
+/** Unsettled characters a stream may gain, with nothing in them that could change its last read, before it reads them again. */
+const REREAD_AFTER = 256;
+
+/**
+ * A fence-only line (up to three spaces, then three or more backticks or tildes, then spaces): the only line
+ * that can close a proposal fence held open at the top level (round 9). Linear: each try starts at a line's start.
+ */
+const HELD_FENCE_CLOSER = /(?:^|[\r\n])[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*(?=[\r\n]|$)/;
+
 export class ReplyStreamFilter {
   /** The reply so far, before proposal blocks are taken out. */
   #raw = "";
-  /** How much of #raw is settled: whole lines, outside any fence. */
-  #settledChars = 0;
-  /** The settled part with its proposal blocks taken out; ends in a line break when non-empty. */
-  #settledText = "";
+  /** The complete lines last read, and what `splitProposalBlocks` made of them (stream mode). */
+  #readLines = "";
+  #readResult: { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } = { text: "" };
+  /**
+   * The complete lines up to here are settled (#416 review): read once, frozen as `#frozenText`, and only
+   * the lines after are read again as more arrive. `#reshapes` counts the frozen text's regions toward
+   * RESHAPE_LIMIT.
+   */
+  #frozenEnd = 0;
+  /** The frozen lines' last characters, to check the complete lines still start with them. */
+  #frozenTail = "";
+  #frozenText = "";
+  #reshapes = 0;
+  /** The reply passed a stream limit: nothing more is shown until it ends, and then the stored reply is. */
+  #capped = false;
+  /** With no fence name in the unsettled lines, the length they reach before they are read to settle again. */
+  #nextFreezeTry = 0;
+  /** `readableEnd` of the complete lines when they were `#readableOf` long. */
+  #readable: number | undefined;
+  #readableOf = 0;
+  /** The last full read of unsettled lines that didn't settle: its frozen end, how long those lines were, and its result. */
+  #lastRead: { frozenEnd: number; length: number; result: { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } } | undefined;
+  /**
+   * The last read held on a proposal fence open to the end at the top level (#416 review S2-1): only a line with
+   * a fence character can close it, so the read stands while the lines since have none.
+   */
+  #lastHeld: { frozenEnd: number; length: number; result: { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } } | undefined;
   /** What goes between the text so far and the next text. */
   #join = "";
   /** The current part has text: whitespace before a part's first text is dropped. */
@@ -777,12 +945,13 @@ export class ReplyStreamFilter {
         // trimmed, as a finished message's text is.
         let incoming = `${this.#heldSpace}${text}`;
         this.#heldSpace = "";
-        if (!this.#repeated) incoming = incoming.replace(/^\s+/, "");
-        const body = incoming.replace(/\s+$/, "");
-        if (!body) {
-          if (this.#repeated) this.#heldSpace = incoming;
+        if (!incoming.trim()) {
+          this.#heldSpace = incoming;
           return "";
         }
+        // A part's start trimmed as assistantPartText trims it: a code indent is kept (#416 review).
+        if (!this.#repeated) incoming = partStart(incoming);
+        const body = incoming.trimEnd();
         const expected = this.#repeat.slice(this.#repeated.length);
         if (expected.startsWith(body)) {
           this.#repeated += body;
@@ -804,8 +973,16 @@ export class ReplyStreamFilter {
         this.#repeat = "";
         this.#repeated = "";
       } else {
-        text = text.replace(/^\s+/, "");
-        if (!text) return "";
+        // A part's start trimmed as assistantPartText trims it: blank lines go, a code indent before its
+        // first text stays, so an indented example there stays code, as in the stored reply (#416 review).
+        // Whitespace with no text yet is held until text decides it.
+        const incoming = `${this.#heldSpace}${text}`;
+        this.#heldSpace = "";
+        if (!incoming.trim()) {
+          this.#heldSpace = incoming;
+          return "";
+        }
+        text = partStart(incoming);
       }
       this.#partHasText = true;
       // A break is only written once text follows it.
@@ -834,9 +1011,8 @@ export class ReplyStreamFilter {
       this.#partHasText = true;
       this.#partStart = this.#raw.length - this.#repeated.length;
     }
-    this.#raw = this.#raw.replace(/\s+$/, "");
+    this.#raw = this.#raw.trimEnd();
     if (!options.failed) this.#finishedChars = this.#raw.length;
-    if (this.#settledChars > this.#raw.length) this.#resettle();
     // A retry that broke off while still repeating added nothing new, and leaves the same text to be
     // repeated by the next one.
     this.#repeated = "";
@@ -850,12 +1026,13 @@ export class ReplyStreamFilter {
    * shown is not the start of it, nothing more is shown and `diverged` is set.
    */
   finish(finalText: string): string {
-    const final = finalText.replace(/^\s+/, "");
+    // Trimmed as the shown text is (assistantPartText): a leading code indent stays (#416 review).
+    const final = partStart(finalText);
     if (!final.startsWith(this.#shown)) {
       this.diverged = true;
       // What was shown isn't the start of the stored reply. The filter's own text is still shown to its end,
       // so a reply is never left cut off.
-      return this.#show(stripGatewayNotes(splitProposalBlocks(this.#raw).text.trim()).trim());
+      return this.#show(assistantPartText(stripGatewayNotes(assistantPartText(splitProposalBlocks(this.#raw).text))));
     }
     const rest = final.slice(this.#shown.length);
     this.#shown = final;
@@ -877,14 +1054,14 @@ export class ReplyStreamFilter {
    */
   get shownOfUnfinishedCalls(): string {
     // The runtime's notes are never shown (#307), so they are not in this either.
-    const finished = stripGatewayNotes(splitProposalBlocks(this.#raw.slice(0, this.#finishedChars)).text.trim()).trim();
+    const finished = assistantPartText(stripGatewayNotes(assistantPartText(splitProposalBlocks(this.#raw.slice(0, this.#finishedChars)).text)));
     if (!this.#shown.startsWith(finished)) return "";
-    return this.#shown.slice(finished.length).trim();
+    return assistantPartText(this.#shown.slice(finished.length));
   }
 
   /** The reply so far, before proposal blocks are taken out: parts trimmed, an empty line between. */
   get raw(): string {
-    return this.#raw.replace(/\s+$/, "");
+    return this.#raw.trimEnd();
   }
 
   #show(candidate: string): string {
@@ -895,86 +1072,180 @@ export class ReplyStreamFilter {
     return more;
   }
 
-  #resettle(): void {
-    this.#settledChars = 0;
-    this.#settledText = "";
-  }
-
-  /** What may be shown of the reply so far: no leading or trailing whitespace. */
+  /**
+   * What may be shown of the reply so far (#416 review): the complete lines read the way the stored reply
+   * is read (`splitProposalBlocks`, in stream mode, so a block later lines could still change is held),
+   * then the line still being written: held when it may open a proposal fence, shown as written inside an
+   * ordinary fence. Trimmed as the stored reply is (assistantPartText), so what is shown is its start.
+   */
   #candidate(): string {
-    // Read as if the reply ended here: whitespace at the end is never shown, and is trimmed away if the
-    // part does end here, which can change what the last line is (a fence opener followed only by
-    // spaces is one, once they are gone).
-    const lines = this.#raw.replace(/\s+$/, "").slice(this.#settledChars).split("\n");
-    // The last element is the line still being written.
-    const complete = lines.length - 1;
-    // The complete lines, read the way splitProposalBlocks reads them: a proposal fence opened after
-    // text on a line becomes two lines when the walk reaches it. `source` says which line each came from.
-    const work = lines.slice(0, complete);
-    const source = work.map((_, index) => index);
-    let i = 0;
-    // The walk stopped at a fence that isn't closed yet; `plain`: an ordinary one.
-    let open = false;
-    let plain = false;
-    while (i < work.length) {
-      const line = work[i]!;
-      const inline = PROPOSAL_INLINE_OPENER.exec(line);
-      if (inline) {
-        work.splice(i, 1, inline[1]!, inline[2]!);
-        source.splice(i, 1, source[i]!, source[i]!);
-        continue;
-      }
-      const opener = /^ {0,3}(`{3,}|~{3,})(.*?)\r?$/.exec(line);
-      if (!opener || (opener[1]![0] === "`" && opener[2]!.includes("`"))) {
-        i += 1;
-        continue;
-      }
-      const marker = opener[1]!;
-      const bare = !opener[2]!.trim() && marker === "```";
-      // A bare fence may name its kind on the next line, which isn't complete yet.
-      if (bare && i + 1 >= work.length) {
-        open = true;
-        break;
-      }
-      const kindOnNextLine = bare ? PROPOSAL_INFO.exec(work[i + 1]!.trim())?.[1] : undefined;
-      const kind = PROPOSAL_INFO.exec(opener[2]!.trim())?.[1] ?? kindOnNextLine;
-      const bodyStart = kindOnNextLine && !PROPOSAL_INFO.test(opener[2]!.trim()) ? i + 2 : i + 1;
-      const close = new RegExp(`^ {0,3}\\${marker[0]}{${marker.length},}[ \\t\\r]*$`);
-      const closesInline = (text: string) => kind !== undefined && marker === "```" && /\S[ \t]*```[ \t]*\r?$/.test(text);
-      let j = bodyStart;
-      while (j < work.length && !close.test(work[j]!) && !closesInline(work[j]!)) j += 1;
-      if (j < work.length) {
-        i = j + 1;
-        continue;
-      }
-      // Not closed yet. An ordinary fence is text whether or not it closes, so it is let through as written.
-      open = true;
-      plain = !kind;
-      break;
+    const raw = this.#raw.trimEnd();
+    // A line break as CommonMark reads one (a lone carriage return counts), as the classifier does. The
+    // complete lines end before the whole break (a CRLF's CR too), and the break is put back as written.
+    const lastBreak = lastLineBreak(raw);
+    const crlf = lastBreak > 0 && raw[lastBreak] === "\n" && raw[lastBreak - 1] === "\r";
+    const completeEnd = lastBreak < 0 ? 0 : crlf ? lastBreak - 1 : lastBreak;
+    const complete = raw.slice(0, completeEnd);
+    const separator = lastBreak < 0 ? "" : raw.slice(completeEnd, lastBreak + 1);
+    const partial = raw.slice(lastBreak + 1);
+    if (complete !== this.#readLines) {
+      this.#readLines = complete;
+      this.#readResult = this.#read(complete);
     }
-    // Only whole lines of the reply are settled: text split off the front of the line the walk stopped in stays unsettled.
-    let settleTo = i;
-    while (settleTo > 0 && settleTo < work.length && source[settleTo] === source[settleTo - 1]) settleTo -= 1;
-    if (settleTo > 0) {
-      const sourceLines = settleTo < work.length ? source[settleTo]! : complete;
-      this.#settledText += `${splitProposalBlocks(work.slice(0, settleTo).join("\n")).text}\n`;
-      this.#settledChars += lines.slice(0, sourceLines).join("\n").length + 1;
-    }
-    let tail: string;
-    if (open) {
-      // Text before the unclosed fence on its own line; then, for an ordinary fence, everything in it so far.
-      const before = work.slice(settleTo, i);
-      tail = (plain ? [...before, ...work.slice(i), lines[complete]!] : before).join("\n");
-    } else {
-      const partial = lines[complete]!;
-      // A line that may yet open a fence is held whole; otherwise a tail that may yet open a proposal fence is.
-      tail = /^ {0,3}(?:[`~]| *$)/.test(partial) ? "" : partial.replace(/[ \t]*`{1,3}[a-z-]{0,40}[ \t\r]*$/, "");
-    }
+    const read = this.#readResult;
+    // A line still being written past OPEN_LINE_LIMIT is held whole until it ends (PM ruling, round 8): what
+    // a push does with it stays bounded, however long one line grows. The complete line is read as usual.
+    const partialShown = read.held || partial.length > OPEN_LINE_LIMIT ? "" : read.openOrdinaryFence ? partial : shownOfPartialLine(partial);
+    // After a block cut with its lines (at the end of the complete lines), the line break after it goes with it.
+    // The line right after a block cut at the end of the complete lines waits until it is complete: it decides
+    // the break the cut leaves (listGoesOn, #416 review S2-2).
+    const text = lastBreak >= 0 ? (read.held ? read.text : read.endsWithCut ? read.text : `${read.text}${separator}${partialShown}`) : partialShown;
     // A note the runtime adds is never shown as the model writes it: the stored reply has the
     // runtime's own notes only (#307). A last paragraph that may still become one is held until
     // a blank line or the end of the reply decides it.
-    return stripGatewayNotes(`${this.#settledText}${tail}`.trim(), { holdOpenTail: !/\n[ \t\r]*\n\s*$/.test(this.#raw) }).trim();
+    return assistantPartText(stripGatewayNotes(assistantPartText(text), { holdOpenTail: !/\n[ \t\r]*\n/.test(this.#raw.slice(this.#raw.trimEnd().length)) }));
   }
+
+  /**
+   * The complete lines read: the frozen text, then the lines after it, read in stream mode only when
+   * they hold a proposal fence name (else they show as written). Where a read settles, the frozen text
+   * moves up to there. Past STREAM_UNSETTLED_LIMIT of unsettled text with a fence name, READ_RESHAPES
+   * with no settled line, RESHAPE_LIMIT, or `readableEnd`, the stream holds: what was shown stays, and
+   * the rest shows when the reply ends (`finish`), as stored.
+   */
+  #read(complete: string): { text: string; held?: boolean; openOrdinaryFence?: boolean; endsWithCut?: boolean } {
+    // The complete lines only grow (#raw is only added to, and its trimmed form keeps its start). Should
+    // they ever not start with the frozen lines, they are read again from the start.
+    if (complete.length < this.#frozenEnd || !complete.startsWith(this.#frozenTail, this.#frozenEnd - this.#frozenTail.length)) {
+      this.#frozenEnd = 0;
+      this.#frozenTail = "";
+      this.#frozenText = "";
+      this.#reshapes = 0;
+      this.#capped = false;
+      this.#nextFreezeTry = 0;
+      this.#readable = undefined;
+      this.#readableOf = 0;
+      this.#lastRead = undefined;
+      this.#lastHeld = undefined;
+    }
+    if (this.#capped) return { text: this.#frozenText, held: true };
+    // Proposals are read only up to `readableEnd` (as in the stored reply); a fence name after it, and the
+    // stored reply is read fail safe from where this stream stops.
+    // The readable end only moves with the text until a limit fixes it; earlier lines aren't scanned again.
+    if (this.#readable === undefined || this.#readable >= this.#readableOf) {
+      this.#readable = readableEnd(complete, this.#readableOf);
+      this.#readableOf = complete.length;
+    }
+    const end = Math.max(Math.min(this.#readable, complete.length), this.#frozenEnd);
+    const tail = complete.slice(end);
+    if (ANY_PROPOSAL_NAME.test(tail)) return this.#hold();
+    for (let pass = 0; pass < 3; pass += 1) {
+      const rest = complete.slice(this.#frozenEnd, end);
+      if (!ANY_PROPOSAL_NAME.test(rest)) {
+        // No fence name: nothing to take out, and nothing parsed (#416 review). A last line that is only a
+        // fence waits for the next line (it may open a block whose kind is on that line, D3). Now and then
+        // the lines are read anyway so the stream can settle before a name arrives, on a geometric schedule
+        // (the parsing over a stretch stays under twice its length), up to STREAM_SETTLE_TRY_LIMIT (the most
+        // a push parses): a long code block or quote no longer stops the stream settling after it.
+        const last = lineStartOf(rest, rest.length);
+        if (rest.length >= this.#nextFreezeTry && rest.length <= STREAM_SETTLE_TRY_LIMIT + 1_000 && rest.trim()) {
+          // Geometric, its last try at STREAM_SETTLE_TRY_LIMIT (or the line that passes it, up to 1,000
+          // characters more), then none (#416 review: doubling from about 8,400 skipped past the limit, so the
+          // last try came at 8,400, not 12,000).
+          this.#nextFreezeTry = rest.length >= STREAM_SETTLE_TRY_LIMIT ? Infinity : Math.min(Math.max(rest.length + 1_000, rest.length * 2), STREAM_SETTLE_TRY_LIMIT);
+          const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
+          if (read.settle) this.#freeze(read.settle, complete);
+        }
+        const shown = `${this.#frozenText}${complete.slice(this.#frozenEnd, end)}`;
+        if (end === complete.length && /^[ \t]*(?:`{3,}|~{3,})[ \t]*$/.test(rest.slice(last))) return { text: shown.slice(0, shown.length - (rest.length - last)), held: true };
+        return { text: `${shown}${tail}` };
+      }
+      // A fence name in more unsettled text than a read may parse: held until the reply ends, after one last
+      // try to settle within STREAM_SETTLE_TRY_LIMIT (#416 review S2-5: a long code block that ended after the
+      // last scheduled try, then a block, held everything after it).
+      if (rest.length > STREAM_UNSETTLED_LIMIT) {
+        if (rest.length <= STREAM_SETTLE_TRY_LIMIT + 1_000) {
+          const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
+          if (read.settle) {
+            this.#freeze(read.settle, complete);
+            continue;
+          }
+        }
+        return this.#hold();
+      }
+      // The last read decided everything in its lines, and the lines since can't change it: no fence
+      // character (no code block opens or closes), brace or fence name in them, no line at the margin
+      // (where a line could settle) and no setext underline. Its text stands with those lines after it,
+      // without a parse, until the unsettled lines grow by REREAD_AFTER (#416: blocks over a long sub-list
+      // were parsed again on every line). A full read then checks it; the fuzz compares stream and stored.
+      const last = this.#lastRead;
+      if (last && end === complete.length && last.frozenEnd === this.#frozenEnd && rest.length >= last.length && rest.length - last.length < REREAD_AFTER) {
+        const added = rest.slice(last.length);
+        if (!/[`~{]|(?:^|[\r\n])(?:[^ \t\r\n]|[ \t]*(?:=+|-+)[ \t]*(?:[\r\n]|$))/.test(added) && !ANY_PROPOSAL_NAME.test(added)) {
+          return { ...last.result, text: `${last.result.text}${added}` };
+        }
+      }
+      // A read held on a proposal fence open to the end at the top level stands while the lines since bring no
+      // fence-only line (the only line that can close it; while it is open the read holds there whatever the
+      // lines inside it say) and no fence name (#416 review: short lines inside an open block parsed the whole
+      // stretch again on every line, 133 to 459 times the reply's length; round 9: a backtick on each line did
+      // too). `added` is whole lines: the reply's complete lines since the held read, each from its line break.
+      const held = this.#lastHeld;
+      if (held && end === complete.length && held.frozenEnd === this.#frozenEnd && rest.length >= held.length) {
+        const added = rest.slice(held.length);
+        if (!HELD_FENCE_CLOSER.test(added) && !ANY_PROPOSAL_NAME.test(added)) return held.result;
+      }
+      this.#lastHeld = undefined;
+      this.#lastRead = undefined;
+      const read = splitProposalBlocks(rest, { stream: true, reshapesBefore: this.#reshapes });
+      const text = `${this.#frozenText}${read.text}`;
+      if (read.capped === "reshape") return this.#hold(text);
+      if (read.settle) this.#freeze(read.settle, complete);
+      if (read.capped === "read") {
+        // Over this read's re-parses: read again from where it settled, or hold until the reply ends.
+        if (read.settle) continue;
+        return this.#hold(text);
+      }
+      const after = read.held || end === complete.length ? "" : read.endsWithCut ? tail.replace(/^(?:\r\n|\r|\n)/, "") : tail;
+      const result = { text: `${text}${after}`, ...(read.held ? { held: true } : {}), ...(read.openOrdinaryFence ? { openOrdinaryFence: true } : {}), ...(read.endsWithCut && end === complete.length ? { endsWithCut: true } : {}) };
+      // A held block or a cut at the end waits on the next line, so only a read with neither is reused.
+      if (!read.settle && !read.held && !result.endsWithCut && end === complete.length) this.#lastRead = { frozenEnd: this.#frozenEnd, length: rest.length, result };
+      if (!read.settle && read.held && read.heldOpenFence && !read.capped && end === complete.length) this.#lastHeld = { frozenEnd: this.#frozenEnd, length: rest.length, result };
+      return result;
+    }
+    return this.#hold();
+  }
+
+  /** Nothing more is shown until the reply ends (`finish` shows the stored reply). */
+  #hold(text?: string): { text: string; held: boolean } {
+    this.#capped = true;
+    return { text: text ?? this.#frozenText, held: true };
+  }
+
+  #freeze(settle: Settle, complete: string): void {
+    this.#frozenText += settle.text;
+    this.#frozenEnd += settle.at;
+    this.#frozenTail = complete.slice(Math.max(0, this.#frozenEnd - 256), this.#frozenEnd);
+    this.#reshapes = settle.reshapes;
+    this.#nextFreezeTry = 0;
+  }
+
+  /**
+   * The stream is holding back text the model has written (a block not yet decided, or a limit reached):
+   * the gateway tells the client after a second (#416 PM ruling), so a hold doesn't look like a stall.
+   */
+  get holding(): boolean {
+    return this.#capped || this.#readResult.held === true;
+  }
+}
+
+/** Where the line holding `at` starts (a line feed, or a carriage return on its own, ends a line). */
+function lineStartOf(text: string, at: number): number {
+  for (let index = Math.min(at, text.length) - 1; index >= 0; index -= 1) {
+    const char = text[index];
+    if (char === "\n" || (char === "\r" && text[index + 1] !== "\n")) return index + 1;
+  }
+  return 0;
 }
 
 export type ExtractedActionProposals = {
@@ -1046,7 +1317,7 @@ export function extractActionProposals(
   let egressProposalError: string | undefined;
   const split = splitProposalBlocks(replyText);
   const seenBlocks = options.repeatedBlocksOnce ? new Set<string>() : undefined;
-  for (const { kind: fenceKind, body } of split.blocks) {
+  for (const { kind: fenceKind, body, unterminated } of split.blocks) {
     // An empty block is noise, not a proposal: dropped without a word, as before.
     if (!body.trim()) continue;
     const blockKey = `${fenceKind}\n${body.trim()}`;
@@ -1066,13 +1337,21 @@ export function extractActionProposals(
         if (path && content && !memory && !PROPOSAL_UNSAFE_NAME.test(path)) memory = { path, content };
       } else if (fenceKind === "persona") {
         if (!persona) {
-          const base = parsePersonaProposal(parsed);
+          // A field the persona doesn't have (tools, permissions...) is refused, not ignored (#416): the
+          // agent then learns it can't grant itself anything that way, and nothing it asked for is
+          // quietly half-applied.
+          const extra = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? Object.keys(parsed as Record<string, unknown>).some((key) => !PERSONA_PROPOSAL_FIELDS.includes(key))
+            : false;
+          const base = extra ? undefined : parsePersonaProposal(parsed);
           const components = base ? checkPersonaComponentsProposal((parsed as Record<string, unknown>).components) : undefined;
           if (base && components?.ok) {
             persona = base;
             personaComponents = components.components;
           } else if (components && !components.ok) {
             personaProposalError ??= components.error;
+          } else if (extra) {
+            personaProposalError ??= `it has a field other than ${PERSONA_PROPOSAL_FIELDS.join(", ")}`;
           } else {
             personaProposalError ??= "its id, name, voice, working style or boundaries don't hold up (see their limits)";
           }
@@ -1101,13 +1380,14 @@ export function extractActionProposals(
     } catch {
       // malformed proposal blocks are dropped from the reply, never applied;
       // a persona's is said in the reply (#125 review)
-      if (fenceKind === "persona" && !persona) personaProposalError ??= "its block isn't valid JSON, or couldn't be read";
+      if (fenceKind === "persona" && !persona) personaProposalError ??= unterminated ? "its block never closes, and what follows the fence isn't valid JSON" : "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "skill" && !skill) skillProposalError ??= "its block isn't valid JSON, or couldn't be read";
       if (fenceKind === "network" && !egress) egressProposalError ??= "its block isn't valid JSON, or couldn't be read";
     }
   }
   return {
-    text: split.text.trim(),
+    // Trimmed as a part is (assistantPartText): a leading indent stays, so an example there stays code (#416 review).
+    text: assistantPartText(split.text),
     memory,
     mutations,
     persona,
@@ -1138,7 +1418,7 @@ export function extractMemoryProposal(replyText: string): { text: string; propos
  */
 export function stripProposalFences(text: string): string {
   const split = splitProposalBlocks(text);
-  return split.blocks.length === 0 ? text : split.text.trim();
+  return split.blocks.length === 0 ? text : assistantPartText(split.text);
 }
 
 /**
@@ -1214,12 +1494,18 @@ export function applyActionProposalDiscipline(params: {
    * only on the owner's turns: the caller leaves it out for anyone else.
    */
   approvalsNote?: string;
+  /**
+   * One line per persona proposal refused, or recorded with ids left out (#416): the reason code,
+   * the persona's id when it parsed, and the runtime's reason. Nothing else from the proposal. The
+   * gateway writes it to its log, so a refusal is never silent there.
+   */
+  logProposal?: (line: string) => void;
 }): { text: string; content: unknown; events: TranscriptEntry[]; proposals: ProposedAction[] } {
   const proposed = extractActionProposals(params.replyText, { repeatedBlocksOnce: params.repeatedBlocksOnce === true });
   // The notes below are the runtime's, said from this turn's state. A copy the model wrote itself
   // (read from an earlier reply that ended with one) is taken out first, so the reply never says a
   // proposal is waiting, or wasn't saved, when this turn didn't do that (#307).
-  const extracted = { ...proposed, text: stripGatewayNotes(proposed.text).trim() };
+  const extracted = { ...proposed, text: assistantPartText(stripGatewayNotes(proposed.text)) };
   // Sanitize content always: proposals may exist in content even when text
   // is already clean (diverging shapes), and a ~~~ or bare-fence block has
   // no "```mindstone-" to probe for (#105 review).
@@ -1241,18 +1527,22 @@ export function applyActionProposalDiscipline(params: {
   // Only component cards count toward the component caps: a plain skill
   // proposal (#104) never does (#125 review).
   const pendingComponents = (kind: ProposedActionKind) => pending.filter((action) => action.kind === kind && mine(action) && liveComponent(action)).length;
-  const components = extracted.personaComponents;
+  const parsedComponents = extracted.personaComponents;
   const overCap = (count: number, kind: ProposedActionKind) => count > 0 && count + pendingComponents(kind) > MAX_PENDING_COMPONENTS;
   // A persona proposal and each of its new components wait on their own
   // cards; if any kind it brings is at its cap, the whole proposal is dropped (#125).
   const capped = Boolean(params.allowPersona && extracted.persona) && (
     pendingPersonas >= MAX_PENDING_PERSONAS
-    || overCap(components?.skills.length ?? 0, "skill_install")
-    || overCap(components?.workflows.length ?? 0, "workflow_create")
-    || overCap(components?.knowledgebases.length ?? 0, "persona_kb_create")
+    || overCap(parsedComponents?.skills.length ?? 0, "skill_install")
+    || overCap(parsedComponents?.workflows.length ?? 0, "workflow_create")
+    || overCap(parsedComponents?.knowledgebases.length ?? 0, "persona_kb_create")
   );
-  const catalog = params.allowPersona && !capped && extracted.persona && components ? params.componentCatalog?.() : undefined;
-  const unknownComponent = catalog && components ? unknownPersonaComponent(components, catalog) : undefined;
+  const catalog = params.allowPersona && !capped && extracted.persona && parsedComponents ? params.componentCatalog?.() : undefined;
+  // Listed ids this install doesn't have are left out and said (#416); only what narrows is lenient.
+  const narrowed = catalog && parsedComponents ? narrowPersonaComponents(parsedComponents, catalog) : undefined;
+  const unknownComponent = narrowed && !narrowed.ok ? narrowed.error : undefined;
+  const components = narrowed?.ok ? narrowed.components : parsedComponents;
+  const droppedComponents = narrowed?.ok ? narrowed.dropped : [];
   const persona = params.allowPersona && !capped && !unknownComponent ? extracted.persona : undefined;
   // A separate skill proposal with the id of a skill the persona brings is
   // dropped: approving one would replace what was reviewed on the other (#125 review).
@@ -1275,8 +1565,9 @@ export function applyActionProposalDiscipline(params: {
   const egress = egressWanted && !egressDrop ? egressWanted : undefined;
   // A dropped proposal is said, not swallowed: the owner reads why in the reply.
   const refused = params.allowPersona
-    ? extracted.personaProposalError ?? (unknownComponent ? `${unknownComponent}; list only the ids your instructions give for this install, or leave the list out` : undefined)
+    ? extracted.personaProposalError ?? (unknownComponent ? (/; list the /.test(unknownComponent) ? unknownComponent : `${unknownComponent}; list only the ids your instructions give for this install, or leave the list out`) : undefined)
     : undefined;
+  const droppedText = persona && droppedComponents.length ? describeDroppedComponents(droppedComponents) : "";
   const extraBlocks = persona ? extracted.personaBlocksDropped ?? 0 : 0;
   const cappedNote = [
     capped
@@ -1284,6 +1575,7 @@ export function applyActionProposalDiscipline(params: {
       : refused
         ? `${PERSONA_REFUSED_NOTE_START}${refused}.)`
         : "",
+    droppedText ? `${PERSONA_DROPPED_NOTE_START}${droppedText}.)` : "",
     extraBlocks > 0 ? extraPersonaBlocksNote(extraBlocks) : "",
     skillClash && params.allowSkill ? ((extracted.skillBlocksDropped ?? 0) > 0 ? SKILL_CLASH_EXTRA_NOTE : SKILL_CLASH_NOTE) : "",
     params.allowSkill && extracted.skillProposalError ? `${SKILL_REFUSED_NOTE_START}${extracted.skillProposalError}.)` : "",
@@ -1296,6 +1588,7 @@ export function applyActionProposalDiscipline(params: {
   const drops: Array<{ reason: string; text: string }> = [
     ...(capped ? [{ reason: "too_many_pending", text: "persona proposal dropped: too many proposals already pending" }] : []),
     ...(!capped && refused ? [{ reason: "invalid_proposal", text: `persona proposal dropped: ${refused}` }] : []),
+    ...(droppedText ? [{ reason: "components_dropped", text: `persona proposal recorded without: ${droppedText}` }] : []),
     ...(extraBlocks > 0 ? [{ reason: "extra_persona_blocks", text: `${extraBlocks} other persona block(s) dropped: one per reply` }] : []),
     ...(skillClash && params.allowSkill ? [{ reason: "skill_id_clash", text: "skill proposal dropped: the persona brings a skill with the same id" }] : []),
     ...(params.allowSkill && extracted.skillProposalError ? [{ reason: "invalid_skill_proposal", text: `skill proposal dropped: ${extracted.skillProposalError}` }] : []),
@@ -1304,6 +1597,13 @@ export function applyActionProposalDiscipline(params: {
     ...(params.allowNetwork && extracted.egressProposalError ? [{ reason: "invalid_network_proposal", text: `network proposal dropped: ${extracted.egressProposalError}` }] : []),
     ...(params.allowNetwork && (extracted.egressBlocksDropped ?? 0) > 0 ? [{ reason: "extra_network_blocks", text: `${extracted.egressBlocksDropped} other network block(s) dropped: one per reply` }] : []),
   ];
+  for (const drop of drops) {
+    if (/network|skill/.test(drop.reason)) continue;
+    // The reason code, the persona's id and where it came from: the reason itself is in the transcript.
+    const id = extracted.persona?.id;
+    const what = drop.reason === "components_dropped" ? "recorded with listed ids left out" : drop.reason === "extra_persona_blocks" ? "other blocks dropped" : "refused";
+    params.logProposal?.(`[mindstone] persona proposal ${what} (${drop.reason}${id ? `, persona ${id}` : ""}, ${params.origin})`);
+  }
   const cappedEvents = params.sessionKey
     ? drops.map((drop) => appendTranscriptEntry({
         sessionKey: params.sessionKey!,
@@ -1312,7 +1612,7 @@ export function applyActionProposalDiscipline(params: {
         text: drop.text,
         source: params.source,
         runId: params.runId,
-        metadata: { event: /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
+        metadata: { event: drop.reason === "components_dropped" ? "persona_proposal_narrowed" : /network/.test(drop.reason) ? "network_proposal_dropped" : /skill/.test(drop.reason) ? "skill_proposal_dropped" : "persona_proposal_dropped", reason: drop.reason, origin: params.origin },
       }))
     : [];
   if (!extracted.memory && !extracted.mutations.length && !persona && !skill && !egress) {
@@ -1326,9 +1626,10 @@ export function applyActionProposalDiscipline(params: {
         sessionKey: params.sessionKey,
         agentId: params.agentId,
         createdAt: new Date().toISOString(),
-        summary: `persona proposal from ${params.origin}: ${persona.name} (${persona.id})`,
+        summary: `persona proposal from ${params.origin}: ${persona.name} (${persona.id})${droppedText ? `; dropped: ${droppedText}` : ""}`,
         persona,
         ...(components ? { components: components.listed } : {}),
+        ...(droppedComponents.length ? { componentsDropped: droppedComponents } : {}),
       })
     : undefined;
   // Each new component on its own card, linked to the persona's (#125).
