@@ -515,9 +515,10 @@ console.log("ok: a gateway on a Pi base without the hook logs why at start");
 process.exit(0);
 TS
 
-# 7. Connector and stored secrets: a connector's token setting (a file, then a variable), a stored secret
-#    named as an MCP server's token, and the stored secret holding the web search key are refused when the
-#    value holds a gateway credential inside a longer value. The connector is the loopback one (no network);
+# 7. Connector and stored secrets: a connector's token setting (a file, then a variable), and a stored secret
+#    named as an MCP server's token, as the web search key, as a hosted provider's API key or in a local
+#    provider's registration are refused when the value holds a gateway credential inside a longer value.
+#    The connector is the loopback one (no network);
 #    the web search provider's address is answered in the gateway's process by a stand-in, so nothing leaves.
 SECRETS_DIR="${TEMP_RUNTIME}/mindstone/secrets"
 mkdir -p "${SECRETS_DIR}"
@@ -577,6 +578,20 @@ echo "secret ks-mcp.secret: $(tr -d '\n' <<<"${answer}" | cut -c1-120)"
 answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/mcp/servers/ks-mcp" -d '{"url":"https://mcp.example.com/mcp","secret":"ks-mcp.secret"}')"
 echo "MCP server with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
 [[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "a stored secret holding a gateway credential was accepted as an MCP server's token: ${answer}"
+# The API key route and local provider registration read a stored secret through the same guards.
+for name in ks-auth.secret ks-reg.secret; do
+  answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/secrets/${name}" -d "{\"value\":\"${name%%.*}-${SMOKE_GW_TOKEN}\"}")"
+  [[ "${answer}" == *"(200)" ]] || fail "the stored secret ${name} could not be set up: ${answer}"
+done
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/auth/openai" -d '{"secret":"ks-auth.secret"}')"
+echo "API key route with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "the API key route accepted a stored secret holding a gateway credential: ${answer}"
+[[ "${answer}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "the API key route's answer echoes the value"
+answer="$(curl -s -w ' (%{http_code})' "${ADMIN_AUTH[@]}" -X POST "${BASE}/admin/providers/openai-compatible" -d "{\"secret\":\"ks-reg.secret\",\"baseUrl\":\"http://127.0.0.1:${STUB_PORT}/reg-secret/v1\"}")"
+echo "provider registration with that secret: $(tr -d '\n' <<<"${answer}" | cut -c1-160)"
+[[ "${answer}" == *"(422)" && "${answer}" == *"that is a gateway credential"* ]] || fail "provider registration accepted a stored secret holding a gateway credential: ${answer}"
+[[ "${answer}" != *"${SMOKE_GW_TOKEN}"* ]] || fail "provider registration's answer echoes the value"
+! grep -q "/reg-secret/" "${STUB_LOG}" || fail "provider registration reached the address given with that secret"
 configure_secrets env
 rm -f "${TEMP_RUNTIME}/mindstone/connectors/loopback/status.json"
 start_gateway off
@@ -596,6 +611,8 @@ grep -q "setConfigValuePolicy" vendor/pi/packages/coding-agent/src/core/resolve-
 # The gateway's credential files have one rule: core's gatewayCredentialFiles.
 grep -q "return gatewayCredentialFiles(config, configPath);" packages/mindstone-gateway/src/gateway-credentials.ts || fail "hostCredentialFiles no longer returns core's gatewayCredentialFiles"
 ! grep -q "tokenFile" packages/mindstone-gateway/src/gateway-credentials.ts || fail "gateway-credentials.ts has its own copy of the credential file rule"
+# Every stored-secret read goes through readProviderSecret: no route compares a value to the gateway's credentials itself.
+! grep -q "holdsGatewayCredential(" packages/mindstone-gateway/src/index.ts || fail "a route compares a stored secret to the gateway's credentials itself"
 
 [[ "${failures}" == "0" ]] || { echo "FAIL: ${failures} failing step(s)" >&2; exit 1; }
 echo "== Provider key sources smoke test passed =="
