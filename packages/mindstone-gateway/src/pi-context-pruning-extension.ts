@@ -369,9 +369,10 @@ function withCurrentUsage(messages: MindStonePiContextMessage[], counts: WindowR
 }
 
 /**
- * The margin, per session and per model (#519): the provider's own count of the last request this window sent,
- * over the window's characters / 4 for it, kept in [1.0, 1.5]; the fixed 1.10 until that has been seen, after a
- * gateway restart, after a model switch, and when the provider reports no usage. In memory only.
+ * The margin, one calibration slot per session (#519): the provider's own count of the last request this window
+ * sent, over the window's characters / 4 for it, kept in [1.0, 1.5]; the fixed 1.10 until that has been seen, after
+ * a gateway restart and after a model switch. When a reply comes back with no usage, the last calibrated value is
+ * kept. In memory only.
  */
 const lastRequests = new Map<string, { modelKey: string; estimate: number; seenReply: number; margin?: number }>();
 const LAST_REQUESTS_MAX = 2_000;

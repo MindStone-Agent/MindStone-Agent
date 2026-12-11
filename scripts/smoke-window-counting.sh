@@ -115,7 +115,18 @@ const marginOf = (log) => (log.match(/margin (calibrated|fixed) (\d\.\d\d)/) ?? 
   const session = typeof ext.windowSessionModel === "function" ? ext.windowSessionModel : () => ({ maxTokens: NaN });
   check("sliding_window on a 32,768 window: the reply budget is the window's reservation (8,192)", session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens === 8192, session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens);
   check("sliding_window on a 128,000 window: the reply budget stays 16,384", session({ contextWindow: 128_000, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens === 16384, session({ contextWindow: 128_000, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens);
-  check("auto_compact: the reply budget isn't changed", session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens === 16384, session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens);
+  // The model info the gateway reports (listModels, the reply's model): the effective limit, not the catalog's.
+  const executor = await import(`${root}/packages/mindstone-gateway/dist/pi-session-executor.js`);
+  if (typeof executor.toModelInfo === "function") {
+    const info = (maxTokens, contextWindow, mode) => executor.toModelInfo({ provider: "p", id: "m", name: "m", contextWindow, maxTokens }, { mode });
+    const capped = info(64_000, 200_000, "sliding_window").maxOutputTokens;
+    check("model info, sliding_window: a model whose maxTokens is above a quarter of its window reports the capped value (50,000)", capped === 50_000, capped);
+    const small = info(16_384, 128_000, "sliding_window").maxOutputTokens;
+    check("model info, sliding_window: a model under the cap reports its maxTokens", small === 16_384, small);
+    const auto = info(64_000, 200_000, "auto_compact").maxOutputTokens;
+    check("model info, auto_compact: the catalog's maxTokens", auto === 64_000, auto);
+  } else check("model info: toModelInfo is exported", false, "not exported");
+check("auto_compact: the reply budget isn't changed", session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens === 16384, session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens);
 }
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 NODE

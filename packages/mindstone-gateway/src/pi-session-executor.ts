@@ -413,13 +413,18 @@ function splitProviderModel(modelId: string | undefined): { provider?: string; m
   return { provider: modelId.slice(0, slash), modelId: modelId.slice(slash + 1) };
 }
 
-function toModelInfo(model: PiModel): MindStoneModelInfo {
+/**
+ * What the gateway reports for a model on this route (#519): its reply limit is the one the session runs with, which in
+ * sliding_window mode is at most a quarter of the window (windowSessionModel), not the catalog's maxTokens.
+ */
+export function toModelInfo(model: PiModel, contextManagement?: ContextManagementPolicy): MindStoneModelInfo {
+  const effective = windowSessionModel(model, contextManagement);
   return {
     id: `${model.provider}/${model.id}`,
     provider: model.provider,
     name: model.name,
     contextWindowTokens: model.contextWindow,
-    maxOutputTokens: model.maxTokens,
+    maxOutputTokens: effective.maxTokens,
   };
 }
 
@@ -1379,12 +1384,12 @@ export class PiSessionExecutor implements MindStoneModelProvider {
 
   async listModels(): Promise<MindStoneModelInfo[]> {
     const { registry } = await this.#load();
-    return registry.getAll().map(toModelInfo);
+    return registry.getAll().map((model) => toModelInfo(model, this.#contextManagement));
   }
 
   async listAvailableModels(): Promise<MindStoneModelInfo[]> {
     const { registry } = await this.#load();
-    return registry.getAvailable().map(toModelInfo);
+    return registry.getAvailable().map((model) => toModelInfo(model, this.#contextManagement));
   }
 
   async listProviders(): Promise<MindStoneProviderInfo[]> {
@@ -1518,7 +1523,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
           reason: "pi_agent_session_compact_completed",
           sessionKey: input.sessionKey,
           agentId: input.agentId,
-          model: toModelInfo(model),
+          model: toModelInfo(model, this.#contextManagement),
           startedAt,
           completedAt: new Date().toISOString(),
           durationMs: Math.max(0, Date.now() - startedMs),
@@ -1677,7 +1682,7 @@ export class PiSessionExecutor implements MindStoneModelProvider {
         return {
           role: "assistant",
           text,
-          model: toModelInfo(model),
+          model: toModelInfo(model, this.#contextManagement),
           raw: {
             sessionId: session.sessionId,
             sessionFile,
