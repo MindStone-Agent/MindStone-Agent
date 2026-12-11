@@ -20,6 +20,8 @@
 #              characters / 4 (the margin stays at 1.00).
 #   wide       A model registered with maxTokens equal to the window: the reply's reservation is capped, so the window
 #              still keeps a sensible conversation, with no refusal.
+#   threshold  Sliding window with a 99% ceiling and Pi's reserve at 60,000, so Pi's threshold comes well before the
+#              window's: Pi still never summarizes (#509: in sliding_window mode its threshold compaction is off).
 #   auto       auto_compact mode: Pi summarizes after the same turn as before this change (turn 21), and the window
 #              writes nothing.
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-long-conversation-mutation.sh reads them). Binds gateway
@@ -140,11 +142,14 @@ config() {
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
 const s = process.env.SCENARIO;
-const model = { window: "stub/stub-model", oversized: "stub/stub-model", owner: "stub/stub-owner", dense: "dense/dense-model", sparse: "sparse/sparse-model", wide: "wide/wide-model", auto: "stub/stub-model" }[s];
+const model = { threshold: "stub/stub-model", window: "stub/stub-model", oversized: "stub/stub-model", owner: "stub/stub-owner", dense: "dense/dense-model", sparse: "sparse/sparse-model", wide: "wide/wide-model", auto: "stub/stub-model" }[s];
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true } } };
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: model, pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: model, identityPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/IDENTITY.md", userPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/USER.md" } };
-if (s === "auto") c.contextManagement = { mode: "auto_compact" }; else delete c.contextManagement;
+if (s === "auto") c.contextManagement = { mode: "auto_compact" };
+else if (s === "threshold") c.contextManagement = { mode: "sliding_window", ceilingPercent: 99, floorPercent: 70 };
+else delete c.contextManagement;
+if (s === "threshold") c.routing.pi.compaction = { reserveTokens: 60000 };
 if (s === "owner") {
   c.personas = { ...(c.personas ?? {}), active: "personal-assistant" };
   c.skills = { ...(c.skills ?? {}), loadOnDemand: false };
@@ -195,6 +200,7 @@ run dense 30
 for n in 31 32 33; do reply dense "${n}" "$(turn dense "${n}" "" stub/stub-model)"; done
 run sparse 25
 run wide 30
+run threshold 26
 run auto 22
 
 # The gateway transcript of the window conversation: every user turn kept.
@@ -287,6 +293,13 @@ check("owner: every request leaves the reply its full budget (16,384)", fullBudg
 check("owner: what is sent stays between the floor and the ceiling on every turn", ownerCut > 0 && band(owner, ownerCut).length === 0, `${band(owner, Math.max(ownerCut, 0)).length} requests out of band: ${JSON.stringify(band(owner, Math.max(ownerCut, 0)).slice(0, 3).map(counted))}`);
 const ownerCuts = cuts.owner ?? [];
 const cutTurns = owner.map((r, i) => (r.userMarkers.length < i + 1 ? i + 1 : 0)).filter(Boolean);
+// The log line's counts are what the stub was sent: the system prompt and the tool schemas, by characters / 4.
+const near = (a, b, tolerance) => b > 0 && Math.abs(a - b) / b <= tolerance;
+const countedRight = ownerCuts.length > 0 && ownerCuts.every((c) => {
+  const m = c.line.match(/system (\d+), tools (\d+)/);
+  return m && near(Number(m[1]), first.systemChars / 4, 0.1) && near(Number(m[2]), first.toolsChars / 4, 0.25);
+});
+check("owner: the window counts the system prompt and the tool schemas it is sent", countedRight, `stub: system ${Math.ceil((first?.systemChars ?? 0) / 4)}, tools ${Math.ceil((first?.toolsChars ?? 0) / 4)}; log ${JSON.stringify(ownerCuts[0]?.line ?? null)}`);
 check("owner: each cut writes one window log line naming what it counted", cutTurns.length > 0 && cutTurns.every((t) => ownerCuts.filter((c) => c.n === t).length >= 1) && ownerCuts.every((c) => /left out \d+ of \d+ messages: estimated \d+ of 128000 \(system \d+, tools \d+, messages \d+, reply 16384; margin (calibrated|fixed) \d\.\d\d\)/.test(c.line)), `cut turns ${JSON.stringify(cutTurns)}; log lines ${JSON.stringify(ownerCuts.slice(0, 2))}`);
 
 // dense
@@ -309,6 +322,12 @@ check("wide: a model with maxTokens equal to the window gets no refusal", overfl
 const wideCut = wide.findIndex((r) => !r.userMarkers.includes("TURN-01"));
 const wideKept = wide.slice(Math.max(wideCut, 0)).map((r) => r.userMarkers.length);
 check("wide: the window still keeps a sensible conversation (8 or more turns, reply reservation capped at a quarter)", wideCut > 0 && wideKept.every((k) => k >= 8) && (cuts.wide ?? []).every((c) => /reply 32000;/.test(c.line)), `turns kept after the cut ${JSON.stringify(wideKept.slice(0, 5))}; ${JSON.stringify((cuts.wide ?? []).slice(0, 1))}`);
+
+// threshold
+check("threshold: Pi's threshold comes before the window's and still doesn't summarize", summaryTurns("threshold").length === 0 && (cuts.threshold ?? []).length > 0, `summaries after turns ${JSON.stringify(summaryTurns("threshold"))}; window cuts ${(cuts.threshold ?? []).length}`);
+check("threshold: every turn answered", allAnswered("threshold", 26) === "", allAnswered("threshold", 26));
+// At a 99% ceiling only Pi's 4,096 (counted by the window) keeps the reply's room: without it Pi would lower the budget.
+check("threshold: every request leaves the reply its full budget", fullBudget(turnsOf("threshold"), 4096).length === 0, `reply budget cut on ${JSON.stringify(fullBudget(turnsOf("threshold"), 4096))}`);
 
 // auto
 check("auto_compact: Pi summarizes after the same turn as before (turn 21)", JSON.stringify(summaryTurns("auto").slice(0, 1)) === "[21]", `first summary after turn ${summaryTurns("auto")[0] ?? "none"}`);
