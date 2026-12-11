@@ -226,6 +226,12 @@ export type MindStoneRoutingConfig = {
    */
   nonOwnerAgents?: string[];
   /**
+   * The models agents may use (#538), each written as provider/model. Unset: every model. The Console marks
+   * the rest "not allowed" in `/admin/models`, and `mindstone doctor` flags an agent on a model outside the
+   * list; that agent keeps working. Checked by modelAllowlist.
+   */
+  availableModels?: string[];
+  /**
    * Delegation (#177): on the `pi-session` route, a `delegate` tool lets the agent hand a task to
    * another configured agent (or to itself, with a fresh context). The child runs one turn of that
    * agent, with that agent's persona and model, and the same audience, tools and scope as the turn

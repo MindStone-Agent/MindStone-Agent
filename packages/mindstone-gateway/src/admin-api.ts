@@ -17,6 +17,7 @@ import {
   getMindStoneSystemStatus,
   readAgentDescription,
   agentDescriptionProblem,
+  modelAllowlist,
   resolveGatewayAuthRequirement,
   type MindStoneConfig,
   BUILT_IN_MINDSTONE_PROFILES,
@@ -499,6 +500,10 @@ const SAFE_SETTINGS: Array<{ pattern: string; value: Check }> = [
   // Which model describes images for a model that can't see them (#228). Like defaultModel, it
   // names a model already set up; it sends each turn's images to that model's provider.
   { pattern: "routing.visionModel", value: isShortText },
+  // The models agents may use (#538). Widening and narrowing are both free: the list only narrows what
+  // agents.*.defaultModel (free) can already reach, and nothing is enforced at turn time. Clearing is free;
+  // a value that isn't a valid list is not (and validateMindStoneConfig refuses it).
+  { pattern: "routing.availableModels", value: (value) => value === undefined || modelAllowlist({ routing: { availableModels: value as string[] } }).kind === "list" },
   // The background decision model and writer (#317 phase 2): each sends every owner turn to its
   // model's provider in the background, so setting or changing one needs the permission, like a
   // provider. Clearing one is free (no decision model means learning is off).

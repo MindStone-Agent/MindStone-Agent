@@ -40,7 +40,8 @@ import { agentDescriptionProblem } from "../config/agent-description.js";
 import type { MindStoneConfig } from "../config/types.js";
 import { classificationDoctorChecks } from "../classification/doctor.js";
 import { MCP_STACK_URLS_ENV, mcpStackUrlList, mcpStackUrlListRefusal } from "../mcp/address.js";
-import { resolveAgentModelId } from "../chat/run.js";
+import { isAgentModelAlias, resolveAgentModelId } from "../chat/run.js";
+import { modelAllowed, modelAllowlist } from "../config/model-allowlist.js";
 import type { MindStoneDoctorCheck, MindStoneDoctorReport, MindStoneDoctorSeverity } from "./types.js";
 
 /**
@@ -620,6 +621,28 @@ export function getMindStoneDoctorReport(options: MindStoneDoctorOptions = {}): 
     const unknown = nonOwnerAgents.filter((id) => !Object.prototype.hasOwnProperty.call(config?.agents ?? {}, id));
     const named = [...new Set(["default", ...nonOwnerAgents.filter((id) => !unknown.includes(id))])].join(", ");
     check(checks, unknown.length > 0 ? "warn" : "pass", "routing.nonOwnerAgents", "Regular users can address only the agents an admin listed", unknown.length > 0 ? `${named}; not configured as agents: ${unknown.join(", ")}` : named);
+  }
+
+  // The models agents may use (#538). Nothing is enforced at turn time: an agent on a model outside the list
+  // keeps working. No line at all while the list is unset, so an install without one reads as before.
+  {
+    const allowlist = modelAllowlist(config);
+    if (allowlist.kind === "invalid") {
+      check(checks, "warn", "routing.availableModels", "routing.availableModels is ignored", `${allowlist.problem}; until it is fixed every model counts as allowed`);
+    } else if (allowlist.kind === "list") {
+      const defaultAgentId = config?.routing?.defaultAgentId ?? "default";
+      const outside: string[] = [];
+      for (const id of [...new Set([defaultAgentId, ...Object.keys(config?.agents ?? {})])]) {
+        const model = resolveAgentModelId({ config, agentId: id });
+        // "mindstone/<agent>" is a placeholder for the agent's own model, not a model choice.
+        if (!isAgentModelAlias(model, config) && !modelAllowed(allowlist, model)) outside.push(`${id} (${model})`);
+      }
+      if (outside.length > 0) {
+        check(checks, "warn", "routing.availableModels", "Some agents use a model outside routing.availableModels", `${outside.join(", ")}. They keep working; choose a model from the list for each, or add the model to the list`);
+      } else {
+        check(checks, "pass", "routing.availableModels", "Every agent uses a model in routing.availableModels", `${allowlist.ids.size} model${allowlist.ids.size === 1 ? "" : "s"} allowed`);
+      }
+    }
   }
 
   const piSessionSafety = getPiSessionSafetyStatus({
