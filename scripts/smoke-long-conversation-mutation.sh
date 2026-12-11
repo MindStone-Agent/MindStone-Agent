@@ -33,7 +33,8 @@ run_smoke() {
 
 build || { echo "the unmutated copy does not build:"; tail -20 "${WORK}/build.log"; exit 1; }
 if ! run_smoke; then echo "the unmutated copy fails the smoke:"; tail -30 "${WORK}/smoke.log"; exit 1; fi
-echo "unmutated copy: smoke passes"
+CHECKS="$(grep -cE "^(ok|FAIL) " "${WORK}/smoke.log")"
+echo "unmutated copy: smoke passes (${CHECKS} checks)"
 
 # name | file | text to find (exactly once; \n is a line break) | replacement | a check that must fail (the start of its name)
 # No field may hold a "|" (the separator): write a mutant's logic without "||".
@@ -50,6 +51,7 @@ the margin is kept across a model switch|packages/mindstone-gateway/src/pi-conte
 the stale usage isn't replaced after a cut|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|      return { messages: withCurrentUsage(cut.messages, counts) };|      return { messages: cut.messages };|threshold: every request leaves the reply its full budget
 the reply's reservation isn't capped|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  return Math.min(asked, Math.floor(contextWindowTokens * WINDOW_REPLY_SHARE_MAX));|  return asked + 0 * WINDOW_REPLY_SHARE_MAX;|wide: the window still keeps a sensible conversation
 the window also loads in auto_compact mode|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|    createMindStoneContextPruningExtension(options.contextManagement),|    createMindStoneContextPruningExtension({ mode: "sliding_window" }),|auto_compact: the window writes nothing
+the reply budget isn't the window's reservation|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  return reserved > 0 && reserved < asked ? { ...model, maxTokens: reserved } : model;|  return reserved < 0 ? { ...model, maxTokens: reserved } : model;|small: a reply that fills its budget isn't summarized
 EOT
 
 survivors=()
@@ -78,8 +80,12 @@ while IFS= read -r line; do
   if ! build; then echo "DOES NOT BUILD: ${name}"; tail -5 "${WORK}/build.log"; survivors+=("${name} (does not build)"); continue; fi
   if run_smoke; then
     echo "SURVIVED: ${name}"; survivors+=("${name}")
+  elif [[ "$(grep -cE "^(ok|FAIL) " "${WORK}/smoke.log")" != "${CHECKS}" ]]; then
+    # A kill needs the whole smoke to have run: a crash or a hang that stops it early fails checks for the wrong reason.
+    echo "STOPPED EARLY: ${name} ($(grep -cE "^(ok|FAIL) " "${WORK}/smoke.log") of ${CHECKS} checks reported)"; tail -5 "${WORK}/smoke.log"
+    survivors+=("${name} (the smoke stopped early)")
   elif grep -qF "FAIL ${expected}" "${WORK}/smoke.log"; then
-    echo "killed: ${name} (FAIL ${expected})"
+    echo "killed: ${name} (FAIL ${expected}; ok $(grep -c "^ok " "${WORK}/smoke.log") of ${CHECKS})"
   else
     echo "FAILED ANOTHER WAY: ${name} (expected FAIL ${expected})"; grep -E "^FAIL" "${WORK}/smoke.log" | head -3; tail -5 "${WORK}/smoke.log"
     survivors+=("${name} (not killed by its check)")

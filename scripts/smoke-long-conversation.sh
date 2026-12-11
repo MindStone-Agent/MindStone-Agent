@@ -25,6 +25,12 @@
 #              the first cut keeps the reply's full budget (the last reply's stale usage is replaced).
 #   band       The same 99% ceiling with short turns stepping just below it: the reply keeps its full budget (Pi's
 #              4,096 is counted).
+#   ratio2     A provider counting 1.6 times characters / 4: the margin stops at its 1.50 bound (the direct check covers 2.0).
+#   rich       A conversation with tool calls, tool results, thinking and images (the stub answers each turn with thinking
+#              and a tool call first): no refusal, every turn answered, the window cuts and stays under the ceiling.
+#   small      A 32,768-token model registered without maxTokens (Pi asks for 16,384), every fifth reply filling its
+#              budget, "Always keep" at 6 messages: the reply's budget is the window's reservation (8,192), so a full
+#              reply stops there and Pi doesn't read it as context pressure and summarize.
 #   auto       auto_compact mode: Pi summarizes after the same turn as before this change (turn 21), and the window
 #              writes nothing.
 # Each check prints "FAIL <name>" when it fails (scripts/smoke-long-conversation-mutation.sh reads them). Binds gateway
@@ -36,7 +42,7 @@ TEMP_RUNTIME="$(mktemp -d "${TMPDIR:-/tmp}/mindstone-agent-long-conversation.XXX
 SMOKE_PORT_BASE="${MINDSTONE_SMOKE_PORT_BASE:-19800}"
 GATEWAY_PORT="$((SMOKE_PORT_BASE + 132))"
 cleanup() {
-  for pid in ${gateway_pid:-} ${stub_pid:-} ${dense_pid:-} ${sparse_pid:-} ${wide_pid:-} ${embed_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
+  for pid in ${gateway_pid:-} ${stub_pid:-} ${dense_pid:-} ${sparse_pid:-} ${wide_pid:-} ${ratio2_pid:-} ${rich_pid:-} ${small_pid:-} ${embed_pid:-}; do kill "${pid}" >/dev/null 2>&1 || true; done
   # LONG_CONVERSATION_KEEP=<folder>: keep the stubs' record, the replies, the window's log lines and the gateway log there.
   if [[ -n "${LONG_CONVERSATION_KEEP:-}" ]]; then mkdir -p "${LONG_CONVERSATION_KEEP}" && cp -R "${TEMP_RUNTIME}"/requests.jsonl "${TEMP_RUNTIME}"/replies.tsv "${TEMP_RUNTIME}"/cuts.tsv "${TEMP_RUNTIME}"/gateway.log "${TEMP_RUNTIME}"/pi-sessions "${LONG_CONVERSATION_KEEP}/" 2>/dev/null || true; fi
   rm -rf "${TEMP_RUNTIME}"
@@ -63,6 +69,12 @@ STUB_COUNT_COMPLETION=1 STUB_TOKEN_RATIO=0.8 STUB_LONG_WINDOW="${WINDOW}" node "
 sparse_pid=$!
 STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/wide.json" &
 wide_pid=$!
+STUB_COUNT_COMPLETION=1 STUB_TOKEN_RATIO=1.6 STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/ratio2.json" &
+ratio2_pid=$!
+STUB_COUNT_COMPLETION=1 STUB_RICH=1 STUB_LONG_WINDOW="${WINDOW}" node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/rich.json" &
+rich_pid=$!
+STUB_COUNT_COMPLETION=1 STUB_LENGTH_BELOW=16384 STUB_LENGTH_EVERY=5 STUB_LONG_WINDOW=32768 node "${PROJECT_ROOT}/scripts/stub-long-conversation.mjs" >"${TEMP_RUNTIME}/small.json" &
+small_pid=$!
 # The embedder for Ranked Recall: shared words give similar vectors (a hashed bag of words).
 node -e '
 const { createServer } = require("node:http");
@@ -74,10 +86,13 @@ const server = createServer((req, res) => { let raw = ""; req.on("data", (c) => 
 server.listen(0, "127.0.0.1", () => console.log(JSON.stringify({ port: server.address().port })));
 ' >"${TEMP_RUNTIME}/embed.json" &
 embed_pid=$!
-for f in stub dense sparse wide embed; do wait_for "${TEMP_RUNTIME}/${f}.json" || { echo "the ${f} stub didn't start"; exit 1; }; done
+for f in stub dense sparse wide ratio2 rich small embed; do wait_for "${TEMP_RUNTIME}/${f}.json" || { echo "the ${f} stub didn't start"; exit 1; }; done
 export STUB_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/stub.json")/v1"
 export DENSE_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/dense.json")/v1"
 export SPARSE_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/sparse.json")/v1"
+export RATIO2_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/ratio2.json")/v1"
+export RICH_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/rich.json")/v1"
+export SMALL_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/small.json")/v1"
 export WIDE_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/wide.json")/v1"
 export EMBEDDER_BASE_URL="http://127.0.0.1:$(port_of "${TEMP_RUNTIME}/embed.json")/v1"
 export WINDOW
@@ -90,6 +105,9 @@ for (const [id, url, models] of [
   ["stub", process.env.STUB_URL!, [{ id: "stub-model", contextWindow: window, maxTokens: 4096 }, { id: "stub-owner", contextWindow: window }]],
   ["dense", process.env.DENSE_URL!, [{ id: "dense-model", contextWindow: window, maxTokens: 4096 }]],
   ["sparse", process.env.SPARSE_URL!, [{ id: "sparse-model", contextWindow: window, maxTokens: 4096 }]],
+  ["ratio2", process.env.RATIO2_URL!, [{ id: "ratio2-model", contextWindow: window, maxTokens: 4096 }]],
+  ["rich", process.env.RICH_URL!, [{ id: "rich-model", contextWindow: window, maxTokens: 4096, input: ["text", "image"] }]],
+  ["small", process.env.SMALL_URL!, [{ id: "small-model", contextWindow: 32768 }]],
   ["wide", process.env.WIDE_URL!, [{ id: "wide-model", contextWindow: window, maxTokens: window }]],
 ] as const) {
   const result = upsertIsolatedProvider(agentDir, id, { name: id, baseUrl: url, api: "openai-completions", apiKey: `${id}-synthetic-key`, models: models as never });
@@ -145,12 +163,13 @@ config() {
 const fs = require("fs"); const p = process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/config.json";
 const c = JSON.parse(fs.readFileSync(p, "utf8"));
 const s = process.env.SCENARIO;
-const model = { band: "stub/stub-model", threshold: "stub/stub-model", window: "stub/stub-model", oversized: "stub/stub-model", owner: "stub/stub-owner", dense: "dense/dense-model", sparse: "sparse/sparse-model", wide: "wide/wide-model", auto: "stub/stub-model" }[s];
+const model = { ratio2: "ratio2/ratio2-model", rich: "rich/rich-model", small: "small/small-model", band: "stub/stub-model", threshold: "stub/stub-model", window: "stub/stub-model", oversized: "stub/stub-model", owner: "stub/stub-owner", dense: "dense/dense-model", sparse: "sparse/sparse-model", wide: "wide/wide-model", auto: "stub/stub-model" }[s];
 c.gateway = { ...(c.gateway ?? {}), auth: { mode: "token", tokenEnv: "MS_SMOKE_TOKEN" }, http: { chatCompletions: { enabled: true } } };
 c.routing = { mode: "pi-session", defaultAgentId: "default", defaultModel: model, pi: { agentDir: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/pi-agent" } };
 c.agents = { ...(c.agents ?? {}), default: { ...(c.agents?.default ?? { id: "default" }), defaultModel: model, identityPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/IDENTITY.md", userPath: process.env.MINDSTONE_AGENT_RUNTIME_DIR + "/mindstone/agents/default/USER.md" } };
 if (s === "auto") c.contextManagement = { mode: "auto_compact" };
 else if (s === "threshold" || s === "band") c.contextManagement = { mode: "sliding_window", ceilingPercent: 99, floorPercent: 70 };
+else if (s === "small") c.contextManagement = { mode: "sliding_window", minRecentMessages: 6 };
 else delete c.contextManagement;
 if (s === "threshold") c.routing.pi.compaction = { reserveTokens: 60000 };
 if (s === "owner") {
@@ -176,12 +195,16 @@ curl -sf "${BASE}/health" >/dev/null || { echo "the gateway didn't start:"; tail
 
 fill() { node -e 'const n=Number(process.argv[1]); const w="the quick brown fox jumps over the lazy dog and keeps running across the field "; let s=""; while (s.length<n) s+=w; process.stdout.write(s.slice(0,n));' "$1"; }
 FILL_TURN="$(fill 20000)"
-# turn <scenario> <n> [characters] [model]: the reply text; the window's log lines for the turn go to cuts.tsv
+# turn <scenario> <n> [characters] [model] [image]: the reply text; the window's log lines for the turn go to cuts.tsv
 turn() {
   local fill="${FILL_TURN}" before
   [[ -n "${3:-}" ]] && fill="$(fill "$3")"
   printf '%s' "${fill}" >"${TEMP_RUNTIME}/fill.txt"
-  MARK="$(printf 'TURN-%02d' "$2")" MODEL="${4:-mindstone/default}" node -e 'process.stdout.write(JSON.stringify({model:process.env.MODEL,messages:[{role:"user",content:process.env.MARK+" "+require("fs").readFileSync(process.argv[1],"utf8")}]}))' "${TEMP_RUNTIME}/fill.txt" >"${TEMP_RUNTIME}/body.json"
+  MARK="$(printf 'TURN-%02d' "$2")" MODEL="${4:-mindstone/default}" IMAGE="${5:-}" node -e '
+const text = process.env.MARK + " " + require("fs").readFileSync(process.argv[1], "utf8");
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const content = process.env.IMAGE ? [{ type: "text", text }, { type: "image_url", image_url: { url: `data:image/png;base64,${png}` } }] : text;
+process.stdout.write(JSON.stringify({ model: process.env.MODEL, messages: [{ role: "user", content }] }));' "${TEMP_RUNTIME}/fill.txt" >"${TEMP_RUNTIME}/body.json"
   before="$(wc -l <"${TEMP_RUNTIME}/gateway.log")"
   curl -s -m 180 -X POST -H "Authorization: Bearer long-conversation-smoke-token" -H 'content-type: application/json' \
     -H "x-mindstone-user-role: admin" -H "x-mindstone-user-id: smoke-owner" -H "x-mindstone-conversation-id: conv-$1" \
@@ -209,6 +232,13 @@ run threshold 26
 config band; mark band
 for n in $(seq 1 22); do reply band "${n}" "$(turn band "${n}")"; done
 for n in $(seq 23 40); do reply band "${n}" "$(turn band "${n}" 4000)"; done
+run ratio2 25
+config rich; mark rich
+for n in $(seq 1 20); do
+  if (( n % 3 == 0 )); then reply rich "${n}" "$(turn rich "${n}" "" "" image)"; else reply rich "${n}" "$(turn rich "${n}")"; fi
+done
+config small; mark small
+for n in $(seq 1 30); do reply small "${n}" "$(turn small "${n}" 2000)"; done
 run auto 22
 
 # The gateway transcript of the window conversation: every user turn kept.
@@ -268,7 +298,10 @@ const firstCut = turns.findIndex((r) => !r.userMarkers.includes("TURN-01"));
 check("window: the oldest turns are left out once the conversation passes the ceiling", firstCut > 0 && turns.slice(0, firstCut).every((r) => r.userMarkers.length === turns.indexOf(r) + 1), `first request without TURN-01 is turn ${firstCut + 1}`);
 const last = turns.at(-1);
 check("window: the newest turns are always sent", Boolean(last) && ["TURN-30", "TURN-29", "TURN-19"].every((m) => last.userMarkers.includes(m)), `turn 30 carried ${JSON.stringify(last?.userMarkers ?? null)}`);
-const band = (list, from) => list.slice(from).filter((r) => counted(r) > 0.92 * window || counted(r) < 0.5 * window);
+// After a cut the window keeps its count at or under the 70% floor, so what the provider counts is at least the floor
+// less Pi's 4,096 (counted by the window, not sent) and one ordinary turn (about 5,100 tokens), and at most the ceiling.
+const floorBand = 0.7 * window - 4096 - 5100;
+const band = (list, from) => list.slice(from).filter((r) => counted(r) > 0.92 * window || counted(r) < floorBand);
 check("window: what is sent stays between the floor and the ceiling on every turn", firstCut > 0 && band(turns, firstCut).length === 0, `${band(turns, Math.max(firstCut, 0)).length} requests out of band: ${JSON.stringify(band(turns, Math.max(firstCut, 0)).slice(0, 3).map(counted))}`);
 const entries = transcriptPath ? fs.readFileSync(transcriptPath, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
 const userTurns = entries.filter((e) => e.role === "user").map((e) => String(e.text ?? "").slice(0, 7));
@@ -341,8 +374,33 @@ check("threshold: every request leaves the reply its full budget", fullBudget(tu
 check("band: every request leaves the reply its full budget", fullBudget(turnsOf("band"), 4096).length === 0, `reply budget cut on ${JSON.stringify(fullBudget(turnsOf("band"), 4096))}`);
 check("band: every turn answered", allAnswered("band", 40) === "", allAnswered("band", 40));
 
+// ratio2
+const ratio2Cuts = cuts.ratio2 ?? [];
+check("ratio2: the margin stops at its 1.50 bound", ratio2Cuts.length > 0 && ratio2Cuts.every((c) => { const m = c.line.match(/margin (calibrated|fixed) (\d\.\d\d)/); return m && Number(m[2]) <= 1.5; }) && ratio2Cuts.some((c) => /margin calibrated 1\.50/.test(c.line)), JSON.stringify(ratio2Cuts.slice(0, 3)));
+
+// rich
+const rich = turnsOf("rich");
+check("rich: the conversation carries tool calls, thinking and images", rich.some((r) => r.toolCallsSent > 0) && rich.some((r) => r.thinkingSent > 0) && rich.some((r) => r.imagesSent > 0), `tool calls ${Math.max(0, ...rich.map((r) => r.toolCallsSent))}, thinking ${Math.max(0, ...rich.map((r) => r.thinkingSent))}, images ${Math.max(0, ...rich.map((r) => r.imagesSent))}`);
+check("rich: no refusal", overflows("rich") === 0, `${overflows("rich")} refused requests`);
+check("rich: every turn answered", allAnswered("rich", 20) === "", allAnswered("rich", 20));
+check("rich: the window cuts and every request stays under the ceiling", (cuts.rich ?? []).length > 0 && rich.every((r) => counted(r) <= 0.92 * window), `cuts ${(cuts.rich ?? []).length}; largest ${Math.max(...rich.map(counted))}`);
+
+// small
+const small = turnsOf("small");
+check("small: a reply that fills its budget isn't summarized", summaryTurns("small").length === 0, `summaries after turns ${JSON.stringify(summaryTurns("small"))}`);
+check("small: the reply's budget is the window's reservation (8,192)", small.length > 0 && small.every((r) => r.completionBudget === 8192), `budgets ${JSON.stringify([...new Set(small.map((r) => r.completionBudget))])}`);
+// A reply that fills its budget is the ACK followed by its long text.
+const smallAnswers = answers.small ?? [];
+const smallAnswered = smallAnswers.length === 30 && smallAnswers.every((a) => a.text.startsWith(`ACK TURN-${String(a.n).padStart(2, "0")}`));
+check("small: every turn answered, no refusal, the window cuts", smallAnswered && overflows("small") === 0 && (cuts.small ?? []).length > 0, `answered ${smallAnswered}, refused ${overflows("small")}, cuts ${(cuts.small ?? []).length}`);
+check("small: some replies filled their budget (the scenario's own precondition)", small.some((r) => r.lengthStop), "no length stop");
+
 // auto
-check("auto_compact: Pi summarizes after the same turn as before (turn 21)", JSON.stringify(summaryTurns("auto").slice(0, 1)) === "[21]", `first summary after turn ${summaryTurns("auto")[0] ?? "none"}`);
+// Pi's own rule, unchanged by this PR: it summarizes after the first reply whose usage (prompt + reply) passes the
+// window less the 20,000 reserve floor.
+const autoTurns = turnsOf("auto");
+const autoExpected = autoTurns.findIndex((r) => r.promptTokens + Math.ceil(r.reply.length / 4) > window - 20_000) + 1;
+check("auto_compact: Pi summarizes where its own rule says (the window doesn't touch it)", autoExpected > 0 && JSON.stringify(summaryTurns("auto").slice(0, 1)) === JSON.stringify([autoExpected]), `first summary after turn ${summaryTurns("auto")[0] ?? "none"}, Pi's rule says ${autoExpected}`);
 check("auto_compact: the window writes nothing", (cuts.auto ?? []).length === 0, JSON.stringify((cuts.auto ?? []).slice(0, 1)));
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 NODE
