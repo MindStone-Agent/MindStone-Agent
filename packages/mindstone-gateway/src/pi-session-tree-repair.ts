@@ -162,7 +162,8 @@ class ReservingIdMap<V> extends Map<string, V> {
     this.reserved = reserved;
   }
   override has(id: string): boolean {
-    return super.has(id) || this.reserved.has(id);
+    if (super.has(id)) return true;
+    return this.reserved.has(id);
   }
 }
 
