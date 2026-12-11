@@ -6,6 +6,13 @@ Every pull request to `main` adds its entry under **Unreleased**. A release move
 
 ## [Unreleased]
 
+- **Before you upgrade: the `routing.pi.compaction` settings now take effect** (#507). Until now each turn reset them before Pi read them, so on the pi-session route Pi summarized a conversation at its own defaults: when it came within 16,384 tokens of the model's limit, keeping about 20,000 tokens word for word. From this release:
+  - `reserveTokensFloor` (default 20,000) applies on every install, so Pi summarizes about 3,600 tokens sooner than before: at 108,000 tokens on a 128,000-token model instead of 111,616.
+  - `reserveTokens` and `keepRecentTokens` take effect where they are set.
+  - `enabled: false` turns off Pi's threshold compaction only. A request the model refuses as too long is still summarized and retried (Pi's overflow recovery), so a conversation doesn't end in a context error. This needs MindStone's own extensions: with `routing.pi.noExtensions`, threshold compaction stays on.
+  - The same settings apply to the gateway's own compaction call (the one an emergency handoff makes).
+  If your `config.json` sets anything under `routing.pi.compaction`, check it before upgrading. `npm run smoke:pi-compaction-settings`, `npm run smoke:pi-compaction-settings-mutation`.
+
 ## [0.3.7-beta] - 2026-12-10
 
 Tested with **MindStone Console 0.2.5-beta**.
