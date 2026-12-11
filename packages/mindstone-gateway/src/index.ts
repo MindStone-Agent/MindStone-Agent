@@ -495,6 +495,7 @@ import {
   locateSharedDocumentsKnowledgebase,
   stageSharedDocumentsKnowledgebase,
   SHARED_DOCUMENTS_KB,
+  documentsKbRoot,
   type KbDocument,
   clearKnowledgebaseIndex,
   mindStoneKbStatus,
@@ -2850,6 +2851,14 @@ export function turnAgentStore(agentId: string, config: MindStoneConfig | undefi
   return resolved;
 }
 
+/** Whether a turn for this agent would be refused (turnAgentStore): asked by each entry point before it stores the message. */
+function agentUnavailable(agentId: string, config: MindStoneConfig | undefined): boolean {
+  return !turnAgentStore(agentId, config).ok;
+}
+
+/** The refusal body (REST and the turn): the same bytes for every reason. */
+const AGENT_UNAVAILABLE_BODY = { ok: false, error: AGENT_UNAVAILABLE_TEXT, code: AGENT_UNAVAILABLE_CODE } as const;
+
 async function runConfiguredRouteUncounted(input: {
   sessionKey: string;
   agentId: string;
@@ -2916,7 +2925,7 @@ async function runConfiguredRouteUncounted(input: {
 }> {
   // The turn's agent store (#391), before anything is read or written: every per-agent file below is read through it.
   const store = turnAgentStore(input.agentId, input.config);
-  if (!store.ok) return { routed: true, status: 404, body: { ok: false, error: AGENT_UNAVAILABLE_TEXT, code: AGENT_UNAVAILABLE_CODE } };
+  if (!store.ok) return { routed: true, status: 404, body: { ...AGENT_UNAVAILABLE_BODY } };
   const agentPaths = store.paths;
   const provider = resolveProvider(input.config, agentPaths);
   if (!provider) return { routed: false, status: 501, body: undefined };
@@ -3966,6 +3975,8 @@ async function executeGatewayRpc(rpc: GatewayRpcRequest): Promise<GatewayRpcExec
     if (!message.trim()) {
       return { status: 400, body: rpcError(id, "invalid_request", "message is required") };
     }
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    if (agentUnavailable(agentId, loadedConfig.config)) return { status: 404, body: rpcError(id, AGENT_UNAVAILABLE_CODE, AGENT_UNAVAILABLE_TEXT) };
     const userLabel = labelEntry(classificationPolicyFor(loadedConfig.config).policy, { text: message });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -8298,7 +8309,8 @@ function kbRefusal(error: unknown): { message: string; code: string; status: num
  * document makes it, and refused when it is not made of its own files.
  */
 function locateKbTarget(target: KbTarget, config: MindStoneConfig | undefined, paths: MindStoneRuntimePaths): { root: string; dir: string; readsOutside: boolean } | undefined {
-  if (target.kind === "shared") return locateSharedDocumentsKnowledgebase(knowledgebasesDirFromConfig(config, paths));
+  // The Documents KB of the default store (#391): a User agent's comes with its owner check.
+  if (target.kind === "shared") return locateSharedDocumentsKnowledgebase(documentsKbRoot(config, defaultAgentPaths(paths)));
   return { ...privateKnowledgebaseLocation(join(personasDirFromConfig(config, paths), target.personaId), target.kbId), readsOutside: false };
 }
 
@@ -8312,7 +8324,7 @@ function storeKbTargetDocument(target: KbTarget, config: MindStoneConfig | undef
     return storeKbDocument(located.dir, input);
   }
   // Staged beside its place and moved in with the document in it: a refused upload leaves nothing.
-  const staged = stageSharedDocumentsKnowledgebase(knowledgebasesDirFromConfig(config, paths));
+  const staged = stageSharedDocumentsKnowledgebase(documentsKbRoot(config, defaultAgentPaths(paths)));
   try {
     const added = storeKbDocument(staged.dir, input);
     staged.commit();
@@ -9278,6 +9290,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const appClassification = classificationPolicyFor(config);
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), appClassification.enabled);
     const source = gatewayTranscriptSource({ substrate: "gateway-app-engine", channel: "api", chatType: "internal", senderId: input.senderId, threadId: input.threadId });
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    if (agentUnavailable(agentId, config)) {
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
     const appUserLabel = labelEntry(appClassification.policy, { text });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -9352,6 +9369,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const metadata = withoutClientClassification(requestBodyMetadata(input.metadata), restClassification.enabled);
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    if (agentUnavailable(agentId, loadedConfig.config)) {
+      sendJson(res, 404, AGENT_UNAVAILABLE_BODY);
+      return;
+    }
     const restLabel = labelEntry(restClassification.policy, { text, ...(restPick ? { floor: restPick, by: "user" as const } : {}) });
     const userEntry = appendTranscriptEntry({
       sessionKey,
@@ -9519,6 +9541,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
     updateUsageAttribution(consoleUsageAttribution(caller));
     const { audience, metadata, model, agentId, senderId, sessionKey } = caller;
+    // An agent with no store this request may use (#391): refused before anything is stored.
+    if (agentUnavailable(agentId, loadedConfig.config)) {
+      sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+      return;
+    }
     // A Console user's input is their own words only: assistant, system and
     // tool items would be stored as if the agent or runtime had said them
     // (#106 review), as chat completions already drops their system prompts.
@@ -9666,6 +9693,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // The usage ledger (#323): this request's calls (its turn, a title, a summary) count against this user and agent.
     updateUsageAttribution(consoleUsageAttribution(caller));
     const { forwarded, roleHeaderSent, audience, metadata, model, agentId, senderId, sessionKey } = caller;
+    // An agent with no store this request may use (#391): refused before anything is stored, a title request included.
+    if (agentUnavailable(agentId, loadedConfig.config)) {
+      sendJson(res, 404, openAiError(AGENT_UNAVAILABLE_TEXT, "invalid_request_error", AGENT_UNAVAILABLE_CODE));
+      return;
+    }
 
     // A conversation title (#205): answered here, before anything is stored or run.
     if (isTitleRequest(loadedConfig.config, input.model)) {
@@ -9906,7 +9938,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // answered, replies included; when this request's history is that path's exact start and stops
     // short of its end, the later turns were taken back (a regenerated reply, an edited message), and
     // the session is told which user messages to leave behind. Anything else leaves the session alone.
-    const conversationPaths = forwarded.conversationId ? runtimePathsFromEnv().dataDir : undefined;
+    // The conversation's path is kept in the turn's agent store (#391): today's `<dataDir>/console/paths` for the default store.
+    const turnStore = turnAgentStore(agentId, loadedConfig.config);
+    const conversationPaths = forwarded.conversationId && turnStore.ok ? agentDataDir(turnStore.paths) : undefined;
     const pathHistory = conversationPaths ? conversationEntries(records.slice(0, newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const pathNewTurn = conversationPaths ? conversationEntries(records.slice(newTurnStart), transcriptTextFromOpenAiContent) : undefined;
     const storedPath = conversationPaths ? readConversationPath(conversationPaths, sessionKey) : undefined;

@@ -75,6 +75,8 @@ import {
   runMindStoneConfigWizard,
   runMindStoneOnboardingWizard,
   runtimePathsFromEnv,
+  pathsForAgent,
+  DEFAULT_AGENT_ID,
   synthesizeMindStoneIdentityActivation,
   type AgentRunner,
   type MindStoneConfig,
@@ -258,7 +260,7 @@ function printJson(value: unknown): void {
 }
 
 function printMemoryStatus(options: { json?: boolean } = {}): void {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const stats = getSqliteMemoryIndexStats(paths);
   // For the configured embedding model: how many chunks it refused MEMORY_EMBED_SKIP_AFTER times, skipped
   // for now and found by their words (#170). Left out when no model is configured.
@@ -334,7 +336,7 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
     return;
   }
   if (subcommand === "backfill") {
-    const paths = runtimePathsFromEnv();
+    const paths = pathsForAgent(DEFAULT_AGENT_ID);
     const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
     if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
     const embed = argv.includes("--embed");
@@ -387,7 +389,7 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
   }
   if (subcommand === "rebuild") {
     // The index is rebuilt from the permanent record: memory files and transcripts (#317).
-    const paths = runtimePathsFromEnv();
+    const paths = pathsForAgent(DEFAULT_AGENT_ID);
     const loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
     if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
     const result = await rebuildSqliteMemoryIndex({ config: loaded.config, paths });
@@ -414,7 +416,7 @@ async function runMemoryCommand(argv: string[]): Promise<void> {
     return;
   }
   if (subcommand === "maintain") {
-    const paths = runtimePathsFromEnv();
+    const paths = pathsForAgent(DEFAULT_AGENT_ID);
     const result = maintainSqliteMemoryIndex({
       paths,
       dryRun: argv.includes("--dry-run"),
@@ -510,7 +512,7 @@ async function ensureChatRoutingConfigured(argv: string[], loaded: ReturnType<ty
 
 function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["config"]): MockMindStoneProvider | PiMindStoneProvider | PiSessionMindStoneProvider {
   const mode = config?.routing?.mode ?? "placeholder";
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   if (mode === "mock") return new MockMindStoneProvider(config?.routing?.mock);
   if (mode === "pi-session") {
     return new PiSessionMindStoneProvider({
@@ -549,7 +551,7 @@ function resolveChatProvider(config: ReturnType<typeof loadMindStoneConfig>["con
 function resolveChatRunner(config: ReturnType<typeof loadMindStoneConfig>["config"], provider: MockMindStoneProvider | PiMindStoneProvider | PiSessionMindStoneProvider): AgentRunner | undefined {
   if (config?.routing?.mode !== "pi-session") return undefined;
   void provider;
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   return new PiSessionAgentRunner({
     projectRoot: paths.root,
     agentDir: config?.routing?.pi?.agentDir ?? paths.piAgentDir,
@@ -676,7 +678,7 @@ async function runResetCommand(argv: string[]): Promise<void> {
     return;
   }
 
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const root = resolve(paths.root);
   const runtimeDir = resolve(paths.runtimeDir);
   const dryRun = hasOption(argv, "--dry-run");
@@ -740,7 +742,7 @@ async function runResetCommand(argv: string[]): Promise<void> {
 }
 
 async function runChatCommand(argv: string[]): Promise<void> {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   let loaded = loadMindStoneConfig(resolveConfigPath(process.env, paths));
   if (loaded.error) throw new Error(`Config error: ${loaded.error}`);
   const once = optionValue(argv, "--once") ?? optionValue(argv, "--message");
@@ -818,7 +820,7 @@ function printChannels(json = false): void {
 }
 
 function printStatus(json = false): void {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const configPath = resolveConfigPath();
   const loaded = loadMindStoneConfig(configPath);
   const handoff = getCurrentHandoffStatus(paths);
@@ -2048,7 +2050,7 @@ async function runApprovalsCommand(argv: string[]): Promise<void> {
     const cliConfig = loadMindStoneConfig(cliConfigPath).config;
     const result = approveProposedAction(store, check, {
       decidedBy: process.env.USER ?? "cli",
-      memoryDir: runtimePathsFromEnv().memoryDir,
+      memoryDir: pathsForAgent(DEFAULT_AGENT_ID).memoryDir,
       skillsDir: skillsDirFromConfig(cliConfig, runtimePathsFromEnv()),
       force: hasOption(argv, "--force"),
       onDecision: appendApprovalAuditEvent,

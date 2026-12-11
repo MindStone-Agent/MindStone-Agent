@@ -20,6 +20,8 @@ import {
   runMindStoneConfigWizard,
   ollamaDecisionSetupOptions,
   runtimePathsFromEnv,
+  pathsForAgent,
+  DEFAULT_AGENT_ID,
   skillsDirFromConfig,
   buildMindStoneSkillsPrompt,
   sqliteMemoryDatabasePath,
@@ -326,7 +328,7 @@ function mindstoneContextMessage(): string {
 }
 
 function transcriptStatusMessage(sessionKeyInput?: unknown): { text: string; details: Record<string, unknown> } {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const { sessionKey: defaultSessionKey } = defaultAgentAndSession();
   const sessionKey = typeof sessionKeyInput === "string" && sessionKeyInput.trim() ? sessionKeyInput.trim() : defaultSessionKey;
   const sessions = listTranscriptSessions({ paths });
@@ -504,7 +506,7 @@ function recordPiAdapterTree(event: PiSessionTreeEvent): void {
 }
 
 function memoryStatusMessage(): { text: string; details: Record<string, unknown> } {
-  const paths = runtimePathsFromEnv();
+  const paths = pathsForAgent(DEFAULT_AGENT_ID);
   const stats = getSqliteMemoryIndexStats(paths);
   const text = [
     "MindStone memory status",
