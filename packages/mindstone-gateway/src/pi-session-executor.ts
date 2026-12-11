@@ -414,8 +414,10 @@ function splitProviderModel(modelId: string | undefined): { provider?: string; m
 }
 
 /**
- * What the gateway reports for a model on this route (#519): its reply limit is the one the session runs with, which in
- * sliding_window mode is at most a quarter of the window (windowSessionModel), not the catalog's maxTokens.
+ * What the gateway reports for a model on this route (#519): its reply limit is the one a turn's session runs with,
+ * which in sliding_window mode is at most a quarter of the window (windowSessionModel), not the catalog's maxTokens.
+ * The gateway's own compaction session runs on the catalog model (its summary budget is set by Pi from the reserve,
+ * not from this limit), so its result reports the same value as a turn, not what that session asked for.
  */
 export function toModelInfo(model: PiModel, contextManagement?: ContextManagementPolicy): MindStoneModelInfo {
   const effective = windowSessionModel(model, contextManagement);

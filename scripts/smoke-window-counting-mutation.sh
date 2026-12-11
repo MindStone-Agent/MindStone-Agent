@@ -50,6 +50,7 @@ a shell run counts nothing|packages/mindstone-gateway/src/pi-context-pruning-ext
 a retry calibrates from a stale reply|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  const answered = Boolean(reply) && newestReplyTime(messages) > last.seenReply;|  const answered = Boolean(reply) && last.seenReply >= 0;|a retry keeps the margin (no new reply since the last request)
 the session's reply budget isn't the reservation|packages/mindstone-gateway/src/pi-context-pruning-extension.ts|  return reserved > 0 && reserved < asked ? { ...model, maxTokens: reserved } : model;|  return reserved < 0 ? { ...model, maxTokens: reserved } : model;|sliding_window on a 32,768 window: the reply budget is the window's reservation (8,192)
 the model info reports the catalog's maxTokens|packages/mindstone-gateway/src/pi-session-executor.ts|    maxOutputTokens: effective.maxTokens,|    maxOutputTokens: model.maxTokens,|model info, sliding_window: a model whose maxTokens is above a quarter of its window reports the capped value
+listModels ignores the configured mode|packages/mindstone-gateway/src/pi-session-executor.ts|    return registry.getAll().map((model) => toModelInfo(model, this.#contextManagement));|    return registry.getAll().map((model) => toModelInfo(model, { mode: "sliding_window" }));|listModels, auto_compact: the catalog value
 EOT
 
 survivors=()

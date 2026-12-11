@@ -116,9 +116,9 @@ const marginOf = (log) => (log.match(/margin (calibrated|fixed) (\d\.\d\d)/) ?? 
   check("sliding_window on a 32,768 window: the reply budget is the window's reservation (8,192)", session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens === 8192, session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens);
   check("sliding_window on a 128,000 window: the reply budget stays 16,384", session({ contextWindow: 128_000, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens === 16384, session({ contextWindow: 128_000, maxTokens: 16_384 }, { mode: "sliding_window" }).maxTokens);
   // The model info the gateway reports (listModels, the reply's model): the effective limit, not the catalog's.
-  const executor = await import(`${root}/packages/mindstone-gateway/dist/pi-session-executor.js`);
-  if (typeof executor.toModelInfo === "function") {
-    const info = (maxTokens, contextWindow, mode) => executor.toModelInfo({ provider: "p", id: "m", name: "m", contextWindow, maxTokens }, { mode });
+  const executor_ = await import(`${root}/packages/mindstone-gateway/dist/pi-session-executor.js`);
+  if (typeof executor_.toModelInfo === "function") {
+    const info = (maxTokens, contextWindow, mode) => executor_.toModelInfo({ provider: "p", id: "m", name: "m", contextWindow, maxTokens }, { mode });
     const capped = info(64_000, 200_000, "sliding_window").maxOutputTokens;
     check("model info, sliding_window: a model whose maxTokens is above a quarter of its window reports the capped value (50,000)", capped === 50_000, capped);
     const small = info(16_384, 128_000, "sliding_window").maxOutputTokens;
@@ -126,7 +126,27 @@ const marginOf = (log) => (log.match(/margin (calibrated|fixed) (\d\.\d\d)/) ?? 
     const auto = info(64_000, 200_000, "auto_compact").maxOutputTokens;
     check("model info, auto_compact: the catalog's maxTokens", auto === 64_000, auto);
   } else check("model info: toModelInfo is exported", false, "not exported");
-check("auto_compact: the reply budget isn't changed", session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens === 16384, session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens);
+  // The same through the executor's listModels, over an isolated models.json: each call site passes the configured policy.
+  {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mindstone-model-info-"));
+    try {
+      fs.writeFileSync(path.join(dir, "models.json"), JSON.stringify({ providers: { capsmoke: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "synthetic", models: [{ id: "big-reply", contextWindow: 200_000, maxTokens: 64_000 }] } } }));
+      const listed = async (contextManagement) => {
+        const executor = new executor_.PiSessionExecutor({ projectRoot: root, agentDir: dir, sessionDir: path.join(dir, "sessions"), contextManagement });
+        return (await executor.listModels()).find((m) => m.id === "capsmoke/big-reply")?.maxOutputTokens;
+      };
+      const viaSliding = await listed({ mode: "sliding_window" });
+      const viaAuto = await listed({ mode: "auto_compact" });
+      check("listModels, sliding_window: the capped value (50,000)", viaSliding === 50_000, viaSliding);
+      check("listModels, auto_compact: the catalog value (64,000)", viaAuto === 64_000, viaAuto);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  check("auto_compact: the reply budget isn't changed", session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens === 16384, session({ contextWindow: 32_768, maxTokens: 16_384 }, { mode: "auto_compact" }).maxTokens);
 }
 if (failed > 0) { console.log(`${failed} check(s) failed`); process.exit(1); }
 NODE
