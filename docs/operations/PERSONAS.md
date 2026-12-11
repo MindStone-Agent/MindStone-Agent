@@ -134,27 +134,34 @@ The agent's `mindstone-persona-proposal` can carry `components`:
 - Same-turn repair (#448), for every proposal kind (persona, skill, memory,
   calendar, network): a block refused for how it was written (its JSON can't
   be read, or a field doesn't hold up) gets one corrected try before the
-  reply is stored. A refusal made on purpose is never sent: a persona field
-  it doesn't have, a persona whose listed ids aren't on this install (the
-  only fixes would add ids or widen the persona), a network address or
-  wildcard, a calendar operation other than create or update. The gateway asks
+  reply is stored. A refusal made on purpose is never sent, whether the
+  block's JSON can be read or not: a persona field it doesn't have, a persona
+  whose listed ids aren't on this install (the only fixes would add ids or
+  widen the persona), a persona whose lists aren't where the shape puts them
+  (`components` not an object, or a key such as `knowledge_bases`), a network
+  address, wildcard or refused name, a calendar operation other than create
+  or update, a name with hidden characters. The gateway asks
   the turn's own model in an isolated brief call that carries only the
   refused block, the exact reason, the field's expected shape and, for a
   persona, the install's ids: no conversation, no tool results, no secrets.
   The corrected block is read by the same rules as any block: a card when it
-  holds up, today's note when it doesn't. The answer may only correct how the
-  block was written: a persona repair may remove ids from a list that is too
-  long, or write an id given as an object as its plain id, but never adds or
-  drops a list, an id, a new component or a boundary; an answer that would
-  add a block or change the reply's text is refused, and the original reply
-  stands. One repair per turn, at most 30 s
+  holds up, today's note when it doesn't. What the owner approves is bound
+  in code: a network domain, a calendar operation and resource, and a memory
+  path stay as the block wrote them; a persona repair keeps its id, name and
+  boundaries, may remove ids from a list that is too long or write an id
+  given as an object as its plain id, and never adds or drops a list, adds an
+  id or a new component, or adds or drops a boundary. Text fields (a voice, a
+  description, a memory's content, a missing reason) may be written or
+  rewritten to fit the shape; the owner reads them on the card. An answer
+  that breaks these rules, or would add a block or change the reply's text,
+  is refused, and the original reply stands. One repair per turn, at most 30 s
   (`PROPOSAL_REPAIR_TIMEOUT_MS`), on the turn's own abort signal, counted as
   `proposal_repair` usage, and recorded as a `proposal_repair` event (the
   kinds and the outcome, never the block). Never on a non-owner's turn, a
   delegated child's turn, a stopped turn, a reply cut at the length limit, a
   reply whose blocks are valid, or a routing mode other than `pi` and
   `pi-session`; a stop during the repair is a stopped turn, with nothing put up
-  for approval. Nothing of the repair is streamed or kept in the agent's
+  for approval (its event says `failed`, `stopped`). Nothing of the repair is streamed or kept in the agent's
   session. A skill refusal's reason now also reaches the agent on its next
   turn, as a persona's does.
   Approving the persona checks again that they exist (`422 unknown_component`
