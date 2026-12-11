@@ -1240,18 +1240,17 @@ export class ReplyStreamFilter {
   }
 
   /**
-   * The reply has proposal text it didn't show: a proposal block the reply holds as it stands (read as if it
-   * ended here), a held stream with a fence name in what it holds, or a last line with a fence name not shown
-   * yet. A reply stopped there says so (`STOPPED_PROPOSAL_NOTE`): nothing in a stopped reply is put up for
-   * approval. A fence name shown as an example (a quote, a code block) is in the shown text too, and counts
-   * for nothing.
+   * The reply has proposal text: read as if it ended here (as the stored reply is read), a proposal block is
+   * cut out of it, or a fence name in it is read fail safe. A proposal block is never shown, so a reply
+   * stopped there says so (`STOPPED_PROPOSAL_NOTE`): nothing in a stopped reply is put up for approval. A
+   * fence name in an example (a quote, a code block, inline code), shown or still being written, is no block
+   * and counts for nothing. Parses the reply: for a stop, a failure, or a hold's one status, not every push.
    */
   get heldProposalText(): boolean {
     const raw = this.#raw.trimEnd();
     if (!ANY_PROPOSAL_NAME.test(raw)) return false;
-    if (this.holding || splitProposalBlocks(raw).spans.length > 0) return true;
-    const last = raw.slice(lineStartOf(raw, raw.length)).trim();
-    return ANY_PROPOSAL_NAME.test(last) && !this.#shown.trimEnd().endsWith(last);
+    const read = splitProposalBlocks(raw);
+    return read.spans.length > 0 || read.unread === true;
   }
 
   /**

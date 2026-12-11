@@ -73,6 +73,11 @@ const plans = {
   // A proposal example shown as written (a quote), then slow prose.
   "stop after example": [["Use this form:\n\n> " + B + "mindstone-skill-proposal {\"id\":\"example\"}\n\n", 0], ...slowly("More words come here, slowly, one piece at a time, for a while yet.", 6, 120)],
   "stop plain": slowly("Plain words come here, slowly, one piece at a time, for a while yet.", 6, 120),
+  // A proposal example still being written (a quote, then an open code block), held a while, then stopped.
+  "stop in quoted example": [["Use this form:\n\n> " + B + "mindstone-skill-proposal {\"id\":\"ex", 0], ["", 4000], ["ample\"}\n\nThat is the form.", 0]],
+  "stop in code example": [["Use this form:\n\n" + B + "\n" + B + "mindstone-skill-proposal {\"id\":\"ex", 0], ["", 4000], ["ample\"}\n" + B + "\n\nThat is the form.", 0]],
+  // A block after a quote nested too deep to read: read fail safe, never proposed; then slow prose.
+  "stop after unread block": [["Intro line.\n\n" + ">".repeat(40) + " deep\n\n", 0], [B + "mindstone-skill-proposal\n" + skill + "\n" + B + "\n\n", 100], ...slowly("More words come here, slowly, one piece at a time, for a good while yet.", 4, 120)],
   // Not stopped: a complete block written over more than a second (a held stream that says so).
   "whole block": [[intro + ":\n\n" + B + "mindstone-skill-proposal\n", 0], ...slowly(skill, 12, 100), ["\n" + B + "\n\nApprove it and it is installed.", 0]],
   // Not stopped: a bare fence line held over a second, then its code (no proposal text).
@@ -130,9 +135,11 @@ const STOPPED_PROPOSAL_NOTE = "(The reply was stopped while a proposal was still
 const PROPOSALS_NOT_FROM_THIS_CHAT_NOTE = "(Skill and persona proposals can't be made from this chat, so nothing was put up for approval.)";
 const failures = [];
 const check = async (name, fn) => {
-  try { await fn(); console.log("PASS " + name); } catch (error) { failures.push(name); console.log("FAIL " + name + ": " + (error instanceof Error ? error.message : String(error))); }
+  try { await fn(); console.log("PASS " + name); } catch (error) { failures.push(name); console.log("FAIL " + name + ": " + (error instanceof Unmet ? "" : "CRASH ") + (error instanceof Error ? error.message : String(error))); }
 };
-const ok = (condition, message) => { if (!condition) throw new Error(message); };
+// An unmet check, as opposed to an exception thrown inside one (a crash, which never counts as a mutant's kill).
+class Unmet extends Error {}
+const ok = (condition, message) => { if (!condition) throw new Unmet(message); };
 await check("core has the two notes, word for word, among the exact notes a model can't write itself", async () => {
   ok(core.STOPPED_PROPOSAL_NOTE === STOPPED_PROPOSAL_NOTE, "STOPPED_PROPOSAL_NOTE: " + JSON.stringify(core.STOPPED_PROPOSAL_NOTE));
   ok(core.PROPOSALS_NOT_FROM_THIS_CHAT_NOTE === PROPOSALS_NOT_FROM_THIS_CHAT_NOTE, "PROPOSALS_NOT_FROM_THIS_CHAT_NOTE: " + JSON.stringify(core.PROPOSALS_NOT_FROM_THIS_CHAT_NOTE));
@@ -148,10 +155,12 @@ const request = (conversation, content, options = {}) => fetch(process.env.URL +
   signal: options.signal ?? AbortSignal.timeout(60000),
 });
 // The stream's chunks: the reply text, and each status with its text.
+let partial;
 async function readStream(response, until) {
   const reader = response.body.getReader(); const decoder = new TextDecoder();
-  let buffered = "", text = "";
+  let buffered = "";
   const statuses = [];
+  partial = { text: "", statuses };
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -163,27 +172,30 @@ async function readStream(response, until) {
       if (data === "[DONE]") continue;
       let parsed; try { parsed = JSON.parse(data); } catch { continue; }
       const delta = parsed.choices?.[0]?.delta ?? {};
-      if (typeof delta.content === "string") text += delta.content;
+      if (typeof delta.content === "string") partial.text += delta.content;
       if (parsed.mindstone?.status) statuses.push({ status: parsed.mindstone.status, text: delta.reasoning_content ?? "" });
     }
-    if (until && until(text)) return { text, statuses, reader };
+    if (until && until(partial.text)) return { ...partial, reader };
   }
-  return { text, statuses };
+  return partial;
 }
 // A streamed turn the client leaves once `seen` is on screen, after `waitMs` more.
+// The stream is read, statuses and all, until the client leaves.
 async function stoppedTurn(conversation, question, seen, waitMs) {
   const stop = new AbortController();
   const response = await request(conversation, question, { stream: true, signal: stop.signal });
   ok(response.status === 200, "status " + response.status);
-  const got = await readStream(response, (text) => text.includes(seen));
-  ok(got.text.includes(seen), "the stream ended before " + JSON.stringify(seen) + " was shown: " + JSON.stringify(got.text));
-  await sleep(waitMs);
-  stop.abort();
-  await got.reader?.cancel().catch(() => undefined);
+  let timer;
+  const got = await readStream(response, (text) => { if (text.includes(seen) && !timer) timer = setTimeout(() => stop.abort(), waitMs); return false; }).catch((error) => {
+    if (stop.signal.aborted) return partial;
+    throw error;
+  });
+  ok(timer, "the stream ended before " + JSON.stringify(seen) + " was shown: " + JSON.stringify(got.text));
+  ok(stop.signal.aborted, "the reply ended before the client left: " + JSON.stringify(got.text));
   const until = Date.now() + 8000;
   while (!stubLog().some((l) => l.asked === question && (l.at === "cut" || l.at === "done"))) { if (Date.now() > until) throw new Error("the provider never saw the stop"); await sleep(50); }
   await sleep(400);
-  return got.text;
+  return got;
 }
 // The assistant entries the gateway stored for a conversation, in order.
 function stored(conversation) {
@@ -198,12 +210,13 @@ function stored(conversation) {
 }
 const pendingFor = (conversation) => new ApprovalStore().pending().filter((action) => String(action.sessionKey ?? "").includes(conversation));
 
-await check("a turn stopped in the middle of a skill block: the stored reply is the shown text, then the stopped-proposal note; nothing is put up for approval", async () => {
-  const shown = await stoppedTurn("conv-mid", "stop mid block", "and outputs", 600);
+await check("a turn stopped in the middle of a skill block written on its text's line: held a while, it said a proposal was being written; the stored reply is the shown text, then the stopped-proposal note; nothing is put up for approval", async () => {
+  const got = await stoppedTurn("conv-mid", "stop mid block", "and outputs", 2200);
+  ok(got.statuses.length === 1 && got.statuses[0].status === "reply_held" && got.statuses[0].text === "Writing a proposal for your approval\u2026\n", "the statuses: " + JSON.stringify(got.statuses));
   const entry = stored("conv-mid").at(-1);
   ok(entry && entry.metadata?.stopped === true, "no stopped reply stored: " + JSON.stringify(stored("conv-mid")));
   ok(entry.text.endsWith("and outputs\n\n" + STOPPED_PROPOSAL_NOTE), "the stopped reply: " + JSON.stringify(entry.text));
-  ok(!entry.text.includes("mindstone-skill-proposal") && !shown.includes("mindstone-skill-proposal"), "the block was shown or stored raw");
+  ok(!entry.text.includes("mindstone-skill-proposal") && !got.text.includes("mindstone-skill-proposal"), "the block was shown or stored raw");
   ok(pendingFor("conv-mid").length === 0, "something was put up for approval: " + JSON.stringify(pendingFor("conv-mid")));
 });
 await check("a turn stopped after a complete skill block, in the prose after it: the same note; nothing is put up for approval", async () => {
@@ -213,10 +226,25 @@ await check("a turn stopped after a complete skill block, in the prose after it:
   ok(pendingFor("conv-after").length === 0, "something was put up for approval: " + JSON.stringify(pendingFor("conv-after")));
 });
 await check("a turn stopped after a proposal example shown as written (a quote): no note", async () => {
-  const shown = await stoppedTurn("conv-example", "stop after example", "More words", 300);
-  ok(shown.includes("> ```mindstone-skill-proposal"), "control: the example wasn't shown: " + JSON.stringify(shown));
+  const got = await stoppedTurn("conv-example", "stop after example", "More words", 300);
+  ok(got.text.includes("> ```mindstone-skill-proposal"), "control: the example wasn't shown: " + JSON.stringify(got.text));
   const entry = stored("conv-example").at(-1);
   ok(entry && entry.metadata?.stopped === true && !entry.text.includes(STOPPED_PROPOSAL_NOTE), "the stopped reply: " + JSON.stringify(entry?.text));
+});
+await check("a turn stopped while a proposal example is still being written (a quote, an open code block), held a while: no note, and the hold said only \"Still writing\u2026\"", async () => {
+  for (const [conversation, question] of [["conv-quoted", "stop in quoted example"], ["conv-code", "stop in code example"]]) {
+    const got = await stoppedTurn(conversation, question, "Use this form:", 1800);
+    ok(!got.text.includes("mindstone-skill-proposal"), conversation + ": control: the example line was shown before it ended: " + JSON.stringify(got.text));
+    ok(got.statuses.length === 1 && got.statuses[0].text === "Still writing\u2026\n", conversation + ": the statuses: " + JSON.stringify(got.statuses));
+    const entry = stored(conversation).at(-1);
+    ok(entry && entry.metadata?.stopped === true && !entry.text.includes(STOPPED_PROPOSAL_NOTE), conversation + ": the stopped reply: " + JSON.stringify(entry?.text));
+  }
+});
+await check("a turn stopped after a block that is read fail safe (after a quote nested too deep): the stopped-proposal note", async () => {
+  await stoppedTurn("conv-unread", "stop after unread block", "Intro line.", 900);
+  const entry = stored("conv-unread").at(-1);
+  ok(entry && entry.metadata?.stopped === true && entry.text.startsWith("Intro line.") && entry.text.endsWith("\n\n" + STOPPED_PROPOSAL_NOTE), "the stopped reply: " + JSON.stringify(entry?.text));
+  ok(pendingFor("conv-unread").length === 0, "something was put up for approval");
 });
 await check("a turn of plain prose, stopped: no note", async () => {
   await stoppedTurn("conv-plain", "stop plain", "Plain words", 300);
