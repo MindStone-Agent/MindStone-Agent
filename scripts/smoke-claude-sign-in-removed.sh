@@ -352,6 +352,11 @@ code="$(get /admin/auth)"
 check console.asKeyShown "GET /admin/auth must show a sign-in token stored as the key as signed in (OAuth): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===\"signed in (OAuth)\"?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
 code="$(post /admin/auth/anthropic '{"secret":"anth497.key"}')"
 check console.asKeyReplace "a key saved over a sign-in token stored as the key must answer replacedSignIn, got ${code}" -- bash -c '[[ "$1" == 200 ]] && node -e "process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).replacedSignIn===true?0:1)" "$0"' "${BODY}" "${code}"
+# An Anthropic entry of an unknown type: Pi uses no credential for it (never the environment), so the list shows null,
+# not the env sign-in token (ANTHROPIC_OAUTH_TOKEN is set on this gateway).
+put_entry anthropic '{"type":"weird","access":"WEIRD-SENTINEL-497"}'
+code="$(get /admin/auth)"
+check console.unknownTypeNull "an Anthropic entry of an unknown type must show as not set up (null): $(head -c 300 "${BODY}")" -- bash -c '[[ "$1" == 200 ]] && node -e "const b=JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\"));process.exit(b.providers.find(p=>p.providerId===\"anthropic\").auth===null?0:1)" "$0" && ! grep -qF "SENTINEL-497" "$0"' "${BODY}" "${code}"
 stop_gateway
 # Nothing stored, ANTHROPIC_AUTH_TOKEN and ANTHROPIC_OAUTH_TOKEN both set: Pi uses the AUTH token (as a Bearer header).
 node -e 'const fs=require("fs");const f=process.argv[1];const a=JSON.parse(fs.readFileSync(f,"utf8"));delete a.anthropic;fs.writeFileSync(f,JSON.stringify(a,null,2),{mode:0o600})' "${AUTHJSON}"

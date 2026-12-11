@@ -6037,7 +6037,8 @@ async function handleAdminRequest(req: IncomingMessage, res: ServerResponse, url
         refuse(400, { error: `no stored secret named ${secret}; store it with POST /admin/secrets/${secret} first` }, { reason: "no_secret", provider: providerId });
         return;
       }
-      // The shared check (#497, as readProviderSecret): a credential inside a longer value, or base64-encoded, counts too.
+      // The shared check (#497, as readProviderSecret): the whole value or a separate word, and, for a credential of 16 or
+      // more characters, anywhere in the value, also base64-encoded.
       if (carriesGatewayCredential(value, loaded.config, configPath)) {
         refuseHostCredential();
         return;
@@ -8723,6 +8724,8 @@ function hostedAuthSummary(entry: unknown, env: string): string | null {
     const reference = typeof credential.key === "string" ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(credential.key) : null;
     return reference ? `env: ${reference[1]}` : "stored key";
   }
+  // An entry of any other type: Pi uses no credential for it (and never the environment), so nothing is shown.
+  if (credential && typeof credential === "object") return null;
   // With nothing stored, Pi reads ANTHROPIC_AUTH_TOKEN (as a Bearer header), then ANTHROPIC_OAUTH_TOKEN, ahead of
   // ANTHROPIC_API_KEY (#497): shown as what Pi uses, the sign-in token as a sign-in, so the Console warns.
   if (env === "ANTHROPIC_API_KEY" && process.env.ANTHROPIC_AUTH_TOKEN?.trim()) return "env: ANTHROPIC_AUTH_TOKEN";

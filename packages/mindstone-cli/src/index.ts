@@ -91,7 +91,6 @@ import {
   type MindStoneDoctorReport,
   type MindStoneModelInfo,
   type MindStoneConfigWizardSection,
-  type MindStoneProviderAuthSetupRequest,
   type MindStoneProviderInfo,
   type MindStonePrompter,
   type IntegrationBuilderKind,

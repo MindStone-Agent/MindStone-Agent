@@ -53,6 +53,7 @@
 #   M48 a stored reference to a variable holding a sign-in token isn't flagged
 #   M49 the stored-key test is a prefix test again, not Pi's contains test
 #   M50 install.sh points at scripts/pi-agent again
+#   M51 the Console list shows an Anthropic entry of an unknown type as the env sign-in
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -314,4 +315,7 @@ mutate "${INSTALL_SH}" '  ${MINDSTONE_CMD} auth login openai-codex
 '
 run_mutant M50 "docs\.installNoPiAgent" script
 
-echo "== Claude sign-in removed mutation check passed: ${killed} of 50 mutants killed =="
+mutate "${GATEWAY_INDEX}" '  if (credential && typeof credential === "object") return null;' '  if (credential && typeof credential === "object" && credential.type === "never") return null;'
+run_mutant M51 "console\.unknownTypeNull"
+
+echo "== Claude sign-in removed mutation check passed: ${killed} of 51 mutants killed =="
