@@ -4,19 +4,21 @@
 # doesn't parse, is an error here, never a kill. Run it alone: it rewrites source files for a moment and
 # puts every one back (checked by checksum) when it ends, however it ends.
 #   M1  registration's preset gate restored: only the local Ollama is asked              -> A2
-#   M2  registration asks Ollama Cloud without its key                                   -> A6
+#   M2  the key sent on the first lookup                                                 -> A6
 #   M3  no check at the gateway's start                                                  -> B1
 #   M4  the start-up check runs before the gateway listens (holds /health)               -> H1
 #   M5  no per-lookup limit at start (only the provider's)                               -> H2
 #   M6  the fixed-address check removed                                                  -> D1
-#   M7  the gateway-credential check on the key removed                                  -> D3
+#   M7  the gateway-credential check on the retry key removed                            -> D3
 #   M8  a failed lookup recorded as text only                                            -> G2
 #   M9  models that already have an input are asked too                                  -> C1
 #   M10 an input set on the host during the check is replaced                            -> I2
 #   M11 the write keeps only the checked provider (a partial write)                      -> I1
-#   M12 the start-up lookups go without the key                                          -> B4
+#   M12 no keyed retry at start after a 401                                              -> B6
 #   M13 the key in the gateway log                                                       -> E1
 #   M14 the key in registration's response                                               -> E2
+#   M15 any failed lookup retried with the key, not only a 401 or 403                    -> A9
+#   M16 no keyed retry at registration after a 401                                       -> A8
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -96,7 +98,7 @@ run_mutant() {
 mutate "${GATEWAY_INDEX}" 'if (presetId === "ollama" || presetId === "ollama-cloud") {' 'if (["ollama"].includes(presetId)) {'
 run_mutant M1 A2
 
-mutate "${GATEWAY_INDEX}" '...(presetId === "ollama-cloud" && probeKey ? { apiKey: probeKey } : {})' '...({})'
+mutate "${CORE_MODELS}" '      let response = await ask(id);' '      let response = await ask(id, await keyOnce());'
 run_mutant M2 A6
 
 mutate "${GATEWAY_INDEX}" '  void recordOllamaCapabilitiesAtStart();' '  void recordOllamaCapabilitiesAtStart;'
@@ -113,7 +115,11 @@ run_mutant M5 H2
 mutate "${CHECK}" "    if (trimmed(baseUrl) !== fixed) return { skipped: \"its address isn't Ollama Cloud's\" };" ''
 run_mutant M6 D1
 
-mutate "${CHECK}" '    if (deps.carriesGatewayCredential(auth.apiKey)) return { skipped: "its key carries a gateway credential" };' ''
+mutate "${CHECK}" '      if (deps.carriesGatewayCredential(auth.apiKey)) {
+        result.keyNotUsed = "its key carries a gateway credential";
+        return undefined;
+      }
+' ''
 run_mutant M7 D3
 
 mutate "${CHECK}" '      for (const id of answer.noVision) inputs.set(id, ["text"]);' '      for (const id of missing) if (!answer.vision.includes(id)) inputs.set(id, ["text"]);'
@@ -128,14 +134,20 @@ run_mutant M10 I2
 mutate "${CORE_MODELS}" '{ providers: { ...current.config.providers, [providerId]: { ...provider, models } } }' '{ providers: { [providerId]: { ...provider, models } } }'
 run_mutant M11 I1
 
-mutate "${CHECK}" '        ...(target.apiKey ? { apiKey: target.apiKey } : {}),' ''
-run_mutant M12 B4
+mutate "${CHECK}" '        ...(target.retryKey ? { retryKey: target.retryKey } : {}),' ''
+run_mutant M12 B6
 
-mutate "${CHECK}" '    return { baseUrl: fixed, apiKey: auth.apiKey };' '    deps.log(`[mindstone] Ollama Cloud key ${auth.apiKey}`);
-    return { baseUrl: fixed, apiKey: auth.apiKey };'
+mutate "${CHECK}" '      return auth.apiKey;' '      deps.log(`[mindstone] Ollama Cloud key ${auth.apiKey}`);
+      return auth.apiKey;'
 run_mutant M13 E1
 
 mutate "${GATEWAY_INDEX}" 'sendJson(res, 200, { ok: true, providerId: preset.providerId, modelCount: result.modelCount,' 'sendJson(res, 200, { ok: true, providerId: preset.providerId, key: probeKey, modelCount: result.modelCount,'
 run_mutant M14 E2
 
-echo "PASS: ${killed} of 14 mutants killed, each by its named assertion; every mutant built and parsed"
+mutate "${CORE_MODELS}" 'if ((response.status === 401 || response.status === 403) && params.retryKey) {' 'if (!response.ok && params.retryKey) {'
+run_mutant M15 A9
+
+mutate "${GATEWAY_INDEX}" '...(cloudKey ? { retryKey: async () => cloudKey } : {})' '...({})'
+run_mutant M16 A8
+
+echo "PASS: ${killed} of 16 mutants killed, each by its named assertion; every mutant built and parsed"
