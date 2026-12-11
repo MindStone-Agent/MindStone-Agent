@@ -25,7 +25,7 @@ from a built-in skill), or `mindstone skill build --from-builtin <id>` then
 | `deck-review` | Business Development Specialist: reviews a sales deck from its text or slide screenshots, or outlines one. | about 1,800 characters | about 400 characters |
 | `deck-builder` | Both personas: builds a .pptx with the deck service's `build_deck` tool, on the slide master when there is one; without it, says the deck service isn't turned on and gives the outline. | about 1,900 characters | about 380 characters |
 | `email-triage` | Personal Assistant: summaries, commitments and draft replies for mail the email connector brings in or the owner pastes; every reply waits for approval. | about 3,800 characters | about 460 characters |
-| `calendar-help` | Personal Assistant: proposes Google Calendar events to create or change (applied after approval) and plans from an agenda the owner gives. | about 3,400 characters | about 390 characters |
+| `calendar-help` | Personal Assistant: proposes Google Calendar events to create or change (applied after approval) and plans from an agenda the owner gives. | about 3,500 characters | about 390 characters |
 | `meeting-notes` | Personal Assistant: notes (summary, decisions, action items with owners and dates, open questions) from a transcript or notes the owner gives. | about 2,100 characters | about 440 characters |
 | `deliverable-tracker` | Personal Assistant: saves the deliverables the owner asks to track, lists them back from memory, and plans one with `todo`. | about 2,500 characters | about 420 characters |
 | `assessment-plan` | Scopes a security assessment as a plan: assets, methods, rules of engagement, authorization, deliverables. Suggested by the Security Assessment Analyst base persona. | about 3,300 characters | about 460 characters |
@@ -61,11 +61,12 @@ nothing joins or records a meeting (the Teams connector is a design, not live);
 and there are no timed reminders until scheduled tasks ship. Each skill says
 how to set up its connector when it isn't there: Gmail and Google Calendar are
 set up on the gateway host for now, not in the Console, and the skill says not
-to give Console steps for them. The steps are in
-[LIVE_UAT_RUNBOOK.md](LIVE_UAT_RUNBOOK.md) (its email and calendar parts), and
-the settings in [EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md) and
-[CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md). A Console card for them is
-coming, and so are Microsoft 365 mail and calendar. The email and calendar
+to give Console steps for them. Test steps, written for a source install, are
+in [LIVE_UAT_RUNBOOK.md](LIVE_UAT_RUNBOOK.md) (its email and calendar parts),
+and the settings in [EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md) and
+[CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md). A full setup guide is tracked
+in [#501](https://github.com/MindStone-Agent/MindStone-Agent/issues/501). A
+Console card for them is coming, and so are Microsoft 365 mail and calendar. The email and calendar
 connectors are smoke-tested against stub servers; live Gmail and Google
 Calendar haven't been validated yet.
 

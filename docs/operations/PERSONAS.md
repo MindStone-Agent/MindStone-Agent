@@ -55,11 +55,13 @@ proposals and scopes of work with marked blanks instead of invented figures, sal
 agent as it arrives, and every reply waits for approval; the agent can't search the mailbox or email someone new.
 Calendar works through the Google Calendar connector: the agent proposes an event and it's applied when the owner
 approves it; it can't read the calendar in a chat. Both connectors are set up on the gateway host for now, not in
-the Console: the steps are in [LIVE_UAT_RUNBOOK.md](LIVE_UAT_RUNBOOK.md) (its email and calendar parts), and the
-settings in [EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md) and [CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md). A Console
-card for them is coming, and so are Microsoft 365 mail and calendar. Both are smoke-tested against stub
-servers, not yet validated against live Gmail and Google Calendar. Meeting notes come from a transcript or notes the
-owner gives: nothing joins or records a meeting (the Teams connector is a design, not live). There are no timed
+the Console. Test steps, written for a source install, are in [LIVE_UAT_RUNBOOK.md](LIVE_UAT_RUNBOOK.md) (its email
+and calendar parts), and the settings in [EMAIL_CONNECTOR.md](EMAIL_CONNECTOR.md) and
+[CALENDAR_CONNECTOR.md](CALENDAR_CONNECTOR.md). A full setup guide is tracked in
+[#501](https://github.com/MindStone-Agent/MindStone-Agent/issues/501). A Console card for them is coming, and so are
+Microsoft 365 mail and calendar. Both are smoke-tested against stub servers, not yet validated against live Gmail and
+Google Calendar. Meeting notes come from a transcript or notes the owner gives: nothing joins or records a meeting
+(the Teams connector is a design, not live). There are no timed
 reminders until scheduled tasks ship. It also builds .pptx decks with the deck service.
 
 Both are also base personas in guided setup's persona step (`business_development_specialist`,

@@ -18,7 +18,7 @@ export const PERSONAL_ASSISTANT_SKILL_VERSION = "1.0.1";
 
 const DOCS = "https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations";
 const CONNECTORS_WHERE =
-  `Gmail and Google Calendar are set up on the gateway host for now, not in the Console. The steps are in ${DOCS}/LIVE_UAT_RUNBOOK.md (its email and calendar parts), and the settings in ${DOCS}/EMAIL_CONNECTOR.md and ${DOCS}/CALENDAR_CONNECTOR.md. A Console card for them is coming, and so are Microsoft 365 mail and calendar`;
+  `Gmail and Google Calendar are set up on the gateway host for now, not in the Console. Test steps, written for a source install, are in ${DOCS}/LIVE_UAT_RUNBOOK.md (its email and calendar parts), and the settings in ${DOCS}/EMAIL_CONNECTOR.md and ${DOCS}/CALENDAR_CONNECTOR.md. A Console card for them is coming, and so are Microsoft 365 mail and calendar`;
 const NO_CONSOLE_STEPS = "Don't give Console steps for this connector: the Console can't set it up yet.";
 
 export const EMAIL_TRIAGE_SKILL: MindStoneSkillDefinition = {
