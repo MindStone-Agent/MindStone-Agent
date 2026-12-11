@@ -62,7 +62,7 @@ import {
   type TranscriptEntry,
   type TranscriptSource,
 } from "../transcript/index.js";
-import { applyActionProposalDiscipline } from "../channels/approval.js";
+import { applyActionProposalDiscipline, lastPersonaProposalFeedback } from "../channels/approval.js";
 import { skillsDirFromConfig } from "../skills/artifacts.js";
 
 export type MindStoneRunnerStreamTranscriptOptions = {
@@ -667,7 +667,7 @@ export async function runMindStoneChatTurn(input: MindStoneChatTurnInput): Promi
         handoffReplay,
         identityFormation,
         // With this install's ids, so a proposal never copies the example's (#160).
-        ownerInstructions: ownerContext ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
+        ownerInstructions: ownerContext ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)) : undefined,
         memoryRecall: {
           enabled: isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).

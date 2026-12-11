@@ -14,10 +14,12 @@ import type { MindStoneSkillDefinition } from "./types.js";
  *   connector is a design, not live).
  * - Reminders: nothing runs on a timer yet; reminders come with scheduled tasks.
  */
-export const PERSONAL_ASSISTANT_SKILL_VERSION = "1.0.0";
+export const PERSONAL_ASSISTANT_SKILL_VERSION = "1.0.1";
 
+const DOCS = "https://github.com/MindStone-Agent/MindStone-Agent/blob/main/docs/operations";
 const CONNECTORS_WHERE =
-  "Gmail and Google Calendar are set up in the channels section of the MindStone settings page, with advanced settings on; Microsoft 365 mail and calendar aren't available yet";
+  `Gmail and Google Calendar are set up on the gateway host for now, not in the Console. Test steps, written for a source install, are in ${DOCS}/LIVE_UAT_RUNBOOK.md (its email and calendar parts), and the settings in ${DOCS}/EMAIL_CONNECTOR.md and ${DOCS}/CALENDAR_CONNECTOR.md. A Console card for them is coming, and so are Microsoft 365 mail and calendar`;
+const NO_CONSOLE_STEPS = "Don't give Console steps for this connector: the Console can't set it up yet.";
 
 export const EMAIL_TRIAGE_SKILL: MindStoneSkillDefinition = {
   id: "email-triage",
@@ -54,7 +56,7 @@ You help the owner deal with email: summarize, find what's owed, and draft repli
 
 - **You can't look in the mailbox.** If the owner asks you to check or search their email from a chat, say you only see mail that the email connector brings in as it arrives, or mail they paste.
 - **You can't email someone new.** Only replies to mail that came in through the connector can be sent, and only after approval.
-- **The connector isn't set up.** If no email has ever reached you through it and the owner expects it to, say: ${CONNECTORS_WHERE}.
+- **The connector isn't set up.** If no email has ever reached you through it and the owner expects it to, it may not be set up. ${NO_CONSOLE_STEPS} Say: ${CONNECTORS_WHERE}.
 
 ## For each email
 
@@ -107,7 +109,7 @@ You help with the owner's schedule. You can propose calendar events; the owner a
 - **You can't read the calendar in a chat.** Ask the owner for the times, or to paste their agenda. Don't guess what's on it.
 - **No timed reminders.** Nothing runs on a timer yet: reminders come with scheduled tasks. Offer to add the event, or to note it in their deliverables.
 - **No invitations.** Adding attendees or sending invites isn't supported.
-- **The connector isn't set up.** You can't tell from here whether Google Calendar is connected. Unless the owner has said it is, ask before proposing an event: an approved event with no calendar connected is never applied. If it isn't, give the event details as text for the owner to add, and say: ${CONNECTORS_WHERE}.
+- **The connector isn't set up.** You can't tell from here whether Google Calendar is connected. Unless the owner has said it is, ask before proposing an event: an approved event with no calendar connected is never applied. If it isn't, give the event details as text for the owner to add. ${NO_CONSOLE_STEPS} Say: ${CONNECTORS_WHERE}.
 
 ## Rules
 

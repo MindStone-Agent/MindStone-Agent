@@ -343,6 +343,8 @@ import {
   getBuiltInMindStoneProfile,
   type MindStoneIdentityFormationPrompt,
   applyActionProposalDiscipline,
+  assistantPartText,
+  lastPersonaProposalFeedback,
   readAgentDescription,
   extractActionProposals,
   stripActionProposalsDeep,
@@ -580,6 +582,13 @@ export function toolUseNote(name: string, phase: "start" | "end", failed = false
   return failed ? `${shown} returned an error\n` : "";
 }
 
+/** A status `openAiLiveStream.status` sends: "reply_held", text the model has written is being held back (#416). */
+export type ReplyStreamStatus = "reply_held";
+
+/** The line sent with "reply_held" (#416 PM ruling), and how long a hold lasts before it is sent. */
+export const REPLY_HELD_STATUS_TEXT = "Still writing…\n";
+export const REPLY_HELD_STATUS_AFTER_MS = 1_000;
+
 /**
  * An OpenAI-style streamed chat completion written as the reply arrives
  * (#209). Nothing is sent until there is text or a tool note to send, so a
@@ -595,6 +604,12 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
    * clients show apart from the answer. Empty text sends nothing.
    */
   note(text: string): void;
+  /**
+   * A status about the reply itself, sent beside it like a note (`reasoning_content`, so any chat client
+   * shows it apart from the answer) and marked for clients that act on it: the chunk carries a top-level
+   * `"mindstone": { "status": <status> }` (#416: "reply_held", the gateway is holding back text).
+   */
+  status(status: ReplyStreamStatus, text: string): void;
   /** The stop chunk and [DONE]. */
   end(): void;
 } {
@@ -623,6 +638,11 @@ export function openAiLiveStream(res: ServerResponse, input: { id: string; model
       if (!text || ended || res.writableEnded || res.destroyed) return;
       start();
       res.write(chunk({ reasoning_content: text }, null));
+    },
+    status(status, text) {
+      if (!text || ended || res.writableEnded || res.destroyed) return;
+      start();
+      res.write(chunk({ reasoning_content: text }, null).replace(/\}\n\n$/, `,"mindstone":{"status":${JSON.stringify(status)}}}\n\n`));
     },
     end() {
       if (ended || res.writableEnded || res.destroyed) return;
@@ -3209,6 +3229,7 @@ async function runConfiguredRouteUncounted(input: {
         delegateChild,
         entries,
         rewindRequested: rewindRequest !== undefined,
+        rewind: rewindRequest,
         consoleOwner: isConsoleOwnerTurn(input.metadata),
         sessionKey: input.sessionKey,
         agentId: input.agentId,
@@ -3275,7 +3296,7 @@ async function runConfiguredRouteUncounted(input: {
         connectorContext: input.connectorContext ? { promptText: input.connectorContext } : undefined,
         identityFormation: input.audience === "owner" ? input.identityFormation : undefined,
         // With this install's ids, so a proposal never copies the example's (#160).
-        ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config)) : undefined,
+        ownerInstructions: input.audience === "owner" && !input.scope ? personaProposalInstructions(personaComponentCatalogFromConfig(input.config), lastPersonaProposalFeedback(entries)) : undefined,
         memoryRecall: {
           enabled: (input.audience === "owner" || input.audience === "tenant") && isAutoRecallEnabled(input.config),
           // One query embedding for memory and KB recall (#125 §5).
@@ -3557,6 +3578,8 @@ async function runConfiguredRouteUncounted(input: {
       componentCatalog: () => personaComponentCatalogFromConfig(input.config),
       // Where to decide a recorded proposal, said by the surface (#272, #298).
       approvalsNote: approvalsNoteFor(source, input.audience, input.scope, input.repliesHeldForApproval),
+      // A refused persona proposal is in the gateway's log too, not only the transcript (#416).
+      logProposal: (line) => console.info(line),
     });
 
     // Which of the answering persona's components were in play (#125). A
@@ -9876,6 +9899,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // (text before a tool call included), not only its last message.
     const live = input.stream === true ? openAiLiveStream(res, { id: `chatcmpl-${randomUUID()}`, model }) : undefined;
     const shown = new ReplyStreamFilter();
+    // A hold (a proposal block not yet decided, or the filter's limits, #416): after a second of it the
+    // client is told, once per hold, so it doesn't look like a stall. A timer, so it is said even while the
+    // model writes nothing; it is cleared when the hold ends and when the run does.
+    let heldTimer: ReturnType<typeof setTimeout> | undefined;
+    let heldSaid = false;
+    const stopHeld = (): void => {
+      if (heldTimer) clearTimeout(heldTimer);
+      heldTimer = undefined;
+      heldSaid = false;
+    };
     // The model's latest message broke off and nothing has been written since: the turn ended on a failed model call.
     let endedOnFailure = false;
     const failStream = (failure?: unknown): void => {
@@ -9906,7 +9939,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // A streamed turn that is stopped keeps what was shown (the client still shows it). Messages the
     // model had finished are in the session already; only what was shown of the model call that was
     // cut is added to it, and the filter knows which part of the shown text that is.
-    const stoppedShown = (): string => (clientGone && live ? shown.shown.trim() : "");
+    // Trimmed as the shown text is (assistantPartText): a leading code indent the client showed stays (#416 review).
+    const stoppedShown = (): string => (clientGone && live ? assistantPartText(shown.shown) : "");
     const keepStoppedReply = (): void => {
       const text = stoppedShown();
       if (!text) return;
@@ -9956,13 +9990,25 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                   endedOnFailure = event.failed;
                 } else {
                   endedOnFailure = false;
-                  live.write(shown.push(event.text));
+                  const more = shown.push(event.text);
+                  live.write(more);
+                  if (more || !shown.holding) stopHeld();
+                  else if (!heldTimer && !heldSaid) {
+                    heldTimer = setTimeout(() => {
+                      heldTimer = undefined;
+                      if (!shown.holding || clientGone || res.writableEnded) return;
+                      heldSaid = true;
+                      live.status("reply_held", REPLY_HELD_STATUS_TEXT);
+                    }, REPLY_HELD_STATUS_AFTER_MS);
+                    heldTimer.unref?.();
+                  }
                 }
               },
             }
           : {}),
       });
     } catch (error) {
+      stopHeld();
       res.off("close", onClientClose);
       if (identityFormation) releaseIdentityFormation(agentId);
       // Nobody is there to be told: the stop is already in the log.
@@ -9977,6 +10023,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       throw error;
     }
+    stopHeld();
     res.off("close", onClientClose);
     // A turn data classification refused asked no model: the first-activation prompt is kept for the next one.
     if (identityFormation && !(routed.routed && routed.status === 200 && !classificationRefused(routed.body))) releaseIdentityFormation(agentId);
